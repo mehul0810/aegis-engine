@@ -12,7 +12,7 @@ Prepare camera, snapshots and residency → GPU visibility and LOD → instancin
 | P1 production slice | REN-019 GI probes; REN-020 SSAO; REN-021 SSR; REN-022 reflection probe blending; REN-023 contact shadows; REN-024 skin scattering; REN-025 hair/vegetation; REN-026 layered automotive materials; REN-027 volumetric fog; REN-028 atmospheric scattering; REN-029 water; REN-030 GPU particles; REN-031 motion blur/DOF; REN-032 graded exposure. |
 | P2 measured upgrades | REN-033 virtual geometry; REN-034 virtual textures; REN-035 advanced dynamic GI; REN-036 hardware ray tracing; REN-037 hair strands; REN-038 neural rendering. |
 
-The current lab exercises device/queues, a basic camera and instancing. Drawable presentation exists but must be verified in a visible window; there is no complete render graph, HDR pipeline, asset PBR path, temporal reconstruction, or base-M1 performance proof yet.
+The current lab exercises device/queues, a basic camera and instancing. Its benchmark checks a bounded allocation plan and reports the physical device working-set recommendation; this is not production memory residency management. Drawable presentation exists but must be verified in a visible window; there is no complete render graph, HDR pipeline, asset PBR path, temporal reconstruction, or base-M1 performance proof yet.
 
 ## Visual and hardware bar
 

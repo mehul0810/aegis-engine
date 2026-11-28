@@ -29,6 +29,7 @@ let package = Package(
         .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
                           path: "Benchmarks/GPU"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
-                    path: "Tests", sources: ["Unit", "Security"])
+                    path: "Tests", exclude: ["Rendering"], sources: ["Unit", "Security"]),
+        .testTarget(name: "AegisRenderTests", dependencies: ["AegisMetal"], path: "Tests/Rendering")
     ]
 )

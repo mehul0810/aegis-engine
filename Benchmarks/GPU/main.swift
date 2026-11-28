@@ -5,11 +5,12 @@ import Foundation
 import Metal
 
 enum BenchmarkError: Error, CustomStringConvertible {
-    case invalidArguments, noGeometry, incomplete
+    case invalidArguments, noGeometry, incomplete, budgetExceeded
     var description: String {
         switch self {
         case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200]"
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
+        case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
         case .incomplete: "The scripted walk-to-drive route did not reach its destination."
         }
     }
@@ -30,6 +31,12 @@ func run() throws {
     let layout = try StreetPack.bundledLab()
     let renderer = try StreetRenderer(color: fmt, layout: layout)
     let factory = renderer.device
+    let profile = RenderDeviceProfile(device: factory)
+    // Bound the lab separately from the device-wide recommendation.
+    let labBudget = 128 * 1024 * 1024
+    guard let plan = OffscreenFramePlan(width: w, height: h, maximumBufferBytes: profile.maximumBufferBytes,
+                                       budgetBytes: labBudget)
+    else { throw BenchmarkError.budgetExceeded }
     let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
     colorDesc.usage = .renderTarget
     colorDesc.storageMode = .private
@@ -37,10 +44,10 @@ func run() throws {
                                                             width: w, height: h, mipmapped: false)
     depthDesc.usage = .renderTarget
     depthDesc.storageMode = .private
-    let stride = (w * 4 + 255) & ~255
+    let stride = plan.readbackStride
     guard let color = factory.makeTexture(descriptor: colorDesc),
           let depth = factory.makeTexture(descriptor: depthDesc),
-          let readback = factory.makeBuffer(length: stride * h, options: .storageModeShared)
+          let readback = factory.makeBuffer(length: plan.readbackBytes, options: .storageModeShared)
     else { throw RenderError.resources }
     let pass = MTLRenderPassDescriptor()
     pass.colorAttachments[0].texture = color
@@ -60,7 +67,7 @@ func run() throws {
             guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
             blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0,y: 0,z: 0),
                       sourceSize: .init(width: w,height: h,depth: 1), to: readback, destinationOffset: 0,
-                      destinationBytesPerRow: stride, destinationBytesPerImage: stride * h)
+                      destinationBytesPerRow: stride, destinationBytesPerImage: plan.readbackBytes)
             blit.endEncoding()
         }
         command.commit()
@@ -112,6 +119,7 @@ func run() throws {
                      s.overBudget, s.count))
     }
     print("AEGIS native offscreen smoke benchmark | \(factory.name) | \(w)×\(h)")
+    print("Offscreen allocation estimate: \(plan.estimatedTotalBytes) bytes (lab cap \(labBudget); device working-set recommendation \(profile.recommendedWorkingSetBytes)).")
     print("Walk → enter → drive → goal: passed. Metal readback: nonempty and changed with view.")
     stats("GPU", gpuStats)
     stats("CPU submission + GPU wait", wallStats)
