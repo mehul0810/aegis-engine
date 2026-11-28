@@ -1,10 +1,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Vertex { float4 point; float4 normal; };
+struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct Camera { float4x4 viewProjection; float4 eye; };
-struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; };
+struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; };
 
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex *mesh [[buffer(0)]],
@@ -23,16 +23,17 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.normal = float3(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
     out.color = prop.color;
     out.material = prop.scaleMaterial.w;
+    out.uv = meshVertex.texcoord.xy;
     return out;
 }
 
-static float4 shade_street(Varying in, constant Camera &camera, bool hdr) {
+static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor) {
     const float3 light = normalize(float3(-0.64, 0.74, 0.33));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
     float noise = fract(sin(dot(floor(in.world.xz * 120.0), float2(17.331, 89.137))) * 4317.15);
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
-    float3 base = in.color.rgb * grain;
+    float3 base = in.color.rgb * sampledColor * grain;
     float3 v = normalize(camera.eye.xyz - in.world);
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
     float3 lit = base * (0.40 + 0.67 * diffuse) + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038);
@@ -43,9 +44,16 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr) {
 }
 
 fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
-    return shade_street(in, camera, false);
+    return shade_street(in, camera, false, float3(1));
 }
 
 fragment float4 street_fragment_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
-    return shade_street(in, camera, true);
+    return shade_street(in, camera, true, float3(1));
+}
+
+
+fragment float4 street_fragment_textured(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                         texture2d<float> baseColor [[texture(0)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb);
 }

@@ -17,6 +17,7 @@ public enum RenderError: Error, LocalizedError {
 private struct Vertex {
     let point: SIMD4<Float>
     let normal: SIMD4<Float>
+    let texcoord: SIMD4<Float>
 }
 
 private struct Instance {
@@ -52,7 +53,9 @@ public final class StreetRenderer {
         let vertices: any MTLBuffer
         let indices: any MTLBuffer
         let indexCount: Int
-        var tint: SIMD3<Float>
+        let tint: SIMD3<Float>
+        let texture: (any MTLTexture)?
+        let texturedPipeline: (any MTLRenderPipelineState)?
     }
     private let decoration: Decoration?
     private let roadCameraBlockers: [Bounds]
@@ -87,13 +90,38 @@ public final class StreetRenderer {
         mesh = meshBuffer
         street = streetBuffer
         if let meshData {
-            let authored = meshData.vertices.map { Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0)) }
+            let authored = meshData.vertices.map {
+                Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
+                       texcoord: [$0.uv.x, $0.uv.y, 0, 0])
+            }
             guard let vertices = device.makeBuffer(bytes: authored, length: authored.count * MemoryLayout<Vertex>.stride),
                   let indices = device.makeBuffer(bytes: meshData.indices,
                                                    length: meshData.indices.count * MemoryLayout<UInt16>.stride)
             else { throw RenderError.resources }
-            decoration = Decoration(vertices: vertices, indices: indices,
-                                    indexCount: meshData.indices.count, tint: meshData.linearColor)
+            let texture: (any MTLTexture)?
+            let texturedPipeline: (any MTLRenderPipelineState)?
+            if let image = meshData.baseColor {
+                let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm_srgb, width: image.width, height: image.height, mipmapped: false
+                )
+                textureDescriptor.storageMode = .shared
+                textureDescriptor.usage = .shaderRead
+                guard let uploaded = device.makeTexture(descriptor: textureDescriptor) else { throw RenderError.resources }
+                image.rgba.withUnsafeBytes {
+                    guard let bytes = $0.baseAddress else { return }
+                    uploaded.replace(region: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0,
+                                     withBytes: bytes, bytesPerRow: image.width * 4)
+                }
+                d.label = "Street / textured opaque"
+                d.fragmentFunction = library.makeFunction(name: "street_fragment_textured")
+                texturedPipeline = try device.makeRenderPipelineState(descriptor: d)
+                texture = uploaded
+            } else {
+                texturedPipeline = nil
+                texture = nil
+            }
+            decoration = Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
+                                    tint: meshData.linearColor, texture: texture, texturedPipeline: texturedPipeline)
         } else {
             decoration = nil
         }
@@ -133,6 +161,10 @@ public final class StreetRenderer {
         }
         view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         if let decoration {
+            if let texturedPipeline = decoration.texturedPipeline, let texture = decoration.texture {
+                view.setRenderPipelineState(texturedPipeline)
+                view.setFragmentTexture(texture, index: 0)
+            }
             var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
             view.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
@@ -166,7 +198,7 @@ public final class StreetRenderer {
             ([1,5,6,2],[1,0,0]),([3,2,6,7],[0,1,0]),([4,5,1,0],[0,-1,0])
         ]
         return faces.flatMap { q, n in
-            [q[0],q[1],q[2],q[0],q[2],q[3]].map { Vertex(point: SIMD4(p[$0],1), normal: SIMD4(n,0)) }
+            [q[0],q[1],q[2],q[0],q[2],q[3]].map { Vertex(point: SIMD4(p[$0],1), normal: SIMD4(n,0), texcoord: .zero) }
         }
     }
 

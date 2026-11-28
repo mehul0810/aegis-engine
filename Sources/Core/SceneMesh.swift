@@ -6,10 +6,28 @@ public struct SceneMesh: Equatable, Sendable {
     public struct Vertex: Equatable, Sendable {
         public let position: SIMD3<Float>
         public let normal: SIMD3<Float>
+        public let uv: SIMD2<Float>
 
-        public init(position: SIMD3<Float>, normal: SIMD3<Float>) {
+        public init(position: SIMD3<Float>, normal: SIMD3<Float>, uv: SIMD2<Float> = .zero) {
             self.position = position
             self.normal = normal
+            self.uv = uv
+        }
+    }
+
+    /// Single-mip, tightly packed sRGB RGBA8. The opaque pass ignores alpha.
+    public struct BaseColor: Equatable, Sendable {
+        public static let maximumDimension = 256
+        public let width: Int
+        public let height: Int
+        public let rgba: [UInt8]
+
+        public init?(width: Int, height: Int, rgba: [UInt8]) {
+            guard (1...Self.maximumDimension).contains(width), (1...Self.maximumDimension).contains(height),
+                  rgba.count == width * height * 4 else { return nil }
+            self.width = width
+            self.height = height
+            self.rgba = rgba
         }
     }
 
@@ -18,13 +36,15 @@ public struct SceneMesh: Equatable, Sendable {
     public let vertices: [Vertex]
     public let indices: [UInt16]
     public let linearColor: SIMD3<Float>
+    public let baseColor: BaseColor?
 
-    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>) {
+    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil) {
         guard (3...Self.vertexLimit).contains(vertices.count),
               (3...Self.indexLimit).contains(indices.count), indices.count.isMultiple(of: 3),
               Self.every(linearColor, in: 0...1),
               vertices.allSatisfy({ v in
                   Self.every(v.position, in: -1024...1024)
+                      && (0...1).contains(v.uv.x) && (0...1).contains(v.uv.y)
                       && Self.every(v.normal, in: -1...1) && (0.98...1.02).contains(simd_length_squared(v.normal))
               }), indices.allSatisfy({ Int($0) < vertices.count })
         else { return nil }
@@ -37,6 +57,7 @@ public struct SceneMesh: Equatable, Sendable {
         self.vertices = vertices
         self.indices = indices
         self.linearColor = linearColor
+        self.baseColor = baseColor
     }
 
     private static func every(_ v: SIMD3<Float>, in range: ClosedRange<Float>) -> Bool {
