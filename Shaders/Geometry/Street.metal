@@ -3,7 +3,7 @@ using namespace metal;
 
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
-struct Camera { float4x4 viewProjection; float4 eye; };
+struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
 struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; };
 
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -39,6 +39,16 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float3 lit = base * (0.40 + 0.67 * diffuse) + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038);
     if (in.material == 4.0) { lit = base * 0.85 + float3(0.03,0.065,0.10) * pow(1.0 - abs(dot(n,v)), 2.0); }
     if (in.material == 5.0) { lit = base * (hdr ? 2.0 : 1.0); }
+    if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
+        && all(in.world.xz <= camera.lightRegion.zw) && in.material < 4.0) {
+        float3 toLight = camera.lightPositionRange.xyz - in.world;
+        float distanceSquared = max(dot(toLight, toLight), 0.0001f);
+        float rangeSquared = camera.lightPositionRange.w * camera.lightPositionRange.w;
+        float lobe = max(0.0f, dot(n, toLight * rsqrt(distanceSquared)));
+        float fade = saturate(1.0f - distanceSquared / rangeSquared);
+        float attenuation = fade * fade / (1.0f + distanceSquared);
+        lit += base * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * lobe * attenuation);
+    }
     float fog = smoothstep(28.0, 122.0, distance(in.world, camera.eye.xyz));
     return float4(mix(lit, float3(0.53, 0.65, 0.68), fog), 1.0);
 }

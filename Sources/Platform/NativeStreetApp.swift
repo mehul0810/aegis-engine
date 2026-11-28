@@ -106,22 +106,25 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 private final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let layout: StreetLayout
     private let decoration: SceneMesh?
+    private let pointLight: ScenePointLight?
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
 
-    init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?) {
+    init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
+         pointLight: ScenePointLight?) {
         self.layout = layout
         self.decoration = decoration
+        self.pointLight = pointLight
         self.title = title
         self.presentation = presentation
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration)
+            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration, pointLight: pointLight)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -171,9 +174,10 @@ public struct NativeStreetPresentation {
 @MainActor
 public enum NativeStreetApp {
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
-                           decoration: SceneMesh? = nil) {
+                           decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil) {
         let app = NSApplication.shared
-        let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration)
+        let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
+                                   pointLight: pointLight)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }

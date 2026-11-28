@@ -36,6 +36,9 @@ private struct Instance {
 private struct Camera {
     let viewProjection: simd_float4x4
     let eye: SIMD4<Float>
+    let lightPositionRange: SIMD4<Float>
+    let lightColorIntensity: SIMD4<Float>
+    let lightRegion: SIMD4<Float>
 }
 
 /// Owns immutable GPU resources. Use one instance from a single render thread.
@@ -58,13 +61,15 @@ public final class StreetRenderer {
         let texturedPipeline: (any MTLRenderPipelineState)?
     }
     private let decoration: Decoration?
+    private let pointLight: ScenePointLight?
     private let roadCameraBlockers: [Bounds]
     private let footCameraBlockers: [Bounds]
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
-                decoration meshData: SceneMesh? = nil) throws {
+                decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
+        self.pointLight = pointLight
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -146,8 +151,13 @@ public final class StreetRenderer {
         let eye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
         let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
                            pose.position.y + forward.y*6)
+        let lightRegion = pointLight?.region
         var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
-                            eye: SIMD4(eye, 1))
+                            eye: SIMD4(eye, 1),
+                            lightPositionRange: SIMD4(pointLight?.position ?? .zero, pointLight?.range ?? 1),
+                            lightColorIntensity: SIMD4(pointLight?.linearColor ?? .zero, pointLight?.intensity ?? 0),
+                            lightRegion: SIMD4(lightRegion?.lower.x ?? 0, lightRegion?.lower.y ?? 0,
+                                               lightRegion?.upper.x ?? 0, lightRegion?.upper.y ?? 0))
         view.setRenderPipelineState(pipeline)
         view.setDepthStencilState(depthState)
         view.setVertexBuffer(mesh, offset: 0, index: 0)
