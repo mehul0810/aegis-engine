@@ -8,15 +8,27 @@ let package = Package(
         .library(name: "AegisCore", targets: ["AegisCore"]),
         .library(name: "AegisMetal", targets: ["AegisMetal"]),
         .library(name: "AegisAssets", targets: ["AegisAssets"]),
+        .library(name: "AegisPlatform", targets: ["AegisPlatform"]),
         .executable(name: "aegis-demo", targets: ["AegisDemo"]),
         .executable(name: "aegis-benchmark", targets: ["AegisBenchmark"])
     ],
     targets: [
-        .target(name: "AegisCore"),
-        .target(name: "AegisAssets", dependencies: ["AegisCore"], resources: [.copy("Scenes")]),
-        .target(name: "AegisMetal", dependencies: ["AegisCore"], resources: [.copy("Shaders")]),
-        .executableTarget(name: "AegisDemo", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"]),
-        .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"]),
-        .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"])
+        .target(name: "AegisCore", path: "Sources/Core"),
+        .target(name: "AegisAssets", dependencies: ["AegisCore"], path: "Sources/Assets",
+                resources: [.copy("Scenes")]),
+        // A root-relative target keeps the canonical shaders outside the engine source tree.
+        // Explicit source and resource paths prevent other subsystems entering this module.
+        .target(name: "AegisMetal", dependencies: ["AegisCore"], path: ".",
+                exclude: ["Benchmarks", "Documentation", "Samples", "Tests", "Sources/Core", "Sources/Assets",
+                          "Sources/Platform", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
+                          "CONTRIBUTING.md", "PERFORMANCE.md", "README.md", "ROADMAP.md", "SECURITY.md", "TESTING.md"],
+                sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry")]),
+        .target(name: "AegisPlatform", dependencies: ["AegisCore", "AegisMetal"], path: "Sources/Platform"),
+        .executableTarget(name: "AegisDemo", dependencies: ["AegisAssets", "AegisPlatform"],
+                          path: "Samples/NativeWindow"),
+        .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
+                          path: "Benchmarks/GPU"),
+        .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
+                    path: "Tests", sources: ["Unit", "Security"])
     ]
 )

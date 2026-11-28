@@ -13,13 +13,23 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing.
 
-The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past the 30 fps budget. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal, or base-M1 guarantee. See [the verification plan](docs/first-game-gate.md).
+The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past the 30 fps budget. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal, or base-M1 guarantee. See [the verification plan](Documentation/development/first-game-gate.md).
 
 ## Code boundaries
 
 - **AegisCore**: platform-independent game state and input types (no rendering or window APIs), fixed-step update, basic collisions, frame statistics.
 - **AegisAssets**: versioned data-only street layout, with byte/count, coordinate, collision and spawn validation. This is not yet a mesh or material importer.
 - **AegisMetal**: GPU resources, basic instanced rendering and camera transformation; runtime compiles only the bundled project shader.
+- **AegisPlatform**: reusable AppKit entry point for native street-lab clients. Its interface is provisional.
 - **AegisDemo / AegisBenchmark**: separate native interactive and repeatable offscreen clients. No publisher, account, network service, or third-party dependency.
 
 Gameplay, authored content, and mission rules should move out of the lab domain as the original game's target takes shape. Do not grow the example scene into engine APIs accidentally.
+
+
+## Repository layout
+
+`Sources/` contains engine code, `Shaders/` owns canonical shaders, and `Samples/NativeWindow/` and `Benchmarks/GPU/` house the current executable entry points. `Tools/`, other named subsystem folders, `Vendor/`, `Scripts/` and `Configuration/` reserve space for future work. A tracked empty folder does not imply an implemented subsystem.
+
+SwiftPM is the primary build. For CMake-based tooling, `cmake -S . -B .build/cmake` and `cmake --build .build/cmake` delegate to SwiftPM. Build the `aegis-test` target to run its tests through CMake.
+
+See [architecture](ARCHITECTURE.md), [testing](TESTING.md), [performance](PERFORMANCE.md), [security](SECURITY.md), [roadmap](ROADMAP.md), and [contributing](CONTRIBUTING.md). A project license has not yet been selected.

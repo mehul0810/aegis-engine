@@ -11,7 +11,7 @@ AEGIS and the original game are separate from Sabarmati Drive. The short-term go
 
 ## Architecture and performance rules
 
-Keep platform, simulation, rendering, authored assets and game rules separate. Prefer one-way dependencies and data passed across explicit boundaries; add a subsystem only when the playable route requires it. Keep the engine and demo in one private repo until a second consumer or independent versioning justifies a split.
+Keep platform, simulation, rendering, authored assets and game rules separate. Prefer one-way dependencies and data passed across explicit boundaries; add a subsystem only when the playable route requires it. Keep the reusable engine and its public-safe lab in one repository until a second consumer or independent versioning justifies a split. Keep private game content and development state separate.
 
 Budget large asset reads and allocations; prefer immutable shared GPU resources and bounded per-frame work. Re-test with a denser repeatable scene before assuming a small scene will scale. Asset/save ingestion should be opt-in, data-only, validated and tested across malformed, missing and oversized input. Do not claim security or compatibility beyond tested behavior.
 

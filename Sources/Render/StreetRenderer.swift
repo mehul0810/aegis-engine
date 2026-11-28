@@ -54,7 +54,7 @@ public final class StreetRenderer {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         queue = q
-        guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Shaders")
+        guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)

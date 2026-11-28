@@ -1,4 +1,3 @@
-import AegisAssets
 import AegisCore
 import AegisMetal
 import AppKit
@@ -6,7 +5,7 @@ import MetalKit
 import QuartzCore
 
 @MainActor
-final class StreetView: MTKView {
+private final class StreetView: MTKView {
     private var down: Set<UInt16> = []
     private var interaction = false
     private var wantsReset = false
@@ -51,14 +50,16 @@ final class StreetView: MTKView {
 }
 
 @MainActor
-final class Driver: NSObject, @preconcurrency MTKViewDelegate {
+private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     let renderer: StreetRenderer
+    private let title: String
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
 
-    init(renderer: StreetRenderer, layout: StreetLayout) {
+    init(renderer: StreetRenderer, layout: StreetLayout, title: String) {
         self.renderer = renderer
+        self.title = title
         simulation = StreetSimulation(layout: layout)
     }
 
@@ -76,7 +77,7 @@ final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         let scene = simulation.snapshot
         let stage = scene.goalReached ? "Route complete • R to replay" :
             (scene.driving ? "Drive to the green road markers" : "Walk to the car and press E")
-        let title = "AEGIS Engine Lab   |   \(stage)   |   WASD / arrows · E enter/exit"
+        let title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
         if view.window?.title != title { view.window?.title = title }
         guard view.drawableSize.height > 0, submissionSlots.wait(timeout: .now()) == .success else { return }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
@@ -94,26 +95,32 @@ final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 }
 
 @MainActor
-final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+private final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let layout: StreetLayout
+    private let title: String
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
 
+    init(layout: StreetLayout, title: String) {
+        self.layout = layout
+        self.title = title
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let layout = try StreetPack.bundledLab()
             let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = 30
-            let coordinator = Driver(renderer: renderer, layout: layout)
+            let coordinator = Driver(renderer: renderer, layout: layout, title: title)
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
             w.minSize = NSSize(width: 640, height: 400)
-            w.title = "AEGIS Engine Lab"
+            w.title = title
             w.center()
             w.contentView = scene
             w.delegate = self
@@ -134,8 +141,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-let app = NSApplication.shared
-let delegate = Application()
-app.setActivationPolicy(.regular)
-app.delegate = delegate
-app.run()
+/// Native AppKit host for the current street lab. Call on the main thread; this owns the app loop.
+/// This is the first consumer seam, not a stable or general-purpose engine SDK.
+@MainActor
+public enum NativeStreetApp {
+    public static func run(layout: StreetLayout, title: String) {
+        let app = NSApplication.shared
+        let delegate = Application(layout: layout, title: title)
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
