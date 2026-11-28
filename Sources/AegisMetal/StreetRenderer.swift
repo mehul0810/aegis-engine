@@ -48,6 +48,7 @@ public final class StreetRenderer {
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
+    private let cameraBlockers: [Bounds]
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
@@ -77,6 +78,7 @@ public final class StreetRenderer {
         mesh = meshBuffer
         street = streetBuffer
         instanceCount = props.count
+        cameraBlockers = layout.buildings
     }
 
     @discardableResult
@@ -88,8 +90,11 @@ public final class StreetRenderer {
         let pose = scene.controlledPose
         let forward = pose.forward
         let distance: Float = scene.driving ? 7.0 : 4.7
-        let eye = SIMD3(pose.position.x - forward.x*distance, scene.driving ? 3.7 : 2.75,
-                        pose.position.y - forward.y*distance)
+        let unobstructedEye = pose.position - forward * distance
+        let arm = FollowCamera.clearDistance(from: pose.position, toward: unobstructedEye,
+                                             blockers: cameraBlockers)
+        let eyePosition = pose.position - forward * arm
+        let eye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
         let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
                            pose.position.y + forward.y*6)
         var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
