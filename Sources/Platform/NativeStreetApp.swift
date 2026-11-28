@@ -105,21 +105,23 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 @MainActor
 private final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let layout: StreetLayout
+    private let decoration: SceneMesh?
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
 
-    init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) {
+    init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?) {
         self.layout = layout
+        self.decoration = decoration
         self.title = title
         self.presentation = presentation
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout)
+            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -168,9 +170,10 @@ public struct NativeStreetPresentation {
 /// This is the first consumer seam, not a stable or general-purpose engine SDK.
 @MainActor
 public enum NativeStreetApp {
-    public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil) {
+    public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
+                           decoration: SceneMesh? = nil) {
         let app = NSApplication.shared
-        let delegate = Application(layout: layout, title: title, presentation: presentation)
+        let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }

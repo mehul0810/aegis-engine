@@ -3,7 +3,7 @@
 | Gate | Outcome | Next evidence |
 | --- | --- | --- |
 | Engine lab | Maintain a reproducible native renderer and a pinned game consumer. | Clean builds, visible Mac window and controls, deterministic route and offscreen readback. |
-| Render and content foundation | Add capability checks, renderer resource/lifetime guardrails, then color-managed HDR/PBR and a bounded mesh/material path. | Same-frame image checks, motion and lighting review, repeatable GPU and allocation baselines. |
+| Render and content foundation | Extend capability checks and allocation guardrails; build from the offscreen HDR and a bounded static mesh path to textured PBR material and asset tooling. | Same-frame image checks, motion and lighting review, repeatable GPU and allocation baselines. |
 | First authored route | One original, polished street corner, walkable interior and convincing vehicle interaction. | Continuous play, readable feedback, camera clearance, and physical M1 measurements before adding content. |
 | Production vertical slice | Grow to the chartered 0.25 km², six interiors, three missions and planned traffic/pedestrian counts only after validating the preceding route. | Stable quality and lifecycle, input and coverage checks, and sustained 4K output at 30 FPS on base M1 with 8 GB. |
 | Larger world and hardware tiers | Stream an expanded world with bounded runtime work; layer capability-based fidelity improvements. | Compare different world sizes and capability tiers with comparable play routes and budgets. |

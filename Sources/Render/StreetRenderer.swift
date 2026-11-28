@@ -48,10 +48,18 @@ public final class StreetRenderer {
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
+    private struct Decoration {
+        let vertices: any MTLBuffer
+        let indices: any MTLBuffer
+        let indexCount: Int
+        var tint: SIMD3<Float>
+    }
+    private let decoration: Decoration?
     private let roadCameraBlockers: [Bounds]
     private let footCameraBlockers: [Bounds]
 
-    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet) throws {
+    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
+                decoration meshData: SceneMesh? = nil) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         queue = q
@@ -78,6 +86,17 @@ public final class StreetRenderer {
         depthState = state
         mesh = meshBuffer
         street = streetBuffer
+        if let meshData {
+            let authored = meshData.vertices.map { Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0)) }
+            guard let vertices = device.makeBuffer(bytes: authored, length: authored.count * MemoryLayout<Vertex>.stride),
+                  let indices = device.makeBuffer(bytes: meshData.indices,
+                                                   length: meshData.indices.count * MemoryLayout<UInt16>.stride)
+            else { throw RenderError.resources }
+            decoration = Decoration(vertices: vertices, indices: indices,
+                                    indexCount: meshData.indices.count, tint: meshData.linearColor)
+        } else {
+            decoration = nil
+        }
         instanceCount = props.count
         roadCameraBlockers = layout.buildings
         footCameraBlockers = layout.pedestrianObstacles
@@ -113,6 +132,13 @@ public final class StreetRenderer {
             if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
         }
         view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
+        if let decoration {
+            var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
+            view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
+            view.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+            view.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
+                                       indexBuffer: decoration.indices, indexBufferOffset: 0)
+        }
         view.endEncoding()
         return true
     }
