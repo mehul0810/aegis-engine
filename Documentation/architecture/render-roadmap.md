@@ -1,0 +1,21 @@
+# Metal renderer roadmap
+
+Target Apple GPU tile memory and unified memory, not a literal port of a conventional desktop pipeline. Keep a reproducible baseline, compare alternatives on the same scene, and choose pass fusion, attachment lifetimes and scaling mode using hardware evidence.
+
+## Intended frame flow
+
+Prepare camera, snapshots and residency → GPU visibility and LOD → instancing/skinning → PBR and geometry data → lighting/shadows/indirect → screen-space/probe reflections → water, clouds, atmosphere and particles → temporal reconstruction → exposure, tone mapping, bloom and grading → native-resolution UI and presentation. Some stages may share a pass; the graph must not force avoidable memory traffic.
+
+| Priority | Planned milestones |
+| --- | --- |
+| P0 foundation | REN-001 Metal device/queues; REN-002 drawable/presentation; REN-003 GPU resource lifecycle; REN-004 render graph; REN-005 shader compilation and pipeline caching; REN-006 camera/projection; REN-007 HDR; REN-008 PBR; REN-009 tile-aware deferred or hybrid lighting; REN-010 directional/local lights; REN-011 cascaded shadows; REN-012 image-based lighting; REN-013 GPU frustum/occlusion culling; REN-014 instancing; REN-015 hierarchical LOD; REN-016 motion vectors/history; REN-017 MetalFX; REN-018 dynamic resolution. |
+| P1 production slice | REN-019 GI probes; REN-020 SSAO; REN-021 SSR; REN-022 reflection probe blending; REN-023 contact shadows; REN-024 skin scattering; REN-025 hair/vegetation; REN-026 layered automotive materials; REN-027 volumetric fog; REN-028 atmospheric scattering; REN-029 water; REN-030 GPU particles; REN-031 motion blur/DOF; REN-032 graded exposure. |
+| P2 measured upgrades | REN-033 virtual geometry; REN-034 virtual textures; REN-035 advanced dynamic GI; REN-036 hardware ray tracing; REN-037 hair strands; REN-038 neural rendering. |
+
+The current lab exercises device/queues, a basic camera and instancing. Drawable presentation exists but must be verified in a visible window; there is no complete render graph, HDR pipeline, asset PBR path, temporal reconstruction, or base-M1 performance proof yet.
+
+## Visual and hardware bar
+
+Validate shots in motion across exteriors, wet weather, characters, vehicles, interiors, and water/atmosphere. Look for believable surfaces and silhouette, natural skin and hair, layered paint/glass, natural interior light, and coherent reflections and atmospheric depth. Third-party art references are direction only, not game assets, screenshots or benchmark evidence.
+
+Base M1 uses PBR, HDR and temporal reconstruction, practical probe GI and screen-space/probe reflections, adaptive LOD and volumetrics, and optimized hair cards. Newer devices may enable dynamic GI, optional ray tracing and hair strands where supported and measured, without gating gameplay. Check API availability and queried GPU capabilities separately. Preserve visible 4K output, UI sharpness and gameplay across tiers; compare native and upscaled output over the same motion on physical 8 GB M1.

@@ -1,8 +1,11 @@
 # Roadmap
 
-1. **Engine lab:** Maintain reproducible builds and validate the visible Mac window and controls.
-2. **Authored content:** Load a bounded, versioned mesh and material format; build one walkable interior and its street connection.
-3. **First playable slice:** Deliver one high-quality original route with movement, a drivable vehicle, one clear objective, and replay.
-4. **Target proof:** Verify fidelity and sustained frame pacing on a base M1 at 4K output; compare native and upscaled rendering under a shared workload.
+| Gate | Outcome | Next evidence |
+| --- | --- | --- |
+| Engine lab | Maintain a reproducible native renderer and a pinned game consumer. | Clean builds, visible Mac window and controls, deterministic route and offscreen readback. |
+| Render and content foundation | Add capability checks, renderer resource/lifetime guardrails, then color-managed HDR/PBR and a bounded mesh/material path. | Same-frame image checks, motion and lighting review, repeatable GPU and allocation baselines. |
+| First authored route | One original, polished street corner, walkable interior and convincing vehicle interaction. | Continuous play, readable feedback, camera clearance, and physical M1 measurements before adding content. |
+| Production vertical slice | Grow to the chartered 0.25 km², six interiors, three missions and planned traffic/pedestrian counts only after validating the preceding route. | Stable quality and lifecycle, input and coverage checks, and sustained 4K output at 30 FPS on base M1 with 8 GB. |
+| Larger world and hardware tiers | Stream an expanded world with bounded runtime work; layer capability-based fidelity improvements. | Compare different world sizes and capability tiers with comparable play routes and budgets. |
 
-See [acceptance criteria](Documentation/development/first-game-gate.md). No public game release or date is implied.
+See the [charter](Documentation/architecture/charter.md), [runtime plan](Documentation/architecture/runtime-plan.md), [renderer roadmap](Documentation/architecture/render-roadmap.md), [repository and stack standards](Documentation/development/repository-and-stack.md), and [first-game gate](Documentation/development/first-game-gate.md). No release date or finished feature is implied by the plan.
