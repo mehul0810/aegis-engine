@@ -53,13 +53,16 @@ private final class StreetView: MTKView {
 private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     let renderer: StreetRenderer
     private let title: String
+    private let presentation: NativeStreetPresentation?
+    private var displayedStage: String?
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
 
-    init(renderer: StreetRenderer, layout: StreetLayout, title: String) {
+    init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) {
         self.renderer = renderer
         self.title = title
+        self.presentation = presentation
         simulation = StreetSimulation(layout: layout)
     }
 
@@ -70,15 +73,20 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
-        if restart { simulation = StreetSimulation(layout: simulation.layout) }
+        if restart {
+            simulation = StreetSimulation(layout: simulation.layout)
+            presentation?.reset()
+        }
         simulation.advance(elapsed: dt, controls: input)
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
         let scene = simulation.snapshot
-        let stage = scene.goalReached ? "Route complete • R to replay" :
-            (scene.driving ? "Drive to the green road markers" : "Walk to the car and press E")
-        let title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
-        if view.window?.title != title { view.window?.title = title }
+        let stage = presentation?.update(scene) ?? (scene.goalReached ? "Route complete • R to replay" :
+            (scene.driving ? "Drive to the green road markers" : "Walk to the car and press E"))
+        if stage != displayedStage {
+            view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
+            displayedStage = stage
+        }
         guard view.drawableSize.height > 0, submissionSlots.wait(timeout: .now()) == .success else { return }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let command = renderer.queue.makeCommandBuffer(),
@@ -98,13 +106,15 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 private final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let layout: StreetLayout
     private let title: String
+    private let presentation: NativeStreetPresentation?
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
 
-    init(layout: StreetLayout, title: String) {
+    init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) {
         self.layout = layout
         self.title = title
+        self.presentation = presentation
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -115,7 +125,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = 30
-            let coordinator = Driver(renderer: renderer, layout: layout, title: title)
+            let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
@@ -141,13 +151,26 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
+/// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
+@MainActor
+public struct NativeStreetPresentation {
+    let update: @MainActor (SceneSnapshot) -> String
+    let reset: @MainActor () -> Void
+
+    public init(update: @escaping @MainActor (SceneSnapshot) -> String,
+                reset: @escaping @MainActor () -> Void) {
+        self.update = update
+        self.reset = reset
+    }
+}
+
 /// Native AppKit host for the current street lab. Call on the main thread; this owns the app loop.
 /// This is the first consumer seam, not a stable or general-purpose engine SDK.
 @MainActor
 public enum NativeStreetApp {
-    public static func run(layout: StreetLayout, title: String) {
+    public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil) {
         let app = NSApplication.shared
-        let delegate = Application(layout: layout, title: title)
+        let delegate = Application(layout: layout, title: title, presentation: presentation)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
