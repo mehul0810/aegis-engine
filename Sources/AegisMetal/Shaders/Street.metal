@@ -1,0 +1,43 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex { float4 point; float4 normal; };
+struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
+struct Camera { float4x4 viewProjection; float4 eye; };
+struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; };
+
+vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                            const device Vertex *mesh [[buffer(0)]],
+                            const device Instance *instances [[buffer(1)]],
+                            constant Camera &camera [[buffer(2)]]) {
+    const Vertex meshVertex = mesh[vid];
+    const Instance prop = instances[iid];
+    float3 local = meshVertex.point.xyz * prop.scaleMaterial.xyz;
+    float sn = sin(prop.originHeading.w);
+    float cs = cos(prop.originHeading.w);
+    float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
+    float3 n = meshVertex.normal.xyz;
+    Varying out;
+    out.position = camera.viewProjection * float4(world, 1.0);
+    out.world = world;
+    out.normal = float3(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
+    out.color = prop.color;
+    out.material = prop.scaleMaterial.w;
+    return out;
+}
+
+fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
+    const float3 light = normalize(float3(-0.64, 0.74, 0.33));
+    float3 n = normalize(in.normal);
+    float diffuse = max(0.0, dot(n, light));
+    float noise = fract(sin(dot(floor(in.world.xz * 120.0), float2(17.331, 89.137))) * 4317.15);
+    float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
+    float3 base = in.color.rgb * grain;
+    float3 v = normalize(camera.eye.xyz - in.world);
+    float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
+    float3 lit = base * (0.40 + 0.67 * diffuse) + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038);
+    if (in.material == 4.0) { lit = base * 0.85 + float3(0.03,0.065,0.10) * pow(1.0 - abs(dot(n,v)), 2.0); }
+    if (in.material == 5.0) { lit = base; }
+    float fog = smoothstep(28.0, 122.0, distance(in.world, camera.eye.xyz));
+    return float4(mix(lit, float3(0.53, 0.65, 0.68), fog), 1.0);
+}

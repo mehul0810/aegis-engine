@@ -1,0 +1,210 @@
+import AegisCore
+import Foundation
+import Metal
+import simd
+
+public enum RenderError: Error, LocalizedError {
+    case unavailable, resources, badCommand(String)
+    public var errorDescription: String? {
+        switch self {
+        case .unavailable: "Metal is unavailable on this Mac."
+        case .resources: "Could not allocate Metal resources or load the bundled shader."
+        case let .badCommand(reason): "Metal command failed: \(reason)"
+        }
+    }
+}
+
+private struct Vertex {
+    let point: SIMD4<Float>
+    let normal: SIMD4<Float>
+}
+
+private struct Instance {
+    var originHeading: SIMD4<Float>
+    var scaleMaterial: SIMD4<Float>
+    var color: SIMD4<Float>
+
+    init(_ pos: SIMD3<Float>, _ scale: SIMD3<Float>, _ rgb: SIMD3<Float>,
+         material: Float = 0, heading: Float = 0) {
+        originHeading = SIMD4(pos, heading)
+        scaleMaterial = SIMD4(scale, material)
+        color = SIMD4(rgb, 1)
+    }
+}
+
+private struct Camera {
+    let viewProjection: simd_float4x4
+    let eye: SIMD4<Float>
+}
+
+/// Owns immutable GPU resources. Use one instance from a single render thread.
+public final class StreetRenderer {
+    public let device: any MTLDevice
+    public let queue: any MTLCommandQueue
+    public static let depthFormat: MTLPixelFormat = .depth32Float
+    public static let sky = MTLClearColor(red: 0.53, green: 0.65, blue: 0.68, alpha: 1)
+    private let pipeline: any MTLRenderPipelineState
+    private let depthState: any MTLDepthStencilState
+    private let mesh: any MTLBuffer
+    private let street: any MTLBuffer
+    private let instanceCount: Int
+
+    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat) throws {
+        guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
+        self.device = device
+        queue = q
+        guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Shaders")
+        else { throw RenderError.resources }
+        let source = try String(contentsOf: url, encoding: .utf8)
+        let library = try device.makeLibrary(source: source, options: nil)
+        let d = MTLRenderPipelineDescriptor()
+        d.label = "Street / forward opaque"
+        d.vertexFunction = library.makeFunction(name: "street_vertex")
+        d.fragmentFunction = library.makeFunction(name: "street_fragment")
+        d.colorAttachments[0].pixelFormat = color
+        d.depthAttachmentPixelFormat = Self.depthFormat
+        pipeline = try device.makeRenderPipelineState(descriptor: d)
+        let depth = MTLDepthStencilDescriptor()
+        depth.depthCompareFunction = .less
+        depth.isDepthWriteEnabled = true
+        let geometry = Self.box()
+        let props = Self.buildStreet()
+        guard let state = device.makeDepthStencilState(descriptor: depth),
+              let meshBuffer = device.makeBuffer(bytes: geometry, length: geometry.count * MemoryLayout<Vertex>.stride),
+              let streetBuffer = device.makeBuffer(bytes: props, length: props.count * MemoryLayout<Instance>.stride)
+        else { throw RenderError.resources }
+        depthState = state
+        mesh = meshBuffer
+        street = streetBuffer
+        instanceCount = props.count
+    }
+
+    @discardableResult
+    public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+                       command: any MTLCommandBuffer) -> Bool {
+        guard aspect.isFinite && aspect > 0, let view = command.makeRenderCommandEncoder(descriptor: pass)
+        else { return false }
+        view.label = "Street rendering"
+        let pose = scene.controlledPose
+        let forward = pose.forward
+        let distance: Float = scene.driving ? 7.0 : 4.7
+        let eye = SIMD3(pose.position.x - forward.x*distance, scene.driving ? 3.7 : 2.75,
+                        pose.position.y - forward.y*distance)
+        let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
+                           pose.position.y + forward.y*6)
+        var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
+                            eye: SIMD4(eye, 1))
+        view.setRenderPipelineState(pipeline)
+        view.setDepthStencilState(depthState)
+        view.setVertexBuffer(mesh, offset: 0, index: 0)
+        view.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
+        view.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
+        view.setVertexBuffer(street, offset: 0, index: 1)
+        view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+        let moving = Self.actors(scene)
+        moving.withUnsafeBytes {
+            if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
+        }
+        view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
+        view.endEncoding()
+        return true
+    }
+
+    private static func projection(_ aspect: Float) -> simd_float4x4 {
+        let near: Float = 0.08, far: Float = 140
+        let y = 1 / tan(Float.pi / 6)
+        let r = far / (near - far)
+        return simd_float4x4(columns: ([y/aspect,0,0,0], [0,y,0,0], [0,0,r,-1], [0,0,near*r,0]))
+    }
+
+    private static func lookAt(_ eye: SIMD3<Float>, _ target: SIMD3<Float>) -> simd_float4x4 {
+        let z = simd_normalize(eye - target)
+        let x = simd_normalize(simd_cross([0,1,0], z))
+        let y = simd_cross(z, x)
+        return simd_float4x4(columns: ([x.x,y.x,z.x,0],[x.y,y.y,z.y,0],[x.z,y.z,z.z,0],
+                                       [-simd_dot(x,eye),-simd_dot(y,eye),-simd_dot(z,eye),1]))
+    }
+
+    private static func box() -> [Vertex] {
+        let p: [SIMD3<Float>] = [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],
+                                 [-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]]
+        let faces: [([Int], SIMD3<Float>)] = [
+            ([0,1,2,3],[0,0,-1]),([5,4,7,6],[0,0,1]),([4,0,3,7],[-1,0,0]),
+            ([1,5,6,2],[1,0,0]),([3,2,6,7],[0,1,0]),([4,5,1,0],[0,-1,0])
+        ]
+        return faces.flatMap { q, n in
+            [q[0],q[1],q[2],q[0],q[2],q[3]].map { Vertex(point: SIMD4(p[$0],1), normal: SIMD4(n,0)) }
+        }
+    }
+
+    private static func buildStreet() -> [Instance] {
+        var result: [Instance] = [
+            Instance([0,-0.14,-14],[50,0.26,60],[0.25,0.24,0.21]),
+            Instance([0,0,-14],[15.8,0.07,60],[0.095,0.10,0.11]),
+            Instance([-8.5,0.17,-14],[1.9,0.35,60],[0.46,0.41,0.34]),
+            Instance([8.5,0.17,-14],[1.9,0.35,60],[0.46,0.41,0.34])
+        ]
+        for z in stride(from: -40, through: 14, by: 4) {
+            result.append(Instance([0,0.041,Float(z)],[0.11,0.01,2.1],[0.65,0.55,0.22],material: 5))
+        }
+        for x in stride(from: -6, through: 6, by: 2) {
+            result.append(Instance([Float(x),0.043,-32],[0.65,0.01,2.0],[0.29,0.66,0.54],material: 5))
+        }
+        let palette: [SIMD3<Float>] = [[0.47,0.34,0.28],[0.46,0.45,0.40],[0.33,0.35,0.33]]
+        for (i, bounds) in StreetScene.buildings.enumerated() {
+            let center = (bounds.lower+bounds.upper)*0.5
+            let d = bounds.upper-bounds.lower
+            let h: Float = 9+Float(i%3)*2.5
+            let sign: Float = center.x < 0 ? -1 : 1
+            let wallX = sign < 0 ? bounds.upper.x : bounds.lower.x
+            result.append(Instance([center.x,h*0.5,center.y],[d.x,h,d.y],palette[i%palette.count]))
+            for level in 0..<3 {
+                let y = 2.4 + Float(level)*2.7
+                result.append(Instance([wallX-sign*0.05,y-0.9,center.y],[0.20,0.25,d.y],[0.26,0.23,0.18]))
+                for col in 0..<5 {
+                    let z = center.y + (Float(col)-2)*d.y/6
+                    result.append(Instance([wallX-sign*0.11,y,z],[0.12,1.15,1.36],[0.075,0.15,0.18],material: 4))
+                }
+            }
+            result.append(Instance([wallX-sign*0.11,1.15,center.y],[0.22,1.9,1.7],[0.12,0.10,0.09]))
+        }
+        for z in [-35,-19,-3,12] {
+            for sign: Float in [-1,1] {
+                result.append(Instance([sign*8.2,2,Float(z)],[0.11,4.0,0.11],[0.13,0.14,0.15]))
+                result.append(Instance([sign*7.93,4,Float(z)],[0.64,0.11,0.2],[0.72,0.58,0.36],material: 5))
+            }
+        }
+        return result
+    }
+
+    private static func actors(_ s: SceneSnapshot) -> [Instance] {
+        var a: [Instance] = []
+        func add(_ local: SIMD3<Float>, _ size: SIMD3<Float>, _ c: SIMD3<Float>, _ material: Float = 0) {
+            let p = s.car
+            let sn = sin(-p.heading), cs = cos(-p.heading)
+            let world = SIMD3(p.position.x+cs*local.x-sn*local.z,local.y,p.position.y+sn*local.x+cs*local.z)
+            a.append(Instance(world, size, c, material: material, heading: -p.heading))
+        }
+        add([0,0.58,0],[1.81,0.58,4.27],[0.125,0.21,0.24],3)
+        add([0,1.05,0.28],[1.57,0.53,2.16],[0.062,0.11,0.14],4)
+        add([0,1.34,0.30],[1.56,0.08,1.72],[0.125,0.21,0.24],3)
+        for x: Float in [-0.84,0.84] {
+            for z: Float in [-1.37,1.38] {
+                add([x,0.31,z],[0.27,0.63,0.63],[0.054,0.056,0.057])
+            }
+        }
+        for x: Float in [-0.65,0.65] {
+            add([x,0.64,-2.14],[0.37,0.15,0.05],[0.91,0.82,0.55],5)
+            add([x,0.64,2.14],[0.37,0.15,0.05],[0.54,0.08,0.05],5)
+        }
+        if !s.driving {
+            let p = s.player.position
+            a.append(Instance([p.x,1.13,p.y],[0.55,0.76,0.34],[0.37,0.29,0.20],heading: -s.player.heading))
+            a.append(Instance([p.x,1.67,p.y],[0.24,0.29,0.24],[0.54,0.37,0.29]))
+            for x: Float in [-0.15,0.15] {
+                a.append(Instance([p.x+x,0.41,p.y],[0.22,0.82,0.23],[0.16,0.20,0.22]))
+            }
+        }
+        return a
+    }
+}

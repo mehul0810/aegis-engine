@@ -1,0 +1,24 @@
+# AEGIS Engine
+**Aculect Engine for Graphics and Interactive Simulation** (working name)
+
+A native macOS game-engine project for Apple Silicon, built around an original, separate open-world game. This first checkpoint is an **engineering lab**, not the production-quality vertical slice or a downloadable game release.
+
+## Run locally
+
+Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
+
+    swift test
+    swift run -c release aegis-demo
+    swift run -c release aegis-benchmark 3840 2160 240
+
+The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing.
+
+The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past the 30 fps budget. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal, or base-M1 guarantee. See [the verification plan](docs/first-game-gate.md).
+
+## Code boundaries
+
+- **AegisCore**: platform-independent game state and input types (no rendering or window APIs), fixed-step update, basic collisions, frame statistics.
+- **AegisMetal**: GPU resources, basic instanced rendering and camera transformation; runtime compiles only the bundled project shader.
+- **AegisDemo / AegisBenchmark**: separate native interactive and repeatable offscreen clients. No publisher, account, network service, or third-party dependency.
+
+Gameplay, authored content, and mission rules should move out of the lab domain as the original game's target takes shape. Do not grow the example scene into engine APIs accidentally.
