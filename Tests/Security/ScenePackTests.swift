@@ -38,6 +38,23 @@ final class ScenePackTests: XCTestCase {
         }
     }
 
+    func testVersionTwoInteriorsRejectInvalidOrObstructedDoors() throws {
+        let room: [String: Any] = ["building": 0, "doorCenter": -30, "doorWidth": 2]
+        XCTAssertEqual(try StreetPack.decode(pack(["version": 2, "interiors": [room]])).interiors.count, 1)
+        let invalid: [[String: Any]] = [
+            ["interiors": [room]],
+            ["version": 2, "interiors": [room, room]],
+            ["version": 2, "interiors": [["building": 1, "doorCenter": -30, "doorWidth": 2]]],
+            ["version": 2, "interiors": [["building": 0, "doorCenter": -37, "doorWidth": 2]]],
+            ["version": 2, "interiors": [room], "buildings": [[[-23, -37], [-10, -22]], [[-9.9, -31], [-8.75, -29]]]],
+        ]
+        for fixture in invalid {
+            XCTAssertThrowsError(try StreetPack.decode(pack(fixture))) {
+                XCTAssertEqual($0 as? ScenePackError, .invalidGeometry)
+            }
+        }
+    }
+
     private func pack(_ changes: [String: Any]) throws -> Data {
         let base: [String: Any] = ["version": 1, "bounds": [[-25, -44], [25, 16]],
                                    "buildings": [[[-23, -37], [-9, -22]]],

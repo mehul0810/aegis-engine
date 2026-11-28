@@ -10,6 +10,7 @@ public enum ScenePackError: Error, Equatable {
 public enum StreetPack {
     public static let maximumBytes = 32 * 1024
     private static let maximumBuildings = 64
+    private static let maximumInteriors = 8
 
     public static func bundledLab() throws -> StreetLayout {
         guard let url = Bundle.module.url(forResource: "street-v1", withExtension: "json", subdirectory: "Scenes")
@@ -30,7 +31,7 @@ public enum StreetPack {
         let pack: Pack
         do { pack = try JSONDecoder().decode(Pack.self, from: data) }
         catch { throw ScenePackError.malformed }
-        guard pack.version == 1 else { throw ScenePackError.unsupportedVersion(pack.version) }
+        guard pack.version == 1 || pack.version == 2 else { throw ScenePackError.unsupportedVersion(pack.version) }
         guard pack.buildings.count <= maximumBuildings else { throw ScenePackError.invalidGeometry }
         let footprint = try box(pack.bounds)
         let dimensions = footprint.upper - footprint.lower
@@ -43,6 +44,23 @@ public enum StreetPack {
             footprint.contains($0.lower) && footprint.contains($0.upper)
                 && ($0.upper.x <= -8.75 || $0.lower.x >= 8.75)
         }) else { throw ScenePackError.invalidGeometry }
+        let rawInteriors = pack.interiors ?? []
+        guard rawInteriors.count <= maximumInteriors, pack.version == 2 || rawInteriors.isEmpty
+        else { throw ScenePackError.invalidGeometry }
+        var interiors: [Int: StreetInterior] = [:]
+        for item in rawInteriors {
+            guard buildings.indices.contains(item.building), interiors[item.building] == nil,
+                  let room = StreetInterior(bounds: buildings[item.building],
+                                            doorCenter: item.doorCenter, doorWidth: item.doorWidth)
+            else { throw ScenePackError.invalidGeometry }
+            let corridor = room.facingNegativeX
+                ? Bounds([8.75, room.doorway.lower.y], room.doorway.upper)
+                : Bounds(room.doorway.lower, [-8.75, room.doorway.upper.y])
+            guard !buildings.enumerated().contains(where: { index, b in
+                index != item.building && (overlaps(b, room.bounds) || overlaps(b, corridor))
+            }) else { throw ScenePackError.invalidGeometry }
+            interiors[item.building] = room
+        }
         let player = try point(pack.player)
         let car = try point(pack.car)
         let goal = try point(pack.goal)
@@ -54,7 +72,18 @@ public enum StreetPack {
             else { throw ScenePackError.invalidGeometry }
         }
         return StreetLayout(footprint: footprint, buildings: buildings, playerStart: player,
-                            carStart: car, goal: goal)
+                            carStart: car, goal: goal, interiors: interiors)
+    }
+
+    private static func overlaps(_ a: Bounds, _ b: Bounds) -> Bool {
+        a.lower.x <= b.upper.x && b.lower.x <= a.upper.x
+            && a.lower.y <= b.upper.y && b.lower.y <= a.upper.y
+    }
+
+    private struct Room: Decodable {
+        let building: Int
+        let doorCenter: Float
+        let doorWidth: Float
     }
 
     private struct Pack: Decodable {
@@ -64,6 +93,7 @@ public enum StreetPack {
         let player: [Float]
         let car: [Float]
         let goal: [Float]
+        let interiors: [Room]?
     }
 
     private static func point(_ raw: [Float]) throws -> SIMD2<Float> {

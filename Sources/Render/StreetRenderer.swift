@@ -48,7 +48,8 @@ public final class StreetRenderer {
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
-    private let cameraBlockers: [Bounds]
+    private let roadCameraBlockers: [Bounds]
+    private let footCameraBlockers: [Bounds]
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
@@ -78,7 +79,8 @@ public final class StreetRenderer {
         mesh = meshBuffer
         street = streetBuffer
         instanceCount = props.count
-        cameraBlockers = layout.buildings
+        roadCameraBlockers = layout.buildings
+        footCameraBlockers = layout.pedestrianObstacles
     }
 
     @discardableResult
@@ -92,7 +94,7 @@ public final class StreetRenderer {
         let distance: Float = scene.driving ? 7.0 : 4.7
         let unobstructedEye = pose.position - forward * distance
         let arm = FollowCamera.clearDistance(from: pose.position, toward: unobstructedEye,
-                                             blockers: cameraBlockers)
+                                             blockers: scene.driving ? roadCameraBlockers : footCameraBlockers)
         let eyePosition = pose.position - forward * arm
         let eye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
         let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
@@ -158,7 +160,19 @@ public final class StreetRenderer {
             result.append(Instance([layout.goal.x + Float(x),0.043,layout.goal.y],[0.65,0.01,2.0],[0.29,0.66,0.54],material: 5))
         }
         let palette: [SIMD3<Float>] = [[0.47,0.34,0.28],[0.46,0.45,0.40],[0.33,0.35,0.33]]
+        func roomPart(_ bounds: Bounds, above bottom: Float, to top: Float, color: SIMD3<Float>) {
+            let c = (bounds.lower + bounds.upper) * 0.5
+            let d = bounds.upper - bounds.lower
+            result.append(Instance([c.x,(top+bottom)*0.5,c.y],[d.x,top-bottom,d.y],color))
+        }
         for (i, bounds) in layout.buildings.enumerated() {
+            if let room = layout.interiors[i] {
+                for wall in room.walls { roomPart(wall, above: 0, to: 3.4, color: [0.44,0.36,0.27]) }
+                roomPart(room.doorway, above: 2.85, to: 3.4, color: [0.44,0.36,0.27])
+                roomPart(bounds, above: 3.4, to: 3.57, color: [0.26,0.24,0.21])
+                roomPart(bounds, above: -0.03, to: 0.025, color: [0.30,0.24,0.19])
+                continue
+            }
             let center = (bounds.lower+bounds.upper)*0.5
             let d = bounds.upper-bounds.lower
             let h: Float = 9+Float(i%3)*2.5

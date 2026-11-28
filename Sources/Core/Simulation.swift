@@ -58,14 +58,21 @@ public struct Bounds: Equatable, Sendable {
 public struct StreetLayout: Equatable, Sendable {
     public let footprint: Bounds
     public let buildings: [Bounds]
+    public let interiors: [Int: StreetInterior]
+    public let pedestrianObstacles: [Bounds]
     public let playerStart: SIMD2<Float>
     public let carStart: SIMD2<Float>
     public let goal: SIMD2<Float>
 
     public init(footprint: Bounds, buildings: [Bounds], playerStart: SIMD2<Float>,
-                carStart: SIMD2<Float>, goal: SIMD2<Float>) {
+                carStart: SIMD2<Float>, goal: SIMD2<Float>, interiors: [Int: StreetInterior] = [:]) {
         self.footprint = footprint
         self.buildings = buildings
+        let rooms = interiors.filter { buildings.indices.contains($0.key) && buildings[$0.key] == $0.value.bounds }
+        self.interiors = rooms
+        pedestrianObstacles = buildings.enumerated().flatMap { index, building in
+            rooms[index]?.walls ?? [building]
+        }
         self.playerStart = playerStart
         self.carStart = carStart
         self.goal = goal
@@ -164,7 +171,7 @@ public struct StreetSimulation: Sendable {
 
     private func isWalkable(_ p: SIMD2<Float>, radius: Float) -> Bool {
         layout.footprint.contains(p, margin: -radius)
-            && !layout.buildings.contains { $0.contains(p, margin: radius) }
+            && !(snapshot.driving ? layout.buildings : layout.pedestrianObstacles).contains { $0.contains(p, margin: radius) }
     }
 
     private func move(_ start: SIMD2<Float>, towards goal: SIMD2<Float>, radius: Float) -> SIMD2<Float> {
