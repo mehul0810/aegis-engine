@@ -34,7 +34,7 @@ public struct SceneSnapshot: Equatable, Sendable {
     public var controlledPose: Pose { driving ? car : player }
 }
 
-public struct Bounds: Sendable {
+public struct Bounds: Equatable, Sendable {
     public let lower: SIMD2<Float>
     public let upper: SIMD2<Float>
 
@@ -55,14 +55,29 @@ public struct Bounds: Sendable {
     }
 }
 
-public enum StreetScene {
-    public static let footprint = Bounds([-25, -44], [25, 16])
-    public static let goal = SIMD2<Float>(1, -32)
-    public static let buildings: [Bounds] = [
-        Bounds([-23, -37], [-9, -22]), Bounds([-22, -17], [-9, -5]),
-        Bounds([-23, 1], [-10, 12]), Bounds([9, -40], [23, -26]),
-        Bounds([9, -20], [22, -7]), Bounds([10, 0], [23, 12])
-    ]
+public struct StreetLayout: Equatable, Sendable {
+    public let footprint: Bounds
+    public let buildings: [Bounds]
+    public let playerStart: SIMD2<Float>
+    public let carStart: SIMD2<Float>
+    public let goal: SIMD2<Float>
+
+    public init(footprint: Bounds, buildings: [Bounds], playerStart: SIMD2<Float>,
+                carStart: SIMD2<Float>, goal: SIMD2<Float>) {
+        self.footprint = footprint
+        self.buildings = buildings
+        self.playerStart = playerStart
+        self.carStart = carStart
+        self.goal = goal
+    }
+
+    public static let testStreet = StreetLayout(
+        footprint: Bounds([-25, -44], [25, 16]),
+        buildings: [Bounds([-23, -37], [-9, -22]), Bounds([-22, -17], [-9, -5]),
+                    Bounds([-23, 1], [-10, 12]), Bounds([9, -40], [23, -26]),
+                    Bounds([9, -20], [22, -7]), Bounds([10, 0], [23, 12])],
+        playerStart: [1, 7], carStart: [1, 2], goal: [1, -32]
+    )
 }
 
 public struct StreetSimulation: Sendable {
@@ -71,10 +86,12 @@ public struct StreetSimulation: Sendable {
     private var remainder: Double = 0
     private var interactWasDown = false
     private var pendingInteract = false
+    public let layout: StreetLayout
     public private(set) var snapshot: SceneSnapshot
 
-    public init() {
-        snapshot = SceneSnapshot(player: Pose(position: [1, 7]), car: Pose(position: [1, 2]),
+    public init(layout: StreetLayout = .testStreet) {
+        self.layout = layout
+        snapshot = SceneSnapshot(player: Pose(position: layout.playerStart), car: Pose(position: layout.carStart),
                                  driving: false, speed: 0, goalReached: false)
     }
 
@@ -102,7 +119,7 @@ public struct StreetSimulation: Sendable {
                 let forward = snapshot.car.forward
                 let side = SIMD2<Float>(-forward.y, forward.x)
                 let exits = [snapshot.car.position + side * 1.9, snapshot.car.position - side * 1.9]
-                if let exit = exits.first(where: { Self.isWalkable($0, radius: 0.35) }) {
+                if let exit = exits.first(where: { isWalkable($0, radius: 0.35) }) {
                     snapshot.player = Pose(position: exit, heading: snapshot.car.heading)
                     snapshot.driving = false
                     snapshot.speed = 0
@@ -120,14 +137,14 @@ public struct StreetSimulation: Sendable {
                 snapshot.car.heading = Self.angle(snapshot.car.heading + steer * dt * 1.65 * (snapshot.speed < 0 ? -1 : 1))
             }
             let proposed = snapshot.car.position + snapshot.car.forward * snapshot.speed * dt
-            let moved = Self.move(snapshot.car.position, towards: proposed, radius: 2.35)
+            let moved = move(snapshot.car.position, towards: proposed, radius: 2.35)
             if simd_distance(moved, proposed) > 0.001 { snapshot.speed *= 0.4 }
             snapshot.car.position = moved
-            if simd_distance(moved, StreetScene.goal) < 3 { snapshot.goalReached = true }
+            if simd_distance(moved, layout.goal) < 3 { snapshot.goalReached = true }
         } else {
             snapshot.player.heading = Self.angle(snapshot.player.heading + steer * dt * 2.1)
             let proposed = snapshot.player.position + snapshot.player.forward * throttle * 3.3 * dt
-            let moved = Self.move(snapshot.player.position, towards: proposed, radius: 0.35)
+            let moved = move(snapshot.player.position, towards: proposed, radius: 0.35)
             let offset = moved - snapshot.car.position
             let forward = snapshot.car.forward
             let side = SIMD2<Float>(-forward.y, forward.x)
@@ -145,13 +162,13 @@ public struct StreetSimulation: Sendable {
         value.remainder(dividingBy: .pi * 2)
     }
 
-    private static func isWalkable(_ p: SIMD2<Float>, radius: Float) -> Bool {
-        StreetScene.footprint.contains(p, margin: -radius)
-            && !StreetScene.buildings.contains { $0.contains(p, margin: radius) }
+    private func isWalkable(_ p: SIMD2<Float>, radius: Float) -> Bool {
+        layout.footprint.contains(p, margin: -radius)
+            && !layout.buildings.contains { $0.contains(p, margin: radius) }
     }
 
-    private static func move(_ start: SIMD2<Float>, towards goal: SIMD2<Float>, radius: Float) -> SIMD2<Float> {
-        let bounded = StreetScene.footprint.clamp(goal, margin: radius)
+    private func move(_ start: SIMD2<Float>, towards goal: SIMD2<Float>, radius: Float) -> SIMD2<Float> {
+        let bounded = layout.footprint.clamp(goal, margin: radius)
         var result = start
         let x = SIMD2<Float>(bounded.x, result.y)
         if isWalkable(x, radius: radius) { result.x = x.x }

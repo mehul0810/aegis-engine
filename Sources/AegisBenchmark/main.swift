@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 import Foundation
@@ -26,7 +27,8 @@ func run() throws {
     let h = try integer(1, default: 720, range: 200...2160)
     let frames = try integer(2, default: 240, range: 20...1200)
     let fmt = MTLPixelFormat.bgra8Unorm_srgb
-    let renderer = try StreetRenderer(color: fmt)
+    let layout = try StreetPack.bundledLab()
+    let renderer = try StreetRenderer(color: fmt, layout: layout)
     let factory = renderer.device
     let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
     colorDesc.usage = .renderTarget
@@ -77,7 +79,7 @@ func run() throws {
     }
 
     let repeatableRoute: [SceneSnapshot] = {
-        var s = StreetSimulation()
+        var s = StreetSimulation(layout: layout)
         return (0..<240).map { tick in
             let control = Controls(throttle: tick < 205 ? 1 : 0, interact: tick == 24)
             s.advance(elapsed: 1.0 / 30.0, controls: control)

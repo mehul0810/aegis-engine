@@ -49,7 +49,7 @@ public final class StreetRenderer {
     private let street: any MTLBuffer
     private let instanceCount: Int
 
-    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat) throws {
+    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         queue = q
@@ -68,7 +68,7 @@ public final class StreetRenderer {
         depth.depthCompareFunction = .less
         depth.isDepthWriteEnabled = true
         let geometry = Self.box()
-        let props = Self.buildStreet()
+        let props = Self.buildStreet(layout)
         guard let state = device.makeDepthStencilState(descriptor: depth),
               let meshBuffer = device.makeBuffer(bytes: geometry, length: geometry.count * MemoryLayout<Vertex>.stride),
               let streetBuffer = device.makeBuffer(bytes: props, length: props.count * MemoryLayout<Instance>.stride)
@@ -137,21 +137,23 @@ public final class StreetRenderer {
         }
     }
 
-    private static func buildStreet() -> [Instance] {
+    private static func buildStreet(_ layout: StreetLayout) -> [Instance] {
+        let center = (layout.footprint.lower + layout.footprint.upper) * 0.5
+        let extent = layout.footprint.upper - layout.footprint.lower
         var result: [Instance] = [
-            Instance([0,-0.14,-14],[50,0.26,60],[0.25,0.24,0.21]),
-            Instance([0,0,-14],[15.8,0.07,60],[0.095,0.10,0.11]),
-            Instance([-8.5,0.17,-14],[1.9,0.35,60],[0.46,0.41,0.34]),
-            Instance([8.5,0.17,-14],[1.9,0.35,60],[0.46,0.41,0.34])
+            Instance([center.x,-0.14,center.y],[extent.x,0.26,extent.y],[0.25,0.24,0.21]),
+            Instance([0,0,center.y],[15.8,0.07,extent.y],[0.095,0.10,0.11]),
+            Instance([-8.5,0.17,center.y],[1.9,0.35,extent.y],[0.46,0.41,0.34]),
+            Instance([8.5,0.17,center.y],[1.9,0.35,extent.y],[0.46,0.41,0.34])
         ]
-        for z in stride(from: -40, through: 14, by: 4) {
+        for z in stride(from: Int(ceil(layout.footprint.lower.y))+4, through: Int(floor(layout.footprint.upper.y))-2, by: 4) {
             result.append(Instance([0,0.041,Float(z)],[0.11,0.01,2.1],[0.65,0.55,0.22],material: 5))
         }
         for x in stride(from: -6, through: 6, by: 2) {
-            result.append(Instance([Float(x),0.043,-32],[0.65,0.01,2.0],[0.29,0.66,0.54],material: 5))
+            result.append(Instance([layout.goal.x + Float(x),0.043,layout.goal.y],[0.65,0.01,2.0],[0.29,0.66,0.54],material: 5))
         }
         let palette: [SIMD3<Float>] = [[0.47,0.34,0.28],[0.46,0.45,0.40],[0.33,0.35,0.33]]
-        for (i, bounds) in StreetScene.buildings.enumerated() {
+        for (i, bounds) in layout.buildings.enumerated() {
             let center = (bounds.lower+bounds.upper)*0.5
             let d = bounds.upper-bounds.lower
             let h: Float = 9+Float(i%3)*2.5

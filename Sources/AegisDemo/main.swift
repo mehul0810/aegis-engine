@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 import AppKit
@@ -52,11 +53,14 @@ final class StreetView: MTKView {
 @MainActor
 final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     let renderer: StreetRenderer
-    var simulation = StreetSimulation()
+    var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
 
-    init(renderer: StreetRenderer) { self.renderer = renderer }
+    init(renderer: StreetRenderer, layout: StreetLayout) {
+        self.renderer = renderer
+        simulation = StreetSimulation(layout: layout)
+    }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     func draw(in view: MTKView) {
@@ -65,7 +69,7 @@ final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
-        if restart { simulation = StreetSimulation() }
+        if restart { simulation = StreetSimulation(layout: simulation.layout) }
         simulation.advance(elapsed: dt, controls: input)
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
@@ -97,13 +101,14 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb)
+            let layout = try StreetPack.bundledLab()
+            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = 30
-            let coordinator = Driver(renderer: renderer)
+            let coordinator = Driver(renderer: renderer, layout: layout)
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)

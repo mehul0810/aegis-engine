@@ -18,6 +18,7 @@ The headless benchmark exercises the same simulation and render path, checks tha
 ## Code boundaries
 
 - **AegisCore**: platform-independent game state and input types (no rendering or window APIs), fixed-step update, basic collisions, frame statistics.
+- **AegisAssets**: versioned data-only street layout, with byte/count, coordinate, collision and spawn validation. This is not yet a mesh or material importer.
 - **AegisMetal**: GPU resources, basic instanced rendering and camera transformation; runtime compiles only the bundled project shader.
 - **AegisDemo / AegisBenchmark**: separate native interactive and repeatable offscreen clients. No publisher, account, network service, or third-party dependency.
 
