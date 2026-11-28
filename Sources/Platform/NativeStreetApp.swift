@@ -55,6 +55,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
+    var inspectDrawable: ((CAMetalDrawable) -> Void)?
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
@@ -97,6 +98,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         }
         let slots = submissionSlots
         command.addCompletedHandler { _ in slots.signal() }
+        inspectDrawable?(drawable)
         command.present(drawable)
         command.commit()
     }
@@ -112,9 +114,11 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
+    private let probe: WindowProbe?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
-         pointLight: ScenePointLight?) {
+         pointLight: ScenePointLight?, probe: WindowProbe? = nil) {
+        self.probe = probe
         self.layout = layout
         self.decoration = decoration
         self.pointLight = pointLight
@@ -142,10 +146,19 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             view = scene
             window = w
             driver = coordinator
-            w.makeKeyAndOrderFront(nil)
-            w.makeFirstResponder(scene)
-            NSApp.activate(ignoringOtherApps: true)
+            if let probe {
+                coordinator.inspectDrawable = { [weak probe] drawable in probe?.observe(drawable) }
+                w.orderBack(nil)
+            } else {
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(scene)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         } catch {
+            if let probe {
+                probe.finish(.failure(error))
+                return
+            }
             let alert = NSAlert(error: error)
             alert.runModal()
             NSApp.terminate(nil)
@@ -153,6 +166,12 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
+    func closeProbeWindow() {
+        driver?.inspectDrawable = nil
+        view?.isPaused = true
+        window?.orderOut(nil)
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
@@ -181,5 +200,62 @@ public enum NativeStreetApp {
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+
+public enum NativeStreetWindowProbeError: Error {
+    case presentationTimedOut
+}
+
+@MainActor
+private final class WindowProbe {
+    private(set) var result: Result<Int, any Error>?
+    private var presented = 0
+    private let required = 3
+
+    func observe(_ drawable: CAMetalDrawable) {
+        drawable.addPresentedHandler { [weak self] presentedDrawable in
+            let timestamp = presentedDrawable.presentedTime
+            Task { @MainActor [weak self] in
+                guard let self, timestamp > 0, self.result == nil else { return }
+                self.presented += 1
+                if self.presented == self.required { self.finish(.success(self.presented)) }
+            }
+        }
+    }
+
+    func finish(_ result: Result<Int, any Error>) {
+        guard self.result == nil else { return }
+        self.result = result
+        NSApp.stop(nil)
+        // Wake the AppKit event loop even when its window never receives input.
+        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                          timestamp: 0, windowNumber: 0, context: nil,
+                                          subtype: 0, data1: 0, data2: 0) {
+            NSApp.postEvent(event, atStart: true)
+        }
+    }
+}
+
+extension NativeStreetApp {
+    /// Diagnostic entry point for a standalone CLI. Verifies presentation by the window server
+    /// without taking keyboard focus. It does not measure gameplay performance or inspect pixels.
+    public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
+                                   pointLight: ScenePointLight? = nil) throws -> Int {
+        let app = NSApplication.shared
+        let probe = WindowProbe()
+        let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
+                                   pointLight: pointLight, probe: probe)
+        app.setActivationPolicy(.accessory)
+        app.delegate = delegate
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            probe.finish(.failure(NativeStreetWindowProbeError.presentationTimedOut))
+        }
+        withExtendedLifetime(delegate) { app.run() }
+        delegate.closeProbeWindow()
+        app.delegate = nil
+        guard let result = probe.result else { throw NativeStreetWindowProbeError.presentationTimedOut }
+        return try result.get()
     }
 }
