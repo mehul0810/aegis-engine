@@ -61,7 +61,7 @@ public final class StreetRenderer {
         let d = MTLRenderPipelineDescriptor()
         d.label = "Street / forward opaque"
         d.vertexFunction = library.makeFunction(name: "street_vertex")
-        d.fragmentFunction = library.makeFunction(name: "street_fragment")
+        d.fragmentFunction = library.makeFunction(name: color == ToneMapPass.sceneFormat ? "street_fragment_hdr" : "street_fragment")
         d.colorAttachments[0].pixelFormat = color
         d.depthAttachmentPixelFormat = Self.depthFormat
         pipeline = try device.makeRenderPipelineState(descriptor: d)

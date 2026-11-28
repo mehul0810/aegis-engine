@@ -22,7 +22,7 @@ let package = Package(
                 exclude: ["Benchmarks", "Documentation", "Samples", "Tests", "Sources/Core", "Sources/Assets",
                           "Sources/Platform", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CONTRIBUTING.md", "PERFORMANCE.md", "README.md", "ROADMAP.md", "SECURITY.md", "TESTING.md"],
-                sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry")]),
+                sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing")]),
         .target(name: "AegisPlatform", dependencies: ["AegisCore", "AegisMetal"], path: "Sources/Platform"),
         .executableTarget(name: "AegisDemo", dependencies: ["AegisAssets", "AegisPlatform"],
                           path: "Samples/NativeWindow"),

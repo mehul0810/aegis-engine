@@ -8,4 +8,8 @@
 | Production vertical slice | Grow to the chartered 0.25 km², six interiors, three missions and planned traffic/pedestrian counts only after validating the preceding route. | Stable quality and lifecycle, input and coverage checks, and sustained 4K output at 30 FPS on base M1 with 8 GB. |
 | Larger world and hardware tiers | Stream an expanded world with bounded runtime work; layer capability-based fidelity improvements. | Compare different world sizes and capability tiers with comparable play routes and budgets. |
 
+## Small-map engine exit test
+
+An independent Monsoon Republic checkout must resolve its pinned engine and build without local path overrides. In its visible native window, a player must be able to roam a small authored district on foot and by car, choose a route without a scripted camera, enter and leave an authored interior, and complete and restart an objective. Verify world collision, camera, input and asset validation along that route. Publish measured frame pacing, unified memory and thermal results on the base target before calling the performance goal met. Passing the offscreen benchmark is necessary integration evidence, not this exit test.
+
 See the [charter](Documentation/architecture/charter.md), [runtime plan](Documentation/architecture/runtime-plan.md), [renderer roadmap](Documentation/architecture/render-roadmap.md), [repository and stack standards](Documentation/development/repository-and-stack.md), and [first-game gate](Documentation/development/first-game-gate.md). No release date or finished feature is implied by the plan.

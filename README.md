@@ -10,6 +10,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift test
     swift run -c release aegis-demo
     swift run -c release aegis-benchmark 3840 2160 240
+    swift run -c release aegis-benchmark 3840 2160 240 --hdr
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing.
 

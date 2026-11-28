@@ -5,10 +5,11 @@ import Foundation
 import Metal
 
 enum BenchmarkError: Error, CustomStringConvertible {
-    case invalidArguments, noGeometry, incomplete, budgetExceeded
+    case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr]"
+        case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
         case .incomplete: "The scripted walk-to-drive route did not reach its destination."
@@ -17,7 +18,9 @@ enum BenchmarkError: Error, CustomStringConvertible {
 }
 
 func run() throws {
-    let args = Array(CommandLine.arguments.dropFirst())
+    var args = Array(CommandLine.arguments.dropFirst())
+    let hdr = args.last == "--hdr"
+    if hdr { args.removeLast() }
     func integer(_ index: Int, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
         guard index < args.count else { return fallback }
         guard let n = Int(args[index]), range.contains(n) else { throw BenchmarkError.invalidArguments }
@@ -29,13 +32,14 @@ func run() throws {
     let frames = try integer(2, default: 240, range: 20...1200)
     let fmt = MTLPixelFormat.bgra8Unorm_srgb
     let layout = try StreetPack.bundledLab()
-    let renderer = try StreetRenderer(color: fmt, layout: layout)
+    let renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : fmt, layout: layout)
+    let toneMap = hdr ? try ToneMapPass(device: renderer.device) : nil
     let factory = renderer.device
     let profile = RenderDeviceProfile(device: factory)
     // Bound the lab separately from the device-wide recommendation.
-    let labBudget = 128 * 1024 * 1024
+    let labBudget = (hdr ? 192 : 128) * 1024 * 1024
     guard let plan = OffscreenFramePlan(width: w, height: h, maximumBufferBytes: profile.maximumBufferBytes,
-                                       budgetBytes: labBudget)
+                                       budgetBytes: labBudget, hdr: hdr)
     else { throw BenchmarkError.budgetExceeded }
     let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
     colorDesc.usage = .renderTarget
@@ -49,8 +53,19 @@ func run() throws {
           let depth = factory.makeTexture(descriptor: depthDesc),
           let readback = factory.makeBuffer(length: plan.readbackBytes, options: .storageModeShared)
     else { throw RenderError.resources }
+    let radiance: (any MTLTexture)?
+    if hdr {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                  width: w, height: h, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        guard let texture = factory.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
+        radiance = texture
+    } else {
+        radiance = nil
+    }
     let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = color
+    pass.colorAttachments[0].texture = radiance ?? color
     pass.colorAttachments[0].loadAction = .clear
     pass.colorAttachments[0].storeAction = .store
     pass.colorAttachments[0].clearColor = StreetRenderer.sky
@@ -59,17 +74,42 @@ func run() throws {
     pass.depthAttachment.storeAction = .dontCare
     pass.depthAttachment.clearDepth = 1
 
+    func copyColor(_ command: any MTLCommandBuffer) throws {
+        guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+        blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0,y: 0,z: 0),
+                  sourceSize: .init(width: w,height: h,depth: 1), to: readback, destinationOffset: 0,
+                  destinationBytesPerRow: stride, destinationBytesPerImage: plan.readbackBytes)
+        blit.endEncoding()
+    }
+
+    if let radiance, let toneMap {
+        guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+        let calibration = MTLRenderPassDescriptor()
+        calibration.colorAttachments[0].texture = radiance
+        calibration.colorAttachments[0].loadAction = .clear
+        calibration.colorAttachments[0].storeAction = .store
+        calibration.colorAttachments[0].clearColor = MTLClearColor(red: 2, green: 0.5, blue: 0, alpha: 1)
+        guard let clear = command.makeRenderCommandEncoder(descriptor: calibration) else { throw RenderError.resources }
+        clear.endEncoding()
+        guard toneMap.encode(source: radiance, output: color, command: command) else { throw BenchmarkError.badToneMap }
+        try copyColor(command)
+        command.commit()
+        command.waitUntilCompleted()
+        let pixel = readback.contents().assumingMemoryBound(to: UInt8.self)
+        // BGRA after sRGB conversion of the known linear inputs: 0, 1/3, 2/3, 1.
+        guard command.status == .completed, pixel[0] <= 1, abs(Int(pixel[1]) - 156) <= 2,
+              abs(Int(pixel[2]) - 213) <= 2, pixel[3] == 255 else { throw BenchmarkError.badToneMap }
+        print("HDR calibration: radiance above 1.0 resolved to the expected sRGB pixel.")
+    }
+
     func render(_ snapshot: SceneSnapshot, copyPixels: Bool) throws -> Double {
         guard let command = renderer.queue.makeCommandBuffer(),
               renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command)
         else { throw RenderError.resources }
-        if copyPixels {
-            guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-            blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0,y: 0,z: 0),
-                      sourceSize: .init(width: w,height: h,depth: 1), to: readback, destinationOffset: 0,
-                      destinationBytesPerRow: stride, destinationBytesPerImage: plan.readbackBytes)
-            blit.endEncoding()
+        if let radiance, let toneMap, !toneMap.encode(source: radiance, output: color, command: command) {
+            throw BenchmarkError.badToneMap
         }
+        if copyPixels { try copyColor(command) }
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
@@ -119,6 +159,7 @@ func run() throws {
                      s.overBudget, s.count))
     }
     print("AEGIS native offscreen smoke benchmark | \(factory.name) | \(w)×\(h)")
+    print("Path: \(hdr ? "HDR scene + SDR resolve" : "direct SDR")")
     print("Offscreen allocation estimate: \(plan.estimatedTotalBytes) bytes (lab cap \(labBudget); device working-set recommendation \(profile.recommendedWorkingSetBytes)).")
     print("Walk → enter → drive → goal: passed. Metal readback: nonempty and changed with view.")
     stats("GPU", gpuStats)

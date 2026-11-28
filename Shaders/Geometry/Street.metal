@@ -26,7 +26,7 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     return out;
 }
 
-fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
+static float4 shade_street(Varying in, constant Camera &camera, bool hdr) {
     const float3 light = normalize(float3(-0.64, 0.74, 0.33));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
@@ -37,7 +37,15 @@ fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
     float3 lit = base * (0.40 + 0.67 * diffuse) + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038);
     if (in.material == 4.0) { lit = base * 0.85 + float3(0.03,0.065,0.10) * pow(1.0 - abs(dot(n,v)), 2.0); }
-    if (in.material == 5.0) { lit = base; }
+    if (in.material == 5.0) { lit = base * (hdr ? 2.0 : 1.0); }
     float fog = smoothstep(28.0, 122.0, distance(in.world, camera.eye.xyz));
     return float4(mix(lit, float3(0.53, 0.65, 0.68), fog), 1.0);
+}
+
+fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
+    return shade_street(in, camera, false);
+}
+
+fragment float4 street_fragment_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
+    return shade_street(in, camera, true);
 }
