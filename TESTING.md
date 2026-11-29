@@ -15,6 +15,6 @@ Unit tests cover core behavior; security tests exercise scene-pack validation. G
 
 Rendering allocation arithmetic is covered without a GPU. The integration, fuzz, performance, and stress folders reserve test categories. They do not yet represent automated coverage.
 
-The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` to test the legacy request. The reported request is not a measurement of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
+The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` or `--fps 120` to test another request. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
 To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. This short background capture tests the recording path only; it is not an interactive pacing baseline.

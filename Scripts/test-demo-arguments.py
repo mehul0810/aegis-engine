@@ -10,7 +10,7 @@ DEMO = Path(sys.argv.pop(1)).resolve()
 
 class DemoArgumentsTest(unittest.TestCase):
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--fps"], ["--fps", "120"], ["--fps", "0"],
+        cases = [["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],
                  ["--record-presentation", "--window-smoke"],
                  ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],

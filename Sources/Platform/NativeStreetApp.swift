@@ -167,13 +167,13 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
             }
             if probe != nil {
-                print("Native window requested \(scene.preferredFramesPerSecond) FPS.")
                 w.orderBack(nil)
             } else {
                 w.makeKeyAndOrderFront(nil)
                 w.makeFirstResponder(scene)
                 NSApp.activate(ignoringOtherApps: true)
             }
+            reportPresentationCapabilities()
         } catch {
             if let probe {
                 probe.finish(.failure(error))
@@ -186,6 +186,13 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
+    func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
+
+    private func reportPresentationCapabilities() {
+        guard let window, let view else { return }
+        print(PresentationRateReport.describe(requested: view.preferredFramesPerSecond,
+                                              screenMaximum: window.screen?.maximumFramesPerSecond))
+    }
     func applicationWillTerminate(_ notification: Notification) { reportSaveIntervals() }
 
     func saveIntervals() throws {
@@ -228,6 +235,14 @@ public struct NativeStreetPresentation {
 public enum NativeStreetFrameRate: Int, Sendable {
     case thirty = 30
     case sixty = 60
+    case oneTwenty = 120
+}
+
+enum PresentationRateReport {
+    static func describe(requested: Int, screenMaximum: Int?) -> String {
+        let maximum = screenMaximum.flatMap { $0 > 0 ? String($0) : nil } ?? "unavailable"
+        return "Requested cadence (FPS): \(requested)\nWindow screen advertised maximum (FPS): \(maximum)"
+    }
 }
 
 /// Native AppKit host for the current street lab. Call on the main thread; this owns the app loop.
