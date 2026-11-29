@@ -11,7 +11,8 @@ public enum StreetMotionFrameStatus: Equatable, Sendable {
     case paired
 }
 
-/// Matrices are unjittered world-to-Metal-clip transforms for this diagnostic only.
+/// Public rendering supplies unjittered world-to-Metal-clip transforms. The package-only
+/// offscreen jitter reference instead records its shifted raster transforms.
 public struct StreetMotionFrame: Sendable {
     public let status: StreetMotionFrameStatus
     public let currentViewProjection: simd_float4x4

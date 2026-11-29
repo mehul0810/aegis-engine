@@ -369,6 +369,27 @@ public final class StreetRenderer {
     public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer, elapsed: Float? = nil,
                        motionDiagnostic: StreetMotionDiagnostic? = nil) -> Bool {
+        encodeImpl(scene: scene, aspect: aspect, pass: pass, command: command, elapsed: elapsed,
+                   motionDiagnostic: motionDiagnostic, referenceRasterShift: nil)
+    }
+
+    // Package-only, serial offscreen research seam. Positive shifts move
+    // rasterized geometry right/down in target pixels. Its motion matrices
+    // include that shift. It is not used by the native host or public API.
+    @discardableResult
+    package func encodeJitterReference(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+                                       command: any MTLCommandBuffer, motionDiagnostic: StreetMotionDiagnostic,
+                                       rasterShiftPixels: SIMD2<Float>) -> Bool {
+        guard StreetReferenceRasterShift.matrix(rasterShiftPixels,width:motionDiagnostic.width,height:motionDiagnostic.height) != nil else {
+            motionDiagnostic.invalidate(.invalidInput); return false
+        }
+        return encodeImpl(scene: scene, aspect: aspect, pass: pass, command: command, elapsed: nil,
+                          motionDiagnostic: motionDiagnostic, referenceRasterShift: rasterShiftPixels)
+    }
+
+    private func encodeImpl(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+                            command: any MTLCommandBuffer, elapsed: Float?,
+                            motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?) -> Bool {
         guard aspect.isFinite && aspect > 0 else {
             cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
         }
@@ -413,7 +434,13 @@ public final class StreetRenderer {
             return false
         }
         let target = cameraView.target
-        let viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
+        var viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
+        if let shift = referenceRasterShift, shift != .zero, let diagnostic = motionDiagnostic {
+            guard let rasterShift=StreetReferenceRasterShift.matrix(shift,width:diagnostic.width,height:diagnostic.height) else {
+                diagnostic.invalidate(.invalidInput); return false
+            }
+            viewProjection = rasterShift * viewProjection
+        }
         var motionFrame: StreetMotionFrame?
         if let diagnostic = motionDiagnostic {
             guard let frame = diagnostic.prepare(matrix: viewProjection, cameraEpoch: cameraEpoch, driving: scene.driving) else {

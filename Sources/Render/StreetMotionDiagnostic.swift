@@ -40,7 +40,8 @@ struct StreetHistoryEyes {
 /// conservative subpixel option can still miss unsampled geometry; neither mode
 /// certifies temporal color or presentation history.
 /// Actors, decorative meshes, background and frames without a previous view write zero.
-/// Matrices are unjittered; this type does not accept or remove jitter.
+/// Matrices are unjittered on the public rendering path. The package-only offscreen
+/// reference may shift them; its vectors include that shift and do not remove jitter.
 /// Read the texture only after `finishPending()` succeeds and `completedFrame` is non-nil.
 /// One render command at a time is allowed on the owning renderer while this object exists.
 /// Submit successful encodes in order and call `finishPending()` on the render thread,
