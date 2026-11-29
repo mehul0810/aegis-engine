@@ -105,6 +105,14 @@ public final class StreetRenderer {
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
+    private struct FrontageResources {
+        let instanceIndex: Int
+        let pipeline: any MTLRenderPipelineState
+        let baseColor: any MTLTexture
+        let metallicRoughness: any MTLTexture
+        let parameters: SIMD4<Float> // metallic, roughness, inverse tile size, building side
+    }
+    private let frontage: FrontageResources?
     private struct ShadowResources {
         let texture: any MTLTexture
         let pipeline: any MTLRenderPipelineState
@@ -121,10 +129,14 @@ public final class StreetRenderer {
                 cameraOccluders: CameraOccluders = .empty,
                 cameraContinuity: StreetCameraContinuityOptions? = nil,
                 instancedMaterials: StreetInstancedMaterials? = nil,
+                frontageMaterial: StreetFrontageMaterial? = nil,
                 directionalShadow: StreetDirectionalShadow? = nil,
                 environment: StreetEnvironment? = nil,
                 staticFrustumCulling: Bool = false,
                 enableMotionDiagnostics: Bool = false) throws {
+        if let frontageMaterial, !frontageMaterial.supports(layout) {
+            throw RenderError.badCommand("Frontage must select a solid exterior in a bounded layout")
+        }
         if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
             throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
         }
@@ -172,7 +184,8 @@ public final class StreetRenderer {
         depth.depthCompareFunction = .less
         depth.isDepthWriteEnabled = true
         let geometry = Self.box()
-        let props = Self.buildStreet(layout)
+        let built = Self.buildStreet(layout, frontageBuilding: frontageMaterial?.buildingIndex)
+        let props = built.instances
         if enableMotionDiagnostics && props.count > Int(UInt16.max) / 6 {
             throw RenderError.badCommand("Motion diagnostic static identity budget exceeded")
         }
@@ -205,6 +218,30 @@ public final class StreetRenderer {
         } else {
             shadow = nil
         }
+        if let option = frontageMaterial {
+            guard let selected = built.frontageIndex else {
+                throw RenderError.badCommand("Selected frontage was not generated")
+            }
+            let tile = option.tile
+            let colorTexture = try Self.upload(device: device, mapped: true, width: tile.width, height: tile.height,
+                                                rgba: option.cropped(option.baseColor.rgba), format: .rgba8Unorm_srgb)
+            let dataTexture = try Self.upload(device: device, mapped: true, width: tile.width, height: tile.height,
+                                               rgba: option.cropped(option.metallicRoughnessMap.rgba), format: .rgba8Unorm)
+            let name = "street_fragment_frontage" + (directionalShadow == nil ? "" : "_shadow")
+                + (environment == nil ? "" : "_environment") + (isHDR ? "_hdr" : "")
+            guard let fragment = library.makeFunction(name: name) else { throw RenderError.resources }
+            d.label = "Street / selected mapped frontage"
+            d.fragmentFunction = fragment
+            let state = try device.makeRenderPipelineState(descriptor: d)
+            let building = layout.buildings[option.buildingIndex]
+            let side: Float = (building.lower.x + building.upper.x) * 0.5 < 0 ? -1 : 1
+            frontage = FrontageResources(instanceIndex: selected, pipeline: state, baseColor: colorTexture,
+                                          metallicRoughness: dataTexture,
+                                          parameters: [option.factors.metallic, option.factors.roughness,
+                                                       1 / option.metersPerTile, side])
+        } else {
+            frontage = nil
+        }
         if let meshData {
             let authored = meshData.vertices.map {
                 Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
@@ -215,37 +252,11 @@ public final class StreetRenderer {
                                                    length: meshData.indices.count * MemoryLayout<UInt16>.stride)
             else { throw RenderError.resources }
             let mapped = meshData.metallicRoughnessMap != nil || meshData.normalMap != nil
-            func upload(width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
-                                                                           height: height, mipmapped: mapped)
-                descriptor.storageMode = .shared
-                descriptor.usage = .shaderRead
-                guard let texture = device.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
-                if mapped {
-                    let encoding: MaterialMipChain.Encoding = format == .rgba8Unorm_srgb ? .sRGB : .linear
-                    guard let levels = MaterialMipChain.make(width: width, height: height, rgba: rgba, encoding: encoding),
-                          levels.count == texture.mipmapLevelCount else { throw RenderError.resources }
-                    for (index, level) in levels.enumerated() {
-                        level.rgba.withUnsafeBytes {
-                            guard let bytes = $0.baseAddress else { return }
-                            texture.replace(region: MTLRegionMake2D(0, 0, level.width, level.height), mipmapLevel: index,
-                                            withBytes: bytes, bytesPerRow: level.width * 4)
-                        }
-                    }
-                } else {
-                    rgba.withUnsafeBytes {
-                        guard let bytes = $0.baseAddress else { return }
-                        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                                        withBytes: bytes, bytesPerRow: width * 4)
-                    }
-                }
-                return texture
-            }
             let texture: (any MTLTexture)?
             if let image = meshData.baseColor {
-                texture = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm_srgb)
+                texture = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm_srgb)
             } else if mapped {
-                texture = try upload(width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm_srgb)
+                texture = try Self.upload(device: device, mapped: mapped, width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm_srgb)
             } else {
                 texture = nil
             }
@@ -253,14 +264,14 @@ public final class StreetRenderer {
             let normalMap: (any MTLTexture)?
             if mapped {
                 if let image = meshData.metallicRoughnessMap {
-                    materialMap = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
+                    materialMap = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
                 } else {
-                    materialMap = try upload(width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm)
+                    materialMap = try Self.upload(device: device, mapped: mapped, width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm)
                 }
                 if let image = meshData.normalMap {
-                    normalMap = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
+                    normalMap = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
                 } else {
-                    normalMap = try upload(width: 1, height: 1, rgba: [128, 128, 255, 255], format: .rgba8Unorm)
+                    normalMap = try Self.upload(device: device, mapped: mapped, width: 1, height: 1, rgba: [128, 128, 255, 255], format: .rgba8Unorm)
                 }
             } else {
                 materialMap = nil
@@ -302,6 +313,33 @@ public final class StreetRenderer {
             decoration = nil
         }
         instanceCount = props.count
+    }
+
+    private static func upload(device: any MTLDevice, mapped: Bool, width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
+                                                                   height: height, mipmapped: mapped)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
+        if mapped {
+            let encoding: MaterialMipChain.Encoding = format == .rgba8Unorm_srgb ? .sRGB : .linear
+            guard let levels = MaterialMipChain.make(width: width, height: height, rgba: rgba, encoding: encoding),
+                  levels.count == texture.mipmapLevelCount else { throw RenderError.resources }
+            for (index, level) in levels.enumerated() {
+                level.rgba.withUnsafeBytes {
+                    guard let bytes = $0.baseAddress else { return }
+                    texture.replace(region: MTLRegionMake2D(0, 0, level.width, level.height), mipmapLevel: index,
+                                    withBytes: bytes, bytesPerRow: level.width * 4)
+                }
+            }
+        } else {
+            rgba.withUnsafeBytes {
+                guard let bytes = $0.baseAddress else { return }
+                texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                withBytes: bytes, bytesPerRow: width * 4)
+            }
+        }
+        return texture
     }
 
     /// Reset at route resets and discontinuous teleports. Each renderer owns its own session.
@@ -440,7 +478,40 @@ public final class StreetRenderer {
             view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
         }
         var nextVisibilityStatistics: StreetVisibilityStatistics?
-        if let staticBounds {
+        if let frontage {
+            // Only the selected shell uses the additional pipeline. Preserve
+            // static ordering and keep all other instances on their original shader.
+            var actualDraws = 0
+            func draw(_ range: Range<Int>) {
+                guard !range.isEmpty else { return }
+                view.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
+                view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
+                actualDraws += 1
+            }
+            func drawRun(_ range: Range<Int>) {
+                guard range.contains(frontage.instanceIndex) else { draw(range); return }
+                let i = frontage.instanceIndex
+                draw(range.lowerBound..<i)
+                view.setRenderPipelineState(frontage.pipeline)
+                var parameters = frontage.parameters
+                var palette = instancedPalette ?? InstancedMaterialPalette(road: .zero, structures: .zero, vehicleBody: .zero)
+                view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
+                view.setFragmentBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
+                view.setFragmentTexture(frontage.baseColor, index: 0)
+                view.setFragmentTexture(frontage.metallicRoughness, index: 1)
+                draw(i..<(i + 1))
+                view.setRenderPipelineState(pipeline)
+                draw((i + 1)..<range.upperBound)
+            }
+            if let staticBounds {
+                let frustum = StreetFrustum(worldToClip: viewProjection)
+                let counts = forEachStreetVisibleRun(staticBounds, frustum: frustum, drawRun)
+                nextVisibilityStatistics = StreetVisibilityStatistics(total: instanceCount, submitted: counts.submitted,
+                                                                       drawCalls: actualDraws, frustumUsable: frustum != nil)
+            } else {
+                drawRun(0..<instanceCount)
+            }
+        } else if let staticBounds {
             let frustum = StreetFrustum(worldToClip: viewProjection)
             // Draw contiguous visible runs from the immutable instance buffer;
             // do not copy per-frame buffers or change the shadow pass.
@@ -574,7 +645,8 @@ public final class StreetRenderer {
         }
     }
 
-    private static func buildStreet(_ layout: StreetLayout) -> [Instance] {
+    private static func buildStreet(_ layout: StreetLayout, frontageBuilding: Int?) -> (instances: [Instance], frontageIndex: Int?) {
+        var frontageIndex: Int?
         let center = (layout.footprint.lower + layout.footprint.upper) * 0.5
         let extent = layout.footprint.upper - layout.footprint.lower
         var result: [Instance] = [
@@ -608,6 +680,7 @@ public final class StreetRenderer {
             let h: Float = 9+Float(i%3)*2.5
             let sign: Float = center.x < 0 ? -1 : 1
             let wallX = sign < 0 ? bounds.upper.x : bounds.lower.x
+            if i == frontageBuilding { frontageIndex = result.count }
             result.append(Instance([center.x,h*0.5,center.y],[d.x,h,d.y],palette[i%palette.count], surface: .structures))
             for level in 0..<3 {
                 let y = 2.4 + Float(level)*2.7
@@ -625,7 +698,7 @@ public final class StreetRenderer {
                 result.append(Instance([sign*7.93,4,Float(z)],[0.64,0.11,0.2],[0.72,0.58,0.36],material: 5))
             }
         }
-        return result
+        return (result, frontageIndex)
     }
 
     private static func actors(_ s: SceneSnapshot) -> [Instance] {

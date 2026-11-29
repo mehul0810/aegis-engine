@@ -435,3 +435,113 @@ fragment float4 street_fragment_material_mapped_shadow_environment(Varying in [[
     return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap,
                         shadow_visibility(in.world, shadow, map), environment.upper.rgb, environment.lower.rgb, true);
 }
+
+// The selected shell is a separate bounded draw. Sample before the face branch
+// so implicit derivatives remain defined at primitive edges. The full texture
+// is an isolated tile, including its mip chain; no atlas neighbor can bleed in.
+static float4 shade_frontage(Varying in, constant Camera &camera, constant InstancedMaterialPalette &palette,
+                             constant float4 &settings, texture2d<float> baseColor, texture2d<float> dataMap,
+                             bool hdr, float sunVisibility, float3 upper, float3 lower, bool environment) {
+    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+    float2 uv = in.world.zy * settings.z;
+    float3 base = baseColor.sample(tileSampler, uv).rgb;
+    float4 data = dataMap.sample(tileSampler, uv);
+    if (in.normal.x * settings.w < -0.5f) {
+        in.color.rgb = float3(1);
+        return shade_material_normal(in, camera, float2(settings.x * data.b, settings.y * data.g),
+                                     base, normalize(in.normal), sunVisibility, upper, lower, environment);
+    }
+    return shade_instanced(in, camera, palette, hdr, sunVisibility, upper, lower, environment);
+}
+
+fragment float4 street_fragment_frontage(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, false, 1.0f, float3(0), float3(0), false);
+}
+
+fragment float4 street_fragment_frontage_hdr(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, true, 1.0f, float3(0), float3(0), false);
+}
+
+fragment float4 street_fragment_frontage_environment(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant Environment &environment [[buffer(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, false, 1.0f, environment.upper.rgb, environment.lower.rgb, true);
+}
+
+fragment float4 street_fragment_frontage_environment_hdr(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant Environment &environment [[buffer(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, true, 1.0f, environment.upper.rgb, environment.lower.rgb, true);
+}
+
+fragment float4 street_fragment_frontage_shadow(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant DirectionalShadow &shadow [[buffer(2)]],
+    depth2d<float> shadowMap [[texture(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, false, shadow_visibility(in.world, shadow, shadowMap), float3(0), float3(0), false);
+}
+
+fragment float4 street_fragment_frontage_shadow_hdr(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant DirectionalShadow &shadow [[buffer(2)]],
+    depth2d<float> shadowMap [[texture(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, true, shadow_visibility(in.world, shadow, shadowMap), float3(0), float3(0), false);
+}
+
+fragment float4 street_fragment_frontage_shadow_environment(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant DirectionalShadow &shadow [[buffer(2)]],
+    depth2d<float> shadowMap [[texture(3)]],
+    constant Environment &environment [[buffer(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, false, shadow_visibility(in.world, shadow, shadowMap), environment.upper.rgb, environment.lower.rgb, true);
+}
+
+fragment float4 street_fragment_frontage_shadow_environment_hdr(
+    Varying in [[stage_in]],
+    constant Camera &camera [[buffer(0)]],
+    constant InstancedMaterialPalette &palette [[buffer(1)]],
+    constant float4 &settings [[buffer(4)]],
+    texture2d<float> baseColor [[texture(0)]],
+    texture2d<float> dataMap [[texture(1)]],
+    constant DirectionalShadow &shadow [[buffer(2)]],
+    depth2d<float> shadowMap [[texture(3)]],
+    constant Environment &environment [[buffer(3)]]) {
+    return shade_frontage(in, camera, palette, settings, baseColor, dataMap, true, shadow_visibility(in.world, shadow, shadowMap), environment.upper.rgb, environment.lower.rgb, true);
+}
