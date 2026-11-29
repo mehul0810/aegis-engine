@@ -15,3 +15,5 @@ Unit tests cover core behavior; security tests exercise scene-pack validation. G
 Rendering allocation arithmetic is covered without a GPU. The integration, fuzz, performance, and stress folders reserve test categories. They do not yet represent automated coverage.
 
 The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. It does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
+
+To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. This short background capture tests the recording path only; it is not an interactive pacing baseline.

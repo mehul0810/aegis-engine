@@ -115,10 +115,14 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private var window: NSWindow?
     private var driver: Driver?
     private let probe: WindowProbe?
+    private let intervals: PresentationIntervals?
+    private let intervalsURL: URL?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
-         pointLight: ScenePointLight?, probe: WindowProbe? = nil) {
+         pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil) {
         self.probe = probe
+        self.intervalsURL = intervalsURL
+        self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
         self.layout = layout
         self.decoration = decoration
         self.pointLight = pointLight
@@ -146,8 +150,17 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             view = scene
             window = w
             driver = coordinator
-            if let probe {
-                coordinator.inspectDrawable = { [weak probe] drawable in probe?.observe(drawable) }
+            if intervals != nil || probe != nil {
+                coordinator.inspectDrawable = { [weak probe, intervals] drawable in
+                    if let intervals, let index = intervals.submit() {
+                        drawable.addPresentedHandler { drawable in
+                            intervals.presented(drawable.presentedTime, at: index)
+                        }
+                    }
+                    probe?.observe(drawable)
+                }
+            }
+            if probe != nil {
                 w.orderBack(nil)
             } else {
                 w.makeKeyAndOrderFront(nil)
@@ -166,6 +179,22 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
+    func applicationWillTerminate(_ notification: Notification) { reportSaveIntervals() }
+
+    func saveIntervals() throws {
+        guard let intervalsURL, let capture = intervals?.finish() else { return }
+        let locale = Locale(identifier: "en_US_POSIX")
+        let text = capture.intervals.map { String(format: "%.17f\n", locale: locale, $0) }.joined()
+        print("Presentation capture: \(capture.intervals.count) intervals; \(capture.submitted) submitted; "
+              + "\(capture.missing) callbacks missing at finish; \(capture.invalid) invalid timestamps; "
+              + "\(capture.invalidPairs) invalid pairs; \(capture.excluded) submissions beyond limit.")
+        try Data(text.utf8).write(to: intervalsURL, options: .withoutOverwriting)
+    }
+
+    func reportSaveIntervals() {
+        do { try saveIntervals() }
+        catch { FileHandle.standardError.write(Data("Presentation capture failed: \(error)\n".utf8)) }
+    }
     func closeProbeWindow() {
         driver?.inspectDrawable = nil
         view?.isPaused = true
@@ -193,13 +222,15 @@ public struct NativeStreetPresentation {
 @MainActor
 public enum NativeStreetApp {
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
-                           decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil) {
+                           decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+                           intervalsURL: URL? = nil) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
-                                   pointLight: pointLight)
+                                   pointLight: pointLight, intervalsURL: intervalsURL)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
+        delegate.reportSaveIntervals()
     }
 }
 
@@ -242,11 +273,11 @@ extension NativeStreetApp {
     /// Diagnostic entry point for a standalone CLI. Verifies presentation by the window server
     /// without taking keyboard focus. It does not measure gameplay performance or inspect pixels.
     public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
-                                   pointLight: ScenePointLight? = nil) throws -> Int {
+                                   pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
-                                   pointLight: pointLight, probe: probe)
+                                   pointLight: pointLight, probe: probe, intervalsURL: intervalsURL)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
@@ -255,6 +286,7 @@ extension NativeStreetApp {
         withExtendedLifetime(delegate) { app.run() }
         delegate.closeProbeWindow()
         app.delegate = nil
+        try delegate.saveIntervals()
         guard let result = probe.result else { throw NativeStreetWindowProbeError.presentationTimedOut }
         return try result.get()
     }
