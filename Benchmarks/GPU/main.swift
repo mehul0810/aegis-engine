@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --material-check | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --visibility-check [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --material-check | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --visibility-check [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -28,6 +28,11 @@ func run() throws {
     }
     if args == ["--environment-check"] { try runEnvironmentReference(); return }
     if args == ["--motion-check"] { try runMotionReference(); return }
+    if args == ["--history-check"] { try runHistoryReference(); return }
+    if args.count == 3, args[0] == "--history-check", args[1] == "--evidence-dir",
+       !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
+        try runHistoryReference(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return
+    }
     if args.count == 3, args[0] == "--motion-check", args[1] == "--evidence-dir",
        !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
         try runMotionReference(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return

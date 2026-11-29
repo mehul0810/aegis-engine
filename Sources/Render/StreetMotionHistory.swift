@@ -33,10 +33,10 @@ struct StreetMotionHistory {
     private var previous: Previous?
     private(set) var resetReason: StreetMotionResetReason = .initial
 
-    static func supports(width: Int, height: Int) -> Bool {
-        // One RGBA32Float color and one depth32Float target, up to 192 MiB logical total.
+    static func supports(width: Int, height: Int, validateStaticHistory: Bool = false) -> Bool {
+        // Motion-only: 20 bytes/pixel, 192 MiB. History: 28 bytes/pixel, 256 MiB.
         guard (1...4096).contains(width), (1...2160).contains(height) else { return false }
-        return width * height * 20 <= 192 * 1024 * 1024
+        return width * height * (validateStaticHistory ? 28 : 20) <= (validateStaticHistory ? 256 : 192) * 1024 * 1024
     }
 
     private static func valid(_ matrix: simd_float4x4) -> Bool {
@@ -58,8 +58,8 @@ struct StreetMotionHistory {
     }
 
     mutating func prepare(matrix: simd_float4x4, width: Int, height: Int, cameraEpoch: UInt64,
-                          driving: Bool = false) -> StreetMotionFrame? {
-        guard Self.supports(width: width, height: height), Self.valid(matrix) else {
+                          driving: Bool = false, validateStaticHistory: Bool = false) -> StreetMotionFrame? {
+        guard Self.supports(width: width, height: height, validateStaticHistory: validateStaticHistory), Self.valid(matrix) else {
             invalidate(.invalidInput)
             return nil
         }

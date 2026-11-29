@@ -42,8 +42,11 @@ final class StreetMotionHistoryTests: XCTestCase {
 
     func testInvalidInputsFailClosedAndSizesAreBounded() throws {
         XCTAssertTrue(StreetMotionHistory.supports(width: 3840, height: 2160))
+        XCTAssertTrue(StreetMotionHistory.supports(width: 3840, height: 2160, validateStaticHistory: true))
+        XCTAssertTrue(StreetMotionHistory.supports(width: 4096, height: 2160, validateStaticHistory: true))
         for (width, height) in [(0, 1), (1, -1), (4097, 1), (1, 2161), (Int.max, Int.max)] {
             XCTAssertFalse(StreetMotionHistory.supports(width: width, height: height))
+            XCTAssertFalse(StreetMotionHistory.supports(width: width, height: height, validateStaticHistory: true))
         }
         var history = StreetMotionHistory()
         let initial = try XCTUnwrap(history.prepare(matrix: matrix_identity_float4x4, width: 64, height: 64, cameraEpoch: 0))

@@ -12,8 +12,9 @@ struct StreetMotionUniform {
 }
 
 /// Serial, opt-in validation only. The output is RGBA32Float in top-left pixel coordinates:
-/// R/G = previous minus current pixel position; B = static projection available; A = 0.
-/// B does not validate previous depth, visibility, material history or temporal reuse.
+/// R/G = previous minus current pixel position; B = static projection available.
+/// With `validateStaticHistory`, A marks a conservative previous depth/identity match;
+/// otherwise A = 0. Neither channel certifies temporal color or presentation history.
 /// Actors, decorative meshes, background and frames without a previous view write zero.
 /// Matrices are unjittered; this type does not accept or remove jitter.
 /// Read the texture only after `finishPending()` succeeds and `completedFrame` is non-nil.
@@ -23,6 +24,7 @@ struct StreetMotionUniform {
 public final class StreetMotionDiagnostic {
     public private(set) var texture: any MTLTexture
     public private(set) var completedFrame: StreetMotionFrame?
+    public let validateStaticHistory: Bool
     public var width: Int { texture.width }
     public var height: Int { texture.height }
     public var hasPendingFrame: Bool { pending != nil }
@@ -33,7 +35,25 @@ public final class StreetMotionDiagnostic {
     let unsupportedPipeline: any MTLRenderPipelineState
     let depthState: any MTLDepthStencilState
     private let device: any MTLDevice
-    private(set) var depth: any MTLTexture
+    private var depth0: any MTLTexture
+    private var depth1: (any MTLTexture)?
+    private var identity0: (any MTLTexture)?
+    private var identity1: (any MTLTexture)?
+    private var writeSlot = 0
+    var depth: any MTLTexture { writeSlot == 0 ? depth0 : depth1! }
+    var currentIdentity: (any MTLTexture)? { writeSlot == 0 ? identity0 : identity1 }
+    var previousIdentity: (any MTLTexture)? { writeSlot == 0 ? identity1 : identity0 }
+    var previousDepth: (any MTLTexture)? { validateStaticHistory ? (writeSlot == 0 ? depth1 : depth0) : nil }
+    /// Treat as read-only; valid only after completion and before the next submission or invalidation.
+    public var completedIdentityTexture: (any MTLTexture)? {
+        guard completedFrame != nil, validateStaticHistory else { return nil }
+        return writeSlot == 0 ? identity1 : identity0
+    }
+    /// Treat as read-only; nil for motion-only probes or without a completed frame.
+    public var completedDepthTexture: (any MTLTexture)? {
+        guard completedFrame != nil, validateStaticHistory else { return nil }
+        return writeSlot == 0 ? depth1 : depth0
+    }
     private var history = StreetMotionHistory()
     private var revision: UInt64 = 0
     private struct Pending {
@@ -45,21 +65,24 @@ public final class StreetMotionDiagnostic {
     private var pending: Pending?
 
     init(owner: ObjectIdentifier, device: any MTLDevice, queue: any MTLCommandQueue,
-         width: Int, height: Int) throws {
-        guard StreetMotionHistory.supports(width: width, height: height) else { throw StreetMotionDiagnosticError.invalidSize }
+         width: Int, height: Int, validateStaticHistory: Bool) throws {
+        guard StreetMotionHistory.supports(width: width, height: height, validateStaticHistory: validateStaticHistory)
+        else { throw StreetMotionDiagnosticError.invalidSize }
         self.owner = owner; self.device = device; self.queue = queue
+        self.validateStaticHistory = validateStaticHistory
         guard let url = Bundle.module.url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry")
         else { throw StreetMotionDiagnosticError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
-        guard let vertex = library.makeFunction(name: "street_motion_vertex"),
-              let staticFragment = library.makeFunction(name: "street_motion_static"),
-              let invalidFragment = library.makeFunction(name: "street_motion_unsupported")
+        guard let vertex = library.makeFunction(name: validateStaticHistory ? "street_history_vertex" : "street_motion_vertex"),
+              let staticFragment = library.makeFunction(name: validateStaticHistory ? "street_history_static" : "street_motion_static"),
+              let invalidFragment = library.makeFunction(name: validateStaticHistory ? "street_history_unsupported" : "street_motion_unsupported")
         else { throw StreetMotionDiagnosticError.resources }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = staticFragment
         descriptor.colorAttachments[0].pixelFormat = .rgba32Float
+        if validateStaticHistory { descriptor.colorAttachments[1].pixelFormat = .r16Uint }
         descriptor.depthAttachmentPixelFormat = StreetRenderer.depthFormat
         staticPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
         descriptor.fragmentFunction = invalidFragment
@@ -69,31 +92,48 @@ public final class StreetMotionDiagnostic {
         depthDescriptor.isDepthWriteEnabled = true
         guard let state = device.makeDepthStencilState(descriptor: depthDescriptor) else { throw StreetMotionDiagnosticError.resources }
         depthState = state
-        let targets = try Self.targets(device: device, width: width, height: height)
-        texture = targets.0; depth = targets.1
+        let targets = try Self.targets(device: device, width: width, height: height, validateStaticHistory: validateStaticHistory)
+        texture = targets.output; depth0 = targets.depth0; depth1 = targets.depth1
+        identity0 = targets.identity0; identity1 = targets.identity1
     }
 
-    private static func targets(device: any MTLDevice, width: Int, height: Int) throws -> (any MTLTexture, any MTLTexture) {
-        guard StreetMotionHistory.supports(width: width, height: height) else { throw StreetMotionDiagnosticError.invalidSize }
+    private struct Targets {
+        let output: any MTLTexture
+        let depth0: any MTLTexture
+        let depth1: (any MTLTexture)?
+        let identity0: (any MTLTexture)?
+        let identity1: (any MTLTexture)?
+    }
+
+    private static func targets(device: any MTLDevice, width: Int, height: Int, validateStaticHistory: Bool) throws -> Targets {
+        guard StreetMotionHistory.supports(width: width, height: height, validateStaticHistory: validateStaticHistory)
+        else { throw StreetMotionDiagnosticError.invalidSize }
         let color = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
         color.storageMode = .private; color.usage = [.renderTarget, .shaderRead]
         let depth = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat, width: width, height: height, mipmapped: false)
-        depth.storageMode = .private; depth.usage = .renderTarget
+        depth.storageMode = .private; depth.usage = validateStaticHistory ? [.renderTarget, .shaderRead] : .renderTarget
+        if validateStaticHistory { depth.hazardTrackingMode = .tracked }
         guard let output = device.makeTexture(descriptor: color), let z = device.makeTexture(descriptor: depth)
         else { throw StreetMotionDiagnosticError.resources }
-        return (output, z)
+        guard validateStaticHistory else { return Targets(output: output, depth0: z, depth1: nil, identity0: nil, identity1: nil) }
+        let identity = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Uint, width: width, height: height, mipmapped: false)
+        identity.storageMode = .private; identity.usage = [.renderTarget, .shaderRead]; identity.hazardTrackingMode = .tracked
+        guard let otherDepth = device.makeTexture(descriptor: depth), let firstID = device.makeTexture(descriptor: identity),
+              let secondID = device.makeTexture(descriptor: identity) else { throw StreetMotionDiagnosticError.resources }
+        return Targets(output: output, depth0: z, depth1: otherDepth, identity0: firstID, identity1: secondID)
     }
 
     /// Changing dimensions invalidates history; a pending frame must be completed first.
     public func resize(width: Int, height: Int) throws {
         guard pending == nil else { throw StreetMotionDiagnosticError.pending }
-        guard StreetMotionHistory.supports(width: width, height: height) else {
+        guard StreetMotionHistory.supports(width: width, height: height, validateStaticHistory: validateStaticHistory) else {
             invalidate(.invalidInput); throw StreetMotionDiagnosticError.invalidSize
         }
         guard width != self.width || height != self.height else { return }
         invalidate(.resize)
-        let targets = try Self.targets(device: device, width: width, height: height)
-        texture = targets.0; depth = targets.1
+        let targets = try Self.targets(device: device, width: width, height: height, validateStaticHistory: validateStaticHistory)
+        texture = targets.output; depth0 = targets.depth0; depth1 = targets.depth1
+        identity0 = targets.identity0; identity1 = targets.identity1; writeSlot = 0
     }
 
     /// Call for a discontinuous camera change. A pending frame cannot restore old history.
@@ -107,7 +147,8 @@ public final class StreetMotionDiagnostic {
 
     func prepare(matrix: simd_float4x4, cameraEpoch: UInt64, driving: Bool) -> StreetMotionFrame? {
         guard pending == nil else { return nil }
-        return history.prepare(matrix: matrix, width: width, height: height, cameraEpoch: cameraEpoch, driving: driving)
+        return history.prepare(matrix: matrix, width: width, height: height, cameraEpoch: cameraEpoch, driving: driving,
+                               validateStaticHistory: validateStaticHistory)
     }
 
     func register(_ command: any MTLCommandBuffer, frame: StreetMotionFrame, cameraEpoch: UInt64) {
@@ -132,6 +173,7 @@ public final class StreetMotionDiagnostic {
             if let frame = pending.frame {
                 history.complete(frame, cameraEpoch: pending.cameraEpoch)
                 completedFrame = frame
+                if validateStaticHistory { writeSlot = 1 - writeSlot }
             }
             return true
         case .error:

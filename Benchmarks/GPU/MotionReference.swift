@@ -9,7 +9,7 @@ private enum MotionReferenceError: Error, CustomStringConvertible {
     var description: String { switch self { case .failed(let message): "Motion reference failed: \(message)" } }
 }
 
-private final class MotionHarness {
+final class MotionHarness {
     let renderer: StreetRenderer
     let probe: StreetMotionDiagnostic?
     let colorFormat: MTLPixelFormat
@@ -21,12 +21,13 @@ private final class MotionHarness {
     var motionBytes: any MTLBuffer
 
     init(layout: StreetLayout, diagnostic: Bool, decoration: SceneMesh? = nil, width: Int = 256, height: Int = 256,
-         hdr: Bool = false) throws {
+         hdr: Bool = false, validateStaticHistory: Bool = false) throws {
         colorFormat = hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
         colorBytesPerPixel = hdr ? 8 : 4
         renderer = try StreetRenderer(color: colorFormat, layout: layout, decoration: decoration,
                                       enableMotionDiagnostics: diagnostic)
-        probe = diagnostic ? try renderer.makeMotionDiagnostic(width: width, height: height) : nil
+        probe = diagnostic ? try renderer.makeMotionDiagnostic(width: width, height: height,
+                                                                validateStaticHistory: validateStaticHistory) : nil
         self.width = width; self.height = height
         let targets = try Self.targets(renderer.device, width: width, height: height, format: colorFormat,
                                        colorBytesPerPixel: colorBytesPerPixel)
