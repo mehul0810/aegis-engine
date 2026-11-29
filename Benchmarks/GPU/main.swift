@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --material-check | --instanced-check"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --material-check | --instanced-check | --shadow-check"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -21,6 +21,7 @@ func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
     if args == ["--material-check"] { try runMaterialReference(); return }
     if args == ["--instanced-check"] { try runInstancedReference(); return }
+    if args == ["--shadow-check"] { try runShadowReference(); return }
     var hdr = false
     var continuity = false
     while let last = args.last, last.hasPrefix("--") {

@@ -16,6 +16,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],
                  ["--camera-continuity", "--camera-continuity"], ["--material-lab", "--material-lab"],
                  ["--mapped-material-lab", "--mapped-material-lab"],
+                 ["--shadow-lab", "--shadow-lab"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"], ["--unexpected"]]
         for arguments in cases:

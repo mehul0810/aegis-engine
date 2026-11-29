@@ -4,6 +4,7 @@ using namespace metal;
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
+struct DirectionalShadow { float4x4 viewProjection; float4 parameters; };
 struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
@@ -54,7 +55,27 @@ vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance
     return out;
 }
 
-static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor) {
+vertex float4 street_shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                   const device Vertex *mesh [[buffer(0)]],
+                                   const device Instance *instances [[buffer(1)]],
+                                   constant DirectionalShadow &shadow [[buffer(2)]]) {
+    const Instance prop = instances[iid];
+    float3 local = mesh[vid].point.xyz * prop.scaleMaterial.xyz;
+    float sn = sin(prop.originHeading.w), cs = cos(prop.originHeading.w);
+    float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
+    return shadow.viewProjection * float4(world, 1.0f);
+}
+
+static float shadow_visibility(float3 world, constant DirectionalShadow &shadow, depth2d<float> shadowMap) {
+    float4 clip = shadow.viewProjection * float4(world, 1.0f);
+    float3 position = clip.xyz / clip.w;
+    float2 uv = float2(position.x * 0.5f + 0.5f, 0.5f - position.y * 0.5f);
+    if (any(uv < 0.0f) || any(uv > 1.0f) || position.z < 0.0f || position.z > 1.0f) return 1.0f;
+    constexpr sampler comparison(coord::normalized, address::clamp_to_edge, filter::nearest, compare_func::less_equal);
+    return shadowMap.sample_compare(comparison, uv, position.z - shadow.parameters.x);
+}
+
+static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor, float sunVisibility) {
     const float3 light = normalize(float3(-0.64, 0.74, 0.33));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
@@ -63,7 +84,8 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float3 base = in.color.rgb * sampledColor * grain;
     float3 v = normalize(camera.eye.xyz - in.world);
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
-    float3 lit = base * (0.40 + 0.67 * diffuse) + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038);
+    float3 lit = base * (0.40 + 0.67 * diffuse * sunVisibility)
+        + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038) * sunVisibility;
     if (in.material == 4.0) { lit = base * 0.85 + float3(0.03,0.065,0.10) * pow(1.0 - abs(dot(n,v)), 2.0); }
     if (in.material == 5.0) { lit = base * (hdr ? 2.0 : 1.0); }
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
@@ -81,18 +103,18 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
 }
 
 fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
-    return shade_street(in, camera, false, float3(1));
+    return shade_street(in, camera, false, float3(1), 1.0f);
 }
 
 fragment float4 street_fragment_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
-    return shade_street(in, camera, true, float3(1));
+    return shade_street(in, camera, true, float3(1), 1.0f);
 }
 
 
 fragment float4 street_fragment_textured(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
                                          texture2d<float> baseColor [[texture(0)]]) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-    return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb);
+    return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb, 1.0f);
 }
 
 // Experimental opaque direct-light metallic–roughness reference. Base color is
@@ -122,7 +144,7 @@ static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float m
 }
 
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
-                                    float3 sampledColor, float3 n) {
+                                    float3 sampledColor, float3 n, float sunVisibility) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
     // Avoid a singular delta highlight in this single-sample reference.
@@ -131,7 +153,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     const float3 sun = normalize(float3(-0.64f, 0.74f, 0.33f));
     float3 lit = base * (1.0f - metallic) * 0.03f;
-    lit += material_direct(n, v, sun, base, metallic, roughness) * 3.0f;
+    lit += material_direct(n, v, sun, base, metallic, roughness) * (3.0f * sunVisibility);
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
         && all(in.world.xz <= camera.lightRegion.zw)) {
         float3 toLight = camera.lightPositionRange.xyz - in.world;
@@ -150,7 +172,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
 }
 
 static float4 shade_material(Varying in, constant Camera &camera, float2 factors, float3 sampledColor) {
-    return shade_material_normal(in, camera, factors, sampledColor, normalize(in.normal));
+    return shade_material_normal(in, camera, factors, sampledColor, normalize(in.normal), 1.0f);
 }
 
 fragment float4 street_fragment_material(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -171,31 +193,29 @@ fragment float4 street_fragment_material_textured(Varying in [[stage_in]], const
 struct InstancedMaterialPalette { float4 road; float4 structures; float4 vehicleBody; };
 
 static float4 shade_instanced(Varying in, constant Camera &camera,
-                              constant InstancedMaterialPalette &palette, bool hdr) {
+                              constant InstancedMaterialPalette &palette, bool hdr, float sunVisibility) {
     float4 selected = float4(0);
     if (in.surface == 2) selected = palette.road;
     else if (in.surface == 3) selected = palette.structures;
     else if (in.surface == 4) selected = palette.vehicleBody;
-    if (selected.z > 0.5f) return shade_material(in, camera, selected.xy, float3(1.0f));
-    return shade_street(in, camera, hdr, float3(1.0f));
+    if (selected.z > 0.5f) return shade_material_normal(in, camera, selected.xy, float3(1.0f), normalize(in.normal), sunVisibility);
+    return shade_street(in, camera, hdr, float3(1.0f), sunVisibility);
 }
 
 fragment float4 street_fragment_instanced_material(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
                                                    constant InstancedMaterialPalette &palette [[buffer(1)]]) {
-    return shade_instanced(in, camera, palette, false);
+    return shade_instanced(in, camera, palette, false, 1.0f);
 }
 
 fragment float4 street_fragment_instanced_material_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
                                                        constant InstancedMaterialPalette &palette [[buffer(1)]]) {
-    return shade_instanced(in, camera, palette, true);
+    return shade_instanced(in, camera, palette, true, 1.0f);
 }
 
 // These maps are linear data: roughness in green, metallic in blue, tangent normal in RGB.
-fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
-                                                constant float4 &factors [[buffer(1)]],
-                                                texture2d<float> baseColor [[texture(0)]],
-                                                texture2d<float> metallicRoughness [[texture(1)]],
-                                                texture2d<float> normalMap [[texture(2)]]) {
+static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 &factors,
+                           texture2d<float> baseColor, texture2d<float> metallicRoughness,
+                           texture2d<float> normalMap, float sunVisibility) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float4 data = metallicRoughness.sample(uvSampler, in.uv);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
@@ -216,5 +236,57 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
-    return shade_material_normal(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb, n);
+    return shade_material_normal(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb, n, sunVisibility);
+}
+
+fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                constant float4 &factors [[buffer(1)]],
+                                                texture2d<float> baseColor [[texture(0)]],
+                                                texture2d<float> metallicRoughness [[texture(1)]],
+                                                texture2d<float> normalMap [[texture(2)]]) {
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, 1.0f);
+}
+
+fragment float4 street_fragment_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                        constant DirectionalShadow &shadow [[buffer(2)]], depth2d<float> map [[texture(3)]]) {
+    return shade_street(in, camera, false, float3(1), shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_shadow_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                            constant DirectionalShadow &shadow [[buffer(2)]], depth2d<float> map [[texture(3)]]) {
+    return shade_street(in, camera, true, float3(1), shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_instanced_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant InstancedMaterialPalette &palette [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
+        depth2d<float> map [[texture(3)]]) {
+    return shade_instanced(in, camera, palette, false, shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_instanced_shadow_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant InstancedMaterialPalette &palette [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
+        depth2d<float> map [[texture(3)]]) {
+    return shade_instanced(in, camera, palette, true, shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_textured_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant DirectionalShadow &shadow [[buffer(2)]], texture2d<float> baseColor [[texture(0)]],
+        depth2d<float> map [[texture(3)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb, shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_material_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
+        depth2d<float> map [[texture(3)]]) {
+    return shade_material_normal(in, camera, factors, float3(1), normalize(in.normal), shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_material_textured_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
+        texture2d<float> baseColor [[texture(0)]], depth2d<float> map [[texture(3)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return shade_material_normal(in, camera, factors, baseColor.sample(uvSampler, in.uv).rgb,
+                                 normalize(in.normal), shadow_visibility(in.world, shadow, map));
+}
+fragment float4 street_fragment_material_mapped_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
+        texture2d<float> baseColor [[texture(0)]], texture2d<float> metallicRoughness [[texture(1)]],
+        texture2d<float> normalMap [[texture(2)]], depth2d<float> map [[texture(3)]]) {
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap,
+                        shadow_visibility(in.world, shadow, map));
 }

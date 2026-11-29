@@ -45,6 +45,11 @@ private struct Camera {
     let lightRegion: SIMD4<Float>
 }
 
+private struct ShadowUniform {
+    var viewProjection: simd_float4x4
+    var parameters: SIMD4<Float>
+}
+
 /// Owns immutable GPU resources. Use one instance from a single render thread.
 public final class StreetRenderer {
     public let device: any MTLDevice
@@ -73,6 +78,12 @@ public final class StreetRenderer {
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
+    private struct ShadowResources {
+        let texture: any MTLTexture
+        let pipeline: any MTLRenderPipelineState
+        let uniform: ShadowUniform
+    }
+    private let shadow: ShadowResources?
     private var cameraSession: StreetCameraSession
     public private(set) var cameraStatus: StreetCameraStatus = .legacy
 
@@ -80,7 +91,11 @@ public final class StreetRenderer {
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                 cameraOccluders: CameraOccluders = .empty,
                 cameraContinuity: StreetCameraContinuityOptions? = nil,
-                instancedMaterials: StreetInstancedMaterials? = nil) throws {
+                instancedMaterials: StreetInstancedMaterials? = nil,
+                directionalShadow: StreetDirectionalShadow? = nil) throws {
+        if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
+            throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
+        }
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
         cameraSession = session
@@ -98,8 +113,12 @@ public final class StreetRenderer {
         d.vertexFunction = library.makeFunction(name: "street_vertex")
         let isHDR = color == ToneMapPass.sceneFormat
         let fragmentName: String
-        if instancedPalette != nil {
+        if instancedPalette != nil && directionalShadow != nil {
+            fragmentName = isHDR ? "street_fragment_instanced_shadow_hdr" : "street_fragment_instanced_shadow"
+        } else if instancedPalette != nil {
             fragmentName = isHDR ? "street_fragment_instanced_material_hdr" : "street_fragment_instanced_material"
+        } else if directionalShadow != nil {
+            fragmentName = isHDR ? "street_fragment_shadow_hdr" : "street_fragment_shadow"
         } else {
             fragmentName = isHDR ? "street_fragment_hdr" : "street_fragment"
         }
@@ -120,6 +139,25 @@ public final class StreetRenderer {
         depthState = state
         mesh = meshBuffer
         street = streetBuffer
+        if let options = directionalShadow {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.depthFormat,
+                width: StreetDirectionalShadow.resolution, height: StreetDirectionalShadow.resolution, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.hazardTrackingMode = .tracked
+            descriptor.usage = [.renderTarget, .shaderRead]
+            let shadowPipeline = MTLRenderPipelineDescriptor()
+            shadowPipeline.label = "Street / directional depth"
+            shadowPipeline.vertexFunction = library.makeFunction(name: "street_shadow_vertex")
+            shadowPipeline.depthAttachmentPixelFormat = Self.depthFormat
+            guard shadowPipeline.vertexFunction != nil, let texture = device.makeTexture(descriptor: descriptor) else {
+                throw RenderError.resources
+            }
+            shadow = ShadowResources(texture: texture, pipeline: try device.makeRenderPipelineState(descriptor: shadowPipeline),
+                                     uniform: ShadowUniform(viewProjection: options.lightViewProjection,
+                                                            parameters: [options.depthBias, 0, 0, 0]))
+        } else {
+            shadow = nil
+        }
         if let meshData {
             let authored = meshData.vertices.map {
                 Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
@@ -194,9 +232,10 @@ public final class StreetRenderer {
             let factors = meshData.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
             let materialPipeline: (any MTLRenderPipelineState)?
             if factors != nil || texture != nil {
-                let function = mapped ? "street_fragment_material_mapped" :
+                let unshadowed = mapped ? "street_fragment_material_mapped" :
                     (factors == nil ? "street_fragment_textured" :
                         (texture == nil ? "street_fragment_material" : "street_fragment_material_textured"))
+                let function = directionalShadow == nil ? unshadowed : unshadowed + "_shadow"
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
                 guard let fragment = library.makeFunction(name: function),
                       let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
@@ -222,10 +261,13 @@ public final class StreetRenderer {
 
     /// Opt-in callers must supply elapsed seconds since the last successful submission.
     /// A successful encode advances the session; callers must submit that command buffer.
+    /// With directional shadows enabled, `command` must come from this renderer's queue.
     @discardableResult
     public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer, elapsed: Float? = nil) -> Bool {
         guard aspect.isFinite && aspect > 0 else { cameraStatus = .invalidInput; return false }
+        // The tracked reusable shadow texture is synchronized only on this renderer's queue.
+        guard shadow == nil || command.commandQueue === queue else { return false }
         var next = cameraSession
         let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
         cameraStatus = cameraView.status
@@ -233,6 +275,35 @@ public final class StreetRenderer {
             // Persist rejected seeds and mode changes, but never render an unchecked eye.
             cameraSession = next
             return false
+        }
+        let moving = Self.actors(scene)
+        if let shadow {
+            let shadowPass = MTLRenderPassDescriptor()
+            shadowPass.depthAttachment.texture = shadow.texture
+            shadowPass.depthAttachment.loadAction = .clear
+            shadowPass.depthAttachment.storeAction = .store
+            shadowPass.depthAttachment.clearDepth = 1
+            guard let depthView = command.makeRenderCommandEncoder(descriptor: shadowPass) else { return false }
+            depthView.label = "Street directional shadow"
+            depthView.setRenderPipelineState(shadow.pipeline)
+            depthView.setDepthStencilState(depthState)
+            var uniform = shadow.uniform
+            depthView.setVertexBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+            depthView.setVertexBuffer(mesh, offset: 0, index: 0)
+            depthView.setVertexBuffer(street, offset: 0, index: 1)
+            depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+            moving.withUnsafeBytes {
+                if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
+            }
+            depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
+            if let decoration {
+                var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
+                depthView.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
+                depthView.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+                depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
+                                                indexBuffer: decoration.indices, indexBufferOffset: 0)
+            }
+            depthView.endEncoding()
         }
         guard let view = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         cameraSession = next
@@ -250,12 +321,16 @@ public final class StreetRenderer {
         view.setVertexBuffer(mesh, offset: 0, index: 0)
         view.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
         view.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
+        if let shadow {
+            var uniform = shadow.uniform
+            view.setFragmentBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+            view.setFragmentTexture(shadow.texture, index: 3)
+        }
         if var palette = instancedPalette {
             view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
         }
         view.setVertexBuffer(street, offset: 0, index: 1)
         view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
-        let moving = Self.actors(scene)
         moving.withUnsafeBytes {
             if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
         }
