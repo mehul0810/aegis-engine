@@ -16,6 +16,8 @@ The demo opens a native Metal window. Walk to the parked car, press **E** to ent
 
 Consumers of `AegisPlatform` retain the existing 30 FPS request by default. Pass `frameRate: .sixty` to `NativeStreetApp.run` or `NativeStreetApp.probeWindow` to request 60 FPS. The request does not set drawable resolution or prove a presentation rate.
 
+Consumers can optionally pass `cameraOccluders:` to the native host or `StreetRenderer` for bounded, world-space 3D camera-only boxes. Construct `CameraOccluders.Volume(lower:upper:)` for each box and `CameraOccluders(...)` for the set; both initializers are failable. At most 64 boxes are accepted, with finite coordinates in −1024...1024 metres and strictly ordered bounds. They affect only the on-foot camera, not simulation collision or the driving camera. If moving the eye would violate known walking-wall clearance, move in front of the player, or approach the aim point too closely, the original camera is retained; some occlusion can therefore remain. The default set is empty.
+
 The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past its legacy 30 fps threshold. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal result, or proof of the M1 Max 4K/60 target. See [the verification plan](Documentation/development/first-game-gate.md).
 
 ## Code boundaries

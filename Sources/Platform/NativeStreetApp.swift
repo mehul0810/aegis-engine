@@ -118,12 +118,14 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let intervals: PresentationIntervals?
     private let intervalsURL: URL?
     private let frameRate: NativeStreetFrameRate
+    private let cameraOccluders: CameraOccluders
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
-         frameRate: NativeStreetFrameRate = .thirty) {
+         frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty) {
         self.probe = probe
         self.frameRate = frameRate
+        self.cameraOccluders = cameraOccluders
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
         self.layout = layout
@@ -135,7 +137,8 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration, pointLight: pointLight)
+            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
+                                              pointLight: pointLight, cameraOccluders: cameraOccluders)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -233,10 +236,12 @@ public enum NativeStreetFrameRate: Int, Sendable {
 public enum NativeStreetApp {
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
                            decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
-                           intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty) {
+                           intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty,
+                           cameraOccluders: CameraOccluders = .empty) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
-                                   pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate)
+                                   pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
+                                   cameraOccluders: cameraOccluders)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -284,12 +289,13 @@ extension NativeStreetApp {
     /// without taking keyboard focus. It does not measure gameplay performance or inspect pixels.
     public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
                                    pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil,
-                                   frameRate: NativeStreetFrameRate = .thirty) throws -> Int {
+                                   frameRate: NativeStreetFrameRate = .thirty,
+                                   cameraOccluders: CameraOccluders = .empty) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
-                                   frameRate: frameRate)
+                                   frameRate: frameRate, cameraOccluders: cameraOccluders)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {

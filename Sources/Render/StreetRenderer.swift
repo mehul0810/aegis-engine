@@ -64,12 +64,15 @@ public final class StreetRenderer {
     private let pointLight: ScenePointLight?
     private let roadCameraBlockers: [Bounds]
     private let footCameraBlockers: [Bounds]
+    private let cameraOccluders: CameraOccluders
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
-                decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil) throws {
+                decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+                cameraOccluders: CameraOccluders = .empty) throws {
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         self.pointLight = pointLight
+        self.cameraOccluders = cameraOccluders
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -148,9 +151,12 @@ public final class StreetRenderer {
         let arm = FollowCamera.clearDistance(from: pose.position, toward: unobstructedEye,
                                              blockers: scene.driving ? roadCameraBlockers : footCameraBlockers)
         let eyePosition = pose.position - forward * arm
-        let eye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
+        let originalEye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
         let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
                            pose.position.y + forward.y*6)
+        let eye = Self.occlusionAdjustedEye(anchor: pose.position, target: target, eye: originalEye,
+                                            blockers: footCameraBlockers, occluders: cameraOccluders,
+                                            driving: scene.driving)
         let lightRegion = pointLight?.region
         var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
                             eye: SIMD4(eye, 1),
@@ -183,6 +189,13 @@ public final class StreetRenderer {
         }
         view.endEncoding()
         return true
+    }
+
+    static func occlusionAdjustedEye(anchor: SIMD2<Float>, target: SIMD3<Float>, eye: SIMD3<Float>,
+                                     blockers: [Bounds], occluders: CameraOccluders, driving: Bool) -> SIMD3<Float> {
+        guard !driving else { return eye }
+        return FollowCamera.clearEye(anchor: anchor, target: target, eye: eye,
+                                     blockers: blockers, occluders: occluders)
     }
 
     private static func projection(_ aspect: Float) -> simd_float4x4 {

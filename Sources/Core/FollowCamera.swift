@@ -1,5 +1,33 @@
 import simd
 
+/// Optional, camera-only world-space boxes. These do not affect walking or vehicle collision.
+public struct CameraOccluders: Sendable {
+    public struct Volume: Sendable {
+        public let lower: SIMD3<Float>
+        public let upper: SIMD3<Float>
+
+        public init?(lower: SIMD3<Float>, upper: SIMD3<Float>) {
+            for axis in 0..<3 {
+                guard (-1024...1024).contains(lower[axis]), (-1024...1024).contains(upper[axis]),
+                      lower[axis] < upper[axis] else { return nil }
+            }
+            self.lower = lower
+            self.upper = upper
+        }
+    }
+
+    public static let limit = 64
+    public static let empty = CameraOccluders(validated: [])
+    let volumes: [Volume]
+
+    private init(validated: [Volume]) { volumes = validated }
+
+    public init?(_ volumes: [Volume]) {
+        guard volumes.count <= Self.limit else { return nil }
+        self.volumes = volumes
+    }
+}
+
 /// Clips the horizontal follow-camera arm before it crosses scene geometry.
 /// This is a conservative footprint test, not a height-aware camera system.
 public enum FollowCamera {
@@ -36,5 +64,64 @@ public enum FollowCamera {
             if intersects { fraction = enter }
         }
         return fraction * length
+    }
+
+    /// Shortens the 3D target-to-eye segment only when the existing wall clearance remains valid.
+    /// Both the anchor-to-candidate and original-eye-to-candidate paths must clear known walls.
+    /// If a safe camera cannot be established, preserves the existing eye.
+    public static func clearEye(anchor: SIMD2<Float>, target: SIMD3<Float>, eye: SIMD3<Float>,
+                                blockers: [Bounds], occluders: CameraOccluders) -> SIMD3<Float> {
+        guard !occluders.volumes.isEmpty,
+              anchor.x.isFinite, anchor.y.isFinite,
+              (0..<3).allSatisfy({ target[$0].isFinite && eye[$0].isFinite }) else { return eye }
+        let delta = eye - target
+        let originalArm = SIMD2<Float>(eye.x, eye.z) - anchor
+        let armSquared = simd_length_squared(originalArm)
+        guard armSquared.isFinite, armSquared > 0, simd_length_squared(delta).isFinite else { return eye }
+        var fraction: Float = 1
+        var hit = false
+        let padding: Float = 0.15
+        for volume in occluders.volumes {
+            var enter: Float = 0
+            var leave = fraction
+            var intersects = true
+            for axis in 0..<3 {
+                let lower = volume.lower[axis] - padding
+                let upper = volume.upper[axis] + padding
+                if delta[axis] == 0 {
+                    if target[axis] < lower || target[axis] > upper {
+                        intersects = false
+                        break
+                    }
+                } else {
+                    let a = (lower - target[axis]) / delta[axis]
+                    let b = (upper - target[axis]) / delta[axis]
+                    enter = max(enter, min(a, b))
+                    leave = min(leave, max(a, b))
+                    if enter > leave {
+                        intersects = false
+                        break
+                    }
+                }
+            }
+            if intersects {
+                fraction = enter
+                hit = true
+            }
+        }
+        guard hit else { return eye }
+        let candidate = target + delta * fraction
+        let originalPlan = SIMD2<Float>(eye.x, eye.z)
+        let candidatePlan = SIMD2<Float>(candidate.x, candidate.z)
+        let candidateArm = SIMD2<Float>(candidate.x, candidate.z) - anchor
+        let candidateDistance = simd_length(candidateArm)
+        let movementDistance = simd_distance(originalPlan, candidatePlan)
+        let targetDistance = simd_distance(candidate, target)
+        guard candidateDistance.isFinite, movementDistance.isFinite, targetDistance.isFinite, targetDistance >= 0.25,
+              simd_dot(candidateArm, originalArm) >= 0,
+              clearDistance(from: anchor, toward: candidatePlan, blockers: blockers) >= candidateDistance,
+              clearDistance(from: originalPlan, toward: candidatePlan, blockers: blockers) >= movementDistance
+        else { return eye }
+        return candidate
     }
 }
