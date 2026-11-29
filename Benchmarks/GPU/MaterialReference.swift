@@ -64,8 +64,10 @@ func runMaterialReference() throws {
         return result
     }
     func render(_ mesh: SceneMesh, hdr: Bool = false, resolve: Bool = false,
-                light: ScenePointLight? = nil) throws -> [Float] {
+                light: ScenePointLight? = nil, resolution: Int = 256,
+                sample: (x: Int, y: Int)? = nil) throws -> [Float] {
         precondition(!resolve || hdr)
+        let size = resolution
         let format: MTLPixelFormat = hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
         let renderer = try StreetRenderer(color: format, layout: layout, decoration: mesh, pointLight: light)
         let device = renderer.device
@@ -115,7 +117,7 @@ func runMaterialReference() throws {
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else { throw MaterialReferenceError.command }
-        let offset = (size / 2) * stride + (size / 2) * bytesPerPixel
+        let offset = (sample?.y ?? size / 2) * stride + (sample?.x ?? size / 2) * bytesPerPixel
         if hdr && !resolve {
             let values = readback.contents().advanced(by: offset).assumingMemoryBound(to: UInt16.self)
             return (0..<3).map { Float(Float16(bitPattern: values[$0])) }
@@ -168,6 +170,42 @@ func runMaterialReference() throws {
     let combinedHDR = try render(combined, hdr: true)
     let combinedControl = try render(mesh(color: tint, metallic: 0.8 * 64 / 255, roughness: 0.6 * 128 / 255,
                                           normal: expectedNormal(1)), hdr: true)
+    // High-frequency original fixture: minifying it should approach the same
+    // linear-light color and linear data as the one-texel control.
+    var colorBytes: [UInt8] = [], materialBytes: [UInt8] = [], normalBytes: [UInt8] = []
+    for y in 0..<256 {
+        for x in 0..<256 {
+            let high = ((x / 2 + y / 2) % 2) == 0
+            let color: UInt8 = high ? 255 : 0
+            colorBytes.append(contentsOf: [color, color, color, 255])
+            materialBytes.append(contentsOf: high ? [0, 255, 192, 255] : [0, 0, 64, 255])
+            normalBytes.append(contentsOf: high ? [176, 128, 230, 255] : [80, 128, 230, 255])
+        }
+    }
+    let mipVertices = vertices.map {
+        SceneMesh.Vertex(position: $0.position, normal: n, uv: $0.uv, tangent: SIMD4(tangent, 1))
+    }
+    guard let mipColor = SceneMesh.BaseColor(width: 256, height: 256, rgba: colorBytes),
+          let mipMaterial = SceneMesh.LinearTexture(width: 256, height: 256, rgba: materialBytes),
+          let mipNormal = SceneMesh.LinearTexture(width: 256, height: 256, rgba: normalBytes),
+          let mipFactors = SceneMesh.MetallicRoughness(metallic: 0.8, roughness: 0.6),
+          let minified = SceneMesh(vertices: mipVertices, indices: [0, 1, 2, 0, 2, 3], linearColor: tint,
+                                    baseColor: mipColor, metallicRoughness: mipFactors,
+                                    metallicRoughnessMap: mipMaterial, normalMap: mipNormal),
+          let mipControlColor = SceneMesh.BaseColor(width: 1, height: 1, rgba: [188, 188, 188, 255]),
+          let mipControlMaterial = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0, 128, 128, 255]),
+          let mipControlNormal = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128, 128, 230, 255]),
+          let mipControl = SceneMesh(vertices: mipVertices, indices: [0, 1, 2, 0, 2, 3], linearColor: tint,
+                                      baseColor: mipControlColor, metallicRoughness: mipFactors,
+                                      metallicRoughnessMap: mipControlMaterial, normalMap: mipControlNormal) else {
+        throw MaterialReferenceError.invalid("invalid mip-filter fixture")
+    }
+    var mipDelta: Float = 0
+    for point in [(x: 6, y: 7), (x: 8, y: 7), (x: 10, y: 7), (x: 7, y: 9), (x: 9, y: 9)] {
+        let filtered = try render(minified, resolution: 16, sample: point)
+        let average = try render(mipControl, resolution: 16, sample: point)
+        mipDelta = max(mipDelta, difference(filtered, average))
+    }
     let packed: [String: Any] = ["version": 3, "linearColor": [0.55, 0.25, 0.10],
         "vertices": vertices.map { [Double($0.position.x), Double($0.position.y), Double($0.position.z),
                                     Double($0.normal.x), Double($0.normal.y), Double($0.normal.z),
@@ -202,6 +240,8 @@ func runMaterialReference() throws {
     print("Linear map/scalar delta: \(difference(mappedFactors, scalarFactors)); unused channel delta: \(difference(mappedFactors, mapOtherChannels)).")
     print("Normal tangent controls (+/−): \(difference(normalPlus, normalPlusControl))/\(difference(normalMinus, normalMinusControl)); handedness difference: \(difference(normalPlus, normalMinus)).")
     print("Combined map HDR/control delta: \(difference(combinedHDR, combinedControl)); V4 loader delta: \(difference(combinedHDR, loadedMapped)).")
+    print("Minified color/data/normal map maximum delta vs averaged control: \(mipDelta).")
+    guard mipDelta <= 2 else { throw MaterialReferenceError.invalid("minified maps did not approach their linear-light controls") }
     guard difference(mappedFactors, scalarFactors) <= 1, difference(mappedFactors, mapOtherChannels) <= 1 else {
         throw MaterialReferenceError.invalid("metallic–roughness map channels or linear sampling differ from scalar controls")
     }
@@ -282,6 +322,7 @@ func runMaterialReference() throws {
     }
     let scalar = try time(mesh(color: tint, metallic: 0.8, roughness: 0.6, pixel: 255))
     let mapped = try time(combined)
+    let mappedLarge = try time(minified)
     func report(_ label: String, _ before: FrameStatistics, _ after: FrameStatistics) {
         print(String(format: "%@ p50/p95/p99/max ms: %.3f/%.3f/%.3f/%.3f → %.3f/%.3f/%.3f/%.3f", label,
                      before.medianMilliseconds, before.p95Milliseconds, before.p99Milliseconds, before.maxMilliseconds,
@@ -290,5 +331,8 @@ func runMaterialReference() throws {
     print("Same synthetic geometry at 1280×720: scalar/base texture → metallic–roughness and normal maps; 10 warmups + 120 samples each.")
     report("GPU", scalar.0, mapped.0)
     report("CPU submission + GPU wait", scalar.1, mapped.1)
+    print("Same geometry, mapped 1×1 textures → mapped 256×256 textures (different synthetic texels):")
+    report("GPU", mapped.0, mappedLarge.0)
+    report("CPU submission + GPU wait", mapped.1, mappedLarge.1)
     print("Material reference passed. Synthetic offscreen pixels only; not a display or photorealism test.")
 }

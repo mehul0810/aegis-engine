@@ -196,7 +196,7 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
                                                 texture2d<float> baseColor [[texture(0)]],
                                                 texture2d<float> metallicRoughness [[texture(1)]],
                                                 texture2d<float> normalMap [[texture(2)]]) {
-    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float4 data = metallicRoughness.sample(uvSampler, in.uv);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
     float n2 = dot(in.normal, in.normal);

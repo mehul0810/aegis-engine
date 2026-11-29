@@ -129,20 +129,33 @@ public final class StreetRenderer {
                   let indices = device.makeBuffer(bytes: meshData.indices,
                                                    length: meshData.indices.count * MemoryLayout<UInt16>.stride)
             else { throw RenderError.resources }
+            let mapped = meshData.metallicRoughnessMap != nil || meshData.normalMap != nil
             func upload(width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
                 let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
-                                                                           height: height, mipmapped: false)
+                                                                           height: height, mipmapped: mapped)
                 descriptor.storageMode = .shared
                 descriptor.usage = .shaderRead
                 guard let texture = device.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
-                rgba.withUnsafeBytes {
-                    guard let bytes = $0.baseAddress else { return }
-                    texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                                    withBytes: bytes, bytesPerRow: width * 4)
+                if mapped {
+                    let encoding: MaterialMipChain.Encoding = format == .rgba8Unorm_srgb ? .sRGB : .linear
+                    guard let levels = MaterialMipChain.make(width: width, height: height, rgba: rgba, encoding: encoding),
+                          levels.count == texture.mipmapLevelCount else { throw RenderError.resources }
+                    for (index, level) in levels.enumerated() {
+                        level.rgba.withUnsafeBytes {
+                            guard let bytes = $0.baseAddress else { return }
+                            texture.replace(region: MTLRegionMake2D(0, 0, level.width, level.height), mipmapLevel: index,
+                                            withBytes: bytes, bytesPerRow: level.width * 4)
+                        }
+                    }
+                } else {
+                    rgba.withUnsafeBytes {
+                        guard let bytes = $0.baseAddress else { return }
+                        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                        withBytes: bytes, bytesPerRow: width * 4)
+                    }
                 }
                 return texture
             }
-            let mapped = meshData.metallicRoughnessMap != nil || meshData.normalMap != nil
             let texture: (any MTLTexture)?
             if let image = meshData.baseColor {
                 texture = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm_srgb)
