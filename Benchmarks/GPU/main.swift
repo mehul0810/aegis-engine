@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -92,6 +92,11 @@ func run() throws {
     if args.count == 3, args[0] == "--motion-check", args[1] == "--evidence-dir",
        !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
         try runMotionReference(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return
+    }
+    if args == ["--static-density-report"] { try runStaticDensityReport(); return }
+    if args.count == 3, args[0] == "--static-density-report", args[1] == "--evidence-dir",
+       !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
+        try runStaticDensityReport(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return
     }
     if args == ["--visibility-check"] { try runVisibilityReference(); return }
     if args.count == 3, args[0] == "--visibility-check", args[1] == "--evidence-dir",

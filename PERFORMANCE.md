@@ -43,3 +43,23 @@ For an offscreen before/after check, keep the same physical Mac, resolution, ren
 The non-foreground diagnostic `swift run -c release aegis-demo --window-smoke` succeeds only after three callbacks with finite, positive presentation timestamps. On failure it reports a bounded snapshot of draw, resource, encoding, command-buffer and presentation stages, plus the active-display query and the window's associated-screen and occlusion state. A [zero presentation timestamp](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime) means the drawable was not presented or was dropped; it is never counted as a presented frame. A callback not yet observed by the probe at the snapshot may still arrive or may already be queued for main-actor processing. A screen association or active-display count does not prove that the probe window was visible, that the session was unlocked, or that the display presented its frames. The probe does not foreground the app or change display settings.
 
 An M1 Max release-build synthetic frontage check at 1280×720 on 2026-11-29 reported off → on GPU p50/p95 0.1639/0.5765 → 0.1668/0.3509 ms and CPU command-plus-encode 0.0105/0.0135 → 0.0111/0.0146 ms, with 10 warmup and 120 alternating pairs. The order was interleaved; p95 varies with system load, and this single short run is not a production or display-rate estimate.
+
+## Static geometry density
+
+Run `swift run -c release aegis-benchmark --static-density-report` for a fixed-camera comparison of 8, 32, and 64 buildings in the same 96×128 m synthetic street. Each tier adds to the preceding set of buildings without moving the existing ones. The actor snapshot, viewport aspect, light and material configuration are fixed. A 640×360 untimed check verifies identical camera matrices, changed rendered pixels as density increases, and byte-identical captures with the existing CPU frustum path on and off. The measured draws use the default submission path.
+
+The timing run rotates tier order for 12 warmups and 120 measured samples per tier at 1280×720 and 3840×2160. It records CPU time inside renderer encode, GPU execution from command-buffer timestamps, and serial completion wall time. Timing uses RGBA16Float color and depth32Float with no readback or tone map. Three sets of targets are held at each resolution, capped at 320 MiB logical storage and one eighth of the device working-set recommendation when available. At 4K each set consumes 99,532,800 logical texture bytes before alignment.
+
+With `--evidence-dir EXISTING_DIR`, the report saves `static-density.json` with timings, counts, fixture checks, and allocation snapshots. Each tier records the logical target size and Metal's reported color and depth allocation sizes. The device-wide allocation snapshots capture renderer setup, target allocation, and the post-warmup and post-run states. Setup deltas can include driver state and pipeline caches, and a zero delta can reflect allocation granularity or reuse. [Apple's resource allocation size](https://developer.apple.com/documentation/metal/mtlresource/allocatedsize) and [device allocation total](https://developer.apple.com/documentation/metal/mtldevice/currentallocatedsize).
+
+The sweep measures the joint cost of submitting and shading this synthetic static geometry, including the existing camera clearance code. Display refresh, frame pacing, simulator activity, sustained thermal behavior, and production renderer throughput require separate measurements on a representative authored route.
+
+In two release runs on an M1 Max with 32 GiB unified memory, the three tiers submitted 218, 698, and 1,338 static instances. The separate frustum control retained 209, 649, and 1,275 respectively. Median GPU times agreed closely across runs. The table shows p50 ranges across those runs.
+
+| Buildings | 720p CPU encode | 720p GPU | 4K CPU encode | 4K GPU |
+| --- | ---: | ---: | ---: | ---: |
+| 8 | 0.0082–0.0085 ms | 0.0769–0.0773 ms | 0.0085–0.0088 ms | 0.2507–0.2521 ms |
+| 32 | 0.0082–0.0086 ms | 0.0819–0.0837 ms | 0.0085–0.0090 ms | 0.2741–0.2754 ms |
+| 64 | 0.0083–0.0085 ms | 0.0918–0.0925 ms | 0.0085–0.0090 ms | 0.3036–0.3050 ms |
+
+Metal reported 11,599,872 target bytes per tier at 720p and 101,318,656 at 4K in both runs. Renderer setup deltas were 0, 49,152, and 65,536 bytes. The device-wide allocation total was equal at the post-warmup and post-run snapshots for each resolution. The 720p GPU p95 at the dense tier ranged from 0.0996 to 0.2097 ms, so retain the full output when comparing timing tails.

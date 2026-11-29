@@ -11,6 +11,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-demo
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-benchmark 3840 2160 240 --hdr
+    swift run -c release aegis-benchmark --static-density-report
     swift run -c release aegis-benchmark --material-check
     swift run -c release aegis-benchmark --normal-minification-report
     swift run -c release aegis-benchmark --normal-distribution-report

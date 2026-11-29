@@ -12,34 +12,57 @@ private enum VisibilityReferenceError: Error, CustomStringConvertible {
 }
 
 // Fixed-size, serial offscreen readback. Every harness owns its own renderer and queue.
-private final class VisibilityHarness {
+final class VisibilityHarness {
     let renderer: StreetRenderer
     let width: Int, height: Int, stride: Int
     let color: any MTLTexture
     let depth: any MTLTexture
-    let readback: any MTLBuffer
+    let readback: (any MTLBuffer)?
     let pass: MTLRenderPassDescriptor
+    let allocatedBeforeRenderer: Int
+    let allocatedAfterRenderer: Int
+    let allocatedAfterTargets: Int
 
-    init(layout: StreetLayout, culling: Bool, shadow: StreetDirectionalShadow? = nil,
+    init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+         layout: StreetLayout, culling: Bool, shadow: StreetDirectionalShadow? = nil,
          width: Int = 256, height: Int = 256, hdr: Bool = false,
-         palette: StreetInstancedMaterials? = nil, environment: StreetEnvironment? = nil) throws {
+         palette: StreetInstancedMaterials? = nil, environment: StreetEnvironment? = nil,
+         readbackEnabled: Bool = true, motionDiagnostics: Bool = false) throws {
+        guard (1...(readbackEnabled ? 1280 : 3840)).contains(width),
+              (1...(readbackEnabled ? 720 : 2160)).contains(height),
+              let device
+        else { throw VisibilityReferenceError.failed("offscreen dimensions or device") }
+        let colorBytes = hdr ? 8 : 4
+        let logicalBytes = width * height * (colorBytes + 4 + (readbackEnabled ? colorBytes : 0))
+        guard logicalBytes <= 128 * 1024 * 1024,
+              !readbackEnabled || width * height * colorBytes <= device.maxBufferLength
+        else { throw VisibilityReferenceError.failed("offscreen resource budget") }
         self.width = width; self.height = height
-        renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,
+        allocatedBeforeRenderer = device.currentAllocatedSize
+        renderer = try StreetRenderer(device: device, color: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,
                                       layout: layout, instancedMaterials: palette, directionalShadow: shadow,
-                                      environment: environment, staticFrustumCulling: culling)
-        stride = width * (hdr ? 8 : 4)
+                                      environment: environment, staticFrustumCulling: culling,
+                                      enableMotionDiagnostics: motionDiagnostics)
+        allocatedAfterRenderer = device.currentAllocatedSize
+        stride = width * colorBytes
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,
                                                                   width: width, height: height, mipmapped: false)
         colorDesc.usage = .renderTarget; colorDesc.storageMode = .private
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
                                                                   width: width, height: height, mipmapped: false)
         depthDesc.usage = .renderTarget; depthDesc.storageMode = .private
-        guard width > 0, height > 0, width <= 1280, height <= 720,
-              let color = renderer.device.makeTexture(descriptor: colorDesc),
-              let depth = renderer.device.makeTexture(descriptor: depthDesc),
-              let readback = renderer.device.makeBuffer(length: stride * height, options: .storageModeShared)
-        else { throw VisibilityReferenceError.failed("offscreen resources") }
-        self.color = color; self.depth = depth; self.readback = readback
+        guard let color = device.makeTexture(descriptor: colorDesc),
+              let depth = device.makeTexture(descriptor: depthDesc)
+        else { throw VisibilityReferenceError.failed("offscreen targets") }
+        self.color = color; self.depth = depth
+        if readbackEnabled {
+            guard let buffer = device.makeBuffer(length: stride * height, options: .storageModeShared)
+            else { throw VisibilityReferenceError.failed("offscreen readback") }
+            readback = buffer
+        } else {
+            readback = nil
+        }
+        allocatedAfterTargets = device.currentAllocatedSize
         pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = color
         pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
@@ -49,14 +72,19 @@ private final class VisibilityHarness {
         pass.depthAttachment.clearDepth = 1
     }
 
-    func render(_ scene: SceneSnapshot, copy: Bool) throws -> (gpu: Double, cpu: Double, wall: Double) {
+    func render(_ scene: SceneSnapshot, copy: Bool, motion: StreetMotionDiagnostic? = nil) throws
+        -> (gpu: Double, cpu: Double, wall: Double, encode: Double) {
         let start = ProcessInfo.processInfo.systemUptime
-        guard let command = renderer.queue.makeCommandBuffer(),
-              renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command)
+        guard let command = renderer.queue.makeCommandBuffer()
+        else { throw VisibilityReferenceError.failed("command buffer") }
+        let encodeStart = ProcessInfo.processInfo.systemUptime
+        guard renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command,
+                              motionDiagnostic: motion)
         else { throw VisibilityReferenceError.failed("encode") }
         let encoded = ProcessInfo.processInfo.systemUptime
         if copy {
-            guard let blit = command.makeBlitCommandEncoder() else { throw VisibilityReferenceError.failed("readback") }
+            guard let readback, let blit = command.makeBlitCommandEncoder()
+            else { throw VisibilityReferenceError.failed("readback") }
             blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
                       sourceSize: .init(width: width, height: height, depth: 1), to: readback, destinationOffset: 0,
                       destinationBytesPerRow: stride, destinationBytesPerImage: stride * height)
@@ -64,11 +92,17 @@ private final class VisibilityHarness {
         }
         command.commit(); command.waitUntilCompleted()
         guard command.status == .completed else { throw VisibilityReferenceError.failed("command completion") }
+        if let motion, !motion.finishPending() {
+            throw VisibilityReferenceError.failed("motion diagnostic completion")
+        }
         return ((command.gpuEndTime - command.gpuStartTime) * 1000, (encoded - start) * 1000,
-                (ProcessInfo.processInfo.systemUptime - start) * 1000)
+                (ProcessInfo.processInfo.systemUptime - start) * 1000, (encoded - encodeStart) * 1000)
     }
 
-    func pixels() -> Data { Data(bytes: readback.contents(), count: stride * height) }
+    func pixels() throws -> Data {
+        guard let readback else { throw VisibilityReferenceError.failed("readback disabled") }
+        return Data(bytes: readback.contents(), count: stride * height)
+    }
 }
 
 /// A bounded CPU visibility reference; no GPU culling or production-scene claim.
@@ -96,8 +130,8 @@ func runVisibilityReference(evidenceDirectory: URL? = nil) throws {
     let mostlyOffscreen = layout(behind), mostlyVisible = layout(ahead, footprint: Bounds([-100, -100], [100, 20]))
     var scene = StreetSimulation(layout: mostlyOffscreen).snapshot
     func pair(_ scene: SceneSnapshot, full: VisibilityHarness, culled: VisibilityHarness) throws -> (Data, Data, StreetVisibilityStatistics) {
-        _ = try full.render(scene, copy: true); let expected = full.pixels()
-        _ = try culled.render(scene, copy: true); let actual = culled.pixels()
+        _ = try full.render(scene, copy: true); let expected = try full.pixels()
+        _ = try culled.render(scene, copy: true); let actual = try culled.pixels()
         guard expected == actual, full.renderer.visibilityStatistics == nil,
               let stats = culled.renderer.visibilityStatistics, stats.frustumUsable,
               stats.total >= stats.submitted else { throw VisibilityReferenceError.failed("matched frame or statistics") }
@@ -149,7 +183,7 @@ func runVisibilityReference(evidenceDirectory: URL? = nil) throws {
     let partialCull = try VisibilityHarness(layout: partial, culling: true)
     let emptyFull = try VisibilityHarness(layout: empty, culling: false)
     let (partialImage, partialCulledImage, _) = try pair(partialScene, full: partialFull, culled: partialCull)
-    _ = try emptyFull.render(partialScene, copy: true); let emptyImage = emptyFull.pixels()
+    _ = try emptyFull.render(partialScene, copy: true); let emptyImage = try emptyFull.pixels()
     var edgeChanges = 0, interiorChanges = 0
     for y in 0..<256 { for x in 0..<256 {
         let i = (y * 256 + x) * 4
@@ -168,15 +202,15 @@ func runVisibilityReference(evidenceDirectory: URL? = nil) throws {
     let casterScene = StreetSimulation(layout: caster).snapshot
     let casterNoShadow = try VisibilityHarness(layout: caster, culling: false)
     let emptyNoShadow = try VisibilityHarness(layout: empty, culling: false)
-    _ = try casterNoShadow.render(casterScene, copy: true); let noShadow = casterNoShadow.pixels()
+    _ = try casterNoShadow.render(casterScene, copy: true); let noShadow = try casterNoShadow.pixels()
     _ = try emptyNoShadow.render(casterScene, copy: true)
-    guard noShadow == emptyNoShadow.pixels() else { throw VisibilityReferenceError.failed("caster is not wholly offscreen") }
+    guard try noShadow == emptyNoShadow.pixels() else { throw VisibilityReferenceError.failed("caster is not wholly offscreen") }
     let casterFull = try VisibilityHarness(layout: caster, culling: false, shadow: shadow)
     let casterCull = try VisibilityHarness(layout: caster, culling: true, shadow: shadow)
     let emptyShadow = try VisibilityHarness(layout: empty, culling: true, shadow: shadow)
     let (casterImage, casterCulledImage, casterStats) = try pair(casterScene, full: casterFull, culled: casterCull)
     _ = try emptyShadow.render(casterScene, copy: true)
-    let noCasterShadow = emptyShadow.pixels()
+    let noCasterShadow = try emptyShadow.pixels()
     let changed = stride(from: 0, to: casterImage.count, by: 4).filter {
         casterImage[$0..<$0+4] != noCasterShadow[$0..<$0+4]
     }.count
