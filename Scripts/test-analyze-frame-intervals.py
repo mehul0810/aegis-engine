@@ -1,0 +1,58 @@
+"""Regress the normalized interval analyzer without a GPU or third-party packages."""
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).with_name("analyze-frame-intervals.py")
+
+
+class IntervalAnalysisTest(unittest.TestCase):
+    def analyze(self, content):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "intervals.txt")
+            path.write_bytes(content)
+            return subprocess.run([sys.executable, str(TOOL), str(path)],
+                                  capture_output=True, text=True, check=False)
+
+    def test_nearest_rank_and_budget(self):
+        data = b"\n".join(str(i).encode("ascii") for i in range(100, 0, -1)) + b"\n"
+        output = self.analyze(data)
+        self.assertEqual(output.returncode, 0)
+        self.assertIn("Presentation intervals: 100", output.stdout)
+        self.assertIn("p50: 50.000 ms | p95: 95.000 ms | p99: 99.000 ms | max: 100.000 ms", output.stdout)
+        self.assertIn("Over 1000/30 ms: 67/100", output.stdout)
+        self.assertIn("capture validity", output.stdout)
+
+    def test_small_sample_and_budget_boundary(self):
+        output = self.analyze(b"0\n33.33333333333333\n33.33333333333334\n")
+        self.assertEqual(output.returncode, 0)
+        self.assertIn("p50: 33.333 ms | p95: 33.333 ms | p99: 33.333 ms", output.stdout)
+        self.assertIn("Over 1000/30 ms: 1/3", output.stdout)
+
+    def test_accepts_maximum_sample_count(self):
+        output = self.analyze(b"0\n" * 100_000)
+        self.assertEqual(output.returncode, 0)
+        self.assertIn("Presentation intervals: 100000", output.stdout)
+
+    def test_rejects_invalid_or_oversized_input(self):
+        invalid = [b"", b"\n", b"1\n\n2", b"1\v2", b"-1", b"nan", b"inf", b"1e3", b"1,2",
+                   b" 1", b"\xff", b"9" * 400, b"0\n" * 100_001, b"0" * 1_048_577]
+        for data in invalid:
+            with self.subTest(data=data[:20], size=len(data)):
+                output = self.analyze(data)
+                self.assertEqual(output.returncode, 2)
+                self.assertIn("Cannot analyze:", output.stderr)
+
+    def test_missing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = subprocess.run([sys.executable, str(TOOL), str(Path(directory, "missing"))],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(output.returncode, 2)
+        self.assertIn("Cannot analyze:", output.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
