@@ -19,7 +19,7 @@ This audit maps the [renderer roadmap](render-roadmap.md) to the public engine. 
 | REN-013 GPU culling | Partial foundation | [Opt-in CPU frustum reference](../../Sources/Render/StreetFrustum.swift) skips bounded static street instances only; [Metal comparisons](../../Benchmarks/GPU/VisibilityReference.swift) preserve offscreen shadow casters. General GPU frustum and occlusion culling remain missing. |
 | REN-014 instancing | Partial | [StreetRenderer](../../Sources/Render/StreetRenderer.swift) batches fixed procedural geometry; [instanced reference](../../Benchmarks/GPU/InstancedReference.swift) tests material grouping. General scene batching remains open. |
 | REN-015 hierarchical LOD | Missing | No general LOD hierarchy. |
-| REN-016 motion vectors and history | Missing | No motion-vector or temporal-history pipeline. |
+| REN-016 motion vectors and history | Partial foundation | [Serial static-motion diagnostic](../../Sources/Render/StreetMotionDiagnostic.swift) and [Metal checks](../../Benchmarks/GPU/MotionReference.swift) validate camera-only vectors and conservative invalidation. Per-pixel reusable history, object motion and temporal reconstruction remain missing. |
 | REN-017 MetalFX | Missing | No MetalFX integration. |
 | REN-018 dynamic resolution | Missing | No runtime resolution controller or reconstruction. |
 | REN-019 GI probes | Missing | No global-illumination probes. |

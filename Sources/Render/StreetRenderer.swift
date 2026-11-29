@@ -84,6 +84,9 @@ public final class StreetRenderer {
     private let street: any MTLBuffer
     private let instanceCount: Int
     private let staticBounds: [StreetVisibilityBounds]?
+    private let motionDiagnosticsEnabled: Bool
+    private var cameraEpoch: UInt64 = 0
+    private weak var activeMotionDiagnostic: StreetMotionDiagnostic?
     private struct Decoration {
         let vertices: any MTLBuffer
         let indices: any MTLBuffer
@@ -120,13 +123,18 @@ public final class StreetRenderer {
                 instancedMaterials: StreetInstancedMaterials? = nil,
                 directionalShadow: StreetDirectionalShadow? = nil,
                 environment: StreetEnvironment? = nil,
-                staticFrustumCulling: Bool = false) throws {
+                staticFrustumCulling: Bool = false,
+                enableMotionDiagnostics: Bool = false) throws {
         if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
             throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
         }
         if staticFrustumCulling && !StreetGeometryBudget.supports(layout) {
             throw RenderError.badCommand("Visibility layout exceeds the bounded street limits")
         }
+        if enableMotionDiagnostics && !StreetGeometryBudget.supports(layout) {
+            throw RenderError.badCommand("Motion diagnostic layout exceeds the bounded street limits")
+        }
+        motionDiagnosticsEnabled = enableMotionDiagnostics
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
         cameraSession = session
@@ -294,24 +302,81 @@ public final class StreetRenderer {
     }
 
     /// Reset at route resets and discontinuous teleports. Each renderer owns its own session.
-    public func resetCamera() { cameraSession.reset() }
+    public func resetCamera() {
+        cameraSession.reset(); cameraEpoch &+= 1
+        activeMotionDiagnostic?.invalidate(.cameraReset)
+    }
+
+    /// Create one bounded serial diagnostic. A renderer must explicitly opt in at initialization.
+    public func makeMotionDiagnostic(width: Int, height: Int) throws -> StreetMotionDiagnostic {
+        guard motionDiagnosticsEnabled else { throw StreetMotionDiagnosticError.disabled }
+        guard activeMotionDiagnostic == nil else { throw StreetMotionDiagnosticError.alreadyCreated }
+        let diagnostic = try StreetMotionDiagnostic(owner: ObjectIdentifier(self), device: device, queue: queue,
+                                                     width: width, height: height)
+        activeMotionDiagnostic = diagnostic
+        return diagnostic
+    }
 
     /// Opt-in callers must supply elapsed seconds since the last successful submission.
     /// A successful encode advances the session; callers must submit that command buffer.
     /// With directional shadows enabled, `command` must come from this renderer's queue.
+    /// A motion diagnostic additionally requires a full-size, single-sample 2D color/depth
+    /// pass cleared with depth 1, no rasterization-rate map, and serial completion on this queue.
     @discardableResult
     public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer, elapsed: Float? = nil) -> Bool {
-        guard aspect.isFinite && aspect > 0 else { cameraStatus = .invalidInput; return false }
+                       command: any MTLCommandBuffer, elapsed: Float? = nil,
+                       motionDiagnostic: StreetMotionDiagnostic? = nil) -> Bool {
+        guard aspect.isFinite && aspect > 0 else {
+            cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
+        }
         // The tracked reusable shadow texture is synchronized only on this renderer's queue.
-        guard shadow == nil || command.commandQueue === queue else { return false }
+        guard shadow == nil || command.commandQueue === queue else {
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
+        }
+        if let active = activeMotionDiagnostic {
+            guard command.commandQueue === queue, command.status == .notEnqueued else {
+                active.invalidate(.invalidInput); return false
+            }
+            guard !active.hasPendingFrame else { return false }
+        }
+        if let diagnostic = motionDiagnostic {
+            guard motionDiagnosticsEnabled, diagnostic.owner == ObjectIdentifier(self),
+                  diagnostic.queue === queue, command.commandQueue === queue,
+                  let color = pass.colorAttachments[0].texture,
+                  let depth = pass.depthAttachment.texture,
+                  pass.colorAttachments[0].level == 0, pass.colorAttachments[0].slice == 0,
+                  pass.depthAttachment.level == 0, pass.depthAttachment.slice == 0,
+                  pass.colorAttachments[0].loadAction == .clear, pass.depthAttachment.loadAction == .clear,
+                  pass.depthAttachment.clearDepth == 1, color.textureType == .type2D, depth.textureType == .type2D,
+                  pass.renderTargetArrayLength <= 1, pass.rasterizationRateMap == nil,
+                  color.sampleCount == 1, depth.sampleCount == 1, depth.pixelFormat == Self.depthFormat,
+                  depth.width == color.width, depth.height == color.height else {
+                diagnostic.invalidate(.invalidInput); return false
+            }
+            guard !diagnostic.hasPendingFrame else { return false }
+            guard color.width == diagnostic.width, color.height == diagnostic.height,
+                  (pass.renderTargetWidth == 0 || pass.renderTargetWidth == diagnostic.width),
+                  (pass.renderTargetHeight == 0 || pass.renderTargetHeight == diagnostic.height) else {
+                diagnostic.invalidate(.resize); return false
+            }
+        }
         var next = cameraSession
         let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
         cameraStatus = cameraView.status
         guard let eye = cameraView.eye else {
             // Persist rejected seeds and mode changes, but never render an unchecked eye.
             cameraSession = next
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
             return false
+        }
+        let target = cameraView.target
+        let viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
+        var motionFrame: StreetMotionFrame?
+        if let diagnostic = motionDiagnostic {
+            guard let frame = diagnostic.prepare(matrix: viewProjection, cameraEpoch: cameraEpoch, driving: scene.driving) else {
+                diagnostic.invalidate(.invalidInput); return false
+            }
+            motionFrame = frame
         }
         let moving = Self.actors(scene)
         if let shadow {
@@ -320,7 +385,9 @@ public final class StreetRenderer {
             shadowPass.depthAttachment.loadAction = .clear
             shadowPass.depthAttachment.storeAction = .store
             shadowPass.depthAttachment.clearDepth = 1
-            guard let depthView = command.makeRenderCommandEncoder(descriptor: shadowPass) else { return false }
+            guard let depthView = command.makeRenderCommandEncoder(descriptor: shadowPass) else {
+                (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.submissionFailed); return false
+            }
             depthView.label = "Street directional shadow"
             depthView.setRenderPipelineState(shadow.pipeline)
             depthView.setDepthStencilState(depthState)
@@ -342,12 +409,11 @@ public final class StreetRenderer {
             }
             depthView.endEncoding()
         }
-        guard let view = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        cameraSession = next
-        let target = cameraView.target
+        guard let view = command.makeRenderCommandEncoder(descriptor: pass) else {
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.submissionFailed); return false
+        }
         view.label = "Street rendering"
         let lightRegion = pointLight?.region
-        let viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
         var camera = Camera(viewProjection: viewProjection,
                             eye: SIMD4(eye, 1),
                             lightPositionRange: SIMD4(pointLight?.position ?? .zero, pointLight?.range ?? 1),
@@ -370,6 +436,7 @@ public final class StreetRenderer {
         if var palette = instancedPalette {
             view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
         }
+        var nextVisibilityStatistics: StreetVisibilityStatistics?
         if let staticBounds {
             let frustum = StreetFrustum(worldToClip: viewProjection)
             // Draw contiguous visible runs from the immutable instance buffer;
@@ -378,8 +445,8 @@ public final class StreetRenderer {
                 view.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
                 view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
             }
-            visibilityStatistics = StreetVisibilityStatistics(total: instanceCount, submitted: counts.submitted,
-                                                               drawCalls: counts.drawCalls, frustumUsable: frustum != nil)
+            nextVisibilityStatistics = StreetVisibilityStatistics(total: instanceCount, submitted: counts.submitted,
+                                                                   drawCalls: counts.drawCalls, frustumUsable: frustum != nil)
         } else {
             view.setVertexBuffer(street, offset: 0, index: 1)
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
@@ -410,6 +477,49 @@ public final class StreetRenderer {
                                        indexBuffer: decoration.indices, indexBufferOffset: 0)
         }
         view.endEncoding()
+        if let diagnostic = motionDiagnostic, let frame = motionFrame {
+            let motionPass = MTLRenderPassDescriptor()
+            motionPass.colorAttachments[0].texture = diagnostic.texture
+            motionPass.colorAttachments[0].loadAction = .clear
+            motionPass.colorAttachments[0].storeAction = .store
+            motionPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+            motionPass.depthAttachment.texture = diagnostic.depth
+            motionPass.depthAttachment.loadAction = .clear
+            motionPass.depthAttachment.storeAction = .dontCare
+            motionPass.depthAttachment.clearDepth = 1
+            guard let motion = command.makeRenderCommandEncoder(descriptor: motionPass) else {
+                diagnostic.invalidate(.submissionFailed); return false
+            }
+            motion.label = "Static motion diagnostic"
+            motion.setRenderPipelineState(diagnostic.staticPipeline)
+            motion.setDepthStencilState(diagnostic.depthState)
+            var uniform = StreetMotionUniform(previousViewProjection: frame.previousViewProjection ?? frame.currentViewProjection,
+                                               viewportAndPair: [Float(frame.width), Float(frame.height),
+                                                                 frame.previousViewProjection == nil ? 0 : 1, 0])
+            motion.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
+            motion.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
+            motion.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
+            motion.setVertexBuffer(mesh, offset: 0, index: 0)
+            motion.setVertexBuffer(street, offset: 0, index: 1)
+            motion.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+            motion.setRenderPipelineState(diagnostic.unsupportedPipeline)
+            moving.withUnsafeBytes {
+                if let base = $0.baseAddress { motion.setVertexBytes(base, length: $0.count, index: 1) }
+            }
+            motion.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
+            if let decoration {
+                var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
+                motion.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
+                motion.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+                motion.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
+                                             indexBuffer: decoration.indices, indexBufferOffset: 0)
+            }
+            motion.endEncoding()
+            diagnostic.register(command, frame: frame, cameraEpoch: cameraEpoch)
+        }
+        if let nextVisibilityStatistics { visibilityStatistics = nextVisibilityStatistics }
+        if motionDiagnostic == nil { activeMotionDiagnostic?.registerUntracked(command, cameraEpoch: cameraEpoch) }
+        cameraSession = next
         return true
     }
 
