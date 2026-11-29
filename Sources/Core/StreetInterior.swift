@@ -5,6 +5,9 @@ public struct StreetInterior: Equatable, Sendable {
     public static let wallThickness: Float = 0.24
     public let bounds: Bounds
     public let doorway: Bounds
+    /// The ordered street-facing segments on either side of the doorway.
+    /// `walls` begins with these segments; remaining walls face the interior or room ends.
+    public let streetFacingWalls: [Bounds]
     public let walls: [Bounds]
     public let facingNegativeX: Bool
 
@@ -22,9 +25,10 @@ public struct StreetInterior: Equatable, Sendable {
         self.bounds = bounds
         facingNegativeX = frontAtLow
         doorway = Bounds([front.x, a], [front.y, b])
-        walls = [
-            Bounds([front.x, low.y], [front.y, a]),
-            Bounds([front.x, b], [front.y, high.y]),
+        let streetWalls = [Bounds([front.x, low.y], [front.y, a]),
+                           Bounds([front.x, b], [front.y, high.y])]
+        streetFacingWalls = streetWalls
+        walls = streetWalls + [
             Bounds([rear.x, low.y], [rear.y, high.y]),
             Bounds(low, [high.x, low.y + thickness]),
             Bounds([low.x, high.y - thickness], high),

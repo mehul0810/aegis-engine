@@ -106,7 +106,7 @@ public final class StreetRenderer {
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
     private struct FrontageResources {
-        let instanceIndex: Int
+        let selection: StreetFrontageSelection
         let pipeline: any MTLRenderPipelineState
         let baseColor: any MTLTexture
         let metallicRoughness: any MTLTexture
@@ -135,7 +135,7 @@ public final class StreetRenderer {
                 staticFrustumCulling: Bool = false,
                 enableMotionDiagnostics: Bool = false) throws {
         if let frontageMaterial, !frontageMaterial.supports(layout) {
-            throw RenderError.badCommand("Frontage must select a solid exterior in a bounded layout")
+            throw RenderError.badCommand("Frontage must select an exterior in a bounded layout")
         }
         if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
             throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
@@ -219,8 +219,8 @@ public final class StreetRenderer {
             shadow = nil
         }
         if let option = frontageMaterial {
-            guard let selected = built.frontageIndex else {
-                throw RenderError.badCommand("Selected frontage was not generated")
+            guard let selection = StreetFrontageSelection(indices: built.frontageIndices, instanceCount: props.count) else {
+                throw RenderError.badCommand("Selected frontage was not generated within the part limit")
             }
             let tile = option.tile
             let colorTexture = try Self.upload(device: device, mapped: true, width: tile.width, height: tile.height,
@@ -235,7 +235,7 @@ public final class StreetRenderer {
             let state = try device.makeRenderPipelineState(descriptor: d)
             let building = layout.buildings[option.buildingIndex]
             let side: Float = (building.lower.x + building.upper.x) * 0.5 < 0 ? -1 : 1
-            frontage = FrontageResources(instanceIndex: selected, pipeline: state, baseColor: colorTexture,
+            frontage = FrontageResources(selection: selection, pipeline: state, baseColor: colorTexture,
                                           metallicRoughness: dataTexture,
                                           parameters: [option.factors.metallic, option.factors.roughness,
                                                        1 / option.metersPerTile, side])
@@ -479,7 +479,7 @@ public final class StreetRenderer {
         }
         var nextVisibilityStatistics: StreetVisibilityStatistics?
         if let frontage {
-            // Only the selected shell uses the additional pipeline. Preserve
+            // Only selected exterior parts use the additional pipeline. Preserve
             // static ordering and keep all other instances on their original shader.
             var actualDraws = 0
             func draw(_ range: Range<Int>) {
@@ -489,19 +489,18 @@ public final class StreetRenderer {
                 actualDraws += 1
             }
             func drawRun(_ range: Range<Int>) {
-                guard range.contains(frontage.instanceIndex) else { draw(range); return }
-                let i = frontage.instanceIndex
-                draw(range.lowerBound..<i)
-                view.setRenderPipelineState(frontage.pipeline)
-                var parameters = frontage.parameters
-                var palette = instancedPalette ?? InstancedMaterialPalette(road: .zero, structures: .zero, vehicleBody: .zero)
-                view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
-                view.setFragmentBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
-                view.setFragmentTexture(frontage.baseColor, index: 0)
-                view.setFragmentTexture(frontage.metallicRoughness, index: 1)
-                draw(i..<(i + 1))
-                view.setRenderPipelineState(pipeline)
-                draw((i + 1)..<range.upperBound)
+                frontage.selection.forEach(in: range) { part, selected in
+                    guard selected else { draw(part); return }
+                    view.setRenderPipelineState(frontage.pipeline)
+                    var parameters = frontage.parameters
+                    var palette = instancedPalette ?? InstancedMaterialPalette(road: .zero, structures: .zero, vehicleBody: .zero)
+                    view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
+                    view.setFragmentBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
+                    view.setFragmentTexture(frontage.baseColor, index: 0)
+                    view.setFragmentTexture(frontage.metallicRoughness, index: 1)
+                    draw(part)
+                    view.setRenderPipelineState(pipeline)
+                }
             }
             if let staticBounds {
                 let frustum = StreetFrustum(worldToClip: viewProjection)
@@ -645,8 +644,8 @@ public final class StreetRenderer {
         }
     }
 
-    private static func buildStreet(_ layout: StreetLayout, frontageBuilding: Int?) -> (instances: [Instance], frontageIndex: Int?) {
-        var frontageIndex: Int?
+    private static func buildStreet(_ layout: StreetLayout, frontageBuilding: Int?) -> (instances: [Instance], frontageIndices: [Int]) {
+        var frontageIndices: [Int] = []
         let center = (layout.footprint.lower + layout.footprint.upper) * 0.5
         let extent = layout.footprint.upper - layout.footprint.lower
         var result: [Instance] = [
@@ -662,15 +661,23 @@ public final class StreetRenderer {
             result.append(Instance([layout.goal.x + Float(x),0.043,layout.goal.y],[0.65,0.01,2.0],[0.29,0.66,0.54],material: 5))
         }
         let palette: [SIMD3<Float>] = [[0.47,0.34,0.28],[0.46,0.45,0.40],[0.33,0.35,0.33]]
-        func roomPart(_ bounds: Bounds, above bottom: Float, to top: Float, color: SIMD3<Float>) {
+        func roomPart(_ bounds: Bounds, above bottom: Float, to top: Float, color: SIMD3<Float>,
+                      selectFrontage: Bool = false) {
             let c = (bounds.lower + bounds.upper) * 0.5
             let d = bounds.upper - bounds.lower
+            if selectFrontage && d.x > 0 && d.y > 0 && top > bottom { frontageIndices.append(result.count) }
             result.append(Instance([c.x,(top+bottom)*0.5,c.y],[d.x,top-bottom,d.y],color, surface: .structures))
         }
         for (i, bounds) in layout.buildings.enumerated() {
             if let room = layout.interiors[i] {
-                for wall in room.walls { roomPart(wall, above: 0, to: 3.4, color: [0.44,0.36,0.27]) }
-                roomPart(room.doorway, above: 2.85, to: 3.4, color: [0.44,0.36,0.27])
+                let selected = i == frontageBuilding
+                for wall in room.streetFacingWalls {
+                    roomPart(wall, above: 0, to: 3.4, color: [0.44,0.36,0.27], selectFrontage: selected)
+                }
+                for wall in room.walls.dropFirst(room.streetFacingWalls.count) {
+                    roomPart(wall, above: 0, to: 3.4, color: [0.44,0.36,0.27])
+                }
+                roomPart(room.doorway, above: 2.85, to: 3.4, color: [0.44,0.36,0.27], selectFrontage: selected)
                 roomPart(bounds, above: 3.4, to: 3.57, color: [0.26,0.24,0.21])
                 roomPart(bounds, above: -0.03, to: 0.025, color: [0.30,0.24,0.19])
                 continue
@@ -680,7 +687,7 @@ public final class StreetRenderer {
             let h: Float = 9+Float(i%3)*2.5
             let sign: Float = center.x < 0 ? -1 : 1
             let wallX = sign < 0 ? bounds.upper.x : bounds.lower.x
-            if i == frontageBuilding { frontageIndex = result.count }
+            if i == frontageBuilding { frontageIndices.append(result.count) }
             result.append(Instance([center.x,h*0.5,center.y],[d.x,h,d.y],palette[i%palette.count], surface: .structures))
             for level in 0..<3 {
                 let y = 2.4 + Float(level)*2.7
@@ -698,7 +705,7 @@ public final class StreetRenderer {
                 result.append(Instance([sign*7.93,4,Float(z)],[0.64,0.11,0.2],[0.72,0.58,0.36],material: 5))
             }
         }
-        return (result, frontageIndex)
+        return (result, frontageIndices)
     }
 
     private static func actors(_ s: SceneSnapshot) -> [Instance] {

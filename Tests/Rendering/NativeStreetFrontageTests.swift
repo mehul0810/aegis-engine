@@ -116,7 +116,27 @@ final class NativeStreetFrontageTests: XCTestCase {
                 count + (labBase[i..<(i + 4)] == labPixels[i..<(i + 4)] ? 0 : 1)
             }
             XCTAssertGreaterThan(labChanged, 100, "The native lab's initial view must show the mapped frontage")
-            print("Native host mapped frontage integration: \(changed) changed front-view pixels and \(labChanged) lab-view pixels; direct renderer controls match.")
+            let roomBounds = Bounds([9, -6], [16, 6])
+            let room = try XCTUnwrap(StreetInterior(bounds: roomBounds, doorCenter: 0, doorWidth: 2.2))
+            let roomLayout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [roomBounds],
+                                          playerStart: [4, 0], carStart: [-20, 14], goal: [0, -32], interiors: [0: room])
+            let roomOption = Self.material(index: 0)
+            let roomHost = try Application(layout: roomLayout, title: "Test", presentation: nil,
+                                           decoration: nil, pointLight: nil, frontageMaterial: roomOption)
+                .makeRenderer(device: device)
+            let roomDirect = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: roomLayout,
+                                                 frontageMaterial: roomOption)
+            let roomBase = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: roomLayout)
+            var roomScene = StreetSimulation(layout: roomLayout).snapshot
+            roomScene.player.heading = .pi / 2
+            let roomPixels = try render(roomHost, scene: roomScene)
+            XCTAssertEqual(roomPixels, try render(roomDirect, scene: roomScene))
+            let roomPlain = try render(roomBase, scene: roomScene)
+            let roomChanged = stride(from: 0, to: roomPlain.count, by: 4).reduce(0) { count, i in
+                count + (roomPlain[i..<(i + 4)] == roomPixels[i..<(i + 4)] ? 0 : 1)
+            }
+            XCTAssertGreaterThan(roomChanged, 100, "The native host must render the selected room frontage")
+            print("Native host mapped frontage integration: \(changed) solid, \(labChanged) lab and \(roomChanged) room pixels changed; direct controls match.")
         }
     }
 }

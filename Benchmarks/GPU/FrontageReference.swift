@@ -8,7 +8,7 @@ private enum FrontageReferenceError: Error, CustomStringConvertible {
     var description: String { if case let .failed(s) = self { return "Frontage reference failed: \(s)" }; return "Frontage reference failed" }
 }
 
-private final class FrontageHarness {
+final class FrontageHarness {
     let renderer: StreetRenderer
     let width: Int, height: Int, stride: Int
     let color: any MTLTexture, depth: any MTLTexture, readback: any MTLBuffer
@@ -16,11 +16,12 @@ private final class FrontageHarness {
     init(material: StreetFrontageMaterial?, layout: StreetLayout = .testStreet,
          width: Int = 512, height: Int = 512, hdr: Bool = false,
          shadow: StreetDirectionalShadow? = nil, environment: StreetEnvironment? = nil,
-         palette: StreetInstancedMaterials? = nil, culling: Bool = false) throws {
+         palette: StreetInstancedMaterials? = nil, culling: Bool = false,
+         decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil) throws {
         self.width = width; self.height = height; stride = width * (hdr ? 8 : 4)
         renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb, layout: layout,
-                                      instancedMaterials: palette, frontageMaterial: material,
-                                      directionalShadow: shadow, environment: environment, staticFrustumCulling: culling)
+                                      decoration: decoration, pointLight: pointLight, instancedMaterials: palette,
+                                      frontageMaterial: material, directionalShadow: shadow, environment: environment, staticFrustumCulling: culling)
         let c = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb,
                                                           width: width, height: height, mipmapped: false)
         c.usage = [.renderTarget, .shaderRead]; c.storageMode = .private

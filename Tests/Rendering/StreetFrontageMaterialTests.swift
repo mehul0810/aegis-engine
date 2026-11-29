@@ -40,7 +40,7 @@ final class StreetFrontageMaterialTests: XCTestCase {
         let room = try XCTUnwrap(StreetInterior(bounds: roomBounds, doorCenter: -5, doorWidth: 2))
         let roomLayout = StreetLayout(footprint: Bounds([-20, -20], [20, 20]), buildings: [roomBounds],
                                       playerStart: [0, 0], carStart: [1, 0], goal: [0, -10], interiors: [0: room])
-        XCTAssertFalse(material.supports(roomLayout))
+        XCTAssertTrue(material.supports(roomLayout))
         let straddling = StreetLayout(footprint: Bounds([-20, -20], [20, 20]), buildings: [Bounds([-1, -1], [1, 1])],
                                       playerStart: [0, 0], carStart: [1, 0], goal: [0, -10])
         XCTAssertFalse(material.supports(straddling))

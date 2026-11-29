@@ -1,6 +1,6 @@
 import AegisCore
 
-/// One explicitly selected solid exterior shell's street-facing X plane.
+/// One selected building's street-facing exterior: a shell, or room walls and lintel.
 /// Sources are bounded RGBA8 images; an optional shared pixel rectangle is copied
 /// before mip generation so atlas neighbors cannot bleed into a repeated tile.
 public struct StreetFrontageMaterial: Equatable, Sendable {
@@ -35,8 +35,7 @@ public struct StreetFrontageMaterial: Equatable, Sendable {
     }
 
     func supports(_ layout: StreetLayout) -> Bool {
-        guard StreetGeometryBudget.supports(layout), layout.buildings.indices.contains(buildingIndex),
-              layout.interiors[buildingIndex] == nil else { return false }
+        guard StreetGeometryBudget.supports(layout), layout.buildings.indices.contains(buildingIndex) else { return false }
         let bounds = layout.buildings[buildingIndex]
         return bounds.lower.x < bounds.upper.x && bounds.lower.y < bounds.upper.y
             && (bounds.upper.x < 0 || bounds.lower.x > 0)
