@@ -1,0 +1,26 @@
+"""Check malformed demo arguments fail before a window is opened."""
+
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+DEMO = Path(sys.argv.pop(1)).resolve()
+
+
+class DemoArgumentsTest(unittest.TestCase):
+    def test_invalid_arguments_fail_with_usage(self):
+        cases = [["--fps"], ["--fps", "120"], ["--fps", "0"],
+                 ["--fps", "--window-smoke"], ["--record-presentation"],
+                 ["--record-presentation", "--window-smoke"],
+                 ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],
+                 ["--unexpected"]]
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Usage: aegis-demo", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

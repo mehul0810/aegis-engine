@@ -117,10 +117,13 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let probe: WindowProbe?
     private let intervals: PresentationIntervals?
     private let intervalsURL: URL?
+    private let frameRate: NativeStreetFrameRate
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
-         pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil) {
+         pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
+         frameRate: NativeStreetFrameRate = .thirty) {
         self.probe = probe
+        self.frameRate = frameRate
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
         self.layout = layout
@@ -137,7 +140,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
-            scene.preferredFramesPerSecond = 30
+            scene.preferredFramesPerSecond = frameRate.rawValue
             let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
@@ -161,6 +164,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
             }
             if probe != nil {
+                print("Native window requested \(scene.preferredFramesPerSecond) FPS.")
                 w.orderBack(nil)
             } else {
                 w.makeKeyAndOrderFront(nil)
@@ -217,16 +221,22 @@ public struct NativeStreetPresentation {
     }
 }
 
+/// Bounded requests to the display scheduler. Actual presentation cadence depends on the display and workload.
+public enum NativeStreetFrameRate: Int, Sendable {
+    case thirty = 30
+    case sixty = 60
+}
+
 /// Native AppKit host for the current street lab. Call on the main thread; this owns the app loop.
 /// This is the first consumer seam, not a stable or general-purpose engine SDK.
 @MainActor
 public enum NativeStreetApp {
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
                            decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
-                           intervalsURL: URL? = nil) {
+                           intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
-                                   pointLight: pointLight, intervalsURL: intervalsURL)
+                                   pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -273,11 +283,13 @@ extension NativeStreetApp {
     /// Diagnostic entry point for a standalone CLI. Verifies presentation by the window server
     /// without taking keyboard focus. It does not measure gameplay performance or inspect pixels.
     public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
-                                   pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil) throws -> Int {
+                                   pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil,
+                                   frameRate: NativeStreetFrameRate = .thirty) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
-                                   pointLight: pointLight, probe: probe, intervalsURL: intervalsURL)
+                                   pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
+                                   frameRate: frameRate)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
