@@ -142,6 +142,39 @@ func runMaterialReference() throws {
     let resolvedHDR = try render(mesh(color: [1, 1, 1], metallic: 1, roughness: 0.2), hdr: true, resolve: true)
     let sideNormal = simd_normalize(SIMD3<Float>(0.9, 0, 0.436))
     let sideMesh = try mesh(color: tint, metallic: 0, roughness: 0.8, normal: sideNormal)
+    // Independent CPU evaluation of the documented direct-light reference,
+    // before tone mapping. These checks do not use another GPU material path
+    // as their expected value and do not assert calibrated real-world units.
+    func cpuReference(base: SIMD3<Float>, metallic: Float, roughness: Float) -> SIMD3<Float> {
+        let view = simd_normalize(eye - point), halfVector = simd_normalize(sun + view)
+        let nl = max(0, simd_dot(n, sun)), nv = max(0, simd_dot(n, view))
+        let nh = max(0, simd_dot(n, halfVector)), vh = max(0, simd_dot(view, halfVector))
+        let alpha = max(roughness, 0.05) * max(roughness, 0.05), a2 = alpha * alpha
+        let denominator = nh * nh * (a2 - 1) + 1
+        let distribution = a2 / (Float.pi * denominator * denominator)
+        let gl = nl + sqrt(a2 + (1 - a2) * nl * nl)
+        let gv = nv + sqrt(a2 + (1 - a2) * nv * nv)
+        let visibility = 1 / (gl * gv)
+        var result = SIMD3<Float>.zero
+        for channel in 0..<3 {
+            let f0 = 0.04 * (1 - metallic) + base[channel] * metallic
+            let fresnel = f0 + (1 - f0) * pow(1 - vh, 5)
+            let diffuse = (1 - fresnel) * (1 - metallic) * base[channel] / Float.pi
+            result[channel] = base[channel] * (1 - metallic) * 0.03
+                + (diffuse + fresnel * distribution * visibility) * nl * 3
+        }
+        return result
+    }
+    var referenceRelativeError: Float = 0
+    let referenceCases: [(Float, Float)] = [(0, 0.8), (1, 0.8), (1, 0.2)]
+    for (metallic, roughness) in referenceCases {
+        let gpu = try render(mesh(color: tint, metallic: metallic, roughness: roughness), hdr: true)
+        let expected = cpuReference(base: tint, metallic: metallic, roughness: roughness)
+        for channel in 0..<3 {
+            let relativeError = abs(gpu[channel] - expected[channel]) / max(expected[channel], 0.01)
+            referenceRelativeError = max(referenceRelativeError, relativeError)
+        }
+    }
     guard let local = ScenePointLight(position: [0, 2.5, 10], linearColor: [1, 1, 1], range: 4, intensity: 8,
                                       region: Bounds([-8, -8], [8, 12])) else {
         throw MaterialReferenceError.invalid("invalid synthetic light")
@@ -237,10 +270,14 @@ func runMaterialReference() throws {
     print("Material reference linear HDR RGB: \(brightHDR); zero-roughness control: \(extremeHDR).")
     print("Material reference V3 loaded-asset delta: \(difference(matte, loaded)); legacy texture delta: \(difference(legacyPlain, legacyTextured)).")
     print("Material reference local-light RGB: \(noLocal) → \(withLocal); HDR resolve: \(resolvedHDR).")
+    print("Direct-light HDR maximum relative error vs independent CPU equation: \(referenceRelativeError).")
     print("Linear map/scalar delta: \(difference(mappedFactors, scalarFactors)); unused channel delta: \(difference(mappedFactors, mapOtherChannels)).")
     print("Normal tangent controls (+/−): \(difference(normalPlus, normalPlusControl))/\(difference(normalMinus, normalMinusControl)); handedness difference: \(difference(normalPlus, normalMinus)).")
     print("Combined map HDR/control delta: \(difference(combinedHDR, combinedControl)); V4 loader delta: \(difference(combinedHDR, loadedMapped)).")
     print("Minified color/data/normal map maximum delta vs averaged control: \(mipDelta).")
+    guard referenceRelativeError <= 0.02 else {
+        throw MaterialReferenceError.invalid("direct-light HDR differs from the independent CPU reference")
+    }
     guard mipDelta <= 2 else { throw MaterialReferenceError.invalid("minified maps did not approach their linear-light controls") }
     guard difference(mappedFactors, scalarFactors) <= 1, difference(mappedFactors, mapOtherChannels) <= 1 else {
         throw MaterialReferenceError.invalid("metallic–roughness map channels or linear sampling differ from scalar controls")
