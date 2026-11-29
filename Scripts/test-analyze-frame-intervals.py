@@ -10,11 +10,11 @@ TOOL = Path(__file__).with_name("analyze-frame-intervals.py")
 
 
 class IntervalAnalysisTest(unittest.TestCase):
-    def analyze(self, content):
+    def analyze(self, content, *arguments):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "intervals.txt")
             path.write_bytes(content)
-            return subprocess.run([sys.executable, str(TOOL), str(path)],
+            return subprocess.run([sys.executable, str(TOOL), str(path), *arguments],
                                   capture_output=True, text=True, check=False)
 
     def test_nearest_rank_and_budget(self):
@@ -36,6 +36,20 @@ class IntervalAnalysisTest(unittest.TestCase):
         output = self.analyze(b"0\n" * 100_000)
         self.assertEqual(output.returncode, 0)
         self.assertIn("Presentation intervals: 100000", output.stdout)
+
+    def test_selects_budget_for_target_fps(self):
+        for fps, expected in [(30, 1), (60, 3), (75, 4), (120, 5)]:
+            with self.subTest(fps=fps):
+                output = self.analyze(b"8\n9\n16\n17\n33\n34\n", "--fps", str(fps))
+                self.assertEqual(output.returncode, 0)
+                self.assertIn(f"Over 1000/{fps} ms: {expected}/6", output.stdout)
+
+    def test_rejects_invalid_target_fps(self):
+        for fps in ("29", "121", "0", "60.5", "nan"):
+            with self.subTest(fps=fps):
+                output = self.analyze(b"16\n", "--fps", fps)
+                self.assertEqual(output.returncode, 2)
+                self.assertIn("FPS must be an integer between 30 and 120", output.stderr)
 
     def test_rejects_invalid_or_oversized_input(self):
         invalid = [b"", b"\n", b"1\n\n2", b"1\v2", b"-1", b"nan", b"inf", b"1e3", b"1,2",

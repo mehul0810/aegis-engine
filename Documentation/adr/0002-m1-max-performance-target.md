@@ -1,6 +1,6 @@
 # ADR 0002: Target 4K output at 60 FPS on M1 Max
 
-**Status:** Accepted as a project target; not demonstrated.
+**Status:** Amended by ADR 0003. The M1 Max reference gate remains a target, not a demonstrated result.
 
 **Problem and alternatives:** The earlier target was 4K output at 30 FPS on an 8 GB original M1. The project owner chose a higher performance target for the available M1 Max with 32 GB unified memory. Alternatives include keeping the original M1 as the primary target or requiring native-resolution 4K only.
 
