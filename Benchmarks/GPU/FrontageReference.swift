@@ -236,8 +236,14 @@ func runFrontageReference(evidenceDirectory: URL? = nil) throws {
     let correctGray = try FrontageHarness(material: gray(188)).render(grazing).0
     let wrongGray = try FrontageHarness(material: gray(128)).render(grazing).0
     func colorError(_ a: Data, _ b: Data) -> Int {
-        stride(from: 0, to: a.count, by: 4).reduce(0) { $0 + abs(Int(a[$1]) - Int(b[$1]))
-            + abs(Int(a[$1+1]) - Int(b[$1+1])) + abs(Int(a[$1+2]) - Int(b[$1+2])) }
+        var total = 0
+        for pixel in stride(from: 0, to: a.count, by: 4) {
+            let red: Int = Int(a[pixel]) - Int(b[pixel])
+            let green: Int = Int(a[pixel + 1]) - Int(b[pixel + 1])
+            let blue: Int = Int(a[pixel + 2]) - Int(b[pixel + 2])
+            total += abs(red) + abs(green) + abs(blue)
+        }
+        return total
     }
     let mipError = colorError(minified, correctGray), wrongError = colorError(minified, wrongGray)
     guard wrongError > 1000, mipError * 10 < wrongError else {
