@@ -20,16 +20,20 @@ private struct Vertex {
     let texcoord: SIMD4<Float>
 }
 
+// The opaque legacy path ignores color alpha. It carries a bounded surface tag
+// for the opt-in instanced material pipeline without growing each instance.
+private enum InstancedSurface: Int { case legacy = 1, road = 2, structures = 3, vehicleBody = 4 }
+
 private struct Instance {
     var originHeading: SIMD4<Float>
     var scaleMaterial: SIMD4<Float>
     var color: SIMD4<Float>
 
     init(_ pos: SIMD3<Float>, _ scale: SIMD3<Float>, _ rgb: SIMD3<Float>,
-         material: Float = 0, heading: Float = 0) {
+         material: Float = 0, heading: Float = 0, surface: InstancedSurface = .legacy) {
         originHeading = SIMD4(pos, heading)
         scaleMaterial = SIMD4(scale, material)
-        color = SIMD4(rgb, 1)
+        color = SIMD4(rgb, Float(surface.rawValue))
     }
 }
 
@@ -63,19 +67,22 @@ public final class StreetRenderer {
     }
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
+    private let instancedPalette: InstancedMaterialPalette?
     private var cameraSession: StreetCameraSession
     public private(set) var cameraStatus: StreetCameraStatus = .legacy
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                 cameraOccluders: CameraOccluders = .empty,
-                cameraContinuity: StreetCameraContinuityOptions? = nil) throws {
+                cameraContinuity: StreetCameraContinuityOptions? = nil,
+                instancedMaterials: StreetInstancedMaterials? = nil) throws {
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
         cameraSession = session
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         self.pointLight = pointLight
+        instancedPalette = instancedMaterials?.palette
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -84,7 +91,15 @@ public final class StreetRenderer {
         let d = MTLRenderPipelineDescriptor()
         d.label = "Street / forward opaque"
         d.vertexFunction = library.makeFunction(name: "street_vertex")
-        d.fragmentFunction = library.makeFunction(name: color == ToneMapPass.sceneFormat ? "street_fragment_hdr" : "street_fragment")
+        let isHDR = color == ToneMapPass.sceneFormat
+        let fragmentName: String
+        if instancedPalette != nil {
+            fragmentName = isHDR ? "street_fragment_instanced_material_hdr" : "street_fragment_instanced_material"
+        } else {
+            fragmentName = isHDR ? "street_fragment_hdr" : "street_fragment"
+        }
+        guard let fragment = library.makeFunction(name: fragmentName) else { throw RenderError.resources }
+        d.fragmentFunction = fragment
         d.colorAttachments[0].pixelFormat = color
         d.depthAttachmentPixelFormat = Self.depthFormat
         pipeline = try device.makeRenderPipelineState(descriptor: d)
@@ -180,6 +195,9 @@ public final class StreetRenderer {
         view.setVertexBuffer(mesh, offset: 0, index: 0)
         view.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
         view.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
+        if var palette = instancedPalette {
+            view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
+        }
         view.setVertexBuffer(street, offset: 0, index: 1)
         view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
         let moving = Self.actors(scene)
@@ -242,7 +260,7 @@ public final class StreetRenderer {
         let extent = layout.footprint.upper - layout.footprint.lower
         var result: [Instance] = [
             Instance([center.x,-0.14,center.y],[extent.x,0.26,extent.y],[0.25,0.24,0.21]),
-            Instance([0,0,center.y],[15.8,0.07,extent.y],[0.095,0.10,0.11]),
+            Instance([0,0,center.y],[15.8,0.07,extent.y],[0.095,0.10,0.11], surface: .road),
             Instance([-8.5,0.17,center.y],[1.9,0.35,extent.y],[0.46,0.41,0.34]),
             Instance([8.5,0.17,center.y],[1.9,0.35,extent.y],[0.46,0.41,0.34])
         ]
@@ -256,7 +274,7 @@ public final class StreetRenderer {
         func roomPart(_ bounds: Bounds, above bottom: Float, to top: Float, color: SIMD3<Float>) {
             let c = (bounds.lower + bounds.upper) * 0.5
             let d = bounds.upper - bounds.lower
-            result.append(Instance([c.x,(top+bottom)*0.5,c.y],[d.x,top-bottom,d.y],color))
+            result.append(Instance([c.x,(top+bottom)*0.5,c.y],[d.x,top-bottom,d.y],color, surface: .structures))
         }
         for (i, bounds) in layout.buildings.enumerated() {
             if let room = layout.interiors[i] {
@@ -271,7 +289,7 @@ public final class StreetRenderer {
             let h: Float = 9+Float(i%3)*2.5
             let sign: Float = center.x < 0 ? -1 : 1
             let wallX = sign < 0 ? bounds.upper.x : bounds.lower.x
-            result.append(Instance([center.x,h*0.5,center.y],[d.x,h,d.y],palette[i%palette.count]))
+            result.append(Instance([center.x,h*0.5,center.y],[d.x,h,d.y],palette[i%palette.count], surface: .structures))
             for level in 0..<3 {
                 let y = 2.4 + Float(level)*2.7
                 result.append(Instance([wallX-sign*0.05,y-0.9,center.y],[0.20,0.25,d.y],[0.26,0.23,0.18]))
@@ -297,7 +315,8 @@ public final class StreetRenderer {
             let p = s.car
             let sn = sin(-p.heading), cs = cos(-p.heading)
             let world = SIMD3(p.position.x+cs*local.x-sn*local.z,local.y,p.position.y+sn*local.x+cs*local.z)
-            a.append(Instance(world, size, c, material: material, heading: -p.heading))
+            a.append(Instance(world, size, c, material: material, heading: -p.heading,
+                              surface: material == 3 ? .vehicleBody : .legacy))
         }
         add([0,0.58,0],[1.81,0.58,4.27],[0.125,0.21,0.24],3)
         add([0,1.05,0.28],[1.57,0.53,2.16],[0.062,0.11,0.14],4)

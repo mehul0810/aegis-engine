@@ -4,7 +4,7 @@ using namespace metal;
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
-struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; };
+struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; };
 
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex *mesh [[buffer(0)]],
@@ -24,6 +24,7 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.color = prop.color;
     out.material = prop.scaleMaterial.w;
     out.uv = meshVertex.texcoord.xy;
+    out.surface = uint(prop.color.a);
     return out;
 }
 
@@ -132,4 +133,29 @@ fragment float4 street_fragment_material_textured(Varying in [[stage_in]], const
                                                   texture2d<float> baseColor [[texture(0)]]) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     return shade_material(in, camera, factors, baseColor.sample(uvSampler, in.uv).rgb);
+}
+
+// Fixed, bounded palette for instanced street surfaces; alpha carries an internal
+// group tag and does not affect opaque output. Untagged or disabled groups keep
+// their original shader, including the HDR-specific emissive treatment.
+struct InstancedMaterialPalette { float4 road; float4 structures; float4 vehicleBody; };
+
+static float4 shade_instanced(Varying in, constant Camera &camera,
+                              constant InstancedMaterialPalette &palette, bool hdr) {
+    float4 selected = float4(0);
+    if (in.surface == 2) selected = palette.road;
+    else if (in.surface == 3) selected = palette.structures;
+    else if (in.surface == 4) selected = palette.vehicleBody;
+    if (selected.z > 0.5f) return shade_material(in, camera, selected.xy, float3(1.0f));
+    return shade_street(in, camera, hdr, float3(1.0f));
+}
+
+fragment float4 street_fragment_instanced_material(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                   constant InstancedMaterialPalette &palette [[buffer(1)]]) {
+    return shade_instanced(in, camera, palette, false);
+}
+
+fragment float4 street_fragment_instanced_material_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                       constant InstancedMaterialPalette &palette [[buffer(1)]]) {
+    return shade_instanced(in, camera, palette, true);
 }

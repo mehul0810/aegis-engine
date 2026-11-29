@@ -166,17 +166,20 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let frameRate: NativeStreetFrameRate
     private let cameraOccluders: CameraOccluders
     private let cameraContinuity: StreetCameraContinuityOptions?
+    private let instancedMaterials: StreetInstancedMaterials?
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
          frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty,
          cameraContinuity: StreetCameraContinuityOptions? = nil,
+         instancedMaterials: StreetInstancedMaterials? = nil,
          cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
         self.frameRate = frameRate
         self.cameraOccluders = cameraOccluders
         self.cameraContinuity = cameraContinuity
+        self.instancedMaterials = instancedMaterials
         self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
@@ -191,7 +194,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         do {
             let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
                                               pointLight: pointLight, cameraOccluders: cameraOccluders,
-                                              cameraContinuity: cameraContinuity)
+                                              cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -323,12 +326,13 @@ public enum NativeStreetApp {
                            intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty,
                            cameraOccluders: CameraOccluders = .empty,
                            cameraContinuity: StreetCameraContinuityOptions? = nil,
+                           instancedMaterials: StreetInstancedMaterials? = nil,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
-                                   cameraStatusChanged: cameraStatusChanged)
+                                   instancedMaterials: instancedMaterials, cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -385,13 +389,15 @@ extension NativeStreetApp {
                                    frameRate: NativeStreetFrameRate = .thirty,
                                    cameraOccluders: CameraOccluders = .empty,
                                    cameraContinuity: StreetCameraContinuityOptions? = nil,
+                                   instancedMaterials: StreetInstancedMaterials? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
-                                   cameraContinuity: cameraContinuity, cameraStatusChanged: cameraStatusChanged)
+                                   cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
+                                   cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {

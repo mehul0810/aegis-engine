@@ -15,6 +15,7 @@ do {
     var smoke = false
     var continuity = false
     var materialLab = false
+    var instancedMaterials = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -26,6 +27,8 @@ do {
             continuity = true
         case "--material-lab" where !materialLab:
             materialLab = true
+        case "--instanced-materials" where !instancedMaterials:
+            instancedMaterials = true
         case "--fps" where !hasFrameRate:
             guard let value = arguments.popFirst(), let number = Int(value),
                   let parsed = NativeStreetFrameRate(rawValue: number) else { throw DemoArgumentsError.usage }
@@ -62,6 +65,10 @@ do {
     } else {
         decoration = nil
     }
+    let surfaces: StreetInstancedMaterials? = instancedMaterials ? StreetInstancedMaterials(
+        road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.9)!,
+        structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.75)!,
+        vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.65, roughness: 0.35)!) : nil
     let camera = continuity ? StreetCameraContinuityOptions(
         proxy: CameraVisibilityProxy(lower: [-0.275, 0, -0.17], upper: [0.275, 1.815, 0.17])!,
         anticipation: 6.5, speed: 6) : nil
@@ -74,14 +81,14 @@ do {
     if smoke {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
-                                                    cameraContinuity: camera, cameraStatusChanged: report)
+                                                    cameraContinuity: camera, instancedMaterials: surfaces, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
-                            cameraContinuity: camera, cameraStatusChanged: report)
+                            cameraContinuity: camera, instancedMaterials: surfaces, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab] [--instanced-materials] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))
