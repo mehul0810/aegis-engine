@@ -126,8 +126,8 @@ func runInstancedReference() throws {
     guard isolated.allSatisfy({ $0 >= 30 }), let samplePixel = carPixel else {
         throw InstancedReferenceError.invalid("insufficient isolated group samples")
     }
-    // The additional fragment binding must not change either legacy or V3
-    // decoration shading. This foreground synthetic quad covers the reference view.
+    // The instanced palette binding must not leak into decoration shading.
+    // This synthetic quad covers the reference view.
     let vertices = [SceneMesh.Vertex(position: [-4, 0, 9], normal: [0, 0, 1]),
                     SceneMesh.Vertex(position: [6, 0, 9], normal: [0, 0, 1]),
                     SceneMesh.Vertex(position: [6, 5, 9], normal: [0, 0, 1]),
@@ -137,10 +137,16 @@ func runInstancedReference() throws {
           let texturedProp = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
                                        linearColor: [0.4, 0.3, 0.2], baseColor: texture),
           let pbrProp = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], linearColor: [0.4, 0.3, 0.2],
-                                  baseColor: texture, metallicRoughness: vehicle) else {
+                                  baseColor: texture, metallicRoughness: vehicle),
+          let dataMap = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0, 140, 180, 255]),
+          let normalMap = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [160, 128, 250, 255]),
+          let mappedProp = SceneMesh(vertices: vertices.map {
+              SceneMesh.Vertex(position: $0.position, normal: $0.normal, uv: $0.uv, tangent: [1, 0, 0, 1])
+          }, indices: [0, 1, 2, 0, 2, 3], linearColor: [0.4, 0.3, 0.2], baseColor: texture,
+                                     metallicRoughness: vehicle, metallicRoughnessMap: dataMap, normalMap: normalMap) else {
         throw InstancedReferenceError.invalid("invalid synthetic decoration")
     }
-    for prop in [legacyProp, texturedProp, pbrProp] {
+    for prop in [legacyProp, texturedProp, pbrProp, mappedProp] {
         let control = try capture(nil, decoration: prop)
         let candidate = try capture(mixed, decoration: prop)
         guard changed(control, candidate) == 0 else {
@@ -169,7 +175,7 @@ func runInstancedReference() throws {
     }
     print("Instanced reference changed pixels (road / structure / vehicle): \(counts).")
     print("Mixed groups preserve isolated pixels: \(isolated); empty options match legacy; HDR resolve passed.")
-    print("Legacy, textured and PBR decorations remain unchanged with the instanced palette.")
+    print("Legacy, textured, PBR and mapped decorations remain unchanged with the instanced palette.")
     print("Vehicle roughness changed \(roughnessPixels) pixels; metalness changed \(metalnessPixels) pixels.")
 
     func time(_ options: StreetInstancedMaterials?) throws -> (FrameStatistics, FrameStatistics) {

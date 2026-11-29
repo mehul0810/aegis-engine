@@ -17,7 +17,7 @@ private enum MaterialReferenceError: Error, CustomStringConvertible {
 }
 
 /// Render the real decoration pipeline with original synthetic geometry. This is a
-/// numerical smoke check, not a photorealism, performance or display acceptance test.
+/// numerical and equal-workload offscreen check, not a photorealism or display test.
 func runMaterialReference() throws {
     let size = 256
     let layout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [],
@@ -41,16 +41,24 @@ func runMaterialReference() throws {
         SceneMesh.Vertex(position: [-3, 4.5, 9], normal: n, uv: [0, 1])
     ]
     func mesh(color: SIMD3<Float>, metallic: Float, roughness: Float, pixel: UInt8? = nil,
-              normal: SIMD3<Float>? = nil) throws -> SceneMesh {
+              normal: SIMD3<Float>? = nil, materialPixel: [UInt8]? = nil,
+              normalPixel: [UInt8]? = nil, handedness: Float = 1) throws -> SceneMesh {
         guard let factors = SceneMesh.MetallicRoughness(metallic: metallic, roughness: roughness) else {
             throw MaterialReferenceError.invalid("invalid test factors")
         }
         let texture = pixel.flatMap { SceneMesh.BaseColor(width: 1, height: 1, rgba: [$0, $0, $0, 255]) }
-        let surface = normal.map { normal in
-            vertices.map { SceneMesh.Vertex(position: $0.position, normal: normal, uv: $0.uv) }
-        } ?? vertices
-        guard let result = SceneMesh(vertices: surface, indices: [0, 1, 2, 0, 2, 3], linearColor: color,
-                                     baseColor: texture, metallicRoughness: factors) else {
+        let surfaceNormal = normal ?? n
+        let tangent = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), surfaceNormal))
+        let surface = vertices.map {
+            SceneMesh.Vertex(position: $0.position, normal: surfaceNormal, uv: $0.uv,
+                             tangent: normalPixel == nil ? nil : SIMD4(tangent, handedness))
+        }
+        let materialMap = materialPixel.flatMap { SceneMesh.LinearTexture(width: 1, height: 1, rgba: $0) }
+        let normalMap = normalPixel.flatMap { SceneMesh.LinearTexture(width: 1, height: 1, rgba: $0) }
+        guard (materialPixel == nil || materialMap != nil), (normalPixel == nil || normalMap != nil),
+              let result = SceneMesh(vertices: surface, indices: [0, 1, 2, 0, 2, 3], linearColor: color,
+                                     baseColor: texture, metallicRoughness: factors,
+                                     metallicRoughnessMap: materialMap, normalMap: normalMap) else {
             throw MaterialReferenceError.invalid("invalid synthetic mesh")
         }
         return result
@@ -138,6 +146,28 @@ func runMaterialReference() throws {
     }
     let noLocal = try render(sideMesh)
     let withLocal = try render(sideMesh, light: local)
+    let mapPixel: [UInt8] = [10, 128, 64, 255]
+    let mappedFactors = try render(mesh(color: tint, metallic: 0.8, roughness: 0.6, materialPixel: mapPixel))
+    let scalarFactors = try render(mesh(color: tint, metallic: 0.8 * 64 / 255, roughness: 0.6 * 128 / 255))
+    let mapOtherChannels = try render(mesh(color: tint, metallic: 0.8, roughness: 0.6,
+                                           materialPixel: [240, 128, 64, 3]))
+    let normalPixel: [UInt8] = [128, 255, 218, 255]
+    let tangent = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), n))
+    let localNormal = simd_normalize(SIMD3<Float>(Float(normalPixel[0]) * 2 / 255 - 1,
+                                                  Float(normalPixel[1]) * 2 / 255 - 1,
+                                                  Float(normalPixel[2]) * 2 / 255 - 1))
+    func expectedNormal(_ sign: Float) -> SIMD3<Float> {
+        simd_normalize(tangent * localNormal.x + simd_cross(n, tangent) * sign * localNormal.y + n * localNormal.z)
+    }
+    let normalPlus = try render(mesh(color: tint, metallic: 0, roughness: 0.8, normalPixel: normalPixel))
+    let normalPlusControl = try render(mesh(color: tint, metallic: 0, roughness: 0.8, normal: expectedNormal(1)))
+    let normalMinus = try render(mesh(color: tint, metallic: 0, roughness: 0.8, normalPixel: normalPixel, handedness: -1))
+    let normalMinusControl = try render(mesh(color: tint, metallic: 0, roughness: 0.8, normal: expectedNormal(-1)))
+    let combined = try mesh(color: tint, metallic: 0.8, roughness: 0.6, pixel: 255,
+                            materialPixel: mapPixel, normalPixel: normalPixel)
+    let combinedHDR = try render(combined, hdr: true)
+    let combinedControl = try render(mesh(color: tint, metallic: 0.8 * 64 / 255, roughness: 0.6 * 128 / 255,
+                                          normal: expectedNormal(1)), hdr: true)
     let packed: [String: Any] = ["version": 3, "linearColor": [0.55, 0.25, 0.10],
         "vertices": vertices.map { [Double($0.position.x), Double($0.position.y), Double($0.position.z),
                                     Double($0.normal.x), Double($0.normal.y), Double($0.normal.z),
@@ -146,6 +176,16 @@ func runMaterialReference() throws {
         "baseColor": ["width": 1, "height": 1, "srgbRGBA": Data([255, 255, 255, 255]).base64EncodedString()],
         "metallicRoughness": ["metallic": 0, "roughness": 0.8]]
     let loaded = try render(StaticMeshPack.decode(JSONSerialization.data(withJSONObject: packed)))
+    var mappedPack = packed
+    mappedPack["version"] = 4
+    mappedPack["vertices"] = vertices.map { [Double($0.position.x), Double($0.position.y), Double($0.position.z),
+                                            Double($0.normal.x), Double($0.normal.y), Double($0.normal.z),
+                                            Double($0.uv.x), Double($0.uv.y),
+                                            Double(tangent.x), Double(tangent.y), Double(tangent.z), 1] }
+    mappedPack["metallicRoughness"] = ["metallic": 0.8, "roughness": 0.6]
+    mappedPack["metallicRoughnessMap"] = ["width": 1, "height": 1, "linearRGBA": Data(mapPixel).base64EncodedString()]
+    mappedPack["normalMap"] = ["width": 1, "height": 1, "linearRGBA": Data(normalPixel).base64EncodedString()]
+    let loadedMapped = try render(StaticMeshPack.decode(JSONSerialization.data(withJSONObject: mappedPack)), hdr: true)
     var legacyPack = packed
     legacyPack["version"] = 2
     legacyPack.removeValue(forKey: "metallicRoughness")
@@ -159,6 +199,20 @@ func runMaterialReference() throws {
     print("Material reference linear HDR RGB: \(brightHDR); zero-roughness control: \(extremeHDR).")
     print("Material reference V3 loaded-asset delta: \(difference(matte, loaded)); legacy texture delta: \(difference(legacyPlain, legacyTextured)).")
     print("Material reference local-light RGB: \(noLocal) → \(withLocal); HDR resolve: \(resolvedHDR).")
+    print("Linear map/scalar delta: \(difference(mappedFactors, scalarFactors)); unused channel delta: \(difference(mappedFactors, mapOtherChannels)).")
+    print("Normal tangent controls (+/−): \(difference(normalPlus, normalPlusControl))/\(difference(normalMinus, normalMinusControl)); handedness difference: \(difference(normalPlus, normalMinus)).")
+    print("Combined map HDR/control delta: \(difference(combinedHDR, combinedControl)); V4 loader delta: \(difference(combinedHDR, loadedMapped)).")
+    guard difference(mappedFactors, scalarFactors) <= 1, difference(mappedFactors, mapOtherChannels) <= 1 else {
+        throw MaterialReferenceError.invalid("metallic–roughness map channels or linear sampling differ from scalar controls")
+    }
+    guard difference(normalPlus, normalPlusControl) <= 2, difference(normalMinus, normalMinusControl) <= 2,
+          difference(normalPlus, normalMinus) >= 3 else {
+        throw MaterialReferenceError.invalid("normal-map tangent frame or handedness did not match controls")
+    }
+    guard combinedHDR.allSatisfy({ $0.isFinite && $0 >= 0 }), difference(combinedHDR, combinedControl) <= 0.02,
+          difference(combinedHDR, loadedMapped) <= 0.02 else {
+        throw MaterialReferenceError.invalid("combined mapped HDR material or V4 loader differed from its control")
+    }
     guard difference(matte, metal) >= 3, difference(metal, smooth) >= 3 else {
         throw MaterialReferenceError.invalid("metalness or roughness did not change the same-frame pixel")
     }
@@ -181,5 +235,60 @@ func runMaterialReference() throws {
     guard zip(withLocal, noLocal).contains(where: { $0 > $1 + 3 }) else {
         throw MaterialReferenceError.invalid("local light did not increase the synthetic material response")
     }
+    func time(_ mesh: SceneMesh) throws -> (FrameStatistics, FrameStatistics) {
+        let width = 1280, height = 720, warmup = 10, measured = 120
+        let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+            width: width, height: height, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .private
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
+            width: width, height: height, mipmapped: false)
+        depthDescriptor.usage = .renderTarget
+        depthDescriptor.storageMode = .private
+        guard OffscreenFramePlan(width: width, height: height, maximumBufferBytes: renderer.device.maxBufferLength,
+                                 budgetBytes: 128 * 1024 * 1024, hdr: false) != nil,
+              let color = renderer.device.makeTexture(descriptor: descriptor),
+              let depth = renderer.device.makeTexture(descriptor: depthDescriptor) else {
+            throw MaterialReferenceError.resource
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = StreetRenderer.sky
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        var gpu: [Double] = [], wall: [Double] = []
+        gpu.reserveCapacity(measured); wall.reserveCapacity(measured)
+        for index in 0..<(warmup + measured) {
+            let start = ProcessInfo.processInfo.systemUptime
+            guard let command = renderer.queue.makeCommandBuffer(),
+                  renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command) else {
+                throw MaterialReferenceError.resource
+            }
+            command.commit(); command.waitUntilCompleted()
+            guard command.status == .completed else { throw MaterialReferenceError.command }
+            if index >= warmup {
+                wall.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                gpu.append((command.gpuEndTime - command.gpuStartTime) * 1000)
+            }
+        }
+        guard let gpuStats = FrameStatistics(milliseconds: gpu), let wallStats = FrameStatistics(milliseconds: wall),
+              gpuStats.maxMilliseconds > 0 else { throw MaterialReferenceError.command }
+        return (gpuStats, wallStats)
+    }
+    let scalar = try time(mesh(color: tint, metallic: 0.8, roughness: 0.6, pixel: 255))
+    let mapped = try time(combined)
+    func report(_ label: String, _ before: FrameStatistics, _ after: FrameStatistics) {
+        print(String(format: "%@ p50/p95/p99/max ms: %.3f/%.3f/%.3f/%.3f → %.3f/%.3f/%.3f/%.3f", label,
+                     before.medianMilliseconds, before.p95Milliseconds, before.p99Milliseconds, before.maxMilliseconds,
+                     after.medianMilliseconds, after.p95Milliseconds, after.p99Milliseconds, after.maxMilliseconds))
+    }
+    print("Same synthetic geometry at 1280×720: scalar/base texture → metallic–roughness and normal maps; 10 warmups + 120 samples each.")
+    report("GPU", scalar.0, mapped.0)
+    report("CPU submission + GPU wait", scalar.1, mapped.1)
     print("Material reference passed. Synthetic offscreen pixels only; not a display or photorealism test.")
 }

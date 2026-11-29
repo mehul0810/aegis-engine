@@ -4,7 +4,7 @@ using namespace metal;
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
-struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; };
+struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex *mesh [[buffer(0)]],
@@ -25,6 +25,32 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.material = prop.scaleMaterial.w;
     out.uv = meshVertex.texcoord.xy;
     out.surface = uint(prop.color.a);
+    out.tangent = float4(0, 0, 0, 1);
+    return out;
+}
+
+// Only normal-mapped meshes bind the separately validated tangent buffer.
+vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                     const device Vertex *mesh [[buffer(0)]],
+                                     const device Instance *instances [[buffer(1)]],
+                                     constant Camera &camera [[buffer(2)]],
+                                     const device float4 *tangents [[buffer(3)]]) {
+    const Vertex meshVertex = mesh[vid];
+    const Instance prop = instances[iid];
+    float3 local = meshVertex.point.xyz * prop.scaleMaterial.xyz;
+    float sn = sin(prop.originHeading.w), cs = cos(prop.originHeading.w);
+    float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
+    float3 n = meshVertex.normal.xyz;
+    float4 tangent = tangents[vid];
+    Varying out;
+    out.position = camera.viewProjection * float4(world, 1.0);
+    out.world = world;
+    out.normal = float3(cs*n.x-sn*n.z, n.y, sn*n.x+cs*n.z);
+    out.color = prop.color;
+    out.material = prop.scaleMaterial.w;
+    out.uv = meshVertex.texcoord.xy;
+    out.surface = uint(prop.color.a);
+    out.tangent = float4(cs*tangent.x-sn*tangent.z, tangent.y, sn*tangent.x+cs*tangent.z, tangent.w);
     return out;
 }
 
@@ -95,12 +121,12 @@ static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float m
     return (diffuse + fresnel * (distribution * visibility)) * nl;
 }
 
-static float4 shade_material(Varying in, constant Camera &camera, float2 factors, float3 sampledColor) {
+static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
+                                    float3 sampledColor, float3 n) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
     // Avoid a singular delta highlight in this single-sample reference.
     float roughness = max(factors.y, 0.05f);
-    float3 n = normalize(in.normal);
     float3 toEye = camera.eye.xyz - in.world;
     float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     const float3 sun = normalize(float3(-0.64f, 0.74f, 0.33f));
@@ -121,6 +147,10 @@ static float4 shade_material(Varying in, constant Camera &camera, float2 factors
     // highlights within its finite range rather than writing infinity.
     float3 output = min(mix(lit, float3(0.53f, 0.65f, 0.68f), fog), float3(65504.0f));
     return float4(output, 1.0f);
+}
+
+static float4 shade_material(Varying in, constant Camera &camera, float2 factors, float3 sampledColor) {
+    return shade_material_normal(in, camera, factors, sampledColor, normalize(in.normal));
 }
 
 fragment float4 street_fragment_material(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -158,4 +188,33 @@ fragment float4 street_fragment_instanced_material(Varying in [[stage_in]], cons
 fragment float4 street_fragment_instanced_material_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
                                                        constant InstancedMaterialPalette &palette [[buffer(1)]]) {
     return shade_instanced(in, camera, palette, true);
+}
+
+// These maps are linear data: roughness in green, metallic in blue, tangent normal in RGB.
+fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                constant float4 &factors [[buffer(1)]],
+                                                texture2d<float> baseColor [[texture(0)]],
+                                                texture2d<float> metallicRoughness [[texture(1)]],
+                                                texture2d<float> normalMap [[texture(2)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 data = metallicRoughness.sample(uvSampler, in.uv);
+    float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
+    float n2 = dot(in.normal, in.normal);
+    float3 n = n2 > 1e-8f ? in.normal * rsqrt(n2) : float3(0, 1, 0);
+    if (factors.z > 0.5f) {
+        float3 tangent = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+        float t2 = dot(tangent, tangent);
+        if (t2 < 1e-8f) {
+            float3 axis = abs(n.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
+            tangent = cross(axis, n);
+            t2 = dot(tangent, tangent);
+        }
+        tangent *= rsqrt(max(t2, 1e-8f));
+        float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
+        float3 local = normalMap.sample(uvSampler, in.uv).rgb * 2.0f - 1.0f;
+        float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
+        float mapped2 = dot(mapped, mapped);
+        n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
+    }
+    return shade_material_normal(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb, n);
 }

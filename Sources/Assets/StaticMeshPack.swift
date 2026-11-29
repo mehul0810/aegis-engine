@@ -29,13 +29,13 @@ public enum StaticMeshPack {
         let raw: Pack
         do { raw = try JSONDecoder().decode(Pack.self, from: data) }
         catch { throw StaticMeshPackError.malformed }
-        guard (1...3).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
+        guard (1...4).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
         guard raw.vertices.count <= SceneMesh.vertexLimit, raw.indices.count <= SceneMesh.indexLimit,
               raw.linearColor.count == 3
         else { throw StaticMeshPackError.invalidMesh }
-        // Versions 1 and 2 keep their legacy shading; version 3 requires explicit factors.
+        // Versions 1 and 2 keep their legacy shading; newer versions require factors.
         let metallicRoughness: SceneMesh.MetallicRoughness?
-        if raw.version == 3 {
+        if raw.version >= 3 {
             guard let packed = raw.metallicRoughness,
                   let material = SceneMesh.MetallicRoughness(metallic: packed.metallic, roughness: packed.roughness)
             else { throw StaticMeshPackError.invalidMesh }
@@ -60,14 +60,37 @@ public enum StaticMeshPack {
         } else {
             baseColor = nil
         }
+        if raw.version < 4 && (raw.metallicRoughnessMap != nil || raw.normalMap != nil) {
+            throw StaticMeshPackError.invalidMesh
+        }
+        func linearTexture(_ packed: PackedLinearTexture?) throws -> SceneMesh.LinearTexture? {
+            guard let packed else { return nil }
+            let maximum = SceneMesh.LinearTexture.maximumDimension
+            guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height)
+            else { throw StaticMeshPackError.invalidMesh }
+            let expected = packed.width * packed.height * 4
+            guard packed.linearRGBA.utf8.count == ((expected + 2) / 3) * 4,
+                  let data = Data(base64Encoded: packed.linearRGBA), data.count == expected,
+                  let image = SceneMesh.LinearTexture(width: packed.width, height: packed.height, rgba: Array(data))
+            else { throw StaticMeshPackError.invalidMesh }
+            return image
+        }
+        let metallicRoughnessMap = try linearTexture(raw.metallicRoughnessMap)
+        let normalMap = try linearTexture(raw.normalMap)
+        if raw.version == 4 && metallicRoughnessMap == nil && normalMap == nil {
+            throw StaticMeshPackError.invalidMesh
+        }
         let vertices = try raw.vertices.map { item -> SceneMesh.Vertex in
-            guard item.count == (raw.version == 1 ? 6 : 8) else { throw StaticMeshPackError.invalidMesh }
+            let count = raw.version == 1 ? 6 : (normalMap == nil ? 8 : 12)
+            guard item.count == count else { throw StaticMeshPackError.invalidMesh }
+            let tangent: SIMD4<Float>? = normalMap == nil ? nil : [item[8], item[9], item[10], item[11]]
             return SceneMesh.Vertex(position: [item[0], item[1], item[2]], normal: [item[3], item[4], item[5]],
-                                    uv: raw.version == 1 ? .zero : [item[6], item[7]])
+                                    uv: raw.version == 1 ? .zero : [item[6], item[7]], tangent: tangent)
         }
         guard let result = SceneMesh(vertices: vertices, indices: raw.indices,
                                      linearColor: [raw.linearColor[0], raw.linearColor[1], raw.linearColor[2]],
-                                     baseColor: baseColor, metallicRoughness: metallicRoughness)
+                                     baseColor: baseColor, metallicRoughness: metallicRoughness,
+                                     metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap)
         else { throw StaticMeshPackError.invalidMesh }
         return result
     }
@@ -76,6 +99,12 @@ public enum StaticMeshPack {
         let width: Int
         let height: Int
         let srgbRGBA: String
+    }
+
+    private struct PackedLinearTexture: Decodable {
+        let width: Int
+        let height: Int
+        let linearRGBA: String
     }
 
     private struct PackedMetallicRoughness: Decodable {
@@ -90,5 +119,7 @@ public enum StaticMeshPack {
         let linearColor: [Float]
         let baseColor: PackedColor?
         let metallicRoughness: PackedMetallicRoughness?
+        let metallicRoughnessMap: PackedLinearTexture?
+        let normalMap: PackedLinearTexture?
     }
 }

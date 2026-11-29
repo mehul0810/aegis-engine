@@ -62,8 +62,13 @@ public final class StreetRenderer {
         let indexCount: Int
         let tint: SIMD3<Float>
         let texture: (any MTLTexture)?
+        let metallicRoughnessMap: (any MTLTexture)?
+        let normalMap: (any MTLTexture)?
+        let tangents: (any MTLBuffer)?
         let materialPipeline: (any MTLRenderPipelineState)?
         let metallicRoughness: SIMD2<Float>?
+        let mapped: Bool
+        let hasNormalMap: Bool
     }
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
@@ -124,38 +129,75 @@ public final class StreetRenderer {
                   let indices = device.makeBuffer(bytes: meshData.indices,
                                                    length: meshData.indices.count * MemoryLayout<UInt16>.stride)
             else { throw RenderError.resources }
+            func upload(width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
+                let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
+                                                                           height: height, mipmapped: false)
+                descriptor.storageMode = .shared
+                descriptor.usage = .shaderRead
+                guard let texture = device.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
+                rgba.withUnsafeBytes {
+                    guard let bytes = $0.baseAddress else { return }
+                    texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                    withBytes: bytes, bytesPerRow: width * 4)
+                }
+                return texture
+            }
+            let mapped = meshData.metallicRoughnessMap != nil || meshData.normalMap != nil
             let texture: (any MTLTexture)?
             if let image = meshData.baseColor {
-                let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm_srgb, width: image.width, height: image.height, mipmapped: false
-                )
-                textureDescriptor.storageMode = .shared
-                textureDescriptor.usage = .shaderRead
-                guard let uploaded = device.makeTexture(descriptor: textureDescriptor) else { throw RenderError.resources }
-                image.rgba.withUnsafeBytes {
-                    guard let bytes = $0.baseAddress else { return }
-                    uploaded.replace(region: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0,
-                                     withBytes: bytes, bytesPerRow: image.width * 4)
-                }
-                texture = uploaded
+                texture = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm_srgb)
+            } else if mapped {
+                texture = try upload(width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm_srgb)
             } else {
                 texture = nil
+            }
+            let materialMap: (any MTLTexture)?
+            let normalMap: (any MTLTexture)?
+            if mapped {
+                if let image = meshData.metallicRoughnessMap {
+                    materialMap = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
+                } else {
+                    materialMap = try upload(width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm)
+                }
+                if let image = meshData.normalMap {
+                    normalMap = try upload(width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
+                } else {
+                    normalMap = try upload(width: 1, height: 1, rgba: [128, 128, 255, 255], format: .rgba8Unorm)
+                }
+            } else {
+                materialMap = nil
+                normalMap = nil
+            }
+            let tangentBuffer: (any MTLBuffer)?
+            if meshData.normalMap != nil {
+                let tangents = meshData.vertices.compactMap(\.tangent)
+                let bytes = tangents.count * MemoryLayout<SIMD4<Float>>.stride
+                guard tangents.count == meshData.vertices.count, bytes <= device.maxBufferLength,
+                      let buffer = device.makeBuffer(bytes: tangents, length: bytes) else { throw RenderError.resources }
+                tangentBuffer = buffer
+            } else {
+                tangentBuffer = nil
             }
             let factors = meshData.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
             let materialPipeline: (any MTLRenderPipelineState)?
             if factors != nil || texture != nil {
-                let function = factors == nil ? "street_fragment_textured" :
-                    (texture == nil ? "street_fragment_material" : "street_fragment_material_textured")
-                guard let fragment = library.makeFunction(name: function) else { throw RenderError.resources }
+                let function = mapped ? "street_fragment_material_mapped" :
+                    (factors == nil ? "street_fragment_textured" :
+                        (texture == nil ? "street_fragment_material" : "street_fragment_material_textured"))
+                let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
+                guard let fragment = library.makeFunction(name: function),
+                      let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
                 d.label = factors == nil ? "Street / textured opaque" : "Street / metallic roughness reference"
+                d.vertexFunction = vertex
                 d.fragmentFunction = fragment
                 materialPipeline = try device.makeRenderPipelineState(descriptor: d)
             } else {
                 materialPipeline = nil
             }
             decoration = Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
-                                    tint: meshData.linearColor, texture: texture, materialPipeline: materialPipeline,
-                                    metallicRoughness: factors)
+                                    tint: meshData.linearColor, texture: texture, metallicRoughnessMap: materialMap,
+                                    normalMap: normalMap, tangents: tangentBuffer, materialPipeline: materialPipeline,
+                                    metallicRoughness: factors, mapped: mapped, hasNormalMap: meshData.normalMap != nil)
         } else {
             decoration = nil
         }
@@ -208,8 +250,17 @@ public final class StreetRenderer {
         if let decoration {
             if let materialPipeline = decoration.materialPipeline { view.setRenderPipelineState(materialPipeline) }
             if let texture = decoration.texture { view.setFragmentTexture(texture, index: 0) }
-            if var factors = decoration.metallicRoughness {
-                view.setFragmentBytes(&factors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+            if let materialMap = decoration.metallicRoughnessMap { view.setFragmentTexture(materialMap, index: 1) }
+            if let normalMap = decoration.normalMap { view.setFragmentTexture(normalMap, index: 2) }
+            if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }
+            if let factors = decoration.metallicRoughness {
+                if decoration.mapped {
+                    var mappedFactors = SIMD4(factors.x, factors.y, decoration.hasNormalMap ? 1 : 0, 0)
+                    view.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                } else {
+                    var factors = factors
+                    view.setFragmentBytes(&factors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                }
             }
             var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)

@@ -15,6 +15,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--record-presentation", "--window-smoke"],
                  ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],
                  ["--camera-continuity", "--camera-continuity"], ["--material-lab", "--material-lab"],
+                 ["--mapped-material-lab", "--mapped-material-lab"],
+                 ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

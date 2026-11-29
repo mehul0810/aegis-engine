@@ -15,6 +15,7 @@ do {
     var smoke = false
     var continuity = false
     var materialLab = false
+    var mappedMaterialLab = false
     var instancedMaterials = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
@@ -25,8 +26,10 @@ do {
             smoke = true
         case "--camera-continuity" where !continuity:
             continuity = true
-        case "--material-lab" where !materialLab:
+        case "--material-lab" where !materialLab && !mappedMaterialLab:
             materialLab = true
+        case "--mapped-material-lab" where !materialLab && !mappedMaterialLab:
+            mappedMaterialLab = true
         case "--instanced-materials" where !instancedMaterials:
             instancedMaterials = true
         case "--fps" where !hasFrameRate:
@@ -45,21 +48,30 @@ do {
     }
     // Original synthetic swatch, not production art. It is decorative and has no collider.
     let decoration: SceneMesh?
-    if materialLab {
+    if materialLab || mappedMaterialLab {
         let x = layout.playerStart.x + 2.2, z = layout.playerStart.y - 2
         let normal: SIMD3<Float> = [0, 0, 1]
+        let tangent: SIMD4<Float>? = mappedMaterialLab ? [1, 0, 0, 1] : nil
         let vertices = [
-            SceneMesh.Vertex(position: [x - 1, 0.3, z], normal: normal, uv: [0, 0]),
-            SceneMesh.Vertex(position: [x + 1, 0.3, z], normal: normal, uv: [1, 0]),
-            SceneMesh.Vertex(position: [x + 1, 3, z], normal: normal, uv: [1, 1]),
-            SceneMesh.Vertex(position: [x - 1, 3, z], normal: normal, uv: [0, 1])
+            SceneMesh.Vertex(position: [x - 1, 0.3, z], normal: normal, uv: [0, 0], tangent: tangent),
+            SceneMesh.Vertex(position: [x + 1, 0.3, z], normal: normal, uv: [1, 0], tangent: tangent),
+            SceneMesh.Vertex(position: [x + 1, 3, z], normal: normal, uv: [1, 1], tangent: tangent),
+            SceneMesh.Vertex(position: [x - 1, 3, z], normal: normal, uv: [0, 1], tangent: tangent)
         ]
+        let materialMap = SceneMesh.LinearTexture(width: 2, height: 2,
+            rgba: [0, 64, 255, 255, 0, 200, 255, 255, 0, 100, 40, 255, 0, 230, 40, 255])
+        let normalMap = SceneMesh.LinearTexture(width: 2, height: 2,
+            rgba: [128, 128, 255, 255, 180, 128, 235, 255,
+                   128, 180, 235, 255, 76, 128, 235, 255])
         guard let color = SceneMesh.BaseColor(width: 2, height: 2,
                                               rgba: [160, 90, 45, 255, 110, 140, 160, 255,
                                                      90, 115, 130, 255, 185, 125, 65, 255]),
               let material = SceneMesh.MetallicRoughness(metallic: 0.7, roughness: 0.45),
+              let materialMap, let normalMap,
               let swatch = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], linearColor: [1, 1, 1],
-                                     baseColor: color, metallicRoughness: material)
+                                     baseColor: color, metallicRoughness: material,
+                                     metallicRoughnessMap: mappedMaterialLab ? materialMap : nil,
+                                     normalMap: mappedMaterialLab ? normalMap : nil)
         else { throw RenderError.resources }
         decoration = swatch
     } else {
@@ -88,7 +100,7 @@ do {
                             cameraContinuity: camera, instancedMaterials: surfaces, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab] [--instanced-materials] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))
