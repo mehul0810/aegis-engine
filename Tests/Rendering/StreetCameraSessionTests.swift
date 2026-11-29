@@ -136,6 +136,76 @@ final class StreetCameraSessionTests: XCTestCase {
         XCTAssertEqual(blocked.eye, initial.eye)
     }
 
+    func testStandingTurnKeepsProxyFramedWithoutEyeOrAimJumps() throws {
+        let fixture = StreetLayout(footprint: layout.footprint,
+                                   buildings: [Bounds([-2, -1], [-0.65, 1]), Bounds([0.65, -1], [2, 1])],
+                                   playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+        let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 2.1, -0.5], upper: [1, 3, 0]))
+        var session = try XCTUnwrap(StreetCameraSession(layout: fixture, occluders: try XCTUnwrap(CameraOccluders([plate])), options: options()))
+        var previousEye: SIMD3<Float>?
+        var previousForward: SIMD3<Float>?
+        func check(_ frame: (eye: SIMD3<Float>?, target: SIMD3<Float>, status: StreetCameraStatus),
+                   anchorZ: Float, step: Int) throws {
+            let eye = try XCTUnwrap(frame.eye)
+            let forward = simd_normalize(frame.target - eye)
+            if let previousEye, let previousForward {
+                XCTAssertLessThanOrEqual(simd_distance(previousEye, eye), 0.10001, "step \(step)")
+                let from = SIMD2(previousEye.x, previousEye.z)
+                let to = SIMD2(eye.x, eye.z)
+                let distance = simd_distance(from, to)
+                if distance > 0 {
+                    XCTAssertGreaterThanOrEqual(FollowCamera.clearDistance(from: from, toward: to,
+                                                                           blockers: fixture.pedestrianObstacles), distance)
+                }
+                let angle = atan2(simd_length(simd_cross(previousForward, forward)), simd_dot(previousForward, forward))
+                XCTAssertLessThanOrEqual(angle, CameraContinuity.maximumAimSpeed / 60 + 0.0001, "step \(step)")
+                XCTAssertTrue(min(previousEye.z, eye.z) > 0.15 || max(previousEye.z, eye.z) < -0.65
+                              || max(previousEye.y, eye.y) < 1.95)
+            }
+            XCTAssertFalse(fixture.pedestrianObstacles.contains { $0.contains([eye.x, eye.z], margin: 0.15) })
+            let side = simd_normalize(simd_cross(forward, SIMD3<Float>(0, 1, 0)))
+            let up = simd_cross(side, forward)
+            for x: Float in [-0.275, 0.275] {
+                for y: Float in [0, 1.815] {
+                    for dz: Float in [-0.17, 0.17] {
+                        let ray = SIMD3<Float>(x, y, anchorZ + dz) - eye
+                        let depth = simd_dot(forward, ray)
+                        let eyePlan = SIMD2(eye.x, eye.z)
+                        let pointPlan = SIMD2(x, anchorZ + dz)
+                        let wallDistance = simd_distance(eyePlan, pointPlan)
+                        XCTAssertGreaterThanOrEqual(FollowCamera.clearDistance(from: eyePlan, toward: pointPlan,
+                                                                               blockers: fixture.pedestrianObstacles), wallDistance)
+                        XCTAssertGreaterThanOrEqual(depth, 0.08)
+                        XCTAssertLessThanOrEqual(abs(simd_dot(up, ray)), depth * tan(Float.pi / 6))
+                        XCTAssertLessThanOrEqual(abs(simd_dot(side, ray)), depth * tan(Float.pi / 6) * 16 / 9)
+                        // The eye-to-proxy ray is clear of the overhead plate in this fixture.
+                        XCTAssertTrue(max(eye.y, y) < 2.1 || min(eye.z, anchorZ + dz) > 0
+                                      || max(eye.z, anchorZ + dz) < -0.5)
+                    }
+                }
+            }
+            previousEye = eye
+            previousForward = forward
+        }
+        for step in 0...250 {
+            let z = 7 - Float(step) * 0.02
+            let frame = session.resolve(scene: scene(z), aspect: 16/9, elapsed: 1/60)
+            XCTAssertEqual(frame.status, .tracking)
+            try check(frame, anchorZ: z, step: step)
+        }
+        var hidden = 0
+        var firstHidden: Int?
+        for step in 0...360 {
+            var pivot = scene(2)
+            pivot.player.heading = .pi + Float(step) * .pi / 180
+            let frame = session.resolve(scene: pivot, aspect: 16/9, elapsed: 1/60)
+            if frame.status == .blocked(proxySamplesVisible: false) { hidden += 1; firstHidden = firstHidden ?? step }
+            XCTAssertTrue(frame.status == .tracking || frame.status == .blocked(proxySamplesVisible: true), "step \(step): \(frame.status)")
+            try check(frame, anchorZ: 2, step: 251 + step)
+        }
+        XCTAssertEqual(hidden, 0, "Unframed pivot steps: \(hidden), first: \(String(describing: firstHidden))")
+    }
+
     func testInvalidConfigurationRejected() {
         XCTAssertNil(StreetCameraSession(layout: layout, occluders: .empty,
                                          options: StreetCameraContinuityOptions(proxy: options().proxy,

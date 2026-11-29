@@ -267,3 +267,55 @@ final class CameraContinuityTests: XCTestCase {
                        simd_length(eyePlan), accuracy: 0.00001)
     }
 }
+
+extension CameraContinuityTests {
+    func testFramedHoldDoesNotMisreportPhysicalOcclusion() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.25, 0, -0.15], upper: [0.25, 1.8, 0.15]))
+        let barrier = try XCTUnwrap(CameraOccluders.Volume(lower: [-3, -1, -1.1], upper: [3, 5, -0.9]))
+        var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [], occluders: try XCTUnwrap(CameraOccluders([barrier])),
+                                                   anticipation: 6, speed: 6))
+        let eye: SIMD3<Float> = [0, 2.75, 2.3]
+        let target: SIMD3<Float> = [0, 1.53, 13]
+        XCTAssertEqual(solver.seed(eye: eye, anchor: [0, 0, 7], target: target, aspect: 16/9), .tracking(eye: eye))
+        let result = solver.updateFramed(anchor: [0, 0, -4], target: [0, 1.53, -10],
+                                         preferredEye: [0, 2.75, 0.7], aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(result.placement, .blocked(heldEye: eye, proxySamplesVisible: false))
+        XCTAssertNotNil(result.target)
+        solver.reset()
+        XCTAssertEqual(solver.updateFramed(anchor: [0, 0, -4], target: [0, 1.53, -10],
+                                            preferredEye: [0, 2.75, 0.7], aspect: 16/9, elapsed: 1/60).placement,
+                       .invalidInput)
+    }
+
+    func testAbruptTurnBoundsAimAndZeroElapsedHoldsDirection() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.25, 0, -0.15], upper: [0.25, 1.8, 0.15]))
+        var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [], occluders: .empty, anticipation: 0, speed: 6))
+        let eye: SIMD3<Float> = [0, 2.75, -4.7]
+        let initialTarget: SIMD3<Float> = [0, 1.53, 6]
+        XCTAssertEqual(solver.seed(eye: eye, anchor: [0, 0, 0], target: initialTarget, aspect: 16/9), .tracking(eye: eye))
+        let initialDirection = simd_normalize(initialTarget - eye)
+        let result = solver.updateFramed(anchor: [0, 0, 0], target: [0, 1.53, -6],
+                                         preferredEye: [0, 2.75, 4.7], aspect: 16/9, elapsed: 0)
+        guard case let .blocked(held, visible) = result.placement else { return XCTFail("Expected held eye") }
+        XCTAssertTrue(visible)
+        XCTAssertEqual(held, eye)
+        let direction = simd_normalize(try XCTUnwrap(result.target) - held)
+        XCTAssertLessThan(simd_distance(direction, initialDirection), 0.00001)
+        let next = solver.updateFramed(anchor: [0, 0, 0], target: [0, 1.53, -6],
+                                       preferredEye: [0, 2.75, 4.7], aspect: 16/9, elapsed: 1/60)
+        guard case let .blocked(nextEye, _) = next.placement else { return XCTFail("Expected held eye") }
+        let nextDirection = simd_normalize(try XCTUnwrap(next.target) - nextEye)
+        let angle = atan2(simd_length(simd_cross(direction, nextDirection)), simd_dot(direction, nextDirection))
+        XCTAssertLessThanOrEqual(angle, CameraContinuity.maximumAimSpeed / 60 + 0.0001)
+    }
+
+    func testFramedHoldWithCoincidentTargetKeepsNondegenerateAim() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.25, 0, -0.15], upper: [0.25, 1.8, 0.15]))
+        var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [], occluders: .empty, anticipation: 0, speed: 6))
+        let eye: SIMD3<Float> = [0, 2.75, -4.7]
+        XCTAssertEqual(solver.seed(eye: eye, anchor: [0, 0, 0], target: [0, 1.53, 6], aspect: 16/9), .tracking(eye: eye))
+        let result = solver.updateFramed(anchor: [0, 0, 0], target: eye, preferredEye: eye, aspect: 16/9, elapsed: 0)
+        XCTAssertNotNil(result.target)
+        XCTAssertGreaterThan(simd_distance(try XCTUnwrap(result.target), eye), 0.9)
+    }
+}

@@ -30,6 +30,14 @@ public struct CameraContinuity: Sendable {
         case invalidInput
     }
 
+    /// Result of the opt-in framed update. A target is present only when an eye is returned.
+    public struct FramedOutcome: Sendable {
+        public let placement: Outcome
+        public let target: SIMD3<Float>?
+    }
+
+    /// Maximum change of the rendered view direction, in radians per second.
+    public static let maximumAimSpeed: Float = 2
     public static let maximumWalls = 128
     private let proxy: CameraVisibilityProxy
     private let walls: [Bounds]
@@ -37,6 +45,7 @@ public struct CameraContinuity: Sendable {
     private let anticipation: Float
     private let speed: Float
     private var previous: SIMD3<Float>?
+    private var previousForward: SIMD3<Float>?
     private var seedRejected = false
     private let clearance: Float = 0.15
 
@@ -57,7 +66,7 @@ public struct CameraContinuity: Sendable {
     }
 
     /// Forget the previous eye at route resets or mode changes.
-    public mutating func reset() { previous = nil; seedRejected = false }
+    public mutating func reset() { previous = nil; previousForward = nil; seedRejected = false }
 
     /// Validate and retain an existing eye before opting in during a session. Call `reset` first.
     /// A rejected seed leaves the solver uninitialized; no unsafe eye is returned.
@@ -70,6 +79,7 @@ public struct CameraContinuity: Sendable {
             return .noInitialView
         }
         previous = eye
+        previousForward = simd_normalize(target - eye)
         return .tracking(eye: eye)
     }
 
@@ -132,6 +142,80 @@ public struct CameraContinuity: Sendable {
         guard let previous else { return .noInitialView }
         return .blocked(heldEye: previous, proxySamplesVisible: visible(eye: previous, anchor: anchor,
                                                                         target: target, aspect: aspect))
+    }
+
+    /// A seeded update that also bounds rendered aim rotation and validates the resulting view.
+    /// Use consistently after `seed`; the older `update` API leaves aim under caller control.
+    /// A blocked result may still report false if geometry or the bounded aim prevents visibility.
+    public mutating func updateFramed(anchor: SIMD3<Float>, target: SIMD3<Float>, preferredEye: SIMD3<Float>,
+                                      aspect: Float, elapsed: Float) -> FramedOutcome {
+        guard let oldEye = previous, let oldForward = previousForward else {
+            return FramedOutcome(placement: seedRejected ? .noInitialView : .invalidInput, target: nil)
+        }
+        var trial = self
+        let placement = trial.update(anchor: anchor, target: target, preferredEye: preferredEye,
+                                     aspect: aspect, elapsed: elapsed)
+        switch placement {
+        case .invalidInput, .noInitialView:
+            return FramedOutcome(placement: placement, target: nil)
+        case let .tracking(eye):
+            let framed = frame(eye: eye, anchor: anchor, target: target, aspect: aspect,
+                               previousForward: oldForward, elapsed: elapsed)
+            if framed.visible {
+                self = trial
+                previousForward = framed.forward
+                return FramedOutcome(placement: .tracking(eye: eye), target: framed.target)
+            }
+        case .blocked:
+            break
+        }
+        // Do not commit a proposed eye if its bounded aim cannot frame the proxy. The
+        // previous collision-free eye is retained, and visibility is tested independently.
+        let held = frame(eye: oldEye, anchor: anchor, target: target, aspect: aspect,
+                         previousForward: oldForward, elapsed: elapsed)
+        previousForward = held.forward
+        return FramedOutcome(placement: .blocked(heldEye: oldEye, proxySamplesVisible: held.visible),
+                             target: held.target)
+    }
+
+    private func frame(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float,
+                       previousForward: SIMD3<Float>, elapsed: Float)
+        -> (target: SIMD3<Float>, forward: SIMD3<Float>, visible: Bool) {
+        let requested = target - eye
+        // Even when the requested target coincides with the held eye, never emit
+        // a degenerate look-at target.
+        let distance = max(1, simd_length(requested))
+        let center = anchor + (proxy.lower + proxy.upper) * 0.5 - eye
+        let maximumAngle = Self.maximumAimSpeed * min(elapsed, 1 / 30)
+        let desired = limitedDirection(from: previousForward, toward: requested, angle: maximumAngle)
+        let centered = limitedDirection(from: previousForward, toward: center, angle: maximumAngle)
+        // Try the requested view first, then steer toward the proxy, then retain the
+        // prior direction. Each candidate undergoes the same physical and frustum tests.
+        for direction in [desired, centered, previousForward] {
+            let aim = eye + direction * distance
+            if visible(eye: eye, anchor: anchor, target: aim, aspect: aspect) {
+                return (aim, direction, true)
+            }
+        }
+        // An unframed but bounded aim is explicit; never call it visible merely because
+        // the proxy is centered. Avoid a vertical look direction, which has no stable up vector.
+        let fallback = simd_length(simd_cross(centered, SIMD3<Float>(0, 1, 0))) > 0.001 ? centered : previousForward
+        return (eye + fallback * distance, fallback, false)
+    }
+
+    private func limitedDirection(from: SIMD3<Float>, toward: SIMD3<Float>, angle: Float) -> SIMD3<Float> {
+        let length = simd_length(toward)
+        guard length.isFinite, length > 0.001 else { return from }
+        let desired = toward / length
+        let separation = acos(simd_clamp(simd_dot(from, desired), -1, 1))
+        guard separation.isFinite, separation > 0.00001 else { return from }
+        if separation <= angle { return desired }
+        var axis = simd_cross(from, desired)
+        if simd_length(axis) < 0.00001 {
+            axis = simd_cross(from, SIMD3<Float>(0, 1, 0))
+            if simd_length(axis) < 0.00001 { axis = simd_cross(from, SIMD3<Float>(1, 0, 0)) }
+        }
+        return simd_normalize(simd_act(simd_quatf(angle: angle, axis: simd_normalize(axis)), from))
     }
 
     private func inputsValid(anchor: SIMD3<Float>, target: SIMD3<Float>, eye: SIMD3<Float>, aspect: Float) -> Bool {

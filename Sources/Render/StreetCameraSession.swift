@@ -71,6 +71,7 @@ struct StreetCameraSession {
         guard elapsed.isFinite, elapsed >= 0 else { return (nil, target, .invalidInput) }
         let anchor = SIMD3(pose.position.x, 0, pose.position.y)
         let result: CameraContinuity.Outcome
+        var resolvedTarget = target
         if !seeded {
             result = solver!.seed(eye: preferred, anchor: anchor, target: target, aspect: aspect)
             // A failed visibility seed stays rejected until reset or a mode change.
@@ -79,11 +80,14 @@ struct StreetCameraSession {
         } else {
             // The solver searches around the unshortened arm. Feeding it the legacy 3D-clipped
             // eye reintroduces the very discontinuity this session is intended to avoid.
-            result = solver!.update(anchor: anchor, target: target, preferredEye: original, aspect: aspect, elapsed: elapsed)
+            let framed = solver!.updateFramed(anchor: anchor, target: target, preferredEye: original,
+                                              aspect: aspect, elapsed: elapsed)
+            result = framed.placement
+            resolvedTarget = framed.target ?? target
         }
         switch result {
-        case let .tracking(eye): return (eye, target, .tracking)
-        case let .blocked(eye, visible): return (eye, target, .blocked(proxySamplesVisible: visible))
+        case let .tracking(eye): return (eye, resolvedTarget, .tracking)
+        case let .blocked(eye, visible): return (eye, resolvedTarget, .blocked(proxySamplesVisible: visible))
         case .noInitialView: return (nil, target, .noInitialView)
         case .invalidInput: return (nil, target, .invalidInput)
         }
