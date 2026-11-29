@@ -1,0 +1,69 @@
+@testable import AegisPlatform
+import XCTest
+
+final class WindowProbeDiagnosticsTests: XCTestCase {
+    func testPresentationRequiresFinitePositiveTimestamp() {
+        var diagnostics = WindowProbeDiagnostics()
+        for timestamp in [0, -0.0, -1, .nan, .infinity, -.infinity] as [Double] {
+            diagnostics.record(.submitted)
+            XCTAssertFalse(diagnostics.recordPresentation(timestamp))
+        }
+        XCTAssertEqual(diagnostics.presented, 0)
+        XCTAssertFalse(diagnostics.enoughPresentations)
+        XCTAssertEqual(diagnostics.callbacks, 6)
+        XCTAssertEqual(diagnostics.zeroTimestamp, 2)
+        XCTAssertEqual(diagnostics.invalidTimestamp, 4)
+        diagnostics.record(.submitted)
+        XCTAssertTrue(diagnostics.recordPresentation(1.25))
+        XCTAssertEqual(diagnostics.presented, 1)
+        XCTAssertFalse(diagnostics.enoughPresentations)
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 0)
+        for timestamp in [1.5, 2.0] {
+            diagnostics.record(.submitted)
+            XCTAssertTrue(diagnostics.recordPresentation(timestamp))
+        }
+        XCTAssertTrue(diagnostics.enoughPresentations)
+    }
+
+    func testStageCountersSeparatePendingAndFailedWork() {
+        var diagnostics = WindowProbeDiagnostics()
+        for event: WindowProbeDiagnostics.Event in [.draw, .draw, .draw, .draw, .invalidSize, .noSlot,
+                                                    .noRenderPass, .noDrawable, .noCommand, .encodingFailed,
+                                                    .submitted, .submitted, .submitted, .gpuCompleted, .gpuFailed] {
+            diagnostics.record(event)
+        }
+        XCTAssertFalse(diagnostics.recordPresentation(0))
+        XCTAssertTrue(diagnostics.recordPresentation(3))
+        XCTAssertEqual(diagnostics.draws, 4)
+        XCTAssertEqual(diagnostics.pendingGPUCompletions, 1)
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 1)
+        XCTAssertEqual(diagnostics.presented, 1)
+        XCTAssertTrue(diagnostics.report.contains("zero (not presented or dropped): 1"))
+        XCTAssertTrue(diagnostics.report.contains("presentation callbacks not yet observed by probe: 1"))
+        XCTAssertTrue(diagnostics.report.contains("GPU failed: 1"))
+    }
+
+    func testDisplayContextDistinguishesUnavailableFromZeroAndOcclusion() {
+        XCTAssertEqual(WindowProbeDiagnostics.displayReport(activeDisplays: nil, hasScreen: nil, visible: nil),
+                       "Active drawable displays: unavailable; window screen: unavailable; window occlusion state: unavailable.")
+        XCTAssertEqual(WindowProbeDiagnostics.displayReport(activeDisplays: 0, hasScreen: false, visible: false),
+                       "Active drawable displays: 0; window screen: unavailable; window occlusion state: not visible.")
+        XCTAssertEqual(WindowProbeDiagnostics.displayReport(activeDisplays: 1, hasScreen: true, visible: true),
+                       "Active drawable displays: 1; window screen: associated; window occlusion state: visible.")
+    }
+
+    func testNoWorkOrLateCallbacksNeverBecomePresentations() {
+        var diagnostics = WindowProbeDiagnostics()
+        XCTAssertEqual(diagnostics.presented, 0)
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 0)
+        XCTAssertFalse(diagnostics.recordPresentation(1))
+        XCTAssertEqual(diagnostics.unexpectedCallbacks, 1)
+        XCTAssertEqual(diagnostics.presented, 0)
+        diagnostics.record(.submitted)
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 1)
+        XCTAssertEqual(diagnostics.presented, 0)
+        XCTAssertTrue(diagnostics.recordPresentation(1))
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 0)
+        XCTAssertEqual(diagnostics.presented, 1)
+    }
+}

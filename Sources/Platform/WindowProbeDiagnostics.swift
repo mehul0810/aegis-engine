@@ -1,0 +1,92 @@
+import Foundation
+
+/// Probe-only counters, updated on the main actor. Counts are a snapshot, not a frame-rate measurement.
+struct WindowProbeDiagnostics {
+    static let requiredPresentations = 3
+
+    enum Event: Sendable {
+        case draw, invalidSize, noSlot, noRenderPass, noDrawable, noCommand, encodingFailed
+        case submitted, gpuCompleted, gpuFailed, gpuOther
+    }
+
+    private(set) var draws = 0
+    private(set) var invalidSize = 0
+    private(set) var noSlot = 0
+    private(set) var noRenderPass = 0
+    private(set) var noDrawable = 0
+    private(set) var noCommand = 0
+    private(set) var encodingFailed = 0
+    private(set) var submitted = 0
+    private(set) var gpuCompleted = 0
+    private(set) var gpuFailed = 0
+    private(set) var gpuOther = 0
+    private(set) var callbacks = 0
+    private(set) var presented = 0
+    private(set) var zeroTimestamp = 0
+    private(set) var invalidTimestamp = 0
+    private(set) var unexpectedCallbacks = 0
+
+    private func increment(_ value: inout Int) {
+        if value < Int.max { value += 1 }
+    }
+
+    mutating func record(_ event: Event) {
+        switch event {
+        case .draw: increment(&draws)
+        case .invalidSize: increment(&invalidSize)
+        case .noSlot: increment(&noSlot)
+        case .noRenderPass: increment(&noRenderPass)
+        case .noDrawable: increment(&noDrawable)
+        case .noCommand: increment(&noCommand)
+        case .encodingFailed: increment(&encodingFailed)
+        case .submitted: increment(&submitted)
+        case .gpuCompleted: increment(&gpuCompleted)
+        case .gpuFailed: increment(&gpuFailed)
+        case .gpuOther: increment(&gpuOther)
+        }
+    }
+
+    /// Metal documents zero as not yet presented or dropped. It is not a presentation.
+    @discardableResult
+    mutating func recordPresentation(_ timestamp: Double) -> Bool {
+        guard callbacks < submitted else {
+            increment(&unexpectedCallbacks)
+            return false
+        }
+        increment(&callbacks)
+        if timestamp == 0 {
+            increment(&zeroTimestamp)
+            return false
+        }
+        guard timestamp.isFinite && timestamp > 0 else {
+            increment(&invalidTimestamp)
+            return false
+        }
+        increment(&presented)
+        return true
+    }
+
+    var enoughPresentations: Bool { presented >= Self.requiredPresentations }
+    var pendingPresentationCallbacks: Int { max(0, submitted - callbacks) }
+    var pendingGPUCompletions: Int {
+        // Saturating subtraction avoids overflow even for malformed event sequences.
+        max(0, max(0, max(0, submitted - gpuCompleted) - gpuFailed) - gpuOther)
+    }
+
+    static func displayReport(activeDisplays: UInt32?, hasScreen: Bool?, visible: Bool?) -> String {
+        let active = activeDisplays.map(String.init) ?? "unavailable"
+        let screen = hasScreen.map { $0 ? "associated" : "unavailable" } ?? "unavailable"
+        let visibility = visible.map { $0 ? "visible" : "not visible" } ?? "unavailable"
+        return "Active drawable displays: \(active); window screen: \(screen); window occlusion state: \(visibility)."
+    }
+
+    var report: String {
+        """
+        Native presentation probe diagnostics at finish (counts are a snapshot):
+        Draw callbacks: \(draws); invalid drawable height: \(invalidSize); no submission slot: \(noSlot).
+        Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
+        Committed command buffers: \(submitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
+        Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).
+        """
+    }
+}

@@ -64,6 +64,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
     var inspectDrawable: ((CAMetalDrawable) -> Void)?
+    weak var probe: WindowProbe?
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
@@ -82,6 +83,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     func draw(in view: MTKView) {
         guard let view = view as? StreetView else { return }
+        probe?.record(.draw)
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
@@ -108,11 +110,16 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
             displayedStage = stage
         }
-        guard view.drawableSize.height > 0, submissionSlots.wait(timeout: .now()) == .success else { return }
-        guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let command = renderer.queue.makeCommandBuffer() else {
-            submissionSlots.signal()
-            return
+        guard view.drawableSize.height > 0 else { probe?.record(.invalidSize); return }
+        guard submissionSlots.wait(timeout: .now()) == .success else { probe?.record(.noSlot); return }
+        guard let pass = view.currentRenderPassDescriptor else {
+            probe?.record(.noRenderPass); submissionSlots.signal(); return
+        }
+        guard let drawable = view.currentDrawable else {
+            probe?.record(.noDrawable); submissionSlots.signal(); return
+        }
+        guard let command = renderer.queue.makeCommandBuffer() else {
+            probe?.record(.noCommand); submissionSlots.signal(); return
         }
         let encoded = renderer.encode(scene: scene, aspect: Float(view.drawableSize.width / view.drawableSize.height),
                                       pass: pass, command: command,
@@ -121,12 +128,24 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             lastStatus = renderer.cameraStatus
             cameraStatusChanged?(renderer.cameraStatus)
         }
-        guard encoded else { submissionSlots.signal(); return }
+        guard encoded else { probe?.record(.encodingFailed); submissionSlots.signal(); return }
         let slots = submissionSlots
         command.addCompletedHandler { _ in slots.signal() }
+        if let trackedProbe = probe {
+            command.addCompletedHandler { [weak trackedProbe] buffer in
+                let event: WindowProbeDiagnostics.Event
+                switch buffer.status {
+                case .completed: event = .gpuCompleted
+                case .error: event = .gpuFailed
+                default: event = .gpuOther
+                }
+                Task { @MainActor [weak trackedProbe] in trackedProbe?.record(event) }
+            }
+        }
         inspectDrawable?(drawable)
         command.present(drawable)
         command.commit()
+        probe?.record(.submitted)
         submissionClock.commit(at: CACurrentMediaTime())
     }
 }
@@ -180,6 +199,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             scene.preferredFramesPerSecond = frameRate.rawValue
             let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
             coordinator.cameraStatusChanged = cameraStatusChanged
+            coordinator.probe = probe
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
@@ -251,6 +271,13 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         do { try saveIntervals() }
         catch { FileHandle.standardError.write(Data("Presentation capture failed: \(error)\n".utf8)) }
     }
+    func probeContext() -> String {
+        var count: UInt32 = 0
+        let active: UInt32? = CGGetActiveDisplayList(0, nil, &count) == .success ? count : nil
+        return WindowProbeDiagnostics.displayReport(activeDisplays: active, hasScreen: window.map { $0.screen != nil },
+                                                    visible: window.map { $0.occlusionState.contains(.visible) })
+    }
+
     func closeProbeWindow() {
         driver?.inspectDrawable = nil
         view?.isPaused = true
@@ -317,16 +344,22 @@ public enum NativeStreetWindowProbeError: Error {
 @MainActor
 private final class WindowProbe {
     private(set) var result: Result<Int, any Error>?
-    private var presented = 0
-    private let required = 3
+    private(set) var diagnostics = WindowProbeDiagnostics()
+
+    func record(_ event: WindowProbeDiagnostics.Event) {
+        guard result == nil else { return }
+        diagnostics.record(event)
+    }
 
     func observe(_ drawable: CAMetalDrawable) {
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             let timestamp = presentedDrawable.presentedTime
             Task { @MainActor [weak self] in
-                guard let self, timestamp > 0, self.result == nil else { return }
-                self.presented += 1
-                if self.presented == self.required { self.finish(.success(self.presented)) }
+                guard let self, self.result == nil else { return }
+                guard self.diagnostics.recordPresentation(timestamp) else { return }
+                if self.diagnostics.enoughPresentations {
+                    self.finish(.success(self.diagnostics.presented))
+                }
             }
         }
     }
@@ -365,10 +398,14 @@ extension NativeStreetApp {
             probe.finish(.failure(NativeStreetWindowProbeError.presentationTimedOut))
         }
         withExtendedLifetime(delegate) { app.run() }
+        let result = probe.result ?? .failure(NativeStreetWindowProbeError.presentationTimedOut)
+        if case .failure = result {
+            print(probe.diagnostics.report)
+            print(delegate.probeContext())
+        }
         delegate.closeProbeWindow()
         app.delegate = nil
         try delegate.saveIntervals()
-        guard let result = probe.result else { throw NativeStreetWindowProbeError.presentationTimedOut }
         return try result.get()
     }
 }
