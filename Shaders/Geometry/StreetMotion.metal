@@ -108,3 +108,85 @@ fragment HistoryOutput street_history_unsupported() {
     HistoryOutput out = { float4(0.0f), 0u };
     return out;
 }
+
+// Separate opt-in experiment: previous clip and world data are perspective
+// interpolated from the same immutable static box face.
+struct SubpixelVarying {
+    float4 position [[position]];
+    float4 previousClip;
+    float3 world;
+    float3 normal;
+    uint identity [[flat]];
+};
+struct HistoryEyes { float4 current; float4 previous; };
+
+vertex SubpixelVarying street_history_subpixel_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+        const device Vertex *mesh [[buffer(0)]], const device Instance *instances [[buffer(1)]],
+        constant Camera &camera [[buffer(2)]], constant MotionUniform &motion [[buffer(4)]]) {
+    const Instance prop = instances[iid];
+    float3 local = mesh[vid].point.xyz * prop.scaleMaterial.xyz;
+    float sn = sin(prop.originHeading.w), cs = cos(prop.originHeading.w);
+    float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
+    float3 n = mesh[vid].normal.xyz;
+    SubpixelVarying out;
+    out.position = camera.viewProjection * float4(world, 1.0f);
+    out.previousClip = motion.previousViewProjection * float4(world, 1.0f);
+    out.world = world;
+    out.normal = float3(cs*n.x-sn*n.z, n.y, sn*n.x+cs*n.z);
+    out.identity = iid * 6u + vid / 6u + 1u;
+    return out;
+}
+
+fragment HistoryOutput street_history_subpixel_static(SubpixelVarying in [[stage_in]],
+        constant MotionUniform &motion [[buffer(0)]], constant HistoryEyes &eyes [[buffer(1)]],
+        depth2d<float> oldDepth [[texture(0)]], texture2d<uint, access::read> oldIdentity [[texture(1)]]) {
+    HistoryOutput out = { float4(0.0f), in.identity };
+    float4 previous = in.previousClip;
+    if (motion.viewportAndPair.z < 0.5f || !all(isfinite(previous)) || previous.w <= 0.0f ||
+        previous.z < 0.0f || previous.z > previous.w) return out;
+    float2 ndc = previous.xy / previous.w;
+    if (any(ndc < -1.0f) || any(ndc > 1.0f)) return out;
+    float2 previousPixel = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f) * motion.viewportAndPair.xy;
+    if (any(previousPixel < 0.0f) || any(previousPixel >= motion.viewportAndPair.xy)) return out;
+    float2 displacement = previousPixel - in.position.xy;
+    if (!all(isfinite(displacement))) return out;
+    out.motion = float4(displacement, 1.0f, 0.0f);
+
+    // Both camera positions must see the outward face with a margin from grazing.
+    if (eyes.current.w != 1.0f || eyes.previous.w != 1.0f || !all(isfinite(eyes.current)) ||
+        !all(isfinite(eyes.previous)) || !all(isfinite(in.world)) || !all(isfinite(in.normal))) return out;
+    float n2 = dot(in.normal, in.normal);
+    if (!isfinite(n2) || n2 < 1e-8f) return out;
+    float3 n = in.normal * rsqrt(n2), toCurrent = eyes.current.xyz - in.world, toPrevious = eyes.previous.xyz - in.world;
+    float current2 = dot(toCurrent, toCurrent), previous2 = dot(toPrevious, toPrevious);
+    if (!isfinite(current2) || !isfinite(previous2) || current2 < 1e-8f || previous2 < 1e-8f ||
+        dot(n, toCurrent * rsqrt(current2)) < 0.15f || dot(n, toPrevious * rsqrt(previous2)) < 0.15f) return out;
+
+    // A 4x4 identity neighborhood surrounds the four pixel centers that
+    // bracket the projected position. Unsupported/other faces fail closed.
+    float2 samplePosition = previousPixel - 0.5f;
+    int2 first = int2(floor(samplePosition));
+    if (first.x < 1 || first.y < 1 || first.x + 2 >= int(motion.viewportAndPair.x) ||
+        first.y + 2 >= int(motion.viewportAndPair.y) || in.identity == 0u) return out;
+    for (int y = -1; y <= 2; ++y) {
+        for (int x = -1; x <= 2; ++x) {
+            if (oldIdentity.read(uint2(first + int2(x, y))).r != in.identity) return out;
+        }
+    }
+    constexpr sampler nearest(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float2 size = motion.viewportAndPair.xy;
+    float d00 = oldDepth.sample(nearest, (float2(first) + float2(0.5f, 0.5f)) / size);
+    float d10 = oldDepth.sample(nearest, (float2(first) + float2(1.5f, 0.5f)) / size);
+    float d01 = oldDepth.sample(nearest, (float2(first) + float2(0.5f, 1.5f)) / size);
+    float d11 = oldDepth.sample(nearest, (float2(first) + float2(1.5f, 1.5f)) / size);
+    float4 depths = float4(d00, d10, d01, d11);
+    if (!all(isfinite(depths)) || any(depths < 0.0f) || any(depths > 1.0f) ||
+        max(max(d00, d10), max(d01, d11)) - min(min(d00, d10), min(d01, d11)) > 0.00016f ||
+        abs((d00 + d11) - (d10 + d01)) > 0.000002f) return out;
+    float2 fraction = samplePosition - float2(first);
+    float reconstructed = mix(mix(d00, d10, fraction.x), mix(d01, d11, fraction.x), fraction.y);
+    float expected = previous.z / previous.w;
+    if (isfinite(expected) && all(abs(depths - expected) <= 0.00014f) &&
+        abs(expected - reconstructed) <= 0.00001f) out.motion.a = 1.0f;
+    return out;
+}

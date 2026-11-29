@@ -349,11 +349,13 @@ public final class StreetRenderer {
     }
 
     /// Create one bounded serial diagnostic. A renderer must explicitly opt in at initialization.
-    public func makeMotionDiagnostic(width: Int, height: Int, validateStaticHistory: Bool = false) throws -> StreetMotionDiagnostic {
+    public func makeMotionDiagnostic(width: Int, height: Int, validateStaticHistory: Bool = false,
+                                     historySampling: StreetStaticHistorySampling = .strictNearest) throws -> StreetMotionDiagnostic {
         guard motionDiagnosticsEnabled else { throw StreetMotionDiagnosticError.disabled }
         guard activeMotionDiagnostic == nil else { throw StreetMotionDiagnosticError.alreadyCreated }
         let diagnostic = try StreetMotionDiagnostic(owner: ObjectIdentifier(self), device: device, queue: queue,
-                                                     width: width, height: height, validateStaticHistory: validateStaticHistory)
+                                                     width: width, height: height, validateStaticHistory: validateStaticHistory,
+                                                     historySampling: historySampling)
         activeMotionDiagnostic = diagnostic
         return diagnostic
     }
@@ -579,6 +581,10 @@ public final class StreetRenderer {
             motion.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
             motion.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
             motion.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
+            if diagnostic.historySampling == .conservativeSubpixel {
+                var eyes = StreetHistoryEyes(current: camera.eye, previousViewProjection: frame.previousViewProjection)
+                motion.setFragmentBytes(&eyes, length: MemoryLayout<StreetHistoryEyes>.stride, index: 1)
+            }
             if diagnostic.validateStaticHistory {
                 guard let previousDepth = diagnostic.previousDepth, let previousIdentity = diagnostic.previousIdentity else {
                     motion.endEncoding(); diagnostic.invalidate(.submissionFailed); return false

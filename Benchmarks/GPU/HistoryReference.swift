@@ -9,12 +9,12 @@ private enum HistoryReferenceError: Error, CustomStringConvertible {
     var description: String { switch self { case .failed(let message): "History reference failed: \(message)" } }
 }
 
-private struct HistoryMetadata {
+struct HistoryMetadata {
     let identity: Data
     let depth: Data
 }
 
-private func readHistoryMetadata(_ harness: MotionHarness) throws -> HistoryMetadata {
+func readHistoryMetadata(_ harness: MotionHarness) throws -> HistoryMetadata {
     guard let probe = harness.probe, let identity = probe.completedIdentityTexture,
           let depth = probe.completedDepthTexture, harness.width.isMultiple(of: 128),
           let idBytes = harness.renderer.device.makeBuffer(length: harness.width * harness.height * 2, options: .storageModeShared),

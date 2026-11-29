@@ -3,6 +3,22 @@ import simd
 import XCTest
 
 final class StreetMotionHistoryTests: XCTestCase {
+    func testHistoryEyesReconstructPerspectiveCameraAndRejectInvalidEye() {
+        let near: Float = 0.08, far: Float = 140, r = far / (near - far)
+        let projection = simd_float4x4(columns: ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, r, -1], [0, 0, near * r, 0]))
+        let view = simd_float4x4(columns: ([1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [-10, -3, 5, 1]))
+        let eyes = StreetHistoryEyes(current: [1, 2, 3, 1], previousViewProjection: projection * view)
+        XCTAssertEqual(eyes.previous.x, 10, accuracy: 0.0001)
+        XCTAssertEqual(eyes.previous.y, 3, accuracy: 0.0001)
+        XCTAssertEqual(eyes.previous.z, -5, accuracy: 0.0001)
+        XCTAssertEqual(eyes.previous.w, 1)
+        XCTAssertEqual(StreetHistoryEyes(current: .zero, previousViewProjection: nil).previous, .zero)
+        XCTAssertEqual(StreetHistoryEyes(current: .zero, previousViewProjection: matrix_identity_float4x4).previous, .zero)
+        var invalid = matrix_identity_float4x4
+        invalid[0][0] = .nan
+        XCTAssertEqual(StreetHistoryEyes(current: .zero, previousViewProjection: invalid).previous, .zero)
+    }
+
     func testHistoryAdvancesOnlyAfterExplicitCompletion() throws {
         var history = StreetMotionHistory()
         let a = try XCTUnwrap(history.prepare(matrix: matrix_identity_float4x4, width: 64, height: 32, cameraEpoch: 0))

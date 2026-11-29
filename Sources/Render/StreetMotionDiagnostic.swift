@@ -3,7 +3,13 @@ import Metal
 import simd
 
 public enum StreetMotionDiagnosticError: Error {
-    case disabled, invalidSize, resources, pending, alreadyCreated
+    case disabled, invalidSize, invalidConfiguration, resources, pending, alreadyCreated
+}
+
+/// Independent validation policies; neither certifies reusable temporal color.
+public enum StreetStaticHistorySampling: Equatable, Sendable {
+    case strictNearest
+    case conservativeSubpixel
 }
 
 struct StreetMotionUniform {
@@ -11,10 +17,28 @@ struct StreetMotionUniform {
     let viewportAndPair: SIMD4<Float>
 }
 
+struct StreetHistoryEyes {
+    let current: SIMD4<Float>
+    let previous: SIMD4<Float>
+
+    init(current: SIMD4<Float>, previousViewProjection: simd_float4x4?) {
+        self.current = current
+        guard let matrix = previousViewProjection else { previous = .zero; return }
+        let homogeneous = simd_inverse(matrix) * SIMD4<Float>(0, 0, 1, 0)
+        guard homogeneous.x.isFinite, homogeneous.y.isFinite, homogeneous.z.isFinite, homogeneous.w.isFinite,
+              abs(homogeneous.w) > 1e-8 else { previous = .zero; return }
+        let point = SIMD3(homogeneous.x, homogeneous.y, homogeneous.z) / homogeneous.w
+        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { previous = .zero; return }
+        previous = SIMD4(point, 1)
+    }
+}
+
 /// Serial, opt-in validation only. The output is RGBA32Float in top-left pixel coordinates:
 /// R/G = previous minus current pixel position; B = static projection available.
-/// With `validateStaticHistory`, A marks a conservative previous depth/identity match;
-/// otherwise A = 0. Neither channel certifies temporal color or presentation history.
+/// With `validateStaticHistory`, A marks a sampled previous depth/identity match;
+/// otherwise A = 0. Strict nearest sampling remains the default. The separate
+/// conservative subpixel option can still miss unsampled geometry; neither mode
+/// certifies temporal color or presentation history.
 /// Actors, decorative meshes, background and frames without a previous view write zero.
 /// Matrices are unjittered; this type does not accept or remove jitter.
 /// Read the texture only after `finishPending()` succeeds and `completedFrame` is non-nil.
@@ -25,6 +49,7 @@ public final class StreetMotionDiagnostic {
     public private(set) var texture: any MTLTexture
     public private(set) var completedFrame: StreetMotionFrame?
     public let validateStaticHistory: Bool
+    public let historySampling: StreetStaticHistorySampling
     public var width: Int { texture.width }
     public var height: Int { texture.height }
     public var hasPendingFrame: Bool { pending != nil }
@@ -65,17 +90,22 @@ public final class StreetMotionDiagnostic {
     private var pending: Pending?
 
     init(owner: ObjectIdentifier, device: any MTLDevice, queue: any MTLCommandQueue,
-         width: Int, height: Int, validateStaticHistory: Bool) throws {
+         width: Int, height: Int, validateStaticHistory: Bool, historySampling: StreetStaticHistorySampling) throws {
+        guard validateStaticHistory || historySampling == .strictNearest else { throw StreetMotionDiagnosticError.invalidConfiguration }
         guard StreetMotionHistory.supports(width: width, height: height, validateStaticHistory: validateStaticHistory)
         else { throw StreetMotionDiagnosticError.invalidSize }
         self.owner = owner; self.device = device; self.queue = queue
         self.validateStaticHistory = validateStaticHistory
+        self.historySampling = historySampling
         guard let url = Bundle.module.url(forResource: "StreetMotion", withExtension: "metal", subdirectory: "Geometry")
         else { throw StreetMotionDiagnosticError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
-        guard let vertex = library.makeFunction(name: validateStaticHistory ? "street_history_vertex" : "street_motion_vertex"),
-              let staticFragment = library.makeFunction(name: validateStaticHistory ? "street_history_static" : "street_motion_static"),
+        let subpixel = validateStaticHistory && historySampling == .conservativeSubpixel
+        let vertexName = validateStaticHistory ? (subpixel ? "street_history_subpixel_vertex" : "street_history_vertex") : "street_motion_vertex"
+        let fragmentName = validateStaticHistory ? (subpixel ? "street_history_subpixel_static" : "street_history_static") : "street_motion_static"
+        guard let vertex = library.makeFunction(name: vertexName),
+              let staticFragment = library.makeFunction(name: fragmentName),
               let invalidFragment = library.makeFunction(name: validateStaticHistory ? "street_history_unsupported" : "street_motion_unsupported")
         else { throw StreetMotionDiagnosticError.resources }
         let descriptor = MTLRenderPipelineDescriptor()
