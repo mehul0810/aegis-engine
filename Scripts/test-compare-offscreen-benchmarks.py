@@ -41,6 +41,15 @@ class ComparisonTest(unittest.TestCase):
                 self.assertEqual(output.returncode, 2)
                 self.assertIn("logs must match", output.stderr)
 
+    def test_camera_mode_is_explicit_and_legacy_logs_remain_compatible(self):
+        legacy = RUN.replace("Path: direct SDR", "Path: direct SDR\nCamera: legacy")
+        continuity = legacy.replace("Camera: legacy", "Camera: continuity")
+        self.assertEqual(self.compare(legacy).returncode, 0)
+        self.assertEqual(self.compare(continuity).returncode, 2)
+        self.assertEqual(self.compare(continuity, continuity).returncode, 0)
+        self.assertEqual(self.compare(legacy + "Camera: legacy\n").returncode, 2)
+        self.assertEqual(self.compare(legacy.replace("Camera: legacy", "Camera: unknown")).returncode, 2)
+
     def test_rejects_truncated_overlong_mixed_and_invalid_logs(self):
         for log in [RUN.split("GPU:")[0], RUN + RUN, RUN + " " * 65_536,
                     RUN.replace("0/240", "241/240"), RUN.replace("2.20", "1.20"),

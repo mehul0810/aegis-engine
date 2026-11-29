@@ -1,0 +1,144 @@
+import AegisCore
+@testable import AegisMetal
+@testable import AegisPlatform
+import simd
+import XCTest
+
+final class StreetCameraSessionTests: XCTestCase {
+    private let layout = StreetLayout(footprint: Bounds([-30, -30], [30, 30]), buildings: [],
+                                      playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+
+    private func options(_ proxy: CameraVisibilityProxy? = nil) -> StreetCameraContinuityOptions {
+        StreetCameraContinuityOptions(proxy: proxy ?? CameraVisibilityProxy(lower: [-0.275, 0, -0.17],
+                                                                              upper: [0.275, 1.815, 0.17])!,
+                                      anticipation: 6.5, speed: 6)
+    }
+
+    private func scene(_ z: Float, driving: Bool = false) -> SceneSnapshot {
+        var result = StreetSimulation(layout: layout).snapshot
+        result.player = Pose(position: [0, z], heading: .pi)
+        result.driving = driving
+        return result
+    }
+
+    func testIndependentSessionsAndLegacyControl() throws {
+        var a = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options()))
+        var b = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options()))
+        var control = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: nil))
+        let start = scene(7)
+        let first = a.resolve(scene: start, aspect: 16/9, elapsed: 0)
+        XCTAssertEqual(first.status, .tracking)
+        XCTAssertEqual(first.eye, control.resolve(scene: start, aspect: 16/9, elapsed: nil).eye)
+        XCTAssertEqual(b.resolve(scene: start, aspect: 16/9, elapsed: 0).eye, first.eye)
+        let moved = scene(6.8)
+        // A discarded render attempt cannot change the committed session.
+        var discarded = a
+        _ = discarded.resolve(scene: moved, aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(a.resolve(scene: start, aspect: 16/9, elapsed: 0).eye, first.eye)
+        let aNext = a.resolve(scene: moved, aspect: 16/9, elapsed: 1/60)
+        let bNext = b.resolve(scene: start, aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(bNext.eye, first.eye)
+        XCTAssertLessThanOrEqual(simd_distance(try XCTUnwrap(aNext.eye), try XCTUnwrap(first.eye)), 0.10001)
+        XCTAssertEqual(control.resolve(scene: moved, aspect: 16/9, elapsed: nil).status, .legacy)
+        a.reset()
+        XCTAssertEqual(a.resolve(scene: moved, aspect: 16/9, elapsed: 0).eye,
+                       control.resolve(scene: moved, aspect: 16/9, elapsed: nil).eye)
+        XCTAssertEqual(b.resolve(scene: start, aspect: 16/9, elapsed: 1/60).eye, first.eye)
+    }
+
+    func testRejectedSeedIsObservableAndCannotBecomeUncheckedJump() throws {
+        let distant = try XCTUnwrap(CameraVisibilityProxy(lower: [10, 0, 0], upper: [11, 1, 1]))
+        var session = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options(distant)))
+        let first = session.resolve(scene: scene(7), aspect: 16/9, elapsed: 0)
+        XCTAssertEqual(first.status, .noInitialView)
+        XCTAssertNil(first.eye)
+        let later = session.resolve(scene: scene(6), aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(later.status, .noInitialView)
+        XCTAssertNil(later.eye)
+        session.reset()
+        XCTAssertEqual(session.resolve(scene: scene(7), aspect: 16/9, elapsed: 0).status, .noInitialView)
+    }
+
+    func testModeChangesResetAndDrivingMatchesLegacy() throws {
+        var session = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options()))
+        var control = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: nil))
+        XCTAssertEqual(session.resolve(scene: scene(7), aspect: 16/9, elapsed: 0).status, .tracking)
+        let driving = scene(7, driving: true)
+        let result = session.resolve(scene: driving, aspect: 16/9, elapsed: nil)
+        XCTAssertEqual(result.status, .driving)
+        XCTAssertEqual(result.eye, control.resolve(scene: driving, aspect: 16/9, elapsed: nil).eye)
+        let walking = scene(3)
+        XCTAssertEqual(session.resolve(scene: walking, aspect: 16/9, elapsed: 0).eye,
+                       control.resolve(scene: walking, aspect: 16/9, elapsed: nil).eye)
+    }
+
+    func testElapsedRequiredInvalidInputAndSkippedSubmissionClock() throws {
+        var session = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options()))
+        XCTAssertEqual(session.resolve(scene: scene(7), aspect: 16/9, elapsed: nil).status, .elapsedRequired)
+        XCTAssertEqual(session.resolve(scene: scene(7), aspect: 16/9, elapsed: .nan).status, .invalidInput)
+        let first = session.resolve(scene: scene(7), aspect: 16/9, elapsed: 0)
+        var clock = CameraSubmissionClock()
+        XCTAssertEqual(clock.elapsed(at: 10), 0)
+        clock.commit(at: 10)
+        XCTAssertEqual(clock.elapsed(at: 10.01), 0.01, accuracy: 0.00001)
+        XCTAssertEqual(clock.elapsed(at: 10.05), 0.05, accuracy: 0.00001)
+        let next = session.resolve(scene: scene(6.5), aspect: 16/9, elapsed: clock.elapsed(at: 10.05))
+        XCTAssertLessThanOrEqual(simd_distance(try XCTUnwrap(first.eye), try XCTUnwrap(next.eye)), 0.20001)
+        clock.commit(at: 10.05)
+        XCTAssertEqual(clock.elapsed(at: 10.06), 0.01, accuracy: 0.00001)
+        clock.reset()
+        XCTAssertEqual(clock.elapsed(at: 20), 0)
+    }
+
+    func testDoorwaySweepAndBlockedStatus() throws {
+        let fixture = StreetLayout(footprint: layout.footprint,
+                                   buildings: [Bounds([-2, -1], [-0.65, 1]), Bounds([0.65, -1], [2, 1])],
+                                   playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+        let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 2.1, -0.5], upper: [1, 3, 0]))
+        let occluders = try XCTUnwrap(CameraOccluders([plate]))
+        var session = try XCTUnwrap(StreetCameraSession(layout: fixture, occluders: occluders, options: options()))
+        var previous: SIMD3<Float>?
+        for step in Array(0...400) + Array((0..<400).reversed()) {
+            let resolved = session.resolve(scene: scene(7 - Float(step) * 0.02), aspect: 16/9, elapsed: 1/60)
+            guard resolved.status == .tracking, let eye = resolved.eye else {
+                return XCTFail("Step \(step) failed: \(resolved.status)")
+            }
+            if let previous {
+                XCTAssertLessThanOrEqual(simd_distance(previous, eye), 0.10001)
+                XCTAssertTrue(min(previous.z, eye.z) > 0.15 || max(previous.z, eye.z) < -0.65
+                              || max(previous.y, eye.y) < 1.95)
+            }
+            // The camera remains between the padded doorway walls and the full proxy
+            // corners remain inside the current frustum on this fixture.
+            XCTAssertLessThan(abs(eye.x), 0.50)
+            let target = resolved.target
+            let forward = simd_normalize(target - eye)
+            let side = simd_normalize(simd_cross(forward, SIMD3<Float>(0, 1, 0)))
+            let up = simd_cross(side, forward)
+            let z = 7 - Float(step) * 0.02
+            for x: Float in [-0.275, 0.275] {
+                for y: Float in [0, 1.815] {
+                    for dz: Float in [-0.17, 0.17] {
+                        let relative = SIMD3<Float>(x, y, z + dz) - eye
+                        let depth = simd_dot(forward, relative)
+                        XCTAssertGreaterThanOrEqual(depth, 0.08)
+                        XCTAssertLessThanOrEqual(abs(simd_dot(up, relative)), depth * tan(Float.pi / 6))
+                        XCTAssertLessThanOrEqual(abs(simd_dot(side, relative)), depth * tan(Float.pi / 6) * 16 / 9)
+                    }
+                }
+            }
+            previous = eye
+        }
+        var held = try XCTUnwrap(StreetCameraSession(layout: layout, occluders: .empty, options: options()))
+        let initial = held.resolve(scene: scene(7), aspect: 16/9, elapsed: 0)
+        let blocked = held.resolve(scene: scene(6.8), aspect: 16/9, elapsed: 0)
+        XCTAssertEqual(blocked.status, .blocked(proxySamplesVisible: true))
+        XCTAssertEqual(blocked.eye, initial.eye)
+    }
+
+    func testInvalidConfigurationRejected() {
+        XCTAssertNil(StreetCameraSession(layout: layout, occluders: .empty,
+                                         options: StreetCameraContinuityOptions(proxy: options().proxy,
+                                                                                anticipation: .nan, speed: 6)))
+    }
+}

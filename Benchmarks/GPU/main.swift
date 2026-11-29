@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -19,8 +19,16 @@ enum BenchmarkError: Error, CustomStringConvertible {
 
 func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
-    let hdr = args.last == "--hdr"
-    if hdr { args.removeLast() }
+    var hdr = false
+    var continuity = false
+    while let last = args.last, last.hasPrefix("--") {
+        switch last {
+        case "--hdr" where !hdr: hdr = true
+        case "--camera-continuity" where !continuity: continuity = true
+        default: throw BenchmarkError.invalidArguments
+        }
+        args.removeLast()
+    }
     func integer(_ index: Int, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
         guard index < args.count else { return fallback }
         guard let n = Int(args[index]), range.contains(n) else { throw BenchmarkError.invalidArguments }
@@ -32,7 +40,11 @@ func run() throws {
     let frames = try integer(2, default: 240, range: 20...1200)
     let fmt = MTLPixelFormat.bgra8Unorm_srgb
     let layout = try StreetPack.bundledLab()
-    let renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : fmt, layout: layout)
+    let camera = continuity ? StreetCameraContinuityOptions(
+        proxy: CameraVisibilityProxy(lower: [-0.275, 0, -0.17], upper: [0.275, 1.815, 0.17])!,
+        anticipation: 6.5, speed: 6) : nil
+    let renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : fmt, layout: layout,
+                                      cameraContinuity: camera)
     let toneMap = hdr ? try ToneMapPass(device: renderer.device) : nil
     let factory = renderer.device
     let profile = RenderDeviceProfile(device: factory)
@@ -104,7 +116,8 @@ func run() throws {
 
     func render(_ snapshot: SceneSnapshot, copyPixels: Bool) throws -> Double {
         guard let command = renderer.queue.makeCommandBuffer(),
-              renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command)
+              renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command,
+                              elapsed: 1.0 / 30.0)
         else { throw RenderError.resources }
         if let radiance, let toneMap, !toneMap.encode(source: radiance, output: color, command: command) {
             throw BenchmarkError.badToneMap
@@ -136,17 +149,21 @@ func run() throws {
     guard repeatableRoute.last?.goalReached == true else { throw BenchmarkError.incomplete }
     _ = try render(repeatableRoute[0], copyPixels: true)
     let first = samplePixels()
+    renderer.resetCamera() // The readback samples deliberately jump to a different route position.
     _ = try render(repeatableRoute[130], copyPixels: true)
     let later = samplePixels()
     guard Set(first).count > 24, Set(later).count > 24,
           zip(first, later).filter({ $0.0 != $0.1 }).count > 100 else { throw BenchmarkError.noGeometry }
 
+    renderer.resetCamera()
     for i in 0..<10 { _ = try render(repeatableRoute[i], copyPixels: false) }
     var gpu: [Double] = []
     var wall: [Double] = []
     gpu.reserveCapacity(frames)
     wall.reserveCapacity(frames)
+    renderer.resetCamera()
     for i in 0..<frames {
+        if i > 0 && i % repeatableRoute.count == 0 { renderer.resetCamera() }
         let start = ProcessInfo.processInfo.systemUptime
         gpu.append(try render(repeatableRoute[i % repeatableRoute.count], copyPixels: false))
         wall.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
@@ -160,6 +177,7 @@ func run() throws {
     }
     print("AEGIS native offscreen smoke benchmark | \(factory.name) | \(w)×\(h)")
     print("Path: \(hdr ? "HDR scene + SDR resolve" : "direct SDR")")
+    print("Camera: \(continuity ? "continuity" : "legacy")")
     print("Offscreen allocation estimate: \(plan.estimatedTotalBytes) bytes (lab cap \(labBudget); device working-set recommendation \(profile.recommendedWorkingSetBytes)).")
     print("Walk → enter → drive → goal: passed. Metal readback: nonempty and changed with view.")
     stats("GPU", gpuStats)

@@ -62,17 +62,19 @@ public final class StreetRenderer {
     }
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
-    private let roadCameraBlockers: [Bounds]
-    private let footCameraBlockers: [Bounds]
-    private let cameraOccluders: CameraOccluders
+    private var cameraSession: StreetCameraSession
+    public private(set) var cameraStatus: StreetCameraStatus = .legacy
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
-                cameraOccluders: CameraOccluders = .empty) throws {
+                cameraOccluders: CameraOccluders = .empty,
+                cameraContinuity: StreetCameraContinuityOptions? = nil) throws {
+        guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
+        else { throw RenderError.badCommand("Invalid camera continuity configuration") }
+        cameraSession = session
         guard let device, let q = device.makeCommandQueue() else { throw RenderError.unavailable }
         self.device = device
         self.pointLight = pointLight
-        self.cameraOccluders = cameraOccluders
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -134,29 +136,29 @@ public final class StreetRenderer {
             decoration = nil
         }
         instanceCount = props.count
-        roadCameraBlockers = layout.buildings
-        footCameraBlockers = layout.pedestrianObstacles
     }
 
+    /// Reset at route resets and discontinuous teleports. Each renderer owns its own session.
+    public func resetCamera() { cameraSession.reset() }
+
+    /// Opt-in callers must supply elapsed seconds since the last successful submission.
+    /// A successful encode advances the session; callers must submit that command buffer.
     @discardableResult
     public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer) -> Bool {
-        guard aspect.isFinite && aspect > 0, let view = command.makeRenderCommandEncoder(descriptor: pass)
-        else { return false }
+                       command: any MTLCommandBuffer, elapsed: Float? = nil) -> Bool {
+        guard aspect.isFinite && aspect > 0 else { cameraStatus = .invalidInput; return false }
+        var next = cameraSession
+        let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
+        cameraStatus = cameraView.status
+        guard let eye = cameraView.eye else {
+            // Persist rejected seeds and mode changes, but never render an unchecked eye.
+            cameraSession = next
+            return false
+        }
+        guard let view = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        cameraSession = next
+        let target = cameraView.target
         view.label = "Street rendering"
-        let pose = scene.controlledPose
-        let forward = pose.forward
-        let distance: Float = scene.driving ? 7.0 : 4.7
-        let unobstructedEye = pose.position - forward * distance
-        let arm = FollowCamera.clearDistance(from: pose.position, toward: unobstructedEye,
-                                             blockers: scene.driving ? roadCameraBlockers : footCameraBlockers)
-        let eyePosition = pose.position - forward * arm
-        let originalEye = SIMD3(eyePosition.x, scene.driving ? 3.7 : 2.75, eyePosition.y)
-        let target = SIMD3(pose.position.x + forward.x*6, scene.driving ? 1.45 : 1.53,
-                           pose.position.y + forward.y*6)
-        let eye = Self.occlusionAdjustedEye(anchor: pose.position, target: target, eye: originalEye,
-                                            blockers: footCameraBlockers, occluders: cameraOccluders,
-                                            driving: scene.driving)
         let lightRegion = pointLight?.region
         var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
                             eye: SIMD4(eye, 1),

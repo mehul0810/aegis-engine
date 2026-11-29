@@ -23,13 +23,17 @@ def read_log(file):
     lines = raw.decode("utf-8").splitlines()
     headers = [m.groups() for line in lines if (m := HEADER.fullmatch(line))]
     paths = [line[6:] for line in lines if line.startswith("Path: ")]
-    if len(headers) != 1 or len(paths) != 1 or lines.count(ROUTE) != 1:
+    cameras = [line[8:] for line in lines if line.startswith("Camera: ")]
+    if len(headers) != 1 or len(paths) != 1 or len(cameras) > 1 or lines.count(ROUTE) != 1:
         raise ValueError(f"{file}: expected exactly one successful benchmark run")
     device, width, height = headers[0]
     if not device.strip() or not 320 <= int(width) <= 4096 or not 200 <= int(height) <= 2160:
         raise ValueError(f"{file}: invalid GPU label or resolution")
     if paths[0] not in ("direct SDR", "HDR scene + SDR resolve"):
         raise ValueError(f"{file}: unrecognized rendering path")
+    camera = cameras[0] if cameras else "legacy"  # Older logs used the legacy camera.
+    if camera not in ("legacy", "continuity"):
+        raise ValueError(f"{file}: unrecognized camera mode")
     timings, counts = {}, set()
     for line in lines:
         if not (m := TIMINGS.fullmatch(line)):
@@ -45,7 +49,7 @@ def read_log(file):
         counts.add(count)
     if set(timings) != set(LABELS) or len(counts) != 1:
         raise ValueError(f"{file}: missing or mismatched timing sections")
-    return (*headers[0], paths[0], counts.pop()), timings
+    return (*headers[0], paths[0], camera, counts.pop()), timings
 
 
 def main():
@@ -57,7 +61,7 @@ def main():
         base_config, base = read_log(args.baseline)
         candidate_config, candidate = read_log(args.candidate)
         if base_config != candidate_config:
-            raise ValueError("logs must match GPU label, resolution, rendering path and sample count")
+            raise ValueError("logs must match GPU label, resolution, rendering path, camera mode and sample count")
     except (OSError, ValueError) as error:
         print(f"Cannot compare: {error}", file=sys.stderr)
         return 2

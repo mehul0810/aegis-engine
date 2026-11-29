@@ -49,6 +49,14 @@ private final class StreetView: MTKView {
     }
 }
 
+// Time between committed submissions, including draw callbacks skipped for resource pressure.
+struct CameraSubmissionClock {
+    private var submitted: CFTimeInterval?
+    func elapsed(at now: CFTimeInterval) -> Float { Float(max(0, now - (submitted ?? now))) }
+    mutating func commit(at now: CFTimeInterval) { submitted = now }
+    mutating func reset() { submitted = nil }
+}
+
 @MainActor
 private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     let renderer: StreetRenderer
@@ -59,6 +67,10 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
     private let submissionSlots = DispatchSemaphore(value: 3)
+    private var submissionClock = CameraSubmissionClock()
+    private var lastDriving: Bool?
+    private var lastStatus: StreetCameraStatus?
+    var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) {
         self.renderer = renderer
@@ -77,11 +89,19 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         if restart {
             simulation = StreetSimulation(layout: simulation.layout)
             presentation?.reset()
+            renderer.resetCamera()
+            submissionClock.reset()
+            lastDriving = nil
         }
         simulation.advance(elapsed: dt, controls: input)
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
         let scene = simulation.snapshot
+        if let lastDriving, lastDriving != scene.driving {
+            renderer.resetCamera()
+            submissionClock.reset()
+        }
+        lastDriving = scene.driving
         let stage = presentation?.update(scene) ?? (scene.goalReached ? "Route complete • R to replay" :
             (scene.driving ? "Drive to the green road markers" : "Walk to the car and press E"))
         if stage != displayedStage {
@@ -90,17 +110,24 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         }
         guard view.drawableSize.height > 0, submissionSlots.wait(timeout: .now()) == .success else { return }
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let command = renderer.queue.makeCommandBuffer(),
-              renderer.encode(scene: scene, aspect: Float(view.drawableSize.width / view.drawableSize.height),
-                              pass: pass, command: command) else {
+              let command = renderer.queue.makeCommandBuffer() else {
             submissionSlots.signal()
             return
         }
+        let encoded = renderer.encode(scene: scene, aspect: Float(view.drawableSize.width / view.drawableSize.height),
+                                      pass: pass, command: command,
+                                      elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
+        if renderer.cameraStatus != lastStatus {
+            lastStatus = renderer.cameraStatus
+            cameraStatusChanged?(renderer.cameraStatus)
+        }
+        guard encoded else { submissionSlots.signal(); return }
         let slots = submissionSlots
         command.addCompletedHandler { _ in slots.signal() }
         inspectDrawable?(drawable)
         command.present(drawable)
         command.commit()
+        submissionClock.commit(at: CACurrentMediaTime())
     }
 }
 
@@ -119,13 +146,19 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let intervalsURL: URL?
     private let frameRate: NativeStreetFrameRate
     private let cameraOccluders: CameraOccluders
+    private let cameraContinuity: StreetCameraContinuityOptions?
+    private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
-         frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty) {
+         frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty,
+         cameraContinuity: StreetCameraContinuityOptions? = nil,
+         cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
         self.frameRate = frameRate
         self.cameraOccluders = cameraOccluders
+        self.cameraContinuity = cameraContinuity
+        self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
         self.layout = layout
@@ -138,13 +171,15 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
             let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
-                                              pointLight: pointLight, cameraOccluders: cameraOccluders)
+                                              pointLight: pointLight, cameraOccluders: cameraOccluders,
+                                              cameraContinuity: cameraContinuity)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = frameRate.rawValue
             let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
+            coordinator.cameraStatusChanged = cameraStatusChanged
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
@@ -259,11 +294,14 @@ public enum NativeStreetApp {
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
                            decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                            intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty,
-                           cameraOccluders: CameraOccluders = .empty) {
+                           cameraOccluders: CameraOccluders = .empty,
+                           cameraContinuity: StreetCameraContinuityOptions? = nil,
+                           cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
-                                   cameraOccluders: cameraOccluders)
+                                   cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+                                   cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -312,12 +350,15 @@ extension NativeStreetApp {
     public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,
                                    pointLight: ScenePointLight? = nil, intervalsURL: URL? = nil,
                                    frameRate: NativeStreetFrameRate = .thirty,
-                                   cameraOccluders: CameraOccluders = .empty) throws -> Int {
+                                   cameraOccluders: CameraOccluders = .empty,
+                                   cameraContinuity: StreetCameraContinuityOptions? = nil,
+                                   cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
-                                   frameRate: frameRate, cameraOccluders: cameraOccluders)
+                                   frameRate: frameRate, cameraOccluders: cameraOccluders,
+                                   cameraContinuity: cameraContinuity, cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
