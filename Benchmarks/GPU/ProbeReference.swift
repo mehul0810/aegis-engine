@@ -13,29 +13,35 @@ private enum ProbeError: Error, CustomStringConvertible {
 // offscreen measurement, not an asset importer or a runtime IBL implementation.
 private let probeWidth = 128
 private let probeHeight = 64
-private let probeBytes = probeWidth * probeHeight * 8
+let probeBytes = probeWidth * probeHeight * 8
 private let probeBackground = SIMD3<Double>(repeating: 0.1)
 private let probeAmplitude = SIMD3<Double>(12, 8, 4)
 private let probeConstant = SIMD3<Double>(1.5, 0.75, 0.35)
-private let probeBase = SIMD3<Double>(0.8, 0.5, 0.2)
+let probeBase = SIMD3<Double>(0.8, 0.5, 0.2)
 private let probeExponent = 64.0
 
-private enum ProbeFixture: String, CaseIterable {
+enum ProbeFixture: String, CaseIterable {
     case forward, offAxis, constant
     var mean: SIMD3<Double> {
         self == .constant ? probeConstant : probeBackground + probeAmplitude / (2 * (probeExponent + 1))
     }
+    var directionalAxis: SIMD3<Double> {
+        self == .forward ? [0, 0, 1] : [sqrt(0.75), 0, 0.5]
+    }
+
+    func radiance(lobeIntensity: Double) -> SIMD3<Double> {
+        self == .constant ? probeConstant : probeBackground + probeAmplitude * lobeIntensity
+    }
+
     func radiance(_ direction: SIMD3<Double>) -> SIMD3<Double> {
         if self == .constant { return probeConstant }
-        let axis = self == .forward ? SIMD3<Double>(0, 0, 1) : SIMD3<Double>(sqrt(0.75), 0, 0.5)
-        let spot = pow(max(0, simd_dot(direction, axis)), probeExponent)
-        return probeBackground + probeAmplitude * spot
+        return radiance(lobeIntensity: pow(max(0, simd_dot(direction, directionalAxis)), probeExponent))
     }
 }
-private struct ProbeMaterial {
+struct ProbeMaterial {
     let label: String, metallic: Double, roughness: Double
 }
-private let probeMaterials = [ProbeMaterial(label: "smooth dielectric", metallic: 0, roughness: 0.1),
+let probeMaterials = [ProbeMaterial(label: "smooth dielectric", metallic: 0, roughness: 0.1),
                               ProbeMaterial(label: "polished metal", metallic: 1, roughness: 0.1),
                               ProbeMaterial(label: "rough metal", metallic: 1, roughness: 0.8)]
 private struct ProbeUniform {
@@ -43,7 +49,7 @@ private struct ProbeUniform {
     let base: SIMD4<Float>
     let diffuse: SIMD4<Float>
 }
-private struct ProbeFrame {
+struct ProbeFrame {
     let data: Data
     let gpuMS: Double
     let cpuMS: Double
@@ -61,7 +67,7 @@ private func probeShaderSource() throws -> String {
     }
     return try String(contentsOf: url, encoding: .utf8)
 }
-private func makeProbe(device: any MTLDevice, fixture: ProbeFixture) throws -> any MTLTexture {
+func makeProbe(device: any MTLDevice, fixture: ProbeFixture) throws -> any MTLTexture {
     let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: probeWidth, height: probeHeight, mipmapped: false)
     desc.storageMode = .shared; desc.usage = .shaderRead
     guard let texture = device.makeTexture(descriptor: desc) else { throw ProbeError.failure("probe allocation") }
@@ -81,7 +87,7 @@ private func makeProbe(device: any MTLDevice, fixture: ProbeFixture) throws -> a
     }
     return texture
 }
-private final class ProbeHarness {
+final class ProbeHarness {
     let device: any MTLDevice, queue: any MTLCommandQueue
     let baseline: any MTLRenderPipelineState, image: any MTLRenderPipelineState
     let texture: any MTLTexture
@@ -193,14 +199,14 @@ private final class ProbeHarness {
 
 // Independent Double-precision quadrature over the analytic environment. The
 // azimuth uses a base-three sequence rather than the shader's bit reversal.
-private func probeRadical3(_ n: Int) -> Double {
+func probeRadical3(_ n: Int) -> Double {
     var value = n, factor = 1.0 / 3.0, result = 0.0
     while value > 0 { result += Double(value % 3) * factor; value /= 3; factor /= 3 }
     return result
 }
 // Precompute the incident cosine-weighted irradiance divided by pi for the
 // fixed swatch normal. Directional Fresnel variation is deliberately omitted.
-private func probeDiffuseIrradiance(_ fixture: ProbeFixture, count: Int) -> SIMD3<Double> {
+func probeDiffuseIrradiance(_ fixture: ProbeFixture, count: Int) -> SIMD3<Double> {
     var sum=SIMD3<Double>.zero
     for i in 0..<count {
         let u=(Double(i)+0.5)/Double(count),phi=2*Double.pi*probeRadical3(i+1),r=sqrt(u)
@@ -235,7 +241,7 @@ private func probeBaselineOracle(_ fixture: ProbeFixture, _ material: ProbeMater
     let f0 = SIMD3<Double>(repeating:0.04)*(1-material.metallic) + probeBase*material.metallic
     return fixture.mean * (probeBase*(1-material.metallic)*(SIMD3<Double>(repeating:1)-f0)+f0)
 }
-private func probePixel(_ data: Data, material: Int) -> SIMD3<Double> {
+func probePixel(_ data: Data, material: Int) -> SIMD3<Double> {
     let x = (2*material+1)*384/6, y = 64, offset = (y*384+x)*8
     func channel(_ c: Int) -> Double {
         let i = offset+c*2, bits = UInt16(data[i]) | UInt16(data[i+1]) << 8
@@ -243,14 +249,14 @@ private func probePixel(_ data: Data, material: Int) -> SIMD3<Double> {
     }
     return [channel(0),channel(1),channel(2)]
 }
-private func probeDistance(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double {
+func probeDistance(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double {
     max(abs(a.x-b.x), max(abs(a.y-b.y),abs(a.z-b.z)))
 }
 private func probeWithinReference(_ value: SIMD3<Double>, _ reference: SIMD3<Double>) -> Bool {
     // Absolute tolerance handles dim channels; relative tolerance handles HDR.
     (0..<3).allSatisfy { abs(value[$0]-reference[$0]) <= max(0.02,abs(reference[$0])*0.05) }
 }
-private func probePPM(_ data: Data) throws -> Data {
+func probePPM(_ data: Data) throws -> Data {
     guard data.count == 384 * 128 * 8 else { throw ProbeError.failure("invalid evidence frame") }
     var output = Data("P6\n384 128\n255\n".utf8)
     output.reserveCapacity(output.count+384*128*3)
