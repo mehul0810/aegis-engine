@@ -71,9 +71,57 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
     float4 clip = shadow.viewProjection * float4(world, 1.0f);
     float3 position = clip.xyz / clip.w;
     float2 uv = float2(position.x * 0.5f + 0.5f, 0.5f - position.y * 0.5f);
-    if (any(uv < 0.0f) || any(uv > 1.0f) || position.z < 0.0f || position.z > 1.0f) return 1.0f;
+    bool outside = any(uv < 0.0f) || any(uv > 1.0f) || position.z < 0.0f || position.z > 1.0f;
     constexpr sampler comparison(coord::normalized, address::clamp_to_edge, filter::nearest, compare_func::less_equal);
-    return shadowMap.sample_compare(comparison, uv, position.z - shadow.parameters.x);
+    float reference = position.z - shadow.parameters.x;
+    if (shadow.parameters.y < 0.5f) {
+        return outside ? 1.0f : shadowMap.sample_compare(comparison, uv, reference);
+    }
+    // Preserve the lit side and reduce the kernel near a contact. Filter
+    // visibility, not depth; retain the existing bias and edge clamp.
+    // Extrapolate receiver depth to each tap to avoid adding slope acne. Take
+    // derivatives before the per-fragment volume branch; guard degenerate UVs.
+    float2 dx = dfdx(uv), dy = dfdy(uv);
+    float zx = dfdx(position.z), zy = dfdy(position.z);
+    float determinant = dx.x * dy.y - dx.y * dy.x;
+    float2 gradient = float2(0);
+    if (abs(determinant) > 1e-12f) {
+        gradient = float2(zx * dy.y - zy * dx.y, zy * dx.x - zx * dy.x) / determinant;
+    }
+    if (outside) return 1.0f;
+    float centerVisibility = shadowMap.sample_compare(comparison, uv, reference);
+    if (centerVisibility >= 1.0f) return centerVisibility;
+    constexpr sampler nearestDepth(coord::normalized, address::clamp_to_edge, filter::nearest);
+    float centerDepth = shadowMap.sample(nearestDepth, uv);
+    float inverseDepthRange = shadow.parameters.w;
+    float separation = (position.z - centerDepth - shadow.parameters.x) / inverseDepthRange;
+    float radiusScale = smoothstep(0.05f, 0.5f, max(separation, 0.0f));
+    float offset = shadow.parameters.z * radiusScale;
+    float maximumSlope = 0.5f * inverseDepthRange;
+    float visibility = 0.0f;
+    float left = 0.0f, right = 0.0f, up = 0.0f, down = 0.0f;
+    float upperLeft = 0.0f, upperRight = 0.0f, lowerLeft = 0.0f, lowerRight = 0.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float2 delta = float2(x, y) * offset;
+            float slope = clamp(dot(gradient, delta), -maximumSlope, maximumSlope);
+            float tap = shadowMap.sample_compare(comparison, uv + delta, reference + slope);
+            visibility += tap;
+            if (y == 0 && x == -1) left = tap;
+            if (y == 0 && x == 1) right = tap;
+            if (x == 0 && y == -1) up = tap;
+            if (x == 0 && y == 1) down = tap;
+            if (x == -1 && y == -1) upperLeft = tap;
+            if (x == 1 && y == -1) upperRight = tap;
+            if (x == -1 && y == 1) lowerLeft = tap;
+            if (x == 1 && y == 1) lowerRight = tap;
+        }
+    }
+    // A blocker thinner than the kernel on both sides of an axis would
+    // otherwise disappear. Preserve its hard center, including narrow jambs.
+    if (left + right >= 2.0f || up + down >= 2.0f ||
+        upperLeft + lowerRight >= 2.0f || upperRight + lowerLeft >= 2.0f) return centerVisibility;
+    return mix(centerVisibility, visibility / 9.0f, 0.5f * radiusScale * radiusScale);
 }
 
 static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor, float sunVisibility) {

@@ -3,17 +3,21 @@ import simd
 
 /// One fixed, world-space directional shadow reference. This is not a cascade or a world shadow system.
 public struct StreetDirectionalShadow: Equatable, Sendable {
+    /// `.filtered` is a bounded, contact-aware reference; `.hard` preserves the original path.
+    public enum Filtering: Equatable, Sendable { case hard, filtered }
     public static let resolution = 512
     /// Logical depth32Float storage; driver alignment and other resources are additional.
     public static let logicalTextureBytes = resolution * resolution * 4
     public let center: SIMD3<Float>
     public let radius: Float
     public let biasMeters: Float
+    public let filtering: Filtering
 
     /// The light-space square covers ±radius around center. Points outside the fixed volume remain unshadowed.
     /// Bias is along the light direction in world meters and does not move geometry.
     /// The default scales with the fixed map's texel size; no single bias eliminates every artifact.
-    public init?(center: SIMD3<Float>, radius: Float, biasMeters: Float? = nil) {
+    /// Filtering is off by default and does not change the projection or receiver bias.
+    public init?(center: SIMD3<Float>, radius: Float, biasMeters: Float? = nil, filtering: Filtering = .hard) {
         let bias = biasMeters ?? radius * 0.0125
         guard (-1024...1024).contains(center.x), (-1024...1024).contains(center.y),
               (-1024...1024).contains(center.z), (4...32).contains(radius),
@@ -21,6 +25,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
         self.center = center
         self.radius = radius
         self.biasMeters = bias
+        self.filtering = filtering
     }
 
     // Match the existing fixed sun vector. Z is Metal's 0...1 orthographic depth.

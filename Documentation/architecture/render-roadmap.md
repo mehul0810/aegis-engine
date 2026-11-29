@@ -22,7 +22,7 @@ The planned M1 Max path uses PBR, HDR and temporal reconstruction, practical pro
 
 REN-010 now has a bounded, optional local point light for the reference scene. It is analytic and unshadowed; the caller supplies a world-space region to confine direct light to a room. This is not a substitute for static or dynamic occlusion, indirect lighting, or a multi-light production pass.
 
-REN-011 has one opt-in fixed directional depth map as a reference, tested with synthetic casters and receivers. It is not cascaded and does not yet meet the planned shadow milestone. See [the shadow decision](../adr/0006-directional-shadow-reference.md).
+REN-011 has one opt-in fixed directional depth map, with an additional opt-in bounded filter, tested with synthetic casters and receivers. It is not cascaded and does not yet meet the planned shadow milestone. See [the shadow decision](../adr/0006-directional-shadow-reference.md).
 
 REN-012 has an opt-in analytic two-color environment reference for the material path, including an approximate roughness response. It does not load image probes or implement prefiltered split-sum IBL, and does not complete the milestone. See [the environment decision](../adr/0007-analytic-environment-reference.md).
 

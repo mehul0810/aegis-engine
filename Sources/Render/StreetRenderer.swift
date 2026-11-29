@@ -163,7 +163,9 @@ public final class StreetRenderer {
             }
             shadow = ShadowResources(texture: texture, pipeline: try device.makeRenderPipelineState(descriptor: shadowPipeline),
                                      uniform: ShadowUniform(viewProjection: options.lightViewProjection,
-                                                            parameters: [options.depthBias, 0, 0, 0]))
+                                                            parameters: [options.depthBias, options.filtering == .filtered ? 1 : 0,
+                                                                         1 / Float(StreetDirectionalShadow.resolution),
+                                                                         1 / (4 * options.radius)]))
         } else {
             shadow = nil
         }

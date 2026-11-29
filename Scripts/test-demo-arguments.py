@@ -17,6 +17,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--camera-continuity", "--camera-continuity"], ["--material-lab", "--material-lab"],
                  ["--mapped-material-lab", "--mapped-material-lab"],
                  ["--shadow-lab", "--shadow-lab"],
+                 ["--filtered-shadows"], ["--shadow-lab", "--filtered-shadows", "--filtered-shadows"],
                  ["--environment-lab", "--environment-lab"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"], ["--unexpected"]]

@@ -16,6 +16,8 @@ final class StreetDirectionalShadowTests: XCTestCase {
         }
         XCTAssertEqual(StreetDirectionalShadow.logicalTextureBytes, 1_048_576)
         XCTAssertEqual(StreetDirectionalShadow(center: .zero, radius: 8)?.biasMeters ?? 0, 0.1, accuracy: 0.00001)
+        XCTAssertEqual(StreetDirectionalShadow(center: .zero, radius: 8)?.filtering, .hard)
+        XCTAssertEqual(StreetDirectionalShadow(center: .zero, radius: 8, filtering: .filtered)?.filtering, .filtered)
     }
 
     func testProjectionAndBiasUseWorldSpace() throws {
@@ -30,6 +32,17 @@ final class StreetDirectionalShadowTests: XCTestCase {
         XCTAssertEqual(options.depthBias, 0.005, accuracy: 0.000001)
         XCTAssertEqual(towardSun.x, center.x, accuracy: 0.00001)
         XCTAssertEqual(towardSun.y, center.y, accuracy: 0.00001)
+    }
+
+    func testFilteringIsOptInAndDoesNotChangeProjectionOrBias() throws {
+        let hard = try XCTUnwrap(StreetDirectionalShadow(center: [2, 1, -3], radius: 24, biasMeters: 0.2))
+        let filtered = try XCTUnwrap(StreetDirectionalShadow(center: [2, 1, -3], radius: 24,
+                                                               biasMeters: 0.2, filtering: .filtered))
+        XCTAssertEqual(hard.filtering, .hard)
+        XCTAssertEqual(filtered.filtering, .filtered)
+        XCTAssertEqual(hard.biasMeters, filtered.biasMeters)
+        XCTAssertEqual(hard.depthBias, filtered.depthBias)
+        for i in 0..<4 { XCTAssertEqual(hard.lightViewProjection[i], filtered.lightViewProjection[i]) }
     }
 
     func testStreetBudgetRejectsUnboundedInputs() {

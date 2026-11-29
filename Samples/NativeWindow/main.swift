@@ -18,6 +18,7 @@ do {
     var mappedMaterialLab = false
     var instancedMaterials = false
     var shadowLab = false
+    var filteredShadows = false
     var environmentLab = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
@@ -36,6 +37,8 @@ do {
             instancedMaterials = true
         case "--shadow-lab" where !shadowLab:
             shadowLab = true
+        case "--filtered-shadows" where !filteredShadows:
+            filteredShadows = true
         case "--environment-lab" where !environmentLab:
             environmentLab = true
         case "--fps" where !hasFrameRate:
@@ -52,6 +55,7 @@ do {
             throw DemoArgumentsError.usage
         }
     }
+    guard !filteredShadows || shadowLab else { throw DemoArgumentsError.usage }
     // Original synthetic swatch, not production art. It is decorative and has no collider.
     let decoration: SceneMesh?
     if materialLab || mappedMaterialLab {
@@ -92,7 +96,8 @@ do {
         anticipation: 6.5, speed: 6) : nil
     let shadow: StreetDirectionalShadow?
     if shadowLab {
-        guard let options = StreetDirectionalShadow(center: [layout.playerStart.x, 2, layout.playerStart.y], radius: 24)
+        guard let options = StreetDirectionalShadow(center: [layout.playerStart.x, 2, layout.playerStart.y], radius: 24,
+                                                     filtering: filteredShadows ? .filtered : .hard)
         else { throw RenderError.resources }
         shadow = options
     } else {
@@ -124,7 +129,7 @@ do {
                             directionalShadow: shadow, environment: environment, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab] [--environment-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))
