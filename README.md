@@ -14,7 +14,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing.
 
-The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past the 30 fps budget. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal, or base-M1 guarantee. See [the verification plan](Documentation/development/first-game-gate.md).
+The headless benchmark exercises the same simulation and render path, checks that a scripted route finishes and that the GPU produces changing, nonempty pixel frames, and prints p50, p95, p99, maximum and the number of samples past its legacy 30 fps threshold. It renders at the requested size, serially and offscreen: **not** a presentation FPS, long-run thermal result, or proof of the M1 Max 4K/60 target. See [the verification plan](Documentation/development/first-game-gate.md).
 
 ## Code boundaries
 

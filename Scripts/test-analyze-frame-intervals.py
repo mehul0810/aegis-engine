@@ -23,14 +23,14 @@ class IntervalAnalysisTest(unittest.TestCase):
         self.assertEqual(output.returncode, 0)
         self.assertIn("Presentation intervals: 100", output.stdout)
         self.assertIn("p50: 50.000 ms | p95: 95.000 ms | p99: 99.000 ms | max: 100.000 ms", output.stdout)
-        self.assertIn("Over 1000/30 ms: 67/100", output.stdout)
+        self.assertIn("Over 1000/60 ms: 84/100", output.stdout)
         self.assertIn("capture validity", output.stdout)
 
     def test_small_sample_and_budget_boundary(self):
-        output = self.analyze(b"0\n33.33333333333333\n33.33333333333334\n")
+        output = self.analyze(b"0\n16.666666666666664\n16.66666666666667\n")
         self.assertEqual(output.returncode, 0)
-        self.assertIn("p50: 33.333 ms | p95: 33.333 ms | p99: 33.333 ms", output.stdout)
-        self.assertIn("Over 1000/30 ms: 1/3", output.stdout)
+        self.assertIn("p50: 16.667 ms | p95: 16.667 ms | p99: 16.667 ms", output.stdout)
+        self.assertIn("Over 1000/60 ms: 1/3", output.stdout)
 
     def test_accepts_maximum_sample_count(self):
         output = self.analyze(b"0\n" * 100_000)

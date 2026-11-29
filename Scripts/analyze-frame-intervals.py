@@ -9,7 +9,7 @@ import sys
 
 MAX_BYTES = 1_048_576
 MAX_SAMPLES = 100_000
-BUDGET_MS = 1000.0 / 30.0
+BUDGET_MS = 1000.0 / 60.0
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?", re.ASCII)
 
 
@@ -52,7 +52,7 @@ def main():
     print(f"Presentation intervals: {count}")
     print(f"p50: {rank(50):.3f} ms | p95: {rank(95):.3f} ms | "
           f"p99: {rank(99):.3f} ms | max: {samples[-1]:.3f} ms")
-    print(f"Over 1000/30 ms: {sum(value > BUDGET_MS for value in samples)}/{count}")
+    print(f"Over 1000/60 ms: {sum(value > BUDGET_MS for value in samples)}/{count}")
     print("Statistics describe supplied intervals only; capture validity, workload and hardware are not verified.")
     return 0
 
