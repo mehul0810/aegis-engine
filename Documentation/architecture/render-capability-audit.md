@@ -20,7 +20,7 @@ This audit maps the [renderer roadmap](render-roadmap.md) to the public engine. 
 | REN-014 instancing | Partial | [StreetRenderer](../../Sources/Render/StreetRenderer.swift) batches fixed procedural geometry; [instanced reference](../../Benchmarks/GPU/InstancedReference.swift) tests material grouping. General scene batching remains open. |
 | REN-015 hierarchical LOD | Missing | No general LOD hierarchy. |
 | REN-016 motion vectors and history | Partial foundation | [Serial static-motion diagnostic](../../Sources/Render/StreetMotionDiagnostic.swift) optionally checks prior depth and static face identity with strict or conservative subpixel sampling; [Metal checks](../../Benchmarks/GPU/HistoryReference.swift) cover disocclusion and mismatches. Separate [analytic-plane](../../Benchmarks/GPU/JitterReference.swift), [street-renderer](../../Benchmarks/GPU/StreetTemporalReference.swift) and [fixed-car rigid motion](../../Benchmarks/GPU/RigidMotionReference.swift) experiments are offscreen references only. General actor identity and motion, certified temporal color history and production reconstruction remain missing. |
-| REN-017 MetalFX | Missing | No MetalFX integration. |
+| REN-017 MetalFX | Partial research | An [offscreen benchmark-only pilot](../../Benchmarks/GPU/MetalFXPilot.swift) encodes a synthetic street and one fixed car; [the decision](../adr/0016-metalfx-offscreen-pilot.md) records mask, quality and history limitations. The renderer and native host do not integrate MetalFX. |
 | REN-018 dynamic resolution | Missing | No runtime resolution controller or reconstruction. |
 | REN-019 GI probes | Missing | No global-illumination probes. |
 | REN-020 SSAO | Missing | No screen-space ambient occlusion. |

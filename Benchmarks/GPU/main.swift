@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --visibility-check [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --visibility-check [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -19,6 +19,11 @@ enum BenchmarkError: Error, CustomStringConvertible {
 
 func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
+    if args == ["--metalfx-pilot"] { try runFXPilot(); return }
+    if args.count == 3, args[0] == "--metalfx-pilot", args[1] == "--evidence-dir",
+       !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
+        try runFXPilot(evidenceDirectory:URL(fileURLWithPath:args[2],isDirectory:true)); return
+    }
     if args == ["--rigid-motion-check"] { try runRigidMotionReference(); return }
     if args.count == 3, args[0] == "--rigid-motion-check", args[1] == "--evidence-dir",
        !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {

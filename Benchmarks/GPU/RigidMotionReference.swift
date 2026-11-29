@@ -8,10 +8,10 @@ private enum RigidReferenceError: Error, CustomStringConvertible {
     case failed(String)
     var description: String { switch self { case .failed(let s): "Rigid motion reference failed: \(s)" } }
 }
-private enum RigidPairStatus: String {
+enum RigidPairStatus: String {
     case newActor, newGeneration, cameraCut, absent, tracked, cameraInvalidated
 }
-private enum RigidSampling: String { case strict, subpixel }
+enum RigidSampling: String { case strict, subpixel }
 private struct RigidUniform {
     var current: simd_float4x4
     var previous: simd_float4x4
@@ -23,7 +23,7 @@ private struct RigidPrevious {
     let parts: [StreetRigidFixturePart]
     let camera: simd_float4x4
 }
-private struct RigidFrame {
+struct RigidFrame {
     let motion: Data, identity: Data, depth: Data, color: Data
     let status: RigidPairStatus
     let sampling: RigidSampling
@@ -36,24 +36,36 @@ private struct RigidFrame {
 
 // The fixed lab car only: IDs belong to a private car-only attachment and the
 // caller supplies a bounded generation token. This is not an entity system.
-private final class RigidMotionHarness {
+final class RigidMotionHarness {
     let renderer: StreetRenderer, probe: StreetMotionDiagnostic
     let width: Int, height: Int
     private let color: any MTLTexture, depth: [any MTLTexture], identities: [any MTLTexture], motion: any MTLTexture
     private let colorBuffer: any MTLBuffer, depthBuffer: any MTLBuffer, identityBuffer: any MTLBuffer, motionBuffer: any MTLBuffer
     private let vertices: any MTLBuffer, pipeline: any MTLRenderPipelineState, depthState: any MTLDepthStencilState
     private let sampling: RigidSampling
+    private let colorBytesPerPixel: Int
+    // Benchmark-only access after a successfully completed serial draw.
+    var completedColor: any MTLTexture { color }
+    var completedDepth: any MTLTexture { depth[1-slot] }
+    var completedIdentity: any MTLTexture { identities[1-slot] }
+    var completedMotion: any MTLTexture { motion }
     private var slot=0, previous: RigidPrevious?, resetReason: RigidPairStatus = .newActor
 
-    init(layout: StreetLayout, width: Int = 256, height: Int = 256, sampling: RigidSampling = .strict) throws {
+    init(layout: StreetLayout, width: Int = 256, height: Int = 256, sampling: RigidSampling = .strict,
+         frontageMaterial: StreetFrontageMaterial? = nil, colorFormat: MTLPixelFormat = .bgra8Unorm_srgb,
+         staticHistory: Bool = false) throws {
         guard (128...1280).contains(width),width.isMultiple(of:128),(1...720).contains(height),
+              (colorFormat == .bgra8Unorm_srgb || colorFormat == .rgba16Float),
               let device=MTLCreateSystemDefaultDevice() else { throw RigidReferenceError.failed("invalid size or Metal unavailable") }
-        let budget=UInt64(width*height*78), working=device.recommendedMaxWorkingSetSize
+        let colorBytes=colorFormat == .rgba16Float ? 8:4
+        let bpp=78+(staticHistory ? 8:0)+(colorBytes == 8 ? 8:0)
+        let budget=UInt64(width*height*bpp), working=device.recommendedMaxWorkingSetSize
         guard budget<=128*1024*1024,UInt64(width*height*16)<=device.maxBufferLength,
               working==0 || budget<=working/4 else { throw RigidReferenceError.failed("resource budget") }
-        self.width=width; self.height=height; self.sampling=sampling
-        renderer=try StreetRenderer(device:device,color:.bgra8Unorm_srgb,layout:layout,enableMotionDiagnostics:true)
-        probe=try renderer.makeMotionDiagnostic(width:width,height:height)
+        self.width=width; self.height=height; self.sampling=sampling; colorBytesPerPixel=colorBytes
+        renderer=try StreetRenderer(device:device,color:colorFormat,layout:layout,frontageMaterial:frontageMaterial,enableMotionDiagnostics:true)
+        probe=try renderer.makeMotionDiagnostic(width:width,height:height,validateStaticHistory:staticHistory,
+                                                 historySampling:staticHistory ? .conservativeSubpixel : .strictNearest)
         func texture(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> any MTLTexture {
             let d=MTLTextureDescriptor.texture2DDescriptor(pixelFormat:format,width:width,height:height,mipmapped:false)
             d.usage=usage; d.storageMode = .private; d.hazardTrackingMode = .tracked
@@ -64,11 +76,11 @@ private final class RigidMotionHarness {
             guard let b=device.makeBuffer(length:width*height*bpp,options:.storageModeShared) else { throw RigidReferenceError.failed("readback allocation") }
             return b
         }
-        color=try texture(.bgra8Unorm_srgb,.renderTarget)
+        color=try texture(colorFormat,[.renderTarget,.shaderRead])
         depth=try [texture(.depth32Float,[.renderTarget,.shaderRead]),texture(.depth32Float,[.renderTarget,.shaderRead])]
         identities=try [texture(.r16Uint,[.renderTarget,.shaderRead]),texture(.r16Uint,[.renderTarget,.shaderRead])]
-        motion=try texture(.rgba32Float,.renderTarget)
-        colorBuffer=try buffer(4); depthBuffer=try buffer(4); identityBuffer=try buffer(2); motionBuffer=try buffer(16)
+        motion=try texture(.rgba32Float,[.renderTarget,.shaderRead])
+        colorBuffer=try buffer(colorBytes); depthBuffer=try buffer(4); identityBuffer=try buffer(2); motionBuffer=try buffer(16)
         let mesh=StreetRenderer.rigidFixtureVertices()
         guard mesh.count==36,MemoryLayout<StreetRigidFixtureVertex>.stride==48,
               MemoryLayout<StreetRigidFixturePart>.stride==48,
@@ -323,7 +335,7 @@ private final class RigidMotionHarness {
                 blit.copy(from:t,sourceSlice:0,sourceLevel:0,sourceOrigin:origin,sourceSize:size,to:b,destinationOffset:0,
                           destinationBytesPerRow:width*bpp,destinationBytesPerImage:width*height*bpp)
             }
-            copy(color,colorBuffer,4); copy(depth[slot],depthBuffer,4); copy(identities[slot],identityBuffer,2); copy(motion,motionBuffer,16)
+            copy(color,colorBuffer,colorBytesPerPixel); copy(depth[slot],depthBuffer,4); copy(identities[slot],identityBuffer,2); copy(motion,motionBuffer,16)
             blit.endEncoding()
         }
         let encoded=ProcessInfo.processInfo.systemUptime
@@ -332,7 +344,7 @@ private final class RigidMotionHarness {
         let output=RigidFrame(motion:capture ? Data(bytes:motionBuffer.contents(),count:width*height*16) : Data(),
             identity:capture ? Data(bytes:identityBuffer.contents(),count:width*height*2) : Data(),
             depth:capture ? Data(bytes:depthBuffer.contents(),count:width*height*4) : Data(),
-            color:capture ? Data(bytes:colorBuffer.contents(),count:width*height*4) : Data(),status:status,sampling:sampling,
+            color:capture ? Data(bytes:colorBuffer.contents(),count:width*height*colorBytesPerPixel) : Data(),status:status,sampling:sampling,
             current:camera.currentViewProjection,previous:paired ? previous!.camera : nil,parts:parts,
             previousParts:paired ? previous!.parts : nil,cameraStatus:camera.status,rasterShift:rasterShift ?? .zero,
             mainGPUms:(main.gpuEndTime-main.gpuStartTime)*1000,passGPUms:(command.gpuEndTime-command.gpuStartTime)*1000,
@@ -368,7 +380,7 @@ private func rigidScene() -> (StreetLayout,SceneSnapshot) {
     scene.player.heading = .pi/2
     return (layout,scene)
 }
-private struct RigidOracle {
+struct RigidOracle {
     var pixels=0, projected=0, visible=0, independentlyVerified=0, roundingAmbiguous=0, mismatchedIdentity=0, outside=0, grazingRejected=0
     var wrongNeighborhood=0, cancellationRejected=0
     var maxPixelError=0.0, maxFaceError=0.0, sumPixelError=0.0
@@ -392,7 +404,7 @@ private func rigidNormal(_ face: Int,_ part: StreetRigidFixturePart) -> SIMD3<Do
     let n=normals[face],angle=Double(part.originHeading.w),sn=sin(angle),cs=cos(angle)
     return [cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z]
 }
-private func independentlyCheckRigid(_ frame: RigidFrame, previous: RigidFrame, width: Int, height: Int) throws -> RigidOracle {
+func independentlyCheckRigid(_ frame: RigidFrame, previous: RigidFrame, width: Int, height: Int) throws -> RigidOracle {
     guard frame.status == .tracked,let oldMatrix=frame.previous,let oldParts=frame.previousParts,
           matrixClose(oldMatrix,previous.current),oldParts.count==StreetRigidFixture.partCount else {
         throw RigidReferenceError.failed("oracle requires a tracked transform pair")
