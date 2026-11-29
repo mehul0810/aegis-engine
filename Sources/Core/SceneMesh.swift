@@ -94,4 +94,107 @@ public struct SceneMesh: Equatable, Sendable {
         }
     }
 
- 
+    /// A contiguous triangle range in the shared index buffer.
+    public struct Submesh: Equatable, Sendable {
+        public let indexRange: Range<Int>
+        public let material: MaterialHandle
+
+        public init?(indexRange: Range<Int>, material: MaterialHandle) {
+            guard indexRange.lowerBound >= 0, indexRange.lowerBound.isMultiple(of: 3),
+                  indexRange.upperBound > indexRange.lowerBound,
+                  indexRange.count.isMultiple(of: 3) else { return nil }
+            self.indexRange = indexRange
+            self.material = material
+        }
+    }
+
+    public static let vertexLimit = 4096
+    public static let indexLimit = 12_288
+    public static let materialLimit = 16
+    public static let submeshLimit = 64
+
+    public let vertices: [Vertex]
+    public let indices: [UInt16]
+    public let materials: [Material]
+    public let submeshes: [Submesh]
+
+    // Source-compatible single-material accessors for existing engine and tool consumers.
+    public var linearColor: SIMD3<Float> { materials[0].linearColor }
+    public var baseColor: BaseColor? { materials[0].baseColor }
+    public var metallicRoughness: MetallicRoughness? { materials[0].metallicRoughness }
+    public var metallicRoughnessMap: LinearTexture? { materials[0].metallicRoughnessMap }
+    public var normalMap: LinearTexture? { materials[0].normalMap }
+    public var hasNormalMap: Bool { materials.contains { $0.normalMap != nil } }
+    public var hasMetallicRoughness: Bool { materials.contains { $0.metallicRoughness != nil } }
+
+    /// Source-compatible initializer. It builds one material slot covering the entire index buffer.
+    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                 metallicRoughness: MetallicRoughness? = nil, metallicRoughnessMap: LinearTexture? = nil,
+                 normalMap: LinearTexture? = nil) {
+        let handle = MaterialHandle(rawValue: 0)
+        guard let material = Material(handle: handle, linearColor: linearColor, baseColor: baseColor,
+                                      metallicRoughness: metallicRoughness,
+                                      metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap),
+              let submesh = Submesh(indexRange: 0..<indices.count, material: handle) else { return nil }
+        self.init(vertices: vertices, indices: indices, materials: [material], submeshes: [submesh])
+    }
+
+    /// Validates a bounded shared geometry buffer and its complete material/submesh partition.
+    public init?(vertices: [Vertex], indices: [UInt16], materials: [Material], submeshes: [Submesh]) {
+        guard (3...Self.vertexLimit).contains(vertices.count),
+              (3...Self.indexLimit).contains(indices.count), indices.count.isMultiple(of: 3),
+              (1...Self.materialLimit).contains(materials.count),
+              (1...Self.submeshLimit).contains(submeshes.count),
+              indices.allSatisfy({ Int($0) < vertices.count }) else { return nil }
+
+        var byHandle: [MaterialHandle: Material] = [:]
+        for material in materials {
+            guard byHandle[material.handle] == nil else { return nil }
+            byHandle[material.handle] = material
+        }
+        let needsTangents = materials.contains { $0.normalMap != nil }
+        guard vertices.allSatisfy({ vertex in
+            Self.every(vertex.position, in: -1024...1024)
+                && (0...1).contains(vertex.uv.x) && (0...1).contains(vertex.uv.y)
+                && Self.every(vertex.normal, in: -1...1)
+                && (0.98...1.02).contains(simd_length_squared(vertex.normal))
+                && (vertex.tangent.map { tangent in
+                    let direction = SIMD3<Float>(tangent.x, tangent.y, tangent.z)
+                    return Self.every(direction, in: -1...1)
+                        && (0.98...1.02).contains(simd_length_squared(direction))
+                        && abs(simd_dot(direction, vertex.normal)) <= 0.02
+                        && (tangent.w == -1 || tangent.w == 1)
+                } ?? !needsTangents)
+        }) else { return nil }
+
+        var nextIndex = 0
+        var usedHandles = Set<MaterialHandle>()
+        for submesh in submeshes {
+            guard submesh.indexRange.lowerBound == nextIndex, submesh.indexRange.upperBound <= indices.count,
+                  let material = byHandle[submesh.material] else { return nil }
+            let range = submesh.indexRange
+            for i in stride(from: range.lowerBound, to: range.upperBound, by: 3) {
+                let ia = Int(indices[i]), ib = Int(indices[i + 1]), ic = Int(indices[i + 2])
+                if material.normalMap != nil {
+                    let handedness = vertices[ia].tangent!.w
+                    guard vertices[ib].tangent!.w == handedness, vertices[ic].tangent!.w == handedness else {
+                        return nil
+                    }
+                }
+                let a = vertices[ia].position, b = vertices[ib].position, c = vertices[ic].position
+                guard simd_length_squared(simd_cross(b - a, c - a)) > 1e-10 else { return nil }
+            }
+            usedHandles.insert(submesh.material)
+            nextIndex = range.upperBound
+        }
+        guard nextIndex == indices.count, usedHandles.count == materials.count else { return nil }
+        self.vertices = vertices
+        self.indices = indices
+        self.materials = materials
+        self.submeshes = submeshes
+    }
+
+    private static func every(_ v: SIMD3<Float>, in range: ClosedRange<Float>) -> Bool {
+        range.contains(v.x) && range.contains(v.y) && range.contains(v.z)
+    }
+}

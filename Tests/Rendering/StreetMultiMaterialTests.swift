@@ -68,4 +68,60 @@ final class StreetMultiMaterialTests: XCTestCase {
              vertex.normal.x, vertex.normal.y, vertex.normal.z, vertex.uv.x, vertex.uv.y].map(Double.init)
         }
         let fixture: [String: Any] = [
-          
+            "version": 5, "vertices": rows, "indices": [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            "materials": [
+                ["id": 2, "linearColor": [1, 0.04, 0.04],
+                 "metallicRoughness": ["metallic": 0.0, "roughness": 0.8]],
+                ["id": 9, "linearColor": [0.04, 0.04, 1],
+                 "metallicRoughness": ["metallic": 0.0, "roughness": 0.8]],
+            ],
+            "submeshes": [
+                ["indexStart": 0, "indexCount": 6, "material": 2],
+                ["indexStart": 6, "indexCount": 6, "material": 9],
+            ],
+        ]
+        return try StaticMeshPack.decode(JSONSerialization.data(withJSONObject: fixture))
+    }
+
+    private static func vertices() -> [SceneMesh.Vertex] {
+        [
+            SceneMesh.Vertex(position: [-4, -1, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [0, -1, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [0, 6, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [-4, 6, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [0, -1, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [4, -1, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [4, 6, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [0, 6, 9], normal: [0, 0, 1]),
+        ]
+    }
+
+    private static func render(_ renderer: StreetRenderer, device: any MTLDevice, scene: SceneSnapshot) throws -> Data {
+        let size = 256, rowBytes = size * 4
+        let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                                                                        width: size, height: size, mipmapped: false)
+        colorDescriptor.usage = .renderTarget; colorDescriptor.storageMode = .private
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
+                                                                        width: size, height: size, mipmapped: false)
+        depthDescriptor.usage = .renderTarget; depthDescriptor.storageMode = .private
+        let color = try XCTUnwrap(device.makeTexture(descriptor: colorDescriptor))
+        let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
+        let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * size, options: .storageModeShared))
+        let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = StreetRenderer.sky
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        XCTAssertTrue(renderer.encode(scene: scene, aspect: 1, pass: pass, command: command))
+        let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+        blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
+                  sourceSize: .init(width: size, height: size, depth: 1), to: readback,
+                  destinationOffset: 0, destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size)
+        blit.endEncoding(); command.commit(); command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        return Data(bytes: readback.contents(), count: rowBytes * size)
+    }
+}

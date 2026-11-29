@@ -101,4 +101,61 @@ class MeshPreflightTest(unittest.TestCase):
         self.assertIn("Accepted by the runtime decoder: 3 vertices, 1 triangle", result.stdout)
         self.assertIn(f"{PACK_CAP - len(smaller)} bytes remaining", result.stdout)
 
-    def test_exact_byte_boun
+    def test_exact_byte_boundary_and_runtime_validation(self):
+        pack = mesh_pack(normal_size=1)
+        payload = json_bytes(pack)
+        exact = payload + b" " * (PACK_CAP - len(payload))
+        self.pack.write_bytes(exact)
+        result = self.run_preflight(self.pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("0 bytes remaining", result.stdout)
+
+        self.pack.write_bytes(exact + b" ")
+        result = self.run_preflight(self.pack)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exceeds the runtime limit by 1 byte.", result.stdout)
+
+        pack["indices"] = [0, 1, 3]
+        self.pack.write_bytes(json_bytes(pack))
+        result = self.run_preflight(self.pack)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("runtime decoder rejected the mesh", result.stdout)
+
+    def test_v5_nested_material_maps_are_attributed_and_runtime_validated(self):
+        payload = json_bytes(multi_material_mesh_pack())
+        self.pack.write_bytes(payload)
+        result = self.run_preflight(self.pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("materials[0].baseColor: 1×1, 4 RGBA8 bytes", result.stdout)
+        self.assertIn("materials[0].metallicRoughnessMap: 2×1, 8 RGBA8 bytes", result.stdout)
+        self.assertIn("Embedded map payloads:", result.stdout)
+        self.assertIn("Accepted by the runtime decoder: 6 vertices, 2 triangles", result.stdout)
+
+    def test_inspection_ceiling_and_unsafe_file_types(self):
+        with self.pack.open("wb") as stream:
+            stream.truncate(PACK_CAP * 2 + 1)
+        result = self.run_preflight(self.pack)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Texture breakdown skipped above the 1572864-byte inspection limit", result.stdout)
+        self.assertNotIn("Accepted by", result.stdout)
+
+        link = self.directory / "link.json"
+        link.symlink_to(self.pack)
+        pipe = self.directory / "pipe.json"
+        os.mkfifo(pipe)
+        for file in (link, self.directory, pipe):
+            with self.subTest(file=file):
+                result = self.run_preflight(file)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Accepted by", result.stdout)
+
+    def test_invalid_arguments(self):
+        for args in ((), ("--unexpected",), ("p", "q")):
+            with self.subTest(args=args):
+                result = self.run_preflight(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Usage: aegis-benchmark", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

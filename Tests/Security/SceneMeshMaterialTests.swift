@@ -57,4 +57,22 @@ final class SceneMeshMaterialTests: XCTestCase {
     }
 
     private func material(id: UInt16, color: SIMD3<Float>) throws -> SceneMesh.Material {
-        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, 
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8))
+        return try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: id), linearColor: color,
+                                                metallicRoughness: factors))
+    }
+
+    private func vertices() -> [SceneMesh.Vertex] {
+        [
+            SceneMesh.Vertex(position: [-3, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [-1, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [-2, 2, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [-1, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [1, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [0, 2, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [1, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [3, 0, 9], normal: [0, 0, 1]),
+            SceneMesh.Vertex(position: [2, 2, 9], normal: [0, 0, 1]),
+        ]
+    }
+}

@@ -73,4 +73,157 @@ public enum StaticMeshPack {
             guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height)
             else { throw StaticMeshPackError.invalidMesh }
             let expected = packed.width * packed.height * 4
-          
+            guard packed.linearRGBA.utf8.count == ((expected + 2) / 3) * 4,
+                  let data = Data(base64Encoded: packed.linearRGBA), data.count == expected,
+                  let image = SceneMesh.LinearTexture(width: packed.width, height: packed.height, rgba: Array(data))
+            else { throw StaticMeshPackError.invalidMesh }
+            return image
+        }
+        let metallicRoughnessMap = try linearTexture(raw.metallicRoughnessMap)
+        let normalMap = try linearTexture(raw.normalMap)
+        if raw.version == 4 && metallicRoughnessMap == nil && normalMap == nil {
+            throw StaticMeshPackError.invalidMesh
+        }
+        let vertices = try raw.vertices.map { item -> SceneMesh.Vertex in
+            let count = raw.version == 1 ? 6 : (normalMap == nil ? 8 : 12)
+            guard item.count == count else { throw StaticMeshPackError.invalidMesh }
+            let tangent: SIMD4<Float>? = normalMap == nil ? nil : [item[8], item[9], item[10], item[11]]
+            return SceneMesh.Vertex(position: [item[0], item[1], item[2]], normal: [item[3], item[4], item[5]],
+                                    uv: raw.version == 1 ? .zero : [item[6], item[7]], tangent: tangent)
+        }
+        guard let result = SceneMesh(vertices: vertices, indices: raw.indices,
+                                     linearColor: [linearColor[0], linearColor[1], linearColor[2]],
+                                     baseColor: baseColor, metallicRoughness: metallicRoughness,
+                                     metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap)
+        else { throw StaticMeshPackError.invalidMesh }
+        return result
+    }
+
+    private static func decodeMultiMaterial(_ raw: Pack) throws -> SceneMesh {
+        guard raw.linearColor == nil, raw.baseColor == nil, raw.metallicRoughness == nil,
+              raw.metallicRoughnessMap == nil, raw.normalMap == nil,
+              raw.vertices.count <= SceneMesh.vertexLimit, raw.indices.count <= SceneMesh.indexLimit,
+              let packedMaterials = raw.materials, (1...SceneMesh.materialLimit).contains(packedMaterials.count),
+              let packedSubmeshes = raw.submeshes, (1...SceneMesh.submeshLimit).contains(packedSubmeshes.count)
+        else { throw StaticMeshPackError.invalidMesh }
+
+        func image(_ packed: PackedColor?) throws -> SceneMesh.BaseColor? {
+            guard let packed else { return nil }
+            let maximum = SceneMesh.BaseColor.maximumDimension
+            guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height) else {
+                throw StaticMeshPackError.invalidMesh
+            }
+            let expected = packed.width * packed.height * 4
+            guard packed.srgbRGBA.utf8.count == ((expected + 2) / 3) * 4,
+                  let data = Data(base64Encoded: packed.srgbRGBA), data.count == expected,
+                  let result = SceneMesh.BaseColor(width: packed.width, height: packed.height, rgba: Array(data))
+            else { throw StaticMeshPackError.invalidMesh }
+            return result
+        }
+        func dataImage(_ packed: PackedLinearTexture?) throws -> SceneMesh.LinearTexture? {
+            guard let packed else { return nil }
+            let maximum = SceneMesh.LinearTexture.maximumDimension
+            guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height) else {
+                throw StaticMeshPackError.invalidMesh
+            }
+            let expected = packed.width * packed.height * 4
+            guard packed.linearRGBA.utf8.count == ((expected + 2) / 3) * 4,
+                  let data = Data(base64Encoded: packed.linearRGBA), data.count == expected,
+                  let result = SceneMesh.LinearTexture(width: packed.width, height: packed.height, rgba: Array(data))
+            else { throw StaticMeshPackError.invalidMesh }
+            return result
+        }
+
+        let materials = try packedMaterials.map { packed -> SceneMesh.Material in
+            guard (0...Int(UInt16.max)).contains(packed.id), packed.linearColor.count == 3 else {
+                throw StaticMeshPackError.invalidMesh
+            }
+            let factors: SceneMesh.MetallicRoughness?
+            if let rawFactors = packed.metallicRoughness {
+                guard let result = SceneMesh.MetallicRoughness(metallic: rawFactors.metallic,
+                                                               roughness: rawFactors.roughness) else {
+                    throw StaticMeshPackError.invalidMesh
+                }
+                factors = result
+            } else {
+                factors = nil
+            }
+            guard let material = SceneMesh.Material(
+                handle: .init(rawValue: UInt16(packed.id)),
+                linearColor: [packed.linearColor[0], packed.linearColor[1], packed.linearColor[2]],
+                baseColor: try image(packed.baseColor), metallicRoughness: factors,
+                metallicRoughnessMap: try dataImage(packed.metallicRoughnessMap),
+                normalMap: try dataImage(packed.normalMap)) else { throw StaticMeshPackError.invalidMesh }
+            return material
+        }
+        let requiresTangents = materials.contains { $0.normalMap != nil }
+        let vertices = try raw.vertices.map { item -> SceneMesh.Vertex in
+            let count = requiresTangents ? 12 : 8
+            guard item.count == count else { throw StaticMeshPackError.invalidMesh }
+            let tangent: SIMD4<Float>? = requiresTangents ? [item[8], item[9], item[10], item[11]] : nil
+            return SceneMesh.Vertex(position: [item[0], item[1], item[2]], normal: [item[3], item[4], item[5]],
+                                    uv: [item[6], item[7]], tangent: tangent)
+        }
+        let submeshes = try packedSubmeshes.map { packed -> SceneMesh.Submesh in
+            guard packed.indexStart >= 0, packed.indexStart <= raw.indices.count,
+                  packed.indexCount > 0, packed.indexCount <= raw.indices.count - packed.indexStart,
+                  (0...Int(UInt16.max)).contains(packed.material) else { throw StaticMeshPackError.invalidMesh }
+            let end = packed.indexStart + packed.indexCount
+            guard let result = SceneMesh.Submesh(indexRange: packed.indexStart..<end,
+                                                 material: .init(rawValue: UInt16(packed.material))) else {
+                throw StaticMeshPackError.invalidMesh
+            }
+            return result
+        }
+        guard let mesh = SceneMesh(vertices: vertices, indices: raw.indices,
+                                   materials: materials, submeshes: submeshes) else {
+            throw StaticMeshPackError.invalidMesh
+        }
+        return mesh
+    }
+
+    private struct PackedColor: Decodable {
+        let width: Int
+        let height: Int
+        let srgbRGBA: String
+    }
+
+    private struct PackedLinearTexture: Decodable {
+        let width: Int
+        let height: Int
+        let linearRGBA: String
+    }
+
+    private struct PackedMetallicRoughness: Decodable {
+        let metallic: Float
+        let roughness: Float
+    }
+
+    private struct PackedMaterial: Decodable {
+        let id: Int
+        let linearColor: [Float]
+        let baseColor: PackedColor?
+        let metallicRoughness: PackedMetallicRoughness?
+        let metallicRoughnessMap: PackedLinearTexture?
+        let normalMap: PackedLinearTexture?
+    }
+
+    private struct PackedSubmesh: Decodable {
+        let indexStart: Int
+        let indexCount: Int
+        let material: Int
+    }
+
+    private struct Pack: Decodable {
+        let version: Int
+        let vertices: [[Float]]
+        let indices: [UInt16]
+        let linearColor: [Float]?
+        let baseColor: PackedColor?
+        let metallicRoughness: PackedMetallicRoughness?
+        let metallicRoughnessMap: PackedLinearTexture?
+        let normalMap: PackedLinearTexture?
+        let materials: [PackedMaterial]?
+        let submeshes: [PackedSubmesh]?
+    }
+}
