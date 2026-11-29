@@ -18,7 +18,7 @@ private enum MaterialReferenceError: Error, CustomStringConvertible {
 
 /// Render the real decoration pipeline with original synthetic geometry. This is a
 /// numerical and equal-workload offscreen check, not a photorealism or display test.
-func runMaterialReference() throws {
+func runMaterialReference(normalMinificationOnly: Bool = false) throws {
     let size = 256
     let layout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [],
                               playerStart: [0, 7], carStart: [1, 2], goal: [1, -32])
@@ -127,6 +127,12 @@ func runMaterialReference() throws {
     }
     func difference(_ a: [Float], _ b: [Float]) -> Float {
         zip(a, b).map { abs($0 - $1) }.max() ?? 0
+    }
+    if normalMinificationOnly {
+        try reportNormalMinification(vertices: vertices, normal: n) { mesh, pixel in
+            try render(mesh, hdr: true, resolution: 16, sample: pixel)
+        }
+        return
     }
     let tint: SIMD3<Float> = [0.55, 0.25, 0.10]
     let matte = try render(mesh(color: tint, metallic: 0, roughness: 0.8))

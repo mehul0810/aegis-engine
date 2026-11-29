@@ -12,6 +12,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-benchmark 3840 2160 240 --hdr
     swift run -c release aegis-benchmark --material-check
+    swift run -c release aegis-benchmark --normal-minification-report
     swift run -c release aegis-benchmark --instanced-check
     swift run -c release aegis-benchmark --frontage-check
     swift run -c release aegis-benchmark --room-frontage-check
@@ -24,6 +25,8 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
 
 For an original synthetic material swatch in the native lab, run `swift run -c release aegis-demo --material-lab`, or `--mapped-material-lab` to exercise bounded metallic–roughness and tangent-space normal maps with basic mip filtering on the decorative mesh. The normal legacy shading remains the default. `--material-check` exercises the actual Metal pipeline with synthetic same-frame readbacks, including a CPU direct-light equation reference, map channels, minification, tangent handedness, local light, texture color space and HDR resolution, plus an equal-geometry offscreen timing comparison. Neither the swatch nor the numerical check demonstrates photorealistic art quality. See [the material format](Documentation/development/static-mesh.md).
+
+`aegis-benchmark --normal-minification-report` measures how normal-map minification changes specular highlights. It compares the minified texture against the average of two separately shaded normal orientations at matched pixels. [Material reference decision](Documentation/adr/0005-metallic-roughness-reference.md#normal-minification-diagnostic).
 
 The synthetic lab can also opt the instanced road, structure shells and vehicle body into the same material reference with `swift run -c release aegis-demo --instanced-materials`. Consumers can pass `instancedMaterials: StreetInstancedMaterials(road:structures:vehicleBody:)` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`; each argument is an optional validated `SceneMesh.MetallicRoughness`. Omitted groups, windows, tires, road markings and unrelated instances retain their existing shading. `--instanced-check` compares independent and mixed groups, legacy and decorative controls, HDR resolution, and same-workload offscreen timing. This fixed lab palette is not a general material or scene system.
 
