@@ -18,6 +18,7 @@ do {
     var mappedMaterialLab = false
     var instancedMaterials = false
     var shadowLab = false
+    var environmentLab = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -35,6 +36,8 @@ do {
             instancedMaterials = true
         case "--shadow-lab" where !shadowLab:
             shadowLab = true
+        case "--environment-lab" where !environmentLab:
+            environmentLab = true
         case "--fps" where !hasFrameRate:
             guard let value = arguments.popFirst(), let number = Int(value),
                   let parsed = NativeStreetFrameRate(rawValue: number) else { throw DemoArgumentsError.usage }
@@ -80,7 +83,7 @@ do {
     } else {
         decoration = nil
     }
-    let surfaces: StreetInstancedMaterials? = instancedMaterials ? StreetInstancedMaterials(
+    let surfaces: StreetInstancedMaterials? = (instancedMaterials || environmentLab) ? StreetInstancedMaterials(
         road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.9)!,
         structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.75)!,
         vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.65, roughness: 0.35)!) : nil
@@ -95,6 +98,14 @@ do {
     } else {
         shadow = nil
     }
+    let environment: StreetEnvironment?
+    if environmentLab {
+        guard let options = StreetEnvironment(upperRadiance: [0.6, 0.8, 1.2], lowerRadiance: [0.25, 0.18, 0.12])
+        else { throw RenderError.resources }
+        environment = options
+    } else {
+        environment = nil
+    }
     let report: (@MainActor (StreetCameraStatus) -> Void)?
     if continuity {
         report = { status in print("Camera status: \(status)") }
@@ -105,15 +116,15 @@ do {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                                                     cameraContinuity: camera, instancedMaterials: surfaces,
-                                                    directionalShadow: shadow, cameraStatusChanged: report)
+                                                    directionalShadow: shadow, environment: environment, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                             cameraContinuity: camera, instancedMaterials: surfaces,
-                            directionalShadow: shadow, cameraStatusChanged: report)
+                            directionalShadow: shadow, environment: environment, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab] [--environment-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

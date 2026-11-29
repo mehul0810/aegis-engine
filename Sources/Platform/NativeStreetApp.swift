@@ -168,6 +168,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let cameraContinuity: StreetCameraContinuityOptions?
     private let instancedMaterials: StreetInstancedMaterials?
     private let directionalShadow: StreetDirectionalShadow?
+    private let environment: StreetEnvironment?
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
@@ -176,6 +177,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
          cameraContinuity: StreetCameraContinuityOptions? = nil,
          instancedMaterials: StreetInstancedMaterials? = nil,
          directionalShadow: StreetDirectionalShadow? = nil,
+         environment: StreetEnvironment? = nil,
          cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
         self.frameRate = frameRate
@@ -183,6 +185,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         self.cameraContinuity = cameraContinuity
         self.instancedMaterials = instancedMaterials
         self.directionalShadow = directionalShadow
+        self.environment = environment
         self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
@@ -198,7 +201,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
                                               pointLight: pointLight, cameraOccluders: cameraOccluders,
                                               cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
-                                              directionalShadow: directionalShadow)
+                                              directionalShadow: directionalShadow, environment: environment)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -332,12 +335,14 @@ public enum NativeStreetApp {
                            cameraContinuity: StreetCameraContinuityOptions? = nil,
                            instancedMaterials: StreetInstancedMaterials? = nil,
                            directionalShadow: StreetDirectionalShadow? = nil,
+                           environment: StreetEnvironment? = nil,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
                                    instancedMaterials: instancedMaterials, directionalShadow: directionalShadow,
+                                   environment: environment,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -397,6 +402,7 @@ extension NativeStreetApp {
                                    cameraContinuity: StreetCameraContinuityOptions? = nil,
                                    instancedMaterials: StreetInstancedMaterials? = nil,
                                    directionalShadow: StreetDirectionalShadow? = nil,
+                                   environment: StreetEnvironment? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
@@ -405,6 +411,7 @@ extension NativeStreetApp {
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
                                    cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                                    directionalShadow: directionalShadow,
+                                   environment: environment,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate

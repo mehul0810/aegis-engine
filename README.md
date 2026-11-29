@@ -14,6 +14,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-benchmark --material-check
     swift run -c release aegis-benchmark --instanced-check
     swift run -c release aegis-benchmark --shadow-check
+    swift run -c release aegis-benchmark --environment-check
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
 
@@ -22,6 +23,8 @@ For an original synthetic material swatch in the native lab, run `swift run -c r
 The synthetic lab can also opt the instanced road, structure shells and vehicle body into the same material reference with `swift run -c release aegis-demo --instanced-materials`. Consumers can pass `instancedMaterials: StreetInstancedMaterials(road:structures:vehicleBody:)` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`; each argument is an optional validated `SceneMesh.MetallicRoughness`. Omitted groups, windows, tires, road markings and unrelated instances retain their existing shading. `--instanced-check` compares independent and mixed groups, legacy and decorative controls, HDR resolution, and same-workload offscreen timing. This fixed lab palette is not a general material or scene system.
 
 `swift run -c release aegis-demo --shadow-lab` opts into one fixed directional shadow map near the synthetic starting point; it can be combined with the material flags. Consumers may pass a validated `StreetDirectionalShadow` as `directionalShadow:` to the renderer or native host. Only encodes on the renderer's own command queue are accepted for this opt-in path. `--shadow-check` exercises actual offscreen Metal caster, receiver, bias, HDR and queued-frame controls. This hard, fixed-coverage map is not cascaded or production-ready; see [the shadow decision](Documentation/adr/0006-directional-shadow-reference.md).
+
+`swift run -c release aegis-demo --environment-lab` enables the three synthetic instanced material groups and a bounded analytic sky/ground reference. Consumers can pass `StreetEnvironment(upperRadiance:lowerRadiance:)` as `environment:` to the renderer or native host; it affects only opted-in metallic–roughness materials. The lab can combine it with `--mapped-material-lab` and `--shadow-lab`. This is not image-based probe lighting or calibrated exposure; see [the environment decision](Documentation/adr/0007-analytic-environment-reference.md).
 
 Consumers of `AegisPlatform` retain the existing 30 FPS request by default. Pass `frameRate: .sixty` or `.oneTwenty` to `NativeStreetApp.run` or `NativeStreetApp.probeWindow` to request that cadence. The request does not set drawable resolution or prove a presentation rate.
 

@@ -50,6 +50,11 @@ private struct ShadowUniform {
     var parameters: SIMD4<Float>
 }
 
+private struct EnvironmentUniform {
+    var upper: SIMD4<Float>
+    var lower: SIMD4<Float>
+}
+
 /// Owns immutable GPU resources. Use one instance from a single render thread.
 public final class StreetRenderer {
     public let device: any MTLDevice
@@ -78,6 +83,7 @@ public final class StreetRenderer {
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
+    private let environment: EnvironmentUniform?
     private struct ShadowResources {
         let texture: any MTLTexture
         let pipeline: any MTLRenderPipelineState
@@ -92,7 +98,8 @@ public final class StreetRenderer {
                 cameraOccluders: CameraOccluders = .empty,
                 cameraContinuity: StreetCameraContinuityOptions? = nil,
                 instancedMaterials: StreetInstancedMaterials? = nil,
-                directionalShadow: StreetDirectionalShadow? = nil) throws {
+                directionalShadow: StreetDirectionalShadow? = nil,
+                environment: StreetEnvironment? = nil) throws {
         if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
             throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
         }
@@ -103,6 +110,9 @@ public final class StreetRenderer {
         self.device = device
         self.pointLight = pointLight
         instancedPalette = instancedMaterials?.palette
+        self.environment = environment.map {
+            EnvironmentUniform(upper: SIMD4($0.upperRadiance, 0), lower: SIMD4($0.lowerRadiance, 0))
+        }
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -113,10 +123,9 @@ public final class StreetRenderer {
         d.vertexFunction = library.makeFunction(name: "street_vertex")
         let isHDR = color == ToneMapPass.sceneFormat
         let fragmentName: String
-        if instancedPalette != nil && directionalShadow != nil {
-            fragmentName = isHDR ? "street_fragment_instanced_shadow_hdr" : "street_fragment_instanced_shadow"
-        } else if instancedPalette != nil {
-            fragmentName = isHDR ? "street_fragment_instanced_material_hdr" : "street_fragment_instanced_material"
+        if instancedPalette != nil {
+            let base = directionalShadow == nil ? "street_fragment_instanced_material" : "street_fragment_instanced_shadow"
+            fragmentName = base + (environment == nil ? "" : "_environment") + (isHDR ? "_hdr" : "")
         } else if directionalShadow != nil {
             fragmentName = isHDR ? "street_fragment_shadow_hdr" : "street_fragment_shadow"
         } else {
@@ -235,7 +244,8 @@ public final class StreetRenderer {
                 let unshadowed = mapped ? "street_fragment_material_mapped" :
                     (factors == nil ? "street_fragment_textured" :
                         (texture == nil ? "street_fragment_material" : "street_fragment_material_textured"))
-                let function = directionalShadow == nil ? unshadowed : unshadowed + "_shadow"
+                let shadowed = directionalShadow == nil ? unshadowed : unshadowed + "_shadow"
+                let function = environment != nil && factors != nil ? shadowed + "_environment" : shadowed
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
                 guard let fragment = library.makeFunction(name: function),
                       let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
@@ -321,6 +331,9 @@ public final class StreetRenderer {
         view.setVertexBuffer(mesh, offset: 0, index: 0)
         view.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
         view.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
+        if var environment {
+            view.setFragmentBytes(&environment, length: MemoryLayout<EnvironmentUniform>.stride, index: 3)
+        }
         if let shadow {
             var uniform = shadow.uniform
             view.setFragmentBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)

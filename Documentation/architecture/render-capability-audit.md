@@ -15,7 +15,7 @@ This audit maps the [renderer roadmap](render-roadmap.md) to the public engine. 
 | REN-009 deferred or hybrid lighting | Missing | The lab uses a forward reference path. |
 | REN-010 directional and local lights | Partial | The shader has one directional light and an optional bounded, unshadowed [point light](../../Sources/Core/ScenePointLight.swift); calibrated units and general light management are absent. |
 | REN-011 cascaded shadows | Partial | [One opt-in fixed directional map](../../Sources/Render/StreetDirectionalShadow.swift) and [synthetic Metal checks](../../Benchmarks/GPU/ShadowReference.swift) cover hard sun occlusion. Cascades, filtering and production validation are missing. |
-| REN-012 image-based lighting | Missing | No environment-lighting pipeline. |
+| REN-012 image-based lighting | Partial foundation | [Analytic two-color environment](../../Sources/Render/StreetEnvironment.swift) and [Metal reference](../../Benchmarks/GPU/EnvironmentReference.swift) exercise indirect diffuse and approximate specular response. No image probe, prefiltered specular map or BRDF integration exists; REN-012 remains unmet. |
 | REN-013 GPU culling | Missing | No general GPU frustum or occlusion culling. |
 | REN-014 instancing | Partial | [StreetRenderer](../../Sources/Render/StreetRenderer.swift) batches fixed procedural geometry; [instanced reference](../../Benchmarks/GPU/InstancedReference.swift) tests material grouping. General scene batching remains open. |
 | REN-015 hierarchical LOD | Missing | No general LOD hierarchy. |
