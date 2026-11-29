@@ -17,4 +17,5 @@ jobs:
       - run: python3 Scripts/test-analyze-frame-intervals.py
       - run: swift test
       - run: swift build -c release
+      - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
