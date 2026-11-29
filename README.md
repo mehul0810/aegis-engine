@@ -17,6 +17,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-benchmark --room-frontage-check
     swift run -c release aegis-benchmark --shadow-check
     swift run -c release aegis-benchmark --environment-check
+    swift run -c release aegis-benchmark --ibl-probe-check
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
 
@@ -31,6 +32,8 @@ A consumer can pass `frontageMaterial:` with a validated `StreetFrontageMaterial
 To retain matched synthetic images, create an empty directory and pass `--shadow-check --evidence-dir DIRECTORY` to `aegis-benchmark`. It writes off, hard and filtered RGB8 PPM images for the edge, tire and doorway fixtures, 17 matched hard/filtered moving-caster frames, and a manifest, without overwriting existing outputs. A failed write or interrupted process may leave a partial set.
 
 `swift run -c release aegis-demo --environment-lab` enables the three synthetic instanced material groups and a bounded analytic sky/ground reference. Consumers can pass `StreetEnvironment(upperRadiance:lowerRadiance:)` as `environment:` to the renderer or native host; it affects only opted-in metallic–roughness materials. The lab can combine it with `--mapped-material-lab` and `--shadow-lab`. This is not image-based probe lighting or calibrated exposure; see [the environment decision](Documentation/adr/0007-analytic-environment-reference.md).
+
+`aegis-benchmark --ibl-probe-check` separately compares a synthetic directional HDR image against the analytic environment and a numerical reference on three offscreen material swatches. Add `--evidence-dir EXISTING_DIR` to retain bounded tone-mapped PPMs without overwriting. This expensive fixed-normal experiment does not enable an image probe in the renderer; see [the probe decision](Documentation/adr/0017-hdr-probe-offscreen-reference.md).
 
 `swift run -c release aegis-demo --frustum-culling` opts the bounded static street batch into a conservative CPU visibility reference. Consumers can pass `staticFrustumCulling: true` to `StreetRenderer` or the native host; callers using the renderer directly can read its `visibilityStatistics` after a successful encode. Shadow casters, actors and decorative meshes are not camera-culled. `aegis-benchmark --visibility-check` checks matched synthetic Metal frames and timing; adding `--evidence-dir EXISTING_DIR` retains fixed-size PPM captures without overwriting them. The CPU scan and extra draws can be slower, especially when most instances are visible. This is not GPU or occlusion culling; see [the visibility decision](Documentation/adr/0008-cpu-frustum-visibility-reference.md).
 
