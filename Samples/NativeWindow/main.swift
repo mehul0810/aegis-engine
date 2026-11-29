@@ -20,6 +20,7 @@ do {
     var shadowLab = false
     var filteredShadows = false
     var environmentLab = false
+    var frustumCulling = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -41,6 +42,8 @@ do {
             filteredShadows = true
         case "--environment-lab" where !environmentLab:
             environmentLab = true
+        case "--frustum-culling" where !frustumCulling:
+            frustumCulling = true
         case "--fps" where !hasFrameRate:
             guard let value = arguments.popFirst(), let number = Int(value),
                   let parsed = NativeStreetFrameRate(rawValue: number) else { throw DemoArgumentsError.usage }
@@ -121,15 +124,17 @@ do {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                                                     cameraContinuity: camera, instancedMaterials: surfaces,
-                                                    directionalShadow: shadow, environment: environment, cameraStatusChanged: report)
+                                                    directionalShadow: shadow, environment: environment,
+                                                    staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                             cameraContinuity: camera, instancedMaterials: surfaces,
-                            directionalShadow: shadow, environment: environment, cameraStatusChanged: report)
+                            directionalShadow: shadow, environment: environment,
+                            staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

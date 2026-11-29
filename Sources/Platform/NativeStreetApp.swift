@@ -169,6 +169,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let instancedMaterials: StreetInstancedMaterials?
     private let directionalShadow: StreetDirectionalShadow?
     private let environment: StreetEnvironment?
+    private let staticFrustumCulling: Bool
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
@@ -178,6 +179,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
          instancedMaterials: StreetInstancedMaterials? = nil,
          directionalShadow: StreetDirectionalShadow? = nil,
          environment: StreetEnvironment? = nil,
+         staticFrustumCulling: Bool = false,
          cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
         self.frameRate = frameRate
@@ -186,6 +188,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         self.instancedMaterials = instancedMaterials
         self.directionalShadow = directionalShadow
         self.environment = environment
+        self.staticFrustumCulling = staticFrustumCulling
         self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
         self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
@@ -201,7 +204,8 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
                                               pointLight: pointLight, cameraOccluders: cameraOccluders,
                                               cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
-                                              directionalShadow: directionalShadow, environment: environment)
+                                              directionalShadow: directionalShadow, environment: environment,
+                                              staticFrustumCulling: staticFrustumCulling)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -336,13 +340,14 @@ public enum NativeStreetApp {
                            instancedMaterials: StreetInstancedMaterials? = nil,
                            directionalShadow: StreetDirectionalShadow? = nil,
                            environment: StreetEnvironment? = nil,
+                           staticFrustumCulling: Bool = false,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
                                    instancedMaterials: instancedMaterials, directionalShadow: directionalShadow,
-                                   environment: environment,
+                                   environment: environment, staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -403,6 +408,7 @@ extension NativeStreetApp {
                                    instancedMaterials: StreetInstancedMaterials? = nil,
                                    directionalShadow: StreetDirectionalShadow? = nil,
                                    environment: StreetEnvironment? = nil,
+                                   staticFrustumCulling: Bool = false,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
         let probe = WindowProbe()
@@ -411,7 +417,7 @@ extension NativeStreetApp {
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
                                    cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                                    directionalShadow: directionalShadow,
-                                   environment: environment,
+                                   environment: environment, staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate

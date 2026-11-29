@@ -46,15 +46,6 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
 
     // Bound the existing street draw list before enabling a second geometry pass.
     static func supports(_ layout: StreetLayout) -> Bool {
-        func valid(_ p: SIMD2<Float>) -> Bool {
-            (-1024...1024).contains(p.x) && (-1024...1024).contains(p.y)
-        }
-        let bounds = layout.footprint
-        let extent = bounds.upper - bounds.lower
-        return layout.buildings.count <= 64 && layout.interiors.count <= 8
-            && valid(bounds.lower) && valid(bounds.upper)
-            && (1...256).contains(extent.x) && (1...256).contains(extent.y)
-            && layout.buildings.allSatisfy { valid($0.lower) && valid($0.upper) }
-            && valid(layout.playerStart) && valid(layout.carStart) && valid(layout.goal)
+        StreetGeometryBudget.supports(layout)
     }
 }

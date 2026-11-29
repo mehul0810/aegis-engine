@@ -19,6 +19,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--shadow-lab", "--shadow-lab"],
                  ["--filtered-shadows"], ["--shadow-lab", "--filtered-shadows", "--filtered-shadows"],
                  ["--environment-lab", "--environment-lab"],
+                 ["--frustum-culling", "--frustum-culling"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"], ["--unexpected"]]
         for arguments in cases:

@@ -1,4 +1,21 @@
+import AegisCore
 import Metal
+
+// Shared bound for features that add work over the fixed procedural street.
+enum StreetGeometryBudget {
+    static func supports(_ layout: StreetLayout) -> Bool {
+        func valid(_ p: SIMD2<Float>) -> Bool {
+            (-1024...1024).contains(p.x) && (-1024...1024).contains(p.y)
+        }
+        let bounds = layout.footprint
+        let extent = bounds.upper - bounds.lower
+        return layout.buildings.count <= 64 && layout.interiors.count <= 8
+            && valid(bounds.lower) && valid(bounds.upper)
+            && (1...256).contains(extent.x) && (1...256).contains(extent.y)
+            && layout.buildings.allSatisfy { valid($0.lower) && valid($0.upper) }
+            && valid(layout.playerStart) && valid(layout.carStart) && valid(layout.goal)
+    }
+}
 
 /// A physical device snapshot for diagnostics. Neither value is a guarantee of free memory.
 public struct RenderDeviceProfile: Equatable, Sendable {

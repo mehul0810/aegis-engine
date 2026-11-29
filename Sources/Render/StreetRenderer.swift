@@ -35,6 +35,14 @@ private struct Instance {
         scaleMaterial = SIMD4(scale, material)
         color = SIMD4(rgb, Float(surface.rawValue))
     }
+
+    var visibilityBounds: StreetVisibilityBounds {
+        let half = simd_abs(SIMD3(scaleMaterial.x, scaleMaterial.y, scaleMaterial.z)) * 0.5
+        let cs = abs(cos(originHeading.w)), sn = abs(sin(originHeading.w))
+        return StreetVisibilityBounds(center: SIMD3(originHeading.x, originHeading.y, originHeading.z),
+                                      halfExtent: [cs * half.x + sn * half.z, half.y,
+                                                   sn * half.x + cs * half.z])
+    }
 }
 
 private struct Camera {
@@ -55,6 +63,15 @@ private struct EnvironmentUniform {
     var lower: SIMD4<Float>
 }
 
+/// Counts only the static street instances in the camera pass, after a successful encode.
+public struct StreetVisibilityStatistics: Equatable, Sendable {
+    public let total: Int
+    public let submitted: Int
+    public let drawCalls: Int
+    public let frustumUsable: Bool
+    public var culled: Int { total - submitted }
+}
+
 /// Owns immutable GPU resources. Use one instance from a single render thread.
 public final class StreetRenderer {
     public let device: any MTLDevice
@@ -66,6 +83,7 @@ public final class StreetRenderer {
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
     private let instanceCount: Int
+    private let staticBounds: [StreetVisibilityBounds]?
     private struct Decoration {
         let vertices: any MTLBuffer
         let indices: any MTLBuffer
@@ -92,6 +110,8 @@ public final class StreetRenderer {
     private let shadow: ShadowResources?
     private var cameraSession: StreetCameraSession
     public private(set) var cameraStatus: StreetCameraStatus = .legacy
+    /// Nil until an opt-in visibility encode succeeds. This renderer is single-thread owned.
+    public private(set) var visibilityStatistics: StreetVisibilityStatistics?
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
@@ -99,9 +119,13 @@ public final class StreetRenderer {
                 cameraContinuity: StreetCameraContinuityOptions? = nil,
                 instancedMaterials: StreetInstancedMaterials? = nil,
                 directionalShadow: StreetDirectionalShadow? = nil,
-                environment: StreetEnvironment? = nil) throws {
+                environment: StreetEnvironment? = nil,
+                staticFrustumCulling: Bool = false) throws {
         if directionalShadow != nil && !StreetDirectionalShadow.supports(layout) {
             throw RenderError.badCommand("Directional shadow layout exceeds the bounded street limits")
+        }
+        if staticFrustumCulling && !StreetGeometryBudget.supports(layout) {
+            throw RenderError.badCommand("Visibility layout exceeds the bounded street limits")
         }
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
@@ -141,6 +165,7 @@ public final class StreetRenderer {
         depth.isDepthWriteEnabled = true
         let geometry = Self.box()
         let props = Self.buildStreet(layout)
+        staticBounds = staticFrustumCulling ? props.map(\.visibilityBounds) : nil
         guard let state = device.makeDepthStencilState(descriptor: depth),
               let meshBuffer = device.makeBuffer(bytes: geometry, length: geometry.count * MemoryLayout<Vertex>.stride),
               let streetBuffer = device.makeBuffer(bytes: props, length: props.count * MemoryLayout<Instance>.stride)
@@ -322,7 +347,8 @@ public final class StreetRenderer {
         let target = cameraView.target
         view.label = "Street rendering"
         let lightRegion = pointLight?.region
-        var camera = Camera(viewProjection: Self.projection(aspect) * Self.lookAt(eye, target),
+        let viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
+        var camera = Camera(viewProjection: viewProjection,
                             eye: SIMD4(eye, 1),
                             lightPositionRange: SIMD4(pointLight?.position ?? .zero, pointLight?.range ?? 1),
                             lightColorIntensity: SIMD4(pointLight?.linearColor ?? .zero, pointLight?.intensity ?? 0),
@@ -344,8 +370,20 @@ public final class StreetRenderer {
         if var palette = instancedPalette {
             view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
         }
-        view.setVertexBuffer(street, offset: 0, index: 1)
-        view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+        if let staticBounds {
+            let frustum = StreetFrustum(worldToClip: viewProjection)
+            // Draw contiguous visible runs from the immutable instance buffer;
+            // do not copy per-frame buffers or change the shadow pass.
+            let counts = forEachStreetVisibleRun(staticBounds, frustum: frustum) { range in
+                view.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
+                view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
+            }
+            visibilityStatistics = StreetVisibilityStatistics(total: instanceCount, submitted: counts.submitted,
+                                                               drawCalls: counts.drawCalls, frustumUsable: frustum != nil)
+        } else {
+            view.setVertexBuffer(street, offset: 0, index: 1)
+            view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+        }
         moving.withUnsafeBytes {
             if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
         }
