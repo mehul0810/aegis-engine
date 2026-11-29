@@ -13,6 +13,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-benchmark 3840 2160 240 --hdr
     swift run -c release aegis-benchmark --material-check
     swift run -c release aegis-benchmark --normal-minification-report
+    swift run -c release aegis-benchmark --normal-distribution-report
     swift run -c release aegis-benchmark --instanced-check
     swift run -c release aegis-benchmark --frontage-check
     swift run -c release aegis-benchmark --room-frontage-check
@@ -27,6 +28,8 @@ The demo opens a native Metal window. Walk to the parked car, press **E** to ent
 For an original synthetic material swatch in the native lab, run `swift run -c release aegis-demo --material-lab`, or `--mapped-material-lab` to exercise bounded metallic–roughness and tangent-space normal maps with basic mip filtering on the decorative mesh. The normal legacy shading remains the default. `--material-check` exercises the actual Metal pipeline with synthetic same-frame readbacks, including a CPU direct-light equation reference, map channels, minification, tangent handedness, local light, texture color space and HDR resolution, plus an equal-geometry offscreen timing comparison. Neither the swatch nor the numerical check demonstrates photorealistic art quality. See [the material format](Documentation/development/static-mesh.md).
 
 `aegis-benchmark --normal-minification-report` measures how normal-map minification changes specular highlights. It compares the minified texture against the average of two separately shaded normal orientations at matched pixels. [Material reference decision](Documentation/adr/0005-metallic-roughness-reference.md#normal-minification-diagnostic).
+
+Set `normalDistributionFiltering: true` when constructing `StreetRenderer` to try coverage-based filtering on a directly lit mapped decoration with up to four authored normal directions. Run `--normal-distribution-report` for matched offscreen motion, image-error, and cost measurements. [Normal distribution decision](Documentation/adr/0020-normal-distribution-filter.md).
 
 The synthetic lab can also opt the instanced road, structure shells and vehicle body into the same material reference with `swift run -c release aegis-demo --instanced-materials`. Consumers can pass `instancedMaterials: StreetInstancedMaterials(road:structures:vehicleBody:)` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`; each argument is an optional validated `SceneMesh.MetallicRoughness`. Omitted groups, windows, tires, road markings and unrelated instances retain their existing shading. `--instanced-check` compares independent and mixed groups, legacy and decorative controls, HDR resolution, and same-workload offscreen timing. This fixed lab palette is not a general material or scene system.
 

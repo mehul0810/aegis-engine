@@ -100,6 +100,7 @@ public final class StreetRenderer {
         let metallicRoughness: SIMD2<Float>?
         let mapped: Bool
         let hasNormalMap: Bool
+        let normalDirections: [SIMD4<Float>]?
     }
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
@@ -124,6 +125,8 @@ public final class StreetRenderer {
     /// Nil until an opt-in visibility encode succeeds. This renderer is single-thread owned.
     public private(set) var visibilityStatistics: StreetVisibilityStatistics?
 
+    /// The optional normal distribution path samples up to four authored normals
+    /// on one mapped decoration. Requires a normal map and direct lighting.
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(), color: MTLPixelFormat, layout: StreetLayout = .testStreet,
                 decoration meshData: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                 cameraOccluders: CameraOccluders = .empty,
@@ -133,7 +136,20 @@ public final class StreetRenderer {
                 directionalShadow: StreetDirectionalShadow? = nil,
                 environment: StreetEnvironment? = nil,
                 staticFrustumCulling: Bool = false,
-                enableMotionDiagnostics: Bool = false) throws {
+                enableMotionDiagnostics: Bool = false,
+                normalDistributionFiltering: Bool = false) throws {
+        let normalDistribution: NormalDistributionMap?
+        if normalDistributionFiltering {
+            guard directionalShadow == nil, environment == nil, let normalMap = meshData?.normalMap,
+                  let distribution = NormalDistributionMap(normalMap) else {
+                throw RenderError.badCommand("Normal distribution filtering needs an unshadowed mapped decoration with up to four normal directions and no environment")
+            }
+            // A single authored orientation has no variance. Keep the original
+            // pipeline and its floating-point behavior for that control.
+            normalDistribution = distribution.directions.count > 1 ? distribution : nil
+        } else {
+            normalDistribution = nil
+        }
         if let frontageMaterial, !frontageMaterial.supports(layout) {
             throw RenderError.badCommand("Frontage must select an exterior in a bounded layout")
         }
@@ -269,7 +285,8 @@ public final class StreetRenderer {
                     materialMap = try Self.upload(device: device, mapped: mapped, width: 1, height: 1, rgba: [255, 255, 255, 255], format: .rgba8Unorm)
                 }
                 if let image = meshData.normalMap {
-                    normalMap = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height, rgba: image.rgba, format: .rgba8Unorm)
+                    normalMap = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height,
+                                                rgba: normalDistribution?.weights ?? image.rgba, format: .rgba8Unorm)
                 } else {
                     normalMap = try Self.upload(device: device, mapped: mapped, width: 1, height: 1, rgba: [128, 128, 255, 255], format: .rgba8Unorm)
                 }
@@ -294,7 +311,8 @@ public final class StreetRenderer {
                     (factors == nil ? "street_fragment_textured" :
                         (texture == nil ? "street_fragment_material" : "street_fragment_material_textured"))
                 let shadowed = directionalShadow == nil ? unshadowed : unshadowed + "_shadow"
-                let function = environment != nil && factors != nil ? shadowed + "_environment" : shadowed
+                let function = normalDistribution != nil ? "street_fragment_material_normal_distribution" :
+                    (environment != nil && factors != nil ? shadowed + "_environment" : shadowed)
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
                 guard let fragment = library.makeFunction(name: function),
                       let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
@@ -308,7 +326,8 @@ public final class StreetRenderer {
             decoration = Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
                                     tint: meshData.linearColor, texture: texture, metallicRoughnessMap: materialMap,
                                     normalMap: normalMap, tangents: tangentBuffer, materialPipeline: materialPipeline,
-                                    metallicRoughness: factors, mapped: mapped, hasNormalMap: meshData.normalMap != nil)
+                                    metallicRoughness: factors, mapped: mapped, hasNormalMap: meshData.normalMap != nil,
+                                    normalDirections: normalDistribution?.directions)
         } else {
             decoration = nil
         }
@@ -563,9 +582,15 @@ public final class StreetRenderer {
             if let materialMap = decoration.metallicRoughnessMap { view.setFragmentTexture(materialMap, index: 1) }
             if let normalMap = decoration.normalMap { view.setFragmentTexture(normalMap, index: 2) }
             if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }
+            if let directions = decoration.normalDirections {
+                directions.withUnsafeBytes {
+                    if let bytes = $0.baseAddress { view.setFragmentBytes(bytes, length: $0.count, index: 5) }
+                }
+            }
             if let factors = decoration.metallicRoughness {
                 if decoration.mapped {
-                    var mappedFactors = SIMD4(factors.x, factors.y, decoration.hasNormalMap ? 1 : 0, 0)
+                    var mappedFactors = SIMD4(factors.x, factors.y, decoration.hasNormalMap ? 1 : 0,
+                                              Float(decoration.normalDirections?.count ?? 0))
                     view.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                 } else {
                     var factors = factors

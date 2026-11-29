@@ -327,6 +327,44 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
                         float3(0), float3(0), false);
 }
 
+// Filter coverage instead of normal direction, and shade the discrete
+// distribution in linear light. Only the explicit opt-in pipeline calls this.
+fragment float4 street_fragment_material_normal_distribution(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], constant float4 *directions [[buffer(5)]],
+        texture2d<float> baseColor [[texture(0)]], texture2d<float> metallicRoughness [[texture(1)]],
+        texture2d<float> coverage [[texture(2)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float4 data = metallicRoughness.sample(uvSampler, in.uv);
+    float2 sampledFactors = factors.xy * float2(data.b, data.g);
+    float3 base = baseColor.sample(uvSampler, in.uv).rgb;
+    float4 weights = coverage.sample(uvSampler, in.uv);
+    float3 n = environment_normal(in.normal);
+    float3 tangent = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+    float t2 = dot(tangent, tangent);
+    if (t2 < 1e-8f) {
+        float3 axis = abs(n.y) < 0.9f ? float3(0, 1, 0) : float3(1, 0, 0);
+        tangent = cross(axis, n);
+        t2 = dot(tangent, tangent);
+    }
+    tangent *= rsqrt(max(t2, 1e-8f));
+    float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
+    float3 color = 0.0f;
+    float total = 0.0f;
+    for (uint i = 0; i < min(uint(factors.w), 4u); ++i) {
+        if (weights[i] <= 0.0f) continue;
+        float3 local = directions[i].xyz * (2.0f / 255.0f) - 1.0f;
+        float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
+        float lengthSquared = dot(mapped, mapped);
+        float3 orientation = lengthSquared > 1e-8f ? mapped * rsqrt(lengthSquared) : n;
+        color += weights[i] * shade_material_normal(in, camera, sampledFactors, base, orientation,
+                                                     1.0f, float3(0), float3(0), false).rgb;
+        total += weights[i];
+    }
+    return total > 0.0f ? float4(color / total, 1.0f) :
+        shade_material_normal(in, camera, sampledFactors, base, n, 1.0f, float3(0), float3(0), false);
+}
+
 fragment float4 street_fragment_shadow(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
                                         constant DirectionalShadow &shadow [[buffer(2)]], depth2d<float> map [[texture(3)]]) {
     return shade_street(in, camera, false, float3(1), shadow_visibility(in.world, shadow, map));
