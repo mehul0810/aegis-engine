@@ -30,6 +30,7 @@ let package = Package(
                           path: "Benchmarks/GPU"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
                     path: "Tests", exclude: ["Rendering"], sources: ["Unit", "Security"]),
-        .testTarget(name: "AegisRenderTests", dependencies: ["AegisMetal", "AegisPlatform"], path: "Tests/Rendering")
+        .testTarget(name: "AegisRenderTests", dependencies: ["AegisAssets", "AegisMetal", "AegisPlatform"],
+                    path: "Tests/Rendering")
     ]
 )

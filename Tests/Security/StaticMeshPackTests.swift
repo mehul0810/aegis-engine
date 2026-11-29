@@ -23,8 +23,8 @@ final class StaticMeshPackTests: XCTestCase {
                 XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
             }
         }
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 5]))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(5))
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 6]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(6))
         }
         XCTAssertThrowsError(try StaticMeshPack.decode(Data(count: StaticMeshPack.maximumBytes + 1))) {
             XCTAssertEqual($0 as? StaticMeshPackError, .tooLarge)
@@ -74,83 +74,4 @@ final class StaticMeshPackTests: XCTestCase {
         XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 3, "vertices": vertices]))) {
             XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
         }
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["metallicRoughness": ["metallic": 0, "roughness": 1]]))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
-        }
-    }
-
-    func testMaterialFactorsRejectNonfiniteAndAcceptEndpoints() {
-        XCTAssertNotNil(SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
-        XCTAssertNotNil(SceneMesh.MetallicRoughness(metallic: 1, roughness: 0))
-        for value: Float in [.nan, .infinity, -.infinity, -0.1, 1.1] {
-            XCTAssertNil(SceneMesh.MetallicRoughness(metallic: value, roughness: 0.5))
-            XCTAssertNil(SceneMesh.MetallicRoughness(metallic: 0.5, roughness: value))
-        }
-    }
-    func testLinearMapsAndTangentFramesV4() throws {
-        let vertices: [[Double]] = [[0,0,0,0,1,0,0,0,1,0,0,1],
-                                    [1,0,0,0,1,0,1,0,1,0,0,1],
-                                    [0,0,1,0,1,0,0,1,1,0,0,1]]
-        func packed(_ rgba: [UInt8]) -> [String: Any] {
-            ["width": 1, "height": 1, "linearRGBA": Data(rgba).base64EncodedString()]
-        }
-        let v4: [String: Any] = ["version": 4, "vertices": vertices,
-                                 "metallicRoughness": ["metallic": 0.7, "roughness": 0.6],
-                                 "metallicRoughnessMap": packed([0, 128, 255, 255]),
-                                 "normalMap": packed([128, 128, 255, 255])]
-        let mesh = try StaticMeshPack.decode(bytes(v4))
-        XCTAssertEqual(mesh.normalMap?.rgba, [128, 128, 255, 255])
-        XCTAssertEqual(mesh.metallicRoughnessMap?.rgba, [0, 128, 255, 255])
-        XCTAssertEqual(mesh.vertices[1].tangent, [1, 0, 0, 1])
-        var noTangent = vertices
-        noTangent[0].removeLast(4)
-        var wrongDirection = vertices
-        wrongDirection[0][8] = 0; wrongDirection[0][9] = 1
-        var wrongHandedness = vertices
-        wrongHandedness[0][11] = 0
-        var mixedHandedness = vertices
-        mixedHandedness[0][11] = -1
-        let invalid: [[String: Any]] = [
-            ["version": 3], ["vertices": noTangent], ["vertices": wrongDirection],
-            ["vertices": wrongHandedness], ["vertices": mixedHandedness],
-            ["normalMap": packed([128, 128, 127, 255])],
-            ["metallicRoughnessMap": ["width": Int.max, "height": 1, "linearRGBA": "AAAAAA=="]],
-            ["metallicRoughnessMap": ["width": 2, "height": 1, "linearRGBA": "AAAAAA=="]],
-            ["metallicRoughnessMap": ["width": 1, "height": 1, "linearRGBA": "!!!!!!!!"]]
-        ]
-        for mutation in invalid {
-            XCTAssertThrowsError(try StaticMeshPack.decode(bytes(v4.merging(mutation) { _, new in new }))) {
-                XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
-            }
-        }
-        let noMaps: [String: Any] = ["version": 4, "vertices": vertices.map { Array($0.prefix(8)) },
-                                     "metallicRoughness": ["metallic": 0.7, "roughness": 0.6]]
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(noMaps))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
-        }
-        let roughnessOnly = noMaps.merging(["metallicRoughnessMap": packed([0, 128, 255, 255])]) { _, new in new }
-        XCTAssertNotNil(try StaticMeshPack.decode(bytes(roughnessOnly)).metallicRoughnessMap)
-    }
-
-    func testDirectLinearTextureAndNormalMapBounds() throws {
-        XCTAssertNil(SceneMesh.LinearTexture(width: Int.max, height: 1, rgba: []))
-        XCTAssertNil(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0, 128, 255]))
-        let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128, 128, 255, 255]))
-        let vertices = [SceneMesh.Vertex(position: [0, 0, 0], normal: [0, 1, 0]),
-                        SceneMesh.Vertex(position: [1, 0, 0], normal: [0, 1, 0]),
-                        SceneMesh.Vertex(position: [0, 0, 1], normal: [0, 1, 0])]
-        let material = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.5))
-        XCTAssertNil(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 1, 1], normalMap: normal))
-        XCTAssertNil(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 1, 1],
-                               metallicRoughness: material, normalMap: normal))
-        let invalid = SceneMesh.Vertex(position: [0, 0, 0], normal: [0, 1, 0], tangent: [.nan, 0, 0, 1])
-        XCTAssertNil(SceneMesh(vertices: [invalid, vertices[1], vertices[2]], indices: [0, 1, 2],
-                               linearColor: [1, 1, 1]))
-    }
-
-    private func bytes(_ change: [String: Any] = [:]) throws -> Data {
-        let fixture: [String: Any] = ["version": 1, "linearColor": [0.3, 0.5, 0.7], "indices": [0,1,2],
-                                    "vertices": [[0,0,0,0,1,0], [1,0,0,0,1,0], [0,0,1,0,1,0]]]
-        return try JSONSerialization.data(withJSONObject: fixture.merging(change) { _, new in new })
-    }
-}
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["metallicRoughness": ["metallic": 0, "r

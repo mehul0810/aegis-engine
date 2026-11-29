@@ -1,0 +1,60 @@
+import AegisCore
+import XCTest
+
+final class SceneMeshMaterialTests: XCTestCase {
+    func testSubmeshesCanReuseBoundedMaterialHandles() throws {
+        let red = try material(id: 7, color: [1, 0.1, 0.1])
+        let blue = try material(id: 11, color: [0.1, 0.1, 1])
+        let submeshes = [
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: red.handle)),
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 3..<6, material: blue.handle)),
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 6..<9, material: red.handle)),
+        ]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices(), indices: (0..<9).map(UInt16.init),
+                                           materials: [red, blue], submeshes: submeshes))
+
+        XCTAssertEqual(mesh.materials.count, 2)
+        XCTAssertEqual(mesh.submeshes.map(\.material), [red.handle, blue.handle, red.handle])
+        XCTAssertEqual(mesh.materials[0].linearColor, [1, 0.1, 0.1])
+    }
+
+    func testRejectsInvalidMaterialTablesAndSubmeshPartitions() throws {
+        let red = try material(id: 7, color: [1, 0, 0])
+        let blue = try material(id: 11, color: [0, 0, 1])
+        let green = try material(id: 13, color: [0, 1, 0])
+        let good = [
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: red.handle)),
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 3..<6, material: blue.handle)),
+            try XCTUnwrap(SceneMesh.Submesh(indexRange: 6..<9, material: red.handle)),
+        ]
+        let indices = (0..<9).map(UInt16.init)
+        XCTAssertNotNil(SceneMesh(vertices: vertices(), indices: indices, materials: [red, blue], submeshes: good))
+        XCTAssertNil(SceneMesh(vertices: vertices(), indices: indices, materials: [red, blue],
+                               submeshes: [good[0],
+                                           try XCTUnwrap(SceneMesh.Submesh(indexRange: 6..<9, material: blue.handle))]))
+        XCTAssertNil(SceneMesh(vertices: vertices(), indices: indices, materials: [red, blue],
+                               submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<6, material: red.handle)),
+                                           try XCTUnwrap(SceneMesh.Submesh(indexRange: 3..<9, material: blue.handle))]))
+        XCTAssertNil(SceneMesh(vertices: vertices(), indices: indices, materials: [red, green], submeshes: good))
+        XCTAssertNil(SceneMesh(vertices: vertices(), indices: indices, materials: [red, red], submeshes: good))
+        XCTAssertNil(SceneMesh.Submesh(indexRange: 1..<4, material: red.handle))
+        XCTAssertNil(SceneMesh.Submesh(indexRange: 0..<0, material: red.handle))
+    }
+
+    func testAnyNormalMappedSubmeshRequiresValidatedTangents() throws {
+        let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128, 128, 255, 255]))
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7))
+        let mapped = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 7), linearColor: [1, 1, 1],
+                                                      metallicRoughness: factors, normalMap: normal))
+        let plain = try material(id: 11, color: [0.5, 0.5, 0.5])
+        let submeshes = [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: mapped.handle)),
+                         try XCTUnwrap(SceneMesh.Submesh(indexRange: 3..<6, material: plain.handle))]
+        let indices = (0..<6).map(UInt16.init)
+        XCTAssertNil(SceneMesh(vertices: vertices(), indices: indices, materials: [mapped, plain], submeshes: submeshes))
+        let withTangents = vertices().map { SceneMesh.Vertex(position: $0.position, normal: $0.normal,
+                                                             uv: $0.uv, tangent: [1, 0, 0, 1]) }
+        XCTAssertNotNil(SceneMesh(vertices: withTangents, indices: indices, materials: [mapped, plain], submeshes: submeshes))
+    }
+
+    private func material(id: UInt16, color: SIMD3<Float>) throws -> SceneMesh.Material {
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, 
