@@ -1,0 +1,122 @@
+import AegisCore
+import AegisMetal
+@testable import AegisPlatform
+import Metal
+import XCTest
+
+final class NativeStreetFrontageTests: XCTestCase {
+    private static func material(index: Int) -> StreetFrontageMaterial {
+        StreetFrontageMaterial(buildingIndex: index,
+            baseColor: SceneMesh.BaseColor(width: 2, height: 2,
+                                           rgba: [230, 35, 20, 255, 180, 70, 20, 255,
+                                                  200, 50, 20, 255, 220, 80, 30, 255])!,
+            metallicRoughnessMap: SceneMesh.LinearTexture(width: 2, height: 2,
+                                                          rgba: [0, 200, 0, 255, 0, 220, 0, 255,
+                                                                 0, 190, 0, 255, 0, 210, 0, 255])!,
+            factors: SceneMesh.MetallicRoughness(metallic: 1, roughness: 1)!, metersPerTile: 2)!
+    }
+
+    func testHostForwardsInvalidSelectionBeforeDeviceAllocation() async throws {
+        try await MainActor.run {
+            let invalid = Application(layout: .testStreet, title: "Test", presentation: nil, decoration: nil,
+                                      pointLight: nil, frontageMaterial: Self.material(index: 10))
+            XCTAssertThrowsError(try invalid.makeRenderer(device: nil)) { error in
+                guard case RenderError.badCommand = error else { return XCTFail("Expected rejected frontage, got \(error)") }
+            }
+            let defaultHost = Application(layout: .testStreet, title: "Test", presentation: nil, decoration: nil,
+                                          pointLight: nil)
+            XCTAssertThrowsError(try defaultHost.makeRenderer(device: nil)) { error in
+                guard case RenderError.unavailable = error else { return XCTFail("Expected unavailable device, got \(error)") }
+            }
+        }
+    }
+
+    func testPublicProbeForwardsRejectedSelectionWithoutCreatingWindow() async throws {
+        try await MainActor.run {
+            guard ProcessInfo.processInfo.environment["AEGIS_TEST_NATIVE_PROBE"] == "1" else {
+                throw XCTSkip("Set AEGIS_TEST_NATIVE_PROBE=1 for the non-foreground AppKit integration probe")
+            }
+            guard MTLCreateSystemDefaultDevice() != nil else { throw XCTSkip("Metal device unavailable") }
+            do {
+                _ = try NativeStreetApp.probeWindow(layout: .testStreet, title: "Test", frontageMaterial: Self.material(index: 10))
+                XCTFail("The public probe silently dropped an invalid frontage selection")
+            } catch {
+                guard case RenderError.badCommand = error else { return XCTFail("Expected rejected frontage, got \(error)") }
+            }
+        }
+    }
+
+    func testHostRendererActuallyRendersMappedFrontage() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let option = Self.material(index: 5)
+            // The renderer owns its textures after the temporary delegate is gone.
+            let hostDefault = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                              decoration: nil, pointLight: nil).makeRenderer(device: device)
+            let hostMapped = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                             decoration: nil, pointLight: nil, frontageMaterial: option)
+                .makeRenderer(device: device)
+            let directDefault = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet)
+            let directMapped = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet,
+                                                  frontageMaterial: option)
+            var scene = StreetSimulation(layout: .testStreet).snapshot
+            scene.player.heading = .pi / 2
+
+            func render(_ renderer: StreetRenderer, scene: SceneSnapshot) throws -> Data {
+                let size = 256, row = size * 4
+                let color = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                                                                       width: size, height: size, mipmapped: false)
+                color.usage = .renderTarget; color.storageMode = .private
+                let depth = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
+                                                                       width: size, height: size, mipmapped: false)
+                depth.usage = .renderTarget; depth.storageMode = .private
+                let target = try XCTUnwrap(device.makeTexture(descriptor: color))
+                let depthTarget = try XCTUnwrap(device.makeTexture(descriptor: depth))
+                let buffer = try XCTUnwrap(device.makeBuffer(length: row * size, options: .storageModeShared))
+                let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = target; pass.colorAttachments[0].loadAction = .clear
+                pass.colorAttachments[0].storeAction = .store; pass.colorAttachments[0].clearColor = StreetRenderer.sky
+                pass.depthAttachment.texture = depthTarget; pass.depthAttachment.loadAction = .clear
+                pass.depthAttachment.storeAction = .dontCare; pass.depthAttachment.clearDepth = 1
+                XCTAssertTrue(renderer.encode(scene: scene, aspect: 1, pass: pass, command: command))
+                let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
+                          sourceSize: .init(width: size, height: size, depth: 1), to: buffer, destinationOffset: 0,
+                          destinationBytesPerRow: row, destinationBytesPerImage: row * size)
+                blit.endEncoding(); command.commit(); command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return Data(bytes: buffer.contents(), count: row * size)
+            }
+            let defaultPixels = try render(hostDefault, scene: scene), mappedPixels = try render(hostMapped, scene: scene)
+            XCTAssertEqual(defaultPixels, try render(directDefault, scene: scene))
+            XCTAssertEqual(mappedPixels, try render(directMapped, scene: scene))
+            let changed = stride(from: 0, to: defaultPixels.count, by: 4).reduce(0) { count, i in
+                count + (defaultPixels[i..<(i + 4)] == mappedPixels[i..<(i + 4)] ? 0 : 1)
+            }
+            XCTAssertGreaterThan(changed, 1000, "The selected frontage must affect real offscreen pixels")
+            // Match the bundled lab's initial camera and the CLI's synthetic tile.
+            let labOption = StreetFrontageMaterial(buildingIndex: 4,
+                baseColor: SceneMesh.BaseColor(width: 2, height: 2,
+                                               rgba: [180, 140, 110, 255, 155, 120, 95, 255,
+                                                      165, 128, 100, 255, 190, 150, 120, 255])!,
+                metallicRoughnessMap: SceneMesh.LinearTexture(width: 2, height: 2,
+                                                              rgba: [0, 180, 0, 255, 0, 220, 0, 255,
+                                                                     0, 190, 0, 255, 0, 210, 0, 255])!,
+                factors: SceneMesh.MetallicRoughness(metallic: 1, roughness: 1)!, metersPerTile: 2)!
+            let labHost = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                          decoration: nil, pointLight: nil, frontageMaterial: labOption)
+                .makeRenderer(device: device)
+            let labDirect = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet,
+                                               frontageMaterial: labOption)
+            let labScene = StreetSimulation(layout: .testStreet).snapshot
+            let labBase = try render(hostDefault, scene: labScene), labPixels = try render(labHost, scene: labScene)
+            XCTAssertEqual(labPixels, try render(labDirect, scene: labScene))
+            let labChanged = stride(from: 0, to: labBase.count, by: 4).reduce(0) { count, i in
+                count + (labBase[i..<(i + 4)] == labPixels[i..<(i + 4)] ? 0 : 1)
+            }
+            XCTAssertGreaterThan(labChanged, 100, "The native lab's initial view must show the mapped frontage")
+            print("Native host mapped frontage integration: \(changed) changed front-view pixels and \(labChanged) lab-view pixels; direct renderer controls match.")
+        }
+    }
+}

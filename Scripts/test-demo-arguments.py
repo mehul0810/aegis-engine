@@ -21,7 +21,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--environment-lab", "--environment-lab"],
                  ["--frustum-culling", "--frustum-culling"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
-                 ["--instanced-materials", "--instanced-materials"], ["--unexpected"]]
+                 ["--instanced-materials", "--instanced-materials"],
+                 ["--frontage-lab", "--frontage-lab"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

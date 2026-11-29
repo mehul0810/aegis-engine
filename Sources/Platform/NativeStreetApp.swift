@@ -151,7 +151,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 }
 
 @MainActor
-private final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let layout: StreetLayout
     private let decoration: SceneMesh?
     private let pointLight: ScenePointLight?
@@ -167,6 +167,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private let cameraOccluders: CameraOccluders
     private let cameraContinuity: StreetCameraContinuityOptions?
     private let instancedMaterials: StreetInstancedMaterials?
+    private let frontageMaterial: StreetFrontageMaterial?
     private let directionalShadow: StreetDirectionalShadow?
     private let environment: StreetEnvironment?
     private let staticFrustumCulling: Bool
@@ -177,6 +178,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
          frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty,
          cameraContinuity: StreetCameraContinuityOptions? = nil,
          instancedMaterials: StreetInstancedMaterials? = nil,
+         frontageMaterial: StreetFrontageMaterial? = nil,
          directionalShadow: StreetDirectionalShadow? = nil,
          environment: StreetEnvironment? = nil,
          staticFrustumCulling: Bool = false,
@@ -186,6 +188,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         self.cameraOccluders = cameraOccluders
         self.cameraContinuity = cameraContinuity
         self.instancedMaterials = instancedMaterials
+        self.frontageMaterial = frontageMaterial
         self.directionalShadow = directionalShadow
         self.environment = environment
         self.staticFrustumCulling = staticFrustumCulling
@@ -199,13 +202,18 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         self.presentation = presentation
     }
 
+    // Shared by the real native launch and offscreen host integration checks.
+    func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+        try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
+                           pointLight: pointLight, cameraOccluders: cameraOccluders,
+                           cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
+                           frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
+                           environment: environment, staticFrustumCulling: staticFrustumCulling)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: decoration,
-                                              pointLight: pointLight, cameraOccluders: cameraOccluders,
-                                              cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
-                                              directionalShadow: directionalShadow, environment: environment,
-                                              staticFrustumCulling: staticFrustumCulling)
+            let renderer = try makeRenderer()
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
@@ -338,6 +346,7 @@ public enum NativeStreetApp {
                            cameraOccluders: CameraOccluders = .empty,
                            cameraContinuity: StreetCameraContinuityOptions? = nil,
                            instancedMaterials: StreetInstancedMaterials? = nil,
+                           frontageMaterial: StreetFrontageMaterial? = nil,
                            directionalShadow: StreetDirectionalShadow? = nil,
                            environment: StreetEnvironment? = nil,
                            staticFrustumCulling: Bool = false,
@@ -346,8 +355,8 @@ public enum NativeStreetApp {
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
-                                   instancedMaterials: instancedMaterials, directionalShadow: directionalShadow,
-                                   environment: environment, staticFrustumCulling: staticFrustumCulling,
+                                   instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+                                   directionalShadow: directionalShadow, environment: environment, staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -362,7 +371,7 @@ public enum NativeStreetWindowProbeError: Error {
 }
 
 @MainActor
-private final class WindowProbe {
+final class WindowProbe {
     private(set) var result: Result<Int, any Error>?
     private(set) var diagnostics = WindowProbeDiagnostics()
 
@@ -406,6 +415,7 @@ extension NativeStreetApp {
                                    cameraOccluders: CameraOccluders = .empty,
                                    cameraContinuity: StreetCameraContinuityOptions? = nil,
                                    instancedMaterials: StreetInstancedMaterials? = nil,
+                                   frontageMaterial: StreetFrontageMaterial? = nil,
                                    directionalShadow: StreetDirectionalShadow? = nil,
                                    environment: StreetEnvironment? = nil,
                                    staticFrustumCulling: Bool = false,
@@ -416,7 +426,7 @@ extension NativeStreetApp {
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
                                    cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
-                                   directionalShadow: directionalShadow,
+                                   frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                                    environment: environment, staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)

@@ -17,6 +17,7 @@ do {
     var materialLab = false
     var mappedMaterialLab = false
     var instancedMaterials = false
+    var frontageLab = false
     var shadowLab = false
     var filteredShadows = false
     var environmentLab = false
@@ -36,6 +37,8 @@ do {
             mappedMaterialLab = true
         case "--instanced-materials" where !instancedMaterials:
             instancedMaterials = true
+        case "--frontage-lab" where !frontageLab:
+            frontageLab = true
         case "--shadow-lab" where !shadowLab:
             shadowLab = true
         case "--filtered-shadows" where !filteredShadows:
@@ -94,6 +97,22 @@ do {
         road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.9)!,
         structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.75)!,
         vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.65, roughness: 0.35)!) : nil
+    // Original bounded engineering tile; it is not production game art.
+    let frontage: StreetFrontageMaterial?
+    if frontageLab {
+        guard let color = SceneMesh.BaseColor(width: 2, height: 2,
+                                              rgba: [180, 140, 110, 255, 155, 120, 95, 255,
+                                                     165, 128, 100, 255, 190, 150, 120, 255]),
+              let data = SceneMesh.LinearTexture(width: 2, height: 2,
+                                                 rgba: [0, 180, 0, 255, 0, 220, 0, 255,
+                                                        0, 190, 0, 255, 0, 210, 0, 255]),
+              let factors = SceneMesh.MetallicRoughness(metallic: 1, roughness: 1),
+              let option = StreetFrontageMaterial(buildingIndex: 4, baseColor: color, metallicRoughnessMap: data,
+                                                   factors: factors, metersPerTile: 2) else { throw RenderError.resources }
+        frontage = option
+    } else {
+        frontage = nil
+    }
     let camera = continuity ? StreetCameraContinuityOptions(
         proxy: CameraVisibilityProxy(lower: [-0.275, 0, -0.17], upper: [0.275, 1.815, 0.17])!,
         anticipation: 6.5, speed: 6) : nil
@@ -123,18 +142,18 @@ do {
     if smoke {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
-                                                    cameraContinuity: camera, instancedMaterials: surfaces,
+                                                    cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                                                     directionalShadow: shadow, environment: environment,
                                                     staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
-                            cameraContinuity: camera, instancedMaterials: surfaces,
+                            cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                             directionalShadow: shadow, environment: environment,
                             staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))
