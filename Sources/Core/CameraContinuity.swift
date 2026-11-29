@@ -46,6 +46,7 @@ public struct CameraContinuity: Sendable {
     private let speed: Float
     private var previous: SIMD3<Float>?
     private var previousForward: SIMD3<Float>?
+    private var previousAnchor: SIMD3<Float>?
     private var seedRejected = false
     private let clearance: Float = 0.15
 
@@ -66,7 +67,7 @@ public struct CameraContinuity: Sendable {
     }
 
     /// Forget the previous eye at route resets or mode changes.
-    public mutating func reset() { previous = nil; previousForward = nil; seedRejected = false }
+    public mutating func reset() { previous = nil; previousForward = nil; previousAnchor = nil; seedRejected = false }
 
     /// Validate and retain an existing eye before opting in during a session. Call `reset` first.
     /// A rejected seed leaves the solver uninitialized; no unsafe eye is returned.
@@ -80,6 +81,7 @@ public struct CameraContinuity: Sendable {
         }
         previous = eye
         previousForward = simd_normalize(target - eye)
+        previousAnchor = anchor
         return .tracking(eye: eye)
     }
 
@@ -155,6 +157,7 @@ public struct CameraContinuity: Sendable {
         var trial = self
         let placement = trial.update(anchor: anchor, target: target, preferredEye: preferredEye,
                                      aspect: aspect, elapsed: elapsed)
+        var stationaryTracking: (target: SIMD3<Float>, forward: SIMD3<Float>)?
         switch placement {
         case .invalidInput, .noInitialView:
             return FramedOutcome(placement: placement, target: nil)
@@ -162,20 +165,66 @@ public struct CameraContinuity: Sendable {
             let framed = frame(eye: eye, anchor: anchor, target: target, aspect: aspect,
                                previousForward: oldForward, elapsed: elapsed)
             if framed.visible {
-                self = trial
-                previousForward = framed.forward
-                return FramedOutcome(placement: .tracking(eye: eye), target: framed.target)
+                if eye != oldEye {
+                    self = trial
+                    previousForward = framed.forward
+                    previousAnchor = anchor
+                    return FramedOutcome(placement: .tracking(eye: eye), target: framed.target)
+                }
+                stationaryTracking = (framed.target, framed.forward)
             }
         case .blocked:
             break
+        }
+        // When the player approaches a held eye, move it in the player's direction
+        // before the full proxy no longer fits. Every proposed move remains swept-clear
+        // and is independently checked with the bounded rendered aim.
+        if let priorAnchor = previousAnchor,
+           let nextEye = retreatingEye(eye: oldEye, anchor: anchor, priorAnchor: priorAnchor,
+                                       aspect: aspect, elapsed: elapsed) {
+            let moved = frame(eye: nextEye, anchor: anchor, target: target, aspect: aspect,
+                              previousForward: oldForward, elapsed: elapsed)
+            if moved.visible {
+                previous = nextEye
+                previousForward = moved.forward
+                previousAnchor = anchor
+                return FramedOutcome(placement: .tracking(eye: nextEye), target: moved.target)
+            }
+        }
+        if let stationaryTracking {
+            self = trial
+            previousForward = stationaryTracking.forward
+            previousAnchor = anchor
+            return FramedOutcome(placement: .tracking(eye: oldEye), target: stationaryTracking.target)
         }
         // Do not commit a proposed eye if its bounded aim cannot frame the proxy. The
         // previous collision-free eye is retained, and visibility is tested independently.
         let held = frame(eye: oldEye, anchor: anchor, target: target, aspect: aspect,
                          previousForward: oldForward, elapsed: elapsed)
         previousForward = held.forward
+        previousAnchor = anchor
         return FramedOutcome(placement: .blocked(heldEye: oldEye, proxySamplesVisible: held.visible),
                              target: held.target)
+    }
+
+    private func retreatingEye(eye: SIMD3<Float>, anchor: SIMD3<Float>, priorAnchor: SIMD3<Float>,
+                               aspect: Float, elapsed: Float) -> SIMD3<Float>? {
+        let travel = SIMD2<Float>(anchor.x - priorAnchor.x, anchor.z - priorAnchor.z)
+        let travelLength = simd_length(travel)
+        let towardEye = SIMD2<Float>(eye.x - anchor.x, eye.z - anchor.z)
+        guard travelLength.isFinite, travelLength > 0.00001, simd_dot(travel, towardEye) > 0 else { return nil }
+        let center = anchor + (proxy.lower + proxy.upper) * 0.5
+        // Enclosing-sphere fit is conservative for either the vertical or horizontal FOV.
+        // The extra 1.5 m gives the bounded eye movement time to respond before the fit is lost.
+        let halfAngle = min(Float.pi / 6, atan(tan(Float.pi / 6) * aspect))
+        let fittingDistance = simd_length(proxy.upper - proxy.lower) * 0.5 / sin(halfAngle)
+        let gap = simd_distance(eye, center)
+        guard gap < fittingDistance + 1.5 else { return nil }
+        let amount = speed * min(elapsed, 1 / 30)
+        guard amount > 0 else { return nil }
+        let direction = travel / travelLength
+        let next = eye + SIMD3<Float>(direction.x * amount, 0, direction.y * amount)
+        return next != eye && simd_distance(next, center) > gap && sweptClear(from: eye, to: next) ? next : nil
     }
 
     private func frame(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float,

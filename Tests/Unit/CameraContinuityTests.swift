@@ -319,3 +319,92 @@ extension CameraContinuityTests {
         XCTAssertGreaterThan(simd_distance(try XCTUnwrap(result.target), eye), 0.9)
     }
 }
+
+extension CameraContinuityTests {
+    func testApproachWithBarrierBehindEyeReportsUnframedInsteadOfCrossing() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.25, 0, -0.15], upper: [0.25, 1.8, 0.15]))
+        let wall = Bounds([-8, -5.2], [8, -4.9])
+        var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [wall], occluders: .empty,
+                                                   anticipation: 6, speed: 6))
+        let eye: SIMD3<Float> = [0, 1.5, -4.7]
+        XCTAssertEqual(solver.seed(eye: eye, anchor: [0, 0, 0], target: [0, 1.53, 6], aspect: 16/9), .tracking(eye: eye))
+        var previous = eye
+        var unframed = 0
+        for step in 0...175 {
+            let z = -Float(step) * 0.025
+            let result = solver.updateFramed(anchor: [0, 0, z], target: [0, 1.53, z - 6],
+                                             preferredEye: [0, 2.75, z + 4.7], aspect: 16/9, elapsed: 1/60)
+            let current: SIMD3<Float>
+            switch result.placement {
+            case let .tracking(eye): current = eye
+            case let .blocked(eye, visible):
+                current = eye
+                if !visible { unframed += 1 }
+            default: return XCTFail("Unexpected placement at \\(step): \\(result.placement)")
+            }
+            let target = try XCTUnwrap(result.target)
+            let forward = simd_normalize(target - current)
+            let side = simd_normalize(simd_cross(forward, SIMD3<Float>(0, 1, 0)))
+            let up = simd_cross(side, forward)
+            var inside = true
+            for x: Float in [-0.25, 0, 0.25] {
+                for y: Float in [0, 0.9, 1.8] {
+                    for dz: Float in [-0.15, 0, 0.15] {
+                        let ray = SIMD3<Float>(x, y, z + dz) - current
+                        let depth = simd_dot(forward, ray)
+                        let fits = depth >= 0.08 && depth <= 140
+                            && abs(simd_dot(up, ray)) <= depth * tan(Float.pi / 6)
+                            && abs(simd_dot(side, ray)) <= depth * tan(Float.pi / 6) * 16 / 9
+                        inside = inside && fits
+                        let from = SIMD2(current.x, current.z), to = SIMD2(x, z + dz)
+                        let distance = simd_distance(from, to)
+                        XCTAssertGreaterThanOrEqual(FollowCamera.clearDistance(from: from, toward: to, blockers: [wall]), distance)
+                    }
+                }
+            }
+            switch result.placement {
+            case .tracking, .blocked(_, true): XCTAssertTrue(inside, "step \(step)")
+            case .blocked(_, false): XCTAssertFalse(inside, "step \(step)")
+            default: break
+            }
+            XCTAssertFalse(wall.contains([current.x, current.z], margin: 0.15))
+            let start = SIMD2(previous.x, previous.z), end = SIMD2(current.x, current.z)
+            let distance = simd_distance(start, end)
+            XCTAssertLessThanOrEqual(simd_distance(previous, current), 0.10001)
+            if distance > 0 {
+                XCTAssertGreaterThanOrEqual(FollowCamera.clearDistance(from: start, toward: end, blockers: [wall]), distance)
+            }
+            previous = current
+        }
+        XCTAssertGreaterThan(unframed, 0, "A sealed retreat must not claim full framing")
+    }
+}
+
+extension CameraContinuityTests {
+    func testStationaryCandidateMakesRoomOnlyWhenPlayerApproaches() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.25, 0, -0.15], upper: [0.25, 1.8, 0.15]))
+        func make() throws -> CameraContinuity {
+            var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [], occluders: .empty, anticipation: 0, speed: 6))
+            XCTAssertEqual(solver.seed(eye: [0, 1.5, -4.7], anchor: [0, 0, -1.8], target: [0, 1.53, 4.2], aspect: 16/9),
+                           .tracking(eye: [0, 1.5, -4.7]))
+            return solver
+        }
+        var approaching = try make()
+        let toward = approaching.updateFramed(anchor: [0, 0, -1.825], target: [0, 1.53, 4.175],
+                                                preferredEye: [0, 1.5, -4.7], aspect: 16/9, elapsed: 1/60)
+        guard case let .tracking(moved) = toward.placement else { return XCTFail("Expected safe retreat") }
+        XCTAssertLessThan(moved.z, -4.7)
+        XCTAssertLessThanOrEqual(simd_distance(moved, [0, 1.5, -4.7]), 0.10001)
+        var departing = try make()
+        let away = departing.updateFramed(anchor: [0, 0, -1.775], target: [0, 1.53, 4.225],
+                                           preferredEye: [0, 1.5, -4.7], aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(away.placement, .tracking(eye: [0, 1.5, -4.7]))
+        approaching.reset()
+        XCTAssertEqual(approaching.seed(eye: [0, 1.5, -4.7], anchor: [0, 0, -1.8], target: [0, 1.53, 4.2], aspect: 16/9),
+                       .tracking(eye: [0, 1.5, -4.7]))
+        let reset = approaching.updateFramed(anchor: [0, 0, -1.775], target: [0, 1.53, 4.225],
+                                             preferredEye: [0, 1.5, -4.7], aspect: 16/9, elapsed: 1/60)
+        XCTAssertEqual(reset.placement, away.placement)
+        XCTAssertEqual(reset.target, away.target)
+    }
+}
