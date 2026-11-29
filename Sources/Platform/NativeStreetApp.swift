@@ -159,8 +159,10 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             if intervals != nil || probe != nil {
                 coordinator.inspectDrawable = { [weak probe, intervals] drawable in
                     if let intervals, let index = intervals.submit() {
+                        let width = drawable.texture.width
+                        let height = drawable.texture.height
                         drawable.addPresentedHandler { drawable in
-                            intervals.presented(drawable.presentedTime, at: index)
+                            intervals.presented(drawable.presentedTime, at: index, width: width, height: height)
                         }
                     }
                     probe?.observe(drawable)
@@ -199,6 +201,11 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         guard let intervalsURL, let capture = intervals?.finish() else { return }
         let locale = Locale(identifier: "en_US_POSIX")
         let text = capture.intervals.map { String(format: "%.17f\n", locale: locale, $0) }.joined()
+        print("Presentation capture context at finish:")
+        print(PresentationRateReport.describe(requested: view?.preferredFramesPerSecond ?? frameRate.rawValue,
+                                              screenMaximum: window?.screen?.maximumFramesPerSecond))
+        print("Presented drawable dimensions: \(capture.dimensionsDescription); "
+              + "\(capture.invalidDimensions) invalid dimension samples.")
         print("Presentation capture: \(capture.intervals.count) intervals; \(capture.submitted) submitted; "
               + "\(capture.missing) callbacks missing at finish; \(capture.invalid) invalid timestamps; "
               + "\(capture.invalidPairs) invalid pairs; \(capture.excluded) submissions beyond limit.")

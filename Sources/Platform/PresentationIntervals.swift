@@ -5,7 +5,12 @@ import Foundation
 final class PresentationIntervals: @unchecked Sendable {
     static let limit = 10_000
     private let lock = NSLock()
-    private var timestamps: [Double?] = []
+    private struct Sample {
+        let timestamp: Double
+        let width: Int
+        let height: Int
+    }
+    private var samples: [Sample?] = []
     private var excluded = 0
     private var finished = false
 
@@ -13,19 +18,31 @@ final class PresentationIntervals: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !finished else { return nil }
-        guard timestamps.count < Self.limit else {
+        guard samples.count < Self.limit else {
             excluded = excluded == Int.max ? Int.max : excluded + 1
             return nil
         }
-        timestamps.append(nil)
-        return timestamps.count - 1
+        samples.append(nil)
+        return samples.count - 1
     }
 
-    func presented(_ timestamp: Double, at index: Int) {
+    func presented(_ timestamp: Double, at index: Int, width: Int, height: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard !finished, timestamps.indices.contains(index), timestamps[index] == nil else { return }
-        timestamps[index] = timestamp
+        guard !finished, samples.indices.contains(index), samples[index] == nil else { return }
+        samples[index] = Sample(timestamp: timestamp, width: width, height: height)
+    }
+
+    struct Size: Equatable {
+        let width: Int
+        let height: Int
+    }
+
+    enum Dimensions: Equatable {
+        case unavailable
+        case fixed(Size)
+        case incomplete(Size)
+        case mixed(Size, Size, incomplete: Bool)
     }
 
     struct Capture {
@@ -35,6 +52,19 @@ final class PresentationIntervals: @unchecked Sendable {
         let invalid: Int
         let invalidPairs: Int
         let excluded: Int
+        let invalidDimensions: Int
+        let dimensions: Dimensions
+
+        var dimensionsDescription: String {
+            func label(_ size: Size) -> String { "\(size.width) × \(size.height)" }
+            switch dimensions {
+            case .unavailable: return "unavailable"
+            case let .fixed(size): return "fixed at \(label(size))"
+            case let .incomplete(size): return "incomplete; observed \(label(size))"
+            case let .mixed(first, other, incomplete):
+                return "mixed; observed \(label(first)) and \(label(other))" + (incomplete ? "; incomplete" : "")
+            }
+        }
     }
 
     func finish() -> Capture? {
@@ -42,13 +72,26 @@ final class PresentationIntervals: @unchecked Sendable {
         defer { lock.unlock() }
         guard !finished else { return nil }
         finished = true
-        let missing = timestamps.filter { $0 == nil }.count
-        let invalid = timestamps.compactMap { $0 }.filter { !$0.isFinite || $0 <= 0 }.count
+        let missing = samples.filter { $0 == nil }.count
+        let completed = samples.compactMap { $0 }
+        let invalid = completed.filter { !$0.timestamp.isFinite || $0.timestamp <= 0 }.count
+        var invalidDimensions = 0
+        var first: Size?
+        var other: Size?
+        for sample in completed where sample.timestamp.isFinite && sample.timestamp > 0 {
+            guard sample.width > 0, sample.height > 0 else {
+                invalidDimensions += 1
+                continue
+            }
+            let size = Size(width: sample.width, height: sample.height)
+            if first == nil { first = size }
+            else if size != first && other == nil { other = size }
+        }
         var intervals: [Double] = []
         var invalidPairs = 0
-        if timestamps.count > 1 {
-            for index in 1..<timestamps.count {
-                guard let previous = timestamps[index - 1], let current = timestamps[index],
+        if samples.count > 1 {
+            for index in 1..<samples.count {
+                guard let previous = samples[index - 1]?.timestamp, let current = samples[index]?.timestamp,
                       previous.isFinite, current.isFinite, previous > 0, current > 0 else { continue }
                 let milliseconds = (current - previous) * 1000
                 // A bounded textual representation also keeps the output under the analyzer's 1 MiB limit.
@@ -60,7 +103,14 @@ final class PresentationIntervals: @unchecked Sendable {
                 intervals.append(milliseconds)
             }
         }
-        return Capture(intervals: intervals, submitted: timestamps.count, missing: missing,
-                       invalid: invalid, invalidPairs: invalidPairs, excluded: excluded)
+        let incomplete = missing > 0 || invalid > 0 || invalidPairs > 0 || excluded > 0
+            || invalidDimensions > 0 || intervals.isEmpty
+        let dimensions: Dimensions
+        if let first, let other { dimensions = .mixed(first, other, incomplete: incomplete) }
+        else if let first { dimensions = incomplete ? .incomplete(first) : .fixed(first) }
+        else { dimensions = .unavailable }
+        return Capture(intervals: intervals, submitted: samples.count, missing: missing,
+                       invalid: invalid, invalidPairs: invalidPairs, excluded: excluded,
+                       invalidDimensions: invalidDimensions, dimensions: dimensions)
     }
 }
