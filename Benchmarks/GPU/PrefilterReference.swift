@@ -3,7 +3,7 @@ import Foundation
 import Metal
 import simd
 
-private enum PrefilterError: Error, CustomStringConvertible {
+enum PrefilterError: Error, CustomStringConvertible {
     case failed(String)
     var description: String {
         switch self {
@@ -14,9 +14,9 @@ private enum PrefilterError: Error, CustomStringConvertible {
 private let filteredWidth = 64
 private let filteredHeight = 32
 private let roughnessLevels: [Double] = [0.05, 0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.0]
-private let filteredBytes = filteredWidth * filteredHeight * roughnessLevels.count * 8
+let filteredBytes = filteredWidth * filteredHeight * roughnessLevels.count * 8
 private let lookupSize = 64
-private let lookupBytes = lookupSize * lookupSize * 4
+let lookupBytes = lookupSize * lookupSize * 4
 private let integrationSamples = 1024
 private let profileSize = 1025
 
@@ -47,7 +47,7 @@ private func pow64(_ v: Double) -> Double {
 // Convolve its polar profile once per roughness and reuse it when rasterizing
 // each fixed equirectangular atlas. This is a fixture-only precomputation, not
 // an asset prefilter or a general probe baker.
-private func makeProfiles() -> [[Double]] {
+func makeProfiles() -> [[Double]] {
     roughnessLevels.map { roughness in
         let samples = sampleHalfVectors(roughness: roughness, count: integrationSamples)
         let rays = samples.compactMap { h -> (Double, Double, Double)? in
@@ -64,7 +64,7 @@ private func makeProfiles() -> [[Double]] {
         }
     }
 }
-private func makeFilteredProbe(device: any MTLDevice, fixture: ProbeFixture, profiles: [[Double]])
+func makeFilteredProbe(device: any MTLDevice, fixture: ProbeFixture, profiles: [[Double]])
     throws -> any MTLTexture
 {
     guard profiles.count == roughnessLevels.count, profiles.allSatisfy({ $0.count == profileSize })
@@ -145,7 +145,7 @@ private func integrateBRDF(nv: Double, roughness: Double, samples: [PrefilterSam
     }
     return SIMD2(a, b) / Double(samples.count)
 }
-private func makeBRDFLookup(device: any MTLDevice) throws -> any MTLTexture {
+func makeBRDFLookup(device: any MTLDevice) throws -> any MTLTexture {
     let desc = MTLTextureDescriptor.texture2DDescriptor(
         pixelFormat: .rg16Float, width: lookupSize, height: lookupSize, mipmapped: false)
     desc.storageMode = .shared
@@ -175,12 +175,16 @@ private func makeBRDFLookup(device: any MTLDevice) throws -> any MTLTexture {
     return texture
 }
 
-private struct HeldView {
+struct HeldView {
     let name: String, nv: Double, sign: Double
-    var vector: SIMD3<Double> { [sign * sqrt(max(0, 1 - nv * nv)), 0, nv] }
+    var azimuth: Double = 0
+    var vector: SIMD3<Double> {
+        let tangent = sign * sqrt(max(0, 1 - nv * nv))
+        return [tangent * cos(azimuth), tangent * sin(azimuth), nv]
+    }
 }
 // The two 60-degree views face opposite azimuths; 0.2 is about 78.5 degrees.
-private let heldViews = [
+let heldViews = [
     HeldView(name: "normal", nv: 1, sign: 1), HeldView(name: "oblique-left", nv: 0.5, sign: -1),
     HeldView(name: "oblique-right", nv: 0.5, sign: 1), HeldView(name: "grazing", nv: 0.2, sign: -1),
 ]
@@ -195,7 +199,7 @@ private func radical5(_ n: Int) -> Double {
     }
     return result
 }
-private func viewOracle(
+func viewOracle(
     _ fixture: ProbeFixture, _ material: ProbeMaterial, _ view: HeldView, count: Int
 ) -> SIMD3<Double> {
     let v = view.vector
@@ -261,15 +265,20 @@ private func continuousSplit(
 
 private struct PrefilterUniform {
     let base: SIMD4<Float>, diffuse: SIMD4<Float>, view: SIMD4<Float>
+    let metallic: SIMD4<Float>, roughness: SIMD4<Float>
 }
-private struct PrefilterFrame {
+struct PrefilterFrame {
     let data: Data, gpuMS: Double, cpuMS: Double, waitMS: Double
 }
-private final class PrefilterHarness {
+final class PrefilterHarness {
     let queue: any MTLCommandQueue, reference: any MTLRenderPipelineState,
         filtered: any MTLRenderPipelineState
+    let directional: (any MTLRenderPipelineState)?
     let output: any MTLTexture, readback: (any MTLBuffer)?, width: Int, height: Int
-    init(device: any MTLDevice, width: Int, height: Int, readback: Bool) throws {
+    init(
+        device: any MTLDevice, width: Int, height: Int, readback: Bool,
+        includeDirectional: Bool = false
+    ) throws {
         guard
             (width == 384 && height == 128) || (width == 1280 && height == 720)
                 || (width == 3840 && height == 2160),
@@ -291,14 +300,17 @@ private final class PrefilterHarness {
             #include <metal_stdlib>
             using namespace metal;
 
-            struct SplitUniform { float4 base; float4 diffuse; float4 view; };
+            struct SplitUniform { float4 base; float4 diffuse; float4 view; float4 metallic; float4 roughness; };
             struct SplitOut { float4 position [[position]]; float2 uv; };
             vertex SplitOut split_vertex(uint vid [[vertex_id]]) {
                 const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
                 SplitOut o;o.position=float4(p[vid],0,1);o.uv=p[vid]*0.5+0.5;return o;
             }
-            static float2 split_factors(float x) {
-                return x<(1.0f/3.0f) ? float2(0,0.1f) : (x<(2.0f/3.0f) ? float2(1,0.1f) : float2(1,0.8f));
+            static uint split_panel(float x) {
+                return x < 1.0f / 3.0f ? 0 : (x < 2.0f / 3.0f ? 1 : 2);
+            }
+            static float2 split_factors(uint panel, constant SplitUniform &u) {
+                return float2(u.metallic[panel], u.roughness[panel]);
             }
             static float2 split_uv(float3 direction) {
                 return float2(precise::atan2(direction.z,direction.x)*0.15915494309189535f+0.5f,
@@ -313,7 +325,7 @@ private final class PrefilterHarness {
                 return irradiance*(1.0f-fv)*base*(1.0f-metallic);
             }
             fragment float4 split_reference(SplitOut in [[stage_in]],constant SplitUniform& u [[buffer(0)]],texture2d<float> map [[texture(0)]]) {
-                float2 factors=split_factors(in.uv.x);float metallic=factors.x,roughness=factors.y;
+                float2 factors=split_factors(split_panel(in.uv.x), u);float metallic=factors.x,roughness=factors.y;
                 float3 f0=mix(float3(0.04f),u.base.rgb,metallic),v=u.view.xyz,sum=float3(0);
                 float nv=v.z,alpha=roughness*roughness,a2=alpha*alpha;
                 for (uint i=0;i<64;++i) {
@@ -345,7 +357,7 @@ private final class PrefilterHarness {
             fragment float4 split_approximation(SplitOut in [[stage_in]],constant SplitUniform& u [[buffer(0)]],
                                                 texture2d<float> atlas [[texture(0)]],texture2d<float> lut [[texture(1)]]) {
                 constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::linear);
-                float2 factors=split_factors(in.uv.x);float metallic=factors.x,roughness=factors.y,nv=u.view.z;
+                float2 factors=split_factors(split_panel(in.uv.x), u);float metallic=factors.x,roughness=factors.y,nv=u.view.z;
                 float3 f0=mix(float3(0.04f),u.base.rgb,metallic);
                 // Canonicalize zero components before longitude sampling. The
                 // normal-incidence control uses an exact cardinal direction.
@@ -357,7 +369,9 @@ private final class PrefilterHarness {
                 return float4(spec+split_diffuse(u.base.rgb,metallic,f0,nv,u.diffuse.rgb),1);
             }
             """
-        let lib = try device.makeLibrary(source: source, options: nil)
+        let lib = try device.makeLibrary(
+            source: source + (includeDirectional ? "\n" + DirectionalProbeSampling.shader : ""),
+            options: nil)
         func pipeline(_ fragment: String) throws -> any MTLRenderPipelineState {
             let p = MTLRenderPipelineDescriptor()
             p.vertexFunction = lib.makeFunction(name: "split_vertex")
@@ -370,6 +384,7 @@ private final class PrefilterHarness {
         }
         reference = try pipeline("split_reference")
         filtered = try pipeline("split_approximation")
+        directional = includeDirectional ? try pipeline("directional_sampling") : nil
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         desc.usage = .renderTarget
@@ -389,8 +404,12 @@ private final class PrefilterHarness {
     func draw(
         source: any MTLTexture, filteredProbe: any MTLTexture, lut: any MTLTexture,
         diffuse: SIMD3<Double>,
-        view: HeldView, useFiltered: Bool
+        view: HeldView, useFiltered: Bool, materials: [ProbeMaterial] = probeMaterials,
+        sampling: DirectionalProbeSampling? = nil
     ) throws -> PrefilterFrame {
+        guard materials.count == 3 else {
+            throw PrefilterError.failed("expected three material swatches")
+        }
         let start = ProcessInfo.processInfo.systemUptime
         guard let command = queue.makeCommandBuffer() else {
             throw PrefilterError.failed("command")
@@ -402,15 +421,38 @@ private final class PrefilterHarness {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
             throw PrefilterError.failed("encoder")
         }
-        encoder.setRenderPipelineState(useFiltered ? filtered : reference)
+        if sampling != nil {
+            guard let directional else {
+                throw PrefilterError.failed("directional benchmark is disabled")
+            }
+            encoder.setRenderPipelineState(directional)
+        } else {
+            encoder.setRenderPipelineState(useFiltered ? filtered : reference)
+        }
         let v = view.vector
         var uniform = PrefilterUniform(
             base: SIMD4(0.8, 0.5, 0.2, 0),
             diffuse: SIMD4(Float(diffuse.x), Float(diffuse.y), Float(diffuse.z), 0),
-            view: SIMD4(Float(v.x), Float(v.y), Float(v.z), 0))
+            view: SIMD4(Float(v.x), Float(v.y), Float(v.z), 0),
+            metallic: [
+                Float(materials[0].metallic), Float(materials[1].metallic),
+                Float(materials[2].metallic), 0,
+            ],
+            roughness: [
+                Float(materials[0].roughness), Float(materials[1].roughness),
+                Float(materials[2].roughness), 0,
+            ])
         encoder.setFragmentBytes(&uniform, length: MemoryLayout<PrefilterUniform>.stride, index: 0)
-        encoder.setFragmentTexture(useFiltered ? filteredProbe : source, index: 0)
-        if useFiltered { encoder.setFragmentTexture(lut, index: 1) }
+        if let sampling {
+            var light = sampling.uniform
+            encoder.setFragmentBytes(
+                &light, length: MemoryLayout<DirectionalProbeSampling.LightUniform>.stride, index: 1
+            )
+            encoder.setFragmentBuffer(sampling.directions, offset: 0, index: 2)
+        } else {
+            encoder.setFragmentTexture(useFiltered ? filteredProbe : source, index: 0)
+        }
+        if useFiltered || sampling != nil { encoder.setFragmentTexture(lut, index: 1) }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         let encoded = ProcessInfo.processInfo.systemUptime
@@ -438,7 +480,7 @@ private final class PrefilterHarness {
     }
 }
 
-private func within(
+func within(
     _ value: SIMD3<Double>, _ reference: SIMD3<Double>, absolute: Double, relative: Double
 ) -> Bool {
     (0..<3).allSatisfy { channel in

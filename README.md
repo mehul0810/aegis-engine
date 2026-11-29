@@ -19,6 +19,7 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-benchmark --environment-check
     swift run -c release aegis-benchmark --ibl-probe-check
     swift run -c release aegis-benchmark --ibl-prefilter-report
+    swift run -c release aegis-benchmark --ibl-directional-report
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
 
@@ -37,6 +38,8 @@ To retain matched synthetic images, create an empty directory and pass `--shadow
 `aegis-benchmark --ibl-probe-check` separately compares a synthetic directional HDR image against the analytic environment and a numerical reference on three offscreen material swatches. Add `--evidence-dir EXISTING_DIR` to retain bounded tone-mapped PPMs without overwriting. This expensive fixed-normal experiment does not enable an image probe in the renderer; see [the probe decision](Documentation/adr/0017-hdr-probe-offscreen-reference.md).
 
 `aegis-benchmark --ibl-prefilter-report` compares a prefiltered environment and BRDF lookup with the 64-sample GPU reference and a higher-sample CPU integral at several viewing angles. Add `--evidence-dir EXISTING_DIR` to capture matched images and the full JSON report. The report includes the failed directional quality cases and the measured GPU cost. [Prefilter evaluation](Documentation/adr/0018-prefiltered-probe-evaluation.md).
+
+`aegis-benchmark --ibl-directional-report` compares a direction-aware HDR estimator with the two preceding probe methods at grazing and off-lobe angles. Use `--evidence-dir EXISTING_DIR` for the linear RGB errors and matched GPU timings. [Directional probe decision](Documentation/adr/0019-directional-probe-sampling.md).
 
 `swift run -c release aegis-demo --frustum-culling` opts the bounded static street batch into a conservative CPU visibility reference. Consumers can pass `staticFrustumCulling: true` to `StreetRenderer` or the native host; callers using the renderer directly can read its `visibilityStatistics` after a successful encode. Shadow casters, actors and decorative meshes are not camera-culled. `aegis-benchmark --visibility-check` checks matched synthetic Metal frames and timing; adding `--evidence-dir EXISTING_DIR` retains fixed-size PPM captures without overwriting them. The CPU scan and extra draws can be slower, especially when most instances are visible. This is not GPU or occlusion culling; see [the visibility decision](Documentation/adr/0008-cpu-frustum-visibility-reference.md).
 
