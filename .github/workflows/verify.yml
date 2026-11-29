@@ -13,5 +13,6 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
+      - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: swift test
       - run: swift build -c release
