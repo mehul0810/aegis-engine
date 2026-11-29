@@ -741,6 +741,21 @@ public final class StreetRenderer {
         return (result, frontageIndices)
     }
 
+    // Shared only with the bounded offscreen reference for this fixed lab car.
+    // Slot ordering is not a general dynamic-entity identity contract.
+    package static func rigidFixtureVertices() -> [StreetRigidFixtureVertex] {
+        box().map { StreetRigidFixtureVertex(point:$0.point,normal:$0.normal,texcoord:$0.texcoord) }
+    }
+    package static func rigidFixtureCarParts(_ s: SceneSnapshot) -> [StreetRigidFixturePart]? {
+        guard s.car.position.x.isFinite,s.car.position.y.isFinite,s.car.heading.isFinite,
+              abs(s.car.position.x)<=1024,abs(s.car.position.y)<=1024,abs(s.car.heading)<=10_000 else { return nil }
+        let parts=actors(s)
+        guard parts.count == StreetRigidFixture.partCount + (s.driving ? 0 : 4) else { return nil }
+        return parts.prefix(StreetRigidFixture.partCount).map {
+            StreetRigidFixturePart(originHeading:$0.originHeading,scaleMaterial:$0.scaleMaterial,color:$0.color)
+        }
+    }
+
     private static func actors(_ s: SceneSnapshot) -> [Instance] {
         var a: [Instance] = []
         func add(_ local: SIMD3<Float>, _ size: SIMD3<Float>, _ c: SIMD3<Float>, _ material: Float = 0) {
