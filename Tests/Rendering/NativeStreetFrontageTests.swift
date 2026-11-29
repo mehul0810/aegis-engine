@@ -95,6 +95,21 @@ final class NativeStreetFrontageTests: XCTestCase {
                 count + (defaultPixels[i..<(i + 4)] == mappedPixels[i..<(i + 4)] ? 0 : 1)
             }
             XCTAssertGreaterThan(changed, 1000, "The selected frontage must affect real offscreen pixels")
+            let probePixels = (0..<512).map { index in
+                index / 32 < 8 ? SIMD3<Float>(3.0, 1.2, 0.4) : SIMD3<Float>(0.08, 0.12, 0.22)
+            }
+            let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 32, height: 16, linearRGB: probePixels))
+            let hostProbe = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                            decoration: nil, pointLight: nil,
+                                            frontageMaterial: option, diffuseProbe: probe).makeRenderer(device: device)
+            let directProbe = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet,
+                                                 frontageMaterial: option, diffuseProbe: probe)
+            let probeOutput = try render(hostProbe, scene: scene)
+            XCTAssertEqual(probeOutput, try render(directProbe, scene: scene))
+            let probeChanged = stride(from: 0, to: probeOutput.count, by: 4).reduce(0) { count, i in
+                count + (mappedPixels[i..<(i + 4)] == probeOutput[i..<(i + 4)] ? 0 : 1)
+            }
+            XCTAssertGreaterThan(probeChanged, 1000, "Image diffuse lighting must reach the selected mapped frontage")
             // Match the bundled lab's initial camera and the CLI's synthetic tile.
             let labOption = StreetFrontageMaterial(buildingIndex: 4,
                 baseColor: SceneMesh.BaseColor(width: 2, height: 2,
@@ -137,6 +152,65 @@ final class NativeStreetFrontageTests: XCTestCase {
             }
             XCTAssertGreaterThan(roomChanged, 100, "The native host must render the selected room frontage")
             print("Native host mapped frontage integration: \(changed) solid, \(labChanged) lab and \(roomChanged) room pixels changed; direct controls match.")
+        }
+    }
+
+    func testNativeHostRendersDiffuseProbeMaterial() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
+                width: 32, height: 16, linearRGB: [SIMD3<Float>](repeating: [1.5, 1.5, 1.5], count: 512)))
+            let vertices = [SceneMesh.Vertex(position: [-4, -1, 9], normal: [0, 0, 1]),
+                            SceneMesh.Vertex(position: [4, -1, 9], normal: [0, 0, 1]),
+                            SceneMesh.Vertex(position: [4, 6, 9], normal: [0, 0, 1]),
+                            SceneMesh.Vertex(position: [-4, 6, 9], normal: [0, 0, 1])]
+            let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8))
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                                               linearColor: [0.7, 0.7, 0.7], metallicRoughness: factors))
+            let host = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                       decoration: mesh, pointLight: nil, diffuseProbe: probe)
+                .makeRenderer(device: device)
+            let direct = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet,
+                                            decoration: mesh, diffuseProbe: probe)
+            let baseline = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                              layout: .testStreet, decoration: mesh)
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            func render(_ renderer: StreetRenderer) throws -> Data {
+                let size = 256, rowBytes = size * 4
+                let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm_srgb, width: size, height: size, mipmapped: false)
+                colorDescriptor.usage = .renderTarget; colorDescriptor.storageMode = .private
+                let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: StreetRenderer.depthFormat, width: size, height: size, mipmapped: false)
+                depthDescriptor.usage = .renderTarget; depthDescriptor.storageMode = .private
+                let color = try XCTUnwrap(device.makeTexture(descriptor: colorDescriptor))
+                let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
+                let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * size, options: .storageModeShared))
+                let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                let pass = MTLRenderPassDescriptor()
+                pass.colorAttachments[0].texture = color
+                pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
+                pass.colorAttachments[0].clearColor = StreetRenderer.sky
+                pass.depthAttachment.texture = depth
+                pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
+                pass.depthAttachment.clearDepth = 1
+                XCTAssertTrue(renderer.encode(scene: scene, aspect: 1, pass: pass, command: command))
+                let copy = try XCTUnwrap(command.makeBlitCommandEncoder())
+                copy.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
+                          sourceSize: .init(width: size, height: size, depth: 1), to: readback,
+                          destinationOffset: 0, destinationBytesPerRow: rowBytes,
+                          destinationBytesPerImage: rowBytes * size)
+                copy.endEncoding(); command.commit(); command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return Data(bytes: readback.contents(), count: rowBytes * size)
+            }
+            let hostPixels = try render(host)
+            XCTAssertEqual(hostPixels, try render(direct))
+            let baselinePixels = try render(baseline)
+            let changed = stride(from: 0, to: hostPixels.count, by: 4).reduce(0) { count, index in
+                count + (hostPixels[index..<(index + 4)] == baselinePixels[index..<(index + 4)] ? 0 : 1)
+            }
+            XCTAssertGreaterThan(changed, 100, "The native host must forward the diffuse probe to its renderer")
         }
     }
 }

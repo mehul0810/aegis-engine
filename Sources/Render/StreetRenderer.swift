@@ -106,6 +106,7 @@ public final class StreetRenderer {
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
+    private let diffuseProbe: StreetDiffuseEnvironmentProbe?
     private struct FrontageResources {
         let selection: StreetFrontageSelection
         let pipeline: any MTLRenderPipelineState
@@ -135,6 +136,7 @@ public final class StreetRenderer {
                 frontageMaterial: StreetFrontageMaterial? = nil,
                 directionalShadow: StreetDirectionalShadow? = nil,
                 environment: StreetEnvironment? = nil,
+                diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                 staticFrustumCulling: Bool = false,
                 enableMotionDiagnostics: Bool = false,
                 normalDistributionFiltering: Bool = false) throws {
@@ -149,6 +151,12 @@ public final class StreetRenderer {
             normalDistribution = distribution.directions.count > 1 ? distribution : nil
         } else {
             normalDistribution = nil
+        }
+        if diffuseProbe != nil {
+            guard environment == nil, !normalDistributionFiltering,
+                  instancedMaterials?.palette != nil || meshData?.metallicRoughness != nil || frontageMaterial != nil else {
+                throw RenderError.badCommand("Diffuse image probes require a PBR mesh, selected frontage, or instanced palette and cannot be combined with analytic environment or normal-distribution filtering")
+            }
         }
         if let frontageMaterial, !frontageMaterial.supports(layout) {
             throw RenderError.badCommand("Frontage must select an exterior in a bounded layout")
@@ -173,6 +181,7 @@ public final class StreetRenderer {
         self.environment = environment.map {
             EnvironmentUniform(upper: SIMD4($0.upperRadiance, 0), lower: SIMD4($0.lowerRadiance, 0))
         }
+        self.diffuseProbe = diffuseProbe
         queue = q
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
@@ -184,8 +193,13 @@ public final class StreetRenderer {
         let isHDR = color == ToneMapPass.sceneFormat
         let fragmentName: String
         if instancedPalette != nil {
-            let base = directionalShadow == nil ? "street_fragment_instanced_material" : "street_fragment_instanced_shadow"
-            fragmentName = base + (environment == nil ? "" : "_environment") + (isHDR ? "_hdr" : "")
+            if diffuseProbe != nil {
+                let base = directionalShadow == nil ? "street_fragment_instanced_probe" : "street_fragment_instanced_shadow_probe"
+                fragmentName = base + (isHDR ? "_hdr" : "")
+            } else {
+                let base = directionalShadow == nil ? "street_fragment_instanced_material" : "street_fragment_instanced_shadow"
+                fragmentName = base + (environment == nil ? "" : "_environment") + (isHDR ? "_hdr" : "")
+            }
         } else if directionalShadow != nil {
             fragmentName = isHDR ? "street_fragment_shadow_hdr" : "street_fragment_shadow"
         } else {
@@ -244,7 +258,8 @@ public final class StreetRenderer {
             let dataTexture = try Self.upload(device: device, mapped: true, width: tile.width, height: tile.height,
                                                rgba: option.cropped(option.metallicRoughnessMap.rgba), format: .rgba8Unorm)
             let name = "street_fragment_frontage" + (directionalShadow == nil ? "" : "_shadow")
-                + (environment == nil ? "" : "_environment") + (isHDR ? "_hdr" : "")
+                + (diffuseProbe != nil ? "_probe" : (environment == nil ? "" : "_environment"))
+                + (isHDR ? "_hdr" : "")
             guard let fragment = library.makeFunction(name: name) else { throw RenderError.resources }
             d.label = "Street / selected mapped frontage"
             d.fragmentFunction = fragment
@@ -311,8 +326,13 @@ public final class StreetRenderer {
                     (factors == nil ? "street_fragment_textured" :
                         (texture == nil ? "street_fragment_material" : "street_fragment_material_textured"))
                 let shadowed = directionalShadow == nil ? unshadowed : unshadowed + "_shadow"
+                let probeBase = mapped ? "street_fragment_material_mapped_probe" :
+                    (factors == nil ? "street_fragment_textured_probe" :
+                        (texture == nil ? "street_fragment_material_probe" : "street_fragment_material_textured_probe"))
+                let probeFunction = probeBase + (directionalShadow == nil ? "" : "_shadow") + (isHDR ? "_hdr" : "")
                 let function = normalDistribution != nil ? "street_fragment_material_normal_distribution" :
-                    (environment != nil && factors != nil ? shadowed + "_environment" : shadowed)
+                    (diffuseProbe != nil && factors != nil ? probeFunction :
+                        (environment != nil && factors != nil ? shadowed + "_environment" : shadowed))
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
                 guard let fragment = library.makeFunction(name: function),
                       let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
@@ -516,6 +536,9 @@ public final class StreetRenderer {
         view.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
         if var environment {
             view.setFragmentBytes(&environment, length: MemoryLayout<EnvironmentUniform>.stride, index: 3)
+        }
+        diffuseProbe?.shaderCoefficients.withUnsafeBytes {
+            if let bytes = $0.baseAddress { view.setFragmentBytes(bytes, length: $0.count, index: 6) }
         }
         if let shadow {
             var uniform = shadow.uniform

@@ -170,6 +170,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let frontageMaterial: StreetFrontageMaterial?
     private let directionalShadow: StreetDirectionalShadow?
     private let environment: StreetEnvironment?
+    private let diffuseProbe: StreetDiffuseEnvironmentProbe?
     private let staticFrustumCulling: Bool
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
@@ -181,6 +182,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
          frontageMaterial: StreetFrontageMaterial? = nil,
          directionalShadow: StreetDirectionalShadow? = nil,
          environment: StreetEnvironment? = nil,
+         diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
          staticFrustumCulling: Bool = false,
          cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
@@ -191,6 +193,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.frontageMaterial = frontageMaterial
         self.directionalShadow = directionalShadow
         self.environment = environment
+        self.diffuseProbe = diffuseProbe
         self.staticFrustumCulling = staticFrustumCulling
         self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
@@ -208,7 +211,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            pointLight: pointLight, cameraOccluders: cameraOccluders,
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
-                           environment: environment, staticFrustumCulling: staticFrustumCulling)
+                           environment: environment, diffuseProbe: diffuseProbe,
+                           staticFrustumCulling: staticFrustumCulling)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -349,6 +353,7 @@ public enum NativeStreetApp {
                            frontageMaterial: StreetFrontageMaterial? = nil,
                            directionalShadow: StreetDirectionalShadow? = nil,
                            environment: StreetEnvironment? = nil,
+                           diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                            staticFrustumCulling: Bool = false,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
@@ -356,7 +361,8 @@ public enum NativeStreetApp {
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
                                    instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
-                                   directionalShadow: directionalShadow, environment: environment, staticFrustumCulling: staticFrustumCulling,
+                                   directionalShadow: directionalShadow, environment: environment,
+                                   diffuseProbe: diffuseProbe, staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -418,6 +424,7 @@ extension NativeStreetApp {
                                    frontageMaterial: StreetFrontageMaterial? = nil,
                                    directionalShadow: StreetDirectionalShadow? = nil,
                                    environment: StreetEnvironment? = nil,
+                                   diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                                    staticFrustumCulling: Bool = false,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
@@ -427,7 +434,8 @@ extension NativeStreetApp {
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
                                    cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                                    frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
-                                   environment: environment, staticFrustumCulling: staticFrustumCulling,
+                                   environment: environment, diffuseProbe: diffuseProbe,
+                                   staticFrustumCulling: staticFrustumCulling,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate

@@ -1,0 +1,104 @@
+import simd
+
+/// A bounded equirectangular environment reduced to diffuse irradiance SH.
+/// This stores no source image and supplies no specular reflection.
+public struct StreetDiffuseEnvironmentProbe: Equatable, Sendable {
+    public static let minimumWidth = 8
+    public static let minimumHeight = 4
+    public static let maximumWidth = 512
+    public static let maximumHeight = 256
+    public static let maximumRadiance: Float = 32
+    public static let logicalUniformBytes = 9 * MemoryLayout<SIMD4<Float>>.stride
+
+    /// Real SH basis coefficients contain normalized diffuse irradiance in linear RGB.
+    /// The fixed environment convention is +Y up, +X longitude zero, and +Z positive longitude.
+    let shaderCoefficients: [SIMD4<Float>]
+
+    /// Builds an L2 cosine-convolved probe from row-major, linear RGB lat-long texels.
+    /// Rows run from the north pole to the south pole. Pixel storage is bounded before integration.
+    public init?(width: Int, height: Int, linearRGB: [SIMD3<Float>]) {
+        guard (Self.minimumWidth...Self.maximumWidth).contains(width),
+              (Self.minimumHeight...Self.maximumHeight).contains(height),
+              linearRGB.count == width * height,
+              linearRGB.allSatisfy({ Self.valid($0) }) else { return nil }
+
+        let first = linearRGB[0]
+        if linearRGB.allSatisfy({ $0 == first }) {
+            shaderCoefficients = [SIMD4<Float>(first * Float.pi.squareRoot() * 2, 0),
+                                  .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero]
+            return
+        }
+
+        let longitudeStep = 2 * Double.pi / Double(width)
+        var radianceCoefficients = [SIMD3<Double>](repeating: .zero, count: 9)
+        for y in 0..<height {
+            let theta0 = Double.pi * Double(y) / Double(height)
+            let theta1 = Double.pi * Double(y + 1) / Double(height)
+            let theta = (theta0 + theta1) * 0.5
+            let sinTheta = sin(theta)
+            let ringSolidAngle = longitudeStep * (cos(theta0) - cos(theta1))
+            for x in 0..<width {
+                let longitude = 2 * Double.pi * (Double(x) + 0.5) / Double(width) - Double.pi
+                let direction = SIMD3<Double>(sinTheta * cos(longitude), cos(theta), sinTheta * sin(longitude))
+                let basis = Self.basis(direction)
+                let pixel = linearRGB[y * width + x]
+                let radiance = SIMD3<Double>(Double(pixel.x), Double(pixel.y), Double(pixel.z))
+                radianceCoefficients[0] += radiance * (basis.0 * ringSolidAngle)
+                radianceCoefficients[1] += radiance * (basis.1 * ringSolidAngle)
+                radianceCoefficients[2] += radiance * (basis.2 * ringSolidAngle)
+                radianceCoefficients[3] += radiance * (basis.3 * ringSolidAngle)
+                radianceCoefficients[4] += radiance * (basis.4 * ringSolidAngle)
+                radianceCoefficients[5] += radiance * (basis.5 * ringSolidAngle)
+                radianceCoefficients[6] += radiance * (basis.6 * ringSolidAngle)
+                radianceCoefficients[7] += radiance * (basis.7 * ringSolidAngle)
+                radianceCoefficients[8] += radiance * (basis.8 * ringSolidAngle)
+            }
+        }
+
+        let cosineKernel: [Double] = [1, 2.0 / 3, 2.0 / 3, 2.0 / 3,
+                                      1.0 / 4, 1.0 / 4, 1.0 / 4, 1.0 / 4, 1.0 / 4]
+        shaderCoefficients = radianceCoefficients.indices.map { index in
+            let c = radianceCoefficients[index] * cosineKernel[index]
+            return SIMD4<Float>(SIMD3<Float>(Float(c.x), Float(c.y), Float(c.z)), 0)
+        }
+    }
+
+    /// Evaluates the normalized diffuse response, E/π, for a world-space surface normal.
+    /// High-frequency negative lobes from the finite SH projection are clamped to black.
+    public func diffuseRadiance(normal: SIMD3<Float>) -> SIMD3<Float>? {
+        guard normal.x.isFinite, normal.y.isFinite, normal.z.isFinite else { return nil }
+        let lengthSquared = simd_length_squared(normal)
+        guard lengthSquared.isFinite, lengthSquared > 1e-8 else { return nil }
+        let unitFloat = normal / sqrt(lengthSquared)
+        let unit = SIMD3<Double>(Double(unitFloat.x), Double(unitFloat.y), Double(unitFloat.z))
+        let b = Self.basis(unit)
+        let weights: [Double] = [b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8]
+        var result = SIMD3<Float>.zero
+        for index in shaderCoefficients.indices {
+            result += SIMD3(shaderCoefficients[index].x, shaderCoefficients[index].y,
+                            shaderCoefficients[index].z) * Float(weights[index])
+        }
+        return simd_max(result, .zero)
+    }
+
+    private static func valid(_ color: SIMD3<Float>) -> Bool {
+        color.x.isFinite && color.y.isFinite && color.z.isFinite
+            && (0...maximumRadiance).contains(color.x)
+            && (0...maximumRadiance).contains(color.y)
+            && (0...maximumRadiance).contains(color.z)
+    }
+
+    private static func basis(_ d: SIMD3<Double>)
+        -> (Double, Double, Double, Double, Double, Double, Double, Double, Double) {
+        let x = d.x, y = d.y, z = d.z
+        return (0.28209479177387814,
+                0.4886025119029199 * y,
+                0.4886025119029199 * z,
+                0.4886025119029199 * x,
+                1.0925484305920792 * x * y,
+                1.0925484305920792 * y * z,
+                0.31539156525252005 * (3 * z * z - 1),
+                1.0925484305920792 * x * z,
+                0.5462742152960396 * (x * x - y * y))
+    }
+}

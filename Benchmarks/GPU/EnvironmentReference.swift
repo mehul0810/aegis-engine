@@ -70,12 +70,14 @@ func runEnvironmentReference() throws {
         return result
     }
     enum Output { case sdr, hdr, resolved }
-    func capture(_ mesh: SceneMesh?, environment: StreetEnvironment?, shadow: StreetDirectionalShadow? = nil,
+    func capture(_ mesh: SceneMesh?, environment: StreetEnvironment?, diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+                 shadow: StreetDirectionalShadow? = nil,
                  palette: StreetInstancedMaterials? = nil, output: Output = .hdr) throws -> Data {
         let hdr = output != .sdr
         let format: MTLPixelFormat = hdr ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
         let renderer = try StreetRenderer(color: format, layout: layout, decoration: mesh,
-                                          instancedMaterials: palette, directionalShadow: shadow, environment: environment)
+                                          instancedMaterials: palette, directionalShadow: shadow,
+                                          environment: environment, diffuseProbe: diffuseProbe)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: size, height: size, mipmapped: false)
         descriptor.usage = output == .resolved ? [.renderTarget, .shaderRead] : .renderTarget
         descriptor.storageMode = .private
@@ -203,6 +205,57 @@ func runEnvironmentReference() throws {
     }
     print("HDR resolved sRGB \(resolved); direct SDR \(sdr); uniform roughness delta \(distance(smoothUniform, roughUniform)).")
 
+    let probeWidth = 128, probeHeight = 64
+    let probeAxis = simd_normalize(SIMD3<Float>(-0.45, 0.72, 0.53))
+    var probePixels = [SIMD3<Float>](); probePixels.reserveCapacity(probeWidth * probeHeight)
+    for y in 0..<probeHeight {
+        let theta = Float.pi * (Float(y) + 0.5) / Float(probeHeight)
+        for x in 0..<probeWidth {
+            let longitude = 2 * Float.pi * (Float(x) + 0.5) / Float(probeWidth) - Float.pi
+            let direction = SIMD3(sin(theta) * cos(longitude), cos(theta), sin(theta) * sin(longitude))
+            let lobe = pow(max(0, simd_dot(probeAxis, direction)), 4)
+            probePixels.append([1.1 + 0.35 * direction.x + 0.2 * direction.y + 0.8 * lobe,
+                                0.75 + 0.18 * direction.y + 0.3 * lobe,
+                                0.5 + 0.12 * direction.z + 0.2 * lobe])
+        }
+    }
+    guard let diffuseProbe = StreetDiffuseEnvironmentProbe(width: probeWidth, height: probeHeight,
+                                                            linearRGB: probePixels),
+          let irradiance = diffuseProbe.diffuseRadiance(normal: unlitNormal) else {
+        throw EnvironmentReferenceError.resource
+    }
+    let probeNdotV = max(0, simd_dot(unlitNormal, view))
+    let probeFresnel = SIMD3<Float>(repeating: 0.04) + SIMD3<Float>(repeating: 0.96 * pow(1 - probeNdotV, 5))
+    let diffuseProbeExpected = irradiance * plasterTint * (SIMD3<Float>(repeating: 1) - probeFresnel)
+    let diffuseProbeActual = pixel(try capture(plaster, environment: nil, diffuseProbe: diffuseProbe), output: .hdr)
+    print("Diffuse HDR probe SH result \(diffuseProbeActual), CPU SH/material equation \(diffuseProbeExpected), uniform size \(StreetDiffuseEnvironmentProbe.logicalUniformBytes) bytes.")
+    guard distance(diffuseProbeActual, diffuseProbeExpected) <= 0.03 else {
+        throw EnvironmentReferenceError.invalid("diffuse probe renderer did not match CPU SH/material equation")
+    }
+    let mappedProbeMesh = try mesh(normal: unlitNormal, metallic: 0, roughness: 0.9, mapped: true)
+    let texturedProbeMesh = try mesh(normal: unlitNormal, metallic: 0, roughness: 0.9, textured: true)
+    let normalProbeMesh = try mesh(normal: unlitNormal, metallic: 0, roughness: 0.9, mapped: true,
+                                   normalPixel: [128, 255, 218, 255])
+    let mappedProbe = pixel(try capture(mappedProbeMesh, environment: nil, diffuseProbe: diffuseProbe), output: .hdr)
+    let texturedProbe = pixel(try capture(texturedProbeMesh, environment: nil, diffuseProbe: diffuseProbe), output: .hdr)
+    let normalProbe = pixel(try capture(normalProbeMesh, environment: nil, diffuseProbe: diffuseProbe), output: .hdr)
+    guard mappedProbe.x > 0, texturedProbe.x > 0, normalProbe.x > 0,
+          (try? StreetRenderer(color: .rgba16Float, decoration: plaster, environment: environment,
+                               diffuseProbe: diffuseProbe)) == nil else {
+        throw EnvironmentReferenceError.invalid("mapped PBR probe paths or mutually exclusive environments failed")
+    }
+    print("Mapped, textured, normal-mapped diffuse probe controls: \(mappedProbe), \(texturedProbe), \(normalProbe).")
+
+    let shadowProbeMesh = try mesh(normal: [0, 0, 1], metallic: 0, roughness: 0.75, caster: true)
+    let sunAndProbe = pixel(try capture(shadowProbeMesh, environment: nil, diffuseProbe: diffuseProbe), output: .hdr)
+    let shadowAndProbe = pixel(try capture(shadowProbeMesh, environment: nil, diffuseProbe: diffuseProbe,
+                                           shadow: shadow), output: .hdr)
+    let shadowWithoutProbe = pixel(try capture(shadowProbeMesh, environment: nil, shadow: shadow), output: .hdr)
+    guard sunAndProbe.x > shadowAndProbe.x + 0.02, shadowAndProbe.x > shadowWithoutProbe.x + 0.15 else {
+        throw EnvironmentReferenceError.invalid("sun shadow and diffuse image probe did not compose independently")
+    }
+    print("Shadowed diffuse probe controls: unshadowed \(sunAndProbe), shadowed \(shadowAndProbe), no-probe \(shadowWithoutProbe).")
+
     let legacy = try mesh(normal: unlitNormal, metallic: nil)
     for output in [Output.sdr, .hdr] {
         for sunShadow: StreetDirectionalShadow? in [nil, shadow] {
@@ -251,6 +304,21 @@ func runEnvironmentReference() throws {
     let palette = StreetInstancedMaterials(road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
                                            structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7),
                                            vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.7, roughness: 0.3))
+    let instanceBaseline = try capture(nil, environment: nil, palette: palette)
+    let instanceProbe = try capture(nil, environment: nil, diffuseProbe: diffuseProbe, palette: palette)
+    guard instanceBaseline != instanceProbe else {
+        throw EnvironmentReferenceError.invalid("instanced diffuse probe pipeline produced no image change")
+    }
+    for output in [Output.sdr, .hdr] {
+        for sunShadow: StreetDirectionalShadow? in [nil, shadow] {
+            let without = try capture(nil, environment: nil, shadow: sunShadow, palette: palette, output: output)
+            let with = try capture(nil, environment: nil, diffuseProbe: diffuseProbe,
+                                   shadow: sunShadow, palette: palette, output: output)
+            guard without != with else {
+                throw EnvironmentReferenceError.invalid("instanced diffuse probe had no response")
+            }
+        }
+    }
     for output in [Output.sdr, .hdr] {
         for sunShadow: StreetDirectionalShadow? in [nil, shadow] {
             let without = try capture(nil, environment: nil, shadow: sunShadow, palette: palette, output: output)
@@ -264,11 +332,14 @@ func runEnvironmentReference() throws {
         }
     }
     print("Legacy opt-out, mapped/textured material, HDR and shadowed instanced pipeline controls passed.")
-    func time(environment: StreetEnvironment?) throws -> (FrameStatistics, FrameStatistics) {
-        let width = 1280, height = 720, warmup = 10, measured = 120
-        let swatch = try mesh(normal: unlitNormal, metallic: 1, roughness: 0.3, mapped: true)
+    func time(width: Int = 1280, height: Int = 720, environment: StreetEnvironment? = nil,
+              diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+              diffuseProbeMaterial: Bool = false) throws -> (FrameStatistics, FrameStatistics) {
+        let warmup = 10, measured = 120
+        let swatch = try mesh(normal: unlitNormal, metallic: diffuseProbeMaterial ? 0 : 1,
+                              roughness: 0.3, mapped: true)
         let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: swatch,
-                                          environment: environment)
+                                          environment: environment, diffuseProbe: diffuseProbe)
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
                                                               width: width, height: height, mipmapped: false)
         desc.usage = .renderTarget; desc.storageMode = .private
@@ -305,6 +376,64 @@ func runEnvironmentReference() throws {
               gpuStats.maxMilliseconds > 0 else { throw EnvironmentReferenceError.command }
         return (gpuStats, wallStats)
     }
+    func timeDiffuseProbePair(width: Int, height: Int) throws
+        -> (baseline: (FrameStatistics, FrameStatistics), probe: (FrameStatistics, FrameStatistics)) {
+        let warmup = 10, measured = 120
+        let swatch = try mesh(normal: unlitNormal, metallic: 0, roughness: 0.3, mapped: true)
+        let baselineRenderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: swatch)
+        let probeRenderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: swatch,
+                                               diffuseProbe: diffuseProbe)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                                                              width: width, height: height, mipmapped: false)
+        desc.usage = .renderTarget; desc.storageMode = .private
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
+                                                                   width: width, height: height, mipmapped: false)
+        depthDesc.usage = .renderTarget; depthDesc.storageMode = .private
+        guard baselineRenderer.device === probeRenderer.device,
+              OffscreenFramePlan(width: width, height: height, maximumBufferBytes: baselineRenderer.device.maxBufferLength,
+                                 budgetBytes: 128 * 1024 * 1024) != nil,
+              let color = baselineRenderer.device.makeTexture(descriptor: desc),
+              let depth = baselineRenderer.device.makeTexture(descriptor: depthDesc) else {
+            throw EnvironmentReferenceError.resource
+        }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = StreetRenderer.sky
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        var baselineGPU: [Double] = [], baselineWall: [Double] = []
+        var probeGPU: [Double] = [], probeWall: [Double] = []
+        baselineGPU.reserveCapacity(measured); baselineWall.reserveCapacity(measured)
+        probeGPU.reserveCapacity(measured); probeWall.reserveCapacity(measured)
+        func submit(_ renderer: StreetRenderer) throws -> (Double, Double) {
+            let start = ProcessInfo.processInfo.systemUptime
+            guard let command = renderer.queue.makeCommandBuffer(),
+                  renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command) else {
+                throw EnvironmentReferenceError.resource
+            }
+            command.commit(); command.waitUntilCompleted()
+            guard command.status == .completed else { throw EnvironmentReferenceError.command }
+            return ((command.gpuEndTime - command.gpuStartTime) * 1000,
+                    (ProcessInfo.processInfo.systemUptime - start) * 1000)
+        }
+        for pair in 0..<(warmup + measured) {
+            let baselineFirst = pair.isMultiple(of: 2)
+            let first = try submit(baselineFirst ? baselineRenderer : probeRenderer)
+            let second = try submit(baselineFirst ? probeRenderer : baselineRenderer)
+            guard pair >= warmup else { continue }
+            let baselineResult = baselineFirst ? first : second
+            let probeResult = baselineFirst ? second : first
+            baselineGPU.append(baselineResult.0); baselineWall.append(baselineResult.1)
+            probeGPU.append(probeResult.0); probeWall.append(probeResult.1)
+        }
+        guard let bg = FrameStatistics(milliseconds: baselineGPU), let bw = FrameStatistics(milliseconds: baselineWall),
+              let pg = FrameStatistics(milliseconds: probeGPU), let pw = FrameStatistics(milliseconds: probeWall) else {
+            throw EnvironmentReferenceError.command
+        }
+        return ((bg, bw), (pg, pw))
+    }
     let off = try time(environment: nil), on = try time(environment: environment)
     func report(_ name: String, _ a: FrameStatistics, _ b: FrameStatistics) {
         print(String(format: "%@ p50/p95/p99/max ms: %.3f/%.3f/%.3f/%.3f → %.3f/%.3f/%.3f/%.3f", name,
@@ -314,5 +443,12 @@ func runEnvironmentReference() throws {
     print("Same synthetic mapped swatch at 1280×720, environment off → on; 10 warmups + 120 samples each.")
     report("GPU", off.0, on.0)
     report("CPU submission + GPU wait", off.1, on.1)
+    for (width, height) in [(1280, 720), (3840, 2160)] {
+        let paired = try timeDiffuseProbePair(width: width, height: height)
+        print("Same mapped diffuse material at \(width)×\(height), alternating probe off/on; 10 warmup and 120 measured pairs. SH uniform: \(StreetDiffuseEnvironmentProbe.logicalUniformBytes) bytes.")
+        report("Diffuse probe GPU", paired.baseline.0, paired.probe.0)
+        report("Diffuse probe CPU submission + GPU wait", paired.baseline.1, paired.probe.1)
+    }
+    print("Physical Metal device: \(MTLCreateSystemDefaultDevice()?.name ?? "unavailable").")
     print("Environment reference pixel checks passed. Synthetic offscreen only; not split-sum IBL or display proof.")
 }
