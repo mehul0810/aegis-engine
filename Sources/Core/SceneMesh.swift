@@ -31,14 +31,29 @@ public struct SceneMesh: Equatable, Sendable {
         }
     }
 
+    /// Scalar metallic–roughness inputs. Values are linear, finite and in 0...1.
+    /// A non-nil material opts this mesh into the experimental direct-light BRDF.
+    public struct MetallicRoughness: Equatable, Sendable {
+        public let metallic: Float
+        public let roughness: Float
+
+        public init?(metallic: Float, roughness: Float) {
+            guard (0...1).contains(metallic), (0...1).contains(roughness) else { return nil }
+            self.metallic = metallic
+            self.roughness = roughness
+        }
+    }
+
     public static let vertexLimit = 4096
     public static let indexLimit = 12_288
     public let vertices: [Vertex]
     public let indices: [UInt16]
     public let linearColor: SIMD3<Float>
     public let baseColor: BaseColor?
+    public let metallicRoughness: MetallicRoughness?
 
-    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil) {
+    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                 metallicRoughness: MetallicRoughness? = nil) {
         guard (3...Self.vertexLimit).contains(vertices.count),
               (3...Self.indexLimit).contains(indices.count), indices.count.isMultiple(of: 3),
               Self.every(linearColor, in: 0...1),
@@ -58,6 +73,7 @@ public struct SceneMesh: Equatable, Sendable {
         self.indices = indices
         self.linearColor = linearColor
         self.baseColor = baseColor
+        self.metallicRoughness = metallicRoughness
     }
 
     private static func every(_ v: SIMD3<Float>, in range: ClosedRange<Float>) -> Bool {

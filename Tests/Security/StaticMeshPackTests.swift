@@ -1,4 +1,5 @@
 import AegisAssets
+import AegisCore
 import Foundation
 import XCTest
 
@@ -22,8 +23,8 @@ final class StaticMeshPackTests: XCTestCase {
                 XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
             }
         }
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 3]))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(3))
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 4]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(4))
         }
         XCTAssertThrowsError(try StaticMeshPack.decode(Data(count: StaticMeshPack.maximumBytes + 1))) {
             XCTAssertEqual($0 as? StaticMeshPackError, .tooLarge)
@@ -51,6 +52,39 @@ final class StaticMeshPackTests: XCTestCase {
             XCTAssertThrowsError(try StaticMeshPack.decode(bytes(invalid))) {
                 XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
             }
+        }
+    }
+    func testMetallicRoughnessV3IsExplicitAndValidated() throws {
+        let vertices: [[Double]] = [[0,0,0,0,1,0,0,0], [1,0,0,0,1,0,1,0], [0,0,1,0,1,0,0,1]]
+        let v3: [String: Any] = ["version": 3, "vertices": vertices,
+                                 "metallicRoughness": ["metallic": 0.8, "roughness": 0.35]]
+        let plain = try StaticMeshPack.decode(bytes(v3))
+        XCTAssertEqual(plain.metallicRoughness?.metallic, 0.8)
+        XCTAssertEqual(plain.metallicRoughness?.roughness, 0.35)
+        XCTAssertNil(plain.baseColor)
+        let pixel: [String: Any] = ["width": 1, "height": 1, "srgbRGBA": Data([128, 64, 32, 255]).base64EncodedString()]
+        let textured = try StaticMeshPack.decode(bytes(v3.merging(["baseColor": pixel]) { _, new in new }))
+        XCTAssertEqual(textured.baseColor?.rgba, [128, 64, 32, 255])
+        for factors in [["metallic": -0.01, "roughness": 0.5], ["metallic": 1.01, "roughness": 0.5],
+                        ["metallic": 0.5, "roughness": -0.01], ["metallic": 0.5, "roughness": 1.01]] {
+            XCTAssertThrowsError(try StaticMeshPack.decode(bytes(v3.merging(["metallicRoughness": factors]) { _, new in new }))) {
+                XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+            }
+        }
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 3, "vertices": vertices]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+        }
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["metallicRoughness": ["metallic": 0, "roughness": 1]]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+        }
+    }
+
+    func testMaterialFactorsRejectNonfiniteAndAcceptEndpoints() {
+        XCTAssertNotNil(SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
+        XCTAssertNotNil(SceneMesh.MetallicRoughness(metallic: 1, roughness: 0))
+        for value: Float in [.nan, .infinity, -.infinity, -0.1, 1.1] {
+            XCTAssertNil(SceneMesh.MetallicRoughness(metallic: value, roughness: 0.5))
+            XCTAssertNil(SceneMesh.MetallicRoughness(metallic: 0.5, roughness: value))
         }
     }
     private func bytes(_ change: [String: Any] = [:]) throws -> Data {

@@ -11,8 +11,11 @@ Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
     swift run -c release aegis-demo
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-benchmark 3840 2160 240 --hdr
+    swift run -c release aegis-benchmark --material-check
 
 The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
+
+For an original synthetic material swatch in the native lab, run `swift run -c release aegis-demo --material-lab`. The experimental static-mesh material accepts bounded metallic and roughness factors and an optional sRGB base-color texture; the normal legacy shading remains the default. `--material-check` exercises the actual Metal pipeline with synthetic same-frame readbacks, including local light, texture color space and HDR resolution. Neither the swatch nor the numerical check demonstrates photorealistic art quality. See [the material format](Documentation/development/static-mesh.md).
 
 Consumers of `AegisPlatform` retain the existing 30 FPS request by default. Pass `frameRate: .sixty` or `.oneTwenty` to `NativeStreetApp.run` or `NativeStreetApp.probeWindow` to request that cadence. The request does not set drawable resolution or prove a presentation rate.
 

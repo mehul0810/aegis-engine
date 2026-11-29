@@ -58,7 +58,8 @@ public final class StreetRenderer {
         let indexCount: Int
         let tint: SIMD3<Float>
         let texture: (any MTLTexture)?
-        let texturedPipeline: (any MTLRenderPipelineState)?
+        let materialPipeline: (any MTLRenderPipelineState)?
+        let metallicRoughness: SIMD2<Float>?
     }
     private let decoration: Decoration?
     private let pointLight: ScenePointLight?
@@ -109,7 +110,6 @@ public final class StreetRenderer {
                                                    length: meshData.indices.count * MemoryLayout<UInt16>.stride)
             else { throw RenderError.resources }
             let texture: (any MTLTexture)?
-            let texturedPipeline: (any MTLRenderPipelineState)?
             if let image = meshData.baseColor {
                 let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rgba8Unorm_srgb, width: image.width, height: image.height, mipmapped: false
@@ -122,16 +122,25 @@ public final class StreetRenderer {
                     uploaded.replace(region: MTLRegionMake2D(0, 0, image.width, image.height), mipmapLevel: 0,
                                      withBytes: bytes, bytesPerRow: image.width * 4)
                 }
-                d.label = "Street / textured opaque"
-                d.fragmentFunction = library.makeFunction(name: "street_fragment_textured")
-                texturedPipeline = try device.makeRenderPipelineState(descriptor: d)
                 texture = uploaded
             } else {
-                texturedPipeline = nil
                 texture = nil
             }
+            let factors = meshData.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
+            let materialPipeline: (any MTLRenderPipelineState)?
+            if factors != nil || texture != nil {
+                let function = factors == nil ? "street_fragment_textured" :
+                    (texture == nil ? "street_fragment_material" : "street_fragment_material_textured")
+                guard let fragment = library.makeFunction(name: function) else { throw RenderError.resources }
+                d.label = factors == nil ? "Street / textured opaque" : "Street / metallic roughness reference"
+                d.fragmentFunction = fragment
+                materialPipeline = try device.makeRenderPipelineState(descriptor: d)
+            } else {
+                materialPipeline = nil
+            }
             decoration = Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
-                                    tint: meshData.linearColor, texture: texture, texturedPipeline: texturedPipeline)
+                                    tint: meshData.linearColor, texture: texture, materialPipeline: materialPipeline,
+                                    metallicRoughness: factors)
         } else {
             decoration = nil
         }
@@ -179,9 +188,10 @@ public final class StreetRenderer {
         }
         view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         if let decoration {
-            if let texturedPipeline = decoration.texturedPipeline, let texture = decoration.texture {
-                view.setRenderPipelineState(texturedPipeline)
-                view.setFragmentTexture(texture, index: 0)
+            if let materialPipeline = decoration.materialPipeline { view.setRenderPipelineState(materialPipeline) }
+            if let texture = decoration.texture { view.setFragmentTexture(texture, index: 0) }
+            if var factors = decoration.metallicRoughness {
+                view.setFragmentBytes(&factors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             }
             var identity = Instance(.zero, SIMD3(repeating: 1), decoration.tint)
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)

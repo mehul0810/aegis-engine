@@ -14,7 +14,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--fps", "--window-smoke"], ["--record-presentation"],
                  ["--record-presentation", "--window-smoke"],
                  ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],
-                 ["--camera-continuity", "--camera-continuity"], ["--unexpected"]]
+                 ["--camera-continuity", "--camera-continuity"], ["--material-lab", "--material-lab"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

@@ -67,3 +67,69 @@ fragment float4 street_fragment_textured(Varying in [[stage_in]], constant Camer
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb);
 }
+
+// Experimental opaque direct-light metallic–roughness reference. Base color is
+// linear at this point (the sRGB texture format decodes it on sampling).
+static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness) {
+    const float pi = 3.14159265358979323846f;
+    float nl = saturate(dot(n, l));
+    float nv = saturate(dot(n, v));
+    float3 sum = l + v;
+    float h2 = dot(sum, sum);
+    if (nl <= 0.0f || nv <= 0.0f || h2 < 1e-8f) return float3(0.0f);
+    float3 h = sum * rsqrt(h2);
+    float nh = saturate(dot(n, h));
+    float vh = saturate(dot(v, h));
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha;
+    float d = nh * nh * (a2 - 1.0f) + 1.0f;
+    float distribution = a2 / max(pi * d * d, 1e-12f);
+    float gl = nl + sqrt(a2 + (1.0f - a2) * nl * nl);
+    float gv = nv + sqrt(a2 + (1.0f - a2) * nv * nv);
+    float visibility = 1.0f / max(gl * gv, 1e-8f);
+    float3 f0 = mix(float3(0.04f), base, metallic);
+    float grazing = pow(1.0f - vh, 5.0f);
+    float3 fresnel = f0 + (1.0f - f0) * grazing;
+    float3 diffuse = (1.0f - fresnel) * ((1.0f - metallic) / pi) * base;
+    return (diffuse + fresnel * (distribution * visibility)) * nl;
+}
+
+static float4 shade_material(Varying in, constant Camera &camera, float2 factors, float3 sampledColor) {
+    float3 base = in.color.rgb * sampledColor;
+    float metallic = factors.x;
+    // Avoid a singular delta highlight in this single-sample reference.
+    float roughness = max(factors.y, 0.05f);
+    float3 n = normalize(in.normal);
+    float3 toEye = camera.eye.xyz - in.world;
+    float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
+    const float3 sun = normalize(float3(-0.64f, 0.74f, 0.33f));
+    float3 lit = base * (1.0f - metallic) * 0.03f;
+    lit += material_direct(n, v, sun, base, metallic, roughness) * 3.0f;
+    if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
+        && all(in.world.xz <= camera.lightRegion.zw)) {
+        float3 toLight = camera.lightPositionRange.xyz - in.world;
+        float distanceSquared = max(dot(toLight, toLight), 0.0001f);
+        float rangeSquared = camera.lightPositionRange.w * camera.lightPositionRange.w;
+        float fade = saturate(1.0f - distanceSquared / rangeSquared);
+        float attenuation = fade * fade / (1.0f + distanceSquared);
+        lit += material_direct(n, v, toLight * rsqrt(distanceSquared), base, metallic, roughness)
+            * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
+    }
+    float fog = smoothstep(28.0f, 122.0f, distance(in.world, camera.eye.xyz));
+    // The HDR reference attachment is RGBA16Float; keep extreme single-sample
+    // highlights within its finite range rather than writing infinity.
+    float3 output = min(mix(lit, float3(0.53f, 0.65f, 0.68f), fog), float3(65504.0f));
+    return float4(output, 1.0f);
+}
+
+fragment float4 street_fragment_material(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                         constant float2 &factors [[buffer(1)]]) {
+    return shade_material(in, camera, factors, float3(1.0f));
+}
+
+fragment float4 street_fragment_material_textured(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                  constant float2 &factors [[buffer(1)]],
+                                                  texture2d<float> baseColor [[texture(0)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return shade_material(in, camera, factors, baseColor.sample(uvSampler, in.uv).rgb);
+}
