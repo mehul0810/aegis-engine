@@ -32,6 +32,36 @@ class IntervalAnalysisTest(unittest.TestCase):
         self.assertIn("p50: 16.667 ms | p95: 16.667 ms | p99: 16.667 ms", output.stdout)
         self.assertIn("Over 1000/60 ms: 1/3", output.stdout)
 
+    def test_rounding_near_budget_does_not_imply_low_average_cadence(self):
+        output = self.analyze(b"16.666666\n16.666667\n16.666667\n")
+        self.assertEqual(output.returncode, 0)
+        self.assertIn("Over 1000/60 ms: 2/3", output.stdout)
+        self.assertIn("Over 1.5 × (1000/60) ms (diagnostic; not pass/fail): 0/3", output.stdout)
+        self.assertIn("Sampled average cadence: 60 intervals/s", output.stdout)
+        self.assertIn("counts use parsed values before display rounding", output.stdout)
+        self.assertIn("not whole-run FPS", output.stdout)
+
+    def test_large_gap_and_exact_threshold(self):
+        output = self.analyze(b"16\n16\n50\n25\n25.000001\n")
+        self.assertEqual(output.returncode, 0)
+        self.assertIn("Over 1000/60 ms: 3/5", output.stdout)
+        self.assertIn("Over 1.5 × (1000/60) ms (diagnostic; not pass/fail): 2/5", output.stdout)
+
+    def test_zero_tiny_and_huge_durations_are_not_misreported(self):
+        zero = self.analyze(b"0\n0\n")
+        self.assertEqual(zero.returncode, 0)
+        self.assertIn("Sampled average cadence: unavailable", zero.stdout)
+        self.assertIn("Zero-duration intervals: 2", zero.stdout)
+
+        tiny = self.analyze(b"0." + b"0" * 309 + b"1\n")
+        self.assertEqual(tiny.returncode, 0)
+        self.assertIn("Sampled average cadence: unavailable", tiny.stdout)
+
+        huge = self.analyze((b"1" + b"0" * 308 + b"\n") * 2)
+        self.assertEqual(huge.returncode, 0)
+        self.assertIn("Sampled average cadence: 1e-305 intervals/s", huge.stdout)
+        self.assertNotIn("Sampled average cadence: 0 intervals/s", huge.stdout)
+
     def test_accepts_maximum_sample_count(self):
         output = self.analyze(b"0\n" * 100_000)
         self.assertEqual(output.returncode, 0)

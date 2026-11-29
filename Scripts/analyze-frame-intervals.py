@@ -65,6 +65,27 @@ def main():
           f"p99: {rank(99):.3f} ms | max: {samples[-1]:.3f} ms")
     budget_ms = 1000.0 / args.fps
     print(f"Over 1000/{args.fps} ms: {sum(value > budget_ms for value in samples)}/{count}")
+    large_gap_ms = 1.5 * budget_ms
+    print(f"Over 1.5 × (1000/{args.fps}) ms (diagnostic; not pass/fail): "
+          f"{sum(value > large_gap_ms for value in samples)}/{count}")
+    # Scaling avoids overflow when finite intervals have a sum greater than the largest float.
+    maximum = samples[-1]
+    if maximum == 0:
+        cadence = None
+    else:
+        scaled_total = math.fsum(value / maximum for value in samples)
+        cadence = (1000.0 / maximum) * (count / scaled_total)
+        if not math.isfinite(cadence) or cadence <= 0:
+            cadence = None
+    if cadence is None:
+        print("Sampled average cadence: unavailable (zero or unrepresentable duration)")
+    else:
+        print(f"Sampled average cadence: {cadence:.6g} intervals/s (count / total duration; 6 significant digits)")
+    zeros = sum(value == 0 for value in samples)
+    if zeros:
+        print(f"Zero-duration intervals: {zeros}; inspect capture precision and validity.")
+    print("Percentiles are rounded to 0.001 ms; counts use parsed values before display rounding.")
+    print("Sampled cadence is not whole-run FPS; missing or excluded intervals can bias the statistics.")
     print("Statistics describe supplied intervals only; capture validity, workload and hardware are not verified.")
     return 0
 
