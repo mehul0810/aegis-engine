@@ -22,3 +22,43 @@ On the M1 Max, the one-pass matched workload used 8 warmups and 32 measured iter
 | 3840×2160 | 19.462 / 23.703 ms | 9.557 / 10.055 ms |
 
 The synthetic quality gain is useful for comparison. The cost at 4K consumes more than half of the 16.7 ms reference frame budget before any other scene work. Further runtime work also needs support for arbitrary HDR images, varying normals, motion, and blends between environments. Preserve the estimator as a numerical reference and keep the next renderer work on a separate bottleneck.
+
+## Image-driven proposal
+
+Run `aegis-benchmark --ibl-image-sampling-report` for the CPU comparison.
+It replaces the known analytic light distribution with a bounded
+equirectangular image distribution. Each texel receives probability
+proportional to linear luminance times its exact solid angle, mixed with
+1/16 uniform solid-angle probability. A black image uses uniform probability.
+The sampler draws uniformly in longitude and cosine of the polar angle
+within the selected texel and uses a probability density per steradian.
+The estimator splits the same total sample count between that proposal and
+GGX half vectors. The control uses all samples for GGX. Texel lookup uses
+piecewise-constant radiance in both cases.
+
+The same specular integrand is independently integrated over every texel
+by direct subcell quadrature. This checks the estimator and its sampling
+measure. It shares the BRDF equation and does not check that equation
+against another renderer. A constant image and a 48 × 24 image with three
+asymmetric HDR patches exercise rotated normals, a pole-adjacent patch,
+the longitude seam and a grazing view. The 16 × 16 versus 32 × 32 subcell
+references differed by at most 0.000030 linear radiance. CI runs the input,
+distribution and reference convergence checks without Metal.
+
+| Total samples | GGX passing HDR cases | Mixed passing HDR cases |
+| --- | ---: | ---: |
+| 64 | 2/4 | 1/4 |
+| 96 | 1/4 | 3/4 |
+| 192 | 1/4 | 3/4 |
+| 384 | 1/4 | 4/4 |
+
+The per-channel threshold was 0.02 linear radiance or 5% of the reference,
+whichever was larger. All constant cases passed. At 96 samples the mixed
+proposal reduced the seam-grazing maximum absolute error from 0.02105 to
+0.00088. It still missed the rotated smooth-metal case with a maximum
+absolute error of 0.14448. This is evidence to keep the proposal benchmark-only
+at practical budgets. The 48 × 24 CDF and row bounds use 9,416 logical bytes,
+excluding source pixels and temporary weights. This CPU-only comparison
+adds no GPU pass or runtime import path and gives no GPU timing or temporal
+stability evidence. A practical candidate still has to handle concentrated
+smooth reflections without increasing per-pixel sample counts to this range.

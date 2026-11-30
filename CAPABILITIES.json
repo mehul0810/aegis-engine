@@ -480,11 +480,12 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Synthetic specular probe estimators and prefiltered-data studies exist as isolated benchmark research.",
-      "limitations": "Quality gates rejected the tested prefilter approximations; there is no integrated production specular IBL, reflection probe blending, SSR, or ray-traced reflection path.",
+      "summary": "Benchmark references compare prefiltered, analytic directional, and image-weighted specular estimators.",
+      "limitations": "Quality gates rejected the tested prefilter approximations and the lower-budget image estimator still misses a smooth-metal case. Integrated specular lighting, reflection probe blending, SSR, and ray-traced reflections are unimplemented.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/adr/0018-prefiltered-probe-evaluation.md",
+        "Benchmarks/GPU/ImageProbeSamplingReport.swift",
         "Benchmarks/GPU/PrefilterReference.swift"
       ],
       "dependencies": [
