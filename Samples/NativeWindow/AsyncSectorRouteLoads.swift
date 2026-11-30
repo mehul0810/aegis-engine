@@ -1,29 +1,34 @@
 import AegisCore
 import AegisMetal
 
+struct SectorRouteMesh: Equatable, Sendable {
+    let handle: SceneMeshResourceTable.Handle
+    var mesh: SceneMesh?
+}
+
 /// Main-actor mirror for the sample reducer. Only one polling task can be live.
 @MainActor
 final class AsyncSectorRouteLoads {
-    typealias Stream = WorldSectorStream<Int, SceneMeshResourceTable.Handle>
+    typealias Stream = WorldSectorStream<Int, SectorRouteMesh>
 
     private let stream: Stream
     private var desired: [Stream.Request] = []
     private var applied: [Stream.Request]?
     private var settled = false
     private var work: Task<Void, Never>?
-    private(set) var ready: [Int: SceneMeshResourceTable.Handle] = [:]
+    private(set) var ready: [Int: SectorRouteMesh] = [:]
     private(set) var revision = 0
 
-    init?(handleBytes: Int, load: @escaping Stream.Load) {
-        guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: handleBytes,
-                                  maximumResidentBytes: 3 * handleBytes, maximumConcurrentLoads: 2,
+    init?(sectorBytes: Int, load: @escaping Stream.Load) {
+        guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: sectorBytes,
+                                  maximumResidentBytes: 3 * sectorBytes, maximumConcurrentLoads: 2,
                                   load: load) else { return nil }
         self.stream = stream
     }
 
     /// The native sample already has this bundled tile before the actor starts.
-    func showInitial(_ request: Stream.Request, handle: SceneMeshResourceTable.Handle) {
-        updateReady([request.id: handle])
+    func showInitial(_ request: Stream.Request, payload: SectorRouteMesh) {
+        updateReady([request.id: payload])
     }
 
     func poll(_ requests: [Stream.Request]? = nil) {
@@ -74,7 +79,7 @@ final class AsyncSectorRouteLoads {
         settled = usage.loadingCount == 0
     }
 
-    private func updateReady(_ available: [Int: SceneMeshResourceTable.Handle]) {
+    private func updateReady(_ available: [Int: SectorRouteMesh]) {
         guard available != ready else { return }
         ready = available
         revision &+= 1

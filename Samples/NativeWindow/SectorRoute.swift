@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 import AegisPlatform
@@ -7,9 +8,10 @@ import Metal
 /// A synthetic one-lane route. Collision and objective rules belong to this sample.
 @MainActor
 final class SectorRoute {
-    private typealias Window = WorldSectorWindow<Int, SceneMeshResourceTable.Handle>
+    private typealias Window = WorldSectorWindow<Int, SectorRouteMesh>
     private static let tile = SceneMeshResourceTable.Handle(rawValue: 1)
     private static let handleBytes = MemoryLayout<SceneMeshResourceTable.Handle>.stride
+    private static let tileReservationBytes = 512
     private static let sectorWidth = 8.0
     private static let collisionLimit = 21.5
 
@@ -25,7 +27,7 @@ final class SectorRoute {
     private var lastReadyRevision: Int?
     private var asyncRequestedSector: Int?
     private var resetPending = false
-    private let streamedCatalog: [SceneMeshResourceTable.Handle: SceneMeshResourceTable.Entry]
+    private let sectorBytes: Int
     private var installedMeshes: Set<SceneMeshResourceTable.Handle>?
     private var installedRevision = 0
     private var lastInstalledRevision = 0
@@ -37,37 +39,20 @@ final class SectorRoute {
         let complete: Bool
     }
 
-    init(streamedGeometry: Bool = false, asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
-        let normal: SIMD3<Float> = [0, 1, 0]
-        let positions: [SIMD3<Float>] = [[0, 0, -3], [0, 0, 3], [8, 0, 3], [8, 0, -3]]
-        let vertices = positions.map { SceneMesh.Vertex(position: $0, normal: normal) }
-        guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
-              let floor = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
-                                    linearColor: [0.15, 0.25, 0.21], metallicRoughness: factors),
-              let table = SceneMeshResourceTable([.init(handle: Self.tile, mesh: floor)]),
+    init(bootMesh: SceneMesh? = nil, asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
+        let floor = try bootMesh ?? Self.sharedFloor()
+        sectorBytes = bootMesh == nil ? Self.handleBytes : Self.tileReservationBytes
+        if bootMesh != nil { installedMeshes = [Self.tile] }
+        guard let table = SceneMeshResourceTable([.init(handle: Self.tile, mesh: floor)]),
               let origin = WorldPosition(meters: [1e12, 0, 1e12]),
-              let window = Window(maximumSectors: 3, maximumSectorBytes: Self.handleBytes,
-                                  maximumResidentBytes: 3 * Self.handleBytes)
+              let window = Window(maximumSectors: 3, maximumSectorBytes: sectorBytes,
+                                  maximumResidentBytes: 3 * sectorBytes)
         else { throw RenderError.resources }
         self.table = table
-        if streamedGeometry {
-            let colors: [SIMD3<Float>] = [[0.22, 0.16, 0.09], [0.10, 0.17, 0.31]]
-            var catalog = Dictionary(uniqueKeysWithValues: table.entries.map { ($0.handle, $0) })
-            for (index, color) in colors.enumerated() {
-                let handle = Self.streamedHandle(for: index + 1)
-                guard let floor = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
-                                            linearColor: color, metallicRoughness: factors) else { throw RenderError.resources }
-                catalog[handle] = .init(handle: handle, mesh: floor)
-            }
-            streamedCatalog = catalog
-            installedMeshes = [Self.tile]
-        } else {
-            streamedCatalog = [:]
-        }
         self.origin = origin
         self.window = window
         if let asyncLoad {
-            guard let loads = AsyncSectorRouteLoads(handleBytes: Self.handleBytes, load: asyncLoad) else {
+            guard let loads = AsyncSectorRouteLoads(sectorBytes: sectorBytes, load: asyncLoad) else {
                 throw RenderError.resources
             }
             asyncLoads = loads
@@ -76,17 +61,52 @@ final class SectorRoute {
         }
     }
 
+    private static func sharedFloor() throws -> SceneMesh {
+        let normal: SIMD3<Float> = [0, 1, 0]
+        let positions: [SIMD3<Float>] = [[0, 0, -3], [0, 0, 3], [8, 0, 3], [8, 0, -3]]
+        let vertices = positions.map { SceneMesh.Vertex(position: $0, normal: normal) }
+        guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
+              let mesh = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                                   linearColor: [0.15, 0.25, 0.21], metallicRoughness: factors) else {
+            throw RenderError.resources
+        }
+        return mesh
+    }
+
     private nonisolated static func streamedHandle(for sector: Int) -> SceneMeshResourceTable.Handle {
         .init(rawValue: UInt16(sector + 1))
     }
 
+    private enum SectorAssetError: Error, Equatable {
+        case missingPack(Int), reservationExceeded(Int)
+    }
+
+    private nonisolated static func loadPack(sector: Int, url: URL?, reservedBytes: Int) throws -> SceneMesh {
+        guard let url else { throw SectorAssetError.missingPack(sector) }
+        let mesh = try StaticMeshPack.read(from: url)
+        guard SceneMeshResourceTable.logicalBytes(for: mesh) <= reservedBytes else {
+            throw SectorAssetError.reservationExceeded(sector)
+        }
+        return mesh
+    }
+
+    private static func packURL(for sector: Int) -> URL? {
+        Bundle.module.url(forResource: "sector-\(sector)", withExtension: "mesh.json", subdirectory: "SectorFixtures")
+    }
+
     static func asyncRoute(streamedGeometry: Bool = false) throws -> SectorRoute {
         let tile = Self.tile
-        let route = try SectorRoute(streamedGeometry: streamedGeometry) { request in
-            streamedGeometry ? Self.streamedHandle(for: request.id) : tile
+        let files = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
+        let bootMesh = streamedGeometry ? try loadPack(sector: 0, url: files[0],
+                                                       reservedBytes: Self.tileReservationBytes) : nil
+        let route = try SectorRoute(bootMesh: bootMesh) { request in
+            guard streamedGeometry else { return SectorRouteMesh(handle: tile) }
+            guard files.indices.contains(request.id) else { throw SectorAssetError.missingPack(request.id) }
+            let mesh = try Self.loadPack(sector: request.id, url: files[request.id], reservedBytes: request.residentBytes)
+            return SectorRouteMesh(handle: Self.streamedHandle(for: request.id), mesh: mesh)
         }
         guard let initial = try route.requests(around: route.sector).first else { throw RenderError.resources }
-        route.asyncLoads?.showInitial(initial, handle: tile)
+        route.asyncLoads?.showInitial(initial, payload: .init(handle: tile, mesh: bootMesh))
         return route
     }
 
@@ -109,7 +129,7 @@ final class SectorRoute {
             guard let start = origin.offset(by: [Double(id) * Self.sectorWidth, 0, 0]) else {
                 throw RenderError.resources
             }
-            return Window.Request(id: id, origin: start, residentBytes: Self.handleBytes)
+            return Window.Request(id: id, origin: start, residentBytes: sectorBytes)
         }
     }
 
@@ -121,9 +141,9 @@ final class SectorRoute {
               let local = player.relative(to: frameOrigin, maximumAxisOffsetMeters: 8)
         else { throw RenderError.resources }
 
-        if asyncLoads == nil { try window.reconcile(requests) { _ in Self.tile } }
+        if asyncLoads == nil { try window.reconcile(requests) { _ in SectorRouteMesh(handle: Self.tile) } }
         let placements = try requests.compactMap { request -> BoxSceneSnapshot.MeshPlacement? in
-            let handle = asyncLoads == nil ? window.payload(for: request.id) : visibleMesh(for: request.id)
+            let handle = asyncLoads == nil ? window.payload(for: request.id)?.handle : visibleMesh(for: request.id)
             guard let handle else { return nil }
             guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8),
                   let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local, resource: handle)
@@ -144,7 +164,7 @@ final class SectorRoute {
     }
 
     private func visibleMesh(for sector: Int) -> SceneMeshResourceTable.Handle? {
-        guard let handle = asyncLoads?.ready[sector], installedMeshes?.contains(handle) ?? true else { return nil }
+        guard let handle = asyncLoads?.ready[sector]?.handle, installedMeshes?.contains(handle) ?? true else { return nil }
         return handle
     }
 
@@ -154,12 +174,14 @@ final class SectorRoute {
             installedMeshes = installed
             installedRevision &+= 1
         }
-        let desired = Set(asyncLoads?.ready.values.map { $0 } ?? [])
+        let desired = Set(asyncLoads?.ready.values.map(\.handle) ?? [])
         let referenced = Set(snapshot.meshPlacements?.compactMap(\.resource) ?? [])
         let obsolete = installed.subtracting(desired).subtracting(referenced)
         if let handle = obsolete.min(by: { $0.rawValue < $1.rawValue }) { return .evict(handle) }
         if let handle = desired.subtracting(installed).min(by: { $0.rawValue < $1.rawValue }),
-           let entry = streamedCatalog[handle] { return .add(entry) }
+           let mesh = asyncLoads?.ready.values.first(where: { $0.handle == handle })?.mesh {
+            return .add(.init(handle: handle, mesh: mesh))
+        }
         return nil
     }
 
@@ -170,11 +192,10 @@ final class SectorRoute {
         lastInstalledRevision = installedRevision
         let update: NativeStreetScene.Update = { [self] _, input in advance(input) }
         let scene: NativeStreetScene?
-        if streamedCatalog.isEmpty {
+        if installedMeshes == nil {
             scene = NativeStreetScene(meshTable: table, snapshot: initial, update: update)
         } else {
-            let charges = streamedCatalog.values.map { SceneMeshResourceTable.logicalBytes(for: $0.mesh) }
-            let budget = charges.reduce(0, +) + (charges.max() ?? 0)
+            let budget = 4 * sectorBytes
             let streaming = NativeStreetScene.MeshStreaming(budgetBytes: budget) { [self] installed, snapshot in
                 nextMeshChange(installed: installed, snapshot: snapshot)
             }
@@ -230,6 +251,12 @@ final class SectorRoute {
     }
 
     static func verifyStreamed() async throws -> Data {
+        do {
+            _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
+            throw RenderError.badCommand("The sector loader accepted a mesh above its declared reservation")
+        } catch SectorAssetError.reservationExceeded(0) {
+            // Expected: the same valid pack loads under the route's normal budget.
+        }
         let route = try asyncRoute(streamedGeometry: true)
         let scene = try route.scene()
         guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
@@ -307,7 +334,7 @@ final class SectorRoute {
         let tile = Self.tile
         let route = try SectorRoute { request in
             await gate.wait(for: request.id)
-            return tile
+            return SectorRouteMesh(handle: tile)
         }
         return try await route.verifyAsync(gate)
     }

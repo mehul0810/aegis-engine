@@ -26,7 +26,7 @@ let package = Package(
                 sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing")]),
         .target(name: "AegisPlatform", dependencies: ["AegisCore", "AegisMetal"], path: "Sources/Platform"),
         .executableTarget(name: "AegisDemo", dependencies: ["AegisAssets", "AegisPlatform"],
-                          path: "Samples/NativeWindow"),
+                          path: "Samples/NativeWindow", resources: [.copy("SectorFixtures")]),
         .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
                           path: "Benchmarks/GPU"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],

@@ -264,7 +264,7 @@
       "id": "generic_world_streaming",
       "area": "world",
       "summary": "A Core window reconciles game-selected sectors with explicit floating-origin conversion. An opt-in asynchronous actor reserves bytes across pending and resident payloads, discards obsolete results and supports explicit retries.",
-      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route uploads and evicts distinct sector meshes and validates what is installed before replacing the view. Interactive performance and physical residency remain open.",
+      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route decodes bundled sector mesh packs on demand, validates their reservations, and uploads or evicts their GPU handles before changing the view. Interactive performance and physical residency remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/WorldSectorWindow.swift",
@@ -276,6 +276,7 @@
         "Benchmarks/GPU/WorldCrossingReference.swift",
         "Samples/NativeWindow/SectorRoute.swift",
         "Samples/NativeWindow/AsyncSectorRouteLoads.swift",
+        "Samples/NativeWindow/SectorFixtures/sector-0.mesh.json",
         "Sources/Platform/NativeStreetMeshStream.swift",
         "Tests/Rendering/NativeStreetMeshStreamTests.swift",
         "Documentation/adr/0055-native-streamed-sector-meshes.md",

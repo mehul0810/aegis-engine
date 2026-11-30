@@ -117,8 +117,8 @@ Run `swift run -c release aegis-benchmark --world-window-check` to traverse two 
 Use `--world-stream-check` for the headless, bounded asynchronous loader.
 Run `aegis-demo --async-sector-route` for the opt-in native route or
 `--async-sector-route-check` for the deterministic seam and reset checks.
-Use `--streamed-sector-route` for the distinct-mesh upload and eviction
-sample. `--streamed-sector-route-check` runs it with scripted input and
+Use `--streamed-sector-route` for the bundled sector mesh loading, upload
+and eviction sample. `--streamed-sector-route-check` runs it with scripted input and
 offscreen Metal readback.
 See [the async loading contract](Documentation/adr/0053-asynchronous-sector-loading.md) for request, cancellation and retry behavior.
 
