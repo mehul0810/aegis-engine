@@ -110,6 +110,7 @@ public final class StreetRenderer {
     }
     private let decoration: Decoration?
     private let supportsMeshMotionCoverage: Bool
+    private let staticSceneVersion = RegisteredMeshVersion()
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
     private var meshResourceOrder: [SceneMeshResourceTable.Handle]
@@ -603,7 +604,8 @@ public final class StreetRenderer {
 
         let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
         let prior = history.previous
-        if !poses.entries.isEmpty {
+        let projectsStatic = diagnostic.staticPipeline != nil && prior?.staticVersion === staticSceneVersion
+        if projectsStatic || !poses.entries.isEmpty {
             guard encodeMeshMotionCoverage(snapshot: snapshot, depth: depth, viewProjection: viewProjection,
                                            diagnostic: diagnostic, command: command) else { return nil }
         }
@@ -622,8 +624,22 @@ public final class StreetRenderer {
         vectors.depthAttachment.storeAction = .store
         guard let encoder = command.makeRenderCommandEncoder(descriptor: vectors) else { return nil }
         encoder.label = "Registered mesh motion projection"
-        encoder.setRenderPipelineState(diagnostic.pipeline)
         encoder.setDepthStencilState(diagnostic.depthState)
+        encoder.setFragmentTexture(diagnostic.coverage, index: 0)
+        if projectsStatic, let prior, let staticPipeline = diagnostic.staticPipeline {
+            var camera = Camera(viewProjection: viewProjection, eye: .zero, lightPositionRange: .zero,
+                                lightColorIntensity: .zero, lightRegion: .zero)
+            var uniform = StreetMotionUniform(previousViewProjection: prior.viewProjection,
+                                               viewportAndPair: [Float(output.width), Float(output.height), 1, 0])
+            encoder.setRenderPipelineState(staticPipeline)
+            encoder.setVertexBuffer(mesh, offset: 0, index: 0)
+            encoder.setVertexBuffer(street, offset: 0, index: 1)
+            encoder.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
+            encoder.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
+            encoder.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+        }
+        encoder.setRenderPipelineState(diagnostic.pipeline)
         var currentMatrix = viewProjection
         encoder.setVertexBytes(&currentMatrix, length: MemoryLayout<simd_float4x4>.stride, index: 2)
         let previousSlots = Dictionary(uniqueKeysWithValues: (prior?.poses.entries ?? []).enumerated().map {
@@ -632,7 +648,6 @@ public final class StreetRenderer {
         let previousPoses = Dictionary(uniqueKeysWithValues: poses.rigidPairs(previous: prior?.poses).map {
             ($0.actorID, $0.previous)
         })
-        encoder.setFragmentTexture(diagnostic.coverage, index: 0)
         encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
         for (index, entry) in poses.entries.enumerated() {
             let placement = entry.placement
@@ -658,8 +673,8 @@ public final class StreetRenderer {
                                            indexBuffer: mesh.indices, indexBufferOffset: 0)
         }
         encoder.endEncoding()
-        let frame = RegisteredMeshMotionDiagnostic.Frame(ticket: RegisteredMeshVersion(), poses: poses,
-                                                         viewProjection: viewProjection)
+        let frame = RegisteredMeshMotionDiagnostic.Frame(ticket: RegisteredMeshVersion(), staticVersion: staticSceneVersion,
+                                                         poses: poses, viewProjection: viewProjection)
         diagnostic.submitted(frame, slot: history.slot, command: command)
         return frame
     }

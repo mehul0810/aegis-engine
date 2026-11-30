@@ -75,13 +75,22 @@ struct RegisteredOutput {
     uint2 sampledSurface [[color(1)]];
 };
 
+fragment RegisteredOutput street_combined_motion_static(MotionVarying in [[stage_in]],
+        constant MotionUniform &motion [[buffer(0)]], texture2d<float, access::read> coverage [[texture(0)]]) {
+    RegisteredOutput out = { float4(0.0f), uint2(0u) };
+    if (in.position.z < 1.0f && coverage.read(uint2(in.position.xy)).r == 1.0f) {
+        out.motion = projectStreetMotion(in, motion);
+    }
+    return out;
+}
+
 fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]],
         constant MotionUniform &motion [[buffer(0)]], constant uint2 &slots [[buffer(1)]],
         texture2d<float, access::read> coverage [[texture(0)]],
         texture2d<uint, access::read> priorSurface [[texture(1)]]) {
     RegisteredOutput out = { float4(0.0f), uint2(0u) };
     // Accept a projection only if this is the sole matching current fragment.
-    if (coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
+    if (in.position.z >= 1.0f || coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
     if (registeredMotionPacked) {
         uint depthCode = uint(rint(saturate(in.position.z) * registeredDepthScale));
         out.sampledSurface = uint2((slots.x << 25) | depthCode, 0u);

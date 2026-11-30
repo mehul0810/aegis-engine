@@ -36,12 +36,14 @@ final class RegisteredMeshMotionTests: XCTestCase {
                                                   meshPlacements: [placement]))
         }
         func render(_ scene: BoxSceneSnapshot, previous: Frame?,
-                    probe: RegisteredMeshMotionDiagnostic? = nil) throws -> (Frame, [SIMD4<Float>], Data) {
+                    probe: RegisteredMeshMotionDiagnostic? = nil,
+                    alternateRenderer: StreetRenderer? = nil) throws -> (Frame, [SIMD4<Float>], Data) {
             let active = probe ?? diagnostic
+            let drawRenderer = alternateRenderer ?? renderer
             let pass = bindings.makeScenePass()
             pass.depthAttachment.storeAction = .store
-            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-            let frame = try XCTUnwrap(renderer.encodeRegisteredMeshMotion(snapshot: scene, pass: pass, command: command,
+            let command = try XCTUnwrap(drawRenderer.queue.makeCommandBuffer())
+            let frame = try XCTUnwrap(drawRenderer.encodeRegisteredMeshMotion(snapshot: scene, pass: pass, command: command,
                                                                           diagnostic: active, previous: previous))
             let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
             blit.copy(from: active.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
@@ -188,6 +190,57 @@ final class RegisteredMeshMotionTests: XCTestCase {
         let invalidCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())
         XCTAssertNil(renderer.encodeRegisteredMeshMotion(snapshot: newScene, pass: invalid, command: invalidCommand,
                                                           diagnostic: diagnostic, previous: current))
+        let combinedProbe = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                                includeStaticProjections: true)
+        func streetScene(eye: SIMD3<Float>, x: Float, boxes: [BoxSceneSnapshot.Box] = []) throws -> BoxSceneSnapshot {
+            let moving = try XCTUnwrap(Placement(translation: [x, 0, 1], resource: handle, actorID: .init(rawValue: 9)))
+            return try XCTUnwrap(BoxSceneSnapshot(eye: eye, target: [0, 1, -4], boxes: boxes, meshPlacements: [moving]))
+        }
+        let oldStreet = try streetScene(eye: [0, 2.5, 8], x: -0.35)
+        let newStreet = try streetScene(eye: [0.6, 2.5, 8], x: 0.2)
+        let (firstStreet, noHistory, _) = try render(oldStreet, previous: nil, probe: combinedProbe)
+        XCTAssertTrue(noHistory.allSatisfy { $0 == .zero })
+        let (_, combined, combinedColor) = try render(newStreet, previous: firstStreet, probe: combinedProbe)
+        let (meshStart, _, _) = try render(oldStreet, previous: nil)
+        let (_, meshOnly, meshColor) = try render(newStreet, previous: meshStart)
+        XCTAssertEqual(combinedColor, meshColor)
+        let rigidPixels = meshOnly.indices.filter { meshOnly[$0].z == 1 }
+        XCTAssertGreaterThan(rigidPixels.count, 450)
+        XCTAssertTrue(rigidPixels.allSatisfy { combined[$0] == meshOnly[$0] })
+        let staticPixels = combined.indices.filter { combined[$0].z == 1 && meshOnly[$0].z == 0 }
+        XCTAssertGreaterThan(staticPixels.count, 1500)
+        XCTAssertTrue(staticPixels.allSatisfy { combined[$0].w == 0 })
+
+        let formerCamera = OracleCamera(oldStreet, side: side), latterCamera = OracleCamera(newStreet, side: side)
+        var roadError = 0.0
+        for y in 100...112 {
+            for x in 28...36 {
+                let pixel = SIMD2<Double>(Double(x) + 0.5, Double(y) + 0.5)
+                let ray = latterCamera.ray(pixel)
+                let t = (0.035 - latterCamera.eye.y) / ray.y
+                let oldPixel = formerCamera.project(latterCamera.eye + t * ray)
+                let observed = combined[y * side + x]
+                XCTAssertEqual(observed.z, 1)
+                XCTAssertEqual(observed.w, 0)
+                let actual = SIMD2<Double>(Double(observed.x), Double(observed.y))
+                roadError = max(roadError, simd_length(actual - (oldPixel - pixel)))
+            }
+        }
+        XCTAssertLessThan(roadError, 0.005)
+        let blockingBox = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0.2, 2, 2], size: [4, 3, 0.2], linearColor: [0, 1, 0]))
+        let blockedStreet = try streetScene(eye: newStreet.eye, x: 0.2, boxes: [blockingBox])
+        let (occlusionStart, _, _) = try render(newStreet, previous: nil, probe: combinedProbe)
+        let (blockedFrame, mixedOcclusion, _) = try render(blockedStreet, previous: occlusionStart, probe: combinedProbe)
+        XCTAssertTrue(rigidPixels.allSatisfy { mixedOcclusion[$0] == .zero })
+        let (_, mixedReveal, _) = try render(newStreet, previous: blockedFrame, probe: combinedProbe)
+        XCTAssertTrue(rigidPixels.allSatisfy { mixedReveal[$0].z == 1 && mixedReveal[$0].w == 0 })
+        let (resetFrame, resetVectors, _) = try render(newStreet, previous: nil, probe: combinedProbe)
+        XCTAssertTrue(resetVectors.allSatisfy { $0 == .zero })
+        let replacementRenderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, meshTable: table)
+        let (_, replacedVectors, _) = try render(newStreet, previous: resetFrame, probe: combinedProbe,
+                                                 alternateRenderer: replacementRenderer)
+        XCTAssertTrue(replacedVectors.allSatisfy { $0 == .zero })
+        print("Mixed motion: \(staticPixels.count) static, \(rigidPixels.count) rigid pixels, road max error \(roadError) px.")
         print("Sampled stationary history: \(historyCount) pixels. Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")
     }
 

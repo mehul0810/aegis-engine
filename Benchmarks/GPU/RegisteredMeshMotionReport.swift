@@ -4,8 +4,8 @@ import Foundation
 import Metal
 import simd
 
-/// Matched serial comparison of the two diagnostic history formats.
-func runRegisteredMeshMotionReport() throws {
+/// Matched serial comparison of history encodings or mixed motion on the same scene.
+func runRegisteredMeshMotionReport(compareStatic: Bool = false) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     let meshVertices: [SIMD3<Float>] = [[-0.65, -0.65, 0], [0.65, -0.65, 0], [0.65, 0.65, 0], [-0.65, 0.65, 0]]
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
@@ -17,14 +17,14 @@ func runRegisteredMeshMotionReport() throws {
     print("\(device.name), \(warmup) warmup pairs + \(frames) measured alternating pairs. Twelve registered rigid meshes.")
     for (width, height) in [(1280, 720), (3840, 2160)] {
         try runRegisteredMotionResolution(renderer: renderer, handle: handle, width: width, height: height,
-                                          warmup: warmup, frames: frames)
+                                          warmup: warmup, frames: frames, compareStatic: compareStatic)
     }
 }
 
 private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: SceneMeshResourceTable.Handle,
-                                            width: Int, height: Int, warmup: Int, frames: Int) throws {
+                                            width: Int, height: Int, warmup: Int, frames: Int, compareStatic: Bool) throws {
     typealias Diagnostic = RegisteredMeshMotionDiagnostic
-    let encodings: [Diagnostic.SurfaceEncoding] = [.unpackedReference, .packed]
+    let encodings: [Diagnostic.SurfaceEncoding] = [compareStatic ? .packed : .unpackedReference, .packed]
     let device = renderer.device
     guard let plan = OffscreenFramePlan(width: width, height: height, maximumBufferBytes: device.maxBufferLength,
                                          budgetBytes: 112 * 1024 * 1024) else { throw RenderError.resources }
@@ -34,10 +34,14 @@ private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: Sce
     guard total <= 576 * 1024 * 1024, recommended == 0 || UInt64(total) <= recommended / 4 else {
         throw RenderError.badCommand("Matched history targets exceed the offscreen comparison budget")
     }
-    let diagnostics = try encodings.map { try Diagnostic(device: device, width: width, height: height, encoding: $0) }
+    let diagnostics = try encodings.enumerated().map { index, encoding in
+        try Diagnostic(device: device, width: width, height: height, encoding: encoding,
+                       includeStaticProjections: compareStatic && index == 1)
+    }
     let bindings = try StreetOffscreenBindings.allocate(plan: plan, device: device)
     let pass = bindings.makeScenePass()
     pass.depthAttachment.storeAction = .store
+    let z: Float = compareStatic ? -1 : 90
     var previous = [Diagnostic.Frame?](repeating: nil, count: diagnostics.count)
     var gpu = [[Double]](repeating: [], count: diagnostics.count)
     var cpu = [[Double]](repeating: [], count: diagnostics.count)
@@ -48,13 +52,13 @@ private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: Sce
             let x = Float(actor % 4) * 1.6 - 2.4
             let y = Float(actor / 4) * 1.6 + 0.6
             let heading = sin(step * .pi / 8 + Float(actor) * 0.2) * 0.17
-            guard let placement = BoxSceneSnapshot.MeshPlacement(translation: [x + cameraShift * 0.3, y, 90],
+            guard let placement = BoxSceneSnapshot.MeshPlacement(translation: [x + cameraShift * 0.3, y, z],
                                                                   headingRadians: heading, resource: handle,
                                                                   actorID: .init(rawValue: UInt64(actor + 1)))
             else { throw RenderError.resources }
             return placement
         }
-        guard let snapshot = BoxSceneSnapshot(eye: [cameraShift, 2.3, 98], target: [0, 2.3, 90],
+        guard let snapshot = BoxSceneSnapshot(eye: [cameraShift, 2.3, z + 8], target: [0, 2.3, z],
                                                boxes: [], meshPlacements: placements) else { throw RenderError.resources }
         for variant in index.isMultiple(of: 2) ? [0, 1] : [1, 0] {
             let start = ProcessInfo.processInfo.systemUptime
@@ -76,7 +80,8 @@ private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: Sce
             }
         }
     }
-    print("\(width) × \(height) offscreen SDR; both variants share the scene targets. Unpacked → packed.")
+    let modes = compareStatic ? "Registered only → static and registered" : "Unpacked → packed"
+    print("\(width) × \(height) offscreen SDR; both variants share the scene targets. \(modes).")
     print("Logical diagnostic bytes \(logicalBytes[0]) → \(logicalBytes[1]); \(total) logical bytes across both variants and shared bindings.")
     for (name, samples) in [("Full command GPU", gpu), ("CPU command creation and encode", cpu)] {
         guard let before = FrameStatistics(milliseconds: samples[0]),

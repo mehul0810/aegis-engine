@@ -17,6 +17,7 @@ package final class RegisteredMeshMotionDiagnostic {
 
     package struct Frame {
         let ticket: RegisteredMeshVersion
+        let staticVersion: RegisteredMeshVersion
         let poses: BoxSceneSnapshot.RegisteredMeshFrame
         let viewProjection: simd_float4x4
     }
@@ -44,6 +45,7 @@ package final class RegisteredMeshMotionDiagnostic {
         latest = Submission(ticket: frame.ticket, slot: slot, command: command)
     }
     let pipeline: any MTLRenderPipelineState
+    let staticPipeline: (any MTLRenderPipelineState)?
     let coverage: any MTLTexture
     let coveragePipeline: any MTLRenderPipelineState
     let tangentCoveragePipeline: any MTLRenderPipelineState
@@ -51,7 +53,8 @@ package final class RegisteredMeshMotionDiagnostic {
     package let texture: any MTLTexture
 
     /// Reuses scene depth. Wait for the retaining command before reading or reusing the targets.
-    package init(device: any MTLDevice, width: Int, height: Int, encoding: SurfaceEncoding = .packed) throws {
+    package init(device: any MTLDevice, width: Int, height: Int, encoding: SurfaceEncoding = .packed,
+                 includeStaticProjections: Bool = false) throws {
         guard (1...4096).contains(width), (1...2160).contains(height),
               encoding == .unpackedReference || BoxSceneSnapshot.maximumMeshPlacements <= Self.packedActorLimit else {
             throw StreetMotionDiagnosticError.invalidSize
@@ -94,6 +97,13 @@ package final class RegisteredMeshMotionDiagnostic {
         pipelineDescriptor.colorAttachments[1].pixelFormat = sampledDescriptor.pixelFormat
         pipelineDescriptor.depthAttachmentPixelFormat = StreetRenderer.depthFormat
         pipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+        if includeStaticProjections {
+            pipelineDescriptor.vertexFunction = library.makeFunction(name: "street_motion_vertex")
+            pipelineDescriptor.fragmentFunction = library.makeFunction(name: "street_combined_motion_static")
+            staticPipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
+        } else {
+            staticPipeline = nil
+        }
         let geometryLibrary = try device.makeLibrary(source: String(contentsOf: geometryURL, encoding: .utf8), options: nil)
         let coveragePipelineDescriptor = MTLRenderPipelineDescriptor()
         coveragePipelineDescriptor.vertexFunction = geometryLibrary.makeFunction(name: "street_vertex")

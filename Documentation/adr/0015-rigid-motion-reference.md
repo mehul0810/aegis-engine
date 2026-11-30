@@ -64,3 +64,12 @@ Total diagnostic storage falls from 34 to 26 bytes per pixel, including motion a
 
 
 Two M1 Max release runs used 12 rotating rigid meshes, 12 warmup pairs, and 120 alternating measured pairs. At 4K, full-command GPU medians were 0.5767 → 0.5607 ms and 0.3991 → 0.3966 ms. At 720p they were 0.2099 → 0.2107 ms and 0.1335 → 0.1327 ms. Tail times varied across runs. This establishes the logical storage reduction and fixture parity. A consistent speedup, production frame pacing, and actual process residency remain unverified.
+
+
+## Mixed static and rigid projections
+
+The package-only diagnostic can project the immutable procedural scene through both actual cameras into the same motion target as tracked rigid meshes. It uses current stored scene depth and the existing sole-fragment coverage test. The previous view must come from the same renderer's completed geometry generation. Static pixels report geometric reprojection in RGB and keep alpha zero. Rigid pixels retain the existing previous actor and depth checks. Background, foreground boxes without motion support, and ambiguous surfaces cannot contribute a projection. Recreating the renderer or clearing its previous receipt discards pairing.
+
+The 128 × 128 offscreen test checks a moving camera over a synthetic road and a moving mesh. It compares road motion with an independent double-precision ray-plane oracle, compares rigid vectors against the registered-only run, and checks exact color parity. Both sources share the packed diagnostic's existing 26 logical bytes per pixel. A prior static view adds one draw to the vector pass. In a scene without tracked rigid meshes, static projection also activates the coverage pass. Run `aegis-benchmark --combined-mesh-motion-report` to compare matched packed runs with and without static projection at 720p and 4K. Static history acceptance, other dynamic motion sources, and interactive reconstruction are still open.
+
+On the M1 Max, the test produced 11,663 static and 1,001 rigid projections with a maximum road-oracle error of 0.000754 pixels. Two release benchmark runs measured full-command GPU medians of 0.2937 → 0.2997 ms and 0.2982 → 0.2994 ms at 720p, and 0.8753 → 0.8920 ms and 0.9615 → 0.9829 ms at 4K. Pairs alternated order over 120 samples after 12 warmups. These serial offscreen timings measure the synthetic command, independent of displayed cadence.
