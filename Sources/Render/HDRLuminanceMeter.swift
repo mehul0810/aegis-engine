@@ -9,44 +9,53 @@ package final class HDRLuminanceMeter {
         package let medianLuminance: Float?
     }
 
-    private static let gridLimit = 16
+    package enum Sampling: Equatable {
+        case centered, denseCentered, stratified
+
+        fileprivate var gridLimit: Int { self == .centered ? 16 : 32 }
+    }
+
+    private let sampling: Sampling
     private let queue: any MTLCommandQueue
     private let pipeline: any MTLComputePipelineState
     private let samples: any MTLBuffer
     private var pending: (command: any MTLCommandBuffer, count: Int)?
 
-    package init(queue: any MTLCommandQueue) throws {
+    package init(queue: any MTLCommandQueue, sampling: Sampling = .centered) throws {
         let device = queue.device
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
         guard let shader = Bundle.module.url(forResource: "ToneMap", withExtension: "metal",
                                              subdirectory: "PostProcessing") else { throw RenderError.resources }
         let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
-        let byteCount = Self.gridLimit * Self.gridLimit * MemoryLayout<Float>.stride
+        let byteCount = sampling.gridLimit * sampling.gridLimit * MemoryLayout<Float>.stride
         guard let function = library.makeFunction(name: "hdr_luminance_samples"),
               let samples = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
             throw RenderError.resources
         }
         pipeline = try device.makeComputePipelineState(function: function)
+        self.sampling = sampling
         self.samples = samples
         self.queue = queue
     }
 
     package func encode(source: any MTLTexture, command: any MTLCommandBuffer) -> Bool {
-        let dimensionLimit = Int(UInt32.max) / (2 * Self.gridLimit)
+        let gridLimit = sampling.gridLimit
+        let dimensionLimit = Int(UInt32.max) / (8 * gridLimit)
         guard pending == nil, command.commandQueue === queue, command.status == .notEnqueued,
               command.retainedReferences, source.device === queue.device,
               source.pixelFormat == ToneMapPass.sceneFormat, source.textureType == .type2D,
               source.usage.contains(.shaderRead), source.sampleCount == 1,
               (1...dimensionLimit).contains(source.width), (1...dimensionLimit).contains(source.height),
               let encoder = command.makeComputeCommandEncoder() else { return false }
-        let width = min(source.width, Self.gridLimit)
-        let height = min(source.height, Self.gridLimit)
-        var grid = SIMD2(UInt32(width), UInt32(height))
+        let width = min(source.width, gridLimit)
+        let height = min(source.height, gridLimit)
+        let jitter = sampling == .stratified && source.width >= 128 && source.height >= 128
+        var grid = SIMD4(UInt32(width), UInt32(height), jitter ? 1 : 0, 0)
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(source, index: 0)
         encoder.setBuffer(samples, offset: 0, index: 0)
-        encoder.setBytes(&grid, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
+        encoder.setBytes(&grid, length: MemoryLayout<SIMD4<UInt32>>.size, index: 1)
         encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: min(width, pipeline.threadExecutionWidth),
                                                                height: 1, depth: 1))

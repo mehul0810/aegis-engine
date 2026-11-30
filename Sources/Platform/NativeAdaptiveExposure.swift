@@ -11,7 +11,7 @@ final class NativeAdaptiveExposure {
     private var elapsedSinceReading: Float = 0
 
     init(queue: any MTLCommandQueue, adaptation: ExposureAdaptation) throws {
-        meter = try HDRLuminanceMeter(queue: queue)
+        meter = try HDRLuminanceMeter(queue: queue, sampling: .stratified)
         self.adaptation = adaptation
     }
 
