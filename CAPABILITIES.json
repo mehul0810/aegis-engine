@@ -264,7 +264,7 @@
       "id": "generic_world_streaming",
       "area": "world",
       "summary": "A Core window reconciles game-selected sectors with explicit floating-origin conversion. An opt-in asynchronous actor reserves bytes across pending and resident payloads, discards obsolete results and supports explicit retries.",
-      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample integrates a scripted input check, a simple lane barrier and reset. The offscreen benchmark verifies a sector mesh replacement with a pending command, same-pose parity, and a visible change in the new sector. Native async scheduling, physical memory accounting, and verified visible crossing remain open.",
+      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies a sector mesh replacement with a pending command, same-pose parity, and a visible change in the new sector. The native sample shares one preuploaded mesh. Native per-asset upload, physical memory accounting, and verified visible crossing remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/WorldSectorWindow.swift",
@@ -275,6 +275,7 @@
         "Benchmarks/GPU/WorldWindowReference.swift",
         "Benchmarks/GPU/WorldCrossingReference.swift",
         "Samples/NativeWindow/SectorRoute.swift",
+        "Samples/NativeWindow/AsyncSectorRouteLoads.swift",
         "Documentation/architecture/charter.md"
       ],
       "maturityLevel": 1,
@@ -751,7 +752,7 @@
         "entity_component_system",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Connect game-owned asynchronous sector loading to an opt-in native route. Define behavior while required cells are pending, then measure visible crossing, physical residency and hitches.",
+      "nextGate": "Measure visible crossing, physical residency and hitches with the async route, then validate a path that loads distinct sector assets rather than sharing one tile.",
       "technicalDebt": "The synchronous window uses WorldPosition. The street fixture still owns local bounds and fixed procedural road assumptions.",
       "securityRisks": "Sector archives and assets require strict per-input bounds, checked arithmetic, path validation, and decompression budgets.",
       "performanceBottlenecks": "A headless route matches peak logical residency across 500 m and 500 km fixtures. Physical residency and streaming hitch baselines remain open.",

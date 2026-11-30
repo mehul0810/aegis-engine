@@ -1,0 +1,82 @@
+import AegisCore
+import AegisMetal
+
+/// Main-actor mirror for the sample reducer. Only one polling task can be live.
+@MainActor
+final class AsyncSectorRouteLoads {
+    typealias Stream = WorldSectorStream<Int, SceneMeshResourceTable.Handle>
+
+    private let stream: Stream
+    private var desired: [Stream.Request] = []
+    private var applied: [Stream.Request]?
+    private var settled = false
+    private var work: Task<Void, Never>?
+    private(set) var ready: [Int: SceneMeshResourceTable.Handle] = [:]
+    private(set) var revision = 0
+
+    init?(handleBytes: Int, load: @escaping Stream.Load) {
+        guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: handleBytes,
+                                  maximumResidentBytes: 3 * handleBytes, maximumConcurrentLoads: 2,
+                                  load: load) else { return nil }
+        self.stream = stream
+    }
+
+    /// The native sample already has this bundled tile before the actor starts.
+    func showInitial(_ request: Stream.Request, handle: SceneMeshResourceTable.Handle) {
+        updateReady([request.id: handle])
+    }
+
+    func poll(_ requests: [Stream.Request]? = nil) {
+        if let requests, desired != requests {
+            desired = requests
+            settled = false
+            let ids = Set(requests.map(\.id))
+            updateReady(ready.filter { ids.contains($0.key) })
+        }
+        guard work == nil, !settled else { return }
+        work = Task { [weak self] in await self?.refresh() }
+    }
+
+    /// Lets the headless check settle its scripted loads outside the frame callback.
+    func drain(_ requests: [Stream.Request]) async {
+        poll(requests)
+        await work?.value
+        await stream.waitForLoads()
+        poll(requests)
+        await work?.value
+    }
+
+    func finishPoll() async { await work?.value }
+
+    private func refresh() async {
+        defer { work = nil }
+        let requests = desired
+        if applied != requests {
+            do {
+                try await stream.update(requests)
+                applied = requests
+            } catch {
+                if desired == requests { settled = true }
+                return
+            }
+        }
+        // Read usage first. If there is still work, refresh again on a later tick,
+        // even when the payload arrives during the per-sector reads below.
+        let usage = await stream.usage
+        var available = ready
+        for request in requests {
+            if let payload = await stream.payload(for: request.id) {
+                available[request.id] = payload
+            }
+        }
+        guard desired == requests else { return }
+        updateReady(available)
+        settled = usage.loadingCount == 0
+    }
+
+    private func updateReady(_ available: [Int: SceneMeshResourceTable.Handle]) {
+        guard available != ready else { return }
+        ready = available
+        revision &+= 1
+    }
+}

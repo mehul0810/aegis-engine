@@ -31,5 +31,21 @@ that reporting the same failed request does not spin up retries.
 
 These are declared logical costs. Loader scratch storage, caller-retained
 payloads, GPU uploads and display deadlines have separate lifetimes. The
-existing native route uses the synchronous window. Native prefetch, missing
-sector behavior, hitch captures and GPU retirement integration remain open.
+default native route uses the synchronous window.
+
+## Native sample
+
+`aegis-demo --async-sector-route` prefetches the adjacent sector payloads,
+stops on the loaded side of a seam when the destination is pending, and
+keeps the last view during a reset until the start sector is ready. It
+uses the regular route controls and shares one preuploaded tile. The first
+view uses the bundled start tile, so AppKit can launch synchronously.
+The actor handles requests during the route.
+
+`--async-sector-route-check` holds loaders behind deterministic gates
+and drives the same scene reducer without a window. It checks forward and
+reverse seam stops, a stationary arrival, objective completion, and a
+reset whose destination must load. On the M1 Max, the background smoke
+presented three drawables in both the async sample and the default control.
+Individual GPU uploads, physical memory, visible traversal and frame pacing
+remain open.

@@ -115,6 +115,8 @@ Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON sna
 
 Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and an offscreen mesh table replacement. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
 Use `--world-stream-check` for the headless, bounded asynchronous loader.
+Run `aegis-demo --async-sector-route` for the opt-in native route or
+`--async-sector-route-check` for the deterministic seam and reset checks.
 See [the async loading contract](Documentation/adr/0053-asynchronous-sector-loading.md) for request, cancellation and retry behavior.
 
 Run `swift run -c release aegis-demo --sector-route` for the opt-in native lane. Use A/D or

@@ -31,6 +31,18 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(steps[3]["distanceMeters"], 21.5)
         self.assertEqual(steps[-1], steps[0])
 
+    def test_async_sector_route_waits_at_each_seam_and_resets(self):
+        result = subprocess.run([str(DEMO), "--async-sector-route-check"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        steps = json.loads(result.stdout)
+        self.assertEqual([step["sector"] for step in steps], [0, 1, 2, 1, 0])
+        self.assertEqual([step["complete"] for step in steps], [False, False, True, True, False])
+        self.assertGreaterEqual(steps[1]["distanceMeters"], 15.99)
+        self.assertLess(steps[1]["distanceMeters"], 16)
+        self.assertGreaterEqual(steps[3]["distanceMeters"], 8)
+        self.assertLessEqual(steps[3]["distanceMeters"], 8.011)
+        self.assertEqual(steps[-1], steps[0])
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -60,7 +72,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
                  ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
-                 ["--sector-route", "--mesh-gallery"], ["--unexpected"]]
+                 ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
+                 ["--async-sector-route", "--mesh-gallery"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

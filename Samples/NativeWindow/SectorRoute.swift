@@ -20,6 +20,10 @@ final class SectorRoute {
     private var window: Window
     private var distance = 1.0
     private var complete = false
+    private let asyncLoads: AsyncSectorRouteLoads?
+    private var lastReadyRevision: Int?
+    private var asyncRequestedSector: Int?
+    private var resetPending = false
 
     private struct Checkpoint: Encodable {
         let distanceMeters: Double
@@ -28,7 +32,7 @@ final class SectorRoute {
         let complete: Bool
     }
 
-    init() throws {
+    init(asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
         let normal: SIMD3<Float> = [0, 1, 0]
         let positions: [SIMD3<Float>] = [[0, 0, -3], [0, 0, 3], [8, 0, 3], [8, 0, -3]]
         let vertices = positions.map { SceneMesh.Vertex(position: $0, normal: normal) }
@@ -43,32 +47,60 @@ final class SectorRoute {
         self.table = table
         self.origin = origin
         self.window = window
+        if let asyncLoad {
+            guard let loads = AsyncSectorRouteLoads(handleBytes: Self.handleBytes, load: asyncLoad) else {
+                throw RenderError.resources
+            }
+            asyncLoads = loads
+        } else {
+            asyncLoads = nil
+        }
+    }
+
+    static func asyncRoute() throws -> SectorRoute {
+        let tile = Self.tile
+        let route = try SectorRoute { _ in tile }
+        guard let initial = try route.requests(around: route.sector).first else { throw RenderError.resources }
+        route.asyncLoads?.showInitial(initial, handle: tile)
+        return route
+    }
+
+    private func prepareAsync() async throws {
+        guard let asyncLoads else { return }
+        await asyncLoads.drain(try requests(around: sector))
+        guard asyncLoads.ready[sector] != nil else { throw RenderError.resources }
+        asyncRequestedSector = sector
     }
 
     private var sector: Int { Int(distance / Self.sectorWidth) }
 
     private var checkpoint: Checkpoint {
-        .init(distanceMeters: distance, sector: sector, residentSectors: window.residentCount, complete: complete)
+        .init(distanceMeters: distance, sector: sector, residentSectors: asyncLoads?.ready.count ?? window.residentCount, complete: complete)
     }
 
-    private func snapshot(distance: Double, complete: Bool) throws -> BoxSceneSnapshot {
-        let sector = Int(distance / Self.sectorWidth)
+    private func requests(around sector: Int) throws -> [Window.Request] {
         let active = max(0, sector - 1)...min(2, sector + 1)
-        guard let player = origin.offset(by: [distance, 0, 0]),
-              let frameOrigin = origin.offset(by: [Double(sector) * Self.sectorWidth, 0, 0]),
-              let local = player.relative(to: frameOrigin, maximumAxisOffsetMeters: 8)
-        else { throw RenderError.resources }
-
-        let requests = try active.map { id in
+        return try active.map { id in
             guard let start = origin.offset(by: [Double(id) * Self.sectorWidth, 0, 0]) else {
                 throw RenderError.resources
             }
             return Window.Request(id: id, origin: start, residentBytes: Self.handleBytes)
         }
-        try window.reconcile(requests) { _ in Self.tile }
-        let placements = try active.map { id in
-            guard let handle = window.payload(for: id),
-                  let offset = window.localOrigin(for: id, relativeTo: frameOrigin, maximumAxisOffsetMeters: 8),
+    }
+
+    private func snapshot(distance: Double, complete: Bool) throws -> BoxSceneSnapshot {
+        let sector = Int(distance / Self.sectorWidth)
+        let requests = try requests(around: sector)
+        guard let player = origin.offset(by: [distance, 0, 0]),
+              let frameOrigin = origin.offset(by: [Double(sector) * Self.sectorWidth, 0, 0]),
+              let local = player.relative(to: frameOrigin, maximumAxisOffsetMeters: 8)
+        else { throw RenderError.resources }
+
+        if asyncLoads == nil { try window.reconcile(requests) { _ in Self.tile } }
+        let placements = try requests.compactMap { request -> BoxSceneSnapshot.MeshPlacement? in
+            let handle = asyncLoads == nil ? window.payload(for: request.id) : asyncLoads?.ready[request.id]
+            guard let handle else { return nil }
+            guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8),
                   let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local, resource: handle)
             else { throw RenderError.resources }
             return placement
@@ -87,24 +119,131 @@ final class SectorRoute {
     }
 
     func scene() throws -> NativeStreetScene {
+        if let asyncLoads, asyncLoads.ready[sector] == nil { throw RenderError.resources }
         let initial = try snapshot(distance: distance, complete: complete)
+        lastReadyRevision = asyncLoads?.revision
         guard let scene = NativeStreetScene(meshTable: table, snapshot: initial, update: { [self] _, input in
-            var nextDistance = distance
-            var nextComplete = complete
-            if input.reset {
-                nextDistance = 1
-                nextComplete = false
-            } else {
-                nextDistance = min(Self.collisionLimit, max(0.5, distance + Double(input.horizontal) * input.elapsedSeconds * 6))
-                if input.action, abs(nextDistance - 18) <= 1 { nextComplete = true }
-            }
-            guard nextDistance != distance || nextComplete != complete,
-                  let candidate = try? snapshot(distance: nextDistance, complete: nextComplete) else { return nil }
-            distance = nextDistance
-            complete = nextComplete
-            return candidate
+            advance(input)
         }) else { throw RenderError.resources }
         return scene
+    }
+
+    private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {
+        var nextDistance = distance
+        var nextComplete = complete
+        if input.reset { resetPending = true }
+        if let asyncLoads {
+            let requestedSector = resetPending ? 0 : sector
+            if asyncRequestedSector == requestedSector {
+                asyncLoads.poll()
+            } else if let needed = try? requests(around: requestedSector) {
+                asyncLoads.poll(needed)
+                asyncRequestedSector = requestedSector
+            }
+        }
+        if resetPending {
+            guard asyncLoads == nil || asyncLoads?.ready[0] != nil else { return nil }
+            nextDistance = 1
+            nextComplete = false
+        } else {
+            nextDistance = min(Self.collisionLimit, max(0.5, distance + Double(input.horizontal) * input.elapsedSeconds * 6))
+            let nextSector = Int(nextDistance / Self.sectorWidth)
+            if let asyncLoads, nextSector != sector, asyncLoads.ready[nextSector] == nil {
+                // Hold on the resident side of the seam, in either direction.
+                if nextSector > sector {
+                    nextDistance = max(distance, Double(nextSector) * Self.sectorWidth - 0.01)
+                } else {
+                    nextDistance = min(distance, Double(sector) * Self.sectorWidth + 0.01)
+                }
+            }
+            if input.action, abs(nextDistance - 18) <= 1 { nextComplete = true }
+        }
+        let readyRevision = asyncLoads?.revision
+        guard nextDistance != distance || nextComplete != complete || readyRevision != lastReadyRevision else {
+            resetPending = false
+            return nil
+        }
+        guard let candidate = try? snapshot(distance: nextDistance, complete: nextComplete) else { return nil }
+        distance = nextDistance
+        complete = nextComplete
+        resetPending = false
+        lastReadyRevision = readyRevision
+        return candidate
+    }
+
+    static func verifyAsync() async throws -> Data {
+        let bootRoute = try asyncRoute()
+        let boot = NativeStreetSceneSession(scene: try bootRoute.scene())
+        guard boot.snapshot.meshPlacements?.count == 1 else {
+            throw RenderError.badCommand("Async native startup did not use the bundled start tile")
+        }
+        try await bootRoute.prepareAsync()
+        boot.advance(.init(elapsedSeconds: 0))
+        guard boot.snapshot.meshPlacements?.count == 2 else {
+            throw RenderError.badCommand("Async native startup did not add its neighbor")
+        }
+
+        let gate = SectorRouteCheckGate()
+        await gate.hold(2)
+        let tile = Self.tile
+        let route = try SectorRoute { request in
+            await gate.wait(for: request.id)
+            return tile
+        }
+        return try await route.verifyAsync(gate)
+    }
+
+    private func verifyAsync(_ gate: SectorRouteCheckGate) async throws -> Data {
+        guard let asyncLoads else { throw RenderError.resources }
+        try await prepareAsync()
+        let scene = try scene()
+        let session = NativeStreetSceneSession(scene: scene)
+        let start = checkpoint
+        let step = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
+        for _ in 0..<180 { session.advance(step) }
+        await asyncLoads.finishPoll()
+        let waiting = checkpoint
+        guard waiting.sector == 1, (15.99..<16).contains(waiting.distanceMeters),
+              session.snapshot.meshPlacements?.count == 2 else {
+            throw RenderError.badCommand("Async route did not hold at sector 1 (distance \(waiting.distanceMeters), "
+                                         + "resident \(waiting.residentSectors), rendered \(session.snapshot.meshPlacements?.count ?? 0))")
+        }
+        await gate.release(2)
+        await asyncLoads.drain(try requests(around: sector))
+        session.advance(.init(elapsedSeconds: 0))
+        guard checkpoint.distanceMeters == waiting.distanceMeters, session.snapshot.meshPlacements?.count == 3 else {
+            throw RenderError.badCommand("The new sector did not appear while the route was stationary")
+        }
+        for _ in 0..<20 { session.advance(step) }
+        session.advance(.init(elapsedSeconds: 0, action: true))
+        let crossed = checkpoint
+        guard crossed.sector == 2, crossed.complete else {
+            throw RenderError.badCommand("Async route did not cross and complete its objective")
+        }
+        await asyncLoads.drain(try requests(around: sector))
+        await gate.hold(0)
+        let reverse = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
+        for _ in 0..<110 { session.advance(reverse) }
+        await asyncLoads.finishPoll()
+        let returnWait = checkpoint
+        guard returnWait.sector == 1, (8...8.010001).contains(returnWait.distanceMeters) else {
+            throw RenderError.badCommand("Async route did not wait at the reverse seam")
+        }
+        let previous = session.snapshot
+        session.advance(.init(elapsedSeconds: 0, reset: true))
+        await asyncLoads.finishPoll()
+        guard session.snapshot == previous, resetPending else {
+            throw RenderError.badCommand("Async reset did not wait for its destination")
+        }
+        await gate.release(0)
+        await asyncLoads.drain(try requests(around: 0))
+        session.advance(.init(elapsedSeconds: 0))
+        guard !resetPending, session.snapshot == scene.snapshot, !complete else {
+            throw RenderError.badCommand("Async reset did not restore the initial snapshot")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode([start, waiting, crossed, returnWait, checkpoint])
     }
 
     func verify() throws -> Data {
@@ -140,5 +279,21 @@ final class SectorRoute {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode([start, middle, goal, blocked, checkpoint])
+    }
+}
+
+private actor SectorRouteCheckGate {
+    private var held: Set<Int> = []
+    private var waiters: [Int: CheckedContinuation<Void, Never>] = [:]
+
+    func hold(_ sector: Int) { held.insert(sector) }
+
+    func wait(for sector: Int) async {
+        if held.contains(sector) { await withCheckedContinuation { waiters[sector] = $0 } }
+    }
+
+    func release(_ sector: Int) {
+        held.remove(sector)
+        waiters.removeValue(forKey: sector)?.resume()
     }
 }
