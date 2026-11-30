@@ -29,20 +29,29 @@ package final class RegisteredMeshMotionDiagnostic {
     }
 
     private var latest: Submission?
+    private var latestIsUsable = false
+    private var pending: [any MTLCommandBuffer] = []
+    private let framesInFlight: Int
     let sampledSurface: [any MTLTexture]
 
-    /// A receipt is usable only while its completed output is the latest one.
-    /// Keep even an uncommitted command reserved until its owner submits it.
-    func prepare(previous: Frame?) -> (previous: Frame?, slot: Int)? {
+    /// Only the latest completed receipt can supply history. A queued predecessor
+    /// reserves its slot and causes the new command to use current-only output.
+    func prepare(previous: Frame?, command: any MTLCommandBuffer) -> (previous: Frame?, slot: Int)? {
+        pending.removeAll { $0.status == .completed || $0.status == .error }
+        guard pending.count < framesInFlight, pending.allSatisfy({ pendingCommand in
+            pendingCommand.commandQueue === command.commandQueue &&
+                pendingCommand.status != .notEnqueued && pendingCommand.status != .enqueued
+        }) else { return nil }
         guard let latest else { return (nil, 0) }
-        guard latest.command.status == .completed || latest.command.status == .error else { return nil }
-        self.latest = nil
-        let usable = latest.command.status == .completed && previous?.ticket === latest.ticket
+        let usable = latestIsUsable && latest.command.status == .completed && previous?.ticket === latest.ticket
+        latestIsUsable = false
         return (usable ? previous : nil, 1 - latest.slot)
     }
 
     func submitted(_ frame: Frame, slot: Int, command: any MTLCommandBuffer) {
+        pending.append(command)
         latest = Submission(ticket: frame.ticket, slot: slot, command: command)
+        latestIsUsable = true
     }
     let pipeline: any MTLRenderPipelineState
     let staticPipeline: (any MTLRenderPipelineState)?
@@ -54,14 +63,17 @@ package final class RegisteredMeshMotionDiagnostic {
     let depthState: any MTLDepthStencilState
     package let texture: any MTLTexture
 
-    /// Reuses scene depth. Wait for the retaining command before reading or reusing the targets.
+    /// Reuses scene depth. Encode and commit on one owner in order. In the two-frame
+    /// mode, capture this shared output inside its command before later commands reuse it.
     package init(device: any MTLDevice, width: Int, height: Int, encoding: SurfaceEncoding = .packed,
                  includeStaticProjections: Bool = false, validateStaticHistory: Bool = false,
-                 staticHistorySampling: StreetStaticHistorySampling = .strictNearest) throws {
-        guard !validateStaticHistory || (includeStaticProjections && encoding == .unpackedReference),
+                 staticHistorySampling: StreetStaticHistorySampling = .strictNearest, framesInFlight: Int = 1) throws {
+        guard (1...2).contains(framesInFlight),
+              !validateStaticHistory || (includeStaticProjections && encoding == .unpackedReference),
               validateStaticHistory || staticHistorySampling == .strictNearest else {
             throw StreetMotionDiagnosticError.invalidConfiguration
         }
+        self.framesInFlight = framesInFlight
         validatesStaticHistory = validateStaticHistory
         self.staticHistorySampling = staticHistorySampling
         guard (1...4096).contains(width), (1...2160).contains(height),
@@ -75,15 +87,18 @@ package final class RegisteredMeshMotionDiagnostic {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
                                                                   width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
+        descriptor.hazardTrackingMode = .tracked
         descriptor.usage = [.renderTarget, .shaderRead]
         let coverageDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float,
                                                                           width: width, height: height, mipmapped: false)
         coverageDescriptor.storageMode = .private
+        coverageDescriptor.hazardTrackingMode = .tracked
         coverageDescriptor.usage = [.renderTarget, .shaderRead]
         let sampledFormat: MTLPixelFormat = encoding == .packed ? .r32Uint : .rg32Uint
         let sampledDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: sampledFormat,
                                                                          width: width, height: height, mipmapped: false)
         sampledDescriptor.storageMode = .private
+        sampledDescriptor.hazardTrackingMode = .tracked
         sampledDescriptor.usage = [.renderTarget, .shaderRead]
         let compare = MTLDepthStencilDescriptor()
         compare.depthCompareFunction = .equal

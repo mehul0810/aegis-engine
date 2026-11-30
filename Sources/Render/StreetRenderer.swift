@@ -591,8 +591,9 @@ public final class StreetRenderer {
                           referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform)
     }
 
-    /// A serial offscreen probe. Reuse only the immediately previous frame from
-    /// a completed command, and pass nil on cuts, skips, errors or changed targets.
+    /// Offscreen probe, serial by default. Submit a successful encode in order.
+    /// History requires the latest completed receipt. Pass nil on cuts, skips,
+    /// errors or changed targets. Copy shared vectors inside their own command.
     /// Current pixels with multiple matching depth fragments emit zero.
     /// Alpha encodes a narrowly sampled previous visibility check.
     package func encodeRegisteredMeshMotion(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
@@ -618,7 +619,7 @@ public final class StreetRenderer {
               (pass.renderTargetHeight == 0 || pass.renderTargetHeight == output.height),
               let raster = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: output.width, height: output.height),
               command.commandQueue === queue, command.status == .notEnqueued,
-              let history = diagnostic.prepare(previous: previous) else { return nil }
+              let history = diagnostic.prepare(previous: previous, command: command) else { return nil }
         let aspect = Float(output.width) / Float(output.height)
         let shift = rasterShiftPixels == .zero ? nil : raster
         guard encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,

@@ -125,3 +125,12 @@ Run `aegis-benchmark --mixed-temporal-overlap-check` to verify the raw-color lif
 A shared event holds the second command after a completed first frame. The second can read the first frame's raw color. The third sees a pending predecessor and uses current-only color. The fixture rejects a third outstanding submission and a foreign command queue. After the event releases both commands, it checks every color and contribution pixel, then verifies history recovery, cut fallback, and exact retention of the earlier readbacks while the targets are reused. The motion input is synthetic. Real mixed-motion history still needs bounded overlapping submission and integration into the native host.
 
 Eight M1 Max release repetitions passed at 128 × 128. The serial mixed-image and HDR/SDR offscreen overlap regressions also passed. The fixture tests pending-frame fallback and command validation. GPU error injection and multi-queue execution are outside this reference.
+
+
+## Overlapping mixed-motion commands
+
+The package diagnostic accepts a two-command limit as an offscreen opt-in. The default remains serial. Two sampled surface targets alternate while coverage and motion are shared tracked textures. Commands must be retaining, committed in order, and use the same queue while work is pending. Only the latest completed receipt can supply history. A pending predecessor yields zero historical vectors without blocking submission. Each command copies its vector output before later work can reuse it. The diagnostic adds no textures in two-command mode.
+
+Run `aegis-benchmark --registered-motion-overlap-check` for the real renderer control. A GPU event holds one command while another submits a moved registered mesh. The benchmark rejects an uncommitted predecessor, a foreign queue, and excess pending work. The second frame matches a serial history frame, the third matches a serial current-only frame, and the next completed frame resumes history without altering earlier readbacks. This fixture verifies the mixed-motion producer separately from the raw HDR resolve. Native composition, representative production workload timing, and GPU error injection remain open.
+
+Eight M1 Max release repetitions at 128 × 128 matched the serial captures. The completed predecessor supplied 1,746 accepted history samples, while a pending predecessor supplied zero. The separate raw-color overlap and mixed temporal quality benchmarks still passed.
