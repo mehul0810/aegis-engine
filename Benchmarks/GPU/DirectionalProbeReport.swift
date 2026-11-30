@@ -12,10 +12,14 @@ private struct DirectionalTestSet {
     static let heldOut = Self(
         label: "held-out",
         views: [
-            HeldView(name: "cross-off-lobe", nv: 0.73, sign: 1, azimuth: 1.3),
-            HeldView(name: "cross-grazing", nv: 0.13, sign: 1, azimuth: 2.8),
-            HeldView(name: "grazing-away", nv: 0.16, sign: 1, azimuth: 0.42),
-            HeldView(name: "mid-oblique", nv: 0.36, sign: 1, azimuth: 2.5),
+            HeldView(name: "cross-off-lobe", nv: 0.73, sign: 1, azimuth: 1.3,
+                     normal: [0.31, 0.42, 0.85]),
+            HeldView(name: "cross-grazing", nv: 0.13, sign: 1, azimuth: 2.8,
+                     normal: [-0.52, 0.28, 0.81]),
+            HeldView(name: "grazing-away", nv: 0.16, sign: 1, azimuth: 0.42,
+                     normal: [0.16, -0.74, 0.65]),
+            HeldView(name: "mid-oblique", nv: 0.36, sign: 1, azimuth: 2.5,
+                     normal: [0.68, 0.12, 0.72]),
         ],
         materials: [
             ProbeMaterial(label: "dielectric", metallic: 0, roughness: 0.31),
@@ -29,7 +33,6 @@ private struct DirectionalInputs {
     let source: any MTLTexture
     let atlas: any MTLTexture
     let lookup: any MTLTexture
-    let diffuse: SIMD3<Double>
 
     enum Method: String, CaseIterable {
         case reference, prefiltered, directional
@@ -37,7 +40,7 @@ private struct DirectionalInputs {
 
     func draw(
         _ harness: PrefilterHarness, testSet: DirectionalTestSet, view: HeldView,
-        method: Method, sampler: DirectionalProbeSampling
+        method: Method, sampler: DirectionalProbeSampling, diffuse: SIMD3<Double>
     ) throws -> PrefilterFrame {
         try harness.draw(
             source: source, filteredProbe: atlas, lut: lookup, diffuse: diffuse,
@@ -51,10 +54,17 @@ private struct DirectionalMeasurement: Encodable {
     let testSet: String
     let view: String
     let viewDirection: SIMD3<Double>
+    let surfaceNormal: SIMD3<Double>
     let material: String
     let roughness: Double
     let cpu: SIMD3<Double>
     let convergenceError: Double
+    let hemisphereCoarse: SIMD3<Double>
+    let hemisphereFine: SIMD3<Double>
+    let hemisphereRefined: SIMD3<Double>?
+    let hemisphereSamples: Int
+    let hemisphereConverged: Bool
+    let independentOracleAgreed: Bool
     let outcomes: [String: Outcome]
 
     struct Outcome: Encodable {
@@ -87,12 +97,16 @@ private func directionalTiming(
     else { throw PrefilterError.failed("directional sample buffer") }
     var frames = [String: [PrefilterFrame]]()
     let methods = DirectionalInputs.Method.allCases
+    let diffuseByView = Dictionary(uniqueKeysWithValues: set.views.map {
+        ($0.name, orientedProbeDiffuseIrradiance(inputs.fixture, view: $0, count: 8192))
+    })
     for i in 0..<40 {
         let view = set.views[i % set.views.count]
         for offset in methods.indices {
             let method = methods[(i + offset) % methods.count]
             let frame = try inputs.draw(
-                harness, testSet: set, view: view, method: method, sampler: sampler)
+                harness, testSet: set, view: view, method: method, sampler: sampler,
+                diffuse: diffuseByView[view.name]!)
             if i >= 8 { frames[method.rawValue, default: []].append(frame) }
         }
     }
@@ -144,9 +158,12 @@ func runDirectionalProbeReport(evidenceDirectory: URL? = nil) throws {
         let inputs = DirectionalInputs(
             fixture: fixture, source: try makeProbe(device: device, fixture: fixture),
             atlas: try makeFilteredProbe(device: device, fixture: fixture, profiles: profiles),
-            lookup: lookup, diffuse: probeDiffuseIrradiance(fixture, count: 8192))
-        if fixture == .offAxis { timingInputs = inputs }
-        for set in [DirectionalTestSet.previous, DirectionalTestSet.heldOut] {
+            lookup: lookup)
+        if fixture == .multiLobe { timingInputs = inputs }
+        let testSets = fixture == .multiLobe
+            ? [DirectionalTestSet.heldOut]
+            : [DirectionalTestSet.previous, DirectionalTestSet.heldOut]
+        for set in testSets {
             let sampleStart = ProcessInfo.processInfo.systemUptime
             guard
                 let sampler = DirectionalProbeSampling(
@@ -155,8 +172,14 @@ func runDirectionalProbeReport(evidenceDirectory: URL? = nil) throws {
             else { throw PrefilterError.failed("directional sample buffer") }
             samplePreparationMS += (ProcessInfo.processInfo.systemUptime - sampleStart) * 1000
             for view in set.views {
+                let diffuse = orientedProbeDiffuseIrradiance(fixture, view: view, count: 8192)
+                guard abs(simd_dot(view.normal, view.worldVector) - view.nv) < 1e-9,
+                      abs(simd_length_squared(view.worldVector) - 1) < 1e-9 else {
+                    throw PrefilterError.failed("surface-frame view invariant at \(view.name)")
+                }
                 let captures = try methods.map {
-                    try inputs.draw(harness, testSet: set, view: view, method: $0, sampler: sampler)
+                    try inputs.draw(harness, testSet: set, view: view, method: $0,
+                                    sampler: sampler, diffuse: diffuse)
                 }
                 for (index, material) in set.materials.enumerated() {
                     let cpu = viewOracle(fixture, material, view, count: 131_072)
@@ -166,12 +189,34 @@ func runDirectionalProbeReport(evidenceDirectory: URL? = nil) throws {
                             "CPU reference did not converge at \(fixture.rawValue)/\(view.name)/\(material.label)"
                         )
                     }
+                    let hemisphereCoarse = hemisphereQuadratureOracle(
+                        fixture, material, view, polarCount: 512, azimuthCount: 1024)
+                    let hemisphereFine = hemisphereQuadratureOracle(
+                        fixture, material, view, polarCount: 1024, azimuthCount: 2048)
+                    let needsRefinement = !within(
+                        hemisphereCoarse, hemisphereFine, absolute: 0.01, relative: 0.05)
+                    let hemisphereRefined = needsRefinement
+                        ? hemisphereQuadratureOracle(
+                            fixture, material, view, polarCount: 2048, azimuthCount: 4096)
+                        : nil
+                    let independentReference = hemisphereRefined ?? hemisphereFine
+                    let hemisphereConverged = hemisphereRefined.map {
+                        within(hemisphereFine, $0, absolute: 0.01, relative: 0.05)
+                    } ?? !needsRefinement
+                    let independentOracleAgreed = within(
+                        cpu, independentReference, absolute: 0.02, relative: 0.05)
+                    guard hemisphereConverged, independentOracleAgreed else {
+                        throw PrefilterError.failed(
+                            "independent oracle failed at \(fixture.rawValue)/\(view.name)/\(material.label): "
+                                + "converged=\(hemisphereConverged), agreed=\(independentOracleAgreed)"
+                        )
+                    }
                     let outcomes = Dictionary(
                         uniqueKeysWithValues: zip(methods, captures).map { method, frame in
                             (
                                 method.rawValue,
                                 DirectionalMeasurement.Outcome(
-                                    value: probePixel(frame.data, material: index), cpu: cpu)
+                                    value: probePixel(frame.data, material: index), cpu: independentReference)
                             )
                         })
                     guard
@@ -182,9 +227,14 @@ func runDirectionalProbeReport(evidenceDirectory: URL? = nil) throws {
                     measurements.append(
                         DirectionalMeasurement(
                             fixture: fixture.rawValue, testSet: set.label, view: view.name,
-                            viewDirection: view.vector,
+                            viewDirection: view.worldVector, surfaceNormal: view.normal,
                             material: material.label, roughness: material.roughness, cpu: cpu,
-                            convergenceError: probeDistance(coarse, cpu), outcomes: outcomes))
+                            convergenceError: probeDistance(coarse, cpu),
+                            hemisphereCoarse: hemisphereCoarse, hemisphereFine: hemisphereFine,
+                            hemisphereRefined: hemisphereRefined,
+                            hemisphereSamples: hemisphereRefined == nil ? 2_097_152 : 8_388_608,
+                            hemisphereConverged: hemisphereConverged,
+                            independentOracleAgreed: independentOracleAgreed, outcomes: outcomes))
                 }
             }
         }
@@ -209,21 +259,34 @@ func runDirectionalProbeReport(evidenceDirectory: URL? = nil) throws {
     for m in misses {
         print("Directional quality miss at \(m.fixture)/\(m.testSet)/\(m.view)/\(m.material)")
     }
+    let maximumSampleBytes = ProbeFixture.allCases.map {
+        DirectionalProbeSampling.logicalSampleBytes(lobeCount: $0.lobes.count)
+    }.max() ?? 0
     print(
-        "Device \(device.name), \(DirectionalProbeSampling.samplesPerProposal) samples per proposal, "
-            + "\(DirectionalProbeSampling.logicalSampleBytes) logical sample bytes plus \(lookupBytes) shared LUT bytes."
+        "Device \(device.name), \(DirectionalProbeSampling.samplesPerProposal) base samples per proposal "
+            + "with selective use of \(DirectionalProbeSampling.maximumSamplesPerProposal), "
+            + "up to \(maximumSampleBytes) logical sample bytes plus \(lookupBytes) shared LUT bytes."
     )
     print("1280x720 GPU/CPU p50/p95/p99/max ms \(timing720)")
     print("3840x2160 GPU/CPU p50/p95/p99/max ms \(timing4K)")
     print(
         "Directional quality \(misses.isEmpty ? "PASSED" : "FAILED") on \(measurements.count) offscreen cases."
     )
+    let hemisphereRefinements = measurements.filter { $0.hemisphereRefined != nil }.count
+    print(
+        "Independent hemisphere oracle converged and agreed in \(measurements.count)/\(measurements.count) cases; "
+            + "refined cases \(hemisphereRefinements)."
+    )
     if let output {
         let rows = try JSONSerialization.jsonObject(with: JSONEncoder().encode(measurements))
         let data: [String: Any] = [
             "device": device.name, "measurements": rows, "directionalFailures": misses.count,
             "samplesPerProposal": DirectionalProbeSampling.samplesPerProposal,
-            "sampleBytes": DirectionalProbeSampling.logicalSampleBytes,
+            "maximumSamplesPerProposal": DirectionalProbeSampling.maximumSamplesPerProposal,
+            "hemisphereConvergenceFailures": measurements.filter { !$0.hemisphereConverged }.count,
+            "independentOracleFailures": measurements.filter { !$0.independentOracleAgreed }.count,
+            "hemisphereRefinements": hemisphereRefinements,
+            "maximumSampleBytes": maximumSampleBytes,
             "brdfLookupBytes": lookupBytes, "referenceImageBytes": probeBytes,
             "atlasBytes": filteredBytes,
             "samplePreparationMilliseconds": samplePreparationMS,

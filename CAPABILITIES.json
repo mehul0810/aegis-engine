@@ -19,6 +19,7 @@
         },
         "evidence": [
           "Sources/Assets/StreetPack.swift",
+          "Sources/Assets/BoundedJSONArray.swift",
           "Tests/Security/ScenePackTests.swift"
         ]
       }
@@ -43,11 +44,20 @@
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "summary": "SwiftPM exposes engine library products and a native lab executable that can be inspected and consumed from Swift code.",
-      "limitations": "No stable external game SDK, project template, general scene API, or project generator is available; the platform interface is provisional.",
+      "summary": "A separate SwiftPM game fixture pins an exact AEGIS revision, imports AegisCore, authors a structured scene in its own source, and checks a complete route with JSON diagnostics; the candidate checkout also loads a game-owned mesh and verifies an offscreen rendered frame when Metal is available.",
+      "limitations": "The fixture uses experimental simulation and scene APIs; its tiny triangle is an integration probe, not a playable game or graphics-quality result. No stable external game SDK, general project template, or project generator is available.",
       "evidence": [
         "Package.swift",
         "README.md",
+        "Examples/CleanRoomGame/Package.swift",
+        "Examples/CleanRoomGame/README.md",
+        "Examples/CleanRoomGame/Sources/CleanRoomGame/main.swift",
+        "Examples/CleanRoomGame/Package.resolved",
+        "Examples/SceneDocumentConsumer/README.md",
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Scripts/test-clean-room-consumer.py",
+        "Scripts/run-clean-room-candidate.py",
+        ".github/workflows/verify.yml",
         "Documentation/architecture/ai-compatible-development.md"
       ],
       "maturityLevel": 1,
@@ -59,14 +69,18 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "There is no central engine lifecycle, system registration, or dependency-ordering API.",
-      "limitations": "The current lab executable owns its own setup and shutdown; repeated general engine lifecycle and leak acceptance are not established.",
+      "summary": "An experimental Core-owned runtime validates create/start/stop transitions, gates value-owned clocks against a configured fixed-step policy capped at 256 steps per advance, and bounds strong resource references; the native street host registers its renderer and shuts the runtime down.",
+      "limitations": "There is no dependency-ordered system registry, partial-start rollback, byte-level memory accounting, or physical repeated-lifecycle leak acceptance. Resource access remains caller-synchronized.",
       "evidence": [
+        "Sources/Core/EngineRuntime.swift",
+        "Sources/Core/Simulation.swift",
+        "Sources/Platform/NativeStreetApp.swift",
+        "Tests/Unit/EngineRuntimeTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Package.swift"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "core_math"
       ]
@@ -74,12 +88,17 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Individual asset inputs and selected render allocations have bounds and validation.",
-      "limitations": "No general CPU/GPU allocation accounting, residency manager, memory-pressure response, or measured production memory budget exists.",
+      "summary": "Individual asset inputs and selected render allocations have explicit byte bounds; scene asset catalogs count and cap retained logical mesh payloads; graph-owned generic scene target heaps can share a generation-aware current/peak residency budget.",
+      "limitations": "Logical mesh payload excludes array capacity, allocator overhead, temporary decoding, and GPU resources, and is checked after each pack is decoded. No general CPU/GPU allocation accounting, asset residency manager, memory-pressure response, or measured production memory budget exists. Scene-target counters cover only heap generations that share one budget.",
       "evidence": [
         "Sources/Render/RenderCapacity.swift",
         "Sources/Assets/StaticMeshPack.swift",
-        "Documentation/architecture/runtime-plan.md"
+        "Sources/Assets/SceneMeshAssetCatalog.swift",
+        "Sources/Core/SceneMesh.swift",
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/adr/0042-scene-mesh-logical-payload-budget.md",
+        "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
+        "Documentation/adr/0039-shared-render-target-residency-budget.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -123,11 +142,13 @@
     {
       "id": "core_math",
       "area": "core",
-      "summary": "The lab uses Swift SIMD vectors and includes a finite Double world-position value with relative Float conversion.",
-      "limitations": "There is no general transform/matrix/quaternion/spatial-query library, and existing simulation and rendering paths are not integrated with WorldPosition.",
+      "summary": "The lab uses Swift SIMD and a finite Double WorldPosition integrated into renderer-neutral multi-view snapshots and per-view local Float submission.",
+      "limitations": "There is no general transform/matrix/quaternion/spatial-query library; the street simulation remains in local Float coordinates, and world asset placement and streaming are not integrated.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Sources/Core/WorldPosition.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
         "Documentation/architecture/runtime-plan.md"
       ],
       "maturityLevel": 1,
@@ -151,13 +172,18 @@
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "summary": "Validated static-mesh packs V1-V5 support bounded geometry, mesh-local material handles, and selected material maps.",
-      "limitations": "Bootstrap data format, not a stable SDK or a general material registry, streaming system, or production asset pipeline.",
+      "summary": "Validated static-mesh packs V1-V5 preflight JSON depth and bound typed collection counts during decoding; an experimental scene mesh catalog resolves only the unique IDs referenced by a scene through a game-owned local URL map under per-pack and aggregate source-byte budgets.",
+      "limitations": "Bootstrap formats and one-shot synchronous resolution, not a stable SDK, general material registry, residency manager, streaming system, or production asset pipeline. The catalog's decoded logical payload count excludes allocation overhead, temporary memory and GPU resources; source-byte, depth, token and collection bounds alone do not measure physical memory.",
       "evidence": [
         "Sources/Assets/StaticMeshPack.swift",
+        "Sources/Assets/BoundedJSONArray.swift",
+        "Sources/Assets/SceneMeshAssetCatalog.swift",
         "Sources/Core/SceneMesh.swift",
         "Documentation/development/static-mesh.md",
-        "Tests/Security/StaticMeshPackTests.swift"
+        "Documentation/adr/0040-bounded-legacy-json-pack-decoding.md",
+        "Documentation/development/scene-document.md",
+        "Tests/Security/StaticMeshPackTests.swift",
+        "Tests/Security/SceneMeshAssetCatalogTests.swift"
       ],
       "maturityLevel": 2,
       "maturity": "integrated",
@@ -168,8 +194,8 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format, including embedded opaque sRGB PNG/JPEG base-color maps.",
-      "limitations": "No general glTF support, external resources, metallic-roughness or normal maps, transparent materials, animation, skinning, full scene graph, texture streaming, or production asset pipeline.",
+      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into V5 JSON or a binary runtime pack, including embedded opaque sRGB base-color maps, linear metallic-roughness maps, and a restricted tangent-space normal-map path.",
+      "limitations": "No general glTF support, external resources, transparent base-color materials, arbitrary normal-map tangent conventions, animation, skinning, full scene graph, texture streaming, or production asset pipeline.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
@@ -269,11 +295,15 @@
     {
       "id": "large_world_position_math",
       "area": "world",
-      "summary": "WorldPosition stores finite absolute metre coordinates in Double precision and converts them relative to an origin into caller-budgeted local Float coordinates.",
-      "limitations": "The helper is not yet integrated with simulation, rendering, asset placement, or streaming; callers choose the local frame bound and extremely large coordinates have finite floating-point precision.",
+      "summary": "WorldPosition stores finite absolute metre coordinates in Double precision; generic render snapshots and submission convert them relative to each game's selected view origin under a local Float budget.",
+      "limitations": "The street simulation, asset placement, and streaming are not integrated. Callers choose the local frame bound, and extremely large coordinates have finite floating-point precision.",
       "evidence": [
         "Sources/Core/WorldPosition.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Examples/SceneDocumentConsumer/main.swift",
         "Tests/Unit/WorldPositionTests.swift",
+        "Tests/Unit/RenderSceneSnapshotTests.swift",
         "Documentation/adr/0025-game-defined-world-coordinates.md"
       ],
       "maturityLevel": 1,
@@ -331,13 +361,26 @@
     {
       "id": "render_graph_and_resource_lifetimes",
       "area": "rendering",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The street renderer manually sequences fixed passes and owns persistent lab resources.",
-      "limitations": "There is no general dependency graph, transient allocation aliasing/pooling, pass hazard validation, or resource-lifetime manager.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "A bounded pass plan validates the street renderer's shadow, scene, and motion order, lifetimes, references, and byte budget; it preflights allowlisted single-sample 2D texture descriptors and allocates the directional shadow target plus immutable scene color/depth target generations from tracked Metal heaps with an explicit shared current/peak residency budget.",
+      "limitations": "Pass encoding and ordering remain manual; scene color is render-target-only, not a sampleable graph output. Resize generations share a caller-selected budget automatically; separate views share accounting only when passed the same budget. The reservation follows the target set, textures, pass descriptors, and heap objects. Accounting reports planned/device-reported target-heap bytes; it excludes unrelated resources, driver/pipeline overhead, CPU assets, and does not prove a strict bound on transient driver allocation or physical residency. M1 Max tests now exercise graph target aggregation and retained-resource accounting across resize generations. Visible native presentation, interactive resize hitches, a representative game scene, 4K, sustained thermals, and second-device behavior remain unverified. There is no general resource pool, transient aliasing, multisample/array/mip allocation, or multi-writer support.",
       "evidence": [
+        "Sources/Render/RenderGraphPlan.swift",
+        "Sources/Render/RenderGraphTextureResources.swift",
+        "Sources/Render/SceneSnapshotRenderTargetSet.swift",
+        "Sources/Render/RenderTargetCompatibility.swift",
         "Sources/Render/StreetRenderer.swift",
-        "Documentation/architecture/render-roadmap.md"
+        "Tests/Rendering/RenderGraphPlanTests.swift",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Benchmarks/GPU/SceneSnapshotReference.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Samples/NativeWindow/SnapshotLabScene.swift",
+        "Samples/NativeWindow/main.swift",
+        "Documentation/architecture/render-roadmap.md",
+        "Documentation/adr/0030-render-graph-metal-heap.md",
+        "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
+        "Documentation/adr/0039-shared-render-target-residency-budget.md"
       ],
       "dependencies": [
         "engine_lifecycle",
@@ -347,13 +390,26 @@
     {
       "id": "generic_scene_render_snapshots",
       "area": "rendering",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The lab translates fixed street simulation structures into renderer-specific inputs.",
-      "limitations": "No reusable immutable scene snapshot API covers multiple views, layers, generic entities, or interpolated simulation state.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Core defines a bounded immutable per-frame snapshot with multiple camera views, per-view layer masks and floating origins, opaque game-owned mesh/entity identifiers, and interpolated poses. AegisMetal resolves registered static meshes, filters layers per view, sorts visible instances into instanced multi-material draws, and supports bounded base-color, metallic-roughness, and tangent-space normal textures. Each view can carry one optional normalized directional key light. The synthetic native lab specifies a warm key and routes this renderer through graph-owned targets to a drawable.",
+      "limitations": "This remains an experimental opaque renderer with an immutable per-renderer mesh table, no generation-aware handles or asset unload/streaming, no GPU visibility or LOD, no dynamic scene light list, no shadows, and no reflections. The optional directional key is unshadowed and uses relative, uncalibrated intensity; ambient response remains a placeholder. Logical resource budgets exclude driver/pipeline overhead. The configured-key shader now compiles and passes two-view image checks on one Apple M1 Max; the configured Street.metal and StreetMotion.metal sources also compile with the installed Metal toolchain. A single offscreen scale run passed checks through the 65,536 standard input limit, with 2.4590 ms CPU encode p95 and 0.6720 ms GPU p95 at that tier. The native generic-scene route has not been visually inspected or resized in the current session because the desktop is locked. Historical serial benchmarks contain large GPU timing tails; representative content, presentation cadence, sustained thermals, 4K, other devices, and production performance remain unverified.",
       "evidence": [
-        "Sources/Core/Simulation.swift",
-        "Sources/Render/StreetRenderer.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotRenderer.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Sources/Render/RenderTargetCompatibility.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Samples/NativeWindow/SnapshotLabScene.swift",
+        "Samples/NativeWindow/main.swift",
+        "Shaders/Geometry/Street.metal",
+        "Tests/Unit/RenderSceneSnapshotTests.swift",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Benchmarks/GPU/SceneSnapshotReference.swift",
+        "PERFORMANCE.md",
+        "Documentation/adr/0032-generic-metal-scene-submission.md",
+        "Documentation/adr/0031-generic-render-scene-snapshots.md",
+        "Documentation/adr/0036-per-view-directional-light-for-scene-snapshots.md",
         "Documentation/architecture/runtime-plan.md"
       ],
       "dependencies": [
@@ -382,11 +438,16 @@
       "area": "assets",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A bounded static glTF JSON and GLB subset compiles into the existing versioned V5 mesh pack.",
-      "limitations": "No general production importer/compiler, external buffers, textures, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
+      "summary": "A bounded static glTF JSON/GLB subset compiles to legacy V5 JSON or an experimental little-endian, sectioned binary runtime container with per-mesh material/image references and fixed allocation budgets.",
+      "limitations": "The binary container holds one mesh and has no cross-file material sharing, compression, content-addressing, streaming, or provenance manifest. The importer still rejects external resources, unsupported normal-map conventions, skins, animation, and general glTF scene structure; no representative cleared game asset has passed a visible runtime route.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Sources/Assets/StaticMeshBinaryPack.swift",
+        "Sources/Assets/StaticMeshPack.swift",
+        "Tests/Security/StaticMeshBinaryPackTests.swift",
+        "Benchmarks/GPU/StaticMeshFormatReference.swift",
         "Documentation/development/static-mesh.md",
+        "Documentation/adr/0034-bounded-binary-static-mesh-pack.md",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
       ],
       "dependencies": [
@@ -399,12 +460,17 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Synthetic specular probe estimators and prefiltered-data studies exist as isolated benchmark research.",
-      "limitations": "Quality gates rejected the tested prefilter approximations; there is no integrated production specular IBL, reflection probe blending, SSR, or ray-traced reflection path.",
+      "summary": "Benchmark-only view-dependent MIS passes an independent CPU hemisphere oracle on 84 analytic cases; a separate CPU alias MIS reference passes 96 synthetic arbitrary-HDR map/view/material cases at 1,024 samples per proposal across eight deterministic sequence shifts.",
+      "limitations": "The arbitrary-HDR input is limited to procedural 64×32 maps; at 512 samples per proposal, 3 of 768 shifted sequences miss, and at 256 samples, 7 miss. The 1,024-sample result has no GPU implementation or runtime timing. The separate analytic estimator's 4K fullscreen GPU p95 is 15.747 ms on an M1 Max, leaving inadequate headroom. No production specular IBL, probe blending/residency, SSR, or ray-traced reflection path is integrated.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/adr/0018-prefiltered-probe-evaluation.md",
-        "Benchmarks/GPU/PrefilterReference.swift"
+        "Documentation/adr/0043-arbitrary-hdr-specular-mis-reference.md",
+        "Benchmarks/GPU/PrefilterReference.swift",
+        "Benchmarks/GPU/DirectionalProbeReport.swift",
+        "Benchmarks/GPU/DirectionalProbeSampling.swift",
+        "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
+        "Scripts/test-ibl-hdr-importance.py"
       ],
       "dependencies": [
         "pbr_materials_and_hdr",
@@ -462,14 +528,31 @@
     {
       "id": "ai_programmatic_game_workflow",
       "area": "tooling",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "Repository instructions and APIs can be used directly by coding agents with shell, SwiftPM, and Git.",
-      "limitations": "No stable project template, game configuration/schema, scene generator, complete end-to-end project CLI, clean-room cross-tool production exercise, or packaging workflow is supplied.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Repository instructions support direct work with shell, SwiftPM, and Git; the candidate consumer loads a bounded data-only scene, resolves game-owned static mesh IDs, submits a view to SceneSnapshotRenderer, and checks GPU readback on a Metal-capable host.",
+      "limitations": "The candidate is a one-triangle integration probe, not a playable game or graphics-quality result. No stable project template, scene editor or generator, asset residency/streaming, complete end-to-end project CLI, independent-agent production exercise, or packaging workflow is supplied.",
+      "nextGate": "Inspect visible native presentation and resize on Apple Silicon, document a representative material/residency workflow, then run an independent coding-agent exercise from a fresh checkout pinned to a reviewed revision.",
+      "technicalDebt": "SceneDocument and SceneMeshAssetCatalog are static experimental APIs; the candidate has no animated scene lifecycle, asset residency, editor, or gameplay route.",
+      "securityRisks": "Generated content remains untrusted. Keep scene files bounded, resolve assets under game-owned path policy, and never execute scene content.",
+      "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
+      "hardwareValidationGaps": "A candidate-checkout 320×180 same-frame readback passed on one Apple M1 Max with one instance and one draw. Visible native presentation, resize interaction, representative authored content, and independent-agent game iteration remain unverified.",
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",
-        "Documentation/development/repository-and-stack.md"
+        "Documentation/development/repository-and-stack.md",
+        "Documentation/development/scene-document.md",
+        "Documentation/adr/0037-versioned-data-only-scene-source.md",
+        "Documentation/adr/0038-game-owned-scene-mesh-resolution.md",
+        "Sources/Core/SceneDocument.swift",
+        "Tests/Unit/SceneDocumentTests.swift",
+        "Sources/Assets/SceneMeshAssetCatalog.swift",
+        "Tests/Security/SceneMeshAssetCatalogTests.swift",
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Examples/SceneDocumentConsumer/scene-v1.json",
+        "Examples/SceneDocumentConsumer/mesh-9.json",
+        "Scripts/run-clean-room-candidate.py",
+        ".github/workflows/verify.yml"
       ],
       "dependencies": [
         "repository.ai_tool_workflow",
@@ -545,7 +628,7 @@
       "area": "performance",
       "maturityLevel": 0,
       "maturity": "planned",
-      "summary": "A 3840\u00d72160 offscreen rendering route, presentation diagnostics, and physical M1 Max smoke evidence exist separately.",
+      "summary": "A 3840×2160 offscreen rendering route, presentation diagnostics, and physical M1 Max smoke evidence exist separately.",
       "limitations": "No captured representative game route demonstrates sustained visible 4K at 60 independently rendered FPS with thermal, frame pacing, memory, internal resolution, and quality evidence.",
       "evidence": [
         "Documentation/development/first-game-gate.md",
@@ -591,12 +674,14 @@
         "job_system",
         "core_math"
       ],
-      "nextGate": "Build on the integrated configurable fixed-step clock by defining a small Core-owned lifecycle/configuration contract with repeatable init-shutdown and explicit bounded ownership; add a real native-lab consumer before expanding it.",
-      "technicalDebt": "Lifecycle and setup/shutdown logic is owned by sample code; no common system ordering or structured error boundary.",
-      "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
-      "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
+      "nextGate": "Add dependency-ordered system startup and rollback when a second real subsystem consumes the contract; record phase-level setup/shutdown cost and verify repeated native init/shutdown resource return on physical Apple Silicon before promoting lifecycle maturity.",
+      "technicalDebt": "The runtime owns the fixed-step policy and registered object references, but AppKit window setup remains in the sample and no general dependency ordering or partial-start rollback exists.",
+      "securityRisks": "The registry bounds reference count, not bytes, and registration occurs after construction; future allocation paths need pre-allocation byte budgets and predictable partial-start cleanup.",
+      "performanceBottlenecks": "No baseline separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
       "hardwareValidationGaps": "No repeated init/shutdown leak or memory-pressure profile on physical Apple Silicon.",
       "evidence": [
+        "Sources/Core/EngineRuntime.swift",
+        "Tests/Unit/EngineRuntimeTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Platform/NativeStreetApp.swift"
       ]
@@ -609,14 +694,28 @@
         "generic_scene_render_snapshots",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Extract a pass/resource dependency description for the existing street path, validate ordering and lifetimes with deterministic tests, and prove default output equivalence before migrating more passes.",
-      "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
-      "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
-      "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",
-      "hardwareValidationGaps": "No graph-based versus current-path equal-workload capture on Metal hardware.",
+      "nextGate": "In an unlocked native M1 Max session, inspect the generic-scene sample and resize its drawable while commands are in flight; compare the logged aggregate heap high-water with the shared budget and record allocation hitches. Then capture a representative material route at close and grazing views and measure 4K/thermal behavior before adding graph read dependencies or promoting the renderer.",
+      "technicalDebt": "StreetRenderer still owns the fixed lab pass sequence. SceneSnapshotRenderer has an immutable resolved mesh table and no generation-aware asset registry, streaming/unload policy, GPU culling/LOD, general graph execution, or sampleable graph output.",
+      "securityRisks": "Snapshot, mesh, texture-object, draw-call, renderer logical-byte, per-target-generation, and shared target-heap budgets reject over-budget allocations; device-reported heap size is reconciled before texture creation. Texture, pass-descriptor, and heap-object retention keeps the reservation alive. Transient driver allocation, physical residency, non-target resources, driver/pipeline overhead, asset generations, and general residency accounting remain open.",
+      "performanceBottlenecks": "The CPU scans and sorts bounded visible instances for each rendered view; one indexed draw is submitted per visible mesh group and submesh. A synthetic 1280×720 M1 Max scale report passed checks through 65,536 total instances, measuring 2.4590 ms CPU encode p95 and 0.6720 ms GPU p95 at the standard limit with 32,768 instances visible per view. Three earlier fallback-lighting and one current configured-key runs also passed exact direct-versus-graph output equality, but the graph path showed no measured performance advantage. Earlier GPU p95 tails reached 3.82 ms. GPU culling/LOD are not implemented.",
+      "hardwareValidationGaps": "A current release run on one M1 Max compiled and rendered the configured directional-key path, passed same-frame cross-layer readback, and matched direct-versus-graph output exactly at 1280×720 for 64, 256, and 1,024 instances. A separate serial offscreen scale report passed pixel/submission checks through 65,536 instances. Device-backed tests verified shared target accounting across simultaneous resize generations, command completion, and release of retained texture/pass references. Native visual presentation, interactive resize hitching, representative game content, sustained thermal study, 4K, and second-device validation remain open.",
       "evidence": [
-        "Sources/Render/StreetRenderer.swift",
-        "Documentation/architecture/render-roadmap.md"
+        "Sources/Render/RenderGraphPlan.swift",
+        "Sources/Render/RenderGraphTextureResources.swift",
+        "Sources/Render/SceneSnapshotRenderTargetSet.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Samples/NativeWindow/SnapshotLabScene.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotRenderer.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Tests/Rendering/RenderGraphPlanTests.swift",
+        "Benchmarks/GPU/SceneSnapshotReference.swift",
+        "Documentation/adr/0030-render-graph-metal-heap.md",
+        "Documentation/adr/0032-generic-metal-scene-submission.md",
+        "Documentation/adr/0033-graph-owned-scene-target-generations.md",
+        "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
+        "Documentation/adr/0039-shared-render-target-residency-budget.md"
       ]
     },
     {
@@ -627,14 +726,21 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Render the imported embedded PNG/JPEG base-color map through the native Metal consumer on physical Apple Silicon and compare a matched image readback; then specify a versioned binary runtime package with stable section layouts, material/image ownership, V1\u2013V5 compatibility, and per-asset budgets.",
-      "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
-      "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
-      "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",
-      "hardwareValidationGaps": "No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
+      "nextGate": "Profile import/decode time, package size, upload time and texture residency on representative cleared content; then exercise a packaged asset through the visible native sample and verify its material channels from close and grazing views.",
+      "technicalDebt": "Binary V2 supports bounded 1,024-pixel RGBA8 textures while retaining the V1 decoder; the container is still one mesh with no cross-file material/image sharing, compression, LOD, animation, incremental build graph, or provenance manifest. The 16 MiB format and 256 MiB standard renderer budgets are engineering bounds, not a production asset pipeline or measured residency target.",
+      "securityRisks": "JSON and binary structure, offsets, cross-references, aggregate image budgets and input files are bounded; the binary CRC is corruption detection, not authentication. Import-time image decoding remains platform-backed, and future archives or compressed formats need separate expansion budgets and path isolation.",
+      "performanceBottlenecks": "One release synthetic CPU report measured the matched 128x128 JSON and binary decode paths at p50/p95 5.760/5.947 ms and 0.521/0.538 ms; a one-map 1024x1024 V2 binary decoded at p50/p95 10.824/11.019 ms. These single-run fixtures are not representative asset baselines. GPU upload time, physical residency, mip-generation timing, and render cost remain unmeasured for authored game assets.",
+      "hardwareValidationGaps": "The local test and benchmark processes reported no Metal device, so 1024-pixel texture upload, material readback, and visible native presentation were not verified. No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Sources/Assets/StaticMeshBinaryPack.swift",
+        "Sources/Assets/StaticMeshPack.swift",
+        "Tests/Security/StaticMeshBinaryPackTests.swift",
+        "Benchmarks/GPU/StaticMeshFormatReference.swift",
         "Documentation/development/static-mesh.md",
+        "Documentation/adr/0034-bounded-binary-static-mesh-pack.md",
+        "Documentation/adr/0041-versioned-1024-pixel-static-mesh-textures.md",
+        "Tests/Rendering/MaterialMipChainTests.swift",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
       ]
     },
@@ -648,15 +754,18 @@
         "diffuse_image_based_lighting",
         "specular_image_lighting_and_reflections"
       ],
-      "nextGate": "Resolve a held-out environment-lighting reference failure with an independent numerical oracle before selecting an integrated specular IBL method; validate visual output and matched GPU cost.",
-      "technicalDebt": "Current lighting and material paths are opt-in lab references; specular IBL and calibrated exposure/tone/color are incomplete.",
+      "nextGate": "Reduce the arbitrary-HDR candidate toward a plausible per-pixel budget or evaluate a view-aware prefilter against the same oracle; then measure a GPU candidate in the combined scene and inspect the native sample before considering runtime integration.",
+      "technicalDebt": "The CPU arbitrary-HDR alias MIS reference passes its synthetic quality gate at 1,024 samples per proposal but has no measured runtime budget. No arbitrary-HDR GPU shader, authored panorama test, specular probe residency, probe blending, or calibrated exposure/tone/color path is integrated.",
       "securityRisks": "Bound probe dimensions, mip chains, sample counts, and GPU allocation before upload or dispatch.",
-      "performanceBottlenecks": "No combined representative scene captures for shader cost, bandwidth, overdraw, temporal stability, or residency.",
-      "hardwareValidationGaps": "Synthetic offscreen readbacks do not prove a moving authored environment on the native display.",
+      "performanceBottlenecks": "The 16,384-sample-per-proposal CPU estimator has no GPU cost measurement; no combined representative scene captures shader cost, bandwidth, overdraw, temporal stability, or residency.",
+      "hardwareValidationGaps": "The arbitrary-HDR experiment is CPU-only and synthetic. It does not prove GPU output, a moving authored environment on the native display, or Apple Silicon frame headroom.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/architecture/render-roadmap.md",
-        "PERFORMANCE.md"
+        "PERFORMANCE.md",
+        "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
+        "Scripts/test-ibl-hdr-importance.py",
+        "Documentation/adr/0043-arbitrary-hdr-specular-mis-reference.md"
       ]
     },
     {
@@ -688,13 +797,17 @@
         "entity_component_system",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Integrate game-selected floating origins into a synthetic multi-segment consumer, then load/unload connected adjacent sectors under explicit per-sector and active-window budgets without an engine-wide world cap.",
-      "technicalDebt": "WorldPosition is not integrated; StreetPack contains small lab-only bounds and fixed procedural road assumptions.",
+      "nextGate": "Replace the repeated bundled scene template with an adversarially tested, versioned sector source and bounded cancellation/streaming lifecycle. Verify connected traversal, collision/navigation continuity, and physical residency while total world extent grows and the active window stays fixed.",
+      "technicalDebt": "The consumer synchronously decodes one bundled scene template and mesh pack per active segment. WorldPosition is not integrated with simulation, general sector archives, collision, navigation, or an asynchronous streaming lifecycle. StreetPack contains small lab-only bounds and fixed procedural road assumptions.",
       "securityRisks": "Sector archives and assets require strict per-input bounds, checked arithmetic, path validation, and decompression budgets.",
       "performanceBottlenecks": "No active-set versus total-world-size scaling measurements or streaming hitch baseline.",
       "hardwareValidationGaps": "No visible native route traverses a stream boundary while demonstrating bounded memory and stable frame pacing.",
       "evidence": [
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Scripts/run-clean-room-candidate.py",
         "Sources/Core/WorldPosition.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
         "Sources/Assets/StreetPack.swift",
         "Documentation/architecture/runtime-plan.md"
       ]
@@ -727,15 +840,23 @@
         "ai_programmatic_game_workflow",
         "visual_quality_assurance"
       ],
-      "nextGate": "Create a clean-room sample consumer that pins an exact AEGIS revision, discovers available public capabilities, generates/loads a small original scene from structured source, builds and runs headlessly with actionable diagnostics.",
-      "technicalDebt": "Instructions and a capability registry exist, but there is no general project template, scene schema, packaging CLI, or independent-agent production trial.",
+      "nextGate": "Have an independent coding agent extend the external consumer from a fresh checkout pinned to a reviewed revision, then inspect a visible native route with representative original materials and interactions.",
+      "technicalDebt": "The consumer uses experimental simulation, static scene, and mesh-catalog APIs; there is no general project template, packaging CLI, asset residency workflow, or independent-agent production trial.",
       "securityRisks": "Generated content and scripts are untrusted; avoid implicit code execution and keep workspace paths, subprocesses, and asset inputs constrained.",
       "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
-      "hardwareValidationGaps": "No independent coding agent has completed and inspected a game in a clean external project checkout.",
+      "hardwareValidationGaps": "One M1 Max offscreen triangle frame passed through the experimental scene and asset APIs. No independent coding agent has completed and inspected a game in a clean external project checkout or validated visible native gameplay.",
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",
-        "Documentation/architecture/runtime-plan.md"
+        "Documentation/architecture/runtime-plan.md",
+        "Examples/CleanRoomGame/Package.swift",
+        "Examples/CleanRoomGame/Sources/CleanRoomGame/main.swift",
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Examples/SceneDocumentConsumer/scene-v1.json",
+        "Examples/SceneDocumentConsumer/mesh-9.json",
+        "Scripts/run-clean-room-candidate.py",
+        "Scripts/test-clean-room-consumer.py",
+        ".github/workflows/verify.yml"
       ]
     },
     {

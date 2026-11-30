@@ -89,13 +89,44 @@ public struct StreetLayout: Equatable, Sendable {
 
 public struct StreetSimulation: Sendable {
     public static let fixedStep = FixedStepClock.Configuration.default60Hz.stepIntervalSeconds
-    private var clock = FixedStepClock()
+    public static let minimumSupportedStepIntervalSeconds = 1.0 / 1_000.0
+    public static let maximumSupportedStepIntervalSeconds = 1.0 / 20.0
+    private let runtime: EngineRuntime
+    private var clock: FixedStepClock
+    private let fixedStepIntervalSeconds: Double
     private var interactWasDown = false
     private var pendingInteract = false
     public let layout: StreetLayout
     public private(set) var snapshot: SceneSnapshot
 
     public init(layout: StreetLayout = .testStreet) {
+        let runtime = EngineRuntime(configuration: .nativeLab)
+        do {
+            try runtime.start()
+        } catch {
+            preconditionFailure("A newly created engine runtime must start: \(error)")
+        }
+        self.init(layout: layout, runningRuntime: runtime)
+    }
+
+    /// Creates a simulation inside an existing running engine session.
+    /// The simulation owns a value clock configured by the session, preserving independent
+    /// accumulator and scene state when this value is copied or another route is created. This
+    /// street lab supports 1 ms through 50 ms steps to keep its Float integration and collision
+    /// movement within the range it has been designed to handle.
+    public init?(layout: StreetLayout = .testStreet, runtime: EngineRuntime) {
+        let stepInterval = runtime.configuration.fixedStepClock.stepIntervalSeconds
+        guard runtime.state == .running,
+              (Self.minimumSupportedStepIntervalSeconds...Self.maximumSupportedStepIntervalSeconds)
+                .contains(stepInterval)
+        else { return nil }
+        self.init(layout: layout, runningRuntime: runtime)
+    }
+
+    private init(layout: StreetLayout, runningRuntime runtime: EngineRuntime) {
+        self.runtime = runtime
+        clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
+        fixedStepIntervalSeconds = runtime.configuration.fixedStepClock.stepIntervalSeconds
         self.layout = layout
         snapshot = SceneSnapshot(player: Pose(position: layout.playerStart), car: Pose(position: layout.carStart),
                                  driving: false, speed: 0, goalReached: false)
@@ -103,7 +134,7 @@ public struct StreetSimulation: Sendable {
 
     /// Fixed simulation rate; excessive elapsed time is dropped rather than replaying an unbounded backlog.
     public mutating func advance(elapsed: Double, controls: Controls) {
-        let clockAdvance = clock.advance(elapsedSeconds: elapsed)
+        guard let clockAdvance = try? runtime.advance(clock: &clock, elapsedSeconds: elapsed) else { return }
         guard clockAdvance.status == .advanced else { return }
         pendingInteract = pendingInteract || (controls.interact && !interactWasDown)
         interactWasDown = controls.interact
@@ -114,7 +145,7 @@ public struct StreetSimulation: Sendable {
     }
 
     private mutating func step(controls: Controls, interact: Bool) {
-        let dt = Float(Self.fixedStep)
+        let dt = Float(fixedStepIntervalSeconds)
         let throttle = Self.axis(controls.throttle)
         let steer = Self.axis(controls.steer)
         if interact {

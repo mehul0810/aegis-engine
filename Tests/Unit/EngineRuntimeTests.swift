@@ -1,0 +1,220 @@
+import XCTest
+import simd
+@testable import AegisCore
+
+final class EngineRuntimeTests: XCTestCase {
+    private final class MarkerResource {}
+
+    private func configuration(maximumOwnedResources: Int = 2,
+                               stepIntervalSeconds: Double = 0.02,
+                               maximumElapsedPerAdvance: Double = 0.10,
+                               maximumStepsPerAdvance: Int = 5) throws -> EngineConfiguration {
+        let clock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: stepIntervalSeconds,
+            maximumElapsedPerAdvance: maximumElapsedPerAdvance,
+            maximumStepsPerAdvance: maximumStepsPerAdvance
+        ))
+        return try XCTUnwrap(EngineConfiguration(fixedStepClock: clock,
+                                                 maximumOwnedResources: maximumOwnedResources))
+    }
+
+    func testLifecycleAndClockAreBoundedAndCannotRestartAfterShutdown() throws {
+        let runtime = EngineRuntime(configuration: try configuration())
+        var clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
+
+        XCTAssertEqual(runtime.state, .created)
+        XCTAssertThrowsError(try runtime.advance(clock: &clock, elapsedSeconds: 0.02)) {
+            XCTAssertEqual($0 as? EngineRuntimeError,
+                           .invalidState(operation: .advanceClock, currentState: .created))
+        }
+
+        try runtime.start()
+        XCTAssertEqual(runtime.state, .running)
+        XCTAssertThrowsError(try runtime.start()) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .invalidState(operation: .start, currentState: .running))
+        }
+
+        let first = try runtime.advance(clock: &clock, elapsedSeconds: 0.01)
+        XCTAssertEqual(first.fixedSteps, 0)
+        XCTAssertEqual(first.interpolationAlpha, 0.5, accuracy: 0.000_001)
+        try runtime.resetClock(&clock)
+        let afterReset = try runtime.advance(clock: &clock, elapsedSeconds: 0.01)
+        XCTAssertEqual(afterReset.fixedSteps, 0)
+        XCTAssertEqual(afterReset.interpolationAlpha, 0.5, accuracy: 0.000_001)
+
+        let report = runtime.shutdown()
+        XCTAssertEqual(report.releasedResourceCount, 0)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+        XCTAssertThrowsError(try runtime.advance(clock: &clock, elapsedSeconds: 0.02)) {
+            XCTAssertEqual($0 as? EngineRuntimeError,
+                           .invalidState(operation: .advanceClock, currentState: .stopped))
+        }
+        XCTAssertThrowsError(try runtime.start()) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .invalidState(operation: .start, currentState: .stopped))
+        }
+    }
+
+    func testResourceCapacityHandlesAndShutdownReleaseOwnedReferences() throws {
+        let runtime = EngineRuntime(configuration: try configuration(maximumOwnedResources: 1))
+        try runtime.start()
+
+        weak var weakMarker: MarkerResource?
+        let handle: EngineResourceHandle<MarkerResource>
+        do {
+            let marker = MarkerResource()
+            weakMarker = marker
+            handle = try runtime.retainResource(marker)
+        }
+        XCTAssertNotNil(weakMarker)
+        XCTAssertNotNil(handle.resource)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        XCTAssertThrowsError(try runtime.retainResource(MarkerResource())) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .ownedResourceLimitReached(limit: 1))
+        }
+
+        let report = runtime.shutdown()
+        XCTAssertEqual(report.releasedResourceCount, 1)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(handle.resource)
+        XCTAssertNil(weakMarker)
+        handle.release()
+        XCTAssertNil(handle.resource)
+    }
+
+    func testReleasingAHandleDropsItsResourceBeforeSessionShutdown() throws {
+        let runtime = EngineRuntime(configuration: try configuration())
+        try runtime.start()
+
+        weak var weakMarker: MarkerResource?
+        var handle: EngineResourceHandle<MarkerResource>?
+        do {
+            let marker = MarkerResource()
+            weakMarker = marker
+            handle = try runtime.retainResource(marker)
+        }
+        XCTAssertNotNil(weakMarker)
+
+        handle?.release()
+
+        XCTAssertNil(weakMarker)
+        XCTAssertNil(handle?.resource)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+    }
+
+    func testConfigurationRejectsUnboundedOrEmptyResourceRegistries() throws {
+        XCTAssertNil(EngineConfiguration(maximumOwnedResources: 0))
+        XCTAssertNil(EngineConfiguration(maximumOwnedResources: EngineConfiguration.maximumResourceLimit + 1))
+        XCTAssertNotNil(try configuration(maximumOwnedResources: 1))
+    }
+
+    func testRuntimeConfigurationBoundsStepWorkWithoutChangingStandaloneClockAPI() throws {
+        let highWorkClock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: 0.000_001,
+            maximumElapsedPerAdvance: 0.1,
+            maximumStepsPerAdvance: Int.max
+        ))
+        XCTAssertNil(EngineConfiguration(fixedStepClock: highWorkClock, maximumOwnedResources: 1))
+
+        let boundedClock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: 0.000_001,
+            maximumElapsedPerAdvance: 0.1,
+            maximumStepsPerAdvance: EngineConfiguration.maximumStepsPerAdvance
+        ))
+        XCTAssertNotNil(EngineConfiguration(fixedStepClock: boundedClock, maximumOwnedResources: 1))
+    }
+
+    func testRuntimeRejectsAClockWithDifferentSessionConfiguration() throws {
+        let runtime = EngineRuntime(configuration: try configuration())
+        try runtime.start()
+        var differentClock = FixedStepClock()
+
+        XCTAssertThrowsError(try runtime.advance(clock: &differentClock, elapsedSeconds: 0.02)) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .clockConfigurationMismatch)
+        }
+    }
+
+    func testNativeSimulationUsesSessionPolicyAndStopsWhenRuntimeStops() throws {
+        let runtime = EngineRuntime(configuration: try configuration())
+        try runtime.start()
+        var simulation = try XCTUnwrap(StreetSimulation(runtime: runtime))
+        let start = simulation.snapshot.player.position
+
+        simulation.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        XCTAssertEqual(simulation.snapshot.player.position, start)
+        simulation.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        XCTAssertNotEqual(simulation.snapshot.player.position, start)
+
+        let positionAfterSteps = simulation.snapshot.player.position
+        runtime.shutdown()
+        simulation.advance(elapsed: 1, controls: Controls(throttle: 1))
+        XCTAssertEqual(simulation.snapshot.player.position, positionAfterSteps)
+    }
+
+    func testSimulationCopiesAndNewRoutesKeepIndependentClockAccumulators() throws {
+        let runtime = EngineRuntime(configuration: try configuration())
+        try runtime.start()
+        var original = try XCTUnwrap(StreetSimulation(runtime: runtime))
+        let start = original.snapshot.player.position
+
+        original.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        var copy = original
+        copy.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        XCTAssertNotEqual(copy.snapshot.player.position, start)
+        XCTAssertEqual(original.snapshot.player.position, start)
+
+        original.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        XCTAssertNotEqual(original.snapshot.player.position, start)
+
+        original.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        let originalBeforeRouteCreation = original.snapshot.player.position
+        let secondRoute = try XCTUnwrap(StreetSimulation(runtime: runtime))
+        let secondRouteStart = secondRoute.snapshot.player.position
+        original.advance(elapsed: 0.01, controls: Controls(throttle: 1))
+        XCTAssertNotEqual(original.snapshot.player.position, originalBeforeRouteCreation)
+        XCTAssertEqual(secondRoute.snapshot.player.position, secondRouteStart)
+    }
+
+    func testConfiguredStepDurationPreservesMovementSpeed() throws {
+        let sixtyHz = EngineRuntime(configuration: try configuration(
+            stepIntervalSeconds: 1.0 / 60.0,
+            maximumElapsedPerAdvance: 0.2,
+            maximumStepsPerAdvance: 12
+        ))
+        let fiftyHz = EngineRuntime(configuration: try configuration(
+            stepIntervalSeconds: 0.02,
+            maximumElapsedPerAdvance: 0.2,
+            maximumStepsPerAdvance: 10
+        ))
+        try sixtyHz.start()
+        try fiftyHz.start()
+        var fasterClock = try XCTUnwrap(StreetSimulation(runtime: sixtyHz))
+        var slowerClock = try XCTUnwrap(StreetSimulation(runtime: fiftyHz))
+
+        fasterClock.advance(elapsed: 0.2, controls: Controls(throttle: 1))
+        slowerClock.advance(elapsed: 0.2, controls: Controls(throttle: 1))
+
+        XCTAssertLessThan(simd_distance(fasterClock.snapshot.player.position,
+                                        slowerClock.snapshot.player.position), 0.000_01)
+    }
+
+    func testStreetSimulationRejectsUnsupportedStepIntervals() throws {
+        for interval in [0.000_5, 0.050_1, 1e40] {
+            let runtime = EngineRuntime(configuration: try configuration(stepIntervalSeconds: interval))
+            try runtime.start()
+            XCTAssertNil(StreetSimulation(runtime: runtime), "Unexpected support for step \(interval) seconds")
+            _ = runtime.shutdown()
+        }
+    }
+
+    func testAStoppedSessionCanBeReplacedWithFreshRuntimeSessions() throws {
+        for _ in 0..<3 {
+            let runtime = EngineRuntime(configuration: try configuration())
+            try runtime.start()
+            XCTAssertNotNil(StreetSimulation(runtime: runtime))
+            XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+            XCTAssertNil(StreetSimulation(runtime: runtime))
+        }
+    }
+}

@@ -5,28 +5,41 @@ import Foundation
 import Metal
 
 enum BenchmarkError: Error, CustomStringConvertible {
-    case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
+    case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap, meshFormatMismatch
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --compile-static-gltf INPUT.gltf OUTPUT.json | --compile-static-glb INPUT.glb OUTPUT.json | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --compile-static-gltf INPUT.gltf OUTPUT.json | --compile-static-glb INPUT.glb OUTPUT.json | --compile-static-gltf-binary INPUT.gltf OUTPUT.agmesh | --compile-static-glb-binary INPUT.glb OUTPUT.agmesh | --convert-static-mesh-json INPUT.json OUTPUT.agmesh | --static-mesh-format-check | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --scene-snapshot-check | --scene-snapshot-scale-report | --scene-snapshot-graph-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --ibl-hdr-importance-report | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
         case .incomplete: "The scripted walk-to-drive route did not reach its destination."
+        case .meshFormatMismatch: "JSON and binary mesh decodes did not produce identical SceneMesh values."
         }
     }
 }
 
 func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
-    if args.first == "--compile-static-gltf" || args.first == "--compile-static-glb" {
+    if let first = args.first,
+       ["--compile-static-gltf", "--compile-static-glb",
+        "--compile-static-gltf-binary", "--compile-static-glb-binary"].contains(first) {
         guard args.count == 3, !args[1].isEmpty, !args[2].isEmpty,
               !args[1].hasPrefix("--"), !args[2].hasPrefix("--"),
               args[1].utf8.count <= 4096, args[2].utf8.count <= 4096 else {
             throw BenchmarkError.invalidArguments
         }
         try StaticGLTFCompileCommand.run(sourcePath: args[1], destinationPath: args[2],
-                                         isGLB: args[0] == "--compile-static-glb")
+                                         isGLB: args[0].contains("glb"),
+                                         binaryOutput: args[0].hasSuffix("-binary"))
+        return
+    }
+    if args.first == "--convert-static-mesh-json" {
+        guard args.count == 3, !args[1].isEmpty, !args[2].isEmpty,
+              !args[1].hasPrefix("--"), !args[2].hasPrefix("--"),
+              args[1].utf8.count <= 4096, args[2].utf8.count <= 4096 else {
+            throw BenchmarkError.invalidArguments
+        }
+        try StaticGLTFCompileCommand.convertJSONPack(sourcePath: args[1], destinationPath: args[2])
         return
     }
     if args.first == "--static-mesh-preflight" {
@@ -34,6 +47,10 @@ func run() throws {
             throw BenchmarkError.invalidArguments
         }
         try runStaticMeshPreflight(path: args[1])
+        return
+    }
+    if args == ["--static-mesh-format-check"] {
+        try runStaticMeshFormatReference()
         return
     }
     if args == ["--metalfx-pilot"] { try runFXPilot(); return }
@@ -67,6 +84,9 @@ func run() throws {
         try runFrontageReference(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return
     }
     if args == ["--material-check"] { try runMaterialReference(); return }
+    if args == ["--scene-snapshot-check"] { try runSceneSnapshotReference(); return }
+    if args == ["--scene-snapshot-scale-report"] { try runSceneSnapshotScaleReport(); return }
+    if args == ["--scene-snapshot-graph-check"] { try runSceneSnapshotGraphReference(); return }
     if args == ["--normal-distribution-report"] { try runNormalDistributionReport(); return }
     if args.count == 3, args[0] == "--normal-distribution-report", args[1] == "--evidence-dir",
        !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
@@ -95,6 +115,7 @@ func run() throws {
        !args[2].isEmpty, !args[2].hasPrefix("--"), args[2].utf8.count <= 4096 {
         try runProbeReference(evidenceDirectory: URL(fileURLWithPath: args[2], isDirectory: true)); return
     }
+    if args == ["--ibl-hdr-importance-report"] { try runArbitraryHDRImportanceReport(); return }
     if args == ["--motion-check"] { try runMotionReference(); return }
     if args == ["--subpixel-history-check"] { try runSubpixelHistoryReference(); return }
     if args.count == 3, args[0] == "--subpixel-history-check", args[1] == "--evidence-dir",

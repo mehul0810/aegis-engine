@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import AegisCore
 import ImageIO
+import simd
 
 /// Bounded offline importer for a small, static glTF 2.0 subset.
 /// It emits one internal V5 multi-material mesh, not a general glTF runtime.
@@ -12,11 +13,11 @@ public enum GLTFStaticMeshCompilerError: Error, Equatable {
     case unsupported
     case invalidGeometry
 }
-
 public enum GLTFStaticMeshCompiler {
-    public static let maximumInputBytes = 2 * 1024 * 1024
-    public static let maximumBufferBytes = 1024 * 1024
-    public static let maximumDecodedBaseColorBytes = 384 * 1024
+    public static let maximumInputBytes = 24 * 1024 * 1024
+    public static let maximumBufferBytes = 16 * 1024 * 1024
+    public static let maximumDecodedBaseColorBytes = 4 * 1024 * 1024
+    public static let maximumDecodedMaterialDataBytes = 8 * 1024 * 1024
 
     private struct BufferView {
         let offset: Int
@@ -39,32 +40,70 @@ public enum GLTFStaticMeshCompiler {
         let metallic: Float
         let roughness: Float
         let baseColor: SceneMesh.BaseColor?
+        let metallicRoughnessMap: SceneMesh.LinearTexture?
+        let normalMap: SceneMesh.LinearTexture?
+    }
+
+    private struct EmbeddedImage {
+        let data: Data
+        let mimeType: String
     }
 
     private struct ImageTable {
-        let images: [SceneMesh.BaseColor]
+        let images: [EmbeddedImage]
         let bufferViews: [Int]
     }
 
     /// Compile a self-contained JSON glTF containing one identity node and static triangle primitives.
-    /// Buffers must be embedded base64; external paths, textures, extensions, animation and transforms
-    /// are rejected. The result is deterministic V5 JSON and is re-decoded before it is returned.
+    /// Buffers and supported images must be embedded. Opaque base-color images and linear
+    /// metallic-roughness and tangent-space normal maps are supported; extensions, animation and
+    /// transforms are rejected. The result is deterministic V5 JSON and is re-decoded before return.
     public static func compile(_ source: Data) throws -> Data {
-        try compileJSON(source, binaryChunk: nil, requiresBinaryChunk: false)
+        try encodeJSON(compileMesh(try normalizedInput(source), binaryChunk: nil, requiresBinaryChunk: false))
     }
 
     /// Compile the same bounded static subset from a GLB 2.0 container with one JSON chunk and one
     /// BIN chunk. The BIN chunk is not decompressed and may contain at most three
     /// zero padding bytes after the declared glTF buffer length.
     public static func compileGLB(_ source: Data) throws -> Data {
-        let chunks = try readGLB(source)
-        return try compileJSON(chunks.json, binaryChunk: chunks.binary, requiresBinaryChunk: true)
+        let chunks = try readGLB(normalizedInput(source))
+        return try encodeJSON(compileMesh(chunks.json, binaryChunk: chunks.binary, requiresBinaryChunk: true))
     }
 
-    private static func compileJSON(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> Data {
+    /// Compile the supported glTF subset directly into the bounded binary runtime container.
+    public static func compileBinary(_ source: Data) throws -> Data {
+        try StaticMeshBinaryPack.encode(compileMesh(try normalizedInput(source), binaryChunk: nil,
+                                                    requiresBinaryChunk: false))
+    }
+
+    /// Compile the supported GLB subset directly into the bounded binary runtime container.
+    public static func compileGLBBinary(_ source: Data) throws -> Data {
+        let chunks = try readGLB(normalizedInput(source))
+        return try StaticMeshBinaryPack.encode(compileMesh(chunks.json, binaryChunk: chunks.binary,
+                                                           requiresBinaryChunk: true))
+    }
+
+    /// Data slices can retain a nonzero collection start index. Parser offsets are byte offsets
+    /// relative to the input, so copy only after enforcing the file budget and reset indices to zero.
+    private static func normalizedInput(_ source: Data) throws -> Data {
         guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
-        try JSONShape.validate(source)
+        return source.withUnsafeBytes { bytes in
+            guard let baseAddress = bytes.baseAddress else { return Data() }
+            return Data(bytes: baseAddress, count: bytes.count)
+        }
+    }
+
+    private static func compileMesh(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> SceneMesh {
+        guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
+        guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
+        do {
+            try AssetJSONShape.validate(source)
+        } catch AssetJSONShapeError.tooManyTokens {
+            throw GLTFStaticMeshCompilerError.tooLarge
+        } catch {
+            throw GLTFStaticMeshCompilerError.malformed
+        }
         let root: [String: Any]
         do {
             guard let object = try JSONSerialization.jsonObject(with: source) as? [String: Any] else {
@@ -111,6 +150,7 @@ public enum GLTFStaticMeshCompiler {
         let materialTable = try readMaterials(root["materials"], textureSources: textureSources,
                                               images: images.images)
         let materials = materialTable.materials
+        let requiresTangents = materials.contains { $0.normalMap != nil }
         guard materialTable.usedTextures.count == textureSources.count,
               Set(textureSources).count == images.images.count else {
             throw GLTFStaticMeshCompilerError.unsupported
@@ -127,7 +167,7 @@ public enum GLTFStaticMeshCompiler {
         outputVertices.reserveCapacity(SceneMesh.vertexLimit)
         var outputIndices: [Int] = []
         outputIndices.reserveCapacity(SceneMesh.indexLimit)
-        var outputSubmeshes: [[String: Int]] = []
+        var outputSubmeshes: [SceneMesh.Submesh] = []
         outputSubmeshes.reserveCapacity(primitives.count)
         var usedAccessors = Set<Int>()
         var usedMaterials = Set<Int>()
@@ -139,23 +179,31 @@ public enum GLTFStaticMeshCompiler {
             if let mode = primitive["mode"], try integer(mode) != 4 {
                 throw GLTFStaticMeshCompilerError.unsupported
             }
-            let attributes = try object(primitive["attributes"], allowed: ["POSITION", "NORMAL", "TEXCOORD_0"],
+            let attributes = try object(primitive["attributes"],
+                                        allowed: ["POSITION", "NORMAL", "TEXCOORD_0", "TANGENT"],
                                         required: ["POSITION", "NORMAL"])
             let positionIndex = try accessorIndex(attributes["POSITION"], count: accessors.count)
             let normalIndex = try accessorIndex(attributes["NORMAL"], count: accessors.count)
             let uvIndex = try attributes["TEXCOORD_0"].map { try accessorIndex($0, count: accessors.count) }
+            let tangentIndex = try attributes["TANGENT"].map { try accessorIndex($0, count: accessors.count) }
             let indexAccessorNumber = try accessorIndex(primitive["indices"], count: accessors.count)
             let positionAccessor = accessors[positionIndex]
             let normalAccessor = accessors[normalIndex]
             let indexAccessor = accessors[indexAccessorNumber]
             let materialIndex = try accessorIndex(primitive["material"], count: materials.count)
             usedMaterials.insert(materialIndex)
-            guard materials[materialIndex].baseColor == nil || uvIndex != nil else {
+            let material = materials[materialIndex]
+            guard (material.baseColor == nil && material.metallicRoughnessMap == nil && material.normalMap == nil)
+                    || uvIndex != nil else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+            guard material.normalMap == nil || tangentIndex != nil else {
                 throw GLTFStaticMeshCompilerError.unsupported
             }
             guard (3...SceneMesh.vertexLimit).contains(positionAccessor.count),
                   normalAccessor.count == positionAccessor.count,
                   uvIndex.map({ accessors[$0].count == positionAccessor.count }) ?? true,
+                  tangentIndex.map({ accessors[$0].count == positionAccessor.count }) ?? true,
                   (3...SceneMesh.indexLimit).contains(indexAccessor.count), indexAccessor.count.isMultiple(of: 3)
             else { throw GLTFStaticMeshCompilerError.invalidGeometry }
             let vertexBase = vertexTotal
@@ -182,6 +230,18 @@ public enum GLTFStaticMeshCompiler {
             } else {
                 uvs = Array(repeating: [0, 0], count: positions.count)
             }
+            let tangents: [[Float]]?
+            if let tangentIndex {
+                usedAccessors.insert(tangentIndex)
+                tangents = try readVectors(accessors[tangentIndex], expectedType: "VEC4", componentType: 5126,
+                                           valueRange: -1...1, unitNormal: false, views: views, buffer: buffer)
+            } else if requiresTangents {
+                // Unmapped primitives still need a valid vertex frame because SceneMesh stores one
+                // shared vertex layout. Their placeholder frame is never sampled by a mapped material.
+                tangents = normals.map(Self.fallbackTangent)
+            } else {
+                tangents = nil
+            }
             usedAccessors.insert(indexAccessorNumber)
             let indices = try readIndices(indexAccessor, views: views, buffer: buffer)
             guard indices.count >= 3, indices.count.isMultiple(of: 3),
@@ -199,14 +259,25 @@ public enum GLTFStaticMeshCompiler {
                 let z = u.0 * v.1 - u.1 * v.0
                 guard x * x + y * y + z * z > 1e-10 else { throw GLTFStaticMeshCompilerError.invalidGeometry }
             }
-            let vertices: [[Double]] = positions.indices.map { i in
-                [positions[i][0], positions[i][1], positions[i][2], normals[i][0], normals[i][1], normals[i][2],
-                 uvs[i][0], uvs[i][1]].map(Double.init)
+            var vertices: [[Double]] = []
+            vertices.reserveCapacity(positions.count)
+            for index in positions.indices {
+                var vertex = [positions[index][0], positions[index][1], positions[index][2],
+                              normals[index][0], normals[index][1], normals[index][2],
+                              uvs[index][0], uvs[index][1]].map(Double.init)
+                if requiresTangents {
+                    guard let tangents else { throw GLTFStaticMeshCompilerError.invalidGeometry }
+                    vertex.append(contentsOf: tangents[index].map(Double.init))
+                }
+                vertices.append(vertex)
             }
             outputVertices.append(contentsOf: vertices)
             outputIndices.append(contentsOf: indices.map { Int($0) + vertexBase })
-            outputSubmeshes.append(["indexStart": indexStart, "indexCount": indices.count,
-                                    "material": materialIndex])
+            guard let submesh = SceneMesh.Submesh(indexRange: indexStart..<(indexStart + indices.count),
+                                                  material: .init(rawValue: UInt16(materialIndex))) else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
+            outputSubmeshes.append(submesh)
         }
         guard usedAccessors.count == accessors.count, usedMaterials.count == materials.count else {
             throw GLTFStaticMeshCompilerError.unsupported
@@ -216,33 +287,115 @@ public enum GLTFStaticMeshCompiler {
         guard usedViews.count == views.count else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        let outputMaterials: [[String: Any]] = materials.enumerated().map { index, material in
+        let vertices = outputVertices.map { item -> SceneMesh.Vertex in
+            let tangent: SIMD4<Float>? = requiresTangents
+                ? [Float(item[8]), Float(item[9]), Float(item[10]), Float(item[11])] : nil
+            return SceneMesh.Vertex(position: [Float(item[0]), Float(item[1]), Float(item[2])],
+                                    normal: [Float(item[3]), Float(item[4]), Float(item[5])],
+                                    uv: [Float(item[6]), Float(item[7])], tangent: tangent)
+        }
+        let outputMaterials = try materials.enumerated().map { index, material -> SceneMesh.Material in
+            guard let factors = SceneMesh.MetallicRoughness(metallic: material.metallic,
+                                                            roughness: material.roughness),
+                  let result = SceneMesh.Material(handle: .init(rawValue: UInt16(index)),
+                                                  linearColor: material.color,
+                                                  baseColor: material.baseColor,
+                                                  metallicRoughness: factors,
+                                                  metallicRoughnessMap: material.metallicRoughnessMap,
+                                                  normalMap: material.normalMap) else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
+            return result
+        }
+        guard let mesh = SceneMesh(vertices: vertices, indices: outputIndices.map(UInt16.init),
+                                   materials: outputMaterials, submeshes: outputSubmeshes),
+              mesh.vertices.count == vertexTotal, mesh.indices.count == indexTotal,
+              mesh.materials.count == materials.count, mesh.submeshes.count == primitives.count else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        return mesh
+    }
+
+    private static func encodeJSON(_ mesh: SceneMesh) throws -> Data {
+        // Bound expanded image strings before allocating per-material Base64 copies. Keep this
+        // representation-specific check out of the direct binary compile path.
+        var encodedTextureBytes = 0
+
+        func includeTexture(width: Int, height: Int, byteCount: Int) throws {
+            guard (1...256).contains(width), (1...256).contains(height) else {
+                throw GLTFStaticMeshCompilerError.tooLarge
+            }
+            let roundedBytes = byteCount.addingReportingOverflow(2)
+            guard !roundedBytes.overflow else { throw GLTFStaticMeshCompilerError.tooLarge }
+            let encodedBytes = (roundedBytes.partialValue / 3).multipliedReportingOverflow(by: 4)
+            guard !encodedBytes.overflow else { throw GLTFStaticMeshCompilerError.tooLarge }
+            let total = encodedTextureBytes.addingReportingOverflow(encodedBytes.partialValue)
+            guard !total.overflow, total.partialValue <= StaticMeshPack.maximumBytes else {
+                throw GLTFStaticMeshCompilerError.tooLarge
+            }
+            encodedTextureBytes = total.partialValue
+        }
+
+        for material in mesh.materials {
+            if let image = material.baseColor {
+                try includeTexture(width: image.width, height: image.height, byteCount: image.rgba.count)
+            }
+            if let image = material.metallicRoughnessMap {
+                try includeTexture(width: image.width, height: image.height, byteCount: image.rgba.count)
+            }
+            if let image = material.normalMap {
+                try includeTexture(width: image.width, height: image.height, byteCount: image.rgba.count)
+            }
+        }
+        let vertices: [[Double]] = mesh.vertices.map { vertex in
+            var row = [vertex.position.x, vertex.position.y, vertex.position.z,
+                       vertex.normal.x, vertex.normal.y, vertex.normal.z, vertex.uv.x, vertex.uv.y]
+                .map(Double.init)
+            if let tangent = vertex.tangent {
+                row.append(contentsOf: [tangent.x, tangent.y, tangent.z, tangent.w].map(Double.init))
+            }
+            return row
+        }
+        let materials = try mesh.materials.map { material -> [String: Any] in
+            guard let factors = material.metallicRoughness else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
             var packed: [String: Any] = [
-                "id": index,
-                "linearColor": [Double(material.color.x), Double(material.color.y), Double(material.color.z)],
-                "metallicRoughness": ["metallic": Double(material.metallic),
-                                      "roughness": Double(material.roughness)]
+                "id": Int(material.handle.rawValue),
+                "linearColor": [Double(material.linearColor.x), Double(material.linearColor.y),
+                                Double(material.linearColor.z)],
+                "metallicRoughness": ["metallic": Double(factors.metallic),
+                                      "roughness": Double(factors.roughness)]
             ]
             if let image = material.baseColor {
                 packed["baseColor"] = ["width": image.width, "height": image.height,
                                        "srgbRGBA": Data(image.rgba).base64EncodedString()]
             }
+            if let image = material.metallicRoughnessMap {
+                packed["metallicRoughnessMap"] = ["width": image.width, "height": image.height,
+                                                  "linearRGBA": Data(image.rgba).base64EncodedString()]
+            }
+            if let image = material.normalMap {
+                packed["normalMap"] = ["width": image.width, "height": image.height,
+                                       "linearRGBA": Data(image.rgba).base64EncodedString()]
+            }
             return packed
+        }
+        let submeshes = mesh.submeshes.map { submesh in
+            ["indexStart": submesh.indexRange.lowerBound, "indexCount": submesh.indexRange.count,
+             "material": Int(submesh.material.rawValue)]
         }
         let data: Data
         do {
-            data = try JSONSerialization.data(withJSONObject: ["version": 5, "vertices": outputVertices,
-                                                                "indices": outputIndices, "materials": outputMaterials,
-                                                                "submeshes": outputSubmeshes],
+            data = try JSONSerialization.data(withJSONObject: ["version": 5, "vertices": vertices,
+                                                                "indices": mesh.indices.map(Int.init),
+                                                                "materials": materials, "submeshes": submeshes],
                                               options: [.sortedKeys])
         } catch { throw GLTFStaticMeshCompilerError.invalidGeometry }
         guard data.count <= StaticMeshPack.maximumBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         do {
-            let mesh = try StaticMeshPack.decode(data)
-            guard mesh.vertices.count == vertexTotal, mesh.indices.count == indexTotal,
-                  mesh.materials.count == materials.count, mesh.submeshes.count == primitives.count else {
-                throw GLTFStaticMeshCompilerError.invalidGeometry
-            }
+            let decoded = try StaticMeshPack.decode(data)
+            guard decoded == mesh else { throw GLTFStaticMeshCompilerError.invalidGeometry }
         } catch { throw GLTFStaticMeshCompilerError.invalidGeometry }
         return data
     }
@@ -378,16 +531,22 @@ public enum GLTFStaticMeshCompiler {
     }
 
     private static func readMaterials(_ value: Any?, textureSources: [Int],
-                                      images: [SceneMesh.BaseColor]) throws ->
+                                      images: [EmbeddedImage]) throws ->
         (materials: [Material], usedTextures: Set<Int>) {
         guard let raw = value as? [Any], (1...16).contains(raw.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
         var usedTextures = Set<Int>()
+        var baseColorCache: [Int: SceneMesh.BaseColor] = [:]
+        var materialDataCache: [Int: SceneMesh.LinearTexture] = [:]
+        var decodedBaseColorBytes = 0
+        var decodedMaterialDataBytes = 0
         let materials = try raw.map { item in
-            let material = try object(item, allowed: ["pbrMetallicRoughness"], required: ["pbrMetallicRoughness"])
+            let material = try object(item, allowed: ["pbrMetallicRoughness", "normalTexture"],
+                                      required: ["pbrMetallicRoughness"])
             let pbr = try object(material["pbrMetallicRoughness"],
-                                 allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture"],
+                                 allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture",
+                                           "metallicRoughnessTexture"],
                                  required: [])
             let colorValues = try pbr["baseColorFactor"].map { try numberVector($0, count: 4) } ?? [1, 1, 1, 1]
             let metallicValue = try pbr["metallicFactor"].map(number) ?? 1
@@ -405,12 +564,86 @@ public enum GLTFStaticMeshCompiler {
                 let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
                 let imageIndex = textureSources[textureIndex]
                 usedTextures.insert(textureIndex)
-                baseColor = images[imageIndex]
+                if let cached = baseColorCache[imageIndex] {
+                    baseColor = cached
+                } else {
+                    let image = images[imageIndex]
+                    let decoded = try decodeBaseColor(
+                        image.data, mimeType: image.mimeType,
+                        remainingDecodedBytes: Self.maximumDecodedBaseColorBytes - decodedBaseColorBytes
+                    )
+                    let total = decodedBaseColorBytes.addingReportingOverflow(decoded.rgba.count)
+                    guard !total.overflow, total.partialValue <= Self.maximumDecodedBaseColorBytes else {
+                        throw GLTFStaticMeshCompilerError.tooLarge
+                    }
+                    decodedBaseColorBytes = total.partialValue
+                    baseColorCache[imageIndex] = decoded
+                    baseColor = decoded
+                }
             } else {
                 baseColor = nil
             }
+            let metallicRoughnessMap: SceneMesh.LinearTexture?
+            if let textureInfo = pbr["metallicRoughnessTexture"] {
+                let info = try object(textureInfo, allowed: ["index", "texCoord"], required: ["index"])
+                guard (try optionalInteger(info["texCoord"]) ?? 0) == 0 else {
+                    throw GLTFStaticMeshCompilerError.unsupported
+                }
+                let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
+                let imageIndex = textureSources[textureIndex]
+                usedTextures.insert(textureIndex)
+                if let cached = materialDataCache[imageIndex] {
+                    metallicRoughnessMap = cached
+                } else {
+                    let image = images[imageIndex]
+                    let decoded = try decodeLinearTexture(
+                        image.data, mimeType: image.mimeType,
+                        remainingDecodedBytes: Self.maximumDecodedMaterialDataBytes - decodedMaterialDataBytes
+                    )
+                    let total = decodedMaterialDataBytes.addingReportingOverflow(decoded.rgba.count)
+                    guard !total.overflow, total.partialValue <= Self.maximumDecodedMaterialDataBytes else {
+                        throw GLTFStaticMeshCompilerError.tooLarge
+                    }
+                    decodedMaterialDataBytes = total.partialValue
+                    materialDataCache[imageIndex] = decoded
+                    metallicRoughnessMap = decoded
+                }
+            } else {
+                metallicRoughnessMap = nil
+            }
+            let normalMap: SceneMesh.LinearTexture?
+            if let textureInfo = material["normalTexture"] {
+                let info = try object(textureInfo, allowed: ["index", "texCoord", "scale"], required: ["index"])
+                guard (try optionalInteger(info["texCoord"]) ?? 0) == 0,
+                      (try info["scale"].map(number) ?? 1) == 1 else {
+                    throw GLTFStaticMeshCompilerError.unsupported
+                }
+                let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
+                let imageIndex = textureSources[textureIndex]
+                usedTextures.insert(textureIndex)
+                if let cached = materialDataCache[imageIndex] {
+                    normalMap = cached
+                } else {
+                    let image = images[imageIndex]
+                    let decoded = try decodeLinearTexture(
+                        image.data, mimeType: image.mimeType,
+                        remainingDecodedBytes: Self.maximumDecodedMaterialDataBytes - decodedMaterialDataBytes
+                    )
+                    let total = decodedMaterialDataBytes.addingReportingOverflow(decoded.rgba.count)
+                    guard !total.overflow, total.partialValue <= Self.maximumDecodedMaterialDataBytes else {
+                        throw GLTFStaticMeshCompilerError.tooLarge
+                    }
+                    decodedMaterialDataBytes = total.partialValue
+                    materialDataCache[imageIndex] = decoded
+                    normalMap = decoded
+                }
+            } else {
+                normalMap = nil
+            }
             return Material(color: [Float(colorValues[0]), Float(colorValues[1]), Float(colorValues[2])],
-                            metallic: Float(metallicValue), roughness: Float(roughnessValue), baseColor: baseColor)
+                            metallic: Float(metallicValue), roughness: Float(roughnessValue),
+                            baseColor: baseColor, metallicRoughnessMap: metallicRoughnessMap,
+                            normalMap: normalMap)
         }
         return (materials, usedTextures)
     }
@@ -451,8 +684,8 @@ public enum GLTFStaticMeshCompiler {
         guard let raw = value as? [Any], (1...16).contains(raw.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
-        var decodedBytes = 0
-        var images: [SceneMesh.BaseColor] = []
+        var encodedBytes = 0
+        var images: [EmbeddedImage] = []
         var viewIndices: [Int] = []
         images.reserveCapacity(raw.count)
         viewIndices.reserveCapacity(raw.count)
@@ -469,11 +702,13 @@ public enum GLTFStaticMeshCompiler {
             guard !end.overflow, end.partialValue <= buffer.count else {
                 throw GLTFStaticMeshCompilerError.invalidGeometry
             }
+            let total = encodedBytes.addingReportingOverflow(view.length)
+            guard !total.overflow, total.partialValue <= maximumBufferBytes else {
+                throw GLTFStaticMeshCompilerError.tooLarge
+            }
+            encodedBytes = total.partialValue
             let data = buffer.subdata(in: view.offset..<end.partialValue)
-            let decoded = try decodeBaseColor(data, mimeType: mimeType,
-                                              remainingDecodedBytes: Self.maximumDecodedBaseColorBytes - decodedBytes)
-            decodedBytes += decoded.rgba.count
-            images.append(decoded)
+            images.append(EmbeddedImage(data: data, mimeType: mimeType))
             viewIndices.append(viewIndex)
         }
         return ImageTable(images: images, bufferViews: viewIndices)
@@ -528,6 +763,105 @@ public enum GLTFStaticMeshCompiler {
         return result
     }
 
+    private static func decodeLinearTexture(_ data: Data, mimeType: String,
+                                            remainingDecodedBytes: Int) throws -> SceneMesh.LinearTexture {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let type = CGImageSourceGetType(source) as String? else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let expectedType = mimeType == "image/png" ? "public.png" : "public.jpeg"
+        guard type == expectedType,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let rawWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let rawHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let width = rawWidth.intValue, height = rawHeight.intValue
+        guard (1...SceneMesh.LinearTexture.maximumDimension).contains(width),
+              (1...SceneMesh.LinearTexture.maximumDimension).contains(height) else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let pixels = width.multipliedReportingOverflow(by: height)
+        let byteCount = pixels.partialValue.multipliedReportingOverflow(by: 4)
+        guard !pixels.overflow, !byteCount.overflow, byteCount.partialValue <= remainingDecodedBytes else {
+            throw GLTFStaticMeshCompilerError.tooLarge
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options),
+              cgImage.width == width, cgImage.height == height, !cgImage.isMask,
+              cgImage.bitsPerComponent == 8,
+              let sourceColorSpace = cgImage.colorSpace,
+              sourceColorSpace.model == .rgb, sourceColorSpace.numberOfComponents == 3,
+              let rgba = linearRGBA8Pixels(from: cgImage, width: width, height: height) else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
+        // Read bounded decoded samples directly. Drawing through a Core Graphics context
+        // can premultiply alpha or apply a color transform, both of which alter data channels.
+        guard let result = SceneMesh.LinearTexture(width: width, height: height, rgba: rgba) else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        return result
+    }
+
+    private static func linearRGBA8Pixels(from image: CGImage, width: Int, height: Int) -> [UInt8]? {
+        guard let providerData = image.dataProvider?.data as Data? else { return nil }
+        let bytesPerPixel = image.bitsPerPixel / 8
+        guard image.bitsPerComponent == 8, bytesPerPixel == 3 || bytesPerPixel == 4 else { return nil }
+        let minimumRowBytes = width.multipliedReportingOverflow(by: bytesPerPixel)
+        let providerByteCount = image.bytesPerRow.multipliedReportingOverflow(by: height)
+        guard !minimumRowBytes.overflow, image.bytesPerRow >= minimumRowBytes.partialValue,
+              !providerByteCount.overflow, providerData.count >= providerByteCount.partialValue else { return nil }
+
+        let alphaInfo = image.alphaInfo
+        if bytesPerPixel == 3, alphaInfo != .none { return nil }
+        if bytesPerPixel == 4, image.bitmapInfo.contains(.byteOrder32Little) { return nil }
+
+        var rgba = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let sourceRow = y * image.bytesPerRow
+            for x in 0..<width {
+                let source = sourceRow + x * bytesPerPixel
+                let destination = (y * width + x) * 4
+                let redOffset: Int
+                let alphaOffset: Int?
+                switch alphaInfo {
+                case .none, .noneSkipLast:
+                    redOffset = 0
+                    alphaOffset = nil
+                case .noneSkipFirst:
+                    redOffset = 1
+                    alphaOffset = nil
+                case .last:
+                    redOffset = 0
+                    alphaOffset = 3
+                case .first:
+                    redOffset = 1
+                    alphaOffset = 0
+                case .premultipliedLast:
+                    redOffset = 0
+                    alphaOffset = 3
+                case .premultipliedFirst:
+                    redOffset = 1
+                    alphaOffset = 0
+                default:
+                    return nil
+                }
+                guard redOffset + 2 < bytesPerPixel else { return nil }
+                let alpha = alphaOffset.map { providerData[source + $0] } ?? 255
+                if alphaInfo == .premultipliedFirst || alphaInfo == .premultipliedLast {
+                    // Unpremultiplying 8-bit channels loses information for partial alpha.
+                    // Opaque premultiplied samples are byte-identical and safe to copy.
+                    guard alpha == 255 else { return nil }
+                }
+                rgba[destination] = providerData[source + redOffset]
+                rgba[destination + 1] = providerData[source + redOffset + 1]
+                rgba[destination + 2] = providerData[source + redOffset + 2]
+                rgba[destination + 3] = alpha
+            }
+        }
+        return rgba
+    }
+
     private static func readVectors(_ accessor: Accessor, expectedType: String, componentType: Int,
                                     valueRange: ClosedRange<Float>, unitNormal: Bool,
                                     views: [BufferView], buffer: Data) throws -> [[Float]] {
@@ -535,7 +869,13 @@ public enum GLTFStaticMeshCompiler {
               accessor.count <= SceneMesh.vertexLimit else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        let componentCount = expectedType == "VEC3" ? 3 : 2
+        let componentCount: Int
+        switch expectedType {
+        case "VEC2": componentCount = 2
+        case "VEC3": componentCount = 3
+        case "VEC4": componentCount = 4
+        default: throw GLTFStaticMeshCompilerError.unsupported
+        }
         let elementBytes = componentCount * MemoryLayout<UInt32>.size
         let start = try layout(accessor, elementBytes: elementBytes, componentBytes: 4, views: views,
                                vertexAttribute: true)
@@ -570,6 +910,20 @@ public enum GLTFStaticMeshCompiler {
             vectors.append(vector)
         }
         return vectors
+    }
+
+    private static func fallbackTangent(_ normal: [Float]) -> [Float] {
+        let direction = SIMD3<Float>(normal[0], normal[1], normal[2])
+        let axis: SIMD3<Float>
+        if abs(direction.x) <= abs(direction.y) && abs(direction.x) <= abs(direction.z) {
+            axis = [1, 0, 0]
+        } else if abs(direction.y) <= abs(direction.z) {
+            axis = [0, 1, 0]
+        } else {
+            axis = [0, 0, 1]
+        }
+        let tangent = simd_normalize(simd_cross(axis, direction))
+        return [tangent.x, tangent.y, tangent.z, 1]
     }
 
     private static func readIndices(_ accessor: Accessor, views: [BufferView], buffer: Data) throws -> [UInt16] {
@@ -708,36 +1062,5 @@ public enum GLTFStaticMeshCompiler {
     private static func numberVector(_ value: Any, count: Int) throws -> [Double] {
         guard let items = value as? [Any], items.count == count else { throw GLTFStaticMeshCompilerError.malformed }
         return try items.map(number)
-    }
-}
-
-private enum JSONShape {
-    static func validate(_ data: Data) throws {
-        var depth = 0
-        var tokens = 0
-        var inString = false
-        var escaped = false
-        for byte in data {
-            if inString {
-                if escaped { escaped = false }
-                else if byte == 0x5c { escaped = true }
-                else if byte == 0x22 { inString = false }
-                continue
-            }
-            switch byte {
-            case 0x22: inString = true; tokens += 1
-            case 0x7b, 0x5b:
-                depth += 1
-                tokens += 1
-                guard depth <= 16 else { throw GLTFStaticMeshCompilerError.malformed }
-            case 0x7d, 0x5d:
-                depth -= 1
-                guard depth >= 0 else { throw GLTFStaticMeshCompilerError.malformed }
-            case 0x2c, 0x3a: tokens += 1
-            default: break
-            }
-            guard tokens <= 100_000 else { throw GLTFStaticMeshCompilerError.tooLarge }
-        }
-        guard depth == 0, !inString, !escaped else { throw GLTFStaticMeshCompilerError.malformed }
     }
 }

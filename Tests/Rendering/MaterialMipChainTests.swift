@@ -34,5 +34,11 @@ final class MaterialMipChainTests: XCTestCase {
         XCTAssertEqual(levels.count, 9)
         XCTAssertEqual(levels.reduce(0) { $0 + $1.rgba.count }, 349_524)
         XCTAssertEqual(levels.last?.rgba, [128, 128, 128, 128])
+
+        let large = try XCTUnwrap(MaterialMipChain.make(width: 1_024, height: 1_024,
+            rgba: [UInt8](repeating: 128, count: 1_024 * 1_024 * 4), encoding: .linear))
+        XCTAssertEqual(large.count, 11)
+        XCTAssertEqual(large.reduce(0) { $0 + $1.rgba.count }, 5_592_404)
+        XCTAssertEqual(large.last?.rgba, [128, 128, 128, 128])
     }
 }

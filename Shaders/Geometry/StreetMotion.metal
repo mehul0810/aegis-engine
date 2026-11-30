@@ -4,7 +4,15 @@ using namespace metal;
 // Match Street.metal's vertex, instance and camera layouts and world transform.
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
-struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
+struct Camera {
+    float4x4 viewProjection;
+    float4 eye;
+    float4 lightPositionRange;
+    float4 lightColorIntensity;
+    float4 lightRegion;
+    float4 directionalLightDirection;
+    float4 directionalLightColorIntensity;
+};
 struct MotionUniform { float4x4 previousViewProjection; float4 viewportAndPair; };
 struct MotionVarying { float4 position [[position]]; float4 previousClip; };
 

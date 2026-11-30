@@ -18,6 +18,16 @@ jobs:
       - run: python3 Scripts/test-analyze-frame-intervals.py
       - run: swift test
       - run: swift build -c release
+      - name: Compile Metal shader sources
+        run: python3 Scripts/compile-metal-shaders.py
+      - name: Check arbitrary-HDR specular sampling against the independent oracle
+        run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - name: Verify the exact remote consumer pin
+        run: python3 Scripts/test-clean-room-consumer.py
+      - name: Run the consumer against its reviewed remote pin
+        run: swift run -c release --force-resolved-versions --package-path Examples/CleanRoomGame CleanRoomGame
+      - name: Run the consumer against the candidate checkout
+        run: python3 Scripts/run-clean-room-candidate.py
       - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-static-gltf-compiler.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"

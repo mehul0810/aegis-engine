@@ -18,24 +18,54 @@ private let probeBackground = SIMD3<Double>(repeating: 0.1)
 private let probeAmplitude = SIMD3<Double>(12, 8, 4)
 private let probeConstant = SIMD3<Double>(1.5, 0.75, 0.35)
 let probeBase = SIMD3<Double>(0.8, 0.5, 0.2)
-private let probeExponent = 64.0
+let probeExponent = 64.0
+
+struct ProbeLobe {
+    let axis: SIMD3<Double>
+    let amplitude: SIMD3<Double>
+
+    init(axis: SIMD3<Double>, amplitude: SIMD3<Double>) {
+        self.axis = simd_normalize(axis)
+        self.amplitude = amplitude
+    }
+}
 
 enum ProbeFixture: String, CaseIterable {
-    case forward, offAxis, constant
-    var mean: SIMD3<Double> {
-        self == .constant ? probeConstant : probeBackground + probeAmplitude / (2 * (probeExponent + 1))
-    }
-    var directionalAxis: SIMD3<Double> {
-        self == .forward ? [0, 0, 1] : [sqrt(0.75), 0, 0.5]
+    case forward, offAxis, constant, multiLobe
+
+    var lobes: [ProbeLobe] {
+        switch self {
+        case .forward:
+            return [ProbeLobe(axis: [0, 0, 1], amplitude: probeAmplitude)]
+        case .offAxis:
+            return [ProbeLobe(axis: [sqrt(0.75), 0, 0.5], amplitude: probeAmplitude)]
+        case .constant:
+            return []
+        case .multiLobe:
+            return [
+                ProbeLobe(axis: [0.42, 0.57, 0.71], amplitude: [7, 2, 5]),
+                ProbeLobe(axis: [-0.6, 0.3, 0.74], amplitude: [3, 6, 1]),
+            ]
+        }
     }
 
-    func radiance(lobeIntensity: Double) -> SIMD3<Double> {
-        self == .constant ? probeConstant : probeBackground + probeAmplitude * lobeIntensity
+    var mean: SIMD3<Double> {
+        self == .constant
+            ? probeConstant
+            : probeBackground + lobes.reduce(.zero) { $0 + $1.amplitude / (2 * (probeExponent + 1)) }
+    }
+
+    func radiance(lobeIntensities: [Double]) -> SIMD3<Double> {
+        guard self != .constant, lobes.count == lobeIntensities.count else { return probeConstant }
+        return zip(lobes, lobeIntensities).reduce(probeBackground) { result, item in
+            result + item.0.amplitude * item.1
+        }
     }
 
     func radiance(_ direction: SIMD3<Double>) -> SIMD3<Double> {
         if self == .constant { return probeConstant }
-        return radiance(lobeIntensity: pow(max(0, simd_dot(direction, directionalAxis)), probeExponent))
+        let intensities = lobes.map { pow(max(0, simd_dot(direction, $0.axis)), probeExponent) }
+        return radiance(lobeIntensities: intensities)
     }
 }
 struct ProbeMaterial {

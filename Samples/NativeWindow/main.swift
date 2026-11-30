@@ -22,6 +22,7 @@ do {
     var filteredShadows = false
     var environmentLab = false
     var frustumCulling = false
+    var snapshotLab = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -47,6 +48,8 @@ do {
             environmentLab = true
         case "--frustum-culling" where !frustumCulling:
             frustumCulling = true
+        case "--snapshot-lab" where !snapshotLab:
+            snapshotLab = true
         case "--fps" where !hasFrameRate:
             guard let value = arguments.popFirst(), let number = Int(value),
                   let parsed = NativeStreetFrameRate(rawValue: number) else { throw DemoArgumentsError.usage }
@@ -62,6 +65,13 @@ do {
         }
     }
     guard !filteredShadows || shadowLab else { throw DemoArgumentsError.usage }
+    if snapshotLab {
+        guard !smoke, !continuity, !materialLab, !mappedMaterialLab, !instancedMaterials,
+              !frontageLab, !shadowLab, !filteredShadows, !environmentLab, !frustumCulling,
+              intervalsURL == nil, !hasFrameRate else { throw DemoArgumentsError.usage }
+        try SnapshotLabScene.run()
+        exit(EXIT_SUCCESS)
+    }
     // Original synthetic swatch, not production art. It is decorative and has no collider.
     let decoration: SceneMesh?
     if materialLab || mappedMaterialLab {
@@ -153,7 +163,7 @@ do {
                             staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--snapshot-lab] [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

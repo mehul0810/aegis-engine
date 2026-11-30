@@ -19,7 +19,7 @@ let package = Package(
         // A root-relative target keeps the canonical shaders outside the engine source tree.
         // Explicit source and resource paths prevent other subsystems entering this module.
         .target(name: "AegisMetal", dependencies: ["AegisCore"], path: ".",
-                exclude: ["Benchmarks", "Documentation", "Samples", "Scripts", "Tests", "Sources/Core", "Sources/Assets",
+                exclude: ["Benchmarks", "Documentation", "Examples", "Samples", "Scripts", "Tests", "Sources/Core", "Sources/Assets",
                           "Sources/Platform", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CAPABILITIES.json", "CONTRIBUTING.md", "GEMINI.md", "PERFORMANCE.md", "README.md",
                           "ROADMAP.md", "SECURITY.md", "TESTING.md"],

@@ -31,6 +31,193 @@ final class StaticMeshPackTests: XCTestCase {
         }
     }
 
+    func testLegacyJSONTextureDimensionRemainsLimitedTo256Pixels() throws {
+        let rgba = Data(repeating: 127, count: 257 * 4).base64EncodedString()
+        let color: [String: Any] = ["width": 257, "height": 1, "srgbRGBA": rgba]
+        let legacyV2 = [
+            "version": 2,
+            "vertices": [[0, 0, 0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 1, 1, 0],
+                          [0, 1, 0, 0, 0, 1, 0, 1]],
+            "indices": [0, 1, 2],
+            "linearColor": [1, 1, 1],
+            "baseColor": color,
+        ] as [String: Any]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyV2)
+        XCTAssertLessThan(legacyData.count, StaticMeshPack.maximumBytes)
+        XCTAssertThrowsError(try StaticMeshPack.decode(legacyData)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+        }
+
+        var multiMaterial = multiMaterialFixture()
+        var materials = try XCTUnwrap(multiMaterial["materials"] as? [[String: Any]])
+        materials[0]["baseColor"] = color
+        multiMaterial["materials"] = materials
+        let multiMaterialData = try JSONSerialization.data(withJSONObject: multiMaterial)
+        XCTAssertLessThan(multiMaterialData.count, StaticMeshPack.maximumBytes)
+        XCTAssertThrowsError(try StaticMeshPack.decode(multiMaterialData)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+        }
+    }
+
+    func testFileReaderAppliesLegacyJSONLimitBeforeReadingTheWholeFile() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aegis-oversized-json-\(UUID().uuidString).mesh")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(repeating: 0x20, count: StaticMeshPack.maximumBytes + 1).write(to: file)
+
+        XCTAssertThrowsError(try StaticMeshPack.read(from: file)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .tooLarge)
+        }
+    }
+
+    func testRejectsOverLimitLegacyJSONCollectionsAndNesting() throws {
+        let base: [String: Any] = [
+            "version": 1,
+            "vertices": [[0, 0, 0, 0, 0, 1], [1, 0, 0, 0, 0, 1], [0, 1, 0, 0, 0, 1]],
+            "indices": [0, 1, 2],
+            "linearColor": [0.3, 0.5, 0.7],
+        ]
+        var tooManyVertices = base
+        var oversizedVertexRows: [Any] = Array(repeating: [0, 0, 0, 0, 0, 1],
+                                               count: SceneMesh.vertexLimit)
+        oversizedVertexRows.append("not a vertex row")
+        tooManyVertices["vertices"] = oversizedVertexRows
+        var tooWideVertex = base
+        tooWideVertex["vertices"] = [[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, "not a component"]]
+        var tooManyIndices = base
+        var oversizedIndices: [Any] = Array(repeating: 0, count: SceneMesh.indexLimit)
+        oversizedIndices.append("not an index")
+        tooManyIndices["indices"] = oversizedIndices
+        var tooWideColor = base
+        tooWideColor["linearColor"] = [0, 0, 0, "not a color component"]
+
+        var tooManyMaterials = multiMaterialFixture()
+        var oversizedMaterials: [Any] = Array(
+            repeating: ["id": 7, "linearColor": [1, 1, 1]], count: SceneMesh.materialLimit
+        )
+        oversizedMaterials.append("not a material")
+        tooManyMaterials["materials"] = oversizedMaterials
+        var tooManySubmeshes = multiMaterialFixture()
+        var oversizedSubmeshes: [Any] = Array(
+            repeating: ["indexStart": 0, "indexCount": 3, "material": 7],
+            count: SceneMesh.submeshLimit
+        )
+        oversizedSubmeshes.append("not a submesh")
+        tooManySubmeshes["submeshes"] = oversizedSubmeshes
+
+        var nested = String(decoding: try bytes(), as: UTF8.self)
+        nested.removeLast()
+        nested += ",\"ignored\":" + String(repeating: "[", count: 17)
+            + "0" + String(repeating: "]", count: 17) + "}"
+
+        let collectionPayloads = try [
+            JSONSerialization.data(withJSONObject: tooManyVertices),
+            JSONSerialization.data(withJSONObject: tooWideVertex),
+            JSONSerialization.data(withJSONObject: tooManyIndices),
+            JSONSerialization.data(withJSONObject: tooWideColor),
+            JSONSerialization.data(withJSONObject: tooManyMaterials),
+            JSONSerialization.data(withJSONObject: tooManySubmeshes),
+        ]
+        for payload in collectionPayloads {
+            XCTAssertLessThanOrEqual(payload.count, StaticMeshPack.maximumBytes)
+            XCTAssertThrowsError(try StaticMeshPack.decode(payload)) {
+                XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+            }
+        }
+        let excessiveNesting = Data(nested.utf8)
+        XCTAssertLessThanOrEqual(excessiveNesting.count, StaticMeshPack.maximumBytes)
+        XCTAssertThrowsError(try StaticMeshPack.decode(excessiveNesting)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+    }
+
+    func testPreflightReadsUnicodeJSONStructureWithoutChangingEncodingSupport() throws {
+        let original = try bytes()
+        var source = String(decoding: original, as: UTF8.self)
+        source.removeLast()
+        source += ",\"ignored\":\"Ģ\"}"
+        let expected = try StaticMeshPack.decode(original)
+        let encodings: [(String.Encoding, [UInt8])] = [
+            (.utf8, [0xEF, 0xBB, 0xBF]),
+            (.utf16LittleEndian, [0xFF, 0xFE]),
+            (.utf16BigEndian, [0xFE, 0xFF]),
+            (.utf16LittleEndian, []),
+            (.utf16BigEndian, []),
+        ]
+        for (encoding, byteOrderMark) in encodings {
+            let text = try XCTUnwrap(source.data(using: encoding))
+            let encoded = Data(byteOrderMark) + text
+            do {
+                let decoded = try StaticMeshPack.decode(encoded)
+                XCTAssertEqual(decoded, expected)
+            } catch {
+                XCTFail("JSON encoding \(encoding.rawValue), BOM \(byteOrderMark): \(error)")
+            }
+        }
+
+        var deepSource = String(decoding: original, as: UTF8.self)
+        deepSource.removeLast()
+        deepSource += ",\"ignored\":\"Ģ\",\"deep\":" + String(repeating: "[", count: 17)
+            + "0" + String(repeating: "]", count: 17) + ",\"end\":\"Ģ\"}"
+        let deepUTF16 = Data([0xFF, 0xFE]) + Data(try XCTUnwrap(deepSource.data(using: .utf16LittleEndian)))
+        XCTAssertThrowsError(try StaticMeshPack.decode(deepUTF16)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+    }
+
+    func testLegacyJSONTokenBudgetIsBelowTheByteCap() throws {
+        var source = String(decoding: try bytes(), as: UTF8.self)
+        source.removeLast()
+        source += ",\"ignored\":[" + Array(repeating: "0", count: 100_050).joined(separator: ",") + "]}"
+        let data = Data(source.utf8)
+        XCTAssertLessThan(data.count, StaticMeshPack.maximumBytes)
+        XCTAssertThrowsError(try StaticMeshPack.decode(data)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+    }
+
+    func testMaximumSupportedMeshCollectionsFitTheJSONPreflightBudget() throws {
+        let vertices: [[Float]] = (0..<SceneMesh.vertexLimit).map { index in
+            switch index % 3 {
+            case 0: return [-1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1]
+            case 1: return [1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1]
+            default: return [0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1]
+            }
+        }
+        let indices = Array(repeating: [0, 1, 2], count: SceneMesh.indexLimit / 3).flatMap { $0 }
+        let normalMap: [String: Any] = [
+            "width": 1,
+            "height": 1,
+            "linearRGBA": Data([128, 128, 255, 255]).base64EncodedString(),
+        ]
+        let materials: [[String: Any]] = (0..<SceneMesh.materialLimit).map { identifier in
+            var material: [String: Any] = [
+                "id": identifier,
+                "linearColor": [1, 1, 1],
+                "metallicRoughness": ["metallic": 0.25, "roughness": 0.75],
+            ]
+            if identifier == 0 { material["normalMap"] = normalMap }
+            return material
+        }
+        let submeshes = (0..<SceneMesh.submeshLimit).map { index in
+            ["indexStart": index * 192, "indexCount": 192, "material": index % SceneMesh.materialLimit]
+        }
+        let source = try JSONSerialization.data(withJSONObject: [
+            "version": 5,
+            "vertices": vertices,
+            "indices": indices,
+            "materials": materials,
+            "submeshes": submeshes,
+        ])
+
+        XCTAssertLessThan(source.count, StaticMeshPack.maximumBytes)
+        let mesh = try StaticMeshPack.decode(source)
+        XCTAssertEqual(mesh.vertices.count, SceneMesh.vertexLimit)
+        XCTAssertEqual(mesh.indices.count, SceneMesh.indexLimit)
+        XCTAssertEqual(mesh.materials.count, SceneMesh.materialLimit)
+        XCTAssertEqual(mesh.submeshes.count, SceneMesh.submeshLimit)
+    }
+
     func testTexturedV2AndBounds() throws {
         let vertices: [[Double]] = [[0,0,0,0,1,0,0,0], [1,0,0,0,1,0,1,0], [0,0,1,0,1,0,0,1]]
         let sample = Data([0, 64, 128, 255]).base64EncodedString()

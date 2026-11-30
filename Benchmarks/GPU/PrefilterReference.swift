@@ -86,23 +86,19 @@ func makeFilteredProbe(device: any MTLDevice, fixture: ProbeFixture, profiles: [
                 let phi = 2 * Double.pi * ((Double(x) + 0.5) / Double(filteredWidth) - 0.5)
                 let direction = SIMD3<Double>(
                     sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi))
-                let color: SIMD3<Double>
-                if fixture == .constant {
-                    color = fixture.mean
-                } else {
+                let intensities = fixture.lobes.map { lobe -> Double in
                     let value = max(
                         0,
                         min(
                             Double(profileSize - 1),
-                            (simd_dot(direction, fixture.directionalAxis) + 1) * 0.5
+                            (simd_dot(direction, lobe.axis) + 1) * 0.5
                                 * Double(profileSize - 1)))
                     let lo = Int(floor(value))
                     let hi = min(profileSize - 1, lo + 1)
                     let fraction = value - Double(lo)
-                    let intensity =
-                        profiles[level][lo] * (1 - fraction) + profiles[level][hi] * fraction
-                    color = fixture.radiance(lobeIntensity: intensity)
+                    return profiles[level][lo] * (1 - fraction) + profiles[level][hi] * fraction
                 }
+                let color = fixture.radiance(lobeIntensities: intensities)
                 for channel in [color.x, color.y, color.z, 1] {
                     texels.append(Float16(channel).bitPattern)
                 }
@@ -175,13 +171,48 @@ func makeBRDFLookup(device: any MTLDevice) throws -> any MTLTexture {
     return texture
 }
 
+struct ProbeSurfaceBasis {
+    let tangent: SIMD3<Double>
+    let bitangent: SIMD3<Double>
+    let normal: SIMD3<Double>
+
+    init(normal source: SIMD3<Double>) {
+        normal = simd_normalize(source)
+        let reference = abs(normal.y) < 0.99 ? SIMD3<Double>(0, 1, 0) : SIMD3<Double>(1, 0, 0)
+        tangent = simd_normalize(simd_cross(reference, normal))
+        bitangent = simd_cross(normal, tangent)
+    }
+
+    func worldDirection(_ local: SIMD3<Double>) -> SIMD3<Double> {
+        tangent * local.x + bitangent * local.y + normal * local.z
+    }
+
+    func localDirection(_ world: SIMD3<Double>) -> SIMD3<Double> {
+        [simd_dot(world, tangent), simd_dot(world, bitangent), simd_dot(world, normal)]
+    }
+}
+
 struct HeldView {
     let name: String, nv: Double, sign: Double
-    var azimuth: Double = 0
+    let azimuth: Double
+    let basis: ProbeSurfaceBasis
+
+    init(name: String, nv: Double, sign: Double, azimuth: Double = 0,
+         normal: SIMD3<Double> = [0, 0, 1]) {
+        self.name = name
+        self.nv = nv
+        self.sign = sign
+        self.azimuth = azimuth
+        self.basis = ProbeSurfaceBasis(normal: normal)
+    }
+
+    var normal: SIMD3<Double> { basis.normal }
     var vector: SIMD3<Double> {
         let tangent = sign * sqrt(max(0, 1 - nv * nv))
         return [tangent * cos(azimuth), tangent * sin(azimuth), nv]
     }
+
+    var worldVector: SIMD3<Double> { basis.worldDirection(vector) }
 }
 // The two 60-degree views face opposite azimuths; 0.2 is about 78.5 degrees.
 let heldViews = [
@@ -199,6 +230,21 @@ private func radical5(_ n: Int) -> Double {
     }
     return result
 }
+
+func orientedProbeDiffuseIrradiance(
+    _ fixture: ProbeFixture, view: HeldView, count: Int
+) -> SIMD3<Double> {
+    var sum = SIMD3<Double>.zero
+    for i in 0..<count {
+        let u = (Double(i) + 0.5) / Double(count)
+        let phi = 2 * Double.pi * probeRadical3(i + 1)
+        let radius = sqrt(u)
+        let local = SIMD3<Double>(radius * cos(phi), radius * sin(phi), sqrt(1 - u))
+        sum += fixture.radiance(view.basis.worldDirection(local))
+    }
+    return sum / Double(count)
+}
+
 func viewOracle(
     _ fixture: ProbeFixture, _ material: ProbeMaterial, _ view: HeldView, count: Int
 ) -> SIMD3<Double> {
@@ -224,15 +270,70 @@ func viewOracle(
         let gl = nl + sqrt(a2 + (1 - a2) * nl * nl)
         let gv = nv + sqrt(a2 + (1 - a2) * nv * nv)
         let f = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - vh, 5)
-        specular += fixture.radiance(l) * f * (4 * nl * vh / (gl * gv * nh))
+        specular += fixture.radiance(view.basis.worldDirection(l)) * f
+            * (4 * nl * vh / (gl * gv * nh))
     }
     let fview = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - nv, 5)
     let diffuse =
-        probeDiffuseIrradiance(fixture, count: 8192) * (SIMD3<Double>(repeating: 1) - fview)
+        orientedProbeDiffuseIrradiance(fixture, view: view, count: 8192)
+        * (SIMD3<Double>(repeating: 1) - fview)
         * probeBase
         * (1 - metallic)
     return specular / Double(count) + diffuse
 }
+
+// Independent product quadrature in outgoing-light coordinates. This integrates the
+// Cook-Torrance BRDF over uniform polar-angle and azimuth samples rather than sampling GGX half vectors.
+func hemisphereQuadratureOracle(
+    _ fixture: ProbeFixture, _ material: ProbeMaterial, _ view: HeldView,
+    polarCount: Int, azimuthCount: Int
+) -> SIMD3<Double> {
+    let nv = view.nv
+    let v = view.vector
+    let alpha = material.roughness * material.roughness
+    let alphaSquared = alpha * alpha
+    let f0 = SIMD3<Double>(repeating: 0.04) * (1 - material.metallic) + probeBase * material.metallic
+    let azimuths = (0..<azimuthCount).map { index -> SIMD2<Double> in
+        let phi = 2 * Double.pi * (Double(index) + 0.5) / Double(azimuthCount)
+        return SIMD2(cos(phi), sin(phi))
+    }
+    let polarStep = Double.pi / (2 * Double(polarCount))
+    let azimuthStep = 2 * Double.pi / Double(azimuthCount)
+    var specular = SIMD3<Double>.zero
+    var diffuseIrradianceOverPi = SIMD3<Double>.zero
+
+    for polarIndex in 0..<polarCount {
+        let theta = (Double(polarIndex) + 0.5) * polarStep
+        let nl = cos(theta)
+        let tangent = sin(theta)
+        let solidAngleStep = tangent * polarStep * azimuthStep
+        let gl = nl + sqrt(alphaSquared + (1 - alphaSquared) * nl * nl)
+        for azimuth in azimuths {
+            let localLight = SIMD3<Double>(tangent * azimuth.x, tangent * azimuth.y, nl)
+            let light = fixture.radiance(view.basis.worldDirection(localLight))
+            diffuseIrradianceOverPi += light * (nl * solidAngleStep / Double.pi)
+
+            let halfVectorSum = v + localLight
+            let h = halfVectorSum / simd_length(halfVectorSum)
+            let nh = max(0, h.z)
+            let vh = max(0, simd_dot(v, h))
+            guard nh > 0, vh > 0 else { continue }
+
+            let distributionBase = nh * nh * (alphaSquared - 1) + 1
+            let distribution = alphaSquared / (Double.pi * distributionBase * distributionBase)
+            let gv = nv + sqrt(alphaSquared + (1 - alphaSquared) * nv * nv)
+            let geometry = 4 * nl * nv / (gl * gv)
+            let fresnel = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - vh, 5)
+            specular += light * fresnel * (distribution * geometry / (4 * nv) * solidAngleStep)
+        }
+    }
+
+    let viewFresnel = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - nv, 5)
+    let diffuse = diffuseIrradianceOverPi * (SIMD3<Double>(repeating: 1) - viewFresnel)
+        * probeBase * (1 - material.metallic)
+    return specular + diffuse
+}
+
 // Evaluate the same factorization at the exact direction and roughness with
 // more samples and no atlas, interpolation or FP16 quantization. This keeps
 // lookup errors separate from the error caused by assuming N = V = R.
@@ -242,18 +343,21 @@ private func continuousSplit(
 ) -> SIMD3<Double> {
     let samples = sampleHalfVectors(roughness: material.roughness, count: 32_768)
     let reflection = SIMD3<Double>(-view.vector.x, -view.vector.y, view.nv)
-    let axisCosine = simd_dot(reflection, fixture.directionalAxis)
-    let axisSine = sqrt(max(0, 1 - axisCosine * axisCosine))
-    var sum = 0.0
+    let reference = abs(reflection.y) < 0.99 ? SIMD3<Double>(0, 1, 0) : SIMD3<Double>(1, 0, 0)
+    let tangent = simd_normalize(simd_cross(reference, reflection))
+    let bitangent = simd_cross(reflection, tangent)
+    var sum = SIMD3<Double>.zero
     var totalWeight = 0.0
     for h in samples {
         let nl = 2 * h.z * h.z - 1
         if nl > 0 {
-            sum += pow64(2 * h.z * h.x * axisSine + nl * axisCosine) * nl
+            let direction = reflection * nl + tangent * (2 * h.z * h.x)
+                + bitangent * (2 * h.z * h.y)
+            sum += fixture.radiance(direction) * nl
             totalWeight += nl
         }
     }
-    let radiance = fixture.radiance(lobeIntensity: sum / totalWeight)
+    let radiance = sum / totalWeight
     let ab = integrateBRDF(nv: view.nv, roughness: material.roughness, samples: samples)
     let f0 =
         SIMD3<Double>(repeating: 0.04) * (1 - material.metallic) + probeBase * material.metallic
@@ -266,6 +370,7 @@ private func continuousSplit(
 private struct PrefilterUniform {
     let base: SIMD4<Float>, diffuse: SIMD4<Float>, view: SIMD4<Float>
     let metallic: SIMD4<Float>, roughness: SIMD4<Float>
+    let tangent: SIMD4<Float>, bitangent: SIMD4<Float>, normal: SIMD4<Float>
 }
 struct PrefilterFrame {
     let data: Data, gpuMS: Double, cpuMS: Double, waitMS: Double
@@ -300,7 +405,10 @@ final class PrefilterHarness {
             #include <metal_stdlib>
             using namespace metal;
 
-            struct SplitUniform { float4 base; float4 diffuse; float4 view; float4 metallic; float4 roughness; };
+            struct SplitUniform {
+                float4 base; float4 diffuse; float4 view; float4 metallic; float4 roughness;
+                float4 tangent; float4 bitangent; float4 normal;
+            };
             struct SplitOut { float4 position [[position]]; float2 uv; };
             vertex SplitOut split_vertex(uint vid [[vertex_id]]) {
                 const float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};
@@ -316,9 +424,15 @@ final class PrefilterHarness {
                 return float2(precise::atan2(direction.z,direction.x)*0.15915494309189535f+0.5f,
                               acos(clamp(direction.y,-1.0f,1.0f))*0.3183098861837907f);
             }
-            static float3 split_source(texture2d<float> map,float3 direction) {
+            static float3 split_world(float3 localDirection, constant SplitUniform &u) {
+                return u.tangent.xyz*localDirection.x+u.bitangent.xyz*localDirection.y+u.normal.xyz*localDirection.z;
+            }
+            static float3 split_local(float3 worldDirection, constant SplitUniform &u) {
+                return float3(dot(worldDirection,u.tangent.xyz),dot(worldDirection,u.bitangent.xyz),dot(worldDirection,u.normal.xyz));
+            }
+            static float3 split_source(texture2d<float> map,float3 direction,constant SplitUniform &u) {
                 constexpr sampler s(coord::normalized,s_address::repeat,t_address::clamp_to_edge,filter::linear);
-                return map.sample(s,split_uv(direction),level(0.0f)).rgb;
+                return map.sample(s,split_uv(split_world(direction,u)),level(0.0f)).rgb;
             }
             static float3 split_diffuse(float3 base,float metallic,float3 f0,float nv,float3 irradiance) {
                 float3 fv=f0+(1.0f-f0)*pow(1.0f-nv,5.0f);
@@ -337,7 +451,7 @@ final class PrefilterHarness {
                         if (nl>0) {
                             float gl=nl+sqrt(a2+(1-a2)*nl*nl),gv=nv+sqrt(a2+(1-a2)*nv*nv);
                             float3 f=f0+(1.0f-f0)*pow(1.0f-vh,5.0f);
-                            sum+=split_source(map,l)*f*(4.0f*nl*vh/(gl*gv*nh));
+                            sum+=split_source(map,l,u)*f*(4.0f*nl*vh/(gl*gv*nh));
                         }
                     }
                 }
@@ -361,7 +475,7 @@ final class PrefilterHarness {
                 float3 f0=mix(float3(0.04f),u.base.rgb,metallic);
                 // Canonicalize zero components before longitude sampling. The
                 // normal-incidence control uses an exact cardinal direction.
-                float3 r=float3(0.0f-u.view.x,0.0f-u.view.y,nv);
+                float3 r=split_world(float3(0.0f-u.view.x,0.0f-u.view.y,nv),u);
                 float2 position=saturate((float2(nv,roughness)-0.05f)/0.95f);
                 float2 uv=(position*63.0f+0.5f)/64.0f;
                 float2 ab=lut.sample(s,uv,level(0.0f)).rg;
@@ -441,7 +555,13 @@ final class PrefilterHarness {
             roughness: [
                 Float(materials[0].roughness), Float(materials[1].roughness),
                 Float(materials[2].roughness), 0,
-            ])
+            ],
+            tangent: SIMD4(Float(view.basis.tangent.x), Float(view.basis.tangent.y),
+                           Float(view.basis.tangent.z), 0),
+            bitangent: SIMD4(Float(view.basis.bitangent.x), Float(view.basis.bitangent.y),
+                             Float(view.basis.bitangent.z), 0),
+            normal: SIMD4(Float(view.basis.normal.x), Float(view.basis.normal.y),
+                          Float(view.basis.normal.z), 0))
         encoder.setFragmentBytes(&uniform, length: MemoryLayout<PrefilterUniform>.stride, index: 0)
         if let sampling {
             var light = sampling.uniform
@@ -545,8 +665,12 @@ private struct PrefilterMeasurement: Encodable {
     let nDotV: Double
     let reference64: SIMD3<Double>, filtered: SIMD3<Double>, cpu131072: SIMD3<Double>,
         cpu32768: SIMD3<Double>
+    let hemisphere524288: SIMD3<Double>, hemisphere2097152: SIMD3<Double>
+    let hemisphere8388608: SIMD3<Double>?
+    let hemisphereSamples: Int
     let continuousSplit: SIMD3<Double>
     let referencePassed: Bool, filteredPassed: Bool, continuousSplitPassed: Bool, converged: Bool
+    let hemisphereConverged: Bool, independentOracleAgreed: Bool
 
     var label: String { "\(fixture)/\(view)/\(material)" }
 }
@@ -628,9 +752,27 @@ func runPrefilterReport(evidenceDirectory: URL? = nil) throws {
                 let filtered = probePixel(candidate.data, material: index)
                 let cpu = viewOracle(fixture, material, view, count: 131_072)
                 let coarse = viewOracle(fixture, material, view, count: 32_768)
+                let hemisphereCoarse = hemisphereQuadratureOracle(
+                    fixture, material, view, polarCount: 512, azimuthCount: 1024
+                )
+                let hemisphere = hemisphereQuadratureOracle(
+                    fixture, material, view, polarCount: 1024, azimuthCount: 2048
+                )
+                let hemisphereNeedsRefinement = !within(
+                    hemisphereCoarse, hemisphere, absolute: 0.01, relative: 0.05
+                )
+                let hemisphereRefined = hemisphereNeedsRefinement
+                    ? hemisphereQuadratureOracle(
+                        fixture, material, view, polarCount: 2048, azimuthCount: 4096
+                    )
+                    : nil
+                let hemisphereReference = hemisphereRefined ?? hemisphere
+                let hemisphereConverged = hemisphereRefined.map {
+                    within(hemisphere, $0, absolute: 0.01, relative: 0.05)
+                } ?? !hemisphereNeedsRefinement
                 let continuous = continuousSplit(fixture, material, view, diffuse: input.diffuse)
                 guard
-                    [reference, filtered, cpu, coarse, continuous].allSatisfy({
+                    [reference, filtered, cpu, coarse, hemisphereCoarse, hemisphere, hemisphereReference, continuous].allSatisfy({
                         $0.x.isFinite && $0.y.isFinite && $0.z.isFinite
                     })
                 else { throw PrefilterError.failed("nonfinite radiance") }
@@ -643,15 +785,22 @@ func runPrefilterReport(evidenceDirectory: URL? = nil) throws {
                     fixture: fixture.rawValue, view: view.name, material: material.label,
                     nDotV: view.nv,
                     reference64: reference, filtered: filtered, cpu131072: cpu, cpu32768: coarse,
+                    hemisphere524288: hemisphereCoarse, hemisphere2097152: hemisphere,
+                    hemisphere8388608: hemisphereRefined,
+                    hemisphereSamples: hemisphereRefined == nil ? 2_097_152 : 8_388_608,
                     continuousSplit: continuous,
                     referencePassed: within(reference, cpu, absolute: 0.02, relative: 0.05),
                     filteredPassed: within(filtered, cpu, absolute: 0.02, relative: 0.05),
                     continuousSplitPassed: within(continuous, cpu, absolute: 0.02, relative: 0.05),
-                    converged: within(coarse, cpu, absolute: 0.01, relative: 0.05))
+                    converged: within(coarse, cpu, absolute: 0.01, relative: 0.05),
+                    hemisphereConverged: hemisphereConverged,
+                    independentOracleAgreed: within(cpu, hemisphereReference, absolute: 0.02, relative: 0.05))
                 measurements.append(measurement)
                 let status = measurement.filteredPassed ? "PASS" : "FAIL"
                 print(
-                    "\(measurement.label) GPU64 \(reference), split \(filtered), continuous split \(continuous), CPU \(cpu), split quality \(status)"
+                    "\(measurement.label) GPU64 \(reference), split \(filtered), CPU half-vector \(cpu), "
+                        + "CPU hemisphere \(hemisphereReference) (\(measurement.hemisphereSamples) samples), "
+                        + "split quality \(status)"
                 )
             }
         }
@@ -660,10 +809,16 @@ func runPrefilterReport(evidenceDirectory: URL? = nil) throws {
     let referenceFailures = measurements.filter { !$0.referencePassed }
     let filteredFailures = measurements.filter { !$0.filteredPassed }
     let continuousFailures = measurements.filter { !$0.continuousSplitPassed }
+    let hemisphereConvergenceFailures = measurements.filter { !$0.hemisphereConverged }
+    let independentOracleFailures = measurements.filter { !$0.independentOracleAgreed }
     print("Normal GPU64 max channel delta from previous benchmark \(normalParity)")
-    guard normalParity < 0.01, convergenceFailures.isEmpty else {
+    guard normalParity < 0.01, convergenceFailures.isEmpty,
+        hemisphereConvergenceFailures.isEmpty, independentOracleFailures.isEmpty
+    else {
         throw PrefilterError.failed(
-            "reference parity or numerical convergence failed: \(convergenceFailures.map(\.label))")
+            "reference parity or numerical convergence failed; half-vector \(convergenceFailures.map(\.label)), "
+                + "hemisphere convergence \(hemisphereConvergenceFailures.map(\.label)), "
+                + "oracle disagreement \(independentOracleFailures.map(\.label))")
     }
     let timingInputs = try inputs(for: .offAxis)
     let timing720 = try prefilterTiming(
@@ -677,6 +832,12 @@ func runPrefilterReport(evidenceDirectory: URL? = nil) throws {
     print("3840x2160 p50/p95/p99/max ms \(timing4K)")
     print(
         "Continuous split sum missed \(continuousFailures.count)/\(measurements.count) quality checks"
+    )
+    print(
+        "Independent hemisphere quadrature: 524,288 → 2,097,152 samples per case, "
+            + "selectively refined to 8,388,608; "
+            + "convergence failures \(hemisphereConvergenceFailures.count), "
+            + "disagreements with half-vector oracle \(independentOracleFailures.count)"
     )
     print("GPU64 missed \(referenceFailures.count)/\(measurements.count) quality checks")
     print(
@@ -693,6 +854,8 @@ func runPrefilterReport(evidenceDirectory: URL? = nil) throws {
             "gpu64QualityFailures": referenceFailures.count,
             "splitQualityFailures": filteredFailures.count,
             "continuousSplitQualityFailures": continuousFailures.count,
+            "hemisphereConvergenceFailures": hemisphereConvergenceFailures.count,
+            "independentOracleFailures": independentOracleFailures.count,
             "bakeMilliseconds": bakeMS, "sourceProbeBytesEach": probeBytes,
             "filteredProbeBytesEach": filteredBytes,
             "brdfLookupBytes": lookupBytes, "timing720": timing720, "timing4k": timing4K,

@@ -244,7 +244,7 @@ def load_registry(path: Path = REGISTRY) -> tuple[Any | None, str | None]:
         if len(raw) > MAX_REGISTRY_BYTES:
             return None, f"registry exceeds {MAX_REGISTRY_BYTES} bytes"
         return json.loads(raw), None
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         return None, str(error)
 
 

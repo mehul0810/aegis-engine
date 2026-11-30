@@ -58,8 +58,9 @@ struct CameraSubmissionClock {
 }
 
 @MainActor
-private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
-    let renderer: StreetRenderer
+private final class Driver: NSObject, MTKViewDelegate {
+    private let rendererHandle: EngineResourceHandle<StreetRenderer>
+    private let runtime: EngineRuntime
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
@@ -73,23 +74,31 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     private var lastStatus: StreetCameraStatus?
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
-    init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) {
-        self.renderer = renderer
+    init(renderer: EngineResourceHandle<StreetRenderer>, runtime: EngineRuntime,
+         layout: StreetLayout, title: String, presentation: NativeStreetPresentation?) throws {
+        rendererHandle = renderer
+        self.runtime = runtime
         self.title = title
         self.presentation = presentation
-        simulation = StreetSimulation(layout: layout)
+        guard let simulation = StreetSimulation(layout: layout, runtime: runtime) else {
+            throw EngineRuntimeError.invalidState(operation: .advanceClock, currentState: runtime.state)
+        }
+        self.simulation = simulation
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     func draw(in view: MTKView) {
         guard let view = view as? StreetView else { return }
+        guard let renderer = rendererHandle.resource else { return }
         probe?.record(.draw)
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
         if restart {
-            simulation = StreetSimulation(layout: simulation.layout)
+            if let restarted = StreetSimulation(layout: simulation.layout, runtime: runtime) {
+                simulation = restarted
+            }
             presentation?.reset()
             renderer.resetCamera()
             submissionClock.reset()
@@ -160,6 +169,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var view: StreetView?
     private var window: NSWindow?
     private var driver: Driver?
+    private var engineRuntime: EngineRuntime?
     private let probe: WindowProbe?
     private let intervals: PresentationIntervals?
     private let intervalsURL: URL?
@@ -217,13 +227,18 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
+            let runtime = EngineRuntime(configuration: .nativeLab)
+            try runtime.start()
+            engineRuntime = runtime
             let renderer = try makeRenderer()
+            let rendererHandle = try runtime.retainResource(renderer)
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = frameRate.rawValue
-            let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
+            let coordinator = try Driver(renderer: rendererHandle, runtime: runtime, layout: layout,
+                                         title: title, presentation: presentation)
             coordinator.cameraStatusChanged = cameraStatusChanged
             coordinator.probe = probe
             scene.delegate = coordinator
@@ -258,6 +273,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             reportPresentationCapabilities()
         } catch {
+            shutdown()
             if let probe {
                 probe.finish(.failure(error))
                 return
@@ -276,7 +292,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         print(PresentationRateReport.describe(requested: view.preferredFramesPerSecond,
                                               screenMaximum: window.screen?.maximumFramesPerSecond))
     }
-    func applicationWillTerminate(_ notification: Notification) { reportSaveIntervals() }
+    func applicationWillTerminate(_ notification: Notification) {
+        reportSaveIntervals()
+        shutdown()
+    }
 
     func saveIntervals() throws {
         guard let intervalsURL, let capture = intervals?.finish() else { return }
@@ -310,7 +329,21 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window?.orderOut(nil)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func shutdown() {
+        view?.delegate = nil
+        view?.clearInput()
+        view?.isPaused = true
+        window?.delegate = nil
+        window?.orderOut(nil)
+        window?.close()
+        driver = nil
+        view = nil
+        window = nil
+        _ = engineRuntime?.shutdown()
+        engineRuntime = nil
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { probe == nil }
 }
 
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
@@ -368,6 +401,8 @@ public enum NativeStreetApp {
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
         delegate.reportSaveIntervals()
+        delegate.shutdown()
+        app.delegate = nil
     }
 }
 
@@ -448,8 +483,11 @@ extension NativeStreetApp {
             print(probe.diagnostics.report)
             print(delegate.probeContext())
         }
-        delegate.closeProbeWindow()
-        app.delegate = nil
+        defer {
+            delegate.closeProbeWindow()
+            delegate.shutdown()
+            app.delegate = nil
+        }
         try delegate.saveIntervals()
         return try result.get()
     }

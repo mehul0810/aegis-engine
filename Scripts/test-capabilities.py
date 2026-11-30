@@ -75,6 +75,22 @@ class CapabilityRegistryTests(unittest.TestCase):
         self.assertIsNone(document)
         self.assertIn("exceeds", error)
 
+    def test_invalid_utf8_registry_fails_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "invalid-utf8.json"
+            path.write_bytes(b"\xff")
+            document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIsNotNone(error)
+
+    def test_excessively_nested_registry_fails_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "deeply-nested.json"
+            path.write_bytes(b"[" * 2_000 + b"0" + b"]" * 2_000)
+            document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIsNotNone(error)
+
     def test_streetpack_registry_bounds_match_source(self) -> None:
         source = (ROOT / "Sources/Assets/StreetPack.swift").read_text(encoding="utf-8")
         self.assertIn("maximumBytes = 32 * 1024", source)

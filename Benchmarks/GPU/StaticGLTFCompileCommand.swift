@@ -3,17 +3,31 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
-    static func run(sourcePath: String, destinationPath: String, isGLB: Bool = false) throws {
+    static func convertJSONPack(sourcePath: String, destinationPath: String) throws {
+        let input = try readBounded(path: sourcePath)
+        let mesh = try StaticMeshPack.decode(input)
+        let output = try StaticMeshBinaryPack.encode(mesh)
+        try writeNewFile(path: destinationPath, data: output)
+        print("Converted static mesh JSON: \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
+              "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
+              "\(input.count) input bytes → \(output.count) AEGIS mesh v\(StaticMeshBinaryPack.version) bytes.")
+    }
+
+    static func run(sourcePath: String, destinationPath: String,
+                    isGLB: Bool = false, binaryOutput: Bool = false) throws {
         let input = try readBounded(path: sourcePath)
         let output: Data
-        if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
+        if binaryOutput, isGLB { output = try GLTFStaticMeshCompiler.compileGLBBinary(input) }
+        else if binaryOutput { output = try GLTFStaticMeshCompiler.compileBinary(input) }
+        else if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
         else { output = try GLTFStaticMeshCompiler.compile(input) }
         let mesh = try StaticMeshPack.decode(output)
         try writeNewFile(path: destinationPath, data: output)
         let format = isGLB ? "GLB" : "glTF"
+        let outputFormat = binaryOutput ? "AEGIS mesh v\(StaticMeshBinaryPack.version)" : "V5 JSON"
         print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
-              "\(input.count) input bytes → \(output.count) V5 bytes.")
+              "\(input.count) input bytes → \(output.count) \(outputFormat) bytes.")
     }
 
     private static func readBounded(path: String) throws -> Data {

@@ -4,6 +4,75 @@ The goal is 4K output with a hardware-aware target in the 30–120 FPS range. Th
 
 Use the GPU benchmark as a repeatable offscreen smoke test. Measure p50/p95/p99, hitches, memory, and thermals in a visible, warmed native run before claiming playable performance. Record the commit, Mac model, toolchain, resolution, and workload for comparisons. See the [first-game gate](Documentation/development/first-game-gate.md).
 
+`aegis-benchmark --scene-snapshot-check` validates and measures the generic `RenderSceneSnapshot` Metal path. It renders one synthetic two-mesh snapshot through two camera views and selected layer masks at 1280×720, with 64, 256, and 1,024 total input instances. Half the instances are visible in each view. Each view carries a distinct synthetic red or green directional key. A pre-timing GPU readback checks that the selected red and green layers appear and do not leak into each other's output. Each timing sample uses one command buffer with two render encoders; readback is excluded. The run performs 10 warmups and 120 serial samples per tier and reports CPU command creation plus encode, CPU encode, GPU command-buffer time, and end-to-end serial wall time from command creation through encode, commit, and GPU wait. Visible-instance and draw-call counts are per view; the CPU, GPU, and wall samples cover the two-view pair. Logical renderer bytes, Metal target allocation sizes, and the queried device working-set recommendation are also reported.
+
+The fixture now supplies red and green per-view key lights at relative intensity 3. On 2026-11-30, the current release binary rendered this configured-key path on an Apple M1 Max with macOS 27.0.1. Its pre-timing GPU readback passed the selected-layer and cross-layer checks. This one 1280×720 run used 10 warmups and 120 serial two-view samples per tier; all rows submit one draw per view. The table is single-run smoke evidence, not a production baseline.
+
+| Total inputs | Visible per view | CPU command+encode p50 / p95 (ms) | CPU encode p50 / p95 (ms) | GPU p50 / p95 / p99 (ms) | Serial wall p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 32 | 0.0206 / 0.0217 | 0.0198 / 0.0207 | 0.1029 / 0.1109 / 0.1142 | 0.3599 / 0.3962 |
+| 256 | 128 | 0.0295 / 0.0353 | 0.0286 / 0.0340 | 0.1045 / 0.1149 / 0.1165 | 0.3704 / 0.4288 |
+| 1,024 | 512 | 0.0619 / 0.0681 | 0.0610 / 0.0672 | 0.0975 / 0.1046 / 0.1118 | 0.4102 / 0.4516 |
+
+Renderer logical resources were 147,864 bytes, color and depth targets were 15,990,784 bytes, and the reported device working-set recommendation was 26,800,603,136 bytes. Earlier fallback-lighting runs showed unexplained multi-millisecond p95/p99 outliers; one configured-key run does not resolve that variability. This offscreen synthetic workload does not establish visible presentation, sustained cadence, thermals, authored-asset quality, 4K performance, or production performance.
+
+### Standard renderer input budget scale probe
+
+Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-scale-report` to measure scene submission through the standard renderer input limit. It uses 1,024, 4,096, 16,384, and 65,536 total snapshot instances at 1280×720, two camera views, five warmups, and 30 serial samples per tier. Each view selects half the instances and submits one draw call. A pre-timing readback checks the configured red/green key output and cross-layer isolation. The renderer keeps the same 65,536-instance transform-buffer budget for every tier; the reported renderer byte count includes its three in-flight buffers. This is a synthetic scale probe, not a game workload.
+
+On 2026-11-30, the release run passed image and submission-count checks on an Apple M1 Max with macOS 27.0.1. It reported 9,437,592 logical renderer bytes and 15,990,784 allocated color/depth target bytes. The maximum tier uses the current standard input limit, with 32,768 visible instances in each view:
+
+| Total inputs | Visible per view | CPU encode p50 / p95 (ms) | GPU p50 / p95 / p99 (ms) | Serial wall p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 512 | 0.0567 / 0.0696 | 0.0926 / 0.4737 / 0.5593 | 0.3775 / 0.8342 |
+| 4,096 | 2,048 | 0.1682 / 0.2058 | 0.1420 / 0.2006 / 0.4112 | 0.5468 / 0.8412 |
+| 16,384 | 8,192 | 0.6139 / 0.6887 | 0.2665 / 0.4370 / 0.4738 | 1.1775 / 1.3276 |
+| 65,536 | 32,768 | 2.3555 / 2.4590 | 0.4762 / 0.6720 / 0.6816 | 3.2155 / 3.6748 |
+
+This single serial run bounds the present CPU scan, sort, and upload path at the standard input limit on one Apple GPU. The fixture has two simple meshes, one visible mesh group per view, flat materials, and no display presentation. It does not establish frame cadence, authored-scene performance, sustained thermals, 4K performance, or production readiness. See the renderer capability entry in [`CAPABILITIES.json`](CAPABILITIES.json).
+
+An ordered-input fast-path prototype was tested against this workload and removed after three release runs raised full-tier CPU encode p95 to 4.0042–4.0954 ms. Three follow-up runs with the existing sort measured 2.3644–2.5445 ms p95 at 65,536 inputs, confirming the prototype was a regression on this target. One follow-up also showed GPU p95 tails above 1.4 ms, reinforcing that this short serial fixture has run-to-run timing variability.
+
+Five historical fallback-lighting release invocations on an Apple M1 Max with macOS 27.0.1 on 2026-11-30 passed image and submission-count checks. Each view submitted 32, 128, or 512 instances in one draw call. The table gives the range across the latest three runs after adding strict cross-layer image checks. Two earlier invocations used the same timed workload before that check and reporting cleanup; they showed GPU p95 of 2.38–3.32 ms and serial wall p95 of 2.67–3.62 ms. The latest three had lower p95 values but GPU p99 reached 0.93 ms. This run-to-run spread is unexplained and should be treated as a measurement limitation.
+
+| Total inputs | Visible per view | CPU encode p50 / p95 (ms) | GPU p50 / p95 / p99 (ms) | Serial wall p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 32 | 0.0202–0.0230 / 0.0259–0.0492 | 0.0704–0.0952 / 0.1072–0.2704 / 0.1107–0.4852 | 0.3224–0.3533 / 0.3881–0.5605 |
+| 256 | 128 | 0.0283–0.0339 / 0.0354–0.0639 | 0.0660–0.0868 / 0.0752–0.1204 / 0.0990–0.9346 | 0.3330–0.3418 / 0.3920–0.5265 |
+| 1,024 | 512 | 0.0540–0.0545 / 0.0595–0.0702 | 0.0710–0.0931 / 0.0798–0.1115 / 0.2387–0.3374 | 0.3703–0.3758 / 0.4377–0.4980 |
+
+The renderer reported 147,864 logical resource bytes; the two color and two depth targets reported 15,990,784 allocated bytes in total. The queried device working-set recommendation was 26,800,603,136 bytes. These figures cover this small fixture and exclude driver and pipeline allocations from the renderer's logical-byte count. The earlier 2.38–3.32 ms GPU p95 tails show why medians alone are insufficient; their source is not isolated. This short serial offscreen run is neither a frame-pacing result nor a representative game workload, performance target, or production baseline. Visible presentation, thermals, authored assets, other Apple GPUs, and 4K remain unverified.
+
+### Direct versus graph-owned scene targets
+
+Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-graph-check` for a matched comparison between caller-owned color/depth textures and `SceneSnapshotRenderTargetSet`. It uses the same renderer, 1280×720 workload and prebuilt pass descriptors on both paths, with two views in one command buffer, 10 warmups and 120 measured samples per path for 64, 256 and 1,024 total input instances. Direct and graph submissions alternate order. A GPU readback requires exact byte-for-byte output equality before timing; image capture is excluded from measured samples. CPU encode p50/p95, GPU command-buffer p50/p95/p99, and serial wall p50/p95 are reported. Each view has one draw call.
+
+Three historical fallback-lighting release invocations on an Apple M1 Max with macOS 27.0.1 passed exact image and per-view submission checks. Across those runs, direct → graph GPU p50 ranges stayed close, but p95 remained highly noisy and the graph path showed no measured performance advantage. Cells below show min–max across invocations for direct / graph (ms).
+
+| Total inputs | CPU encode p50 | GPU p50 | GPU p95 | Serial wall p50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.0285–0.0292 / 0.0283–0.0304 | 0.0733–0.0804 / 0.0743–0.0803 | 2.0511–3.2701 / 1.9428–2.9451 | 0.3626–0.3850 / 0.3576–0.3908 |
+| 256 | 0.0372–0.0539 / 0.0371–0.0550 | 0.0757–0.0880 / 0.0765–0.0880 | 1.8535–3.4667 / 1.9920–3.3185 | 0.3559–0.4723 / 0.3674–0.4688 |
+| 1,024 | 0.0622–0.1210 / 0.0629–0.1164 | 0.0783–0.0980 / 0.0775–0.0991 | 2.4189–3.4534 / 1.8145–3.8156 | 0.3613–0.5825 / 0.3593–0.5690 |
+
+Across two view target pairs, direct and graph textures both reported 15,990,784 allocated bytes; the graph path reported 14,745,600 logical bytes and uses a 33,554,432-byte budget per target set. The graph allocation rounds to the same reported size as direct allocation on this device. GPU p99 reached 4.87 ms and serial wall p95 reached 4.25 ms in these invocations. The cause of the tails is unknown. This is an offscreen synthetic comparison; it does not measure live resize hitches, visible cadence, authored content, sustained thermals or production performance.
+
+A current configured-key release run on the same M1 Max passed exact direct/graph image equality for both views and all three instance tiers. This single run is reported separately from the historical fallback-lighting range:
+
+| Total inputs | CPU encode p50 / p95 direct / graph (ms) | GPU p50 / p95 / p99 direct / graph (ms) | Serial wall p50 / p95 direct / graph (ms) |
+| ---: | ---: | ---: | ---: |
+| 64 | 0.0226 / 0.0393 · 0.0232 / 0.0375 | 0.1007 / 0.3725 / 0.3827 · 0.1013 / 0.1353 / 0.3809 | 0.3535 / 0.6504 · 0.3606 / 0.4661 |
+| 256 | 0.0312 / 0.0375 · 0.0313 / 0.0412 | 0.0996 / 0.1204 / 0.3860 · 0.0996 / 0.1167 / 0.3826 | 0.3567 / 0.5141 · 0.3601 / 0.4800 |
+| 1,024 | 0.0523 / 0.0611 · 0.0522 / 0.0630 | 0.0763 / 0.0897 / 0.1665 · 0.0774 / 0.0885 / 0.0955 | 0.3762 / 0.4598 · 0.3747 / 0.4700 |
+
+The graph check reported 14,745,600 logical target bytes and 15,990,784 allocated bytes; its current/peak shared reservation was 15,990,784 / 15,990,784 bytes against a 67,108,864-byte limit. The Metal-backed resize-lifetime test also rendered with a resized generation while the prior command was in flight: both 147,456-byte generations remained charged while an old texture or pass descriptor was retained, then the reservation fell to 147,456 bytes after release. This validates bounded offscreen target ownership; the benchmark does not measure interactive window resize hitches.
+
+`swift run -c release aegis-demo --snapshot-lab` exercises the same graph target generation in the native host. The sample defers resized-generation allocation until prior submissions release their targets, then prints extent-to-ready time, synchronous allocation duration, and logical/heap bytes before blitting to the drawable. This is a diagnostic hook, not a cadence benchmark; a visible window and interactive resize have not yet been verified for this sample.
+
+`swift run -c release aegis-benchmark --ibl-prefilter-report` compares a GPU64 reference, an eight-level 64×32 prefilter atlas plus 64×64 BRDF lookup, a continuous split-sum control, and two CPU GGX integrals on 36 fixed HDR fixture/view/material cases. The independent hemisphere formulation samples uniform polar angle and azimuth with the matching solid-angle weight; it checks 524,288 versus 2,097,152 samples and selectively refines failed cases to 8,388,608. On an M1 Max run on 2026-11-30, both CPU formulations converged and agreed in all 36 cases. The atlas failed 13/36 quality checks, the continuous split sum failed 8/36, and GPU64 failed 4/36. GPU p50/p95 at 1280×720 was 2.612/2.654 ms for GPU64 and 0.049/0.051 ms for the atlas; at 3840×2160 it was 22.049/22.114 ms and 0.225/0.236 ms. The report returns success when the candidate quality gate fails; it fails for oracle disagreement, convergence, normal-parity, or execution errors. A direct release-binary run of the full opt-in report took 4.47 s wall time (3.27 s user CPU, 0.13 s system) on the same M1 Max. This is offline validation cost; the CPU oracle is not part of the engine runtime. See [ADR 0018](Documentation/adr/0018-prefiltered-probe-evaluation.md).
+
+On 2026-11-30, a single release run before and a single run after adding render-graph pass-order checks used `aegis-benchmark 1280 720 120` on an Apple M1 Max, direct SDR, legacy camera. GPU p50/p95/p99/max changed from 0.18/0.56/0.78/5.09 ms to 0.12/0.14/0.41/0.53 ms; CPU submission plus GPU wait changed from 0.45/0.89/1.42/5.62 ms to 0.38/0.50/0.68/0.85 ms. Each run reported 0/120 samples over 33.33 ms and a nonempty, view-dependent readback. Because this is one serial run per source snapshot and the tail changed substantially, it cannot resolve the small CPU overhead or establish a graph performance gain; treat it as a successful functional smoke only. The graph plan is compiled once at renderer creation and checks at most three pass starts per frame.
+
 `aegis-benchmark --material-check` also times the same static synthetic geometry at 1280×720 with scalar/base-texture material and with metallic–roughness plus normal maps, including one-pixel and 256×256 map sets. Each path has 10 warmups and 120 measured submissions, reporting GPU time and CPU submission plus GPU wait. Material inputs and shader work differ deliberately; one-time mip preparation is outside those timings. The test does not measure presentation, a production scene, memory pressure or thermals.
 
 `aegis-benchmark --frontage-check` compares the same 1280×720 synthetic view with one mapped frontage off and on, alternating 10 warmup and 120 measured pairs. It reports GPU and CPU command-creation-plus-encode p50/p95; uploads and mip preparation are outside the measurement. The selected solid shell adds at most two draw calls, plus 10,920 logical bytes for the two 32×32 fixture mip chains before driver overhead. This is an offscreen comparison, not a presentation or production-scene result.
@@ -63,3 +132,15 @@ In two release runs on an M1 Max with 32 GiB unified memory, the three tiers sub
 | 64 | 0.0083–0.0085 ms | 0.0918–0.0925 ms | 0.0085–0.0090 ms | 0.3036–0.3050 ms |
 
 Metal reported 11,599,872 target bytes per tier at 720p and 101,318,656 at 4K in both runs. Renderer setup deltas were 0, 49,152, and 65,536 bytes. The device-wide allocation total was equal at the post-warmup and post-run snapshots for each resolution. The 720p GPU p95 at the dense tier ranged from 0.0996 to 0.2097 ms, so retain the full output when comparing timing tails.
+
+### View-dependent specular probe experiment
+
+`swift run -c release aegis-benchmark --ibl-directional-report` compares the GPU64 and prefiltered paths with a view-dependent analytic-probe MIS candidate. The 84 offscreen quality cases cover previous and held-out views/materials, four rotated normals, and a held-out two-lobe probe. The independent CPU hemisphere oracle converged and agreed with the half-vector CPU oracle in 84/84 cases (11 refined to 8,388,608 samples); MIS passed its 0.02 absolute / 5% relative threshold in 84/84. The candidate uses 32 samples per proposal and selectively 48 for polished, closely aligned lobes. On the final oracle-gated Apple M1 Max run, the isolated 3840×2160 MIS GPU pass measured p50/p95 of 14.648/15.747 ms. This alone nearly fills a 16.67 ms 60 FPS GPU frame budget. It is a single offscreen pass over analytic fixtures, not a whole-frame, arbitrary-HDR, or 4K/60 performance result, and remains benchmark-only pending a broader probe representation, combined-scene headroom, moving-view checks, and native visual inspection. See [ADR 0018](Documentation/adr/0018-prefiltered-probe-evaluation.md).
+
+### Arbitrary-HDR specular MIS reference
+
+`swift run -c release aegis-benchmark --ibl-hdr-importance-report` evaluates a CPU-only Walker alias environment proposal against an independent outgoing-hemisphere integral. Three synthetic 64×32 maps cover a city dusk, bright gallery panels, and a uniform calibration control across 96 map/view/material cases. Eight deterministic Cranley–Patterson shifts per case passed the 0.02 linear / 5% per-channel quality gate at 1,024 samples per proposal (0/768 misses). At 512 samples, three of 768 shifted sequences miss; at 256, seven miss; at 64, 63 miss. The maps and alias tables use 49,152 and 98,304 logical bytes respectively. This is offline CPU quality evidence only: it has no GPU implementation, authored HDR input, or runtime timing, and 1,024 samples per proposal is not a runtime budget. See [ADR 0043](Documentation/adr/0043-arbitrary-hdr-specular-mis-reference.md).
+
+### Static-mesh runtime format
+
+Run `swift run -c release aegis-benchmark --static-mesh-format-check` to compare runtime decoding of the same V5 mesh through JSON and Binary Runtime Container V2. The deterministic matched fixture has 1,024 vertices, 1,922 triangles, one 128×128 sRGB base-color map, and one 128×128 linear metallic–roughness map. Each invocation performs 8 warmups and 80 serial decodes per format with alternating order; the report checks decoded `SceneMesh` equality and prints package bytes plus CPU p50/p95. One release run on an Apple ARM64 Mac with macOS 27.0.1 and Swift 6.4 reported JSON size 314,647 bytes versus 191,992 binary bytes (39.0% smaller), with JSON decode p50/p95 of 5.760/5.947 ms and binary V2 decode p50/p95 of 0.521/0.538 ms. The same run decoded a 4,255,208-byte V2 pack containing one 1,024×1,024 RGBA8 base-color map at p50/p95 of 10.824/11.019 ms after 8 warmups and across 80 serial samples. These are single-run synthetic CPU measurements, not a production asset latency baseline. The measurements exclude glTF import, GPU upload, mip generation, physical texture residency, rendering, and authored production assets, and they do not prove whole-game performance.

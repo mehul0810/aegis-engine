@@ -1,0 +1,565 @@
+import AegisCore
+@testable import AegisPlatform
+@testable import AegisMetal
+import Metal
+import simd
+import XCTest
+
+private final class WeakTargetSetReference {
+    weak var value: SceneSnapshotRenderTargetSet?
+
+    init(_ value: SceneSnapshotRenderTargetSet?) {
+        self.value = value
+    }
+}
+
+final class SceneSnapshotRendererTests: XCTestCase {
+    func testTargetResidencyBudgetTracksConcurrentReservationsAndPeak() throws {
+        let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 100)
+        var first: SceneSnapshotRenderTargetResidencyBudget.Reservation? = try budget.reserve(70)
+        var second: SceneSnapshotRenderTargetResidencyBudget.Reservation? = try budget.reserve(30)
+
+        XCTAssertNotNil(second)
+        XCTAssertEqual(budget.reservedByteCount, 100)
+        XCTAssertEqual(budget.peakReservedByteCount, 100)
+        XCTAssertThrowsError(try budget.reserve(1)) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .residencyBudgetExceeded(limit: 100))
+        }
+        XCTAssertThrowsError(try first?.resize(to: 71)) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .residencyBudgetExceeded(limit: 100))
+        }
+        try first?.resize(to: 60)
+        XCTAssertEqual(budget.reservedByteCount, 90)
+        second = nil
+        XCTAssertEqual(budget.reservedByteCount, 60)
+        first = nil
+        XCTAssertEqual(budget.reservedByteCount, 0)
+        XCTAssertEqual(budget.peakReservedByteCount, 100)
+    }
+
+    func testTargetResidencyBudgetRejectsInvalidLimitsAndAccountsForZeroLimit() throws {
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: -1)) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .invalidResidencyBudget)
+        }
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetResidencyBudget(
+            maximumByteCount: SceneSnapshotRenderTargetResidencyBudget.maximumBytes + 1
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .invalidResidencyBudget)
+        }
+        let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 0)
+        XCTAssertThrowsError(try budget.reserve(1)) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .residencyBudgetExceeded(limit: 0))
+        }
+        XCTAssertEqual(budget.reservedByteCount, 0)
+    }
+
+    func testSnapshotTargetResizeRetryGateRetriesAfterBackoffAndResetsAfterSuccess() {
+        var gate = SnapshotTargetResizeRetryGate()
+
+        XCTAssertTrue(gate.shouldAttempt(width: 1280, height: 800, now: 10))
+        gate.recordFailure(width: 1280, height: 800, now: 10)
+        XCTAssertFalse(gate.shouldAttempt(width: 1280, height: 800, now: 10))
+        XCTAssertFalse(gate.shouldAttempt(width: 1280, height: 800, now: 10.999))
+        XCTAssertTrue(gate.shouldAttempt(width: 1280, height: 800, now: 11))
+
+        gate.recordSuccess()
+        XCTAssertTrue(gate.shouldAttempt(width: 1280, height: 800, now: 11))
+    }
+
+    func testSnapshotTargetResizeTimingRestartsAfterBtoAtoBDuringRetryBackoff() {
+        var retryGate = SnapshotTargetResizeRetryGate()
+        var timing = SnapshotTargetResizeTiming()
+        timing.begin(width: 1600, height: 900, at: 1)
+        retryGate.recordFailure(width: 1600, height: 900, now: 1)
+        timing.clear() // Returning to target A cancels the pending resize to B.
+        timing.begin(width: 1600, height: 900, at: 1.2) // B returns before its retry is allowed.
+
+        XCTAssertFalse(retryGate.shouldAttempt(width: 1600, height: 900, now: 1.2))
+        XCTAssertTrue(retryGate.shouldAttempt(width: 1600, height: 900, now: 2))
+        XCTAssertEqual(timing.elapsedMilliseconds(width: 1600, height: 900, at: 2, fallback: 1.2), 800)
+    }
+
+    func testSubmissionPlanSelectsLayersInterpolatesAndGroupsResolvedMeshes() throws {
+        let snapshot = makeSnapshot(
+            views: [makeView(1, mask: 3), makeView(2, mask: 2)],
+            instances: [
+                makeInstance(12, mesh: 7, x: 1, mask: 2),
+                makeInstance(11, mesh: 2, x: -1, mask: 1),
+                makeInstance(10, mesh: 7, previousX: 0, currentX: 2, mask: 1)
+            ]
+        )
+        let resolved: Set<SceneRenderIdentifier> = [identifier(2), identifier(7)]
+
+        let firstLayer = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [identifier(2): 1, identifier(7): 1],
+            maximumInstances: 8, maximumDrawCalls: 16
+        )
+        XCTAssertEqual(firstLayer.instances.count, 2)
+        XCTAssertEqual(firstLayer.instances.map(\.origin.x), [-1, 0.5])
+        XCTAssertEqual(firstLayer.groups, [
+            SceneSnapshotMeshGroup(meshIdentifier: identifier(2), instanceRange: 0..<1),
+            SceneSnapshotMeshGroup(meshIdentifier: identifier(7), instanceRange: 1..<2)
+        ])
+
+        let secondView = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [identifier(2): 1, identifier(7): 1],
+            maximumInstances: 8, maximumDrawCalls: 16
+        )
+        XCTAssertEqual(secondView.instances.map(\.origin.x), [1])
+        XCTAssertEqual(secondView.groups.map(\.meshIdentifier), [identifier(7)])
+
+        let hiddenByLayer = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 1,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [identifier(2): 1, identifier(7): 1],
+            maximumInstances: 8, maximumDrawCalls: 16
+        )
+        XCTAssertTrue(hiddenByLayer.instances.isEmpty)
+        XCTAssertTrue(hiddenByLayer.groups.isEmpty)
+    }
+
+    func testSubmissionPlanRejectsUnresolvedVisibleMeshAndInstanceOverBudget() throws {
+        let instance = makeInstance(10, mesh: 9, x: 0, mask: 1)
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)], instances: [instance])
+
+        XCTAssertThrowsError(try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
+            resolvedMeshIdentifiers: [], submeshCounts: [:], maximumInstances: 4, maximumDrawCalls: 4
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .unresolvedMesh(9))
+        }
+
+        XCTAssertThrowsError(try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
+            resolvedMeshIdentifiers: [identifier(9)], submeshCounts: [identifier(9): 1],
+            maximumInstances: 0, maximumDrawCalls: 4
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .tooManyInstances(actual: 1, limit: 0))
+        }
+    }
+
+    func testSubmissionPlanBoundsDrawCallsBeforeEncoding() throws {
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
+                                    instances: [makeInstance(10, mesh: 9, x: 0, mask: 1)])
+        XCTAssertThrowsError(try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
+            resolvedMeshIdentifiers: [identifier(9)], submeshCounts: [identifier(9): 3],
+            maximumInstances: 4, maximumDrawCalls: 2
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .tooManyDrawCalls(actual: 3, limit: 2))
+        }
+    }
+
+    func testSubmissionPlanUsesCameraOrientationAsCameraToWorldRotation() throws {
+        let halfTurn = Float.pi / 4
+        let orientation = SceneRenderOrientation(xyzw: [0, sin(halfTurn), 0, cos(halfTurn)])!
+        let snapshot = makeSnapshot(views: [makeView(1, orientation: orientation)], instances: [])
+        let plan = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
+            resolvedMeshIdentifiers: [], submeshCounts: [:], maximumInstances: 0, maximumDrawCalls: 0
+        )
+
+        let forward = SceneSnapshotCameraMath.rotate([0, 0, -1], by: orientation.xyzw)
+        XCTAssertEqual(forward.x, -1, accuracy: 0.0001)
+        XCTAssertEqual(forward.y, 0, accuracy: 0.0001)
+        XCTAssertEqual(forward.z, 0, accuracy: 0.0001)
+        XCTAssertTrue(plan.camera.viewProjection.columns.0.x.isFinite)
+        let clip = plan.camera.viewProjection * SIMD4<Float>(-5, 0, 0, 1)
+        XCTAssertEqual(clip.x, 0, accuracy: 0.0001)
+        XCTAssertEqual(clip.y, 0, accuracy: 0.0001)
+        XCTAssertEqual(clip.w, 5, accuracy: 0.0001)
+        XCTAssertEqual(MemoryLayout<SceneSnapshotInstanceUniform>.stride, 48)
+    }
+
+    func testCameraUniformCarriesTheSelectedViewsDirectionalLight() throws {
+        let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0, 2, 0],
+                                                              linearColor: [0.2, 0.4, 0.8],
+                                                              intensity: 5))
+        let view = makeView(1, directionalLight: light)
+        let uniform = try XCTUnwrap(SceneSnapshotCameraMath.uniform(for: view, alpha: 0.5))
+
+        XCTAssertEqual(uniform.directionalLightDirection, [0, 1, 0, 1])
+        XCTAssertEqual(uniform.directionalLightColorIntensity, [0.2, 0.4, 0.8, 5])
+
+        let defaultUniform = try XCTUnwrap(SceneSnapshotCameraMath.uniform(for: makeView(2), alpha: 0.5))
+        XCTAssertEqual(defaultUniform.directionalLightDirection, .zero)
+        XCTAssertEqual(defaultUniform.directionalLightColorIntensity, .zero)
+    }
+
+    func testDominantPixelCheckHandlesFullRangeChannelValues() {
+        let brightRed: [UInt8] = [0, 0, 255, 255, 0, 0, 0, 255,
+                                  0, 0, 0, 255, 0, 0, 0, 255]
+        XCTAssertEqual(countDominant(brightRed, size: 2, channel: 2, leftHalf: true), 1)
+    }
+
+    func testFrameSlotPoolReturnsTheReleasedSlotAfterOutOfOrderCompletion() throws {
+        let pool = SceneSnapshotFrameSlotPool(count: 3)
+        let first = try XCTUnwrap(pool.acquire())
+        let second = try XCTUnwrap(pool.acquire())
+        let third = try XCTUnwrap(pool.acquire())
+        XCTAssertEqual([first, second, third], [0, 1, 2])
+        XCTAssertNil(pool.acquire())
+
+        pool.release(second)
+        let reused = try XCTUnwrap(pool.acquire())
+        XCTAssertEqual(reused, second)
+        XCTAssertNil(pool.acquire())
+
+        pool.release(reused)
+        pool.release(first)
+        pool.release(third)
+        XCTAssertEqual(Set([pool.acquire(), pool.acquire(), pool.acquire()].compactMap { $0 }), [0, 1, 2])
+        XCTAssertNil(pool.acquire())
+    }
+
+    func testNegativeScaleParityPreservesNormalMapTangentHandedness() throws {
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)], instances: [
+            makeInstance(10, mesh: 9, x: 0, mask: 1, scale: [-1, 1, 1]),
+            makeInstance(11, mesh: 9, x: 0, mask: 1, scale: [-1, -1, 1])
+        ])
+        let plan = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
+            resolvedMeshIdentifiers: [identifier(9)], submeshCounts: [identifier(9): 1],
+            maximumInstances: 4, maximumDrawCalls: 4
+        )
+        XCTAssertEqual(plan.instances.map(\.scale.w), [-1, 1])
+    }
+
+    func testMetalPathRendersTheSelectedViewAndLayerWhenDeviceIsAvailable() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for snapshot image validation.")
+        }
+        let redID = identifier(7), greenID = identifier(2)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: redID, mesh: makeQuad(color: [0.95, 0.04, 0.03])),
+                     SceneRenderMesh(identifier: greenID, mesh: makeQuad(color: [0.03, 0.9, 0.06]))]
+        )
+        let snapshot = makeSnapshot(
+            views: [makeView(1, mask: 3), makeView(2, mask: 2)],
+            instances: [makeInstance(20, mesh: redID.rawValue, x: -1.5, mask: 1),
+                        makeInstance(21, mesh: greenID.rawValue, x: 1.5, mask: 2)]
+        )
+
+        let unretainedDescriptor = MTLCommandBufferDescriptor()
+        unretainedDescriptor.retainedReferences = false
+        let unretainedCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer(descriptor: unretainedDescriptor))
+        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                                 pass: MTLRenderPassDescriptor(), command: unretainedCommand)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .incompatibleCommandBuffer)
+        }
+
+        let redFrame = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: 1,
+                                  device: device, size: 128)
+        XCTAssertEqual(redFrame.statistics.submittedInstances, 1)
+        XCTAssertEqual(redFrame.statistics.drawCalls, 1)
+        XCTAssertGreaterThan(countDominant(redFrame.pixels, size: 128, channel: 2, leftHalf: true), 100)
+        XCTAssertEqual(countDominant(redFrame.pixels, size: 128, channel: 1, leftHalf: true), 0)
+
+        let greenFrame = try render(renderer, snapshot: snapshot, view: identifier(2), layerMask: 2,
+                                    device: device, size: 128)
+        XCTAssertEqual(greenFrame.statistics.submittedInstances, 1)
+        XCTAssertEqual(greenFrame.statistics.drawCalls, 1)
+        XCTAssertGreaterThan(countDominant(greenFrame.pixels, size: 128, channel: 1, leftHalf: false), 100)
+        XCTAssertEqual(countDominant(greenFrame.pixels, size: 128, channel: 2, leftHalf: false), 0)
+
+        let bothLayers = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: 3,
+                                    device: device, size: 128)
+        XCTAssertEqual(bothLayers.statistics.submittedInstances, 2)
+        XCTAssertEqual(bothLayers.statistics.drawCalls, 2)
+        XCTAssertGreaterThan(countDominant(bothLayers.pixels, size: 128, channel: 2, leftHalf: true), 100)
+        XCTAssertGreaterThan(countDominant(bothLayers.pixels, size: 128, channel: 1, leftHalf: false), 100)
+
+        if let otherDevice = MTLCopyAllDevices().first(where: { $0.registryID != device.registryID }),
+           let foreignColor = makeTarget(device: otherDevice, format: .bgra8Unorm_srgb, size: 128),
+           let foreignDepth = makeTarget(device: otherDevice, format: StreetRenderer.depthFormat, size: 128),
+           let foreignCommand = renderer.queue.makeCommandBuffer() {
+            let foreignPass = makePass(color: foreignColor, depth: foreignDepth)
+            XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                     layerMask: 1, pass: foreignPass, command: foreignCommand)) { error in
+                XCTAssertEqual(error as? SceneSnapshotRendererError, .invalidRenderTarget)
+            }
+        }
+    }
+
+    func testMetalPathAppliesDistinctPerViewDirectionalLightColorsWhenDeviceIsAvailable() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for directional-light image validation.")
+        }
+        let meshID = identifier(25)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.95, 0.95]))]
+        )
+        let redLight = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                                                 linearColor: [1, 0, 0], intensity: 4))
+        let blueLight = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                                                  linearColor: [0, 0, 1], intensity: 4))
+        let snapshot = makeSnapshot(
+            views: [makeView(1, directionalLight: redLight), makeView(2, directionalLight: blueLight)],
+            instances: [makeInstance(30, mesh: meshID.rawValue, x: 0, mask: .max)]
+        )
+        let redFrame = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: .max,
+                                  device: device, size: 128)
+        let blueFrame = try render(renderer, snapshot: snapshot, view: identifier(2), layerMask: .max,
+                                   device: device, size: 128)
+
+        XCTAssertGreaterThan(countDominant(redFrame.pixels, size: 128, channel: 2, leftHalf: true), 100)
+        XCTAssertEqual(countDominant(redFrame.pixels, size: 128, channel: 0, leftHalf: true), 0)
+        XCTAssertGreaterThan(countDominant(blueFrame.pixels, size: 128, channel: 0, leftHalf: true), 100)
+        XCTAssertEqual(countDominant(blueFrame.pixels, size: 128, channel: 2, leftHalf: true), 0)
+    }
+
+    func testGraphTargetGenerationRendersResizesAndStaysAliveUntilCommandCompletion() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for graph target image validation.")
+        }
+        let meshID = identifier(7)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
+                                    instances: [makeInstance(20, mesh: meshID.rawValue, x: 0, mask: 1)])
+        let residencyBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        var targets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 128, height: 128, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        let originalAllocationByteCount = try XCTUnwrap(targets).allocatedByteCount
+        let weakTargets = WeakTargetSetReference(targets)
+        XCTAssertEqual(targets?.logicalByteCount, 128 * 128 * 8)
+        XCTAssertLessThanOrEqual(targets!.allocatedByteCount, targets!.allocationBudgetBytes)
+        XCTAssertEqual(residencyBudget.reservedByteCount, targets!.allocatedByteCount)
+        XCTAssertTrue(try targets!.resized(width: 128, height: 128) === targets)
+        let resized = try targets!.resized(width: 96, height: 128)
+        XCTAssertEqual(resized.width, 96)
+        XCTAssertEqual(resized.height, 128)
+        XCTAssertEqual(resized.colorPixelFormat, .bgra8Unorm_srgb)
+        XCTAssertEqual(residencyBudget.reservedByteCount,
+                       targets!.allocatedByteCount + resized.allocatedByteCount)
+        XCTAssertEqual(residencyBudget.peakReservedByteCount, residencyBudget.reservedByteCount)
+        let rgbaTargets = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .rgba8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576
+        )
+        XCTAssertEqual(rgbaTargets.colorTexture.pixelFormat, .rgba8Unorm_srgb)
+
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 0, height: 128, allocationBudgetBytes: 1_048_576
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRenderTargetError, .invalidDimensions)
+        }
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 128, height: 128, allocationBudgetBytes: 0
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRenderTargetError, .invalidAllocationBudget)
+        }
+
+        var color: (any MTLTexture)? = targets!.colorTexture
+        let rowBytes = 128 * 4
+        let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 128, options: .storageModeShared))
+        var command: (any MTLCommandBuffer)? = renderer.queue.makeCommandBuffer()
+        XCTAssertNotNil(command)
+        var callerPass: MTLRenderPassDescriptor? = targets!.makeRenderPassDescriptor(
+            clearColor: MTLClearColorMake(0, 0, 1, 1)
+        )
+        let mismatchedCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                                 renderTargets: targets!,
+                                                 pass: resized.makeRenderPassDescriptor(),
+                                                 command: mismatchedCommand)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .incompatibleRenderTargetSet)
+        }
+        let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                             renderTargets: targets!, pass: callerPass!, command: command!)
+        XCTAssertEqual(statistics.submittedInstances, 1)
+        XCTAssertEqual(statistics.drawCalls, 1)
+        var blit: (any MTLBlitCommandEncoder)? = try XCTUnwrap(command!.makeBlitCommandEncoder())
+        blit!.copy(from: color!, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: 128, height: 128, depth: 1),
+                  to: readback, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 128)
+        blit!.endEncoding()
+        blit = nil
+
+        targets = nil
+        XCTAssertNotNil(weakTargets.value, "The command completion handler must retain the graph generation.")
+        command!.commit()
+        command!.waitUntilCompleted()
+        XCTAssertEqual(command!.status, .completed, command!.error?.localizedDescription ?? "")
+        let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
+        let pixels = Array(UnsafeBufferPointer(start: bytes, count: rowBytes * 128))
+        XCTAssertGreaterThan(countDominant(pixels, size: 128, channel: 2, leftHalf: true), 100)
+        XCTAssertEqual(countDominant(pixels, size: 128, channel: 1, leftHalf: true), 0)
+        let untouchedCorner = (4 * 128 + 4) * 4
+        XCTAssertGreaterThan(pixels[untouchedCorner], 240, "The caller's blue clear color must be preserved.")
+        XCTAssertLessThan(pixels[untouchedCorner + 2], 10)
+        command = nil
+        XCTAssertNil(weakTargets.value)
+        XCTAssertEqual(residencyBudget.reservedByteCount,
+                       originalAllocationByteCount + resized.allocatedByteCount,
+                       "The caller's old texture and pass descriptor keep that generation charged.")
+        callerPass = nil
+        XCTAssertEqual(residencyBudget.reservedByteCount,
+                       originalAllocationByteCount + resized.allocatedByteCount,
+                       "The separately retained old color texture keeps its generation charged.")
+        color = nil
+        XCTAssertEqual(residencyBudget.reservedByteCount, resized.allocatedByteCount)
+
+        let detachedBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        var detachedTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: detachedBudget
+        )
+        let weakDetachedTargets = WeakTargetSetReference(detachedTargets)
+        let detachedAllocatedBytes = try XCTUnwrap(detachedTargets).allocatedByteCount
+        var detachedTexture: (any MTLTexture)? = detachedTargets?.colorTexture
+        var detachedPass: MTLRenderPassDescriptor? = detachedTargets?.makeRenderPassDescriptor()
+        var detachedHeap: (any MTLHeap)? = detachedTexture?.heap
+        XCTAssertNotNil(detachedTexture)
+        XCTAssertNotNil(detachedPass)
+        XCTAssertNotNil(detachedHeap)
+        detachedTargets = nil
+        XCTAssertNil(weakDetachedTargets.value)
+        XCTAssertEqual(detachedBudget.reservedByteCount, detachedAllocatedBytes)
+        detachedTexture = nil
+        XCTAssertEqual(detachedBudget.reservedByteCount, detachedAllocatedBytes,
+                       "The render-pass descriptor still retains the target textures.")
+        XCTAssertNil(detachedTexture)
+        detachedPass = nil
+        XCTAssertNil(detachedPass)
+        XCTAssertEqual(detachedBudget.reservedByteCount, detachedAllocatedBytes,
+                       "The retained Metal heap keeps the target reservation alive.")
+        detachedHeap = nil
+        XCTAssertEqual(detachedBudget.reservedByteCount, 0)
+    }
+
+    private func render(_ renderer: SceneSnapshotRenderer, snapshot: RenderSceneSnapshot,
+                        view: SceneRenderIdentifier, layerMask: UInt64,
+                        device: any MTLDevice, size: Int) throws -> (pixels: [UInt8], statistics: SceneSnapshotRenderStatistics) {
+        let rowBytes = size * 4
+        guard let color = makeTarget(device: device, format: .bgra8Unorm_srgb, size: size),
+              let depth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: size),
+              let readback = device.makeBuffer(length: rowBytes * size, options: .storageModeShared),
+              let command = renderer.queue.makeCommandBuffer() else {
+            throw XCTSkip("Metal could not allocate the bounded snapshot readback target.")
+        }
+        let pass = makePass(color: color, depth: depth)
+        let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: view,
+                                             layerMask: layerMask, pass: pass, command: command)
+        guard let blit = command.makeBlitCommandEncoder() else {
+            throw XCTSkip("Metal could not create the bounded snapshot readback encoder.")
+        }
+        blit.copy(from: color, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: size, height: size, depth: 1),
+                  to: readback, destinationOffset: 0,
+                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size)
+        blit.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+        let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
+        return (Array(UnsafeBufferPointer(start: bytes, count: rowBytes * size)), statistics)
+    }
+
+    private func countDominant(_ pixels: [UInt8], size: Int, channel: Int, leftHalf: Bool) -> Int {
+        var count = 0
+        let range = leftHalf ? 0..<(size / 2) : (size / 2)..<size
+        for y in 0..<size {
+            for x in range {
+                let offset = (y * size + x) * 4
+                let dominant = pixels[offset + channel]
+                let otherIndices = (0..<3).filter { $0 != channel }
+                let otherA = pixels[offset + otherIndices[0]]
+                let otherB = pixels[offset + otherIndices[1]]
+                if Int(dominant) > 40 && Int(dominant) > Int(otherA) + 20
+                    && Int(dominant) > Int(otherB) + 20 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    private func makeQuad(color: SIMD3<Float>) -> SceneMesh {
+        let normal = SIMD3<Float>(0, 0, 1)
+        let vertices = [
+            SceneMesh.Vertex(position: [-1, -1, 0], normal: normal, uv: [0, 0]),
+            SceneMesh.Vertex(position: [1, -1, 0], normal: normal, uv: [1, 0]),
+            SceneMesh.Vertex(position: [1, 1, 0], normal: normal, uv: [1, 1]),
+            SceneMesh.Vertex(position: [-1, 1, 0], normal: normal, uv: [0, 1])
+        ]
+        let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)!
+        return SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                         linearColor: color, metallicRoughness: factors)!
+    }
+
+    private func makeTarget(device: any MTLDevice, format: MTLPixelFormat, size: Int) -> (any MTLTexture)? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
+                                                                   width: size, height: size,
+                                                                   mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = .renderTarget
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func makePass(color: any MTLTexture, depth: any MTLTexture) -> MTLRenderPassDescriptor {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        return pass
+    }
+
+    private func makeSnapshot(views: [SceneRenderView], instances: [SceneRenderInstance]) -> RenderSceneSnapshot {
+        RenderSceneSnapshot(frameIdentifier: 42, interpolationAlpha: 0.25, views: views, instances: instances,
+                            budget: SceneRenderSnapshotBudget(maximumViews: 16, maximumInstances: 32,
+                                                              maximumLogicalBytes: 1_048_576)!)!
+    }
+
+    private func makeView(_ id: UInt64, mask: UInt64 = .max,
+                          orientation: SceneRenderOrientation = .identity,
+                          directionalLight: SceneRenderDirectionalLight? = nil) -> SceneRenderView {
+        let origin = WorldPosition(meters: .zero)!
+        let camera = SceneCameraPose(position: origin, orientation: orientation)
+        let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: Float.pi / 3,
+                                                   aspectRatio: 1, nearPlaneMeters: 0.1,
+                                                   farPlaneMeters: 100)!
+        return SceneRenderView(identifier: identifier(id), previousCameraPose: camera, currentCameraPose: camera,
+                               projection: projection, worldOrigin: origin,
+                               maximumAxisOffsetMeters: 10_000, visibilityMask: mask,
+                               directionalLight: directionalLight)!
+    }
+
+    private func makeInstance(_ id: UInt64, mesh: UInt64, x: Double, mask: UInt64,
+                              scale: SIMD3<Float> = SIMD3(repeating: 1)) -> SceneRenderInstance {
+        makeInstance(id, mesh: mesh, previousX: x, currentX: x, mask: mask, scale: scale)
+    }
+
+    private func makeInstance(_ id: UInt64, mesh: UInt64, previousX: Double,
+                              currentX: Double, mask: UInt64,
+                              scale: SIMD3<Float> = SIMD3(repeating: 1)) -> SceneRenderInstance {
+        let previous = SceneRenderPose(position: WorldPosition(meters: [previousX, 0, -5])!,
+                                       orientation: .identity, scale: scale)!
+        let current = SceneRenderPose(position: WorldPosition(meters: [currentX, 0, -5])!,
+                                      orientation: .identity, scale: scale)!
+        return SceneRenderInstance(identifier: identifier(id), entityIdentifier: identifier(id + 100),
+                                   meshIdentifier: identifier(mesh), previousPose: previous,
+                                   currentPose: current, visibilityMask: mask)
+    }
+
+    private func identifier(_ rawValue: UInt64) -> SceneRenderIdentifier {
+        SceneRenderIdentifier(rawValue: rawValue)!
+    }
+}
