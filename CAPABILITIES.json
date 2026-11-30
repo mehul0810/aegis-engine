@@ -335,12 +335,14 @@
     {
       "id": "render_graph_and_resource_lifetimes",
       "area": "rendering",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The street renderer manually sequences fixed passes and owns persistent lab resources.",
-      "limitations": "There is no general dependency graph, transient allocation aliasing/pooling, pass hazard validation, or resource-lifetime manager.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "The serial street benchmark encodes a validated, bounded scene, resolve and readback plan with explicit logical resource uses.",
+      "limitations": "Caller supplies order and each resource has one writer. No automatic scheduling, actual resource binding or reclamation, aliasing, cross-queue synchronization, or native renderer adoption.",
       "evidence": [
-        "Sources/Render/StreetRenderer.swift",
+        "Sources/Render/FramePassPlan.swift",
+        "Benchmarks/GPU/main.swift",
+        "Tests/Rendering/FramePassPlanTests.swift",
         "Documentation/architecture/render-roadmap.md"
       ],
       "dependencies": [
@@ -613,7 +615,7 @@
         "generic_scene_render_snapshots",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Extract a pass/resource dependency description for the existing street path, validate ordering and lifetimes with deterministic tests, and prove default output equivalence before migrating more passes.",
+      "nextGate": "Use the validated serial street plan as a reference when specifying typed frame inputs and resource bindings. Extend to a native consumer only after verifying command completion ownership and output parity.",
       "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
       "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
       "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",

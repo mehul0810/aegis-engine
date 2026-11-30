@@ -139,6 +139,9 @@ func run() throws {
     let w = try integer(0, default: 1280, range: 320...4096)
     let h = try integer(1, default: 720, range: 200...2160)
     let frames = try integer(2, default: 240, range: 20...1200)
+    // Validate both variants once, outside the measured encode loop.
+    let renderPlan = try StreetOffscreenPass.plan(hdr: hdr, readback: false)
+    let capturePlan = try StreetOffscreenPass.plan(hdr: hdr, readback: true)
     let fmt = MTLPixelFormat.bgra8Unorm_srgb
     let layout = try StreetPack.bundledLab()
     let camera = continuity ? StreetCameraContinuityOptions(
@@ -216,14 +219,21 @@ func run() throws {
     }
 
     func render(_ snapshot: SceneSnapshot, copyPixels: Bool) throws -> Double {
-        guard let command = renderer.queue.makeCommandBuffer(),
-              renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command,
-                              elapsed: 1.0 / 30.0)
-        else { throw RenderError.resources }
-        if let radiance, let toneMap, !toneMap.encode(source: radiance, output: color, command: command) {
-            throw BenchmarkError.badToneMap
+        guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+        let passes = copyPixels ? capturePlan.orderedPasses : renderPlan.orderedPasses
+        for step in passes {
+            switch step {
+            case .scene:
+                guard renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command,
+                                      elapsed: 1.0 / 30.0) else { throw RenderError.resources }
+            case .toneMap:
+                guard let radiance, let toneMap, toneMap.encode(source: radiance, output: color, command: command) else {
+                    throw BenchmarkError.badToneMap
+                }
+            case .readback:
+                try copyColor(command)
+            }
         }
-        if copyPixels { try copyColor(command) }
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else {
