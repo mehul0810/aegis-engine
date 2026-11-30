@@ -222,8 +222,8 @@
     {
       "id": "directional_shadows",
       "area": "rendering",
-      "summary": "One opt-in directional shadow map supports a fixed or texel-snapped view-target anchor with synthetic Metal controls.",
-      "limitations": "Light-axis coverage stays fixed. Cascade splits, cross-fade, and production-scene acceptance remain open.",
+      "summary": "The opt-in directional path supports one fixed or texel-snapped map and two nested texel-snapped maps with a blended transition.",
+      "limitations": "Light-axis coverage stays fixed. Camera-depth split fitting, scalable caster culling and production-scene acceptance remain open.",
       "evidence": [
         "Sources/Render/StreetDirectionalShadow.swift",
         "Benchmarks/GPU/ShadowReference.swift",

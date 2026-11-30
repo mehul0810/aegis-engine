@@ -149,6 +149,7 @@ do {
     var shadowLab = false
     var filteredShadows = false
     var followShadowTarget = false
+    var shadowCascades = false
     var environmentLab = false
     var hdrProbeURL: URL?
     var frustumCulling = false
@@ -193,6 +194,8 @@ do {
             filteredShadows = true
         case "--follow-shadow-target" where !followShadowTarget:
             followShadowTarget = true
+        case "--shadow-cascades" where !shadowCascades:
+            shadowCascades = true
         case "--diffuse-linear-srgb-hdr" where hdrProbeURL == nil:
             guard let path = arguments.popFirst(), !path.isEmpty, !path.hasPrefix("--"), path.utf8.count <= 4096
             else { throw DemoArgumentsError.usage }
@@ -215,7 +218,7 @@ do {
             throw DemoArgumentsError.usage
         }
     }
-    guard !(filteredShadows || followShadowTarget) || shadowLab else { throw DemoArgumentsError.usage }
+    guard !(filteredShadows || followShadowTarget || shadowCascades) || shadowLab else { throw DemoArgumentsError.usage }
     guard !galleryControls || gallery != nil else { throw DemoArgumentsError.usage }
     guard gallery == nil || (!materialLab && !mappedMaterialLab && !continuity) else { throw DemoArgumentsError.usage }
     let explicitScene: NativeStreetScene?
@@ -289,7 +292,8 @@ do {
     if shadowLab {
         guard let options = StreetDirectionalShadow(center: [layout.playerStart.x, 2, layout.playerStart.y], radius: 24,
                                                      filtering: filteredShadows ? .filtered : .hard,
-                                                     anchor: followShadowTarget ? .viewTarget : .fixed)
+                                                     anchor: followShadowTarget || shadowCascades ? .viewTarget : .fixed,
+                                                     farRadius: shadowCascades ? 64 : nil)
         else { throw RenderError.resources }
         shadow = options
     } else {
@@ -334,7 +338,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

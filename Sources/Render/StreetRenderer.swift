@@ -51,7 +51,9 @@ private struct Camera {
 
 private struct ShadowUniform {
     var viewProjection: simd_float4x4
-    var parameters: SIMD4<Float>
+    let parameters: SIMD4<Float>
+    var farViewProjection = matrix_identity_float4x4
+    var farParameters = SIMD4<Float>.zero
 }
 
 private struct EnvironmentUniform {
@@ -261,7 +263,8 @@ public final class StreetRenderer {
         street = streetBuffer
         if let options = directionalShadow {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.depthFormat,
-                width: StreetDirectionalShadow.resolution, height: StreetDirectionalShadow.resolution, mipmapped: false)
+                width: StreetDirectionalShadow.resolution * (options.farRadius == nil ? 1 : 2),
+                height: StreetDirectionalShadow.resolution, mipmapped: false)
             descriptor.storageMode = .private
             descriptor.hazardTrackingMode = .tracked
             descriptor.usage = [.renderTarget, .shaderRead]
@@ -929,11 +932,18 @@ public final class StreetRenderer {
             motionFrame = frame
         }
         let frameShadow = shadow.map { resource in
-            guard resource.options.anchor == .viewTarget else { return resource.uniform }
-            return ShadowUniform(viewProjection: resource.options.lightViewProjection(following: target),
-                                 parameters: resource.uniform.parameters)
+            var uniform = resource.uniform
+            uniform.viewProjection = resource.options.lightViewProjection(following: target)
+            if let radius = resource.options.farRadius,
+               let projection = resource.options.farLightViewProjection(following: target) {
+                uniform.farViewProjection = projection
+                uniform.farParameters = resource.uniform.parameters
+                uniform.farParameters.x = resource.options.biasMeters / (4 * radius)
+                uniform.farParameters.w = 1 / (4 * radius)
+            }
+            return uniform
         }
-        if let shadow, var uniform = frameShadow {
+        if let shadow, let frameShadow {
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadow.texture
             shadowPass.depthAttachment.loadAction = .clear
@@ -945,23 +955,35 @@ public final class StreetRenderer {
             depthView.label = "Street directional shadow"
             depthView.setRenderPipelineState(shadow.pipeline)
             depthView.setDepthStencilState(depthState)
-            depthView.setVertexBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
-            depthView.setVertexBuffer(mesh, offset: 0, index: 0)
-            depthView.setVertexBuffer(street, offset: 0, index: 1)
-            depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
-            if !moving.isEmpty {
-                moving.withUnsafeBytes {
-                    if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
+            let tileSize = StreetDirectionalShadow.resolution
+            let layerCount = shadow.options.farRadius == nil ? 1 : 2
+            for layer in 0..<layerCount {
+                var uniform = frameShadow
+                if layerCount == 2 {
+                    let x = layer * tileSize
+                    depthView.setViewport(MTLViewport(originX: Double(x), originY: 0, width: Double(tileSize),
+                                                      height: Double(tileSize), znear: 0, zfar: 1))
+                    depthView.setScissorRect(MTLScissorRect(x: x, y: 0, width: tileSize, height: tileSize))
+                    if layer == 1 { uniform.viewProjection = uniform.farViewProjection }
                 }
-                depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
-            }
-            forEachMesh { decoration, instances, deformation in
-                var instances = instances
-                let meshCount = instances?.count ?? 1
-                depthView.setVertexBuffer(deformation?.vertices ?? decoration.vertices, offset: 0, index: 0)
-                bindMeshInstances(depthView, tint: decoration.firstTint, instances: &instances)
-                depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
-                                                indexBuffer: decoration.indices, indexBufferOffset: 0, instanceCount: meshCount)
+                depthView.setVertexBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
+                depthView.setVertexBuffer(mesh, offset: 0, index: 0)
+                depthView.setVertexBuffer(street, offset: 0, index: 1)
+                depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+                if !moving.isEmpty {
+                    moving.withUnsafeBytes {
+                        if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
+                    }
+                    depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
+                }
+                forEachMesh { decoration, instances, deformation in
+                    var instances = instances
+                    let meshCount = instances?.count ?? 1
+                    depthView.setVertexBuffer(deformation?.vertices ?? decoration.vertices, offset: 0, index: 0)
+                    bindMeshInstances(depthView, tint: decoration.firstTint, instances: &instances)
+                    depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
+                                                    indexBuffer: decoration.indices, indexBufferOffset: 0, instanceCount: meshCount)
+                }
             }
             depthView.endEncoding()
         }

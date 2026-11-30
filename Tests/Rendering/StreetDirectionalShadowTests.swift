@@ -67,6 +67,30 @@ final class StreetDirectionalShadowTests: XCTestCase {
         XCTAssertEqual(positive.columns.3.z, fixed.lightViewProjection.columns.3.z)
     }
 
+    func testNestedCoverageUsesIndependentTexelSnappingAndAStableDepthRange() throws {
+        XCTAssertNil(StreetDirectionalShadow(center: .zero, radius: 8, farRadius: 32))
+        for far: Float in [15.99, 64.01, .nan, .infinity] {
+            XCTAssertNil(StreetDirectionalShadow(center: .zero, radius: 8, anchor: .viewTarget, farRadius: far))
+        }
+        let options = try XCTUnwrap(StreetDirectionalShadow(center: .zero, radius: 8,
+                                                             anchor: .viewTarget, farRadius: 32))
+        XCTAssertEqual(options.allocatedLogicalTextureBytes, 2_097_152)
+        let texel = 2 * options.radius / Float(StreetDirectionalShadow.resolution)
+        let delta = StreetDirectionalShadow.lightRight * texel
+        let nearOrigin = options.lightViewProjection(following: .zero)
+        let farOrigin = try XCTUnwrap(options.farLightViewProjection(following: .zero))
+        let nearMoved = options.lightViewProjection(following: delta)
+        let farHeld = try XCTUnwrap(options.farLightViewProjection(following: delta))
+        let farMoved = try XCTUnwrap(options.farLightViewProjection(following: 3 * delta))
+        XCTAssertEqual(nearOrigin.columns.3.x - nearMoved.columns.3.x, 2 / 512, accuracy: 0.000001)
+        XCTAssertEqual(farHeld.columns.3, farOrigin.columns.3)
+        XCTAssertEqual(farOrigin.columns.3.x - farMoved.columns.3.x, 2 / 512, accuracy: 0.000001)
+        XCTAssertEqual(farMoved.columns.3.z, farOrigin.columns.3.z)
+        let shift = StreetDirectionalShadow.sun * options.biasMeters
+        let biased = farOrigin * SIMD4(shift, 1)
+        XCTAssertEqual(farOrigin.columns.3.z - biased.z, options.biasMeters / 128, accuracy: 0.000001)
+    }
+
     func testStreetBudgetRejectsUnboundedInputs() {
         let building = Bounds([-12, -10], [-9, -5])
         func layout(_ footprint: Bounds, _ count: Int) -> StreetLayout {

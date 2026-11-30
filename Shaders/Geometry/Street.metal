@@ -4,7 +4,12 @@ using namespace metal;
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
-struct DirectionalShadow { float4x4 viewProjection; float4 parameters; };
+struct DirectionalShadow {
+    float4x4 viewProjection;
+    float4 parameters;
+    float4x4 farViewProjection;
+    float4 farParameters;
+};
 struct Environment { float4 upper; float4 lower; };
 struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
@@ -67,36 +72,50 @@ vertex float4 street_shadow_vertex(uint vid [[vertex_id]], uint iid [[instance_i
     return shadow.viewProjection * float4(world, 1.0f);
 }
 
-static float shadow_visibility(float3 world, constant DirectionalShadow &shadow, depth2d<float> shadowMap) {
-    float4 clip = shadow.viewProjection * float4(world, 1.0f);
-    float3 position = clip.xyz / clip.w;
-    float2 uv = float2(position.x * 0.5f + 0.5f, 0.5f - position.y * 0.5f);
+static float3 shadow_position(float3 world, float4x4 projection) {
+    float4 clip = projection * float4(world, 1.0f);
+    return clip.xyz / clip.w;
+}
+
+static float2 shadow_uv(float3 position) {
+    return float2(position.x * 0.5f + 0.5f, 0.5f - position.y * 0.5f);
+}
+
+static float2 shadow_slope(float2 uv, float depth) {
+    float2 dx = dfdx(uv), dy = dfdy(uv);
+    float zx = dfdx(depth), zy = dfdy(depth);
+    float determinant = dx.x * dy.y - dx.y * dy.x;
+    if (abs(determinant) <= 1e-12f) return float2(0.0f);
+    return float2(zx * dy.y - zy * dx.y, zy * dx.x - zx * dy.x) / determinant;
+}
+
+// Clamp each tap to the texel centers of its own tile, never the adjacent map.
+static float2 shadow_atlas_uv(float2 uv, int tile, float texel) {
+    if (tile < 0) return uv;
+    float halfTexel = texel * 0.5f;
+    uv.x = (clamp(uv.x, halfTexel, 1.0f - halfTexel) + float(tile)) * 0.5f;
+    return uv;
+}
+
+static float shadow_layer(float3 position, float2 uv, float2 gradient, float4 parameters,
+                          depth2d<float> shadowMap, int tile) {
     bool outside = any(uv < 0.0f) || any(uv > 1.0f) || position.z < 0.0f || position.z > 1.0f;
     constexpr sampler comparison(coord::normalized, address::clamp_to_edge, filter::nearest, compare_func::less_equal);
-    float reference = position.z - shadow.parameters.x;
-    if (shadow.parameters.y < 0.5f) {
-        return outside ? 1.0f : shadowMap.sample_compare(comparison, uv, reference);
+    float reference = position.z - parameters.x;
+    float2 center = shadow_atlas_uv(uv, tile, parameters.z);
+    if (parameters.y < 0.5f) {
+        return outside ? 1.0f : shadowMap.sample_compare(comparison, center, reference);
     }
-    // Preserve the lit side and reduce the kernel near a contact. Filter
-    // visibility, not depth; retain the existing bias and edge clamp.
-    // Extrapolate receiver depth to each tap to avoid adding slope acne. Take
-    // derivatives before the per-fragment volume branch; guard degenerate UVs.
-    float2 dx = dfdx(uv), dy = dfdy(uv);
-    float zx = dfdx(position.z), zy = dfdy(position.z);
-    float determinant = dx.x * dy.y - dx.y * dy.x;
-    float2 gradient = float2(0);
-    if (abs(determinant) > 1e-12f) {
-        gradient = float2(zx * dy.y - zy * dx.y, zy * dx.x - zx * dy.x) / determinant;
-    }
+    // Preserve the lit side and reduce the kernel near a contact.
     if (outside) return 1.0f;
-    float centerVisibility = shadowMap.sample_compare(comparison, uv, reference);
+    float centerVisibility = shadowMap.sample_compare(comparison, center, reference);
     if (centerVisibility >= 1.0f) return centerVisibility;
     constexpr sampler nearestDepth(coord::normalized, address::clamp_to_edge, filter::nearest);
-    float centerDepth = shadowMap.sample(nearestDepth, uv);
-    float inverseDepthRange = shadow.parameters.w;
-    float separation = (position.z - centerDepth - shadow.parameters.x) / inverseDepthRange;
+    float centerDepth = shadowMap.sample(nearestDepth, center);
+    float inverseDepthRange = parameters.w;
+    float separation = (position.z - centerDepth - parameters.x) / inverseDepthRange;
     float radiusScale = smoothstep(0.05f, 0.5f, max(separation, 0.0f));
-    float offset = shadow.parameters.z * radiusScale;
+    float offset = parameters.z * radiusScale;
     float maximumSlope = 0.5f * inverseDepthRange;
     float visibility = 0.0f;
     float left = 0.0f, right = 0.0f, up = 0.0f, down = 0.0f;
@@ -105,7 +124,7 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
         for (int x = -1; x <= 1; ++x) {
             float2 delta = float2(x, y) * offset;
             float slope = clamp(dot(gradient, delta), -maximumSlope, maximumSlope);
-            float tap = shadowMap.sample_compare(comparison, uv + delta, reference + slope);
+            float tap = shadowMap.sample_compare(comparison, shadow_atlas_uv(uv + delta, tile, parameters.z), reference + slope);
             visibility += tap;
             if (y == 0 && x == -1) left = tap;
             if (y == 0 && x == 1) right = tap;
@@ -122,6 +141,28 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
     if (left + right >= 2.0f || up + down >= 2.0f ||
         upperLeft + lowerRight >= 2.0f || upperRight + lowerLeft >= 2.0f) return centerVisibility;
     return mix(centerVisibility, visibility / 9.0f, 0.5f * radiusScale * radiusScale);
+}
+
+static float shadow_visibility(float3 world, constant DirectionalShadow &shadow, depth2d<float> shadowMap) {
+    float3 nearPosition = shadow_position(world, shadow.viewProjection);
+    float2 nearUV = shadow_uv(nearPosition);
+    bool filtered = shadow.parameters.y >= 0.5f;
+    float2 nearSlope = filtered ? shadow_slope(nearUV, nearPosition.z) : float2(0.0f);
+    if (shadow.farParameters.z == 0.0f) {
+        return shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, -1);
+    }
+
+    float3 farPosition = shadow_position(world, shadow.farViewProjection);
+    float2 farUV = shadow_uv(farPosition);
+    // Derivatives must be evaluated uniformly before selecting by receiver coverage.
+    float2 farSlope = filtered ? shadow_slope(farUV, farPosition.z) : float2(0.0f);
+    float z = abs(nearPosition.z * 2.0f - 1.0f);
+    float edge = max(max(abs(nearPosition.x), abs(nearPosition.y)), z);
+    if (edge <= 0.75f) return shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, 0);
+    float farVisibility = shadow_layer(farPosition, farUV, farSlope, shadow.farParameters, shadowMap, 1);
+    if (edge >= 0.95f) return farVisibility;
+    float nearVisibility = shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, 0);
+    return mix(nearVisibility, farVisibility, smoothstep(0.75f, 0.95f, edge));
 }
 
 static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor, float sunVisibility) {

@@ -182,6 +182,53 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
             trackedAtStart = tracked
         }
     }
+    guard let cascades = StreetDirectionalShadow(center: target, radius: regular.radius, biasMeters: regular.biasMeters,
+                                                  anchor: .viewTarget, farRadius: 32),
+          let filteredCascades = StreetDirectionalShadow(center: target, radius: regular.radius, biasMeters: regular.biasMeters,
+                                                          filtering: .filtered, anchor: .viewTarget, farRadius: 32)
+    else { throw ShadowReferenceError.resource }
+    let cascadeReceiver = try makeMesh(casterDistance: nil, material: .mapped)
+    // This caster is behind the camera, and must be submitted independently of camera visibility.
+    let cascadeCaster = try makeMesh(casterDistance: 11, material: .mapped, casterHalf: [0.6, 0.6])
+    var nearReference: Data?
+    for distance: Float in [0, 5, 6, 7, 8, 9, 10, 16, 26, 50, 0] {
+        // Keep the same view ray while sliding the map anchor across the fixed receiver.
+        guard let view = BoxSceneSnapshot(eye: eye, target: target + distance * ray, boxes: [])
+        else { throw ShadowReferenceError.resource }
+        let lit = try capture(cascadeCaster, shadow: nil, boxes: view)
+        let noCaster = try capture(cascadeReceiver, shadow: nil, boxes: view)
+        let single = try capture(cascadeCaster, shadow: following, boxes: view)
+        let layered = try capture(cascadeCaster, shadow: cascades, boxes: view)
+        let filtered = try capture(cascadeCaster, shadow: filteredCascades, boxes: view)
+        let cleared = try capture(cascadeReceiver, shadow: filteredCascades, boxes: view)
+        let singleDrop = darkening(rgb(lit), rgb(single))
+        let cascadeDrop = darkening(rgb(lit), rgb(layered))
+        let filteredDrop = darkening(rgb(lit), rgb(filtered))
+        print("Nested shadows, anchor +\(distance) m: single/hard nested/filtered nested contrast \(singleDrop)/\(cascadeDrop)/\(filteredDrop).")
+        guard lit == noCaster, maxDelta(rgb(lit), rgb(cleared)) <= 2,
+              distance == 50 ? cascadeDrop <= 2 && filteredDrop <= 2 : cascadeDrop > 20 && filteredDrop > 20,
+              distance < 16 || singleDrop <= 2 else {
+            throw ShadowReferenceError.invalid("nested coverage or absent-caster control at \(distance) m")
+        }
+        if distance == 16 {
+            let hdrLit = try capture(cascadeCaster, shadow: nil, rawHDR: true, boxes: view)
+            let hdrShadow = try capture(cascadeCaster, shadow: filteredCascades, rawHDR: true, boxes: view)
+            let hdrClear = try capture(cascadeReceiver, shadow: filteredCascades, rawHDR: true, boxes: view)
+            let litRed = hdrRed(hdrLit, size / 2, size / 2)
+            let shadowRed = hdrRed(hdrShadow, size / 2, size / 2)
+            let clearRed = hdrRed(hdrClear, size / 2, size / 2)
+            guard litRed - shadowRed > 0.01, abs(litRed - clearRed) < 0.001 else {
+                throw ShadowReferenceError.invalid("wide filtered HDR shadow or absent-caster control")
+            }
+        }
+        if distance == 0 {
+            if let nearReference, nearReference != layered {
+                throw ShadowReferenceError.invalid("nested return repeated a different image")
+            }
+            nearReference = layered
+        }
+    }
+
     let palette = StreetInstancedMaterials(road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
                                            structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7),
                                            vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.7, roughness: 0.3))
@@ -489,10 +536,10 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
 
     // A tracked depth map is reused by multiple command buffers on one queue.
     // Compare three distinct scenes submitted without waits to the serial result.
-    func sequence(queued: Bool) throws -> [Data] {
+    func sequence(shadow: StreetDirectionalShadow, queued: Bool) throws -> [Data] {
         let mesh = try makeMesh(casterDistance: nil, material: .scalar)
         let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh,
-                                          directionalShadow: regular)
+                                          directionalShadow: shadow)
         var commands: [any MTLCommandBuffer] = [], readbacks: [any MTLBuffer] = []
         for x: Float in [-1, 1, 3] {
             var movingScene = scene
@@ -529,14 +576,17 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         }
         return readbacks.map { Data(bytes: $0.contents(), count: size * size * 4) }
     }
-    let serial = try sequence(queued: false), queued = try sequence(queued: true)
-    guard serial[0] != serial[1], serial[1] != serial[2], serial == queued else {
-        throw ShadowReferenceError.invalid("queued shadow frames differ from distinct serial controls")
+    for (name, shadow) in [("single", regular), ("nested", cascades)] {
+        let serial = try sequence(shadow: shadow, queued: false)
+        let queued = try sequence(shadow: shadow, queued: true)
+        guard serial[0] != serial[1], serial[1] != serial[2], serial == queued else {
+            throw ShadowReferenceError.invalid("queued \(name) shadow frames differ from distinct serial controls")
+        }
+        print("Three queued \(name) shadow frames with moving casters match distinct serial controls.")
     }
-    print("Three queued frames with moving casters match distinct serial controls.")
 
-    func time(shadow: StreetDirectionalShadow?) throws -> (FrameStatistics, FrameStatistics) {
-        let width = 1280, height = 720, warmup = 10, measured = 120
+    func time(shadow: StreetDirectionalShadow?, width: Int = 1280, height: Int = 720) throws -> (FrameStatistics, FrameStatistics) {
+        let warmup = 10, measured = 120
         let mesh = try makeMesh(casterDistance: 1.5, material: .mapped)
         let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh,
                                           directionalShadow: shadow)
@@ -583,6 +633,9 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     }
     let off = try time(shadow: nil), on = try time(shadow: regular), filteredOn = try time(shadow: filtered)
     let followingOn = try time(shadow: following)
+    let cascades720 = try time(shadow: cascades)
+    let following4K = try time(shadow: following, width: 3840, height: 2160)
+    let cascades4K = try time(shadow: cascades, width: 3840, height: 2160)
     // Alternate order within each pair to reduce time-dependent GPU clock/load bias.
     // Both paths use the same geometry, pass and output; each renderer keeps its
     // own bounded shadow map, and each submission completes before the next.
@@ -648,6 +701,12 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     print("Same scene and texture size, fixed hard → view-target hard:")
     report("GPU", on.0, followingOn.0)
     report("CPU submission + GPU wait", on.1, followingOn.1)
+    print("Same scene, one → two hard maps at 1280×720:")
+    report("GPU", followingOn.0, cascades720.0)
+    report("CPU submission + GPU wait", followingOn.1, cascades720.1)
+    print("Same scene, one → two hard maps at 3840×2160:")
+    report("GPU", following4K.0, cascades4K.0)
+    report("CPU submission + GPU wait", following4K.1, cascades4K.1)
     print("Same scene, hard ↔ filtered alternating order; 10 warmup pairs + 120 measured pairs:")
     report("GPU", alternating.0, alternating.1)
     report("CPU submission + GPU wait", alternating.2, alternating.3)
@@ -684,5 +743,5 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         try json.write(to: directory.appendingPathComponent("manifest.json"), options: .withoutOverwriting)
         print("Saved matched synthetic PPM evidence to \(directory.path).")
     }
-    print("Shadow reference passed. Synthetic offscreen only; no cascades, display cadence or 4K claim.")
+    print("Shadow reference passed. Synthetic offscreen only; no display cadence or sustained 4K claim.")
 }

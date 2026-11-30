@@ -21,3 +21,43 @@ The native lab accepts `--shadow-lab --follow-shadow-target`. Direct clients cho
 Run `aegis-benchmark --shadow-check` to compare fixed, following, disabled, and absent-caster controls. The 256 × 256 fixture moves in both directions along the light plane, then checks exact return-pose pixels. Separate 1280 × 720 timings measure matched offscreen work. This single-map path establishes lateral coverage on the synthetic fixture. Multiple depth ranges, cascade seam blending, and temporal quality on an authored route remain open.
 
 On the M1 Max release run, the fixed and following modes both darkened the center sample by 81 RGB code values at the initial pose. At ±24 m the fixed mode matched unshadowed pixels exactly and the following mode recovered the same center contrast, with 6,283 changed pixels at each offset. The control with no caster matched unshadowed pixels exactly at every pose. In one short sequential 720p run, GPU p50/p95 was 0.182/0.890 ms fixed and 0.120/0.322 ms following. A separate debug run measured 0.280/0.282 ms and 0.282/0.286 ms. These comparisons do not establish a performance gain. The background native probe completed 311 GPU commands and received 311 callbacks with zero presentation timestamps while the window was occluded.
+
+## Two nested light-space maps
+
+The opt-in `StreetDirectionalShadow(center:radius:biasMeters:filtering:anchor:farRadius:)`
+adds a second 512 × 512 depth tile when `farRadius` is supplied. This mode
+requires `.viewTarget` and bounds the far radius from twice the near radius
+to 64 m. Run `aegis-demo --shadow-lab --shadow-cascades`; the existing
+`--filtered-shadows` option applies to both maps.
+
+Each map snaps its target independently to its own light-plane texel grid.
+Both retain the authored light-axis center and convert the same meter bias
+to their respective depth ranges. Receivers use the near map inside 75% of
+its normalized extent, blend through 95%, and use the far map beyond that.
+Extent includes depth coverage. The maps share a 1,024 × 512 depth atlas
+and the existing queue. Scissors isolate writes and every compare tap is
+clamped to its own tile. Each map draws the current bounded caster list
+irrespective of camera frustum visibility. The combined logical depth
+storage is 2 MiB, plus alignment and driver costs.
+
+This is a nested coverage reference. Camera-depth split fitting, general
+caster culling, adaptive coverage, and representative motion acceptance
+remain open. The two maps repeat vertex submission. The filtering mode
+can still lighten a contact or introduce sampling differences near the
+blend; the blend reduces an abrupt map switch and cannot remove all
+quantization.
+
+The release `--shadow-check` on the M1 Max holds a ray fixed and moves the
+shadow anchor across the same off-camera caster and receiver. The single
+map lost center contrast at a 10 m anchor shift. The nested path kept 81
+sRGB code values of hard-shadow contrast and 72 with filtering at shifts
+of 10–26 m. Both maps were out of coverage at 50 m and the absent-caster
+control stayed lit. The filtered wide-map test also passed on a linear HDR
+target. Three queued moving-caster frames matched their serial controls,
+and all 43 legacy shadow images matched the previous revision byte for byte.
+
+With the same offscreen scene, hard one-map versus two-map GPU p50 was
+0.123 → 0.136 ms at 1280 × 720 and 0.573 → 0.673 ms at 3840 × 2160.
+The two-map path adds 1 MiB of logical depth storage. These numbers cover
+sequential runs on a synthetic scene and do not establish displayed frame
+time or temporal stability on production geometry.

@@ -1,7 +1,7 @@
 import AegisCore
 import simd
 
-/// One bounded directional shadow map with a fixed or texel-snapped light-space center.
+/// A bounded directional light map with optional nested, texel-snapped coverage.
 public struct StreetDirectionalShadow: Equatable, Sendable {
     /// `.filtered` is a bounded, contact-aware reference; `.hard` preserves the original path.
     public enum Filtering: Equatable, Sendable { case hard, filtered }
@@ -14,23 +14,31 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     public let biasMeters: Float
     public let filtering: Filtering
     public let anchor: Anchor
+    public let farRadius: Float?
+
+    public var allocatedLogicalTextureBytes: Int {
+        Self.logicalTextureBytes * (farRadius == nil ? 1 : 2)
+    }
 
     /// The light-space square covers ±radius around the anchor. The light-axis depth range is fixed around center.
     /// Points outside the volume remain unshadowed.
     /// Bias is along the light direction in world meters and does not move geometry.
     /// The default scales with the fixed map's texel size; no single bias eliminates every artifact.
     /// Filtering is off by default and does not change the projection or receiver bias.
+    /// A far radius adds a second map and requires the view-target anchor.
     public init?(center: SIMD3<Float>, radius: Float, biasMeters: Float? = nil, filtering: Filtering = .hard,
-                 anchor: Anchor = .fixed) {
+                 anchor: Anchor = .fixed, farRadius: Float? = nil) {
         let bias = biasMeters ?? radius * 0.0125
         guard (-1024...1024).contains(center.x), (-1024...1024).contains(center.y),
               (-1024...1024).contains(center.z), (4...32).contains(radius),
               (0...0.5).contains(bias) else { return nil }
+        if let farRadius, anchor != .viewTarget || !(2 * radius...64).contains(farRadius) { return nil }
         self.center = center
         self.radius = radius
         self.biasMeters = bias
         self.filtering = filtering
         self.anchor = anchor
+        self.farRadius = farRadius
     }
 
     // Match the existing fixed sun vector. Z is Metal's 0...1 orthographic depth.
@@ -38,14 +46,26 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     static let lightRight = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), sun))
     private static let lightUp = simd_cross(sun, lightRight)
     var lightViewProjection: simd_float4x4 {
+        fixedProjection(radius: radius)
+    }
+
+    private func fixedProjection(radius: Float) -> simd_float4x4 {
         let eye = center + Self.sun * (2 * radius)
         return lightProjection(translation: [-simd_dot(Self.lightRight, eye), -simd_dot(Self.lightUp, eye),
-                                             -simd_dot(Self.sun, eye)])
+                                             -simd_dot(Self.sun, eye)], radius: radius)
     }
 
     func lightViewProjection(following target: SIMD3<Float>) -> simd_float4x4 {
+        projection(following: target, radius: radius)
+    }
+
+    func farLightViewProjection(following target: SIMD3<Float>) -> simd_float4x4? {
+        farRadius.map { projection(following: target, radius: $0) }
+    }
+
+    private func projection(following target: SIMD3<Float>, radius: Float) -> simd_float4x4 {
         guard anchor == .viewTarget, target.indices.allSatisfy({ (-2048...2048).contains(target[$0]) }) else {
-            return lightViewProjection
+            return fixedProjection(radius: radius)
         }
         let x = Self.lightRight
         let y = Self.lightUp
@@ -53,13 +73,12 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
         let texel = 2 * radius / Float(Self.resolution)
         let snappedX = (simd_dot(x, target) / texel).rounded() * texel
         let snappedY = (simd_dot(y, target) / texel).rounded() * texel
-        // Slide only within the light plane. Keep the original near/far range
-        // and therefore the world-meter depth bias and light-axis coverage.
+        // Keep the light-axis range fixed so the compare bias retains meter units.
         let eye = center + z * (2 * radius)
-        return lightProjection(translation: [-snappedX, -snappedY, -simd_dot(z, eye)])
+        return lightProjection(translation: [-snappedX, -snappedY, -simd_dot(z, eye)], radius: radius)
     }
 
-    private func lightProjection(translation: SIMD3<Float>) -> simd_float4x4 {
+    private func lightProjection(translation: SIMD3<Float>, radius: Float) -> simd_float4x4 {
         let x = Self.lightRight
         let y = Self.lightUp
         let z = Self.sun
