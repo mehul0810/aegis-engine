@@ -297,14 +297,17 @@
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "summary": "A generic rig, skin, animation, and GPU skinning runtime is not available.",
-      "limitations": "The current lab character representation is not a production rigged-player path.",
+      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, then evaluates rest and animated poses into skinning palettes.",
+      "limitations": "No animation clips, deformation pass or native rigged-player hook is integrated.",
       "evidence": [
+        "Sources/Core/Skeleton.swift",
+        "Sources/Core/SkinBinding.swift",
+        "Tests/Unit/SkeletonTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "core_math",
         "entity_component_system"
@@ -558,7 +561,7 @@
       "maturityLevel": 0,
       "maturity": "planned",
       "summary": "The current street lab can represent a placeholder player and has camera continuity utilities.",
-      "limitations": "No rig/skin asset contract, pose evaluation, animation state machine, GPU skinning, facial animation, or production player hook is available.",
+      "limitations": "Core can validate a rig and calculate a palette. Asset import, playback, GPU skinning, facial animation, and a game-facing player hook remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
@@ -737,7 +740,7 @@
         "gameplay_sdk_and_audio",
         "entity_component_system"
       ],
-      "nextGate": "Specify consumer-supplied rig identity, transform conventions, pose ownership, and malformed-skin validation; render and move an original synthetic rig in the native sample before adding broad gameplay kits.",
+      "nextGate": "Deform and render an original synthetic rig using the validated Core palette. Compare vertices and motion against an independent oracle before wiring a native rigged-player hook.",
       "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
       "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
       "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",
