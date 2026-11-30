@@ -33,6 +33,9 @@ public struct RenderDeviceProfile: Equatable, Sendable {
 /// Checked logical size for the lab's two 32-bit render targets, optional HDR target and readback.
 /// Driver padding and other GPU allocations are outside this estimate.
 public struct OffscreenFramePlan: Equatable, Sendable {
+    package let width: Int
+    package let height: Int
+    package let hdr: Bool
     public let readbackStride: Int
     public let readbackBytes: Int
     public let estimatedTotalBytes: Int
@@ -49,6 +52,9 @@ public struct OffscreenFramePlan: Equatable, Sendable {
         let (total, overflowTotal) = readback.addingReportingOverflow(targets)
         guard !overflowReadback, !overflowTargetRows, !overflowTargets, !overflowTotal,
               readback <= maximumBufferBytes, total <= budgetBytes else { return nil }
+        self.width = width
+        self.height = height
+        self.hdr = hdr
         readbackStride = stride
         readbackBytes = readback
         estimatedTotalBytes = total

@@ -27,13 +27,24 @@ func readStreetPixels(_ renderer: StreetRenderer, device: any MTLDevice, scene: 
     let depth = try XCTUnwrap(device.makeTexture(descriptor: depthDescriptor))
     let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * size, options: .storageModeShared))
     let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-    let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = radiance ?? color
-    pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
-    pass.colorAttachments[0].clearColor = StreetRenderer.sky
-    pass.depthAttachment.texture = depth
-    pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
-    pass.depthAttachment.clearDepth = 1
+    let bindings: StreetOffscreenBindings?
+    if usePlan {
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: size, height: size, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 2 * 1024 * 1024, hdr: toneMap != nil))
+        bindings = try StreetOffscreenBindings(plan: plan, device: device, output: color, depth: depth,
+                                               radiance: radiance, readback: readback)
+    } else {
+        bindings = nil
+    }
+    let pass = bindings?.makeScenePass() ?? MTLRenderPassDescriptor()
+    if bindings == nil {
+        pass.colorAttachments[0].texture = radiance ?? color
+        pass.colorAttachments[0].loadAction = .clear; pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = StreetRenderer.sky
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+    }
     func encodeScene() {
         XCTAssertTrue(renderer.encode(scene: scene, aspect: 1, pass: pass, command: command, elapsed: elapsed))
     }
@@ -41,6 +52,10 @@ func readStreetPixels(_ renderer: StreetRenderer, device: any MTLDevice, scene: 
         XCTAssertTrue(try XCTUnwrap(toneMap).encode(source: XCTUnwrap(radiance), output: color, command: command))
     }
     func copyOutput() throws {
+        if let bindings {
+            try bindings.encodeReadback(command)
+            return
+        }
         let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
         blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
                   sourceSize: .init(width: size, height: size, depth: 1), to: readback,

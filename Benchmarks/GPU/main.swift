@@ -180,25 +180,11 @@ func run() throws {
     } else {
         radiance = nil
     }
-    let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = radiance ?? color
-    pass.colorAttachments[0].loadAction = .clear
-    pass.colorAttachments[0].storeAction = .store
-    pass.colorAttachments[0].clearColor = StreetRenderer.sky
-    pass.depthAttachment.texture = depth
-    pass.depthAttachment.loadAction = .clear
-    pass.depthAttachment.storeAction = .dontCare
-    pass.depthAttachment.clearDepth = 1
+    let targets = try StreetOffscreenBindings(plan: plan, device: factory, output: color, depth: depth,
+                                               radiance: radiance, readback: readback)
+    let pass = targets.makeScenePass()
 
-    func copyColor(_ command: any MTLCommandBuffer) throws {
-        guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-        blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0,y: 0,z: 0),
-                  sourceSize: .init(width: w,height: h,depth: 1), to: readback, destinationOffset: 0,
-                  destinationBytesPerRow: stride, destinationBytesPerImage: plan.readbackBytes)
-        blit.endEncoding()
-    }
-
-    if let radiance, let toneMap {
+    if let radiance = targets.radiance, let toneMap {
         guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
         let calibration = MTLRenderPassDescriptor()
         calibration.colorAttachments[0].texture = radiance
@@ -207,11 +193,11 @@ func run() throws {
         calibration.colorAttachments[0].clearColor = MTLClearColor(red: 2, green: 0.5, blue: 0, alpha: 1)
         guard let clear = command.makeRenderCommandEncoder(descriptor: calibration) else { throw RenderError.resources }
         clear.endEncoding()
-        guard toneMap.encode(source: radiance, output: color, command: command) else { throw BenchmarkError.badToneMap }
-        try copyColor(command)
+        guard toneMap.encode(source: radiance, output: targets.output, command: command) else { throw BenchmarkError.badToneMap }
+        try targets.encodeReadback(command)
         command.commit()
         command.waitUntilCompleted()
-        let pixel = readback.contents().assumingMemoryBound(to: UInt8.self)
+        let pixel = targets.readback.contents().assumingMemoryBound(to: UInt8.self)
         // BGRA after sRGB conversion of the known linear inputs: 0, 1/3, 2/3, 1.
         guard command.status == .completed, pixel[0] <= 1, abs(Int(pixel[1]) - 156) <= 2,
               abs(Int(pixel[2]) - 213) <= 2, pixel[3] == 255 else { throw BenchmarkError.badToneMap }
@@ -227,11 +213,11 @@ func run() throws {
                 guard renderer.encode(scene: snapshot, aspect: Float(w) / Float(h), pass: pass, command: command,
                                       elapsed: 1.0 / 30.0) else { throw RenderError.resources }
             case .toneMap:
-                guard let radiance, let toneMap, toneMap.encode(source: radiance, output: color, command: command) else {
+                guard let radiance = targets.radiance, let toneMap, toneMap.encode(source: radiance, output: targets.output, command: command) else {
                     throw BenchmarkError.badToneMap
                 }
             case .readback:
-                try copyColor(command)
+                try targets.encodeReadback(command)
             }
         }
         command.commit()
@@ -243,7 +229,7 @@ func run() throws {
     }
 
     func samplePixels() -> [UInt32] {
-        let p = readback.contents().assumingMemoryBound(to: UInt32.self)
+        let p = targets.readback.contents().assumingMemoryBound(to: UInt32.self)
         return (0..<20).flatMap { y in
             (0..<30).map { x in p[((2*y+1)*h/40)*(stride/4) + (2*x+1)*w/60] }
         }

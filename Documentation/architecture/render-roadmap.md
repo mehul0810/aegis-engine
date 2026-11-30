@@ -36,4 +36,4 @@ REN-008 now has an opt-in metallic–roughness reference for one static decorati
 
 ## Serial offscreen pass plan
 
-The benchmark validates bounded scene, tone map and readback dependencies before encoding. The package-internal plan reports the first and last logical use of each resource in the command buffer. The existing Metal textures and buffers remain allocated and owned by the benchmark. See [ADR 0034](../adr/0034-bounded-offscreen-pass-plan.md) for the boundary and tests.
+The benchmark validates bounded scene, tone map and readback dependencies before encoding. The package-internal plan reports the first and last logical use of each resource in the command buffer. The benchmark binds dedicated Metal textures and a readback buffer with validated format, dimensions, access, storage and device identity. It retains those bindings through command completion. See [ADR 0034](../adr/0034-bounded-offscreen-pass-plan.md) for the boundary and tests.
