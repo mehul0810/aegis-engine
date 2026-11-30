@@ -28,6 +28,11 @@ def check(executable, directory):
             timing = report[phase]
             if timing["samples"] != 12 or not 0 <= timing["medianMS"] <= timing["p95MS"]:
                 raise SystemExit(f"Invalid {phase} timing: {timing}")
+        setup = report["registeredMeshSetup"]
+        if set(setup) != {"geometryBuffersMS", "texturesMS", "materialPipelinesMS"}:
+            raise SystemExit(f"Invalid registered asset phase schema: {setup}")
+        if min(setup.values()) < 0 or sum(setup.values()) > report["loadedRendererStartupMS"]:
+            raise SystemExit(f"Asset setup phases do not fit within measured startup: {report}")
         reports.append(report)
     exact = ("jsonBytes", "binaryBytes", "logicalMeshBytes", "visibleChangedPixels")
     if any(reports[0][field] != reports[1][field] for field in exact):

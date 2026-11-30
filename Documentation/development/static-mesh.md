@@ -75,9 +75,12 @@ existing compiler.
 On Metal, the report measures one empty and one loaded renderer startup.
 Each includes shader and pipeline setup, and the second can benefit from
 caches. Nearby `currentAllocatedSize` readings describe the device's reported
-allocation deltas. They do not measure an isolated upload, resident
-process memory, or exact per-asset allocation. The logical table estimate
-is reported separately.
+allocation deltas. The logical table estimate is reported separately.
+The registered mesh timing breakdown measures CPU packing and buffer
+creation, texture lookup or mip generation and upload, and material
+pipeline creation. It excludes built-in street materials and timing is
+off by default for game consumers. These observations do not establish
+GPU transfer duration or physical process residency.
 
 The common 256 × 256 offscreen preview checks that the mesh changes the
 empty image. It samples serial CPU encode time and GPU command time
@@ -118,3 +121,9 @@ Keys and CPU source bytes used for matching are released after renderer
 setup. This scope shares uploads inside one renderer. Cross-session
 ownership, eviction, streaming, and measured physical residency remain
 separate gates.
+
+For the eight-vertex GLB fixture on the M1 Max, one loaded startup took
+1.045 ms. Registered geometry setup took 0.005 ms, texture setup
+0.045 ms, and material pipeline creation 0.136 ms. The remaining startup
+includes shared renderer initialization and other work. Timings vary with
+pipeline caches and do not establish a production upload budget.

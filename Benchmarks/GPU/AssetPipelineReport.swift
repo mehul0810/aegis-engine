@@ -52,6 +52,7 @@ private struct AssetReport: Encodable {
     let device: String
     let emptyRendererStartupMS: Double
     let loadedRendererStartupMS: Double
+    let registeredMeshSetup: SceneMeshUploadTiming
     let emptyRendererAllocationDeltaBytes: Int
     let loadedRendererAllocationDeltaBytes: Int
     let previewWidth: Int
@@ -94,7 +95,8 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
 
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
-    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)], shareIdenticalTextures: shareIdenticalTextures) else { throw RenderError.resources }
+    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)],
+                                                 shareIdenticalTextures: shareIdenticalTextures, measureUploadTiming: true) else { throw RenderError.resources }
     let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                               playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
     let allocatedBefore = device.currentAllocatedSize
@@ -106,6 +108,7 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
         try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
     }
     let allocatedLoaded = device.currentAllocatedSize
+    guard let registeredMeshSetup = renderer.meshUploadTiming else { throw AssetPipelineError.missingTiming }
     // Keep the first renderer live through the second allocation observation.
     withExtendedLifetime(baseline) {}
 
@@ -164,7 +167,8 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
         logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),
         decodeBinary: AssetTiming(binaryTimes), device: device.name, emptyRendererStartupMS: emptyStartup,
-        loadedRendererStartupMS: loadedStartup, emptyRendererAllocationDeltaBytes: allocatedEmpty - allocatedBefore,
+        loadedRendererStartupMS: loadedStartup, registeredMeshSetup: registeredMeshSetup,
+        emptyRendererAllocationDeltaBytes: allocatedEmpty - allocatedBefore,
         loadedRendererAllocationDeltaBytes: allocatedLoaded - allocatedEmpty, previewWidth: size, previewHeight: size,
         visibleChangedPixels: visible, previewGPUCommand: AssetTiming(gpuTimes), previewCPUEncode: AssetTiming(cpuTimes)
     )

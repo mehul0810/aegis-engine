@@ -26,13 +26,18 @@ final class SceneMeshTextureSharingTests: XCTestCase {
             .init(handle: .init(rawValue: 3), mesh: unfiltered)
         ]
         let regularTable = try XCTUnwrap(SceneMeshResourceTable(entries))
-        let sharedTable = try XCTUnwrap(SceneMeshResourceTable(entries, shareIdenticalTextures: true))
+        let sharedTable = try XCTUnwrap(SceneMeshResourceTable(entries, shareIdenticalTextures: true, measureUploadTiming: true))
         XCTAssertEqual(sharedTable.estimatedLogicalBytes, regularTable.estimatedLogicalBytes)
         let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                                   playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
         let format = ToneMapPass.outputFormat
         let regular = try StreetRenderer(device: device, color: format, layout: layout, meshTable: regularTable)
         let shared = try StreetRenderer(device: device, color: format, layout: layout, meshTable: sharedTable)
+        XCTAssertNil(regular.meshUploadTiming)
+        let timing = try XCTUnwrap(shared.meshUploadTiming)
+        XCTAssertGreaterThan(timing.geometryBuffersMS, 0)
+        XCTAssertGreaterThan(timing.texturesMS, 0)
+        XCTAssertGreaterThan(timing.materialPipelinesMS, 0)
         XCTAssertEqual(regular.meshTextureUploads.requests, 7)
         XCTAssertEqual(regular.meshTextureUploads.uploads, 7)
         XCTAssertEqual(regular.meshTextureUploads.logicalUploadedBytes, 104)

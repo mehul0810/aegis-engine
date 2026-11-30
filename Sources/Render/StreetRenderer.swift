@@ -111,6 +111,7 @@ public final class StreetRenderer {
     private let meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private let meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
+    public let meshUploadTiming: SceneMeshUploadTiming?
     private let skinnedMesh: (handle: SceneMeshResourceTable.Handle, pass: SkinDeformationPass)?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
@@ -295,37 +296,53 @@ public final class StreetRenderer {
         } else {
             frontage = nil
         }
+        let uploadTimer = meshTable?.measureUploadTiming == true ? SceneMeshUploadTimer() : nil
         var registeredTextureUploads = SceneMeshTextureUploads(shareIdentical: meshTable?.shareIdenticalTextures == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
                         registered: Bool = false) throws -> Decoration {
+            let timer = registered ? uploadTimer : nil
+            func measure<Value>(_ stage: WritableKeyPath<SceneMeshUploadTiming, Double>,
+                                _ operation: () throws -> Value) rethrows -> Value {
+                if let timer { return try timer.measure(stage, operation) }
+                return try operation()
+            }
+            func makePipeline() throws -> any MTLRenderPipelineState {
+                try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
+            }
             func upload(mapped: Bool, width: Int, height: Int, rgba: [UInt8],
                         format: MTLPixelFormat) throws -> any MTLTexture {
                 func make() throws -> any MTLTexture {
                     try Self.upload(device: device, mapped: mapped, width: width, height: height, rgba: rgba, format: format)
                 }
                 if registered {
-                    return try registeredTextureUploads.texture(format: format, width: width, height: height,
-                                                                mipmapped: mapped, rgba: rgba, upload: make)
+                    return try measure(\.texturesMS) {
+                        try registeredTextureUploads.texture(format: format, width: width, height: height,
+                                                             mipmapped: mapped, rgba: rgba, upload: make)
+                    }
                 }
                 return try make()
             }
-            let authored = meshData.vertices.map {
-                Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
-                       texcoord: [$0.uv.x, $0.uv.y, 0, 0])
-            }
-            guard let vertices = device.makeBuffer(bytes: authored, length: authored.count * MemoryLayout<Vertex>.stride),
-                  let indices = device.makeBuffer(bytes: meshData.indices,
-                                                   length: meshData.indices.count * MemoryLayout<UInt16>.stride)
-            else { throw RenderError.resources }
-            let tangentBuffer: (any MTLBuffer)?
-            if meshData.hasNormalMap {
-                let tangents = meshData.vertices.compactMap(\.tangent)
-                let bytes = tangents.count * MemoryLayout<SIMD4<Float>>.stride
-                guard tangents.count == meshData.vertices.count, bytes <= device.maxBufferLength,
-                      let buffer = device.makeBuffer(bytes: tangents, length: bytes) else { throw RenderError.resources }
-                tangentBuffer = buffer
-            } else {
-                tangentBuffer = nil
+            let (vertices, indices, tangentBuffer) = try measure(\.geometryBuffersMS) {
+                () throws -> (any MTLBuffer, any MTLBuffer, (any MTLBuffer)?) in
+                let authored = meshData.vertices.map {
+                    Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
+                           texcoord: [$0.uv.x, $0.uv.y, 0, 0])
+                }
+                guard let vertices = device.makeBuffer(bytes: authored, length: authored.count * MemoryLayout<Vertex>.stride),
+                      let indices = device.makeBuffer(bytes: meshData.indices,
+                                                       length: meshData.indices.count * MemoryLayout<UInt16>.stride)
+                else { throw RenderError.resources }
+                let tangentBuffer: (any MTLBuffer)?
+                if meshData.hasNormalMap {
+                    let tangents = meshData.vertices.compactMap(\.tangent)
+                    let bytes = tangents.count * MemoryLayout<SIMD4<Float>>.stride
+                    guard tangents.count == meshData.vertices.count, bytes <= device.maxBufferLength,
+                          let buffer = device.makeBuffer(bytes: tangents, length: bytes) else { throw RenderError.resources }
+                    tangentBuffer = buffer
+                } else {
+                    tangentBuffer = nil
+                }
+                return (vertices, indices, tangentBuffer)
             }
             var resources: [SceneMesh.MaterialHandle: DecorationMaterial] = [:]
             for material in meshData.materials {
@@ -382,7 +399,7 @@ public final class StreetRenderer {
                     d.label = factors == nil ? "Street / textured opaque" : "Street / metallic roughness reference"
                     d.vertexFunction = vertex
                     d.fragmentFunction = fragment
-                    materialPipeline = try device.makeRenderPipelineState(descriptor: d)
+                    materialPipeline = try makePipeline()
                 } else {
                     // The renderer's top-level pipeline may be the instanced-material
                     // shader, whose fragment stage expects a palette at buffer 1. A
@@ -396,7 +413,7 @@ public final class StreetRenderer {
                     d.label = "Street / legacy decoration"
                     d.vertexFunction = vertex
                     d.fragmentFunction = fragment
-                    materialPipeline = try device.makeRenderPipelineState(descriptor: d)
+                    materialPipeline = try makePipeline()
                 }
                 resources[material.handle] = DecorationMaterial(
                     tint: material.linearColor, texture: texture, metallicRoughnessMap: materialMap,
@@ -415,6 +432,7 @@ public final class StreetRenderer {
             ($0.handle, try uploadMesh($0.mesh, distribution: nil, registered: true))
         })
         meshTextureUploads = registeredTextureUploads.statistics
+        meshUploadTiming = uploadTimer?.result
         instanceCount = props.count
     }
 
