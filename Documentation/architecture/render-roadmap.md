@@ -16,6 +16,8 @@ The current lab exercises device/queues, a basic camera and instancing. Core def
 
 `swift run -c release aegis-demo --snapshot-lab` now wires `SceneSnapshotRenderer` and `SceneSnapshotRenderTargetSet` to a resizable MTKView: the graph-owned color target is blitted into the drawable, and extent-to-ready plus allocation duration and byte counts are logged. `SnapshotLabScene` supplies a warm per-view directional key. The route builds, but the desktop was locked during this session, so visible output and interactive resize are still awaiting visual verification.
 
+The generic snapshot renderer now accepts opt-in, game-authored flat LOD groups. At encode time a caller may provide a projected geometric-error budget from 0 to 64 pixels; the CPU planner uses the actual target height, view vertical FOV, instance scale and a conservative sphere enclosing the registered levels to select the coarsest level within budget. Omitting the budget keeps the existing full-detail path. This does not generate levels, fade between them, cull instances, or measure a production performance gain. The selection is experimental and its Metal image check still needs a Metal-capable run. See [ADR 0073](../adr/0073-opt-in-screen-space-scene-lod.md).
+
 ## Visual and hardware bar
 
 Validate shots in motion across exteriors, wet weather, characters, vehicles, interiors, and water/atmosphere. Look for believable surfaces and silhouette, natural skin and hair, layered paint/glass, natural interior light, and coherent reflections and atmospheric depth. Third-party art references are direction only, not game assets, screenshots or benchmark evidence.

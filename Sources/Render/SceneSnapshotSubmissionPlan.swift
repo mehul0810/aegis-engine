@@ -50,11 +50,57 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
     }
 }
 
+/// One game-authored geometric level for a logical scene mesh.
+/// The error is measured in the level mesh's local units and is scaled by the instance transform.
+public struct SceneRenderLODLevel: Equatable, Sendable {
+    public static let maximumGeometricErrorMeters: Float = 4_096
+
+    public let meshIdentifier: SceneRenderIdentifier
+    public let geometricErrorMeters: Float
+
+    public init?(meshIdentifier: SceneRenderIdentifier, geometricErrorMeters: Float) {
+        guard geometricErrorMeters.isFinite,
+              (0...Self.maximumGeometricErrorMeters).contains(geometricErrorMeters) else { return nil }
+        self.meshIdentifier = meshIdentifier
+        self.geometricErrorMeters = geometricErrorMeters
+    }
+}
+
+/// Game-authored levels for one logical mesh, ordered from full detail to coarsest.
+/// Level zero must use the group's identifier and have zero error. Later levels must
+/// use distinct registered meshes with strictly increasing geometric error.
+public struct SceneRenderLODGroup: Equatable, Sendable {
+    public static let maximumLevelCount = 8
+    public static let maximumGroupCount = SceneSnapshotRendererBudget.maximumMeshCount / 2
+
+    public let identifier: SceneRenderIdentifier
+    public let levels: [SceneRenderLODLevel]
+
+    public init?(identifier: SceneRenderIdentifier, levels: [SceneRenderLODLevel]) {
+        guard (2...Self.maximumLevelCount).contains(levels.count),
+              levels[0].meshIdentifier == identifier,
+              levels[0].geometricErrorMeters == 0 else { return nil }
+        var meshIdentifiers = Set<SceneRenderIdentifier>()
+        meshIdentifiers.reserveCapacity(levels.count)
+        var previousError: Float = -1
+        for (index, level) in levels.enumerated() {
+            guard meshIdentifiers.insert(level.meshIdentifier).inserted,
+                  level.geometricErrorMeters > previousError,
+                  index == 0 || level.geometricErrorMeters > 0 else { return nil }
+            previousError = level.geometricErrorMeters
+        }
+        self.identifier = identifier
+        self.levels = levels
+    }
+}
+
 public enum SceneSnapshotRendererError: Error, Equatable {
     case unavailable
     case invalidBudget
     case tooManyMeshes(actual: Int, limit: Int)
     case duplicateMeshIdentifier(UInt64)
+    case invalidLODConfiguration
+    case invalidLODPolicy
     case tooManyInstances(actual: Int, limit: Int)
     case tooManyTextures(actual: Int, limit: Int)
     case tooManyDrawCalls(actual: Int, limit: Int)
@@ -117,6 +163,48 @@ struct SceneSnapshotMeshGroup: Equatable, Sendable {
     let instanceRange: Range<Int>
 }
 
+struct SceneSnapshotLODGroupConfiguration {
+    let levels: [SceneRenderLODLevel]
+    /// A sphere centered on the logical mesh pivot that contains every LOD level.
+    let conservativeRadiusMeters: Double
+
+    static func resolve(
+        _ groups: [SceneRenderLODGroup], meshBounds: [SceneRenderIdentifier: Double]
+    ) throws -> [SceneRenderIdentifier: Self] {
+        guard groups.count <= SceneRenderLODGroup.maximumGroupCount else {
+            throw SceneSnapshotRendererError.invalidLODConfiguration
+        }
+        var resolved: [SceneRenderIdentifier: Self] = [:]
+        resolved.reserveCapacity(groups.count)
+        for group in groups {
+            guard resolved[group.identifier] == nil,
+                  (2...SceneRenderLODGroup.maximumLevelCount).contains(group.levels.count),
+                  group.levels.first?.meshIdentifier == group.identifier,
+                  group.levels.first?.geometricErrorMeters == 0 else {
+                throw SceneSnapshotRendererError.invalidLODConfiguration
+            }
+            var levelIdentifiers = Set<SceneRenderIdentifier>()
+            var previousError: Float = -1
+            var conservativeRadius = 0.0
+            for (index, level) in group.levels.enumerated() {
+                guard levelIdentifiers.insert(level.meshIdentifier).inserted,
+                      level.geometricErrorMeters.isFinite,
+                      (0...SceneRenderLODLevel.maximumGeometricErrorMeters).contains(level.geometricErrorMeters),
+                      level.geometricErrorMeters > previousError,
+                      index == 0 || level.geometricErrorMeters > 0,
+                      let radius = meshBounds[level.meshIdentifier], radius.isFinite, radius >= 0 else {
+                    throw SceneSnapshotRendererError.invalidLODConfiguration
+                }
+                conservativeRadius = max(conservativeRadius, radius)
+                previousError = level.geometricErrorMeters
+            }
+            resolved[group.identifier] = Self(levels: group.levels,
+                                               conservativeRadiusMeters: conservativeRadius)
+        }
+        return resolved
+    }
+}
+
 struct SceneSnapshotSubmissionPlan {
     let view: SceneRenderView
     let camera: SceneSnapshotCameraUniform
@@ -127,7 +215,14 @@ struct SceneSnapshotSubmissionPlan {
     static func compile(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                         layerMask: UInt64, resolvedMeshIdentifiers: Set<SceneRenderIdentifier>,
                         submeshCounts: [SceneRenderIdentifier: Int], maximumInstances: Int,
-                        maximumDrawCalls: Int) throws -> Self {
+                        maximumDrawCalls: Int,
+                        lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration] = [:],
+                        maximumProjectedErrorPixels: Float? = nil,
+                        viewportHeight: Int = 1) throws -> Self {
+        guard viewportHeight > 0,
+              maximumProjectedErrorPixels.map({ $0.isFinite && (0...64).contains($0) }) ?? true else {
+            throw SceneSnapshotRendererError.invalidLODPolicy
+        }
         guard maximumInstances >= 0,
               snapshot.instances.count <= maximumInstances else {
             throw SceneSnapshotRendererError.tooManyInstances(actual: snapshot.instances.count,
@@ -145,6 +240,14 @@ struct SceneSnapshotSubmissionPlan {
         }
 
         let visibleMask = view.visibilityMask & layerMask
+        let lodProjectionScale: Double?
+        if let maximumProjectedErrorPixels, maximumProjectedErrorPixels > 0 {
+            let halfFOVTangent = tan(Double(view.projection.verticalFieldOfViewRadians) * 0.5)
+            let value = Double(viewportHeight) / (2 * halfFOVTangent)
+            lodProjectionScale = value.isFinite && value > 0 ? value : nil
+        } else {
+            lodProjectionScale = nil
+        }
         var records: [Record] = []
         if visibleMask != 0 {
             records.reserveCapacity(snapshot.instances.count)
@@ -173,10 +276,16 @@ struct SceneSnapshotSubmissionPlan {
                     + (pose.scale.y < 0 ? 1 : 0)
                     + (pose.scale.z < 0 ? 1 : 0)
                 let tangentHandedness: Float = negativeScaleAxes.isMultiple(of: 2) ? 1 : -1
+                let physicalMeshIdentifier = Self.selectedMeshIdentifier(
+                    logicalIdentifier: instance.meshIdentifier, pose: pose, localPosition: local,
+                    camera: camera, projectionScale: lodProjectionScale,
+                    minimumCameraDepth: Double(view.projection.nearPlaneMeters),
+                    maximumProjectedErrorPixels: maximumProjectedErrorPixels, lodGroups: lodGroups
+                )
 
                 records.append(Record(
                     instanceIdentifier: instance.identifier,
-                    meshIdentifier: instance.meshIdentifier,
+                    meshIdentifier: physicalMeshIdentifier,
                     uniform: SceneSnapshotInstanceUniform(
                         origin: SIMD4(local, 0),
                         orientation: pose.orientation.xyzw,
@@ -226,6 +335,40 @@ struct SceneSnapshotSubmissionPlan {
 
         return Self(view: view, camera: camera, instances: instanceUniforms, groups: groups,
                     drawCalls: drawCalls)
+    }
+
+    private static func selectedMeshIdentifier(
+        logicalIdentifier: SceneRenderIdentifier, pose: SceneRenderPose, localPosition: SIMD3<Float>,
+        camera: SceneSnapshotCameraUniform, projectionScale: Double?, minimumCameraDepth: Double,
+        maximumProjectedErrorPixels: Float?,
+        lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
+    ) -> SceneRenderIdentifier {
+        guard let maximumProjectedErrorPixels,
+              let group = lodGroups[logicalIdentifier] else { return logicalIdentifier }
+        let fullDetailIdentifier = group.levels[0].meshIdentifier
+        guard maximumProjectedErrorPixels > 0 else { return fullDetailIdentifier }
+        guard let projectionScale else { return fullDetailIdentifier }
+
+        let clip = camera.viewProjection * SIMD4<Float>(localPosition, 1)
+        let cameraDepth = Double(clip.w)
+        let largestScale = Double(max(abs(pose.scale.x), max(abs(pose.scale.y), abs(pose.scale.z))))
+        let nearestDepth = cameraDepth - group.conservativeRadiusMeters * largestScale
+        guard cameraDepth.isFinite, largestScale.isFinite, nearestDepth.isFinite,
+              nearestDepth >= minimumCameraDepth else { return fullDetailIdentifier }
+        let pixelsPerMeter = projectionScale / nearestDepth
+        guard pixelsPerMeter.isFinite, pixelsPerMeter > 0 else { return fullDetailIdentifier }
+
+        var selected = fullDetailIdentifier
+        for level in group.levels.dropFirst() {
+            let projectedError = Double(level.geometricErrorMeters) * largestScale * pixelsPerMeter
+            guard projectedError.isFinite else { return fullDetailIdentifier }
+            if projectedError <= Double(maximumProjectedErrorPixels) {
+                selected = level.meshIdentifier
+            } else {
+                break
+            }
+        }
+        return selected
     }
 }
 

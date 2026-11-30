@@ -63,14 +63,18 @@ public final class SceneSnapshotRenderer {
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
+    private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
     private let depthState: any MTLDepthStencilState
     private let frameBuffers: [any MTLBuffer]
     private let frameSlotPool: SceneSnapshotFrameSlotPool
 
+    /// Builds immutable mesh resources and optional game-authored levels. Every LOD level
+    /// must refer to a mesh in `meshes`, so all levels count against the same renderer budgets.
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
-                budget: SceneSnapshotRendererBudget = .standard) throws {
+                budget: SceneSnapshotRendererBudget = .standard,
+                lodGroups lodGroupInputs: [SceneRenderLODGroup] = []) throws {
         guard let device, let queue = device.makeCommandQueue() else {
             throw SceneSnapshotRendererError.unavailable
         }
@@ -85,9 +89,17 @@ public final class SceneSnapshotRenderer {
 
         var identifiers = Set<SceneRenderIdentifier>()
         identifiers.reserveCapacity(meshInputs.count)
+        var meshBounds: [SceneRenderIdentifier: Double] = [:]
+        meshBounds.reserveCapacity(meshInputs.count)
         for input in meshInputs where !identifiers.insert(input.identifier).inserted {
             throw SceneSnapshotRendererError.duplicateMeshIdentifier(input.identifier.rawValue)
         }
+        for input in meshInputs {
+            meshBounds[input.identifier] = Self.conservativeBoundingRadiusMeters(input.mesh)
+        }
+        let resolvedLODGroups = try SceneSnapshotLODGroupConfiguration.resolve(
+            lodGroupInputs, meshBounds: meshBounds
+        )
 
         guard let textureCount = Self.textureObjectCount(meshInputs),
               textureCount <= budget.maximumTextures else {
@@ -112,6 +124,7 @@ public final class SceneSnapshotRenderer {
         self.queue = queue
         colorPixelFormat = color
         self.budget = budget
+        lodGroups = resolvedLODGroups
         logicalResourceByteCount = plannedBytes
 
         let depthDescriptor = MTLDepthStencilDescriptor()
@@ -297,10 +310,13 @@ public final class SceneSnapshotRenderer {
 
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
+    /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
+    /// opt into the configured game-authored LOD groups.
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer) throws -> SceneSnapshotRenderStatistics {
+                       command: any MTLCommandBuffer,
+                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
         guard snapshot.instances.count <= budget.maximumInstances else {
             throw SceneSnapshotRendererError.tooManyInstances(actual: snapshot.instances.count,
                                                               limit: budget.maximumInstances)
@@ -322,7 +338,9 @@ public final class SceneSnapshotRenderer {
         let plan = try SceneSnapshotSubmissionPlan.compile(
             snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
             resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
-            maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls
+            maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls,
+            lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+            viewportHeight: color.height
         )
         let targetAspect = Float(color.width) / Float(color.height)
         guard abs(targetAspect - plan.view.projection.aspectRatio) <= max(0.001, targetAspect * 0.001) else {
@@ -411,10 +429,12 @@ public final class SceneSnapshotRenderer {
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
-                       command: any MTLCommandBuffer) throws -> SceneSnapshotRenderStatistics {
+                       command: any MTLCommandBuffer,
+                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
         try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
                    renderTargets: renderTargets,
-                   pass: renderTargets.makeRenderPassDescriptor(), command: command)
+                   pass: renderTargets.makeRenderPassDescriptor(), command: command,
+                   maximumProjectedErrorPixels: maximumProjectedErrorPixels)
     }
 
     /// Encodes into a caller-prepared pass that binds the exact textures owned by the target set.
@@ -423,7 +443,8 @@ public final class SceneSnapshotRenderer {
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
                        pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer) throws -> SceneSnapshotRenderStatistics {
+                       command: any MTLCommandBuffer,
+                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
         guard renderTargets.device.registryID == device.registryID,
               renderTargets.colorPixelFormat == colorPixelFormat,
               pass.colorAttachments[0].texture === renderTargets.colorTexture,
@@ -434,7 +455,8 @@ public final class SceneSnapshotRenderer {
         }
         let statistics = try encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
                                     layerMask: layerMask,
-                                    pass: pass, command: command)
+                                    pass: pass, command: command,
+                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels)
         renderTargets.retainUntilCompleted(by: command)
         return statistics
     }
@@ -470,6 +492,15 @@ public final class SceneSnapshotRenderer {
             return try device.makeRenderPipelineState(descriptor: descriptor)
         } catch {
             throw SceneSnapshotRendererError.resourceAllocation
+        }
+    }
+
+    private static func conservativeBoundingRadiusMeters(_ mesh: SceneMesh) -> Double {
+        mesh.vertices.reduce(0.0) { radius, vertex in
+            let x = Double(vertex.position.x)
+            let y = Double(vertex.position.y)
+            let z = Double(vertex.position.z)
+            return max(radius, sqrt(x * x + y * y + z * z))
         }
     }
 
