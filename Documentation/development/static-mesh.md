@@ -169,3 +169,16 @@ increased by 192 KiB between the empty and both-live renderer samples.
 The pinned sample changed 4,486 and 4,243 pixels in the two views, and reset
 restored identical pixels. The fixture is synthetic and the checks are
 offscreen. A visible production asset and its resource cost remain open.
+
+
+## Mesh handles and command lifetime
+
+Each immutable registration table scopes its own handles. For offscreen
+renderer replacement, use a retaining Metal command buffer for any draw that
+must outlive its renderer. Keep the caller-owned output and readback targets
+through completion, and budget for old and new resources to overlap until
+that command finishes. The physical Metal regression holds one command
+behind a shared event, drops its renderer, and submits a second draw with
+the same handle and a different material. Both readbacks keep their own
+material. Replacing individual live table entries and streaming their
+uploads remain separate work.

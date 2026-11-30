@@ -31,6 +31,76 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertNil(SceneMeshResourceTable([.init(handle: .init(rawValue: 1), mesh: large)]))
     }
 
+    func testReplacedRendererDoesNotChangeAnInFlightMeshOnMetal() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let oldTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let newTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: handle))
+        let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                   boxes: [], meshPlacements: [placement]))
+
+        func makeRenderer(_ color: SIMD3<Float>) throws -> StreetRenderer {
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: color))
+            let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]))
+            return try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                      layout: StreetLayout.testStreet, meshTable: table)
+        }
+
+        func submit(_ renderer: StreetRenderer, to targets: StreetOffscreenBindings,
+                    waitForGate: Bool) throws -> any MTLCommandBuffer {
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            XCTAssertTrue(command.retainedReferences)
+            if waitForGate { command.encodeWaitForEvent(gate, value: 1) }
+            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command))
+            try targets.encodeReadback(command)
+            command.commit()
+            return command
+        }
+
+        weak var oldRenderer: StreetRenderer?
+        let old = try autoreleasepool {
+            let renderer = try makeRenderer([1, 0, 0])
+            oldRenderer = renderer
+            return try submit(renderer, to: oldTargets, waitForGate: true)
+        }
+        XCTAssertNil(oldRenderer)
+        let replacement = try makeRenderer([0, 0, 1])
+        let new = try submit(replacement, to: newTargets, waitForGate: false)
+        XCTAssertNotEqual(old.status, .completed)
+        gate.signaledValue = 1
+        old.waitUntilCompleted()
+        new.waitUntilCompleted()
+        XCTAssertEqual(old.status, .completed)
+        XCTAssertEqual(new.status, .completed)
+
+        func colorCounts(_ targets: StreetOffscreenBindings) -> (red: Int, blue: Int) {
+            let pixels = targets.readback.contents().assumingMemoryBound(to: UInt8.self)
+            var redCount = 0
+            var blueCount = 0
+            // Inspect the projected triangle's center, excluding most of the background.
+            for y in 40..<84 {
+                for x in 46..<82 {
+                    let index = 4 * (y * plan.width + x)
+                    let blue = Int(pixels[index]), green = Int(pixels[index + 1]), red = Int(pixels[index + 2])
+                    if red > blue + 80, red > green + 80 { redCount += 1 }
+                    if blue > red + 80, blue > green + 80 { blueCount += 1 }
+                }
+            }
+            return (redCount, blueCount)
+        }
+        let firstColors = colorCounts(oldTargets)
+        let nextColors = colorCounts(newTargets)
+        XCTAssertGreaterThan(firstColors.red, 40)
+        XCTAssertGreaterThan(nextColors.blue, 40)
+        XCTAssertEqual(firstColors.blue, 0)
+        XCTAssertEqual(nextColors.red, 0)
+    }
+
     func testDistinctResourceHandlesDrawOwnMaterialsOnMetal() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let red = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
