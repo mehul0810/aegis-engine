@@ -27,7 +27,7 @@ public struct SceneMesh: Equatable, Sendable {
 
     /// Single-mip, tightly packed sRGB RGBA8. The opaque pass ignores alpha.
     public struct BaseColor: Equatable, Sendable {
-        public static let maximumDimension = 256
+        public static let maximumDimension = 1_024
         public let width: Int
         public let height: Int
         public let rgba: [UInt8]
@@ -43,7 +43,7 @@ public struct SceneMesh: Equatable, Sendable {
 
     /// Single-mip, tightly packed linear RGBA8 material data, not sRGB color.
     public struct LinearTexture: Equatable, Sendable {
-        public static let maximumDimension = 256
+        public static let maximumDimension = 1_024
         public let width: Int
         public let height: Int
         public let rgba: [UInt8]
@@ -117,6 +117,21 @@ public struct SceneMesh: Equatable, Sendable {
     public let indices: [UInt16]
     public let materials: [Material]
     public let submeshes: [Submesh]
+
+    /// Logical bytes for this mesh's current-architecture element strides and decoded texture pixels.
+    /// Excludes unused Array capacity, allocator overhead, temporary decode storage, and GPU resources.
+    public var logicalByteCount: Int {
+        let geometryBytes = vertices.count * MemoryLayout<Vertex>.stride
+            + indices.count * MemoryLayout<UInt16>.stride
+            + materials.count * MemoryLayout<Material>.stride
+            + submeshes.count * MemoryLayout<Submesh>.stride
+        let imageBytes = materials.reduce(0) { total, material in
+            total + (material.baseColor?.rgba.count ?? 0)
+                + (material.metallicRoughnessMap?.rgba.count ?? 0)
+                + (material.normalMap?.rgba.count ?? 0)
+        }
+        return geometryBytes + imageBytes
+    }
 
     // Source-compatible single-material accessors for existing engine and tool consumers.
     public var linearColor: SIMD3<Float> { materials[0].linearColor }

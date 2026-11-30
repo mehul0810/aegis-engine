@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "views": [
+    {
+      "identifier": 1,
+      "camera": {
+        "positionMeters": [1000000000000, 0, 1000000000000],
+        "orientationXYZW": [0, 0, 0, 1]
+      },
+      "projection": {
+        "verticalFieldOfViewRadians": 1,
+        "aspectRatio": 1.7777778,
+        "nearPlaneMeters": 0.1,
+        "farPlaneMeters": 10000
+      },
+      "worldOriginMeters": [1000000000000, 0, 1000000000000],
+      "maximumAxisOffsetMeters": 100,
+      "visibilityMask": 18446744073709551615,
+      "directionalLight": {
+        "directionTowardLight": [0, 0, 1],
+        "linearColor": [1, 0.9, 0.8],
+        "intensity": 4
+      }
+    }
+  ],
+  "instances": [
+    {
+      "identifier": 3,
+      "entityIdentifier": 7,
+      "meshIdentifier": 9,
+      "positionMeters": [1000000000000, 0, 999999999997],
+      "orientationXYZW": [0, 0, 0, 1],
+      "scale": [1, 1, 1],
+      "visibilityMask": 18446744073709551615
+    }
+  ]
+}

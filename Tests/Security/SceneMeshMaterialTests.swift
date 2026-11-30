@@ -56,6 +56,31 @@ final class SceneMeshMaterialTests: XCTestCase {
         XCTAssertNotNil(SceneMesh(vertices: withTangents, indices: indices, materials: [mapped, plain], submeshes: submeshes))
     }
 
+    func testLogicalByteCountIncludesElementStridesAndDecodedTexturePixels() throws {
+        let baseColor = try XCTUnwrap(SceneMesh.BaseColor(
+            width: 2, height: 1, rgba: Array(repeating: 255, count: 8)
+        ))
+        let metallicRoughness = try XCTUnwrap(SceneMesh.LinearTexture(
+            width: 1, height: 1, rgba: [0, 128, 255, 255]
+        ))
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0.5, roughness: 0.5))
+        let material = try XCTUnwrap(SceneMesh.Material(
+            handle: .init(rawValue: 7), linearColor: [1, 1, 1], baseColor: baseColor,
+            metallicRoughness: factors, metallicRoughnessMap: metallicRoughness
+        ))
+        let submesh = try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<3, material: material.handle))
+        let mesh = try XCTUnwrap(SceneMesh(
+            vertices: vertices().prefix(3).map { $0 }, indices: [0, 1, 2],
+            materials: [material], submeshes: [submesh]
+        ))
+        let expectedElementBytes = 3 * MemoryLayout<SceneMesh.Vertex>.stride
+            + 3 * MemoryLayout<UInt16>.stride
+            + MemoryLayout<SceneMesh.Material>.stride
+            + MemoryLayout<SceneMesh.Submesh>.stride
+
+        XCTAssertEqual(mesh.logicalByteCount, expectedElementBytes + 8 + 4)
+    }
+
     private func material(id: UInt16, color: SIMD3<Float>) throws -> SceneMesh.Material {
         let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8))
         return try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: id), linearColor: color,

@@ -58,8 +58,9 @@ struct CameraSubmissionClock {
 }
 
 @MainActor
-private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
-    let renderer: StreetRenderer
+private final class Driver: NSObject, MTKViewDelegate {
+    private let rendererHandle: EngineResourceHandle<StreetRenderer>
+    private let runtime: EngineRuntime
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
@@ -77,9 +78,11 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     var cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
-    init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?,
+    init(renderer: StreetRenderer, rendererHandle: EngineResourceHandle<StreetRenderer>, runtime: EngineRuntime,
+         layout: StreetLayout, title: String, presentation: NativeStreetPresentation?,
          colorPath: NativeStreetColorPath, explicitScene: NativeStreetScene?) throws {
-        self.renderer = renderer
+        self.rendererHandle = rendererHandle
+        self.runtime = runtime
         passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device, queue: renderer.queue,
                                                   enableTemporalReference: explicitScene?.temporalReferenceEnabled == true)
         self.title = title
@@ -91,13 +94,26 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         } else {
             meshStream = nil
         }
-        simulation = explicitScene == nil ? StreetSimulation(layout: layout) : nil
+        if explicitScene == nil {
+            guard let simulation = StreetSimulation(layout: layout, runtime: runtime) else {
+                throw EngineRuntimeError.invalidState(operation: .advanceClock, currentState: runtime.state)
+            }
+            self.simulation = simulation
+        } else {
+            simulation = nil
+        }
     }
 
-    func stopSubmissions() { submissions.close() }
+    var renderer: StreetRenderer? { rendererHandle.resource }
+
+    func stopSubmissions() {
+        submissions.close()
+        _ = runtime.shutdown()
+    }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { passEncoder.resetTemporalHistory() }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
+        guard let renderer = rendererHandle.resource else { return nil }
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
@@ -116,7 +132,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         }
         guard var simulation else { return nil }
         if restart {
-            simulation = StreetSimulation(layout: simulation.layout)
+            guard let restarted = StreetSimulation(layout: simulation.layout, runtime: runtime) else { return nil }
+            simulation = restarted
             presentation?.reset()
             renderer.resetCamera()
             submissionClock.reset()
@@ -143,7 +160,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
-        guard let view = view as? StreetView else { return }
+        guard let view = view as? StreetView, let renderer = rendererHandle.resource else { return }
         probe?.record(.draw)
         var rendered = false
         defer { if !rendered { passEncoder.resetTemporalHistory() } }
@@ -312,15 +329,29 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// The native window and headless tests use the same startup and resource ownership.
     @discardableResult
     func startSession(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
-        try session.start {
-            let renderer = try makeRenderer(device: device)
-            let coordinator = try Driver(renderer: renderer, layout: layout, title: title, presentation: presentation,
-                                         colorPath: colorPath, explicitScene: explicitScene)
-            coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
-            coordinator.cameraStatusChanged = cameraStatusChanged
-            coordinator.probe = probe
-            return coordinator
-        }.renderer
+        let coordinator = try session.start {
+            let runtime = EngineRuntime(configuration: .nativeLab)
+            try runtime.start()
+            do {
+                let renderer = try makeRenderer(device: device)
+                let handle = try runtime.retainResource(renderer)
+                let coordinator = try Driver(renderer: renderer, rendererHandle: handle, runtime: runtime,
+                                             layout: layout, title: title, presentation: presentation,
+                                             colorPath: colorPath, explicitScene: explicitScene)
+                coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
+                coordinator.cameraStatusChanged = cameraStatusChanged
+                coordinator.probe = probe
+                return coordinator
+            } catch {
+                _ = runtime.shutdown()
+                throw error
+            }
+        }
+        guard let renderer = coordinator.renderer else {
+            stopSession()
+            throw EngineRuntimeError.invalidState(operation: .retainResource, currentState: .stopped)
+        }
+        return renderer
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -364,6 +395,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             reportPresentationCapabilities()
         } catch {
+            stopSession()
             if let probe {
                 probe.finish(.failure(error))
                 return
@@ -432,7 +464,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { probe == nil }
 }
 
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.

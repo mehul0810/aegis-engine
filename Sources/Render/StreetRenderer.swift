@@ -47,6 +47,8 @@ private struct Camera {
     let lightPositionRange: SIMD4<Float>
     let lightColorIntensity: SIMD4<Float>
     let lightRegion: SIMD4<Float>
+    let directionalLightDirection: SIMD4<Float>
+    let directionalLightColorIntensity: SIMD4<Float>
 }
 
 private struct ShadowUniform {
@@ -83,8 +85,10 @@ package struct StreetShadowCasterStatistics: Equatable {
 public final class StreetRenderer {
     public let device: any MTLDevice
     public let queue: any MTLCommandQueue
-    public static let depthFormat: MTLPixelFormat = .depth32Float
+    public static let depthFormat: MTLPixelFormat = RenderTargetCompatibility.depthFormat
     public static let sky = MTLClearColor(red: 0.53, green: 0.65, blue: 0.68, alpha: 1)
+    private let renderGraphPlans: [Bool: RenderGraphPlan]
+    private let colorPixelFormat: MTLPixelFormat
     private let pipeline: any MTLRenderPipelineState
     private let depthState: any MTLDepthStencilState
     private let mesh: any MTLBuffer
@@ -147,6 +151,7 @@ public final class StreetRenderer {
     private let frontage: FrontageResources?
     private struct ShadowResources {
         let texture: any MTLTexture
+        let textureAllocation: RenderGraphTextureAllocation
         let pipeline: any MTLRenderPipelineState
         let options: StreetDirectionalShadow
         let uniform: ShadowUniform
@@ -211,6 +216,8 @@ public final class StreetRenderer {
         if enableMotionDiagnostics && !StreetGeometryBudget.supports(layout) {
             throw RenderError.badCommand("Motion diagnostic layout exceeds the bounded street limits")
         }
+        renderGraphPlans = try StreetRenderGraph.makePlans(shadowMapCount: directionalShadow?.mapCount ?? 0)
+        colorPixelFormat = color
         motionDiagnosticsEnabled = enableMotionDiagnostics
         supportsMeshMotionCoverage = StreetGeometryBudget.supports(layout)
         sceneColorFormat = color
@@ -279,20 +286,18 @@ public final class StreetRenderer {
         mesh = meshBuffer
         street = streetBuffer
         if let options = directionalShadow {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.depthFormat,
-                width: StreetDirectionalShadow.resolution * options.mapCount,
-                height: StreetDirectionalShadow.resolution, mipmapped: false)
-            descriptor.storageMode = .private
-            descriptor.hazardTrackingMode = .tracked
-            descriptor.usage = [.renderTarget, .shaderRead]
+            guard let shadowPlan = renderGraphPlans[false],
+                  let textureAllocation = try shadowPlan.allocateTextures(device: device),
+                  let texture = textureAllocation.texture(identifier: "shadow.depth") else {
+                throw RenderError.resources
+            }
             let shadowPipeline = MTLRenderPipelineDescriptor()
             shadowPipeline.label = "Street / directional depth"
             shadowPipeline.vertexFunction = library.makeFunction(name: "street_shadow_vertex")
             shadowPipeline.depthAttachmentPixelFormat = Self.depthFormat
-            guard shadowPipeline.vertexFunction != nil, let texture = device.makeTexture(descriptor: descriptor) else {
-                throw RenderError.resources
-            }
-            shadow = ShadowResources(texture: texture, pipeline: try device.makeRenderPipelineState(descriptor: shadowPipeline),
+            guard shadowPipeline.vertexFunction != nil else { throw RenderError.resources }
+            shadow = ShadowResources(texture: texture, textureAllocation: textureAllocation,
+                                     pipeline: try device.makeRenderPipelineState(descriptor: shadowPipeline),
                                      options: options, uniform: ShadowUniform(viewProjection: options.lightViewProjection,
                                                             parameters: [options.depthBias, options.filtering == .filtered ? 1 : 0,
                                                                          1 / Float(StreetDirectionalShadow.resolution),
@@ -679,7 +684,8 @@ public final class StreetRenderer {
         encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
         if drawsStatic, let staticPipeline = diagnostic.staticPipeline {
             var camera = Camera(viewProjection: viewProjection, eye: SIMD4(snapshot.eye, 1), lightPositionRange: .zero,
-                                lightColorIntensity: .zero, lightRegion: .zero)
+                                lightColorIntensity: .zero, lightRegion: .zero,
+                                directionalLightDirection: .zero, directionalLightColorIntensity: .zero)
             var uniform = StreetMotionUniform(previousViewProjection: prior?.viewProjection ?? viewProjection,
                                                viewportAndPair: [Float(output.width), Float(output.height),
                                                                  projectsStatic ? 1 : 0, 0])
@@ -751,7 +757,8 @@ public final class StreetRenderer {
         encoder.setRenderPipelineState(diagnostic.coveragePipeline)
         encoder.setDepthStencilState(diagnostic.depthState)
         var camera = Camera(viewProjection: viewProjection, eye: .zero, lightPositionRange: .zero,
-                            lightColorIntensity: .zero, lightRegion: .zero)
+                            lightColorIntensity: .zero, lightRegion: .zero,
+                                directionalLightDirection: .zero, directionalLightColorIntensity: .zero)
         encoder.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
         encoder.setVertexBuffer(mesh, offset: 0, index: 0)
         encoder.setVertexBuffer(street, offset: 0, index: 1)
@@ -808,6 +815,9 @@ public final class StreetRenderer {
     /// Opt-in callers must supply elapsed seconds since the last successful submission.
     /// A successful encode advances the session; callers must submit that command buffer.
     /// With directional shadows enabled, `command` must come from this renderer's queue.
+    /// The pass must bind color slot zero and depth attachments using this renderer's formats
+    /// and single-sample pipeline; extra color or stencil attachments and layered rendering are
+    /// unsupported. Matching nonzero mip levels and valid slices/depth planes are allowed.
     /// A motion diagnostic additionally requires a full-size, single-sample 2D color/depth
     /// pass cleared with depth 1, no rasterization-rate map, and serial completion on this queue.
     @discardableResult
@@ -839,6 +849,9 @@ public final class StreetRenderer {
                             skinOutput: SkinDeformationPass.Output? = nil) -> Bool {
         cameraDiagnostic = nil
         guard aspect.isFinite && aspect > 0 else {
+            cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
+        }
+        guard Self.hasCompatibleRenderTargets(pass, colorFormat: colorPixelFormat) else {
             cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
         }
         // The tracked reusable shadow texture is synchronized only on this renderer's queue.
@@ -950,6 +963,10 @@ public final class StreetRenderer {
             }
             motionFrame = frame
         }
+        guard var graphExecution = renderGraphPlans[motionDiagnostic != nil]?.makeExecution() else {
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+            return false
+        }
         let frameShadow: ShadowUniform?
         if let resource = shadow {
             var uniform = resource.uniform
@@ -984,6 +1001,10 @@ public final class StreetRenderer {
         var nearCasterStats: StreetShadowCasterStatistics?
         var farCasterStats: StreetShadowCasterStatistics?
         if let shadow, let frameShadow {
+            guard graphExecution.enter(StreetRenderPassID.shadow.rawValue) else {
+                (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+                return false
+            }
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadow.texture
             shadowPass.depthAttachment.loadAction = .clear
@@ -1052,6 +1073,10 @@ public final class StreetRenderer {
             }
             depthView.endEncoding()
         }
+        guard graphExecution.enter(StreetRenderPassID.scene.rawValue) else {
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+            return false
+        }
         guard let view = command.makeRenderCommandEncoder(descriptor: pass) else {
             (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.submissionFailed); return false
         }
@@ -1062,7 +1087,9 @@ public final class StreetRenderer {
                             lightPositionRange: SIMD4(pointLight?.position ?? .zero, pointLight?.range ?? 1),
                             lightColorIntensity: SIMD4(pointLight?.linearColor ?? .zero, pointLight?.intensity ?? 0),
                             lightRegion: SIMD4(lightRegion?.lower.x ?? 0, lightRegion?.lower.y ?? 0,
-                                               lightRegion?.upper.x ?? 0, lightRegion?.upper.y ?? 0))
+                                               lightRegion?.upper.x ?? 0, lightRegion?.upper.y ?? 0),
+                            directionalLightDirection: .zero,
+                            directionalLightColorIntensity: .zero)
         view.setRenderPipelineState(pipeline)
         view.setDepthStencilState(depthState)
         view.setVertexBuffer(mesh, offset: 0, index: 0)
@@ -1169,6 +1196,10 @@ public final class StreetRenderer {
         }
         view.endEncoding()
         if let diagnostic = motionDiagnostic, let frame = motionFrame {
+            guard graphExecution.enter(StreetRenderPassID.motion.rawValue) else {
+                diagnostic.invalidate(.invalidInput)
+                return false
+            }
             let motionPass = MTLRenderPassDescriptor()
             motionPass.colorAttachments[0].texture = diagnostic.texture
             motionPass.colorAttachments[0].loadAction = .clear
@@ -1226,12 +1257,22 @@ public final class StreetRenderer {
             motion.endEncoding()
             diagnostic.register(command, frame: frame, cameraEpoch: cameraEpoch)
         }
+        guard graphExecution.isComplete else {
+            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+            return false
+        }
         if let nextVisibilityStatistics { visibilityStatistics = nextVisibilityStatistics }
         nearShadowCasters = nearCasterStats
         farShadowCasters = farCasterStats
         if motionDiagnostic == nil { activeMotionDiagnostic?.registerUntracked(command, cameraEpoch: cameraEpoch) }
         cameraSession = next
         return true
+    }
+
+    static func hasCompatibleRenderTargets(_ pass: MTLRenderPassDescriptor,
+                                           colorFormat: MTLPixelFormat) -> Bool {
+        RenderTargetCompatibility.hasCompatibleRenderTargets(pass, colorFormat: colorFormat,
+                                                             depthFormat: Self.depthFormat)
     }
 
     static func occlusionAdjustedEye(anchor: SIMD2<Float>, target: SIMD3<Float>, eye: SIMD3<Float>,

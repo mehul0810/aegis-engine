@@ -3,7 +3,32 @@ using namespace metal;
 
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
-struct Camera { float4x4 viewProjection; float4 eye; float4 lightPositionRange; float4 lightColorIntensity; float4 lightRegion; };
+struct SnapshotInstance { float4 origin; float4 orientation; float4 scale; };
+struct Camera {
+    float4x4 viewProjection;
+    float4 eye;
+    float4 lightPositionRange;
+    float4 lightColorIntensity;
+    float4 lightRegion;
+    float4 directionalLightDirection;
+    float4 directionalLightColorIntensity;
+};
+
+static bool hasConfiguredDirectionalLight(constant Camera &camera) {
+    return camera.directionalLightDirection.w > 0.5f;
+}
+
+static float3 directionalLightDirection(constant Camera &camera, float3 fallback) {
+    return hasConfiguredDirectionalLight(camera)
+        ? normalize(camera.directionalLightDirection.xyz)
+        : normalize(fallback);
+}
+
+static float3 directionalLightRadiance(constant Camera &camera, float3 fallback) {
+    return hasConfiguredDirectionalLight(camera)
+        ? camera.directionalLightColorIntensity.rgb * camera.directionalLightColorIntensity.w
+        : fallback;
+}
 struct DirectionalShadow {
     float4x4 viewProjection;
     float4 parameters;
@@ -36,6 +61,47 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     out.surface = uint(prop.color.a);
     out.tangent = float4(0, 0, 0, 1);
     return out;
+}
+
+static float3 snapshot_rotate(float3 value, float4 orientation) {
+    return value + 2.0f * cross(orientation.xyz,
+        cross(orientation.xyz, value) + orientation.w * value);
+}
+
+static Varying snapshot_transform(Vertex meshVertex, SnapshotInstance instance, constant Camera &camera,
+                                  float4 materialTint, float4 tangent) {
+    float3 local = meshVertex.point.xyz * instance.scale.xyz;
+    float3 world = snapshot_rotate(local, instance.orientation) + instance.origin.xyz;
+    float3 localNormal = meshVertex.normal.xyz / instance.scale.xyz;
+    float3 normal = snapshot_rotate(localNormal, instance.orientation);
+    Varying out;
+    out.position = camera.viewProjection * float4(world, 1.0f);
+    out.world = world;
+    out.normal = normalize(normal);
+    out.color = materialTint;
+    out.material = 0.0f;
+    out.uv = meshVertex.texcoord.xy;
+    out.surface = 0;
+    out.tangent = float4(snapshot_rotate(tangent.xyz * instance.scale.xyz, instance.orientation),
+                         tangent.w * instance.scale.w);
+    return out;
+}
+
+vertex Varying street_snapshot_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                      const device Vertex *mesh [[buffer(0)]],
+                                      const device SnapshotInstance *instances [[buffer(1)]],
+                                      constant Camera &camera [[buffer(2)]],
+                                      constant float4 &materialTint [[buffer(4)]]) {
+    return snapshot_transform(mesh[vid], instances[iid], camera, materialTint, float4(0, 0, 0, 1));
+}
+
+vertex Varying street_snapshot_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                              const device Vertex *mesh [[buffer(0)]],
+                                              const device SnapshotInstance *instances [[buffer(1)]],
+                                              constant Camera &camera [[buffer(2)]],
+                                              const device float4 *tangents [[buffer(3)]],
+                                              constant float4 &materialTint [[buffer(4)]]) {
+    return snapshot_transform(mesh[vid], instances[iid], camera, materialTint, tangents[vid]);
 }
 
 // Only normal-mapped meshes bind the separately validated tangent buffer.
@@ -181,7 +247,8 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
 }
 
 static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor, float sunVisibility) {
-    const float3 light = normalize(float3(-0.64, 0.74, 0.33));
+    const float3 light = directionalLightDirection(camera, float3(-0.64, 0.74, 0.33));
+    const float3 lightRadiance = directionalLightRadiance(camera, float3(1.0f));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
     float noise = fract(sin(dot(floor(in.world.xz * 120.0), float2(17.331, 89.137))) * 4317.15);
@@ -189,8 +256,9 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float3 base = in.color.rgb * sampledColor * grain;
     float3 v = normalize(camera.eye.xyz - in.world);
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
-    float3 lit = base * (0.40 + 0.67 * diffuse * sunVisibility)
-        + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038) * sunVisibility;
+    float3 lit = base * 0.40
+        + base * (0.67 * diffuse * sunVisibility) * lightRadiance
+        + float3(0.96,0.79,0.66)*specular*(in.material == 3.0 ? 0.30 : 0.038) * lightRadiance * sunVisibility;
     if (in.material == 4.0) { lit = base * 0.85 + float3(0.03,0.065,0.10) * pow(1.0 - abs(dot(n,v)), 2.0); }
     if (in.material == 5.0) { lit = base * (hdr ? 2.0 : 1.0); }
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
@@ -220,6 +288,12 @@ fragment float4 street_fragment_textured(Varying in [[stage_in]], constant Camer
                                          texture2d<float> baseColor [[texture(0)]]) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     return shade_street(in, camera, false, baseColor.sample(uvSampler, in.uv).rgb, 1.0f);
+}
+
+fragment float4 street_fragment_textured_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                             texture2d<float> baseColor [[texture(0)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    return shade_street(in, camera, true, baseColor.sample(uvSampler, in.uv).rgb, 1.0f);
 }
 
 // Experimental opaque direct-light metallic–roughness reference. Base color is
@@ -273,10 +347,11 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float roughness = max(factors.y, 0.05f);
     float3 toEye = camera.eye.xyz - in.world;
     float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
-    const float3 sun = normalize(float3(-0.64f, 0.74f, 0.33f));
+    const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
                                 : base * (1.0f - metallic) * 0.03f;
-    lit += material_direct(n, v, sun, base, metallic, roughness) * (3.0f * sunVisibility);
+    lit += material_direct(n, v, sun, base, metallic, roughness)
+        * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
         && all(in.world.xz <= camera.lightRegion.zw)) {
         float3 toLight = camera.lightPositionRange.xyz - in.world;
@@ -354,8 +429,9 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
     float3 f0 = mix(float3(0.04f), base, metallic);
     float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - nv, 5.0f);
     float3 lit = diffuse_probe_radiance(n, coefficients) * base * (1.0f - metallic) * (1.0f - fresnel);
-    const float3 sun = normalize(float3(-0.64f, 0.74f, 0.33f));
-    lit += material_direct(n, v, sun, base, metallic, roughness) * (3.0f * sunVisibility);
+    const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
+    lit += material_direct(n, v, sun, base, metallic, roughness)
+        * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
         && all(in.world.xz <= camera.lightRegion.zw)) {
         float3 toLight = camera.lightPositionRange.xyz - in.world;

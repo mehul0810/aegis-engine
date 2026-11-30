@@ -29,7 +29,10 @@ public enum StreetPack {
     public static func decode(_ data: Data) throws -> StreetLayout {
         guard data.count <= maximumBytes else { throw ScenePackError.tooLarge }
         let pack: Pack
+        do { try AssetJSONShape.validate(data) }
+        catch { throw ScenePackError.malformed }
         do { pack = try JSONDecoder().decode(Pack.self, from: data) }
+        catch is AssetJSONArrayLimitError { throw ScenePackError.invalidGeometry }
         catch { throw ScenePackError.malformed }
         guard pack.version == 1 || pack.version == 2 else { throw ScenePackError.unsupportedVersion(pack.version) }
         guard pack.buildings.count <= maximumBuildings else { throw ScenePackError.invalidGeometry }
@@ -44,7 +47,7 @@ public enum StreetPack {
             footprint.contains($0.lower) && footprint.contains($0.upper)
                 && ($0.upper.x <= -8.75 || $0.lower.x >= 8.75)
         }) else { throw ScenePackError.invalidGeometry }
-        let rawInteriors = pack.interiors ?? []
+        let rawInteriors = pack.interiors?.values ?? []
         guard rawInteriors.count <= maximumInteriors, pack.version == 2 || rawInteriors.isEmpty
         else { throw ScenePackError.invalidGeometry }
         var interiors: [Int: StreetInterior] = [:]
@@ -88,21 +91,40 @@ public enum StreetPack {
 
     private struct Pack: Decodable {
         let version: Int
-        let bounds: [[Float]]
-        let buildings: [[[Float]]]
-        let player: [Float]
-        let car: [Float]
-        let goal: [Float]
-        let interiors: [Room]?
+        let bounds: StreetBounds
+        let buildings: BoundedJSONArray<StreetBounds, BuildingCountLimit>
+        let player: StreetPoint
+        let car: StreetPoint
+        let goal: StreetPoint
+        let interiors: BoundedJSONArray<Room, InteriorCountLimit>?
     }
 
-    private static func point(_ raw: [Float]) throws -> SIMD2<Float> {
+    private typealias StreetPoint = BoundedJSONArray<Float, PointComponentLimit>
+    private typealias StreetBounds = BoundedJSONArray<StreetPoint, BoundsCornerLimit>
+
+    private enum PointComponentLimit: AssetJSONArrayLimit {
+        static let maximumCount = 2
+    }
+
+    private enum BoundsCornerLimit: AssetJSONArrayLimit {
+        static let maximumCount = 2
+    }
+
+    private enum BuildingCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = StreetPack.maximumBuildings
+    }
+
+    private enum InteriorCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = StreetPack.maximumInteriors
+    }
+
+    private static func point(_ raw: StreetPoint) throws -> SIMD2<Float> {
         guard raw.count == 2, raw.allSatisfy({ $0.isFinite && abs($0) <= 1024 })
         else { throw ScenePackError.invalidGeometry }
         return SIMD2(raw[0], raw[1])
     }
 
-    private static func box(_ raw: [[Float]]) throws -> Bounds {
+    private static func box(_ raw: StreetBounds) throws -> Bounds {
         guard raw.count == 2 else { throw ScenePackError.invalidGeometry }
         let a = try point(raw[0]), b = try point(raw[1])
         guard b.x - a.x >= 1, b.y - a.y >= 1 else { throw ScenePackError.invalidGeometry }

@@ -1,27 +1,109 @@
 import AegisCore
+import Darwin
 import Foundation
 
 public enum StaticMeshPackError: Error, Equatable {
     case tooLarge, malformed, unsupportedVersion(Int), invalidMesh
 }
 
-/// Data-only bootstrap mesh format: no external filenames, imports, or executable material code.
+struct StaticMeshPackReadError: Error {
+    let actualBytes: Int
+}
+
+/// Data-only mesh formats: legacy V1–V5 JSON and the bounded V1–V2 binary runtime container.
 public enum StaticMeshPack {
     public static let maximumBytes = 768 * 1024
+    public static let maximumInputBytes = StaticMeshBinaryPack.maximumBytes
+    private static let maximumJSONTextureDimension = 256
 
     /// The caller supplies a trusted local file location, normally a bundle resource.
     public static func read(from url: URL) throws -> SceneMesh {
-        guard url.isFileURL else { throw StaticMeshPackError.malformed }
-        let metadata = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard metadata.isRegularFile == true, metadata.isSymbolicLink != true else { throw StaticMeshPackError.malformed }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var data = Data()
-        while data.count <= maximumBytes {
-            guard let part = try handle.read(upToCount: maximumBytes + 1 - data.count), !part.isEmpty else { break }
-            data.append(part)
+        do {
+            return try decode(readData(from: url, maximumBytes: maximumInputBytes))
+        } catch is StaticMeshPackReadError {
+            throw StaticMeshPackError.tooLarge
         }
-        return try decode(data)
+    }
+
+    static func readData(from url: URL, maximumBytes: Int) throws -> Data {
+        guard (1...maximumInputBytes).contains(maximumBytes) else { throw StaticMeshPackError.tooLarge }
+        guard url.isFileURL else { throw StaticMeshPackError.malformed }
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        }
+        guard descriptor >= 0 else {
+            let code = errno
+            if code == ELOOP { throw StaticMeshPackError.malformed }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        defer { _ = Darwin.close(descriptor) }
+
+        var metadata = stat()
+        guard Darwin.fstat(descriptor, &metadata) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw StaticMeshPackError.malformed
+        }
+        let fileSize = Int(exactly: metadata.st_size) ?? Int.max
+        guard fileSize >= 0 else { throw StaticMeshPackError.malformed }
+
+        var prefix = [UInt8](repeating: 0, count: 10)
+        let prefixLength = min(prefix.count, fileSize)
+        var prefixRead = 0
+        while prefixRead < prefixLength {
+            let requested = prefixLength - prefixRead
+            let count = prefix.withUnsafeMutableBufferPointer { bytes in
+                guard let baseAddress = bytes.baseAddress else { return -1 }
+                return Darwin.pread(descriptor, baseAddress.advanced(by: prefixRead), requested,
+                                    off_t(prefixRead))
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard count > 0 else { break }
+            prefixRead += count
+        }
+
+        let formatLimit: Int
+        if prefixRead >= 8 && prefix.prefix(8).elementsEqual(StaticMeshBinaryPack.fileSignature) {
+            if prefixRead >= 10 {
+                let version = UInt16(prefix[8]) | (UInt16(prefix[9]) << 8)
+                guard let binaryLimit = StaticMeshBinaryPack.maximumInputBytes(forVersion: version) else {
+                    throw StaticMeshPackError.unsupportedVersion(Int(version))
+                }
+                formatLimit = binaryLimit
+            } else {
+                formatLimit = StaticMeshBinaryPack.maximumBytes
+            }
+        } else {
+            formatLimit = Self.maximumBytes
+        }
+        let readLimit = min(maximumBytes, formatLimit)
+        guard fileSize <= readLimit else {
+            throw StaticMeshPackReadError(actualBytes: fileSize)
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
+        while data.count <= readLimit {
+            let requested = min(buffer.count, readLimit + 1 - data.count)
+            let count = buffer.withUnsafeMutableBufferPointer { bytes in
+                Darwin.read(descriptor, bytes.baseAddress, requested)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard count > 0 else { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        guard data.count <= readLimit else {
+            throw StaticMeshPackReadError(actualBytes: data.count)
+        }
+        return data
     }
 
     /// Serialize a validated mesh in the versioned binary runtime format.
@@ -30,10 +112,16 @@ public enum StaticMeshPack {
     }
 
     public static func decode(_ data: Data) throws -> SceneMesh {
+        if StaticMeshBinaryPack.recognizes(data) {
+            return try StaticMeshBinaryPack.decode(data)
+        }
         guard data.count <= maximumBytes else { throw StaticMeshPackError.tooLarge }
         if data.starts(with: BinaryStaticMeshPack.signature) { return try BinaryStaticMeshPack.decode(data) }
         let raw: Pack
+        do { try AssetJSONShape.validate(data) }
+        catch { throw StaticMeshPackError.malformed }
         do { raw = try JSONDecoder().decode(Pack.self, from: data) }
+        catch is AssetJSONArrayLimitError { throw StaticMeshPackError.invalidMesh }
         catch { throw StaticMeshPackError.malformed }
         guard (1...5).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
         if raw.version == 5 { return try decodeMultiMaterial(raw) }
@@ -58,7 +146,7 @@ public enum StaticMeshPack {
         else { throw StaticMeshPackError.invalidMesh }
         let baseColor: SceneMesh.BaseColor?
         if let packed = raw.baseColor {
-            let maximum = SceneMesh.BaseColor.maximumDimension
+            let maximum = Self.maximumJSONTextureDimension
             guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height)
             else { throw StaticMeshPackError.invalidMesh }
             let expected = packed.width * packed.height * 4
@@ -75,7 +163,7 @@ public enum StaticMeshPack {
         }
         func linearTexture(_ packed: PackedLinearTexture?) throws -> SceneMesh.LinearTexture? {
             guard let packed else { return nil }
-            let maximum = SceneMesh.LinearTexture.maximumDimension
+            let maximum = Self.maximumJSONTextureDimension
             guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height)
             else { throw StaticMeshPackError.invalidMesh }
             let expected = packed.width * packed.height * 4
@@ -97,7 +185,7 @@ public enum StaticMeshPack {
             return SceneMesh.Vertex(position: [item[0], item[1], item[2]], normal: [item[3], item[4], item[5]],
                                     uv: raw.version == 1 ? .zero : [item[6], item[7]], tangent: tangent)
         }
-        guard let result = SceneMesh(vertices: vertices, indices: raw.indices,
+        guard let result = SceneMesh(vertices: vertices, indices: raw.indices.values,
                                      linearColor: [linearColor[0], linearColor[1], linearColor[2]],
                                      baseColor: baseColor, metallicRoughness: metallicRoughness,
                                      metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap)
@@ -115,7 +203,7 @@ public enum StaticMeshPack {
 
         func image(_ packed: PackedColor?) throws -> SceneMesh.BaseColor? {
             guard let packed else { return nil }
-            let maximum = SceneMesh.BaseColor.maximumDimension
+            let maximum = Self.maximumJSONTextureDimension
             guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height) else {
                 throw StaticMeshPackError.invalidMesh
             }
@@ -128,7 +216,7 @@ public enum StaticMeshPack {
         }
         func dataImage(_ packed: PackedLinearTexture?) throws -> SceneMesh.LinearTexture? {
             guard let packed else { return nil }
-            let maximum = SceneMesh.LinearTexture.maximumDimension
+            let maximum = Self.maximumJSONTextureDimension
             guard (1...maximum).contains(packed.width), (1...maximum).contains(packed.height) else {
                 throw StaticMeshPackError.invalidMesh
             }
@@ -181,7 +269,7 @@ public enum StaticMeshPack {
             }
             return result
         }
-        guard let mesh = SceneMesh(vertices: vertices, indices: raw.indices,
+        guard let mesh = SceneMesh(vertices: vertices, indices: raw.indices.values,
                                    materials: materials, submeshes: submeshes) else {
             throw StaticMeshPackError.invalidMesh
         }
@@ -207,7 +295,7 @@ public enum StaticMeshPack {
 
     private struct PackedMaterial: Decodable {
         let id: Int
-        let linearColor: [Float]
+        let linearColor: BoundedJSONArray<Float, LinearColorLimit>
         let baseColor: PackedColor?
         let metallicRoughness: PackedMetallicRoughness?
         let metallicRoughnessMap: PackedLinearTexture?
@@ -222,14 +310,38 @@ public enum StaticMeshPack {
 
     private struct Pack: Decodable {
         let version: Int
-        let vertices: [[Float]]
-        let indices: [UInt16]
-        let linearColor: [Float]?
+        let vertices: BoundedJSONArray<BoundedJSONArray<Float, VertexComponentLimit>, VertexCountLimit>
+        let indices: BoundedJSONArray<UInt16, IndexCountLimit>
+        let linearColor: BoundedJSONArray<Float, LinearColorLimit>?
         let baseColor: PackedColor?
         let metallicRoughness: PackedMetallicRoughness?
         let metallicRoughnessMap: PackedLinearTexture?
         let normalMap: PackedLinearTexture?
-        let materials: [PackedMaterial]?
-        let submeshes: [PackedSubmesh]?
+        let materials: BoundedJSONArray<PackedMaterial, MaterialCountLimit>?
+        let submeshes: BoundedJSONArray<PackedSubmesh, SubmeshCountLimit>?
+    }
+
+    private enum VertexComponentLimit: AssetJSONArrayLimit {
+        static let maximumCount = 12
+    }
+
+    private enum VertexCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = SceneMesh.vertexLimit
+    }
+
+    private enum IndexCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = SceneMesh.indexLimit
+    }
+
+    private enum LinearColorLimit: AssetJSONArrayLimit {
+        static let maximumCount = 3
+    }
+
+    private enum MaterialCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = SceneMesh.materialLimit
+    }
+
+    private enum SubmeshCountLimit: AssetJSONArrayLimit {
+        static let maximumCount = SceneMesh.submeshLimit
     }
 }

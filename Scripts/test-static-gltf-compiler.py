@@ -66,8 +66,10 @@ def fixture():
     }
 
 
-def invoke(executable, source, destination, *, binary=False):
+def invoke(executable, source, destination, *, binary=False, direct_binary=False):
     flag = "--compile-static-glb" if source.suffix == ".glb" else "--compile-static-gltf"
+    if direct_binary:
+        flag += "-binary"
     command = [str(executable), flag, str(source), str(destination)]
     if binary:
         command.append("--binary")
@@ -119,6 +121,40 @@ def textured_fixture(pixels=None):
     document["samplers"] = [{"magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071}]
     document["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0, "texCoord": 0}
     return document, pixels
+
+
+def normal_mapped_fixture():
+    document = fixture()
+    entry = document["buffers"][0]
+    prefix = "data:application/octet-stream;base64,"
+    binary = bytearray(base64.b64decode(entry["uri"][len(prefix):], validate=True))
+
+    for primitive in document["meshes"][0]["primitives"]:
+        binary.extend(b"\0" * (-len(binary) % 4))
+        tangent_offset = len(binary)
+        binary.extend(struct.pack("<16f", *([1.0, 0.0, 0.0, 1.0] * 4)))
+        view = len(document["bufferViews"])
+        document["bufferViews"].append({"buffer": 0, "byteOffset": tangent_offset,
+                                        "byteLength": 64, "target": 34962})
+        accessor = len(document["accessors"])
+        document["accessors"].append({"bufferView": view, "componentType": 5126,
+                                      "count": 4, "type": "VEC4"})
+        primitive["attributes"]["TANGENT"] = accessor
+
+    encoded = synthetic_png(1, 1, bytes((128, 128, 255, 255)))
+    binary.extend(b"\0" * (-len(binary) % 4))
+    image_view = len(document["bufferViews"])
+    document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary),
+                                    "byteLength": len(encoded)})
+    binary.extend(encoded)
+    entry["uri"] = prefix + base64.b64encode(binary).decode("ascii")
+    entry["byteLength"] = len(binary)
+    document["images"] = [{"bufferView": image_view, "mimeType": "image/png"}]
+    document["textures"] = [{"source": 0, "sampler": 0}]
+    document["samplers"] = [{"magFilter": 9729, "minFilter": 9987,
+                             "wrapS": 33071, "wrapT": 33071}]
+    document["materials"][0]["normalTexture"] = {"index": 0, "texCoord": 0, "scale": 1}
+    return document
 
 
 def main():
@@ -187,6 +223,22 @@ def main():
                 or image.get("width") != 2 or image.get("height") != 2
                 or base64.b64decode(image.get("srgbRGBA", "")) != expected_pixels):
             raise SystemExit("embedded PNG color data or JSON/GLB base-color parity failed")
+
+        normal_source = root / "normal-mapped.gltf"
+        normal_source.write_text(json.dumps(normal_mapped_fixture(), separators=(",", ":")), encoding="utf-8")
+        normal_json_output = root / "normal-mapped.mesh.json"
+        normal_binary_output = root / "normal-mapped.agmesh"
+        for output, binary_output in ((normal_json_output, False), (normal_binary_output, True)):
+            result = invoke(executable, normal_source, output, direct_binary=binary_output)
+            if result.returncode != 0:
+                raise SystemExit(f"normal-mapped CLI fixture failed: {result.stdout}{result.stderr}")
+        normal_pack = json.loads(normal_json_output.read_text(encoding="utf-8"))
+        normal_map = normal_pack["materials"][0].get("normalMap", {})
+        if (len(normal_pack["vertices"]) != 8
+                or any(len(vertex) != 12 for vertex in normal_pack["vertices"])
+                or base64.b64decode(normal_map.get("linearRGBA", "")) != bytes((128, 128, 255, 255))
+                or normal_binary_output.read_bytes()[:8] != b"AEGISMSH"):
+            raise SystemExit("normal-map tangents or JSON/binary CLI output failed")
 
         linear_document, expected_pixels = textured_fixture()
         pbr = linear_document["materials"][0]["pbrMetallicRoughness"]
@@ -263,7 +315,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic two-material V5 and binary output, embedded sRGB, linear texture and tangent checks, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic V5 and both binary formats, embedded sRGB/linear/normal channels, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

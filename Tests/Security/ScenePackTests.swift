@@ -26,8 +26,7 @@ final class ScenePackTests: XCTestCase {
             ["bounds": [[25, 44], [-25, -16]]],
             ["bounds": [[-25, -200], [25, 100]]],
             ["buildings": [[[0, -1], [3, 1]]]],
-            ["buildings": Array(repeating: [[-23, -37], [-9, -22]], count: 65)],
-            ["player": [1, 1, 1]], ["player": [1, 2000]], ["player": [1, 2]],
+            ["player": [1, 2000]], ["player": [1, 2]],
             ["car": [-10, -30]], ["goal": [3, -32]]
         ]
         for fixture in fixtures {
@@ -35,6 +34,36 @@ final class ScenePackTests: XCTestCase {
             XCTAssertThrowsError(try StreetPack.decode(bytes), "\(fixture)") {
                 XCTAssertEqual($0 as? ScenePackError, .invalidGeometry)
             }
+        }
+    }
+
+    func testRejectsExcessiveStreetJSONCollectionsAndNesting() throws {
+        let room: [String: Any] = ["building": 0, "doorCenter": -30, "doorWidth": 2]
+        var oversizedBuildings: [Any] = Array(repeating: [[-23, -37], [-9, -22]], count: 64)
+        oversizedBuildings.append("not a building")
+        var oversizedInteriors: [Any] = Array(repeating: room, count: 8)
+        oversizedInteriors.append("not an interior")
+        let payloads = [
+            try pack(["buildings": oversizedBuildings]),
+            try pack(["interiors": oversizedInteriors]),
+            try pack(["player": [1, 2, "not a coordinate"]]),
+        ]
+
+        var nested = String(decoding: try pack([:]), as: UTF8.self)
+        nested.removeLast()
+        nested += ",\"ignored\":" + String(repeating: "[", count: 17)
+            + "0" + String(repeating: "]", count: 17) + "}"
+
+        for payload in payloads {
+            XCTAssertLessThanOrEqual(payload.count, StreetPack.maximumBytes)
+            XCTAssertThrowsError(try StreetPack.decode(payload)) {
+                XCTAssertEqual($0 as? ScenePackError, .invalidGeometry)
+            }
+        }
+        let excessiveNesting = Data(nested.utf8)
+        XCTAssertLessThanOrEqual(excessiveNesting.count, StreetPack.maximumBytes)
+        XCTAssertThrowsError(try StreetPack.decode(excessiveNesting)) {
+            XCTAssertEqual($0 as? ScenePackError, .malformed)
         }
     }
 

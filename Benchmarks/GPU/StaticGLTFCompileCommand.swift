@@ -3,19 +3,33 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
-    static func run(sourcePath: String, destinationPath: String, isGLB: Bool = false, binary: Bool = false) throws {
+    static func convertJSONPack(sourcePath: String, destinationPath: String) throws {
         let input = try readBounded(path: sourcePath)
-        let json: Data
-        if isGLB { json = try GLTFStaticMeshCompiler.compileGLB(input) }
-        else { json = try GLTFStaticMeshCompiler.compile(input) }
-        let mesh = try StaticMeshPack.decode(json)
-        let output = binary ? try StaticMeshPack.encodeBinary(mesh) : json
-        let packFormat = binary ? "binary" : "V5"
+        let mesh = try StaticMeshPack.decode(input)
+        let output = try StaticMeshBinaryPack.encode(mesh)
+        try writeNewFile(path: destinationPath, data: output)
+        print("Converted static mesh JSON: \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
+              "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
+              "\(input.count) input bytes → \(output.count) AEGIS mesh v\(StaticMeshBinaryPack.version) bytes.")
+    }
+
+    static func run(sourcePath: String, destinationPath: String,
+                    isGLB: Bool = false, binary: Bool = false, binaryOutput: Bool = false) throws {
+        guard !(binary && binaryOutput) else { throw FileError.output }
+        let input = try readBounded(path: sourcePath)
+        var output: Data
+        if binaryOutput, isGLB { output = try GLTFStaticMeshCompiler.compileGLBBinary(input) }
+        else if binaryOutput { output = try GLTFStaticMeshCompiler.compileBinary(input) }
+        else if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
+        else { output = try GLTFStaticMeshCompiler.compile(input) }
+        let mesh = try StaticMeshPack.decode(output)
+        if binary { output = try StaticMeshPack.encodeBinary(mesh) }
         try writeNewFile(path: destinationPath, data: output)
         let format = isGLB ? "GLB" : "glTF"
+        let outputFormat = binaryOutput ? "AEGIS mesh v\(StaticMeshBinaryPack.version)" : (binary ? "legacy binary" : "V5 JSON")
         print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
-              "\(input.count) input bytes → \(output.count) \(packFormat) bytes.")
+              "\(input.count) input bytes → \(output.count) \(outputFormat) bytes.")
     }
 
     static func readBounded(path: String) throws -> Data {

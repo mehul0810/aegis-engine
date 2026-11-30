@@ -12,6 +12,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "CAPABILITIES.json"
 MAX_REGISTRY_BYTES = 256 * 1024
+MAX_JSON_NESTING_DEPTH = 64
 MAX_CAPABILITIES = 128
 MAX_EVIDENCE_PATHS = 16
 MAX_ROADMAP_ITEMS = 64
@@ -27,6 +28,31 @@ ID_PATTERN = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 
 def _is_nonempty_string(value: Any, maximum: int = 2048) -> bool:
     return isinstance(value, str) and 0 < len(value.strip()) <= maximum
+
+
+def _exceeds_json_nesting_depth(text: str) -> bool:
+    """Bound container nesting before json.loads, independent of Python's recursion limit."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+        elif character in "[{":
+            depth += 1
+            if depth > MAX_JSON_NESTING_DEPTH:
+                return True
+        elif character in "]}":
+            depth -= 1
+    return False
 
 
 def _validate_evidence(paths: Any, root: Path, location: str, errors: list[str]) -> None:
@@ -243,8 +269,11 @@ def load_registry(path: Path = REGISTRY) -> tuple[Any | None, str | None]:
             raw = source.read(MAX_REGISTRY_BYTES + 1)
         if len(raw) > MAX_REGISTRY_BYTES:
             return None, f"registry exceeds {MAX_REGISTRY_BYTES} bytes"
-        return json.loads(raw), None
-    except (OSError, json.JSONDecodeError) as error:
+        text = raw.decode("utf-8-sig")
+        if _exceeds_json_nesting_depth(text):
+            return None, f"registry nesting exceeds {MAX_JSON_NESTING_DEPTH} levels"
+        return json.loads(text), None
+    except (OSError, ValueError, RecursionError) as error:
         return None, str(error)
 
 

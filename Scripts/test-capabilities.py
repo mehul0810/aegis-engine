@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("validate_capabilities", ROOT / "Scripts/validate-capabilities.py")
@@ -74,6 +76,40 @@ class CapabilityRegistryTests(unittest.TestCase):
             document, error = validator.load_registry(path)
         self.assertIsNone(document)
         self.assertIn("exceeds", error)
+
+    def test_invalid_utf8_registry_fails_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "invalid-utf8.json"
+            path.write_bytes(b"\xff")
+            document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIsNotNone(error)
+
+    def test_excessively_nested_registry_fails_without_raising(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "deeply-nested.json"
+            path.write_bytes(b"[" * 2_000 + b"0" + b"]" * 2_000)
+            with patch.object(validator.json, "loads", side_effect=AssertionError("decoder must not run")):
+                document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIn("nesting exceeds", error)
+
+    def test_quoted_brackets_do_not_count_as_nesting(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        quoted_brackets = (
+            "[" * (validator.MAX_JSON_NESTING_DEPTH + 10)
+            + '\\"'
+            + "{" * (validator.MAX_JSON_NESTING_DEPTH + 10)
+            + "\\\\"
+            + "]" * (validator.MAX_JSON_NESTING_DEPTH + 10)
+        )
+        candidate["capabilities"][0]["summary"] = quoted_brackets
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "quoted-brackets.json"
+            path.write_text(json.dumps(candidate), encoding="utf-8")
+            document, error = validator.load_registry(path)
+        self.assertIsNone(error)
+        self.assertEqual(document, candidate)
 
     def test_streetpack_registry_bounds_match_source(self) -> None:
         source = (ROOT / "Sources/Assets/StreetPack.swift").read_text(encoding="utf-8")
