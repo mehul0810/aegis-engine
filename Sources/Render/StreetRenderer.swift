@@ -447,7 +447,7 @@ public final class StreetRenderer {
         }
     }
 
-    /// Encode an explicit view and bounded box list alongside the renderer's static layout.
+    /// Encode an explicit view, boxes, and optional placements of this renderer's uploaded mesh.
     /// This path opts out of follow-camera and temporal diagnostics. It reports `.legacy`
     /// through the follow-camera status API.
     @discardableResult
@@ -527,6 +527,7 @@ public final class StreetRenderer {
         let eye: SIMD3<Float>
         let target: SIMD3<Float>
         let moving: [Instance]
+        let meshPlacements: [BoxSceneSnapshot.MeshPlacement]?
         switch input {
         case let .street(scene):
             let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
@@ -541,12 +542,31 @@ public final class StreetRenderer {
             eye = resolved
             target = cameraView.target
             moving = Self.actors(scene)
+            meshPlacements = nil
         case let .boxes(snapshot):
+            guard decoration != nil || (snapshot.meshPlacements?.isEmpty ?? true) else { return false }
             eye = snapshot.eye
             target = snapshot.target
             cameraStatus = .legacy
             next.reset()
             moving = snapshot.boxes.map { Instance($0.center, $0.size, $0.linearColor, heading: $0.headingRadians) }
+            meshPlacements = snapshot.meshPlacements
+        }
+        let meshCount = meshPlacements?.count ?? 1
+        var meshInstances = meshPlacements?.map {
+            Instance($0.translation, SIMD3(repeating: $0.uniformScale), .zero, heading: $0.headingRadians)
+        } ?? []
+        func bindMeshInstances(_ encoder: any MTLRenderCommandEncoder, tint: SIMD3<Float>) {
+            if !meshInstances.isEmpty {
+                let color = SIMD4(tint, Float(InstancedSurface.legacy.rawValue))
+                for index in meshInstances.indices { meshInstances[index].color = color }
+                meshInstances.withUnsafeBytes {
+                    if let bytes = $0.baseAddress { encoder.setVertexBytes(bytes, length: $0.count, index: 1) }
+                }
+            } else {
+                var identity = Instance(.zero, SIMD3(repeating: 1), tint)
+                encoder.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+            }
         }
         var viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
         if let shift = referenceRasterShift, shift != .zero, let diagnostic = motionDiagnostic {
@@ -585,12 +605,11 @@ public final class StreetRenderer {
                 }
                 depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
             }
-            if let decoration {
-                var identity = Instance(.zero, SIMD3(repeating: 1), decoration.firstTint)
+            if let decoration, meshCount > 0 {
                 depthView.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
-                depthView.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+                bindMeshInstances(depthView, tint: decoration.firstTint)
                 depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
-                                                indexBuffer: decoration.indices, indexBufferOffset: 0)
+                                                indexBuffer: decoration.indices, indexBufferOffset: 0, instanceCount: meshCount)
             }
             depthView.endEncoding()
         }
@@ -677,7 +696,7 @@ public final class StreetRenderer {
             }
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
-        if let decoration {
+        if let decoration, meshCount > 0 {
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
             if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }
             for draw in decoration.draws {
@@ -701,11 +720,11 @@ public final class StreetRenderer {
                         view.setFragmentBytes(&scalarFactors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
                     }
                 }
-                var identity = Instance(.zero, SIMD3(repeating: 1), material.tint)
-                view.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
+                bindMeshInstances(view, tint: material.tint)
                 view.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexRange.count, indexType: .uint16,
                                            indexBuffer: decoration.indices,
-                                           indexBufferOffset: draw.indexRange.lowerBound * MemoryLayout<UInt16>.stride)
+                                           indexBufferOffset: draw.indexRange.lowerBound * MemoryLayout<UInt16>.stride,
+                                           instanceCount: meshCount)
             }
         }
         view.endEncoding()

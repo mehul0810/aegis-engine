@@ -51,4 +51,64 @@ final class BoxSceneSnapshotTests: XCTestCase {
         XCTAssertNotEqual(filled, try render(eye: [4, 3, 8], boxes: [box]))
         XCTAssertNil(renderer.cameraDiagnostic)
     }
+    func testExplicitMeshPlacementsReuseUploadedSubmeshesAndPreserveIdentity() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
+                                  playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+        let positions: [SIMD3<Float>] = [[-0.8, 1, 0], [0, 1, 0], [0, 3, 0], [-0.8, 3, 0],
+                                         [0, 1, 0], [0.8, 1, 0], [0.8, 3, 0], [0, 3, 0]]
+        let red = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 2), linearColor: [1, 0, 0]))
+        let blue = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 5), linearColor: [0, 0, 1]))
+        let draws = [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<6, material: red.handle)),
+                     try XCTUnwrap(SceneMesh.Submesh(indexRange: 6..<12, material: blue.handle))]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: positions.map { .init(position: $0, normal: [0, 0, 1]) },
+                                           indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                                           materials: [red, blue], submeshes: draws))
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, decoration: mesh)
+        let emptyRenderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 2 * 1024 * 1024))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let pass = targets.makeScenePass()
+        typealias Placement = BoxSceneSnapshot.MeshPlacement
+        func render(_ placements: [Placement]?) throws -> Data {
+            let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                           boxes: [], meshPlacements: placements))
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            XCTAssertTrue(renderer.encode(snapshot: snapshot, aspect: 1, pass: pass, command: command))
+            try targets.encodeReadback(command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return Data(bytes: targets.readback.contents(), count: targets.readback.length)
+        }
+        let identity = try XCTUnwrap(Placement(translation: .zero))
+        XCTAssertEqual(try render(nil), try render([identity]))
+        let hidden = try render([])
+        let left = try XCTUnwrap(Placement(translation: [-2, 0, 0], uniformScale: 0.9))
+        let right = try XCTUnwrap(Placement(translation: [2, 0, 0], headingRadians: 0.2))
+        let pair = try render([left, right])
+        for range in [0..<128, 128..<256] {
+            var redPixels = 0, bluePixels = 0
+            for y in 0..<256 {
+                for x in range {
+                    let i = (y * 256 + x) * 4
+                    let red = Int(pair[i + 2]), blue = Int(pair[i])
+                    if red > Int(hidden[i + 2]) + 30, red > blue + 30 { redPixels += 1 }
+                    if blue > Int(hidden[i]) + 30, blue > red + 30 { bluePixels += 1 }
+                }
+            }
+            XCTAssertGreaterThan(redPixels, 100)
+            XCTAssertGreaterThan(bluePixels, 100)
+        }
+        XCTAssertNil(Placement(translation: .zero, uniformScale: -1))
+        XCTAssertNil(Placement(translation: [.nan, 0, 0]))
+        XCTAssertNil(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8], boxes: [],
+                                      meshPlacements: Array(repeating: identity, count: BoxSceneSnapshot.maximumMeshPlacements + 1)))
+        let unsupported = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                        boxes: [], meshPlacements: [identity]))
+        let command = try XCTUnwrap(emptyRenderer.queue.makeCommandBuffer())
+        XCTAssertFalse(emptyRenderer.encode(snapshot: unsupported, aspect: 1, pass: pass, command: command))
+    }
+
 }

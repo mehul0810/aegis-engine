@@ -361,8 +361,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "StreetRenderer accepts an immutable explicit camera and bounded box list independently of the gameplay snapshot.",
-      "limitations": "The explicit path uses the lab static layout, a fixed projection and box instances only. Generic mesh handles, multiple views, layers, stable identity, and interpolated state are open.",
+      "summary": "StreetRenderer accepts an immutable explicit camera, bounded boxes and placements of one uploaded multi-material mesh independently of the gameplay snapshot.",
+      "limitations": "The explicit path uses the lab static layout, a fixed projection, boxes and one shared mesh resource. A mesh registry, multiple views, layers, stable identity, and interpolated state are open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Tests/Rendering/BoxSceneSnapshotTests.swift",
@@ -623,7 +623,7 @@
         "generic_scene_render_snapshots",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Extend the bounded explicit view and box snapshot to reusable static mesh submissions and resource handles. Verify authored output and native interactive resize and presentation before migrating more passes.",
+      "nextGate": "Extend the explicit snapshot and single uploaded mesh path to a bounded resource table with reusable handles, then verify a representative authored scene in the native consumer.",
       "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
       "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
       "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",
