@@ -7,6 +7,9 @@ import sys
 import unittest
 
 DEMO = Path(sys.argv.pop(1)).resolve()
+WITH_METAL = "--with-metal" in sys.argv
+if WITH_METAL:
+    sys.argv.remove("--with-metal")
 
 
 class DemoArgumentsTest(unittest.TestCase):
@@ -43,6 +46,31 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(steps[3]["distanceMeters"], 8.011)
         self.assertEqual(steps[-1], steps[0])
 
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    def test_streamed_sector_measurement_schema(self):
+        result = subprocess.run([str(DEMO), "--streamed-sector-route-report"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["schemaVersion"], report["width"], report["height"]), (1, 128, 128))
+        self.assertTrue(report["resetRestoresPixels"])
+        phases = report["phases"]
+        self.assertEqual([phase["name"] for phase in phases], ["beforeRenderer", "start", "goal", "reset"])
+        self.assertEqual([phase["installedMeshes"] for phase in phases], [0, 2, 2, 2])
+        self.assertEqual(phases[1]["logicalMeshBytes"], phases[-1]["logicalMeshBytes"])
+        self.assertGreater(phases[1]["logicalMeshBytes"], 0)
+        for phase in phases:
+            self.assertGreater(phase["memory"]["processPhysicalFootprintBytes"], 0)
+            self.assertGreaterEqual(phase["memory"]["metalAllocatedBytes"], 0)
+        self.assertNotIn("gpuCommandMS", phases[0])
+        self.assertTrue(all(phase["gpuCommandMS"] > 0 for phase in phases[1:]))
+        self.assertEqual(report["loadSettlementWall"]["samples"], 4)
+        self.assertEqual(report["updateCPU"]["withUpload"]["samples"], 3)
+        self.assertEqual(report["updateCPU"]["withEviction"]["samples"], 2)
+        for timing in [*report["updateCPU"].values(), report["loadSettlementWall"]]:
+            self.assertGreaterEqual(timing["medianMS"], 0)
+            self.assertLessEqual(timing["medianMS"], timing["p95MS"])
+            self.assertLessEqual(timing["p95MS"], timing["maximumMS"])
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -74,7 +102,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
-                 ["--streamed-sector-route", "--mesh-gallery"], ["--unexpected"]]
+                 ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"],
+                 ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

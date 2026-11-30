@@ -63,3 +63,32 @@ In two release runs on an M1 Max with 32 GiB unified memory, the three tiers sub
 | 64 | 0.0083–0.0085 ms | 0.0918–0.0925 ms | 0.0085–0.0090 ms | 0.3036–0.3050 ms |
 
 Metal reported 11,599,872 target bytes per tier at 720p and 101,318,656 at 4K in both runs. Renderer setup deltas were 0, 49,152, and 65,536 bytes. The device-wide allocation total was equal at the post-warmup and post-run snapshots for each resolution. The 720p GPU p95 at the dense tier ranged from 0.0996 to 0.2097 ms, so retain the full output when comparing timing tails.
+
+## Streamed sector route
+
+Run `swift run -c release aegis-demo --streamed-sector-route-report` on a Mac
+with Metal. The report drives the bundled file-backed route with scripted
+input and requires byte-identical reset at 128 × 128. It separates CPU
+update times by whether an upload, eviction or neither happened during
+the update. Load-settlement wall time includes request handling and
+waiting for the asynchronous loader. GPU command times include rendering
+and copying the three checkpoint images.
+
+The report samples process physical footprint and Metal's device allocation
+counter before renderer creation and at the start, goal and reset captures.
+Keep these counters separate because they can overlap on unified memory.
+The logical mesh charge follows the registered assets independently. This
+serial offscreen report has no presentation intervals or steady-state
+thermal sampling.
+
+To check the report schema and deterministic counts alongside the CLI tests,
+run `python3 Scripts/test-demo-arguments.py /path/to/aegis-demo --with-metal`.
+
+One M1 Max release run measured median CPU update times of 0.0015 ms
+without a mutation and 0.0766 ms with an upload, over 179 and three
+updates respectively. Four load-settlement observations had a median of
+0.239 ms. The process footprint was 4.11 MiB before renderer creation and
+13.78–13.84 MiB at the three captures. Metal reported 944 KiB at each
+capture, with 560 logical bytes charged for the installed sample meshes.
+The three GPU command times were 2.354, 0.066, and 0.123 ms in route order.
+These are checkpoint observations for three tiny bundled packs.

@@ -2,6 +2,7 @@ import AegisAssets
 import AegisCore
 import AegisMetal
 import AegisPlatform
+import Dispatch
 import Foundation
 import Metal
 
@@ -250,7 +251,7 @@ final class SectorRoute {
         return candidate
     }
 
-    static func verifyStreamed() async throws -> Data {
+    static func verifyStreamed(measure: Bool = false) async throws -> Data {
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
             throw RenderError.badCommand("The sector loader accepted a mesh above its declared reservation")
@@ -263,6 +264,8 @@ final class SectorRoute {
               let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
+        var measurements = measure ? StreamedSectorMeasurements() : nil
+        measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedMeshes: 0)
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
                                           meshTable: scene.meshTable.enablingOffscreenReplacement())
         let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: scene.meshTable,
@@ -272,12 +275,20 @@ final class SectorRoute {
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
         let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
 
-        func settle(around sector: Int) async throws {
-            await loads.drain(try route.requests(around: sector))
-            for _ in 0..<3 { _ = stream.advance(session, input: idle) }
+        func advance(_ input: NativeStreetSceneInput) {
+            let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
+            _ = stream.advance(session, input: input)
+            measurements?.recordUpdate(StreamedSectorMeasurements.milliseconds(since: start), change: stream.lastChange)
         }
 
-        func capture() throws -> Data {
+        func settle(around sector: Int) async throws {
+            let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
+            await loads.drain(try route.requests(around: sector))
+            measurements?.recordLoadSettlement(StreamedSectorMeasurements.milliseconds(since: start))
+            for _ in 0..<3 { advance(idle) }
+        }
+
+        func capture(_ phase: String) throws -> Data {
             guard let command = renderer.queue.makeCommandBuffer(),
                   renderer.encode(snapshot: session.snapshot, aspect: 1, pass: targets.makeScenePass(),
                                   command: command) else { throw RenderError.resources }
@@ -286,34 +297,44 @@ final class SectorRoute {
             command.commit()
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
+            if measure {
+                let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
+                guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
+                measurements?.recordPhase(phase, memory: .init(device: device),
+                                          logicalMeshBytes: stream.logicalMeshBytesInUse(),
+                                          installedMeshes: stream.installedHandles.count, gpuCommandMS: gpuMS)
+            }
             return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
         }
 
         try await settle(around: 0)
-        let before = try capture()
+        let before = try capture("start")
         guard stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)] else {
             throw RenderError.badCommand("The streamed route did not install its first neighbor")
         }
-        for _ in 0..<80 { _ = stream.advance(session, input: right) }
+        for _ in 0..<80 { advance(right) }
         try await settle(around: 1)
-        for _ in 0..<90 { _ = stream.advance(session, input: right) }
+        for _ in 0..<90 { advance(right) }
         try await settle(around: 2)
-        _ = stream.advance(session, input: .init(elapsedSeconds: 0, action: true))
+        advance(.init(elapsedSeconds: 0, action: true))
         let goal = route.checkpoint
         guard goal.sector == 2, goal.complete,
               stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
             throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
         }
-        let atGoal = try capture()
-        _ = stream.advance(session, input: .init(elapsedSeconds: 0, reset: true))
+        let atGoal = try capture("goal")
+        advance(.init(elapsedSeconds: 0, reset: true))
         try await settle(around: 0)
         guard route.checkpoint.sector == 0, !route.complete,
               stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
-              try capture() == before, atGoal != before, Set(before).count > 12 else {
+              try capture("reset") == before, atGoal != before, Set(before).count > 12 else {
             throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        if let measurements {
+            return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height))
+        }
         return try encoder.encode([goal, route.checkpoint])
     }
 

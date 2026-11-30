@@ -119,7 +119,8 @@ Run `aegis-demo --async-sector-route` for the opt-in native route or
 `--async-sector-route-check` for the deterministic seam and reset checks.
 Use `--streamed-sector-route` for the bundled sector mesh loading, upload
 and eviction sample. `--streamed-sector-route-check` runs it with scripted input and
-offscreen Metal readback.
+offscreen Metal readback. `--streamed-sector-route-report` adds stage
+timing and memory snapshots.
 See [the async loading contract](Documentation/adr/0053-asynchronous-sector-loading.md) for request, cancellation and retry behavior.
 
 Run `swift run -c release aegis-demo --sector-route` for the opt-in native lane. Use A/D or

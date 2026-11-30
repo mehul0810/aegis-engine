@@ -1,7 +1,6 @@
 import AegisAssets
 import AegisCore
 import AegisMetal
-import Darwin
 import Dispatch
 import Foundation
 import Metal
@@ -34,28 +33,12 @@ private struct AssetTiming: Encodable {
     }
 }
 
-private struct AssetMemorySample: Encodable {
-    let processPhysicalFootprintBytes: UInt64?
-    let metalAllocatedBytes: Int
-
-    init(device: MTLDevice) {
-        var usage = rusage_info_v0()
-        let status = withUnsafeMutablePointer(to: &usage) { pointer in
-            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                proc_pid_rusage(getpid(), RUSAGE_INFO_V0, $0)
-            }
-        }
-        processPhysicalFootprintBytes = status == 0 ? usage.ri_phys_footprint : nil
-        metalAllocatedBytes = device.currentAllocatedSize
-    }
-}
-
 private struct AssetMemoryTrace: Encodable {
-    let beforeRenderers: AssetMemorySample
-    let emptyRendererLive: AssetMemorySample
-    let bothRenderersLive: AssetMemorySample
-    let afterPreview: AssetMemorySample
-    var afterRelease: AssetMemorySample?
+    let beforeRenderers: MetalMemorySample
+    let emptyRendererLive: MetalMemorySample
+    let bothRenderersLive: MetalMemorySample
+    let afterPreview: MetalMemorySample
+    var afterRelease: MetalMemorySample?
 }
 
 private struct AssetReport: Encodable {
@@ -139,7 +122,7 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, shareMat
                                   compileTimes: compileTimes, jsonTimes: jsonTimes, binaryTimes: binaryTimes,
                                   table: table, handle: handle)
     }
-    report.memory.afterRelease = AssetMemorySample(device: device)
+    report.memory.afterRelease = MetalMemorySample(device: device)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     print(String(decoding: try encoder.encode(report), as: UTF8.self))
@@ -152,15 +135,15 @@ private func measureAssetRendering(
 ) throws -> AssetReport {
     let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                               playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
-    let beforeRenderers = AssetMemorySample(device: device)
+    let beforeRenderers = MetalMemorySample(device: device)
     let (baseline, emptyStartup) = try measured {
         try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout)
     }
-    let emptyRendererLive = AssetMemorySample(device: device)
+    let emptyRendererLive = MetalMemorySample(device: device)
     let (renderer, loadedStartup) = try measured {
         try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
     }
-    let bothRenderersLive = AssetMemorySample(device: device)
+    let bothRenderersLive = MetalMemorySample(device: device)
     guard let registeredMeshSetup = renderer.meshUploadTiming else { throw AssetPipelineError.missingTiming }
     // Keep the first renderer live through the second allocation observation.
     withExtendedLifetime(baseline) {}
@@ -213,7 +196,7 @@ private func measureAssetRendering(
         let (cpu, gpu) = try draw(scene, readback: false)
         if sample >= 4 { cpuTimes.append(cpu); gpuTimes.append(gpu) }
     }
-    let afterPreview = AssetMemorySample(device: device)
+    let afterPreview = MetalMemorySample(device: device)
     withExtendedLifetime((renderer, targets, emptyPixels, meshPixels)) {}
 
     return try AssetReport(

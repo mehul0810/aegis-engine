@@ -6,14 +6,14 @@ import Metal
 /// main actor and the renderer's command queue.
 @MainActor
 package final class NativeStreetMeshStream {
-    enum ChangeResult: Equatable {
+    package enum ChangeResult: Equatable {
         case unchanged, added, evicted, stillReferenced, uploadFailed
         case rejected(StreetMeshReplacementSession.Rejection)
     }
 
     private let residency: StreetMeshReplacementSession
     private let streaming: NativeStreetScene.MeshStreaming
-    private(set) var lastChange: ChangeResult = .unchanged
+    package private(set) var lastChange: ChangeResult = .unchanged
 
     package init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
          streaming: NativeStreetScene.MeshStreaming) throws {
@@ -28,6 +28,8 @@ package final class NativeStreetMeshStream {
     }
 
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { residency.installedHandles }
+
+    package func logicalMeshBytesInUse() -> Int { residency.logicalBytesInUse() }
 
     func canSubmit() -> Bool { residency.canSubmit() }
 
