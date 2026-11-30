@@ -1,0 +1,74 @@
+import AegisAssets
+import Darwin
+import Foundation
+
+enum StaticGLTFCompileCommand {
+    static func run(sourcePath: String, destinationPath: String) throws {
+        let input = try readBounded(path: sourcePath)
+        let output = try GLTFStaticMeshCompiler.compile(input)
+        let mesh = try StaticMeshPack.decode(output)
+        try writeNewFile(path: destinationPath, data: output)
+        print("Compiled static glTF: \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
+              "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
+              "\(input.count) input bytes → \(output.count) V5 bytes.")
+    }
+
+    private static func readBounded(path: String) throws -> Data {
+        let descriptor = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard descriptor >= 0 else { throw FileError.input }
+        defer { _ = close(descriptor) }
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              metadata.st_size > 0,
+              metadata.st_size <= off_t(GLTFStaticMeshCompiler.maximumInputBytes) else { throw FileError.input }
+        var result = Data()
+        result.reserveCapacity(Int(metadata.st_size))
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while result.count <= GLTFStaticMeshCompiler.maximumInputBytes {
+            let remaining = GLTFStaticMeshCompiler.maximumInputBytes + 1 - result.count
+            let bytesRead = chunk.withUnsafeMutableBytes { raw in
+                read(descriptor, raw.baseAddress, min(raw.count, remaining))
+            }
+            guard bytesRead >= 0 else { throw FileError.input }
+            if bytesRead == 0 { break }
+            result.append(contentsOf: chunk[0..<bytesRead])
+        }
+        guard result.count <= GLTFStaticMeshCompiler.maximumInputBytes else { throw FileError.input }
+        return result
+    }
+
+    private static func writeNewFile(path: String, data: Data) throws {
+        let descriptor = path.withCString { open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                                 mode_t(S_IRUSR | S_IWUSR)) }
+        guard descriptor >= 0 else { throw FileError.output }
+        var keepPartial = false
+        defer {
+            _ = close(descriptor)
+            if keepPartial { _ = path.withCString { unlink($0) } }
+        }
+        let written = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let count = write(descriptor, base.advanced(by: offset), raw.count - offset)
+                guard count > 0 else { return false }
+                offset += count
+            }
+            return true
+        }
+        guard written else {
+            keepPartial = true
+            throw FileError.output
+        }
+    }
+
+    private enum FileError: Error, CustomStringConvertible {
+        case input, output
+        var description: String {
+            switch self {
+            case .input: "Could not read a bounded regular input file without following a symlink."
+            case .output: "Could not create the compiled output without overwriting an existing file."
+            }
+        }
+    }
+}

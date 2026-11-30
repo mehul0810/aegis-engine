@@ -1,6 +1,6 @@
 # Static mesh bootstrap format
 
-This is an internal bootstrap format to move one authored static prop through the complete game-to-Metal path. It is not glTF, a stable SDK, a world format, or a production material system. A future Blender/glTF import path should compile to validated runtime data.
+This is an internal bootstrap format to move one authored static prop through the complete game-to-Metal path. It is not a stable SDK, a world format, or a production material system. The offline glTF compiler below is a deliberately small static-mesh subset, not a general importer.
 
 The file contains a version number (1), `vertices` (each row is world position X/Y/Z in meters and unit normal X/Y/Z), `indices` (unsigned zero-based integers, one triple per triangle), and `linearColor` (linear RGB in [0, 1]). One opaque mesh and one tint are supported per scene. Do not include texture paths, scripts, or executable materials. File bytes, vertex counts, indices, positions, normals, color and triangles are checked before GPU allocation. Props are decorative; collision remains a separately authored world concern.
 
@@ -27,3 +27,13 @@ Run the offline checker before importing a pack. It reports embedded maps both i
 It reports the actual JSON file size, the embedded byte count and dimensions of each map, and remaining capacity or overage. A file that fits is checked by the same runtime decoder used by the engine. The preflight leaves the file unchanged and runs without a window or Metal device. Files above the 1.5 MiB inspection ceiling receive a size diagnostic from file metadata without a texture breakdown.
 
 Plan texture budgets together. A 256×256 RGBA8 map needs 349,528 Base64 bytes before JSON overhead. Two such maps and one 128×128 map need **786,440 bytes for the payloads alone**, eight bytes above the 768 KiB cap. Compacting the JSON cannot make that set fit. Re-exporting the third map at 96×96 leaves 38,224 bytes for geometry, metadata, whitespace and encoding overhead. Use the preflight on the final export to confirm it fits.
+
+## Compile a static glTF subset
+
+The offline compiler accepts one glTF 2.0 JSON file containing one scene, one identity node, one mesh, one embedded base64 buffer, and 1–16 indexed triangle primitives. Each primitive supplies float `POSITION` and unit float `NORMAL` attributes, optional float `TEXCOORD_0`, and one opaque scalar PBR material. Positions are limited to ±1024 metres, UVs to 0…1, normals must be approximately unit length, and combined geometry must fit the V5 limits of 4096 vertices and 12,288 indices. The compiler converts the primitives into one V5 `SceneMesh` with a shared vertex/index buffer, one bounded material entry per referenced glTF material, and contiguous submesh ranges. Missing UVs become zero. Base color is treated as glTF linear data.
+
+Inputs are capped at 2 MiB, the embedded buffer at 1 MiB, buffer-view and accessor tables at 128 each, JSON nesting depth at 16, structural tokens at 100,000, and output at the 768 KiB runtime pack limit. Only explicitly listed object keys are accepted. External buffers, GLB, transforms, extra scenes or nodes, textures and maps, alpha blending, skins, animation, morph targets, sparse accessors, extensions, unsupported attributes and non-triangle topology are rejected. This compiler does not import arbitrary glTF, preserve all glTF semantics, or establish production asset quality.
+
+    swift run -c release aegis-benchmark --compile-static-gltf "/path/to/prop.gltf" "/path/to/prop.mesh.json"
+
+The command reads only a bounded regular file without following a symlink and creates a new output without overwriting an existing file. The output is validated again by `StaticMeshPack.decode`. A consumer loads that single mesh with `StaticMeshPack.read(from:)` or `decode(_:)`, then passes it as `decoration:` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`. A two-material V5 mesh remains one renderer input; materials are selected by its submesh table. The synthetic regression compiles deterministic V5 data and renders both material regions through Metal. It does not supply a production vehicle/building asset or prove a full artist export pipeline.

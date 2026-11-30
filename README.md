@@ -28,6 +28,8 @@ The demo opens a native Metal window. Walk to the parked car, press **E** to ent
 
 For an original synthetic material swatch in the native lab, run `swift run -c release aegis-demo --material-lab`, or `--mapped-material-lab` to exercise bounded metallic–roughness and tangent-space normal maps with basic mip filtering on the decorative mesh. The normal legacy shading remains the default. `--material-check` exercises the actual Metal pipeline with synthetic same-frame readbacks, including a CPU direct-light equation reference, map channels, minification, tangent handedness, local light, texture color space and HDR resolution, plus an equal-geometry offscreen timing comparison. Neither the swatch nor the numerical check demonstrates photorealistic art quality. See [the material format](Documentation/development/static-mesh.md).
 
+`swift run -c release aegis-benchmark --compile-static-gltf INPUT.gltf OUTPUT.json` compiles the documented, bounded static glTF 2.0 subset into one V5 multi-material mesh. Load the result with `StaticMeshPack.read(from:)` and supply it to `StreetRenderer` or `NativeStreetApp` using `decoration:`. The compiler rejects external resources and unsupported scene features; it is not a general asset pipeline. See [the static mesh and importer limits](Documentation/development/static-mesh.md).
+
 `aegis-benchmark --normal-minification-report` measures how normal-map minification changes specular highlights. It compares the minified texture against the average of two separately shaded normal orientations at matched pixels. [Material reference decision](Documentation/adr/0005-metallic-roughness-reference.md#normal-minification-diagnostic).
 
 Set `normalDistributionFiltering: true` when constructing `StreetRenderer` to try coverage-based filtering on a directly lit mapped decoration with up to four authored normal directions. Run `--normal-distribution-report` for matched offscreen motion, image-error, and cost measurements. [Normal distribution decision](Documentation/adr/0020-normal-distribution-filter.md).
@@ -77,7 +79,7 @@ The headless benchmark exercises the same simulation and render path, checks tha
 ## Code boundaries
 
 - **AegisCore**: platform-independent game state and input types (no rendering or window APIs), fixed-step update, basic collisions, frame statistics.
-- **AegisAssets**: versioned data-only street layout, with byte/count, coordinate, collision and spawn validation. This is not yet a mesh or material importer.
+- **AegisAssets**: versioned data-only street layout and bounded static-mesh packs, with geometry/material validation and an offline compiler for a narrow static glTF subset.
 - **AegisMetal**: GPU resources, basic instanced rendering and camera transformation; runtime compiles only the bundled project shader.
 - **AegisPlatform**: reusable AppKit entry point for native street-lab clients. Its interface is provisional.
 - **AegisDemo / AegisBenchmark**: separate native interactive and repeatable offscreen clients. No publisher, account, network service, or third-party dependency.
