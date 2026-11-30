@@ -50,3 +50,26 @@ These timings include GPU command overhead for a tiny fixture.
 The benchmark shades a flat silhouette. Normal and tangent deformation,
 clip playback, queue-safe palette ownership, production rendering, imported
 rigs, and a native rigged-player hook remain open.
+
+## Frame-owned deformation pass
+
+The package-level `SkinDeformationPass` adds positions, normals and tangents
+in the renderer's existing vertex and tangent layouts. It shares immutable
+rest data across up to three slots. Each slot has its own palette and output
+buffers. Budget all buffers before allocating them, and accept only fresh
+commands from the selected queue. A busy slot stays reserved through
+completion or failure. A caller that encodes successfully must submit the
+command and may consume the results later in that command. The API assumes
+serial CPU access.
+
+Apply the blended matrix to positions and its inverse transpose to normals.
+Transform and orthogonalize tangents and account for an orientation flip.
+A degenerate blend retains the rest basis, and a nonfinite transformed
+position retains the rest vertex. The shader uses a floating-point mode that
+preserves these checks. The physical Metal tests cover nonuniform scale
+against an analytic oracle, independent queued slots, reuse after completion,
+budget and queue rejection, singular blending, and position overflow.
+
+The pass is available to engine targets. The default street and native
+renderer do not yet consume it, and position-only benchmark timings do
+not measure this pass or a representative rig.

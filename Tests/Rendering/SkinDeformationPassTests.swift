@@ -1,0 +1,133 @@
+import AegisCore
+import AegisMetal
+import Metal
+import simd
+import XCTest
+
+final class SkinDeformationPassTests: XCTestCase {
+    private func fixture() throws -> SkinBinding {
+        let rest = try XCTUnwrap(Skeleton.Transform())
+        let skeleton = try XCTUnwrap(Skeleton(id: 1, joints: [
+            .init(id: 1, parentIndex: nil, restLocal: rest),
+            .init(id: 2, parentIndex: 0, restLocal: rest)
+        ], maximumJoints: 2))
+        let normal = simd_normalize(SIMD3<Float>(1, 0, 1))
+        let positions: [SIMD3<Float>] = [[0, 1, 0], [1, 0, 0], [1, 1, 0]]
+        let vertices = positions.map {
+            SceneMesh.Vertex(position: $0, normal: normal, uv: [0.25, 0.75], tangent: [0, 1, 0, -1])
+        }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 1, 1]))
+        let influences = try [Float(0), 0.5, 1].map {
+            try XCTUnwrap(SkinBinding.Influences(jointIndices: [0, 1, 0, 0], weights: [1 - $0, $0, 0, 0]))
+        }
+        return try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: mesh, influences: influences))
+    }
+
+    private func assertVector(_ actual: SIMD4<Float>, _ expected: SIMD4<Float>,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        for lane in 0..<4 { XCTAssertEqual(actual[lane], expected[lane], accuracy: 0.00001, file: file, line: line) }
+    }
+
+    func testOverlappedSlotsAndNonuniformPoseMatchIndependentFrames() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let skin = try fixture()
+        let bind = skin.skeleton.restPose
+        let quarter = Float.pi / 4
+        let scaled = try XCTUnwrap(Skeleton.Transform(rotationXYZW: [0, 0, sin(quarter), cos(quarter)],
+                                                       scale: [2, 1, 0.5]))
+        let posed = try XCTUnwrap(skin.skeleton.pose(localTransforms: [bind.locals[0], scaled]))
+        XCTAssertThrowsError(try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: Int.max, budgetBytes: Int.max)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .invalidBudget)
+        }
+        XCTAssertThrowsError(try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 2, budgetBytes: 903)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .invalidBudget)
+        }
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 2, budgetBytes: 904)
+        XCTAssertEqual(pass.logicalBufferBytes, 904)
+        let first = try XCTUnwrap(queue.makeCommandBuffer())
+        let second = try XCTUnwrap(queue.makeCommandBuffer())
+        let rest = try pass.encode(pose: bind, slot: 0, command: first)
+        XCTAssertThrowsError(try pass.encode(pose: posed, slot: 0, command: second)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .slotBusy)
+        }
+        let otherQueue = try XCTUnwrap(device.makeCommandQueue())
+        let wrong = try XCTUnwrap(otherQueue.makeCommandBuffer())
+        XCTAssertThrowsError(try pass.encode(pose: posed, slot: 1, command: wrong)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .wrongCommand)
+        }
+        let moved = try pass.encode(pose: posed, slot: 1, command: second)
+        XCTAssertFalse(rest.vertices === moved.vertices)
+        XCTAssertFalse(rest.tangents === moved.tangents)
+        first.commit()
+        second.commit()
+        second.waitUntilCompleted()
+        XCTAssertEqual(first.status, .completed)
+        XCTAssertEqual(second.status, .completed)
+
+        let restVertices = rest.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        let posedVertices = moved.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        let tangents = moved.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for index in skin.mesh.vertices.indices {
+            let source = skin.mesh.vertices[index]
+            let weight = skin.influences[index].weights.y
+            let a = 1 - weight
+            let depth = a + weight * 0.5
+            let det = a * a + 2 * weight * weight
+            let x = a * source.position.x - weight * source.position.y
+            let y = 2 * weight * source.position.x + a * source.position.y
+            // Independent inverse transpose of the analytic 2x2 XY block plus Z scale.
+            let n = simd_normalize(SIMD3<Float>(a / det, weight / det, 1 / depth))
+            let t = simd_normalize(SIMD3<Float>(-weight, a, 0))
+            assertVector(restVertices[index].point, SIMD4(source.position, 1))
+            assertVector(restVertices[index].normal, SIMD4(source.normal, 0))
+            assertVector(posedVertices[index].point, [x, y, 0, 1])
+            assertVector(posedVertices[index].normal, SIMD4(n, 0))
+            assertVector(posedVertices[index].texcoord, [source.uv.x, source.uv.y, 0, 0])
+            assertVector(tangents[index], SIMD4(t, -1))
+        }
+        let retry = try XCTUnwrap(queue.makeCommandBuffer())
+        let reused = try pass.encode(pose: posed, slot: 0, command: retry)
+        XCTAssertTrue(reused.vertices === rest.vertices)
+        retry.commit()
+        retry.waitUntilCompleted()
+        XCTAssertEqual(retry.status, .completed)
+    }
+
+    func testSingularBlendKeepsFiniteRestBasis() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let skin = try fixture()
+        let reverse = try XCTUnwrap(Skeleton.Transform(rotationXYZW: [0, 0, 1, 0]))
+        let pose = try XCTUnwrap(skin.skeleton.pose(localTransforms: [skin.skeleton.restPose.locals[0], reverse]))
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 4096)
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let frame = try pass.encode(pose: pose, slot: 0, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let vertices = frame.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        let tangents = frame.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        assertVector(vertices[1].point, [0, 0, 0, 1])
+        assertVector(vertices[1].normal, SIMD4(skin.mesh.vertices[1].normal, 0))
+        assertVector(tangents[1], [0, 1, 0, -1])
+    }
+
+    func testOverflowKeepsFiniteRestVertex() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let skin = try fixture()
+        let huge = Float.greatestFiniteMagnitude * 0.75
+        let large = try XCTUnwrap(Skeleton.Transform(translation: [huge, 0, 0], scale: [huge, 1, 1]))
+        let pose = try XCTUnwrap(skin.skeleton.pose(localTransforms: [skin.skeleton.restPose.locals[0], large]))
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 4096)
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let frame = try pass.encode(pose: pose, slot: 0, command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let vertices = frame.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        assertVector(vertices[2].point, SIMD4(skin.mesh.vertices[2].position, 1))
+        assertVector(vertices[2].normal, SIMD4(skin.mesh.vertices[2].normal, 0))
+    }
+}

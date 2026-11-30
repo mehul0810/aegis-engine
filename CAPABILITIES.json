@@ -298,11 +298,13 @@
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, then evaluates rest and animated poses into skinning palettes.",
-      "limitations": "A bounded Metal compute reference deforms positions and renders an offscreen silhouette. Animation clips, normal/tangent deformation, and a native rigged-player hook remain open.",
+      "limitations": "Metal has a bounded package-level deformation pass with frame-owned positions, normals and tangents. Animation clips, use by the street renderer, and a native rigged-player hook remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
         "Benchmarks/GPU/SkinningReference.swift",
+        "Sources/Render/SkinDeformationPass.swift",
+        "Tests/Rendering/SkinDeformationPassTests.swift",
         "Tests/Unit/SkeletonTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
@@ -741,7 +743,7 @@
         "gameplay_sdk_and_audio",
         "entity_component_system"
       ],
-      "nextGate": "Move the verified position oracle into a bounded runtime render path. Add normal/tangent deformation and frame-owned palettes before wiring and checking a native rigged-player hook.",
+      "nextGate": "Use the checked deformation pass in one opt-in street render submission. Verify a lit asset, unchanged static output and multi-frame lifetime before wiring a native rigged-player hook.",
       "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
       "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
       "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",

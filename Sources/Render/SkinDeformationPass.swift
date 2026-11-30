@@ -1,0 +1,122 @@
+import AegisCore
+import Foundation
+import Metal
+import simd
+
+/// Serial CPU access to one queue's skinned mesh buffers. Slot outputs may be read
+/// by subsequent encoders on the returned command buffer.
+package final class SkinDeformationPass {
+    package struct Vertex {
+        package let point: SIMD4<Float>
+        package let normal: SIMD4<Float>
+        package let texcoord: SIMD4<Float>
+    }
+
+    package struct Output {
+        package let vertices: any MTLBuffer
+        package let tangents: any MTLBuffer
+    }
+
+    package enum Rejection: Error, Equatable {
+        case invalidBudget, invalidSlot, slotBusy, wrongCommand, invalidPose
+    }
+
+    private struct Slot {
+        let palette: any MTLBuffer
+        let output: Output
+        var command: (any MTLCommandBuffer)?
+    }
+
+    // Matches the native submission ring. Each slot owns a palette and both output buffers.
+    private static let maximumFramesInFlight = 3
+    private let skin: SkinBinding
+    private let queue: any MTLCommandQueue
+    private let pipeline: any MTLComputePipelineState
+    private let positions: any MTLBuffer
+    private let tangents: any MTLBuffer
+    private let joints: any MTLBuffer
+    private let weights: any MTLBuffer
+    private var slots: [Slot]
+    package let logicalBufferBytes: Int
+
+    package init(skin: SkinBinding, queue: any MTLCommandQueue, framesInFlight: Int, budgetBytes: Int) throws {
+        let vertexCount = skin.mesh.vertices.count
+        let vertexBytes = vertexCount * MemoryLayout<Vertex>.stride
+        let tangentBytes = vertexCount * MemoryLayout<SIMD4<Float>>.stride
+        let jointBytes = vertexCount * MemoryLayout<SIMD4<UInt16>>.stride
+        let weightBytes = vertexCount * MemoryLayout<SIMD4<Float>>.stride
+        // SkinBinding already bounds the vertex and joint counts before these products.
+        let paletteBytes = skin.skeleton.joints.count * MemoryLayout<simd_float4x4>.stride
+        let immutableBytes = vertexBytes + tangentBytes + jointBytes + weightBytes
+        let slotBytes = vertexBytes + tangentBytes + paletteBytes
+        let device = queue.device
+        guard (1...Self.maximumFramesInFlight).contains(framesInFlight), budgetBytes >= immutableBytes,
+              framesInFlight <= (budgetBytes - immutableBytes) / slotBytes,
+              [vertexBytes, tangentBytes, jointBytes, weightBytes, paletteBytes].allSatisfy({ $0 <= device.maxBufferLength })
+        else { throw Rejection.invalidBudget }
+        logicalBufferBytes = immutableBytes + framesInFlight * slotBytes
+
+        guard let shader = Bundle.module.url(forResource: "SkinDeformation", withExtension: "metal",
+                                              subdirectory: "Geometry") else { throw RenderError.resources }
+        let options = MTLCompileOptions()
+        // The shader explicitly detects overflow in the blended position and basis.
+        if #available(macOS 15, *) { options.mathMode = .safe }
+        else { options.fastMathEnabled = false }
+        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
+        guard let function = library.makeFunction(name: "deform_skin") else { throw RenderError.resources }
+        pipeline = try device.makeComputePipelineState(function: function)
+
+        func upload<T>(_ values: [T]) throws -> any MTLBuffer {
+            try values.withUnsafeBytes { bytes in
+                guard let address = bytes.baseAddress,
+                      let buffer = device.makeBuffer(bytes: address, length: bytes.count, options: .storageModeShared)
+                else { throw RenderError.resources }
+                return buffer
+            }
+        }
+
+        positions = try upload(skin.mesh.vertices.map {
+            Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0), texcoord: SIMD4($0.uv.x, $0.uv.y, 0, 0))
+        })
+        tangents = try upload(skin.mesh.vertices.map { $0.tangent ?? .zero })
+        joints = try upload(skin.influences.map(\.jointIndices))
+        weights = try upload(skin.influences.map(\.weights))
+        slots = try (0..<framesInFlight).map { _ in
+            guard let palette = device.makeBuffer(length: paletteBytes, options: .storageModeShared),
+                  let vertices = device.makeBuffer(length: vertexBytes, options: .storageModeShared),
+                  let tangents = device.makeBuffer(length: tangentBytes, options: .storageModeShared)
+            else { throw RenderError.resources }
+            return Slot(palette: palette, output: Output(vertices: vertices, tangents: tangents))
+        }
+        self.skin = skin
+        self.queue = queue
+    }
+
+    /// After a successful encode the caller must submit the command. A slot becomes
+    /// available again when Metal reports completion or failure.
+    package func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer) throws -> Output {
+        guard command.commandQueue === queue, command.status == .notEnqueued else { throw Rejection.wrongCommand }
+        guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }
+        if let previous = slots[slot].command, previous.status != .completed, previous.status != .error {
+            throw Rejection.slotBusy
+        }
+        guard let palette = skin.palette(for: pose) else { throw Rejection.invalidPose }
+        guard let encoder = command.makeComputeCommandEncoder() else { throw RenderError.resources }
+        let buffers = slots[slot]
+        palette.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { buffers.palette.contents().copyMemory(from: base, byteCount: bytes.count) }
+        }
+        encoder.setComputePipelineState(pipeline)
+        for (index, buffer) in [positions, tangents, joints, weights, buffers.palette,
+                                buffers.output.vertices, buffers.output.tangents].enumerated() {
+            encoder.setBuffer(buffer, offset: 0, index: index)
+        }
+        let count = skin.mesh.vertices.count
+        encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(count, pipeline.threadExecutionWidth),
+                                                               height: 1, depth: 1))
+        encoder.endEncoding()
+        slots[slot].command = command
+        return buffers.output
+    }
+}
