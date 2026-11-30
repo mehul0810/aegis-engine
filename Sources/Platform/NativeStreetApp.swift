@@ -67,6 +67,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
     private let explicitSession: NativeStreetSceneSession?
+    private let meshStream: NativeStreetMeshStream?
     private var lastFrame = CACurrentMediaTime()
     private let passEncoder: NativeStreetPassEncoder
     private let submissions = NativeFrameSubmissions()
@@ -83,6 +84,12 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         self.title = title
         self.presentation = presentation
         explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
+        if let explicitScene, let streaming = explicitScene.meshStreaming {
+            meshStream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: explicitScene.meshTable,
+                                                    streaming: streaming)
+        } else {
+            meshStream = nil
+        }
         simulation = explicitScene == nil ? StreetSimulation(layout: layout) : nil
     }
 
@@ -97,7 +104,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         if let explicitSession {
             let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
                                                 vertical: input.throttle, action: input.interact, reset: restart)
-            if explicitSession.advance(sample) == .rejectedResource { probe?.record(.invalidSceneUpdate) }
+            let result = meshStream?.advance(explicitSession, input: sample) ?? explicitSession.advance(sample)
+            if result == .rejectedResource { probe?.record(.invalidSceneUpdate) }
             if let pose = explicitSession.pose { return .skinned(explicitSession.snapshot, pose) }
             return .explicit(explicitSession.snapshot)
         }
@@ -135,7 +143,10 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         let drawableSize = view.drawableSize
         guard drawableSize.width.isFinite, drawableSize.height.isFinite,
               drawableSize.width > 0, drawableSize.height > 0 else { probe?.record(.invalidSize); return }
-        guard let ticket = submissions.reserve() else { probe?.record(.noSlot); return }
+        guard meshStream?.canSubmit() ?? true, let ticket = submissions.reserve() else {
+            probe?.record(.noSlot)
+            return
+        }
         var submitted = false
         defer { if !submitted { submissions.abandon(ticket) } }
         guard let pass = view.currentRenderPassDescriptor else {
@@ -168,6 +179,13 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             // A skinned command already owns deformation buffers. Retire them without presenting
             // even if an application callback closed this driver.
             if input.usesSkin { command.commit() }
+            return
+        }
+        do {
+            try meshStream?.trackSubmission(command)
+        } catch {
+            submissions.complete(ticket)
+            probe?.record(.encodingFailed)
             return
         }
         submitted = true
@@ -263,12 +281,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Shared by the real native launch and offscreen host integration checks.
     func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
-        try StreetRenderer(device: device, color: colorPath.sceneFormat, layout: layout, decoration: decoration,
+        let meshTable = explicitScene.map { scene in
+            scene.meshStreaming == nil ? scene.meshTable : scene.meshTable.enablingOffscreenReplacement()
+        }
+        return try StreetRenderer(device: device, color: colorPath.sceneFormat, layout: layout, decoration: decoration,
                            pointLight: pointLight, cameraOccluders: cameraOccluders,
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                            environment: environment, diffuseProbe: diffuseProbe,
-                           staticFrustumCulling: staticFrustumCulling, meshTable: explicitScene?.meshTable, skin: explicitScene?.skin)
+                           staticFrustumCulling: staticFrustumCulling, meshTable: meshTable, skin: explicitScene?.skin)
     }
 
     /// The native window and headless tests use the same startup and resource ownership.

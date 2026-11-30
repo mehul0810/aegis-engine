@@ -24,6 +24,22 @@ public struct NativeStreetSceneInput: Equatable, Sendable {
 public struct NativeStreetScene: Sendable {
     public typealias Update = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> BoxSceneSnapshot?
 
+    package struct MeshStreaming: Sendable {
+        package enum Change: Sendable {
+            case add(SceneMeshResourceTable.Entry)
+            case evict(SceneMeshResourceTable.Handle)
+        }
+
+        let budgetBytes: Int
+        let nextChange: @MainActor @Sendable (Set<SceneMeshResourceTable.Handle>, BoxSceneSnapshot) -> Change?
+
+        package init(budgetBytes: Int,
+                     nextChange: @escaping @MainActor @Sendable (Set<SceneMeshResourceTable.Handle>, BoxSceneSnapshot) -> Change?) {
+            self.budgetBytes = budgetBytes
+            self.nextChange = nextChange
+        }
+    }
+
     public struct SkinnedFrame: Sendable {
         public let snapshot: BoxSceneSnapshot
         public let pose: Skeleton.Pose
@@ -39,6 +55,7 @@ public struct NativeStreetScene: Sendable {
     public let meshTable: SceneMeshResourceTable
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
+    package private(set) var meshStreaming: MeshStreaming?
     let skin: StreetMeshSkin?
     fileprivate let initialPose: Skeleton.Pose?
     fileprivate let skinnedUpdate: SkinnedUpdate?
@@ -54,6 +71,13 @@ public struct NativeStreetScene: Sendable {
         initialPose = nil
         skinnedUpdate = nil
         self.handles = handles
+    }
+
+    package init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot, meshStreaming: MeshStreaming,
+                  update: Update? = nil) {
+        guard meshTable.estimatedLogicalBytes <= meshStreaming.budgetBytes else { return nil }
+        self.init(meshTable: meshTable, snapshot: snapshot, update: update)
+        self.meshStreaming = meshStreaming
     }
 
     /// The native host reserves three slots. Configure the skin for that same
@@ -91,7 +115,7 @@ public struct NativeStreetScene: Sendable {
         Self.valid(snapshot, handles: handles)
     }
 
-    private static func valid(_ snapshot: BoxSceneSnapshot, handles: Set<SceneMeshResourceTable.Handle>) -> Bool {
+    fileprivate static func valid(_ snapshot: BoxSceneSnapshot, handles: Set<SceneMeshResourceTable.Handle>) -> Bool {
         snapshot.meshPlacements?.allSatisfy { placement in
             placement.resource.map { handles.contains($0) } ?? false
         } ?? true
@@ -119,6 +143,11 @@ public final class NativeStreetSceneSession {
 
     @discardableResult
     public func advance(_ input: NativeStreetSceneInput) -> AdvanceResult {
+        advance(input, installedMeshes: nil)
+    }
+
+    func advance(_ input: NativeStreetSceneInput,
+                 installedMeshes: Set<SceneMeshResourceTable.Handle>?) -> AdvanceResult {
         guard !updating else { return .alreadyUpdating }
         updating = true
         defer { updating = false }
@@ -130,7 +159,8 @@ public final class NativeStreetSceneSession {
             return .updated
         }
         guard let update = scene.update, let candidate = update(snapshot, input) else { return .unchanged }
-        guard scene.supports(candidate) else { return .rejectedResource }
+        let supported = installedMeshes.map { NativeStreetScene.valid(candidate, handles: $0) } ?? scene.supports(candidate)
+        guard supported else { return .rejectedResource }
         snapshot = candidate
         return .updated
     }

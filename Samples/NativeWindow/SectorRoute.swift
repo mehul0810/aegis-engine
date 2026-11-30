@@ -2,6 +2,7 @@ import AegisCore
 import AegisMetal
 import AegisPlatform
 import Foundation
+import Metal
 
 /// A synthetic one-lane route. Collision and objective rules belong to this sample.
 @MainActor
@@ -24,6 +25,10 @@ final class SectorRoute {
     private var lastReadyRevision: Int?
     private var asyncRequestedSector: Int?
     private var resetPending = false
+    private let streamedCatalog: [SceneMeshResourceTable.Handle: SceneMeshResourceTable.Entry]
+    private var installedMeshes: Set<SceneMeshResourceTable.Handle>?
+    private var installedRevision = 0
+    private var lastInstalledRevision = 0
 
     private struct Checkpoint: Encodable {
         let distanceMeters: Double
@@ -32,7 +37,7 @@ final class SectorRoute {
         let complete: Bool
     }
 
-    init(asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
+    init(streamedGeometry: Bool = false, asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
         let normal: SIMD3<Float> = [0, 1, 0]
         let positions: [SIMD3<Float>] = [[0, 0, -3], [0, 0, 3], [8, 0, 3], [8, 0, -3]]
         let vertices = positions.map { SceneMesh.Vertex(position: $0, normal: normal) }
@@ -45,6 +50,20 @@ final class SectorRoute {
                                   maximumResidentBytes: 3 * Self.handleBytes)
         else { throw RenderError.resources }
         self.table = table
+        if streamedGeometry {
+            let colors: [SIMD3<Float>] = [[0.22, 0.16, 0.09], [0.10, 0.17, 0.31]]
+            var catalog = Dictionary(uniqueKeysWithValues: table.entries.map { ($0.handle, $0) })
+            for (index, color) in colors.enumerated() {
+                let handle = Self.streamedHandle(for: index + 1)
+                guard let floor = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                                            linearColor: color, metallicRoughness: factors) else { throw RenderError.resources }
+                catalog[handle] = .init(handle: handle, mesh: floor)
+            }
+            streamedCatalog = catalog
+            installedMeshes = [Self.tile]
+        } else {
+            streamedCatalog = [:]
+        }
         self.origin = origin
         self.window = window
         if let asyncLoad {
@@ -57,9 +76,15 @@ final class SectorRoute {
         }
     }
 
-    static func asyncRoute() throws -> SectorRoute {
+    private nonisolated static func streamedHandle(for sector: Int) -> SceneMeshResourceTable.Handle {
+        .init(rawValue: UInt16(sector + 1))
+    }
+
+    static func asyncRoute(streamedGeometry: Bool = false) throws -> SectorRoute {
         let tile = Self.tile
-        let route = try SectorRoute { _ in tile }
+        let route = try SectorRoute(streamedGeometry: streamedGeometry) { request in
+            streamedGeometry ? Self.streamedHandle(for: request.id) : tile
+        }
         guard let initial = try route.requests(around: route.sector).first else { throw RenderError.resources }
         route.asyncLoads?.showInitial(initial, handle: tile)
         return route
@@ -98,7 +123,7 @@ final class SectorRoute {
 
         if asyncLoads == nil { try window.reconcile(requests) { _ in Self.tile } }
         let placements = try requests.compactMap { request -> BoxSceneSnapshot.MeshPlacement? in
-            let handle = asyncLoads == nil ? window.payload(for: request.id) : asyncLoads?.ready[request.id]
+            let handle = asyncLoads == nil ? window.payload(for: request.id) : visibleMesh(for: request.id)
             guard let handle else { return nil }
             guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8),
                   let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local, resource: handle)
@@ -118,13 +143,44 @@ final class SectorRoute {
         return view
     }
 
+    private func visibleMesh(for sector: Int) -> SceneMeshResourceTable.Handle? {
+        guard let handle = asyncLoads?.ready[sector], installedMeshes?.contains(handle) ?? true else { return nil }
+        return handle
+    }
+
+    private func nextMeshChange(installed: Set<SceneMeshResourceTable.Handle>, snapshot: BoxSceneSnapshot)
+        -> NativeStreetScene.MeshStreaming.Change? {
+        if installedMeshes != installed {
+            installedMeshes = installed
+            installedRevision &+= 1
+        }
+        let desired = Set(asyncLoads?.ready.values.map { $0 } ?? [])
+        let referenced = Set(snapshot.meshPlacements?.compactMap(\.resource) ?? [])
+        let obsolete = installed.subtracting(desired).subtracting(referenced)
+        if let handle = obsolete.min(by: { $0.rawValue < $1.rawValue }) { return .evict(handle) }
+        if let handle = desired.subtracting(installed).min(by: { $0.rawValue < $1.rawValue }),
+           let entry = streamedCatalog[handle] { return .add(entry) }
+        return nil
+    }
+
     func scene() throws -> NativeStreetScene {
         if let asyncLoads, asyncLoads.ready[sector] == nil { throw RenderError.resources }
         let initial = try snapshot(distance: distance, complete: complete)
         lastReadyRevision = asyncLoads?.revision
-        guard let scene = NativeStreetScene(meshTable: table, snapshot: initial, update: { [self] _, input in
-            advance(input)
-        }) else { throw RenderError.resources }
+        lastInstalledRevision = installedRevision
+        let update: NativeStreetScene.Update = { [self] _, input in advance(input) }
+        let scene: NativeStreetScene?
+        if streamedCatalog.isEmpty {
+            scene = NativeStreetScene(meshTable: table, snapshot: initial, update: update)
+        } else {
+            let charges = streamedCatalog.values.map { SceneMeshResourceTable.logicalBytes(for: $0.mesh) }
+            let budget = charges.reduce(0, +) + (charges.max() ?? 0)
+            let streaming = NativeStreetScene.MeshStreaming(budgetBytes: budget) { [self] installed, snapshot in
+                nextMeshChange(installed: installed, snapshot: snapshot)
+            }
+            scene = NativeStreetScene(meshTable: table, snapshot: initial, meshStreaming: streaming, update: update)
+        }
+        guard let scene else { throw RenderError.resources }
         return scene
     }
 
@@ -142,13 +198,13 @@ final class SectorRoute {
             }
         }
         if resetPending {
-            guard asyncLoads == nil || asyncLoads?.ready[0] != nil else { return nil }
+            guard asyncLoads == nil || visibleMesh(for: 0) != nil else { return nil }
             nextDistance = 1
             nextComplete = false
         } else {
             nextDistance = min(Self.collisionLimit, max(0.5, distance + Double(input.horizontal) * input.elapsedSeconds * 6))
             let nextSector = Int(nextDistance / Self.sectorWidth)
-            if let asyncLoads, nextSector != sector, asyncLoads.ready[nextSector] == nil {
+            if asyncLoads != nil, nextSector != sector, visibleMesh(for: nextSector) == nil {
                 // Hold on the resident side of the seam, in either direction.
                 if nextSector > sector {
                     nextDistance = max(distance, Double(nextSector) * Self.sectorWidth - 0.01)
@@ -159,7 +215,8 @@ final class SectorRoute {
             if input.action, abs(nextDistance - 18) <= 1 { nextComplete = true }
         }
         let readyRevision = asyncLoads?.revision
-        guard nextDistance != distance || nextComplete != complete || readyRevision != lastReadyRevision else {
+        guard nextDistance != distance || nextComplete != complete || readyRevision != lastReadyRevision
+                || installedRevision != lastInstalledRevision else {
             resetPending = false
             return nil
         }
@@ -168,7 +225,69 @@ final class SectorRoute {
         complete = nextComplete
         resetPending = false
         lastReadyRevision = readyRevision
+        lastInstalledRevision = installedRevision
         return candidate
+    }
+
+    static func verifyStreamed() async throws -> Data {
+        let route = try asyncRoute(streamedGeometry: true)
+        let scene = try route.scene()
+        guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
+              let device = MTLCreateSystemDefaultDevice(),
+              let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                            budgetBytes: 1024 * 1024) else { throw RenderError.resources }
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
+                                          meshTable: scene.meshTable.enablingOffscreenReplacement())
+        let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: scene.meshTable,
+                                                streaming: streaming)
+        let session = NativeStreetSceneSession(scene: scene)
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let idle = NativeStreetSceneInput(elapsedSeconds: 0)
+        let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
+
+        func settle(around sector: Int) async throws {
+            await loads.drain(try route.requests(around: sector))
+            for _ in 0..<3 { _ = stream.advance(session, input: idle) }
+        }
+
+        func capture() throws -> Data {
+            guard let command = renderer.queue.makeCommandBuffer(),
+                  renderer.encode(snapshot: session.snapshot, aspect: 1, pass: targets.makeScenePass(),
+                                  command: command) else { throw RenderError.resources }
+            try targets.encodeReadback(command)
+            try stream.trackSubmission(command)
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else { throw RenderError.resources }
+            return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        }
+
+        try await settle(around: 0)
+        let before = try capture()
+        guard stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)] else {
+            throw RenderError.badCommand("The streamed route did not install its first neighbor")
+        }
+        for _ in 0..<80 { _ = stream.advance(session, input: right) }
+        try await settle(around: 1)
+        for _ in 0..<90 { _ = stream.advance(session, input: right) }
+        try await settle(around: 2)
+        _ = stream.advance(session, input: .init(elapsedSeconds: 0, action: true))
+        let goal = route.checkpoint
+        guard goal.sector == 2, goal.complete,
+              stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
+            throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
+        }
+        let atGoal = try capture()
+        _ = stream.advance(session, input: .init(elapsedSeconds: 0, reset: true))
+        try await settle(around: 0)
+        guard route.checkpoint.sector == 0, !route.complete,
+              stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
+              try capture() == before, atGoal != before, Set(before).count > 12 else {
+            throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode([goal, route.checkpoint])
     }
 
     static func verifyAsync() async throws -> Data {

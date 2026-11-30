@@ -1,7 +1,7 @@
 import AegisCore
 import Metal
 
-/// Offscreen reference for replacing registered mesh resources. Call from one executor.
+/// Bounded lifetime tracking for mutable registered meshes. Call from one executor.
 /// At most one submitted command from each of two renderer generations can be live.
 /// The byte budget covers logical registered mesh resources, separately from render targets.
 package final class StreetMeshReplacementSession {
@@ -20,17 +20,44 @@ package final class StreetMeshReplacementSession {
     private var activeCommand: (any MTLCommandBuffer)?
     private var retired: (command: any MTLCommandBuffer, bytes: Int)?
 
-    package init(device: any MTLDevice, layout: StreetLayout, table: SceneMeshResourceTable,
+    package convenience init(device: any MTLDevice, layout: StreetLayout, table: SceneMeshResourceTable,
+                             budgetBytes: Int) throws {
+        guard table.estimatedLogicalBytes <= budgetBytes else { throw Rejection.meshBudgetExceeded }
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                          layout: layout, meshTable: table.enablingOffscreenReplacement())
+        try self.init(renderer: renderer, layout: layout, table: table, budgetBytes: budgetBytes)
+    }
+
+    /// Adopt a renderer constructed with the same table and mutable registration enabled.
+    package init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
                  budgetBytes: Int) throws {
         guard table.estimatedLogicalBytes <= budgetBytes else { throw Rejection.meshBudgetExceeded }
-        self.device = device
+        self.renderer = renderer
+        device = renderer.device
         self.layout = layout
         self.budgetBytes = budgetBytes
         activeBytes = table.estimatedLogicalBytes
         tableBudgetBytes = table.logicalByteBudget
         meshCharges = Self.charges(for: table)
-        renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
-                                      layout: layout, meshTable: table.enablingOffscreenReplacement())
+    }
+
+    package var installedHandles: Set<SceneMeshResourceTable.Handle> { Set(meshCharges.keys) }
+
+    package func canSubmit() -> Bool {
+        collectFinishedCommands()
+        return activeCommand == nil
+    }
+
+    /// Claim a retaining, encoded command immediately before its owner commits it.
+    package func trackSubmission(_ command: any MTLCommandBuffer) throws {
+        try validateCommand(command)
+        activeCommand = command
+    }
+
+    private func validateCommand(_ command: any MTLCommandBuffer) throws {
+        guard canSubmit() else { throw Rejection.activeGenerationBusy }
+        guard command.commandQueue === renderer.queue, command.status == .notEnqueued,
+              command.retainedReferences else { throw Rejection.invalidCommand }
     }
 
     package func logicalBytesInUse() -> Int {
@@ -116,10 +143,7 @@ package final class StreetMeshReplacementSession {
     /// exclusive to this frame until completion.
     package func submit(_ scene: BoxSceneSnapshot, to targets: StreetOffscreenBindings,
                         command: any MTLCommandBuffer) throws {
-        collectFinishedCommands()
-        guard activeCommand == nil else { throw Rejection.activeGenerationBusy }
-        guard command.commandQueue === renderer.queue, command.status == .notEnqueued,
-              command.retainedReferences else { throw Rejection.invalidCommand }
+        try validateCommand(command)
         guard targets.output.device === device, targets.radiance == nil,
               renderer.encode(snapshot: scene, aspect: Float(targets.output.width) / Float(targets.output.height),
                               pass: targets.makeScenePass(), command: command) else {

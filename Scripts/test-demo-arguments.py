@@ -73,7 +73,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
                  ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
-                 ["--async-sector-route", "--mesh-gallery"], ["--unexpected"]]
+                 ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
+                 ["--streamed-sector-route", "--mesh-gallery"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

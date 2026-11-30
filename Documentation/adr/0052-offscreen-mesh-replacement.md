@@ -41,5 +41,6 @@ the handle from future encodes. Existing retaining commands can still finish,
 and the old charge remains reserved until completion. Adding, evicting and
 replacing are synchronous on the session's owner.
 
-The offscreen benchmark is package-scoped. Native scheduling and physical
-residency still need validation.
+The package-scoped lifetime code also has an opt-in native consumer.
+See [the native streamed sector reference](0055-native-streamed-sector-meshes.md).
+Representative native scheduling and physical residency still need validation.
