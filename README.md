@@ -115,4 +115,5 @@ Run `swift run -c release aegis-demo --sector-route` for the opt-in native lane.
 arrows to move, E at the amber beacon, and R to reset. `--sector-route-check` runs the same
 game update headlessly and prints the boundary, collision, objective, and reset checkpoints.
 
-Run `swift run -c release aegis-benchmark --skinning-reference` on Metal for the checked synthetic rig and CPU silhouette comparison. See [the skinning reference](Documentation/adr/0048-skeleton-and-skin-binding.md).
+Run `swift run -c release aegis-benchmark --skinning-reference` on Metal for the checked synthetic rig and CPU silhouette comparison. Direct renderer consumers can opt into
+`StreetMeshSkin` and `encodeSkinned` for one registered mesh and an explicit pose. See [the skinning reference](Documentation/adr/0048-skeleton-and-skin-binding.md).

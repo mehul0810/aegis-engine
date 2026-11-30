@@ -298,13 +298,15 @@
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, then evaluates rest and animated poses into skinning palettes.",
-      "limitations": "Metal has a bounded package-level deformation pass with frame-owned positions, normals and tangents. Animation clips, use by the street renderer, and a native rigged-player hook remain open.",
+      "limitations": "The opt-in street renderer draws one skinned mesh using frame-owned positions, normals and tangents. Animation clips, game asset import and a native rigged-player hook remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
         "Benchmarks/GPU/SkinningReference.swift",
         "Sources/Render/SkinDeformationPass.swift",
         "Tests/Rendering/SkinDeformationPassTests.swift",
+        "Sources/Render/StreetMeshSkin.swift",
+        "Tests/Rendering/StreetSkinnedMeshTests.swift",
         "Tests/Unit/SkeletonTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
@@ -564,7 +566,7 @@
       "maturityLevel": 0,
       "maturity": "planned",
       "summary": "The current street lab can represent a placeholder player and has camera continuity utilities.",
-      "limitations": "Core can validate a rig and calculate a palette. Asset import, playback, GPU skinning, facial animation, and a game-facing player hook remain open.",
+      "limitations": "Core validates the rig, and the opt-in explicit renderer draws it using Metal skinning. Asset import, playback, facial animation, native game controls, and production validation remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
@@ -743,7 +745,7 @@
         "gameplay_sdk_and_audio",
         "entity_component_system"
       ],
-      "nextGate": "Use the checked deformation pass in one opt-in street render submission. Verify a lit asset, unchanged static output and multi-frame lifetime before wiring a native rigged-player hook.",
+      "nextGate": "Wire the checked lit skin submission into one native game session and verify animated movement, reset, slot lifetime, and visible presentation using an original rig.",
       "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
       "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
       "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",

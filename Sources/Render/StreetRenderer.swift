@@ -14,11 +14,7 @@ public enum RenderError: Error, LocalizedError {
     }
 }
 
-private struct Vertex {
-    let point: SIMD4<Float>
-    let normal: SIMD4<Float>
-    let texcoord: SIMD4<Float>
-}
+private typealias Vertex = SkinDeformationPass.Vertex
 
 // The opaque legacy path ignores color alpha. It carries a bounded surface tag
 // for the opt-in instanced material pipeline without growing each instance.
@@ -114,6 +110,7 @@ public final class StreetRenderer {
     private let decoration: Decoration?
     private let meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private let meshResourceOrder: [SceneMeshResourceTable.Handle]
+    private let skinnedMesh: (handle: SceneMeshResourceTable.Handle, pass: SkinDeformationPass)?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
@@ -153,7 +150,10 @@ public final class StreetRenderer {
                 staticFrustumCulling: Bool = false,
                 enableMotionDiagnostics: Bool = false,
                 normalDistributionFiltering: Bool = false,
-                meshTable: SceneMeshResourceTable? = nil) throws {
+                meshTable: SceneMeshResourceTable? = nil, skin: StreetMeshSkin? = nil) throws {
+        if let skin, meshTable?.entries.first(where: { $0.handle == skin.handle })?.mesh != skin.binding.mesh {
+            throw RenderError.badCommand("Skin binding does not match the registered mesh")
+        }
         let normalDistribution: NormalDistributionMap?
         if normalDistributionFiltering {
             guard directionalShadow == nil, environment == nil, meshData?.materials.count == 1,
@@ -199,6 +199,11 @@ public final class StreetRenderer {
         }
         self.diffuseProbe = diffuseProbe
         queue = q
+        skinnedMesh = try skin.map {
+            let pass = try SkinDeformationPass(skin: $0.binding, queue: q, framesInFlight: $0.framesInFlight,
+                                               budgetBytes: $0.budgetBytes)
+            return ($0.handle, pass)
+        }
         guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry")
         else { throw RenderError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
@@ -464,6 +469,24 @@ public final class StreetRenderer {
                    motionDiagnostic: nil, referenceRasterShift: nil)
     }
 
+    /// Encodes deformation followed by the explicit scene. Commit the supplied command
+    /// after this method returns. Present a drawable only for `.sceneEncoded`.
+    /// A throw means no deformation slot was acquired by this call.
+    public func encodeSkinned(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int, aspect: Float,
+                              pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer) throws -> StreetSkinSubmissionResult {
+        guard let skinnedMesh, aspect.isFinite, aspect > 0, activeMotionDiagnostic == nil,
+              let placements = snapshot.meshPlacements,
+              placements.contains(where: { $0.resource == skinnedMesh.handle }),
+              placements.allSatisfy({ placement in
+                  if let handle = placement.resource { return meshResources[handle] != nil }
+                  return decoration != nil
+              }) else { throw RenderError.badCommand("Invalid explicit skin submission") }
+        let output = try skinnedMesh.pass.encode(pose: pose, slot: slot, command: command)
+        let encoded = encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
+                                 motionDiagnostic: nil, referenceRasterShift: nil, skinOutput: output)
+        return encoded ? .sceneEncoded : .deformationOnly
+    }
+
     /// Opt-in callers must supply elapsed seconds since the last successful submission.
     /// A successful encode advances the session; callers must submit that command buffer.
     /// With directional shadows enabled, `command` must come from this renderer's queue.
@@ -493,7 +516,8 @@ public final class StreetRenderer {
 
     private func encodeImpl(input: FrameInput, aspect: Float, pass: MTLRenderPassDescriptor,
                             command: any MTLCommandBuffer, elapsed: Float?,
-                            motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?) -> Bool {
+                            motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?,
+                            skinOutput: SkinDeformationPass.Output? = nil) -> Bool {
         cameraDiagnostic = nil
         guard aspect.isFinite && aspect > 0 else {
             cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
@@ -570,14 +594,17 @@ public final class StreetRenderer {
                              heading: placement.headingRadians))
             }
         }
-        func forEachMesh(_ draw: (Decoration, [Instance]?) -> Void) {
+        func forEachMesh(_ draw: (Decoration, [Instance]?, SkinDeformationPass.Output?) -> Void) {
             if meshPlacements == nil {
-                if let decoration { draw(decoration, nil) }
+                if let decoration { draw(decoration, nil, nil) }
                 return
             }
-            if let decoration, let instances = batches[nil] { draw(decoration, instances) }
+            if let decoration, let instances = batches[nil] { draw(decoration, instances, nil) }
             for handle in meshResourceOrder {
-                if let instances = batches[handle], let asset = meshResources[handle] { draw(asset, instances) }
+                if let instances = batches[handle], let asset = meshResources[handle] {
+                    let deformation = skinOutput.flatMap { handle == skinnedMesh?.handle ? $0 : nil }
+                    draw(asset, instances, deformation)
+                }
             }
         }
         func bindMeshInstances(_ encoder: any MTLRenderCommandEncoder, tint: SIMD3<Float>,
@@ -630,10 +657,10 @@ public final class StreetRenderer {
                 }
                 depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
             }
-            forEachMesh { decoration, instances in
+            forEachMesh { decoration, instances, deformation in
                 var instances = instances
                 let meshCount = instances?.count ?? 1
-                depthView.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
+                depthView.setVertexBuffer(deformation?.vertices ?? decoration.vertices, offset: 0, index: 0)
                 bindMeshInstances(depthView, tint: decoration.firstTint, instances: &instances)
                 depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
                                                 indexBuffer: decoration.indices, indexBufferOffset: 0, instanceCount: meshCount)
@@ -723,11 +750,11 @@ public final class StreetRenderer {
             }
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
-        forEachMesh { decoration, instances in
+        forEachMesh { decoration, instances, deformation in
             var instances = instances
             let meshCount = instances?.count ?? 1
-            view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
-            if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }
+            view.setVertexBuffer(deformation?.vertices ?? decoration.vertices, offset: 0, index: 0)
+            if let tangents = decoration.tangents { view.setVertexBuffer(deformation?.tangents ?? tangents, offset: 0, index: 3) }
             for draw in decoration.draws {
                 let material = decoration.materials[draw.material]!
                 view.setRenderPipelineState(material.materialPipeline ?? pipeline)

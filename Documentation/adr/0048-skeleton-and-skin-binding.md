@@ -73,3 +73,25 @@ budget and queue rejection, singular blending, and position overflow.
 The pass is available to engine targets. The default street and native
 renderer do not yet consume it, and position-only benchmark timings do
 not measure this pass or a representative rig.
+
+## Lit renderer integration
+
+A consumer can configure `StreetRenderer` with one `StreetMeshSkin` whose
+binding exactly matches the registered handle and mesh. The opt-in
+`encodeSkinned` takes an explicit scene, pose, and frame slot. All placements
+of the handle use that pose. It encodes deformation in the same Metal command
+as the scene and binds its vertex and tangent buffers. The ordinary
+`encode(snapshot:...)` still draws the static mesh.
+
+Use a fresh command from the renderer's queue. Submit it after either
+`.sceneEncoded` or `.deformationOnly` so the acquired slot can retire.
+Present only when the scene was encoded. A rejected pose or submission
+that throws before deformation acquires no slot.
+
+In the physical Metal test, a lit normal-mapped mesh matched a separately
+authored quarter-turn control byte for byte. The bind-pose and unskinned
+submissions matched the original output while two frame slots were
+encoded before either command was submitted. Wrong mesh registration and
+missing placement were rejected. The native game host, independent poses
+for different placements of one handle, rig import, and representative
+animation timing remain open.
