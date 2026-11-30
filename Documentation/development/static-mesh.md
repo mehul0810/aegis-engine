@@ -205,8 +205,9 @@ that command finishes. The physical Metal regression holds one command
 behind a shared event, drops its renderer, and submits a second draw with
 the same handle and a different material. Both readbacks keep their own
 material. The offscreen session also supports replacing an existing static
-handle on the same queue, keeping unrelated meshes installed. New handle
-admission, eviction and native scheduling remain separate work.
+handle on the same queue, keeping unrelated meshes installed. The offscreen
+session can install or evict individual handles under its active and retired
+budgets. Native scheduling remains open.
 
 Run `aegis-benchmark --offscreen-overlap-check` to exercise the bounded
 replacement session. It compares whole-table and single-mesh replacement

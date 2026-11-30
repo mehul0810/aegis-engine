@@ -147,6 +147,20 @@ private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan
           oldPixels != newPixels, session.logicalBytesInUse() == next.estimatedLogicalBytes else {
         throw RenderError.badCommand("Mesh replacement: expected distinct captures and only the new charge after completion")
     }
+    if singleEntry {
+        try session.evictMesh(handle)
+        guard session.logicalBytesInUse() == SceneMeshResourceTable.logicalBytes(for: stable.mesh) else {
+            throw RenderError.badCommand("Mesh eviction: the untouched mesh must remain charged")
+        }
+        try session.addMesh(replacementEntry)
+        guard let restored = session.makeCommandBuffer() else { throw RenderError.resources }
+        try session.submit(snapshot, to: nextTargets, command: restored)
+        restored.waitUntilCompleted()
+        guard restored.status == .completed,
+              Data(bytes: nextTargets.readback.contents(), count: plan.readbackBytes) == newPixels else {
+            throw RenderError.badCommand("Mesh reinstallation changed the replacement view")
+        }
+    }
     let mode = singleEntry ? "Single mesh" : "Whole table"
     print("\(mode) replacement: \(budget) logical bytes while both draws were live, "
           + "\(next.estimatedLogicalBytes) after completion at \(plan.width)×\(plan.height). "

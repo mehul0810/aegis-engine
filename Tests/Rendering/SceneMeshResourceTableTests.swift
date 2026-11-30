@@ -53,6 +53,68 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertNotNil(SceneMeshResourceTable([], logicalByteBudget: 0))
     }
 
+    func testAddedAndEvictedMeshesRespectPendingDrawsAndBudget() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let entries = (1...3).map { SceneMeshResourceTable.Entry(handle: .init(rawValue: $0), mesh: mesh) }
+        let one = try XCTUnwrap(SceneMeshResourceTable([entries[0]]))
+        let charge = one.estimatedLogicalBytes
+        let empty = try XCTUnwrap(SceneMeshResourceTable([], logicalByteBudget: 2 * charge))
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: empty,
+                                                        budgetBytes: 2 * charge)
+        typealias Rejection = StreetMeshReplacementSession.Rejection
+        XCTAssertEqual(session.logicalBytesInUse(), 0)
+        try session.addMesh(entries[0])
+        XCTAssertThrowsError(try session.addMesh(entries[0])) {
+            XCTAssertEqual($0 as? Rejection, .duplicateHandle)
+        }
+
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let oldTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let newTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        func scene(for entry: SceneMeshResourceTable.Entry) throws -> BoxSceneSnapshot {
+            let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: entry.handle))
+            return try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                  boxes: [], meshPlacements: [placement]))
+        }
+        let firstScene = try scene(for: entries[0])
+        let nextScene = try scene(for: entries[1])
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        let pending = try XCTUnwrap(session.makeCommandBuffer())
+        pending.encodeWaitForEvent(gate, value: 1)
+        try session.submit(firstScene, to: oldTargets, command: pending)
+        try session.addMesh(entries[1])
+        try session.evictMesh(entries[0].handle)
+        XCTAssertEqual(session.logicalBytesInUse(), 2 * charge)
+        XCTAssertThrowsError(try session.addMesh(entries[2])) {
+            XCTAssertEqual($0 as? Rejection, .meshBudgetExceeded)
+        }
+        let next = try XCTUnwrap(session.makeCommandBuffer())
+        XCTAssertTrue(next.commandQueue === pending.commandQueue)
+        XCTAssertThrowsError(try session.submit(firstScene, to: newTargets, command: next)) {
+            XCTAssertEqual($0 as? Rejection, .invalidFrame)
+        }
+        try session.submit(nextScene, to: newTargets, command: next)
+        gate.signaledValue = 1
+        next.waitUntilCompleted()
+        pending.waitUntilCompleted()
+        XCTAssertEqual(pending.status, .completed)
+        XCTAssertEqual(next.status, .completed)
+        let oldPixels = Data(bytes: oldTargets.readback.contents(), count: plan.readbackBytes)
+        XCTAssertGreaterThan(Set(oldPixels).count, 12)
+        XCTAssertEqual(oldPixels, Data(bytes: newTargets.readback.contents(), count: plan.readbackBytes))
+        XCTAssertEqual(session.logicalBytesInUse(), charge)
+        try session.addMesh(entries[2])
+        XCTAssertThrowsError(try session.evictMesh(entries[0].handle)) {
+            XCTAssertEqual($0 as? Rejection, .unknownHandle)
+        }
+        try session.evictMesh(entries[1].handle)
+        try session.evictMesh(entries[2].handle)
+        XCTAssertEqual(session.logicalBytesInUse(), 0)
+    }
+
     func testSingleMeshReplacementPreservesQueueAndUntouchedResources() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let changed = SceneMeshResourceTable.Handle(rawValue: 1)

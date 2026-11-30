@@ -34,7 +34,12 @@ the candidate during staging and retains only the old entry's charge until
 the pending command completes. The session stores charges and handles
 without keeping source meshes. Other GPU resources remain installed.
 
-Individual replacement also uploads synchronously. The path is exercised
-by the offscreen benchmark and is package-scoped. Native scheduling,
-physical residency, and creating or evicting individual handles need
-separate validation.
+The session can add a handle to an empty or existing table and evict a handle
+on the same renderer. Upload admission checks the live table budget, total
+active and retired bytes, entry count and duplicate handles. Eviction removes
+the handle from future encodes. Existing retaining commands can still finish,
+and the old charge remains reserved until completion. Adding, evicting and
+replacing are synchronous on the session's owner.
+
+The offscreen benchmark is package-scoped. Native scheduling and physical
+residency still need validation.

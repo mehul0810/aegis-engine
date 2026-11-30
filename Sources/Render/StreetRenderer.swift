@@ -110,7 +110,7 @@ public final class StreetRenderer {
     private let decoration: Decoration?
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
-    private let meshResourceOrder: [SceneMeshResourceTable.Handle]
+    private var meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
     public let meshPipelines: SceneMeshPipelineStatistics
@@ -441,7 +441,7 @@ public final class StreetRenderer {
         meshPipelines = registeredPipelines.statistics
         meshUploadTiming = uploadTimer?.result
         instanceCount = props.count
-        if let meshTable, meshTable.allowsOffscreenReplacement, !entries.isEmpty {
+        if let meshTable, meshTable.allowsOffscreenReplacement {
             let share = meshTable.shareIdenticalTextures
             uploadReplacementMesh = { source in
                 // A replacement shares textures within its upload only. The live
@@ -460,6 +460,23 @@ public final class StreetRenderer {
         }
         let replacement = try uploadReplacementMesh(entry.mesh)
         meshResources[entry.handle] = replacement
+    }
+
+    package func addRegisteredMesh(_ entry: SceneMeshResourceTable.Entry) throws {
+        guard meshResources[entry.handle] == nil, meshResourceOrder.count < SceneMeshResourceTable.maximumEntries,
+              let uploadReplacementMesh else { throw RenderError.badCommand("Cannot add the registered mesh") }
+        let resource = try uploadReplacementMesh(entry.mesh)
+        meshResources[entry.handle] = resource
+        meshResourceOrder.append(entry.handle)
+    }
+
+    package func evictRegisteredMesh(_ handle: SceneMeshResourceTable.Handle) throws {
+        guard uploadReplacementMesh != nil, skinnedMesh?.handle != handle,
+              let index = meshResourceOrder.firstIndex(of: handle) else {
+            throw RenderError.badCommand("Cannot evict the registered mesh")
+        }
+        meshResources.removeValue(forKey: handle)
+        meshResourceOrder.remove(at: index)
     }
 
     private static func upload(device: any MTLDevice, mapped: Bool, width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
