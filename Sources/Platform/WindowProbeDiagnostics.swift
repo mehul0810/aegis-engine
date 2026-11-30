@@ -5,7 +5,7 @@ struct WindowProbeDiagnostics {
     static let requiredPresentations = 3
 
     enum Event: Sendable {
-        case draw, invalidSize, noSlot, noRenderPass, noDrawable, noCommand, encodingFailed
+        case draw, invalidSize, noSlot, noRenderPass, noDrawable, invalidAttachments, noCommand, encodingFailed
         case submitted, gpuCompleted, gpuFailed, gpuOther
     }
 
@@ -14,6 +14,7 @@ struct WindowProbeDiagnostics {
     private(set) var noSlot = 0
     private(set) var noRenderPass = 0
     private(set) var noDrawable = 0
+    private(set) var invalidAttachments = 0
     private(set) var noCommand = 0
     private(set) var encodingFailed = 0
     private(set) var submitted = 0
@@ -37,6 +38,7 @@ struct WindowProbeDiagnostics {
         case .noSlot: increment(&noSlot)
         case .noRenderPass: increment(&noRenderPass)
         case .noDrawable: increment(&noDrawable)
+        case .invalidAttachments: increment(&invalidAttachments)
         case .noCommand: increment(&noCommand)
         case .encodingFailed: increment(&encodingFailed)
         case .submitted: increment(&submitted)
@@ -83,8 +85,8 @@ struct WindowProbeDiagnostics {
     var report: String {
         """
         Native presentation probe diagnostics at finish (counts are a snapshot):
-        Draw callbacks: \(draws); invalid drawable height: \(invalidSize); no submission slot: \(noSlot).
-        Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
+        Draw callbacks: \(draws); invalid drawable size: \(invalidSize); no submission slot: \(noSlot).
+        Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); invalid frame attachments: \(invalidAttachments); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
         Committed command buffers: \(submitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
         Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).
         """

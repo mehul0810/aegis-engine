@@ -113,7 +113,9 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
             displayedStage = stage
         }
-        guard view.drawableSize.height > 0 else { probe?.record(.invalidSize); return }
+        let drawableSize = view.drawableSize
+        guard drawableSize.width.isFinite, drawableSize.height.isFinite,
+              drawableSize.width > 0, drawableSize.height > 0 else { probe?.record(.invalidSize); return }
         guard let ticket = submissions.reserve() else { probe?.record(.noSlot); return }
         var submitted = false
         defer { if !submitted { submissions.abandon(ticket) } }
@@ -123,11 +125,14 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         guard let drawable = view.currentDrawable else {
             probe?.record(.noDrawable); return
         }
+        guard let frame = NativeStreetFrameAttachments(pass: pass, drawableTexture: drawable.texture,
+                                                       device: renderer.device) else {
+            probe?.record(.invalidAttachments); return
+        }
         guard let command = renderer.queue.makeCommandBuffer() else {
             probe?.record(.noCommand); return
         }
-        let encoded = renderer.encode(scene: scene, aspect: Float(view.drawableSize.width / view.drawableSize.height),
-                                      pass: pass, command: command,
+        let encoded = renderer.encode(scene: scene, aspect: frame.aspect, pass: frame.pass, command: command,
                                       elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
             cameraDiagnosticCaptured?(diagnostic)
