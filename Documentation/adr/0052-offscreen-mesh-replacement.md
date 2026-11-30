@@ -28,6 +28,13 @@ also checks oversize admission, blocked replacement and stale commands.
 
 The charge covers registered mesh storage estimates. Render targets,
 driver allocation, pipelines and other renderer resources are separate.
-Replacement currently rebuilds the renderer synchronously. Individual
-asset uploads, physical residency, and native runtime scheduling need
-their own validation.
+The whole-table path rebuilds the renderer synchronously. The individual
+path replaces one existing handle on the same renderer and queue. It charges
+the candidate during staging and retains only the old entry's charge until
+the pending command completes. The session stores charges and handles
+without keeping source meshes. Other GPU resources remain installed.
+
+Individual replacement also uploads synchronously. The path is exercised
+by the offscreen benchmark and is package-scoped. Native scheduling,
+physical residency, and creating or evicting individual handles need
+separate validation.

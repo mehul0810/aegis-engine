@@ -1,12 +1,12 @@
 import AegisCore
 import Metal
 
-/// Offscreen reference for replacing immutable mesh tables. Call from one executor.
+/// Offscreen reference for replacing registered mesh resources. Call from one executor.
 /// At most one submitted command from each of two renderer generations can be live.
 /// The byte budget covers logical registered mesh resources, separately from render targets.
 package final class StreetMeshReplacementSession {
     package enum Rejection: Error, Equatable {
-        case meshBudgetExceeded, retiredGenerationBusy, activeGenerationBusy, invalidCommand, invalidFrame
+        case meshBudgetExceeded, unknownHandle, retiredGenerationBusy, activeGenerationBusy, invalidCommand, invalidFrame
     }
 
     private let device: any MTLDevice
@@ -14,6 +14,8 @@ package final class StreetMeshReplacementSession {
     private let budgetBytes: Int
     private var renderer: StreetRenderer
     private var activeBytes: Int
+    private var tableBudgetBytes: Int
+    private var meshCharges: [SceneMeshResourceTable.Handle: Int]
     private var activeCommand: (any MTLCommandBuffer)?
     private var retired: (command: any MTLCommandBuffer, bytes: Int)?
 
@@ -24,8 +26,10 @@ package final class StreetMeshReplacementSession {
         self.layout = layout
         self.budgetBytes = budgetBytes
         activeBytes = table.estimatedLogicalBytes
+        tableBudgetBytes = table.logicalByteBudget
+        meshCharges = Self.charges(for: table)
         renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
-                                      layout: layout, meshTable: table)
+                                      layout: layout, meshTable: table.enablingOffscreenReplacement())
     }
 
     package func logicalBytesInUse() -> Int {
@@ -42,12 +46,37 @@ package final class StreetMeshReplacementSession {
             throw Rejection.meshBudgetExceeded
         }
         let replacement = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
-                                             layout: layout, meshTable: table)
-        if let activeCommand {
-            retired = (activeCommand, activeBytes)
-        }
+                                             layout: layout, meshTable: table.enablingOffscreenReplacement())
+        retireActiveCommand(bytes: activeBytes)
         renderer = replacement
         activeBytes = table.estimatedLogicalBytes
+        tableBudgetBytes = table.logicalByteBudget
+        meshCharges = Self.charges(for: table)
+    }
+
+    /// Upload one existing handle and preserve the other installed resources and queue.
+    package func replaceMesh(with entry: SceneMeshResourceTable.Entry) throws {
+        collectFinishedCommands()
+        guard retired == nil else { throw Rejection.retiredGenerationBusy }
+        guard let oldCharge = meshCharges[entry.handle] else { throw Rejection.unknownHandle }
+        let newCharge = SceneMeshResourceTable.logicalBytes(for: entry.mesh)
+        let unchangedBytes = activeBytes - oldCharge
+        guard newCharge <= budgetBytes - activeBytes,
+              newCharge <= tableBudgetBytes - unchangedBytes else {
+            throw Rejection.meshBudgetExceeded
+        }
+        try renderer.replaceRegisteredMesh(entry)
+        retireActiveCommand(bytes: oldCharge)
+        meshCharges[entry.handle] = newCharge
+        activeBytes = unchangedBytes + newCharge
+    }
+
+    private static func charges(for table: SceneMeshResourceTable) -> [SceneMeshResourceTable.Handle: Int] {
+        Dictionary(uniqueKeysWithValues: table.entries.map { ($0.handle, SceneMeshResourceTable.logicalBytes(for: $0.mesh)) })
+    }
+
+    private func retireActiveCommand(bytes: Int) {
+        if let activeCommand { retired = (activeCommand, bytes) }
         activeCommand = nil
     }
 

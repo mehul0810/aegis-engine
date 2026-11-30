@@ -204,11 +204,19 @@ through completion, and budget for old and new resources to overlap until
 that command finishes. The physical Metal regression holds one command
 behind a shared event, drops its renderer, and submits a second draw with
 the same handle and a different material. Both readbacks keep their own
-material. Replacing individual live table entries and streaming their
-uploads remain separate work.
+material. The offscreen session also supports replacing an existing static
+handle on the same queue, keeping unrelated meshes installed. New handle
+admission, eviction and native scheduling remain separate work.
 
 Run `aegis-benchmark --offscreen-overlap-check` to exercise the bounded
-replacement session. It admits a second table under an aggregate logical
-budget and retires the first charge when its retaining Metal command finishes.
+replacement session. It compares whole-table and single-mesh replacement
+under an aggregate logical budget and retires the old charge when its
+retaining Metal command finishes.
 See [the resource lifetime decision](../adr/0052-offscreen-mesh-replacement.md)
 for ownership and measurement scope.
+
+On the M1 Max, the two-mesh control charged 840 logical bytes during
+whole-table replacement and 630 during single-mesh replacement. Both
+settled at 420 bytes. One fixed-order release run measured 0.354 ms and
+0.037 ms of CPU setup respectively at the same 256 × 256 output. The
+comparison excludes driver residency and game workload costs.

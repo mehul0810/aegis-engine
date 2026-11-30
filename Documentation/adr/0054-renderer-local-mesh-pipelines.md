@@ -8,8 +8,9 @@ formats and raster configuration for that renderer, so the exact vertex
 and fragment function pair identifies the pipeline. Material colors,
 textures and factors are bound at draw time.
 
-The cache only handles registered meshes. Its entries live through setup.
-The installed materials then retain the states they need. Keep the default
+The cache only handles registered meshes. The installed materials retain
+the states they need after ordinary setup. The offscreen replacement session
+keeps the cache for subsequent uploads on the same renderer. Keep the default
 setup and legacy decoration behavior. Count requests and calls to the Metal
 pipeline creation API separately.
 

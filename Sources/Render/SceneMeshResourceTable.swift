@@ -27,6 +27,7 @@ public struct SceneMeshResourceTable: Sendable {
     public let shareIdenticalTextures: Bool
     public let shareMaterialPipelines: Bool
     public let measureUploadTiming: Bool
+    package private(set) var allowsOffscreenReplacement = false
 
     /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
     /// Driver alignment, pipeline state and the legacy decoration are outside this table's budget.
@@ -40,16 +41,7 @@ public struct SceneMeshResourceTable: Sendable {
         var total = 0
         for entry in entries {
             guard seen.insert(entry.handle).inserted else { return nil }
-            let mesh = entry.mesh
-            // Inputs already obey SceneMesh count and RGBA8 dimension limits.
-            total += mesh.vertices.count * 64 + mesh.indices.count * 2
-            for material in mesh.materials {
-                let baseColorBytes: Int = material.baseColor?.rgba.count ?? 0
-                let metallicRoughnessBytes: Int = material.metallicRoughnessMap?.rgba.count ?? 0
-                let normalBytes: Int = material.normalMap?.rgba.count ?? 0
-                let textureBytes = baseColorBytes + metallicRoughnessBytes + normalBytes
-                total += 12 + 2 * textureBytes
-            }
+            total += Self.logicalBytes(for: entry.mesh)
             guard total <= logicalByteBudget else { return nil }
         }
         self.entries = entries
@@ -58,5 +50,23 @@ public struct SceneMeshResourceTable: Sendable {
         self.measureUploadTiming = measureUploadTiming
         estimatedLogicalBytes = total
         self.logicalByteBudget = logicalByteBudget
+    }
+
+    package func enablingOffscreenReplacement() -> Self {
+        var copy = self
+        copy.allowsOffscreenReplacement = true
+        return copy
+    }
+
+    // Validated meshes have bounded vertex, index and texture dimensions.
+    package static func logicalBytes(for mesh: SceneMesh) -> Int {
+        var total = mesh.vertices.count * 64 + mesh.indices.count * 2
+        for material in mesh.materials {
+            let baseColor = material.baseColor?.rgba.count ?? 0
+            let metallicRoughness = material.metallicRoughnessMap?.rgba.count ?? 0
+            let normal = material.normalMap?.rgba.count ?? 0
+            total += 12 + 2 * (baseColor + metallicRoughness + normal)
+        }
+        return total
     }
 }

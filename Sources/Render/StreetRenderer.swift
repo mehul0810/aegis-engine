@@ -108,7 +108,8 @@ public final class StreetRenderer {
         var firstTint: SIMD3<Float> { materials[draws[0].material]!.tint }
     }
     private let decoration: Decoration?
-    private let meshResources: [SceneMeshResourceTable.Handle: Decoration]
+    private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
+    private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
     private let meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
@@ -301,8 +302,8 @@ public final class StreetRenderer {
         var registeredTextureUploads = SceneMeshTextureUploads(shareIdentical: meshTable?.shareIdenticalTextures == true)
         var registeredPipelines = SceneMeshPipelineCache(share: meshTable?.shareMaterialPipelines == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
-                        registered: Bool = false) throws -> Decoration {
-            let timer = registered ? uploadTimer : nil
+                        textureUploads: inout SceneMeshTextureUploads, registered: Bool = false,
+                        timer: SceneMeshUploadTimer? = nil) throws -> Decoration {
             func measure<Value>(_ stage: WritableKeyPath<SceneMeshUploadTiming, Double>,
                                 _ operation: () throws -> Value) rethrows -> Value {
                 if let timer { return try timer.measure(stage, operation) }
@@ -311,11 +312,11 @@ public final class StreetRenderer {
             func upload(mapped: Bool, width: Int, height: Int, rgba: [UInt8],
                         format: MTLPixelFormat) throws -> any MTLTexture {
                 func make() throws -> any MTLTexture {
-                    try Self.upload(device: device, mapped: mapped, width: width, height: height, rgba: rgba, format: format)
+                    try StreetRenderer.upload(device: device, mapped: mapped, width: width, height: height, rgba: rgba, format: format)
                 }
                 if registered {
                     return try measure(\.texturesMS) {
-                        try registeredTextureUploads.texture(format: format, width: width, height: height,
+                        try textureUploads.texture(format: format, width: width, height: height,
                                                              mipmapped: mapped, rgba: rgba, upload: make)
                     }
                 }
@@ -427,16 +428,38 @@ public final class StreetRenderer {
             return Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
                               tangents: tangentBuffer, materials: resources, draws: draws)
         }
-        decoration = try meshData.map { try uploadMesh($0, distribution: normalDistribution) }
+        decoration = try meshData.map {
+            try uploadMesh($0, distribution: normalDistribution, textureUploads: &registeredTextureUploads)
+        }
         let entries = meshTable?.entries ?? []
         meshResourceOrder = entries.map(\.handle)
         meshResources = try Dictionary(uniqueKeysWithValues: entries.map {
-            ($0.handle, try uploadMesh($0.mesh, distribution: nil, registered: true))
+            ($0.handle, try uploadMesh($0.mesh, distribution: nil, textureUploads: &registeredTextureUploads,
+                                       registered: true, timer: uploadTimer))
         })
         meshTextureUploads = registeredTextureUploads.statistics
         meshPipelines = registeredPipelines.statistics
         meshUploadTiming = uploadTimer?.result
         instanceCount = props.count
+        if let meshTable, meshTable.allowsOffscreenReplacement, !entries.isEmpty {
+            let share = meshTable.shareIdenticalTextures
+            uploadReplacementMesh = { source in
+                // A replacement shares textures within its upload only. The live
+                // materials own texture storage, with no cache retaining retired maps.
+                var textures = SceneMeshTextureUploads(shareIdentical: share)
+                return try uploadMesh(source, distribution: nil, textureUploads: &textures, registered: true)
+            }
+        }
+    }
+
+    /// For the budgeted offscreen session. The caller validates aggregate charge and
+    /// holds a reservation for retaining commands that used the previous mesh.
+    package func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry) throws {
+        guard meshResources[entry.handle] != nil, skinnedMesh?.handle != entry.handle, let uploadReplacementMesh else {
+            throw RenderError.badCommand("Cannot replace the registered mesh")
+        }
+        let replacement = try uploadReplacementMesh(entry.mesh)
+        meshResources[entry.handle] = replacement
     }
 
     private static func upload(device: any MTLDevice, mapped: Bool, width: Int, height: Int, rgba: [UInt8], format: MTLPixelFormat) throws -> any MTLTexture {
