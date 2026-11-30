@@ -103,4 +103,6 @@ See [architecture](ARCHITECTURE.md), [testing](TESTING.md), [performance](PERFOR
 
 Open two trusted local mesh packs with `swift run -c release aegis-demo --mesh-gallery LEFT.mesh.json RIGHT.mesh.json`. The gallery uses an explicit camera and no sample gameplay; it expects metre-scale assets authored around the local origin. Add `--window-smoke` for the background presentation probe or `--hdr-resolve` for the reference HDR scene path.
 
+Add `--gallery-controls` to move the camera with WASD or the arrow keys, switch sides with E, and reset with R. A consumer can pass its own main-actor update to `NativeStreetScene` and inject the same bounded input with `NativeStreetSceneSession.advance` for headless tests.
+
 See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a separate SwiftPM consumer with a versioned fixture, headless JSON inspection and a native window smoke.

@@ -23,6 +23,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"],
                  ["--frontage-lab", "--frontage-lab"], ["--hdr-resolve", "--hdr-resolve"],
+                 ["--gallery-controls"], ["--gallery-controls", "--gallery-controls"],
                  ["--mesh-gallery"], ["--mesh-gallery", "left.mesh.json"],
                  ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],

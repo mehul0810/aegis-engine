@@ -31,11 +31,50 @@ final class NativeStreetSceneTests: XCTestCase {
         XCTAssertNil(NativeStreetScene(meshTable: table, snapshot: invalid))
     }
 
+    func testBoundedInputAndGameReducerUpdateResetAndRejectBadHandle() async throws {
+        try await MainActor.run {
+            let (table, initial) = try Self.config()
+            let scene = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: initial) { current, input in
+                if input.reset { return initial }
+                if input.action {
+                    guard let unknown = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: .init(rawValue: 99))
+                    else { return nil }
+                    return BoxSceneSnapshot(eye: current.eye, target: current.target, boxes: [], meshPlacements: [unknown])
+                }
+                let dx = Float(input.elapsedSeconds) * input.horizontal
+                guard dx != 0 else { return nil }
+                return BoxSceneSnapshot(eye: current.eye + [dx, 0, 0], target: current.target,
+                                        boxes: current.boxes, meshPlacements: current.meshPlacements)
+            })
+            let session = NativeStreetSceneSession(scene: scene)
+            let malformed = NativeStreetSceneInput(elapsedSeconds: .nan, horizontal: .infinity, vertical: -5)
+            XCTAssertEqual(malformed.elapsedSeconds, 0)
+            XCTAssertEqual(malformed.horizontal, 0)
+            XCTAssertEqual(malformed.vertical, -1)
+            XCTAssertEqual(session.advance(malformed), .unchanged)
+            let step = NativeStreetSceneInput(elapsedSeconds: 10, horizontal: 20)
+            XCTAssertEqual(step.elapsedSeconds, 0.1)
+            XCTAssertEqual(step.horizontal, 1)
+            XCTAssertEqual(session.advance(step), .updated)
+            XCTAssertEqual(session.snapshot.eye, initial.eye + [0.1, 0, 0])
+            let accepted = session.snapshot
+            XCTAssertEqual(session.advance(NativeStreetSceneInput(elapsedSeconds: 0, action: true)), .rejectedResource)
+            XCTAssertEqual(session.snapshot, accepted)
+            XCTAssertEqual(session.advance(NativeStreetSceneInput(elapsedSeconds: -1, reset: true)), .updated)
+            XCTAssertEqual(session.snapshot, initial)
+        }
+    }
+
     func testNativeExplicitSceneRoutesRegisteredMeshesThroughPassPlan() async throws {
         try await MainActor.run {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
             let (table, snapshot) = try Self.config()
-            let config = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: snapshot))
+            let config = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: snapshot) { current, input in
+                if input.reset { return snapshot }
+                return BoxSceneSnapshot(eye: current.eye + [input.horizontal, 0, 0], target: current.target,
+                                        boxes: current.boxes, meshPlacements: current.meshPlacements)
+            })
+            let session = NativeStreetSceneSession(scene: config)
             let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
                                       playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
             let host = Application(layout: layout, title: "Explicit scene fixture", presentation: nil, decoration: nil,
@@ -47,15 +86,18 @@ final class NativeStreetSceneTests: XCTestCase {
             let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
             let frame = try XCTUnwrap(NativeStreetFrameAttachments(pass: targets.makeScenePass(), drawableTexture: targets.output,
                                                                   device: device))
-            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
             let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device)
-            XCTAssertTrue(encoder.encode(renderer: renderer, input: .explicit(snapshot), frame: frame,
-                                         slot: 0, command: command, elapsed: nil))
-            try targets.encodeReadback(command)
-            command.commit()
-            command.waitUntilCompleted()
-            XCTAssertEqual(command.status, .completed)
-            let pixels = targets.readback.contents().assumingMemoryBound(to: UInt8.self)
+            func render(_ snapshot: BoxSceneSnapshot) throws -> Data {
+                let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                XCTAssertTrue(encoder.encode(renderer: renderer, input: .explicit(snapshot), frame: frame,
+                                             slot: 0, command: command, elapsed: nil))
+                try targets.encodeReadback(command)
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return Data(bytes: targets.readback.contents(), count: 256 * 256 * 4)
+            }
+            let pixels = try render(session.snapshot)
             var redCount = 0, blueCount = 0
             for y in 76..<160 {
                 for x in 20..<236 {
@@ -66,6 +108,10 @@ final class NativeStreetSceneTests: XCTestCase {
             }
             XCTAssertGreaterThan(redCount, 100)
             XCTAssertGreaterThan(blueCount, 100)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1)), .updated)
+            XCTAssertNotEqual(try render(session.snapshot), pixels)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .updated)
+            XCTAssertEqual(try render(session.snapshot), pixels)
         }
     }
 }

@@ -66,7 +66,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     var inspectDrawable: ((CAMetalDrawable) -> Void)?
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
-    private let explicitScene: NativeStreetScene?
+    private let explicitSession: NativeStreetSceneSession?
     private var lastFrame = CACurrentMediaTime()
     private let passEncoder: NativeStreetPassEncoder
     private let submissions = NativeFrameSubmissions()
@@ -82,7 +82,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device)
         self.title = title
         self.presentation = presentation
-        self.explicitScene = explicitScene
+        explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
         simulation = explicitScene == nil ? StreetSimulation(layout: layout) : nil
     }
 
@@ -90,15 +90,17 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
-        if let explicitScene {
-            _ = view.takeInput()
-            return .explicit(explicitScene.snapshot)
-        }
-        guard var simulation else { return nil }
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
+        if let explicitSession {
+            let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
+                                                vertical: input.throttle, action: input.interact, reset: restart)
+            if explicitSession.advance(sample) == .rejectedResource { probe?.record(.invalidSceneUpdate) }
+            return .explicit(explicitSession.snapshot)
+        }
+        guard var simulation else { return nil }
         if restart {
             simulation = StreetSimulation(layout: simulation.layout)
             presentation?.reset()

@@ -28,7 +28,7 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
     func testStageCountersSeparatePendingAndFailedWork() {
         var diagnostics = WindowProbeDiagnostics()
         for event: WindowProbeDiagnostics.Event in [.draw, .draw, .draw, .draw, .invalidSize, .noSlot,
-                                                    .noRenderPass, .noDrawable, .invalidAttachments, .noCommand, .encodingFailed,
+                                                    .noRenderPass, .noDrawable, .invalidAttachments, .invalidSceneUpdate, .noCommand, .encodingFailed,
                                                     .submitted, .submitted, .submitted, .gpuCompleted, .gpuFailed] {
             diagnostics.record(event)
         }
@@ -42,6 +42,7 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertTrue(diagnostics.report.contains("presentation callbacks not yet observed by probe: 1"))
         XCTAssertTrue(diagnostics.report.contains("GPU failed: 1"))
         XCTAssertTrue(diagnostics.report.contains("invalid frame attachments: 1"))
+        XCTAssertTrue(diagnostics.report.contains("rejected scene updates: 1"))
     }
 
     func testDisplayContextDistinguishesUnavailableFromZeroAndOcclusion() {
