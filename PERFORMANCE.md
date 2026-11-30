@@ -92,3 +92,18 @@ updates respectively. Four load-settlement observations had a median of
 capture, with 560 logical bytes charged for the installed sample meshes.
 The three GPU command times were 2.354, 0.066, and 0.123 ms in route order.
 These are checkpoint observations for three tiny bundled packs.
+
+## PBR Neutral resolve
+
+Run `aegis-benchmark --pbr-neutral-check` to compare Reinhard and PBR Neutral
+on the same fixed linear HDR input at 1280 × 720 and 3840 × 2160. Each size
+uses 12 warmup pairs followed by 30 measured pairs with alternating order.
+The timed passes only resolve into a shared SDR target. The scene draw,
+readback and presentation are outside the timing.
+
+In one M1 Max release run, median resolve GPU time was 0.063 → 0.139 ms
+at 720p and 0.263 → 0.890 ms at 4K. The p95 was 0.067 → 0.473 ms and
+0.276 → 1.089 ms, respectively. The operators use the same target set at
+each resolution, with 18,432,000 and 165,888,000 logical bytes for color,
+depth and readback allocations. These observations cover offscreen resolve
+cost, separate from render or display frame time.

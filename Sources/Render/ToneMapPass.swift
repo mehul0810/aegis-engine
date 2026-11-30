@@ -3,18 +3,50 @@ import Metal
 
 /// A bounded, one-to-one reference resolve from linear HDR into an SDR sRGB render target.
 public final class ToneMapPass {
+    public struct Exposure: Equatable, Sendable {
+        public let stops: Float
+        let multiplier: Float
+
+        /// Zero leaves radiance at its authored level. Each stop doubles exposure.
+        public init?(stops: Float) {
+            guard stops.isFinite, (-8...8).contains(stops) else { return nil }
+            self.stops = stops
+            multiplier = exp2f(stops)
+        }
+    }
+
+    public enum Style: Equatable, Sendable {
+        case reference
+        case pbrNeutral(exposure: Exposure)
+    }
+
     public static let sceneFormat = MTLPixelFormat.rgba16Float
     public static let outputFormat = MTLPixelFormat.bgra8Unorm_srgb
     private let pipeline: any MTLRenderPipelineState
+    private let exposure: Exposure?
 
-    public init(device: any MTLDevice) throws {
+    public init(device: any MTLDevice, style: Style = .reference) throws {
         guard let shader = Bundle.module.url(forResource: "ToneMap", withExtension: "metal",
                                              subdirectory: "PostProcessing") else { throw RenderError.resources }
-        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: nil)
+        let fragment: String
+        let options: MTLCompileOptions?
+        switch style {
+        case .reference:
+            exposure = nil
+            fragment = "tone_map_fragment"
+            options = nil
+        case let .pbrNeutral(value):
+            exposure = value
+            fragment = "tone_map_pbr_neutral"
+            let strictMath = MTLCompileOptions()
+            strictMath.fastMathEnabled = false
+            options = strictMath
+        }
+        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
         let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = "Reference HDR → SDR"
+        descriptor.label = "HDR → SDR resolve"
         descriptor.vertexFunction = library.makeFunction(name: "tone_map_vertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "tone_map_fragment")
+        descriptor.fragmentFunction = library.makeFunction(name: fragment)
         descriptor.colorAttachments[0].pixelFormat = Self.outputFormat
         pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
     }
@@ -36,6 +68,9 @@ public final class ToneMapPass {
         guard let render = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         render.setRenderPipelineState(pipeline)
         render.setFragmentTexture(source, index: 0)
+        if var multiplier = exposure?.multiplier {
+            render.setFragmentBytes(&multiplier, length: MemoryLayout<Float>.size, index: 0)
+        }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         render.endEncoding()
         return true

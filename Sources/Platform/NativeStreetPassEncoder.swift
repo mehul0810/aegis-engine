@@ -3,14 +3,20 @@ import AegisMetal
 import Metal
 
 /// The native lab supports direct SDR or a linear HDR scene resolved to the same SDR drawable.
-public enum NativeStreetColorPath: Sendable {
+public enum NativeStreetColorPath: Equatable, Sendable {
     case directSDR
     case linearHDRToSDR
+    case pbrNeutral(exposure: ToneMapPass.Exposure)
 
     var sceneFormat: MTLPixelFormat {
+        resolveStyle == nil ? ToneMapPass.outputFormat : ToneMapPass.sceneFormat
+    }
+
+    var resolveStyle: ToneMapPass.Style? {
         switch self {
-        case .directSDR: ToneMapPass.outputFormat
-        case .linearHDRToSDR: ToneMapPass.sceneFormat
+        case .directSDR: nil
+        case .linearHDRToSDR: .reference
+        case let .pbrNeutral(exposure): .pbrNeutral(exposure: exposure)
         }
     }
 }
@@ -29,9 +35,9 @@ final class NativeStreetPassEncoder {
 
     init(path: NativeStreetColorPath, device: any MTLDevice) throws {
         self.device = device
-        let hdr = path == .linearHDRToSDR
+        let hdr = path.resolveStyle != nil
         schedule = try StreetFramePass.plan(hdr: hdr, readback: false).orderedPasses
-        resolve = hdr ? try ToneMapPass(device: device) : nil
+        resolve = try path.resolveStyle.map { try ToneMapPass(device: device, style: $0) }
         radiance = hdr ? Array(repeating: nil, count: NativeFrameSubmissions.capacity) : []
     }
 

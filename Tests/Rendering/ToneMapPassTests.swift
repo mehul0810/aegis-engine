@@ -1,0 +1,81 @@
+import AegisMetal
+import Foundation
+import Metal
+import XCTest
+
+final class ToneMapPassTests: XCTestCase {
+    func testExposureRejectsNonfiniteValuesAndOutOfRangeStops() {
+        for stops in [Float.nan, Float.infinity, -Float.infinity, -8.01, 8.01] {
+            XCTAssertNil(ToneMapPass.Exposure(stops: stops))
+        }
+        for stops: Float in [-8, 0, 8] {
+            XCTAssertEqual(ToneMapPass.Exposure(stops: stops)?.stops, stops)
+        }
+    }
+
+    func testPBRNeutralMatchesIndependentLinearReference() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let swatches: [SIMD4<Float16>] = [
+            [0, 0, 0, 1], [0.02, 0.03, 0.07, 1], [0.18, 0.18, 0.18, 1], [0.5, 0.2, 0.1, 1],
+            [0.79, 0.79, 0.79, 1], [0.81, 0.81, 0.81, 1], [2, 0.5, 0, 1], [24, 6, 0.5, 1],
+            [65504, 65504, 65504, 1], [-1, 0.18, Float16.nan, 1],
+            [Float16.infinity, -Float16.infinity, Float16.nan, 1],
+        ]
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                   width: swatches.count, height: 1, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let source = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        swatches.withUnsafeBytes { bytes in
+            source.replace(region: MTLRegionMake2D(0, 0, swatches.count, 1), mipmapLevel: 0,
+                           withBytes: bytes.baseAddress!, bytesPerRow: bytes.count)
+        }
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: swatches.count, height: 1,
+                                                   maximumBufferBytes: device.maxBufferLength, budgetBytes: 4096))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        for stops: Float in [-1, 0, 1] {
+            let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: stops))
+            let pass = try ToneMapPass(device: device, style: .pbrNeutral(exposure: exposure))
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            XCTAssertTrue(pass.encode(source: source, output: targets.output, command: command))
+            try targets.encodeReadback(command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let pixels = targets.readback.contents().assumingMemoryBound(to: UInt8.self)
+            for (index, swatch) in swatches.enumerated() {
+                let expected = expectedSRGB(swatch, stops: Double(stops))
+                let actual = [pixels[index * 4 + 2], pixels[index * 4 + 1], pixels[index * 4]]
+                for (value, reference) in zip(actual, expected) {
+                    XCTAssertLessThanOrEqual(abs(Int(value) - reference), 1, "Swatch \(index), exposure \(stops)")
+                }
+                XCTAssertEqual(pixels[index * 4 + 3], 255)
+            }
+        }
+    }
+
+    // Double-precision scalar oracle from the published linear Rec.709 equations.
+    private func expectedSRGB(_ swatch: SIMD4<Float16>, stops: Double) -> [Int] {
+        let input = (0..<3).map { index -> Double in
+            let channel = Double(swatch[index])
+            return channel.isFinite ? max(0, channel) * pow(2, stops) : 0
+        }
+        let minimum = input.min() ?? 0
+        let pedestal = minimum > 0.08 ? 0.04 : minimum - minimum * minimum / 0.16
+        let shifted = input.map { $0 - pedestal }
+        let peak = shifted.max() ?? 0
+        let linear: [Double]
+        if peak > 0.76 {
+            let compressed = 1 - 0.0576 / (peak - 0.52)
+            let colorWeight = 1 / (1 + 0.15 * (peak - compressed))
+            linear = shifted.map { compressed * ((1 - colorWeight) + colorWeight * $0 / peak) }
+        } else {
+            linear = shifted
+        }
+        return linear.map {
+            let sw = $0 <= 0.0031308 ? 12.92 * $0 : 1.055 * pow($0, 1 / 2.4) - 0.055
+            return Int((255 * sw).rounded())
+        }
+    }
+}
