@@ -25,6 +25,7 @@ public struct SceneMeshResourceTable: Sendable {
     public let estimatedLogicalBytes: Int
     public let logicalByteBudget: Int
     public let shareIdenticalTextures: Bool
+    public let shareMaterialPipelines: Bool
     public let measureUploadTiming: Bool
 
     /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
@@ -32,7 +33,8 @@ public struct SceneMeshResourceTable: Sendable {
     /// Sharing is renderer-local. The conservative registration charge remains the same.
     /// Callers replacing tables can pass the bytes left after charging assets still in use.
     public init?(_ entries: [Entry], shareIdenticalTextures: Bool = false, measureUploadTiming: Bool = false,
-                 logicalByteBudget: Int = SceneMeshResourceTable.maximumLogicalBytes) {
+                 logicalByteBudget: Int = SceneMeshResourceTable.maximumLogicalBytes,
+                 shareMaterialPipelines: Bool = false) {
         guard entries.count <= Self.maximumEntries, logicalByteBudget >= 0 else { return nil }
         var seen = Set<Handle>()
         var total = 0
@@ -52,6 +54,7 @@ public struct SceneMeshResourceTable: Sendable {
         }
         self.entries = entries
         self.shareIdenticalTextures = shareIdenticalTextures
+        self.shareMaterialPipelines = shareMaterialPipelines
         self.measureUploadTiming = measureUploadTiming
         estimatedLogicalBytes = total
         self.logicalByteBudget = logicalByteBudget

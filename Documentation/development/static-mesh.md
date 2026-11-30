@@ -147,6 +147,21 @@ includes shared renderer initialization and other work. Timings vary with
 pipeline caches and do not establish a production upload budget.
 
 
+## Reuse material pipelines
+
+Set `shareMaterialPipelines: true` on the registered mesh table or run
+`aegis-benchmark --asset-pipeline-report INPUT --share-material-pipelines`.
+The report separates pipeline requests from Metal pipeline creation calls.
+Reuse is scoped to one renderer and one exact shader variant. Compare
+texture sharing independently if measuring setup. See
+[the pipeline reuse decision](../adr/0054-renderer-local-mesh-pipelines.md).
+
+Across five alternating release runs per mode on the M1 Max storefront,
+four requests led to four creation calls with sharing off and two with
+sharing on. Median measured time inside the creation calls was 0.154 ms
+and 0.143 ms, respectively. The 256 × 256 preview covered 6,869 pixels in
+both modes. These small setup differences are specific to the fixture.
+
 ## Run the original storefront fixture
 
 Generate the storefront from this repository using Python's standard library.

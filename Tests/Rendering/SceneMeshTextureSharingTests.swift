@@ -5,7 +5,7 @@ import Metal
 import XCTest
 
 final class SceneMeshTextureSharingTests: XCTestCase {
-    func testRendererSharesOnlyMatchingFormatAndMipPolicyWithPixelParity() throws {
+    func testRendererSharesMatchingTexturesAndPipelinesWithPixelParity() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let vertices = [
             SceneMesh.Vertex(position: [-0.8, -0.5, 0], normal: [0, 0, 1], uv: [0, 0]),
@@ -30,21 +30,7 @@ final class SceneMeshTextureSharingTests: XCTestCase {
         XCTAssertEqual(sharedTable.estimatedLogicalBytes, regularTable.estimatedLogicalBytes)
         let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                                   playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
-        let format = ToneMapPass.outputFormat
-        let regular = try StreetRenderer(device: device, color: format, layout: layout, meshTable: regularTable)
-        let shared = try StreetRenderer(device: device, color: format, layout: layout, meshTable: sharedTable)
-        XCTAssertNil(regular.meshUploadTiming)
-        let timing = try XCTUnwrap(shared.meshUploadTiming)
-        XCTAssertGreaterThan(timing.geometryBuffersMS, 0)
-        XCTAssertGreaterThan(timing.texturesMS, 0)
-        XCTAssertGreaterThan(timing.materialPipelinesMS, 0)
-        XCTAssertEqual(regular.meshTextureUploads.requests, 7)
-        XCTAssertEqual(regular.meshTextureUploads.uploads, 7)
-        XCTAssertEqual(regular.meshTextureUploads.logicalUploadedBytes, 104)
-        XCTAssertEqual(shared.meshTextureUploads.requests, 7)
-        XCTAssertEqual(shared.meshTextureUploads.uploads, 4)
-        XCTAssertEqual(shared.meshTextureUploads.logicalUploadedBytes, 60)
-
+        let pipelineTable = try XCTUnwrap(SceneMeshResourceTable(entries, shareMaterialPipelines: true))
         let placements = try entries.enumerated().map { index, entry in
             let offset = Float(index - 1) * 2
             return try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: [offset, 1, 0], resource: entry.handle))
@@ -52,20 +38,49 @@ final class SceneMeshTextureSharingTests: XCTestCase {
         let view = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 1.5, 7], target: [0, 1.5, 0],
                                                   boxes: [], meshPlacements: placements))
         let empty = try XCTUnwrap(BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: [], meshPlacements: []))
-        let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
-                                                    budgetBytes: 2 * 1024 * 1024))
-        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
-        func render(_ renderer: StreetRenderer, _ scene: BoxSceneSnapshot) throws -> Data {
-            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command))
-            try targets.encodeReadback(command)
-            command.commit()
-            command.waitUntilCompleted()
-            XCTAssertEqual(command.status, .completed)
-            return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        for hdr in [false, true] {
+            let format = hdr ? ToneMapPass.sceneFormat : ToneMapPass.outputFormat
+            let resolve = hdr ? try ToneMapPass(device: device) : nil
+            let regular = try StreetRenderer(device: device, color: format, layout: layout, meshTable: regularTable)
+            let shared = try StreetRenderer(device: device, color: format, layout: layout, meshTable: sharedTable)
+            let pipelineShared = try StreetRenderer(device: device, color: format, layout: layout, meshTable: pipelineTable)
+            XCTAssertEqual(regular.meshPipelines.requests, 3)
+            XCTAssertEqual(regular.meshPipelines.creations, 3)
+            XCTAssertEqual(pipelineShared.meshPipelines.requests, 3)
+            XCTAssertEqual(pipelineShared.meshPipelines.creations, 2)
+            XCTAssertEqual(pipelineShared.meshTextureUploads, regular.meshTextureUploads)
+            XCTAssertNil(regular.meshUploadTiming)
+            let timing = try XCTUnwrap(shared.meshUploadTiming)
+            XCTAssertGreaterThan(timing.geometryBuffersMS, 0)
+            XCTAssertGreaterThan(timing.texturesMS, 0)
+            XCTAssertGreaterThan(timing.materialPipelinesMS, 0)
+            XCTAssertEqual(regular.meshTextureUploads.requests, 7)
+            XCTAssertEqual(regular.meshTextureUploads.uploads, 7)
+            XCTAssertEqual(regular.meshTextureUploads.logicalUploadedBytes, 104)
+            XCTAssertEqual(shared.meshTextureUploads.requests, 7)
+            XCTAssertEqual(shared.meshTextureUploads.uploads, 4)
+            XCTAssertEqual(shared.meshTextureUploads.logicalUploadedBytes, 60)
+
+            let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
+                                                        budgetBytes: 2 * 1024 * 1024, hdr: hdr))
+            let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+            func render(_ renderer: StreetRenderer, _ scene: BoxSceneSnapshot) throws -> Data {
+                let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command))
+                if let resolve {
+                    let source = try XCTUnwrap(targets.radiance)
+                    XCTAssertTrue(resolve.encode(source: source, output: targets.output, command: command))
+                }
+                try targets.encodeReadback(command)
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+            }
+            let original = try render(regular, view)
+            XCTAssertNotEqual(original, try render(regular, empty))
+            XCTAssertEqual(try render(shared, view), original)
+            XCTAssertEqual(try render(pipelineShared, view), original)
         }
-        let original = try render(regular, view)
-        XCTAssertNotEqual(original, try render(regular, empty))
-        XCTAssertEqual(try render(shared, view), original)
     }
 }

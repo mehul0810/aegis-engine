@@ -97,6 +97,17 @@ def check(executable, directory):
         raise SystemExit(f"Missing storefront render or mapped material evidence: {report}")
     reports.append(report)
 
+    shared_result = subprocess.run([executable, "--asset-pipeline-report", source, "--share-material-pipelines"],
+                                   capture_output=True, text=True, check=True, timeout=20)
+    pipeline_shared = json.loads(shared_result.stdout)
+    requests = (report["pipelineRequests"], pipeline_shared["pipelineRequests"])
+    creations = (report["pipelineCreations"], pipeline_shared["pipelineCreations"])
+    if (requests != (4, 4) or creations != (4, 2) or not pipeline_shared["shareMaterialPipelines"]
+            or pipeline_shared["visibleChangedPixels"] != report["visibleChangedPixels"]
+            or pipeline_shared["textureUploads"] != report["textureUploads"]):
+        raise SystemExit(f"Unexpected storefront pipeline reuse: {pipeline_shared}")
+    reports.append(pipeline_shared)
+
     charge = report["logicalMeshBytes"]
     if report["logicalMeshBudgetBytes"] != 8 * 1024 * 1024:
         raise SystemExit(f"The default registration budget changed: {report}")

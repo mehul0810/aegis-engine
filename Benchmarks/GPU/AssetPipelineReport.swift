@@ -67,6 +67,9 @@ private struct AssetReport: Encodable {
     let logicalMeshBytes: Int
     let logicalMeshBudgetBytes: Int
     let shareIdenticalTextures: Bool
+    let shareMaterialPipelines: Bool
+    let pipelineRequests: Int
+    let pipelineCreations: Int
     let textureRequests: Int
     let textureUploads: Int
     let logicalTextureUploadedBytes: Int
@@ -96,7 +99,8 @@ private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
     return (result, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
 }
 
-func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, logicalByteBudget: Int) throws {
+func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, shareMaterialPipelines: Bool,
+                            logicalByteBudget: Int) throws {
     let fileExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
     guard fileExtension == "gltf" || fileExtension == "glb" else { throw AssetPipelineError.invalidExtension }
     let input = try StaticGLTFCompileCommand.readBounded(path: path)
@@ -106,7 +110,8 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, logicalB
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
     guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)],
                                              shareIdenticalTextures: shareIdenticalTextures,
-                                             measureUploadTiming: true, logicalByteBudget: logicalByteBudget) else {
+                                             measureUploadTiming: true, logicalByteBudget: logicalByteBudget,
+                                             shareMaterialPipelines: shareMaterialPipelines) else {
         throw AssetPipelineError.meshBudget(logicalByteBudget)
     }
     let binary = try StaticMeshPack.encodeBinary(mesh)
@@ -214,7 +219,8 @@ private func measureAssetRendering(
     return try AssetReport(
         sourceFormat: sourceFormat, inputBytes: inputBytes, jsonBytes: jsonBytes, binaryBytes: binaryBytes,
         logicalMeshBytes: table.estimatedLogicalBytes, logicalMeshBudgetBytes: table.logicalByteBudget,
-        shareIdenticalTextures: table.shareIdenticalTextures,
+        shareIdenticalTextures: table.shareIdenticalTextures, shareMaterialPipelines: table.shareMaterialPipelines,
+        pipelineRequests: renderer.meshPipelines.requests, pipelineCreations: renderer.meshPipelines.creations,
         textureRequests: renderer.meshTextureUploads.requests, textureUploads: renderer.meshTextureUploads.uploads,
         logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),

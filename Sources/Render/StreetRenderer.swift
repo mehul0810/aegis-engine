@@ -112,6 +112,7 @@ public final class StreetRenderer {
     private let meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
+    public let meshPipelines: SceneMeshPipelineStatistics
     private let skinnedMesh: (handle: SceneMeshResourceTable.Handle, pass: SkinDeformationPass)?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
@@ -298,6 +299,7 @@ public final class StreetRenderer {
         }
         let uploadTimer = meshTable?.measureUploadTiming == true ? SceneMeshUploadTimer() : nil
         var registeredTextureUploads = SceneMeshTextureUploads(shareIdentical: meshTable?.shareIdenticalTextures == true)
+        var registeredPipelines = SceneMeshPipelineCache(share: meshTable?.shareMaterialPipelines == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
                         registered: Bool = false) throws -> Decoration {
             let timer = registered ? uploadTimer : nil
@@ -305,9 +307,6 @@ public final class StreetRenderer {
                                 _ operation: () throws -> Value) rethrows -> Value {
                 if let timer { return try timer.measure(stage, operation) }
                 return try operation()
-            }
-            func makePipeline() throws -> any MTLRenderPipelineState {
-                try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
             }
             func upload(mapped: Bool, width: Int, height: Int, rgba: [UInt8],
                         format: MTLPixelFormat) throws -> any MTLTexture {
@@ -380,7 +379,8 @@ public final class StreetRenderer {
                     normalMap = nil
                 }
                 let factors = material.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
-                let materialPipeline: (any MTLRenderPipelineState)?
+                let function: String
+                let pipelineLabel: String
                 if factors != nil || texture != nil {
                     let unshadowed = mapped ? "street_fragment_material_mapped" :
                         (factors == nil ? "street_fragment_textured" :
@@ -390,29 +390,31 @@ public final class StreetRenderer {
                         (factors == nil ? "street_fragment_textured_probe" :
                             (texture == nil ? "street_fragment_material_probe" : "street_fragment_material_textured_probe"))
                     let probeFunction = probeBase + (directionalShadow == nil ? "" : "_shadow") + (isHDR ? "_hdr" : "")
-                    let function = normalDistribution != nil ? "street_fragment_material_normal_distribution" :
+                    function = normalDistribution != nil ? "street_fragment_material_normal_distribution" :
                         (diffuseProbe != nil && factors != nil ? probeFunction :
                             (environment != nil && factors != nil ? shadowed + "_environment" : shadowed))
-                    let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
+                    pipelineLabel = factors == nil ? "Street / textured opaque" : "Street / metallic roughness reference"
+                } else {
+                    // The instanced-material fragment stage expects a palette. Registered
+                    // mesh instances use a different buffer, so use the compatible legacy shader.
+                    let base = directionalShadow == nil ? "street_fragment" : "street_fragment_shadow"
+                    function = base + (isHDR ? "_hdr" : "")
+                    pipelineLabel = "Street / legacy decoration"
+                }
+                let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
+                func makePipeline() throws -> any MTLRenderPipelineState {
                     guard let fragment = library.makeFunction(name: function),
                           let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
-                    d.label = factors == nil ? "Street / textured opaque" : "Street / metallic roughness reference"
+                    d.label = pipelineLabel
                     d.vertexFunction = vertex
                     d.fragmentFunction = fragment
-                    materialPipeline = try makePipeline()
+                    return try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
+                }
+                let materialPipeline: any MTLRenderPipelineState
+                if registered {
+                    materialPipeline = try registeredPipelines.pipeline(vertex: vertexFunction, fragment: function,
+                                                                        create: makePipeline)
                 } else {
-                    // The renderer's top-level pipeline may be the instanced-material
-                    // shader, whose fragment stage expects a palette at buffer 1. A
-                    // static mesh's identity instance buffer is not that palette, so
-                    // give legacy-shaded decoration its own compatible fragment path.
-                    let base = directionalShadow == nil ? "street_fragment" : "street_fragment_shadow"
-                    let function = base + (isHDR ? "_hdr" : "")
-                    guard let fragment = library.makeFunction(name: function) else { throw RenderError.resources }
-                    let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
-                    guard let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
-                    d.label = "Street / legacy decoration"
-                    d.vertexFunction = vertex
-                    d.fragmentFunction = fragment
                     materialPipeline = try makePipeline()
                 }
                 resources[material.handle] = DecorationMaterial(
@@ -432,6 +434,7 @@ public final class StreetRenderer {
             ($0.handle, try uploadMesh($0.mesh, distribution: nil, registered: true))
         })
         meshTextureUploads = registeredTextureUploads.statistics
+        meshPipelines = registeredPipelines.statistics
         meshUploadTiming = uploadTimer?.result
         instanceCount = props.count
     }
