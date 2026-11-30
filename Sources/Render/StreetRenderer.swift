@@ -437,6 +437,26 @@ public final class StreetRenderer {
         return diagnostic
     }
 
+    private enum FrameInput {
+        case street(SceneSnapshot)
+        case boxes(BoxSceneSnapshot)
+
+        var driving: Bool {
+            if case let .street(scene) = self { return scene.driving }
+            return false
+        }
+    }
+
+    /// Encode an explicit view and bounded box list alongside the renderer's static layout.
+    /// This path opts out of follow-camera and temporal diagnostics. It reports `.legacy`
+    /// through the follow-camera status API.
+    @discardableResult
+    public func encode(snapshot: BoxSceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+                       command: any MTLCommandBuffer) -> Bool {
+        encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
+                   motionDiagnostic: nil, referenceRasterShift: nil)
+    }
+
     /// Opt-in callers must supply elapsed seconds since the last successful submission.
     /// A successful encode advances the session; callers must submit that command buffer.
     /// With directional shadows enabled, `command` must come from this renderer's queue.
@@ -446,7 +466,7 @@ public final class StreetRenderer {
     public func encode(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer, elapsed: Float? = nil,
                        motionDiagnostic: StreetMotionDiagnostic? = nil) -> Bool {
-        encodeImpl(scene: scene, aspect: aspect, pass: pass, command: command, elapsed: elapsed,
+        encodeImpl(input: .street(scene), aspect: aspect, pass: pass, command: command, elapsed: elapsed,
                    motionDiagnostic: motionDiagnostic, referenceRasterShift: nil)
     }
 
@@ -460,11 +480,11 @@ public final class StreetRenderer {
         guard StreetReferenceRasterShift.matrix(rasterShiftPixels,width:motionDiagnostic.width,height:motionDiagnostic.height) != nil else {
             motionDiagnostic.invalidate(.invalidInput); return false
         }
-        return encodeImpl(scene: scene, aspect: aspect, pass: pass, command: command, elapsed: nil,
+        return encodeImpl(input: .street(scene), aspect: aspect, pass: pass, command: command, elapsed: nil,
                           motionDiagnostic: motionDiagnostic, referenceRasterShift: rasterShiftPixels)
     }
 
-    private func encodeImpl(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+    private func encodeImpl(input: FrameInput, aspect: Float, pass: MTLRenderPassDescriptor,
                             command: any MTLCommandBuffer, elapsed: Float?,
                             motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?) -> Bool {
         cameraDiagnostic = nil
@@ -476,6 +496,7 @@ public final class StreetRenderer {
             (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
         }
         if let active = activeMotionDiagnostic {
+            if case .boxes = input { return false }
             guard command.commandQueue === queue, command.status == .notEnqueued else {
                 active.invalidate(.invalidInput); return false
             }
@@ -503,16 +524,30 @@ public final class StreetRenderer {
             }
         }
         var next = cameraSession
-        let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
-        cameraStatus = cameraView.status
-        cameraDiagnostic = next.lastDiagnostic
-        guard let eye = cameraView.eye else {
-            // Persist rejected seeds and mode changes, but never render an unchecked eye.
-            cameraSession = next
-            (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
-            return false
+        let eye: SIMD3<Float>
+        let target: SIMD3<Float>
+        let moving: [Instance]
+        switch input {
+        case let .street(scene):
+            let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
+            cameraStatus = cameraView.status
+            cameraDiagnostic = next.lastDiagnostic
+            guard let resolved = cameraView.eye else {
+                // Persist rejected seeds and mode changes, but never render an unchecked eye.
+                cameraSession = next
+                (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+                return false
+            }
+            eye = resolved
+            target = cameraView.target
+            moving = Self.actors(scene)
+        case let .boxes(snapshot):
+            eye = snapshot.eye
+            target = snapshot.target
+            cameraStatus = .legacy
+            next.reset()
+            moving = snapshot.boxes.map { Instance($0.center, $0.size, $0.linearColor, heading: $0.headingRadians) }
         }
-        let target = cameraView.target
         var viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
         if let shift = referenceRasterShift, shift != .zero, let diagnostic = motionDiagnostic {
             guard let rasterShift=StreetReferenceRasterShift.matrix(shift,width:diagnostic.width,height:diagnostic.height) else {
@@ -522,12 +557,11 @@ public final class StreetRenderer {
         }
         var motionFrame: StreetMotionFrame?
         if let diagnostic = motionDiagnostic {
-            guard let frame = diagnostic.prepare(matrix: viewProjection, cameraEpoch: cameraEpoch, driving: scene.driving) else {
+            guard let frame = diagnostic.prepare(matrix: viewProjection, cameraEpoch: cameraEpoch, driving: input.driving) else {
                 diagnostic.invalidate(.invalidInput); return false
             }
             motionFrame = frame
         }
-        let moving = Self.actors(scene)
         if let shadow {
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadow.texture
@@ -545,10 +579,12 @@ public final class StreetRenderer {
             depthView.setVertexBuffer(mesh, offset: 0, index: 0)
             depthView.setVertexBuffer(street, offset: 0, index: 1)
             depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
-            moving.withUnsafeBytes {
-                if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
+            if !moving.isEmpty {
+                moving.withUnsafeBytes {
+                    if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
+                }
+                depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
             }
-            depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
             if let decoration {
                 var identity = Instance(.zero, SIMD3(repeating: 1), decoration.firstTint)
                 depthView.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
@@ -635,10 +671,12 @@ public final class StreetRenderer {
             view.setVertexBuffer(street, offset: 0, index: 1)
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
         }
-        moving.withUnsafeBytes {
-            if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
+        if !moving.isEmpty {
+            moving.withUnsafeBytes {
+                if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
+            }
+            view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
-        view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         if let decoration {
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
             if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }

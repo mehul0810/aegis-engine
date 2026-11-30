@@ -359,11 +359,13 @@
     {
       "id": "generic_scene_render_snapshots",
       "area": "rendering",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The lab translates fixed street simulation structures into renderer-specific inputs.",
-      "limitations": "No reusable immutable scene snapshot API covers multiple views, layers, generic entities, or interpolated simulation state.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "StreetRenderer accepts an immutable explicit camera and bounded box list independently of the gameplay snapshot.",
+      "limitations": "The explicit path uses the lab static layout, a fixed projection and box instances only. Generic mesh handles, multiple views, layers, stable identity, and interpolated state are open.",
       "evidence": [
+        "Sources/Render/BoxSceneSnapshot.swift",
+        "Tests/Rendering/BoxSceneSnapshotTests.swift",
         "Sources/Core/Simulation.swift",
         "Sources/Render/StreetRenderer.swift",
         "Documentation/architecture/runtime-plan.md"
@@ -621,7 +623,7 @@
         "generic_scene_render_snapshots",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Build a bounded generic scene submission contract on the native SDR/HDR pass consumer. Verify authored scene output and native interactive resize and presentation before migrating more passes.",
+      "nextGate": "Extend the bounded explicit view and box snapshot to reusable static mesh submissions and resource handles. Verify authored output and native interactive resize and presentation before migrating more passes.",
       "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
       "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
       "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",
