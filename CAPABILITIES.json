@@ -226,7 +226,7 @@
       "id": "diffuse_image_based_lighting",
       "area": "rendering",
       "summary": "An opt-in bounded equirectangular probe is reduced to nine diffuse spherical-harmonic coefficients for selected material paths.",
-      "limitations": "The native lab can load a bounded linear-sRGB RGBE source. No specular image lighting, local probe blending, probe residency system, or production environment validation.",
+      "limitations": "The native lab can load bounded linear-sRGB RGBE, and direct renderer clients can crossfade global diffuse coefficients. Specular image lighting, local probe selection, residency, and production environment validation remain open.",
       "evidence": [
         "Sources/Assets/RadianceEnvironmentImage.swift",
         "Documentation/adr/0051-bounded-rgbe-diffuse-input.md",

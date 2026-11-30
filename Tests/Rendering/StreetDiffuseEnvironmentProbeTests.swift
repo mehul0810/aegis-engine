@@ -1,4 +1,7 @@
+import AegisCore
 import AegisMetal
+import Foundation
+import Metal
 import simd
 import XCTest
 
@@ -14,6 +17,89 @@ final class StreetDiffuseEnvironmentProbeTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(probe.diffuseRadiance(normal: normal)).y, color.y, accuracy: 1e-6)
             XCTAssertEqual(try XCTUnwrap(probe.diffuseRadiance(normal: normal)).z, color.z, accuracy: 1e-6)
         }
+    }
+
+    func testInterpolatedProbeMatchesBlendingTheTexelsFirst() throws {
+        let width = 16, height = 8
+        let pixels = (0..<(width * height)).map { index -> SIMD3<Float> in
+            let green = Float(index / width) / Float(height)
+            let blue = Float(index % width) / Float(width)
+            return [1, green, blue]
+        }
+        let reversed = Array(pixels.reversed()).map { $0 * 2 }
+        let from = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: width, height: height, linearRGB: pixels))
+        let to = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: width, height: height, linearRGB: reversed))
+        let weight: Float = 0.25
+        let mixedPixels = zip(pixels, reversed).map { $0 * (1 - weight) + $1 * weight }
+        let expected = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: width, height: height,
+                                                                  linearRGB: mixedPixels))
+        let animated = try XCTUnwrap(from.interpolated(to: to, weight: weight))
+        XCTAssertEqual(from.interpolated(to: to, weight: 0), from)
+        XCTAssertEqual(from.interpolated(to: to, weight: 1), to)
+        for invalid: Float in [-1, 1.1, .nan, .infinity] {
+            XCTAssertNil(from.interpolated(to: to, weight: invalid))
+        }
+        for normal: SIMD3<Float> in [[0, 1, 0], [0, -1, 0], [1, 0, 0], [0.3, 0.2, 0.4]] {
+            let actual = try XCTUnwrap(animated.diffuseRadiance(normal: normal))
+            let oracle = try XCTUnwrap(expected.diffuseRadiance(normal: normal))
+            for lane in 0..<3 { XCTAssertEqual(actual[lane], oracle[lane], accuracy: 0.00001) }
+        }
+    }
+
+    func testRendererCopiesDiffuseCoefficientsForQueuedFrames() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        func constant(_ radiance: SIMD3<Float>) throws -> StreetDiffuseEnvironmentProbe {
+            try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 8, height: 4,
+                                                        linearRGB: .init(repeating: radiance, count: 32)))
+        }
+        let first = try constant([0.2, 0.5, 1])
+        let second = try constant([1.4, 0.7, 0.1])
+        let midpoint = try XCTUnwrap(first.interpolated(to: second, weight: 0.5))
+        let oracle = try constant([0.8, 0.6, 0.55])
+        let vertices = [SceneMesh.Vertex(position: [-0.9, -0.5, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [0.9, -0.5, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [0, 0.8, 0], normal: [0, 0, 1])]
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7))
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [0.6, 0.6, 0.6],
+                                           metallicRoughness: factors))
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]))
+        let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
+                                  playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
+        let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: [0, 1, 0], resource: handle))
+        let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 1, 4], target: [0, 1, 0],
+                                                   boxes: [], meshPlacements: [placement]))
+        let format = ToneMapPass.outputFormat
+        let renderer = try StreetRenderer(device: device, color: format, layout: layout, diffuseProbe: first, meshTable: table)
+        let firstReference = try StreetRenderer(device: device, color: format, layout: layout, diffuseProbe: first, meshTable: table)
+        let middleReference = try StreetRenderer(device: device, color: format, layout: layout, diffuseProbe: oracle, meshTable: table)
+        let disabled = try StreetRenderer(device: device, color: format, layout: layout, meshTable: table)
+        XCTAssertFalse(disabled.updateDiffuseProbe(second))
+
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 2 * 1024 * 1024))
+        func encode(_ renderer: StreetRenderer) throws -> (any MTLCommandBuffer, StreetOffscreenBindings) {
+            let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command))
+            try targets.encodeReadback(command)
+            return (command, targets)
+        }
+        func finish(_ work: (any MTLCommandBuffer, StreetOffscreenBindings)) -> Data {
+            work.0.commit()
+            work.0.waitUntilCompleted()
+            XCTAssertEqual(work.0.status, .completed)
+            return Data(bytes: work.1.readback.contents(), count: plan.readbackBytes)
+        }
+
+        let old = try encode(renderer)
+        XCTAssertTrue(renderer.updateDiffuseProbe(midpoint))
+        let current = try encode(renderer)
+        let oldPixels = finish(old)
+        let currentPixels = finish(current)
+        XCTAssertNotEqual(oldPixels, currentPixels)
+        XCTAssertEqual(oldPixels, finish(try encode(firstReference)))
+        XCTAssertEqual(currentPixels, finish(try encode(middleReference)))
     }
 
     func testLowOrderDiffuseAgainstIndependentSphereIntegral() throws {

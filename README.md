@@ -52,7 +52,7 @@ To retain matched synthetic images, create an empty directory and pass `--shadow
 
 `swift run -c release aegis-demo --environment-lab` enables the three synthetic instanced material groups and a bounded analytic sky/ground reference. Consumers can pass `StreetEnvironment(upperRadiance:lowerRadiance:)` as `environment:` to the renderer or native host; it affects only opted-in metallic–roughness materials. The lab can combine it with `--mapped-material-lab` and `--shadow-lab`. This is not image-based probe lighting or calibrated exposure; see [the environment decision](Documentation/adr/0007-analytic-environment-reference.md).
 
-Use `aegis-demo --diffuse-linear-srgb-hdr INPUT.hdr` to load a bounded RGBE image for diffuse PBR lighting. See [the HDR input contract](Documentation/adr/0051-bounded-rgbe-diffuse-input.md).
+Use `aegis-demo --diffuse-linear-srgb-hdr INPUT.hdr` to load a bounded RGBE image for diffuse PBR lighting. See [the HDR input contract](Documentation/adr/0051-bounded-rgbe-diffuse-input.md). Direct renderer clients can update or crossfade global diffuse probes using the [probe API](Documentation/adr/0021-diffuse-image-probe.md#global-crossfades).
 
 `aegis-benchmark --ibl-probe-check` separately compares a synthetic directional HDR image against the analytic environment and a numerical reference on three offscreen material swatches. Add `--evidence-dir EXISTING_DIR` to retain bounded tone-mapped PPMs without overwriting. This expensive fixed-normal experiment does not enable an image probe in the renderer; see [the probe decision](Documentation/adr/0017-hdr-probe-offscreen-reference.md).
 

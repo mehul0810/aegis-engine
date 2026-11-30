@@ -63,6 +63,21 @@ public struct StreetDiffuseEnvironmentProbe: Equatable, Sendable {
         }
     }
 
+    private init(shaderCoefficients: [SIMD4<Float>]) {
+        self.shaderCoefficients = shaderCoefficients
+    }
+
+    /// Mixes two environments in linear SH space before the shader's nonnegative clamp.
+    /// The endpoint probes are preserved exactly.
+    public func interpolated(to other: Self, weight: Float) -> Self? {
+        guard (0...1).contains(weight) else { return nil }
+        if weight == 0 { return self }
+        if weight == 1 { return other }
+        return Self(shaderCoefficients: zip(shaderCoefficients, other.shaderCoefficients).map {
+            $0 * (1 - weight) + $1 * weight
+        })
+    }
+
     /// Evaluates the normalized diffuse response, E/π, for a world-space surface normal.
     /// High-frequency negative lobes from the finite SH projection are clamped to black.
     public func diffuseRadiance(normal: SIMD3<Float>) -> SIMD3<Float>? {

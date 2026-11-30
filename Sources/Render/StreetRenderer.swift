@@ -115,7 +115,7 @@ public final class StreetRenderer {
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
-    private let diffuseProbe: StreetDiffuseEnvironmentProbe?
+    private var diffuseProbe: StreetDiffuseEnvironmentProbe?
     private struct FrontageResources {
         let selection: StreetFrontageSelection
         let pipeline: any MTLRenderPipelineState
@@ -443,6 +443,15 @@ public final class StreetRenderer {
             }
         }
         return texture
+    }
+
+    /// Replaces the diffuse coefficients for future encodes on this renderer's owner.
+    /// A renderer must have opted into the diffuse probe pipelines at initialization.
+    @discardableResult
+    public func updateDiffuseProbe(_ probe: StreetDiffuseEnvironmentProbe) -> Bool {
+        guard diffuseProbe != nil else { return false }
+        diffuseProbe = probe
+        return true
     }
 
     /// Reset at route resets and discontinuous teleports. Each renderer owns its own session.

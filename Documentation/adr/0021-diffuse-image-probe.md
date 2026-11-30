@@ -23,3 +23,20 @@ On an Apple M1 Max, the same offscreen street snapshot and mapped diffuse swatch
 ## Limits and review triggers
 
 L2 truncation removes higher-frequency diffuse detail and may produce negative lobes, which the shader clamps to zero. The original probe consumes decoded RGB. [ADR 0051](0051-bounded-rgbe-diffuse-input.md) adds a bounded RGBE file path for the native lab. Probe residency, blending, parallax correction and specular lookup remain open. There is no evidence yet from a licensed production environment, a visible gameplay route or a sustained hardware capture. Revisit probe import and residency with the asset pipeline. Do not promote the rejected prefilter to the renderer until it passes the existing grazing and held-out directional gates. A later specular solution must also report same-workload memory, motion and GPU cost.
+
+## Global crossfades
+
+Use `interpolated(to:weight:)` to blend two validated probes in linear SH
+space. Endpoints preserve their exact coefficients and out-of-range or
+nonfinite weights are rejected. This agrees with blending two source
+images before projection when their sampling coordinates match.
+
+`StreetRenderer.updateDiffuseProbe` lets the owner change coefficients
+for future encodes on a renderer initialized with the diffuse probe
+pipelines. It does not rebuild pipelines or retain either source image.
+The existing Metal uniform copy keeps already encoded work isolated.
+A matched physical Metal test encoded two frames before submission,
+updated the probe between them, and compared each frame byte for byte
+to a separate constant-radiance control. This crossfade is global to the
+renderer. Local probe selection, specular blending and native gameplay
+timing are separate gates.
