@@ -20,3 +20,20 @@ Budget large asset reads and allocations; prefer immutable shared GPU resources 
 1. Run the offscreen benchmark at 1280×720 and native 3840×2160 with the same compiled lab to record baseline. Warm execution and GPU timing are measured; the offscreen tool intentionally doesn't model displays or frame pacing.
 2. Run the native AppKit build and repeat the route, including focus loss, entering/exiting, blocked movement and restart. Later capture native cadence with Apple's Metal Performance HUD and Instruments during a fixed warmed run.
 3. Record device GPU, OS/SDK, source revision, rendering resolution, art/config version, hardware thermal state, frame-time p95/p99, peak GPU/unified allocations and observations from the same moving shots. Verify on the base target before making external performance claims.
+
+## Camera rejection diagnostics
+
+Set `diagnosticsEnabled: true` in `StreetCameraContinuityOptions`. Offscreen consumers can read
+`StreetRenderer.cameraDiagnostic` immediately after an encode attempt. Native hosts can pass
+`cameraDiagnosticCaptured:` to `NativeStreetApp.run` or `probeWindow`. The callback runs on the main
+actor after an encode attempt with at least one rejection or a held eye. It can run before Metal submission
+and is not a presentation event. Keep any consumer-side recording bounded.
+
+Each snapshot contains up to 16 rejected candidates or aim attempts, the number omitted, and the final
+held eye and bounded aim when applicable. A hold can still pass all sampled visibility checks. The stage,
+eye, target and first failed check describe the solver's tested proposal. Frustum or movement failures
+have no obstacle identity. Obstacles use zero-based indices in `StreetLayout.pedestrianObstacles` or in the
+array used to construct `CameraOccluders`. For a room, the wall array follows the layout's building order
+and the room's public `walls` ordering. There are no persistent authored wall or volume IDs in these
+inputs, so treat the indices as stable only for an unchanged layout and volume order. Reset, driving,
+legacy use, and attempts that do not resolve the walking camera clear or omit the snapshot.

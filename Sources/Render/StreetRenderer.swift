@@ -132,6 +132,8 @@ public final class StreetRenderer {
     private let shadow: ShadowResources?
     private var cameraSession: StreetCameraSession
     public private(set) var cameraStatus: StreetCameraStatus = .legacy
+    /// The latest encode attempt's CPU camera trace, when enabled and resolved.
+    public private(set) var cameraDiagnostic: CameraContinuity.Diagnostic?
     /// Nil until an opt-in visibility encode succeeds. This renderer is single-thread owned.
     public private(set) var visibilityStatistics: StreetVisibilityStatistics?
 
@@ -419,6 +421,7 @@ public final class StreetRenderer {
     /// Reset at route resets and discontinuous teleports. Each renderer owns its own session.
     public func resetCamera() {
         cameraSession.reset(); cameraEpoch &+= 1
+        cameraDiagnostic = nil
         activeMotionDiagnostic?.invalidate(.cameraReset)
     }
 
@@ -464,6 +467,7 @@ public final class StreetRenderer {
     private func encodeImpl(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                             command: any MTLCommandBuffer, elapsed: Float?,
                             motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?) -> Bool {
+        cameraDiagnostic = nil
         guard aspect.isFinite && aspect > 0 else {
             cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
         }
@@ -501,6 +505,7 @@ public final class StreetRenderer {
         var next = cameraSession
         let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
         cameraStatus = cameraView.status
+        cameraDiagnostic = next.lastDiagnostic
         guard let eye = cameraView.eye else {
             // Persist rejected seeds and mode changes, but never render an unchecked eye.
             cameraSession = next

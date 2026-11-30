@@ -36,6 +36,65 @@ public struct CameraContinuity: Sendable {
         public let target: SIMD3<Float>?
     }
 
+    public struct Diagnostic: Equatable, Sendable {
+        public enum Obstacle: Equatable, Sendable {
+            /// Zero-based position in the supplied wall array, stable for this configuration.
+            case wall(Int)
+            /// Zero-based position in the supplied camera-only volume array.
+            case occluder(Int)
+        }
+
+        public enum Reason: Equatable, Sendable {
+            case eyeClearance(Obstacle)
+            case sweptPath(Obstacle)
+            case anchorLine(Obstacle)
+            case proxyLine(sample: Int, obstacle: Obstacle)
+            case outsideFrustum(sample: Int)
+            case invalidGeometry
+            case noMovement
+        }
+
+        public enum Stage: Equatable, Sendable {
+            case seed, priorEye, candidate(Int), candidateStep(Int), boundedAim, retreat, heldAim
+        }
+
+        public struct Rejection: Equatable, Sendable {
+            public let stage: Stage
+            public let reason: Reason
+            public let eye: SIMD3<Float>
+            public let target: SIMD3<Float>
+        }
+
+        public struct Hold: Equatable, Sendable {
+            public let eye: SIMD3<Float>
+            public let target: SIMD3<Float>
+            public let proxySamplesVisible: Bool
+        }
+
+        /// Storage is limited to a single solver call.
+        public static let rejectionLimit = 16
+        public fileprivate(set) var rejections: [Rejection] = []
+        public fileprivate(set) var omittedRejections = 0
+        public fileprivate(set) var hold: Hold?
+    }
+
+    private let diagnosticsEnabled: Bool
+    public private(set) var lastDiagnostic: Diagnostic?
+
+    private mutating func startDiagnostic() {
+        lastDiagnostic = diagnosticsEnabled ? Diagnostic() : nil
+    }
+
+    private mutating func reject(_ stage: Diagnostic.Stage, _ reason: Diagnostic.Reason,
+                                 eye: SIMD3<Float>, target: SIMD3<Float>) {
+        guard let count = lastDiagnostic?.rejections.count else { return }
+        if count < Diagnostic.rejectionLimit {
+            lastDiagnostic?.rejections.append(.init(stage: stage, reason: reason, eye: eye, target: target))
+        } else {
+            lastDiagnostic?.omittedRejections += 1
+        }
+    }
+
     /// Maximum change of the rendered view direction, in radians per second.
     public static let maximumAimSpeed: Float = 2
     public static let maximumWalls = 128
@@ -53,12 +112,13 @@ public struct CameraContinuity: Sendable {
     /// Accepts at most 128 validated walls and 64 occluders. `anticipation` is a horizontal
     /// radius in 0...32 metres; `speed` is a maximum eye speed in 0.1...20 metres per second.
     public init?(proxy: CameraVisibilityProxy, walls: [Bounds], occluders: CameraOccluders,
-                 anticipation: Float, speed: Float) {
+                 anticipation: Float, speed: Float, diagnosticsEnabled: Bool = false) {
         guard walls.count <= Self.maximumWalls, (0...32).contains(anticipation),
               (0.1...20).contains(speed), walls.allSatisfy({ wall in
                   (-1024...1024).contains(wall.lower.x) && (-1024...1024).contains(wall.lower.y)
                       && (-1024...1024).contains(wall.upper.x) && (-1024...1024).contains(wall.upper.y)
               }) else { return nil }
+        self.diagnosticsEnabled = diagnosticsEnabled
         self.proxy = proxy
         self.walls = walls
         self.occluders = occluders
@@ -67,15 +127,17 @@ public struct CameraContinuity: Sendable {
     }
 
     /// Forget the previous eye at route resets or mode changes.
-    public mutating func reset() { previous = nil; previousForward = nil; previousAnchor = nil; seedRejected = false }
+    public mutating func reset() { previous = nil; previousForward = nil; previousAnchor = nil; seedRejected = false; lastDiagnostic = nil }
 
     /// Validate and retain an existing eye before opting in during a session. Call `reset` first.
     /// A rejected seed leaves the solver uninitialized; no unsafe eye is returned.
     public mutating func seed(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float) -> Outcome {
+        startDiagnostic()
         guard previous == nil, !seedRejected, inputsValid(anchor: anchor, target: target, eye: eye, aspect: aspect) else {
             return .invalidInput
         }
-        guard visible(eye: eye, anchor: anchor, target: target, aspect: aspect) else {
+        if let reason = visibilityFailure(eye: eye, anchor: anchor, target: target, aspect: aspect) {
+            reject(.seed, reason, eye: eye, target: target)
             seedRejected = true
             return .noInitialView
         }
@@ -90,6 +152,7 @@ public struct CameraContinuity: Sendable {
     /// The caller controls the aim point, so changes in camera orientation are not bounded here.
     public mutating func update(anchor: SIMD3<Float>, target: SIMD3<Float>, preferredEye: SIMD3<Float>,
                                 aspect: Float, elapsed: Float) -> Outcome {
+        startDiagnostic()
         guard inputsValid(anchor: anchor, target: target, eye: preferredEye, aspect: aspect),
               elapsed.isFinite, elapsed >= 0 else { return .invalidInput }
         guard !seedRejected else { return .noInitialView }
@@ -104,7 +167,10 @@ public struct CameraContinuity: Sendable {
             let dz = max(0, max(volume.lower.z - anchor.z, anchor.z - volume.upper.z))
             return dx * dx + dz * dz <= anticipation * anticipation
         }
-        if let previous, !cameraClear(previous) { return .invalidInput }
+        if let previous, let reason = eyeFailure(previous) {
+            reject(.priorEye, reason, eye: previous, target: target)
+            return .invalidInput
+        }
 
         // Seven direct candidates plus two bounded waypoints around a blocked direct path.
         for index in 0..<9 {
@@ -125,25 +191,42 @@ public struct CameraContinuity: Sendable {
             case 7: candidate = SIMD3(preferredEye.x + right.x * 3, lowerHeight, preferredEye.z + right.y * 3)
             default: candidate = SIMD3(preferredEye.x - right.x * 3, lowerHeight, preferredEye.z - right.y * 3)
             }
-            guard visible(eye: candidate, anchor: anchor, target: target, aspect: aspect) else { continue }
+            if let reason = visibilityFailure(eye: candidate, anchor: anchor, target: target, aspect: aspect) {
+                reject(.candidate(index), reason, eye: candidate, target: target)
+                continue
+            }
             guard let previous else {
                 self.previous = candidate
                 return .tracking(eye: candidate)
             }
             let delta = candidate - previous
             let distance = simd_length(delta)
-            guard distance.isFinite else { continue }
-            if (index == 5 || index == 6) && distance <= 0.00001 { continue }
+            guard distance.isFinite else {
+                reject(.candidate(index), .invalidGeometry, eye: candidate, target: target)
+                continue
+            }
+            if (index == 5 || index == 6) && distance <= 0.00001 {
+                reject(.candidate(index), .noMovement, eye: candidate, target: target)
+                continue
+            }
             let next = distance <= limit || distance == 0 ? candidate : previous + delta * (limit / distance)
-            if distance > 0.00001 && next == previous { continue }
-            guard sweptClear(from: previous, to: next),
-                  visible(eye: next, anchor: anchor, target: target, aspect: aspect) else { continue }
+            if distance > 0.00001 && next == previous {
+                reject(.candidateStep(index), .noMovement, eye: next, target: target)
+                continue
+            }
+            if let reason = sweepFailure(from: previous, to: next)
+                ?? visibilityFailure(eye: next, anchor: anchor, target: target, aspect: aspect) {
+                reject(.candidateStep(index), reason, eye: next, target: target)
+                continue
+            }
             self.previous = next
             return .tracking(eye: next)
         }
         guard let previous else { return .noInitialView }
-        return .blocked(heldEye: previous, proxySamplesVisible: visible(eye: previous, anchor: anchor,
-                                                                        target: target, aspect: aspect))
+        let failure = visibilityFailure(eye: previous, anchor: anchor, target: target, aspect: aspect)
+        if let failure { reject(.heldAim, failure, eye: previous, target: target) }
+        lastDiagnostic?.hold = .init(eye: previous, target: target, proxySamplesVisible: failure == nil)
+        return .blocked(heldEye: previous, proxySamplesVisible: failure == nil)
     }
 
     /// A seeded update that also bounds rendered aim rotation and validates the resulting view.
@@ -151,22 +234,27 @@ public struct CameraContinuity: Sendable {
     /// A blocked result may still report false if geometry or the bounded aim prevents visibility.
     public mutating func updateFramed(anchor: SIMD3<Float>, target: SIMD3<Float>, preferredEye: SIMD3<Float>,
                                       aspect: Float, elapsed: Float) -> FramedOutcome {
+        startDiagnostic()
         guard let oldEye = previous, let oldForward = previousForward else {
             return FramedOutcome(placement: seedRejected ? .noInitialView : .invalidInput, target: nil)
         }
         var trial = self
         let placement = trial.update(anchor: anchor, target: target, preferredEye: preferredEye,
                                      aspect: aspect, elapsed: elapsed)
+        lastDiagnostic = trial.lastDiagnostic
+        lastDiagnostic?.hold = nil
+        // The unframed trial's hold is provisional. The final bounded aim is tested below.
+        if lastDiagnostic?.rejections.last?.stage == .heldAim { lastDiagnostic?.rejections.removeLast() }
         var stationaryTracking: (target: SIMD3<Float>, forward: SIMD3<Float>)?
         switch placement {
         case .invalidInput, .noInitialView:
             return FramedOutcome(placement: placement, target: nil)
         case let .tracking(eye):
-            let framed = frame(eye: eye, anchor: anchor, target: target, aspect: aspect,
+            let framed = frame(stage: .boundedAim, eye: eye, anchor: anchor, target: target, aspect: aspect,
                                previousForward: oldForward, elapsed: elapsed)
             if framed.visible {
                 if eye != oldEye {
-                    self = trial
+                    previous = trial.previous
                     previousForward = framed.forward
                     previousAnchor = anchor
                     return FramedOutcome(placement: .tracking(eye: eye), target: framed.target)
@@ -181,8 +269,8 @@ public struct CameraContinuity: Sendable {
         // and is independently checked with the bounded rendered aim.
         if let priorAnchor = previousAnchor,
            let nextEye = retreatingEye(eye: oldEye, anchor: anchor, priorAnchor: priorAnchor,
-                                       aspect: aspect, elapsed: elapsed) {
-            let moved = frame(eye: nextEye, anchor: anchor, target: target, aspect: aspect,
+                                       target: target, aspect: aspect, elapsed: elapsed) {
+            let moved = frame(stage: .retreat, eye: nextEye, anchor: anchor, target: target, aspect: aspect,
                               previousForward: oldForward, elapsed: elapsed)
             if moved.visible {
                 previous = nextEye
@@ -192,23 +280,24 @@ public struct CameraContinuity: Sendable {
             }
         }
         if let stationaryTracking {
-            self = trial
+            previous = trial.previous
             previousForward = stationaryTracking.forward
             previousAnchor = anchor
             return FramedOutcome(placement: .tracking(eye: oldEye), target: stationaryTracking.target)
         }
         // Do not commit a proposed eye if its bounded aim cannot frame the proxy. The
         // previous collision-free eye is retained, and visibility is tested independently.
-        let held = frame(eye: oldEye, anchor: anchor, target: target, aspect: aspect,
+        let held = frame(stage: .heldAim, eye: oldEye, anchor: anchor, target: target, aspect: aspect,
                          previousForward: oldForward, elapsed: elapsed)
+        lastDiagnostic?.hold = .init(eye: oldEye, target: held.target, proxySamplesVisible: held.visible)
         previousForward = held.forward
         previousAnchor = anchor
         return FramedOutcome(placement: .blocked(heldEye: oldEye, proxySamplesVisible: held.visible),
                              target: held.target)
     }
 
-    private func retreatingEye(eye: SIMD3<Float>, anchor: SIMD3<Float>, priorAnchor: SIMD3<Float>,
-                               aspect: Float, elapsed: Float) -> SIMD3<Float>? {
+    private mutating func retreatingEye(eye: SIMD3<Float>, anchor: SIMD3<Float>, priorAnchor: SIMD3<Float>,
+                               target: SIMD3<Float>, aspect: Float, elapsed: Float) -> SIMD3<Float>? {
         let travel = SIMD2<Float>(anchor.x - priorAnchor.x, anchor.z - priorAnchor.z)
         let travelLength = simd_length(travel)
         let towardEye = SIMD2<Float>(eye.x - anchor.x, eye.z - anchor.z)
@@ -224,10 +313,15 @@ public struct CameraContinuity: Sendable {
         guard amount > 0 else { return nil }
         let direction = travel / travelLength
         let next = eye + SIMD3<Float>(direction.x * amount, 0, direction.y * amount)
-        return next != eye && simd_distance(next, center) > gap && sweptClear(from: eye, to: next) ? next : nil
+        guard next != eye, simd_distance(next, center) > gap else { return nil }
+        if let reason = sweepFailure(from: eye, to: next) {
+            reject(.retreat, reason, eye: next, target: target)
+            return nil
+        }
+        return next
     }
 
-    private func frame(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float,
+    private mutating func frame(stage: Diagnostic.Stage, eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float,
                        previousForward: SIMD3<Float>, elapsed: Float)
         -> (target: SIMD3<Float>, forward: SIMD3<Float>, visible: Bool) {
         let requested = target - eye
@@ -242,7 +336,9 @@ public struct CameraContinuity: Sendable {
         // prior direction. Each candidate undergoes the same physical and frustum tests.
         for direction in [desired, centered, previousForward] {
             let aim = eye + direction * distance
-            if visible(eye: eye, anchor: anchor, target: aim, aspect: aspect) {
+            if let reason = visibilityFailure(eye: eye, anchor: anchor, target: aim, aspect: aspect) {
+                reject(stage, reason, eye: eye, target: aim)
+            } else {
                 return (aim, direction, true)
             }
         }
@@ -274,35 +370,48 @@ public struct CameraContinuity: Sendable {
             && (-2048...2048).contains(eye[$0]) } && (0.25...4).contains(aspect) && length.isFinite && length > 0.001
     }
 
-    private func cameraClear(_ eye: SIMD3<Float>) -> Bool {
+    private func eyeFailure(_ eye: SIMD3<Float>) -> Diagnostic.Reason? {
         let plan = SIMD2<Float>(eye.x, eye.z)
-        return !walls.contains { $0.contains(plan, margin: clearance) } && segmentClear(eye, eye, padding: clearance)
+        if let index = walls.firstIndex(where: { $0.contains(plan, margin: clearance) }) {
+            return .eyeClearance(.wall(index))
+        }
+        return segmentFailure(eye, eye, padding: clearance, blocked: Diagnostic.Reason.eyeClearance)
     }
 
-    private func sweptClear(from: SIMD3<Float>, to: SIMD3<Float>) -> Bool {
+    private func wallFailure(from start: SIMD2<Float>, to end: SIMD2<Float>, distance: Float,
+                             blocked: (Diagnostic.Obstacle) -> Diagnostic.Reason) -> Diagnostic.Reason? {
+        if distance == 0 { return nil }
+        let clip = FollowCamera.clip(from: start, toward: end, blockers: walls, padding: 0.15)
+        guard clip.distance >= distance else {
+            return clip.wall.map { blocked(.wall($0)) } ?? .invalidGeometry
+        }
+        return nil
+    }
+
+    private func sweepFailure(from: SIMD3<Float>, to: SIMD3<Float>) -> Diagnostic.Reason? {
         let start = SIMD2<Float>(from.x, from.z)
         let end = SIMD2<Float>(to.x, to.z)
-        let distance = simd_distance(start, end)
-        return cameraClear(to) && (distance == 0 || FollowCamera.clearDistance(from: start, toward: end,
-                                                                               blockers: walls) >= distance)
-            && segmentClear(from, to, padding: clearance)
+        return eyeFailure(to)
+            ?? wallFailure(from: start, to: end, distance: simd_distance(start, end), blocked: Diagnostic.Reason.sweptPath)
+            ?? segmentFailure(from, to, padding: clearance, blocked: Diagnostic.Reason.sweptPath)
     }
 
-    private func visible(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>, aspect: Float) -> Bool {
-        guard cameraClear(eye) else { return false }
+    private func visibilityFailure(eye: SIMD3<Float>, anchor: SIMD3<Float>, target: SIMD3<Float>,
+                                   aspect: Float) -> Diagnostic.Reason? {
+        if let reason = eyeFailure(eye) { return reason }
         let eyePlan = SIMD2<Float>(eye.x, eye.z)
         let anchorPlan = SIMD2<Float>(anchor.x, anchor.z)
         let anchorDistance = simd_distance(eyePlan, anchorPlan)
-        guard anchorDistance.isFinite,
-              anchorDistance == 0 || FollowCamera.clearDistance(from: eyePlan, toward: anchorPlan,
-                                                                blockers: walls) >= anchorDistance else { return false }
+        guard anchorDistance.isFinite else { return .invalidGeometry }
+        if let reason = wallFailure(from: eyePlan, to: anchorPlan, distance: anchorDistance,
+                                    blocked: Diagnostic.Reason.anchorLine) { return reason }
         let direction = target - eye
         let length = simd_length(direction)
-        guard length.isFinite, length > 0.001 else { return false }
+        guard length.isFinite, length > 0.001 else { return .invalidGeometry }
         let forward = direction / length
         let sideVector = simd_cross(forward, SIMD3<Float>(0, 1, 0))
         let sideLength = simd_length(sideVector)
-        guard sideLength.isFinite, sideLength > 0.001 else { return false }
+        guard sideLength.isFinite, sideLength > 0.001 else { return .invalidGeometry }
         let side = sideVector / sideLength
         let up = simd_cross(side, forward)
         let tangent = tan(Float.pi / 6)
@@ -314,21 +423,27 @@ public struct CameraContinuity: Sendable {
             let depth = simd_dot(forward, relative)
             guard depth.isFinite, (0.08...140).contains(depth),
                   abs(simd_dot(up, relative)) <= depth * tangent,
-                  abs(simd_dot(side, relative)) <= depth * tangent * aspect,
-                  segmentClear(eye, point, padding: 0) else { return false }
+                  abs(simd_dot(side, relative)) <= depth * tangent * aspect else {
+                return .outsideFrustum(sample: sample)
+            }
+            func blocked(_ obstacle: Diagnostic.Obstacle) -> Diagnostic.Reason {
+                .proxyLine(sample: sample, obstacle: obstacle)
+            }
+            if let reason = segmentFailure(eye, point, padding: 0, blocked: blocked) { return reason }
             let end = SIMD2<Float>(point.x, point.z)
             let distance = simd_distance(eyePlan, end)
-            guard distance.isFinite, distance == 0 || FollowCamera.clearDistance(from: eyePlan, toward: end,
-                                                                                 blockers: walls) >= distance else { return false }
+            guard distance.isFinite else { return .invalidGeometry }
+            if let reason = wallFailure(from: eyePlan, to: end, distance: distance, blocked: blocked) { return reason }
         }
-        return true
+        return nil
     }
 
     /// Conservative segment/box test, including endpoints and padded boundaries.
-    private func segmentClear(_ start: SIMD3<Float>, _ end: SIMD3<Float>, padding: Float) -> Bool {
+    private func segmentFailure(_ start: SIMD3<Float>, _ end: SIMD3<Float>, padding: Float,
+                                blocked: (Diagnostic.Obstacle) -> Diagnostic.Reason) -> Diagnostic.Reason? {
         let delta = end - start
-        guard (0..<3).allSatisfy({ delta[$0].isFinite }) else { return false }
-        for volume in occluders.volumes {
+        guard (0..<3).allSatisfy({ delta[$0].isFinite }) else { return .invalidGeometry }
+        for (index, volume) in occluders.volumes.enumerated() {
             var enter: Float = 0
             var leave: Float = 1
             var intersects = true
@@ -345,8 +460,8 @@ public struct CameraContinuity: Sendable {
                     if enter > leave { intersects = false; break }
                 }
             }
-            if intersects { return false }
+            if intersects { return blocked(.occluder(index)) }
         }
-        return true
+        return nil
     }
 }

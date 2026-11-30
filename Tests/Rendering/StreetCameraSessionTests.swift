@@ -1,6 +1,7 @@
 import AegisCore
 @testable import AegisMetal
 @testable import AegisPlatform
+import Metal
 import simd
 import XCTest
 
@@ -19,6 +20,39 @@ final class StreetCameraSessionTests: XCTestCase {
         result.player = Pose(position: [0, z], heading: .pi)
         result.driving = driving
         return result
+    }
+
+    func testNativeHostCameraDiagnosticPreservesHeldFramePixels() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let layout = StreetLayout(footprint: Bounds([-30, -30], [30, 30]),
+                                      buildings: [Bounds([-2, -1], [-0.65, 1]), Bounds([0.65, -1], [2, 1])],
+                                      playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+            let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.275, 0, -0.17], upper: [0.275, 1.815, 0.17]))
+            @MainActor func makeRenderer(diagnosticsEnabled: Bool) throws -> StreetRenderer {
+                let options = StreetCameraContinuityOptions(proxy: proxy, anticipation: 6.5, speed: 6,
+                                                             diagnosticsEnabled: diagnosticsEnabled)
+                return try Application(layout: layout, title: "Test", presentation: nil,
+                                       decoration: nil, pointLight: nil, cameraContinuity: options).makeRenderer(device: device)
+            }
+            let traced = try makeRenderer(diagnosticsEnabled: true)
+            let control = try makeRenderer(diagnosticsEnabled: false)
+            var scene = StreetSimulation(layout: layout).snapshot
+            scene.player = Pose(position: [0, 7], heading: .pi)
+            let first = try readStreetPixels(traced, device: device, scene: scene, elapsed: 0)
+            XCTAssertEqual(first, try readStreetPixels(control, device: device, scene: scene, elapsed: 0))
+            scene.player = Pose(position: [0, 6.8], heading: .pi)
+            let held = try readStreetPixels(traced, device: device, scene: scene, elapsed: 0)
+            XCTAssertEqual(held, try readStreetPixels(control, device: device, scene: scene, elapsed: 0))
+            XCTAssertEqual(traced.cameraStatus, .blocked(proxySamplesVisible: true))
+            XCTAssertEqual(control.cameraStatus, traced.cameraStatus)
+            let diagnostic = try XCTUnwrap(traced.cameraDiagnostic)
+            XCTAssertFalse(diagnostic.rejections.isEmpty)
+            XCTAssertEqual(diagnostic.hold?.proxySamplesVisible, true)
+            XCTAssertNil(control.cameraDiagnostic)
+            traced.resetCamera()
+            XCTAssertNil(traced.cameraDiagnostic)
+        }
     }
 
     func testIndependentSessionsAndLegacyControl() throws {

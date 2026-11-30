@@ -12,6 +12,61 @@ final class CameraContinuityTests: XCTestCase {
                                                anticipation: 6.5, speed: 6))
     }
 
+    func testDiagnosticsIdentifyWallAndFinalVisibleHoldWithoutChangingOutcome() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.2, 0, -0.2], upper: [0.2, 1.8, 0.2]))
+        let walls = [Bounds([10, 10], [11, 11]), Bounds([-1, -6], [1, -5])]
+        var traced = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: walls, occluders: .empty,
+                                                    anticipation: 0, speed: 6, diagnosticsEnabled: true))
+        var control = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: walls, occluders: .empty,
+                                                     anticipation: 0, speed: 6))
+        let anchor: SIMD3<Float> = [0, 0, 0]
+        let target: SIMD3<Float> = [0, 1.53, 6]
+        let eye: SIMD3<Float> = [0, 2.75, -4]
+        let candidate: SIMD3<Float> = [0, 2.75, -5.5]
+        XCTAssertEqual(traced.seed(eye: eye, anchor: anchor, target: target, aspect: 1),
+                       control.seed(eye: eye, anchor: anchor, target: target, aspect: 1))
+        let actual = traced.updateFramed(anchor: anchor, target: target, preferredEye: candidate, aspect: 1, elapsed: 0)
+        let expected = control.updateFramed(anchor: anchor, target: target, preferredEye: candidate, aspect: 1, elapsed: 0)
+        XCTAssertEqual(actual.placement, .blocked(heldEye: eye, proxySamplesVisible: true))
+        XCTAssertEqual(actual.placement, expected.placement)
+        XCTAssertEqual(actual.target, expected.target)
+        XCTAssertNil(control.lastDiagnostic)
+        let diagnostic = try XCTUnwrap(traced.lastDiagnostic)
+        let first = try XCTUnwrap(diagnostic.rejections.first)
+        XCTAssertEqual(first.stage, .candidate(0))
+        XCTAssertEqual(first.reason, .eyeClearance(.wall(1)))
+        XCTAssertEqual(first.eye, candidate)
+        XCTAssertEqual(first.target, target)
+        XCTAssertEqual(diagnostic.hold?.eye, eye)
+        XCTAssertEqual(diagnostic.hold?.target, actual.target)
+        XCTAssertEqual(diagnostic.hold?.proxySamplesVisible, true)
+        XCTAssertLessThanOrEqual(diagnostic.rejections.count, CameraContinuity.Diagnostic.rejectionLimit)
+        XCTAssertEqual(diagnostic.omittedRejections, 0)
+        traced.reset()
+        XCTAssertNil(traced.lastDiagnostic)
+    }
+
+    func testRejectedSeedReportsLimitingWallAndCameraOnlyBoxIndices() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.2, 0, -0.2], upper: [0.2, 1.8, 0.2]))
+        let anchor: SIMD3<Float> = [0, 0, 0]
+        let target: SIMD3<Float> = [0, 1.53, 6]
+        let eye: SIMD3<Float> = [0, 2.75, -6]
+        let walls = [Bounds([-1, -2], [1, -1]), Bounds([-1, -4], [1, -3]), Bounds([-1, -4], [1, -3])]
+        var solver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: walls, occluders: .empty,
+                                                    anticipation: 0, speed: 6, diagnosticsEnabled: true))
+        XCTAssertEqual(solver.seed(eye: eye, anchor: anchor, target: target, aspect: 1), .noInitialView)
+        XCTAssertEqual(solver.lastDiagnostic?.rejections.first?.stage, .seed)
+        XCTAssertEqual(solver.lastDiagnostic?.rejections.first?.reason, .anchorLine(.wall(1)))
+        XCTAssertNil(solver.lastDiagnostic?.hold)
+
+        let box = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 2, -7], upper: [1, 4, -5]))
+        let occluders = try XCTUnwrap(CameraOccluders([box]))
+        var volumeSolver = try XCTUnwrap(CameraContinuity(proxy: proxy, walls: [], occluders: occluders,
+                                                          anticipation: 0, speed: 6, diagnosticsEnabled: true))
+        XCTAssertEqual(volumeSolver.seed(eye: eye, anchor: anchor, target: target, aspect: 1), .noInitialView)
+        XCTAssertEqual(volumeSolver.lastDiagnostic?.rejections.first?.reason, .eyeClearance(.occluder(0)))
+    }
+
     func testDoorwayEntryAndExitRemainBoundedClearAndVisible() throws {
         var solver = try makeSolver()
         var previous: SIMD3<Float>?

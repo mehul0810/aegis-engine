@@ -33,12 +33,19 @@ public struct CameraOccluders: Sendable {
 public enum FollowCamera {
     public static func clearDistance(from anchor: SIMD2<Float>, toward eye: SIMD2<Float>,
                                      blockers: [Bounds], padding: Float = 0.15) -> Float {
+        clip(from: anchor, toward: eye, blockers: blockers, padding: padding).distance
+    }
+
+    // Order is stable within the supplied blocker array. Ties keep the first limiting wall.
+    static func clip(from anchor: SIMD2<Float>, toward eye: SIMD2<Float>,
+                     blockers: [Bounds], padding: Float) -> (distance: Float, wall: Int?) {
         let delta = eye - anchor
         let length = simd_length(delta)
-        guard length.isFinite, length > 0, padding.isFinite, padding >= 0 else { return 0 }
+        guard length.isFinite, length > 0, padding.isFinite, padding >= 0 else { return (0, nil) }
         var fraction: Float = 1
+        var wall: Int?
         let clearance = SIMD2<Float>(repeating: padding)
-        for box in blockers {
+        for (index, box) in blockers.enumerated() {
             var enter: Float = 0
             var leave = fraction
             var intersects = true
@@ -61,9 +68,12 @@ public enum FollowCamera {
                     }
                 }
             }
-            if intersects { fraction = enter }
+            if intersects {
+                if enter < fraction { wall = index }
+                fraction = enter
+            }
         }
-        return fraction * length
+        return (fraction * length, wall)
     }
 
     /// Shortens the 3D target-to-eye segment only when the existing wall clearance remains valid.

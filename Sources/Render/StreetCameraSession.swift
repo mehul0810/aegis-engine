@@ -6,11 +6,14 @@ public struct StreetCameraContinuityOptions: Sendable {
     public let proxy: CameraVisibilityProxy
     public let anticipation: Float
     public let speed: Float
+    public let diagnosticsEnabled: Bool
 
-    public init(proxy: CameraVisibilityProxy, anticipation: Float, speed: Float) {
+    public init(proxy: CameraVisibilityProxy, anticipation: Float, speed: Float,
+                diagnosticsEnabled: Bool = false) {
         self.proxy = proxy
         self.anticipation = anticipation
         self.speed = speed
+        self.diagnosticsEnabled = diagnosticsEnabled
     }
 }
 
@@ -27,6 +30,7 @@ struct StreetCameraSession {
     private let walls: [Bounds]
     private let occluders: CameraOccluders
     private var solver: CameraContinuity?
+    private(set) var lastDiagnostic: CameraContinuity.Diagnostic?
     private var seeded = false
     private var lastDriving: Bool?
 
@@ -36,18 +40,21 @@ struct StreetCameraSession {
         self.occluders = occluders
         if let options {
             guard let solver = CameraContinuity(proxy: options.proxy, walls: walls, occluders: occluders,
-                                                anticipation: options.anticipation, speed: options.speed) else { return nil }
+                                                anticipation: options.anticipation, speed: options.speed,
+                                                diagnosticsEnabled: options.diagnosticsEnabled) else { return nil }
             self.solver = solver
         }
     }
 
     mutating func reset() {
         solver?.reset()
+        lastDiagnostic = nil
         seeded = false
         lastDriving = nil
     }
 
     mutating func resolve(scene: SceneSnapshot, aspect: Float, elapsed: Float?) -> (eye: SIMD3<Float>?, target: SIMD3<Float>, status: StreetCameraStatus) {
+        lastDiagnostic = nil
         let pose = scene.controlledPose
         let forward = pose.forward
         let distance: Float = scene.driving ? 7 : 4.7
@@ -85,6 +92,7 @@ struct StreetCameraSession {
             result = framed.placement
             resolvedTarget = framed.target ?? target
         }
+        lastDiagnostic = solver?.lastDiagnostic
         switch result {
         case let .tracking(eye): return (eye, resolvedTarget, .tracking)
         case let .blocked(eye, visible): return (eye, resolvedTarget, .blocked(proxySamplesVisible: visible))
