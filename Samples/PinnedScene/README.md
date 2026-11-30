@@ -29,5 +29,21 @@ Edit `Sources/PinnedScene/Fixtures/scene.json` to change the camera or the place
 bundled assets, then rebuild. The source accepts only its two named asset slots. Use the engine's
 validation and mesh resource APIs directly when building a game with its own data contract.
 
-This sample demonstrates game-owned updates and a tested objective in a separate source package.
-App bundling and production art remain open.
+## Local macOS app
+
+```sh
+python3 Scripts/package-app.py /tmp/pinned-scene-app
+python3 Scripts/check.py /tmp/pinned-scene-app/PinnedScene.app/Contents/MacOS/PinnedScene
+/tmp/pinned-scene-app/PinnedScene.app/Contents/MacOS/PinnedScene --play-render-check
+/tmp/pinned-scene-app/PinnedScene.app/Contents/MacOS/PinnedScene --window-smoke
+```
+
+The first command requires a new output directory with an existing parent. It builds using
+`Package.resolved`, copies the executable and three SwiftPM resource bundles, and verifies
+a local ad hoc signature before writing the app. See [Apple's bundle layout](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle).
+
+This path uses the macOS SwiftPM resource accessor to locate app resources. It has been verified
+with Apple Swift 6.4 on macOS 27.0.1. A relocated bundle passed the objective readback with the
+original build directory out of the way. In the same session, both packaged and standalone
+background probes completed GPU work but received only zero presentation timestamps. Packaged
+visible presentation, older build toolchains, and older macOS versions still need verification. Developer ID signing, notarization, distribution, and production art remain open.
