@@ -16,6 +16,7 @@ package final class RegisteredMeshMotionDiagnostic {
     package static let packedActorLimit = 127
 
     package struct Frame {
+        package let hasPreviousFrame: Bool
         let ticket: RegisteredMeshVersion
         let staticVersion: RegisteredMeshVersion
         let poses: BoxSceneSnapshot.RegisteredMeshFrame

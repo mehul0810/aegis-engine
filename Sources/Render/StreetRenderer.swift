@@ -703,7 +703,8 @@ public final class StreetRenderer {
                                            indexBuffer: mesh.indices, indexBufferOffset: 0)
         }
         encoder.endEncoding()
-        let frame = RegisteredMeshMotionDiagnostic.Frame(ticket: RegisteredMeshVersion(), staticVersion: staticSceneVersion,
+        let frame = RegisteredMeshMotionDiagnostic.Frame(hasPreviousFrame: prior != nil, ticket: RegisteredMeshVersion(),
+                                                         staticVersion: staticSceneVersion,
                                                          poses: poses, viewProjection: viewProjection)
         diagnostic.submitted(frame, slot: history.slot, command: command)
         return frame

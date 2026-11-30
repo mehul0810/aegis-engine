@@ -5,9 +5,9 @@ import Metal
 import simd
 
 private let mixedSide = 128
-private let mixedShifts: [SIMD2<Float>] = [[-0.25, -0.25], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25]]
+let mixedShifts: [SIMD2<Float>] = [[-0.25, -0.25], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25]]
 
-private struct MixedCapture {
+struct MixedCapture {
     let color: [SIMD4<Float16>]
     let vectors: [SIMD4<Float>]
     let frame: RegisteredMeshMotionDiagnostic.Frame?
@@ -17,7 +17,7 @@ private struct MixedCapture {
     let cpuMilliseconds: Double
 }
 
-private final class MixedTemporalHarness {
+final class MixedTemporalHarness {
     let renderer: StreetRenderer
     private let probe: RegisteredMeshMotionDiagnostic
     private let targets: StreetOffscreenBindings
@@ -79,7 +79,7 @@ private final class MixedTemporalHarness {
             frame = nil
         }
         if diagnostic && resolve {
-            try resolver.encode(primary: primary, motion: probe.texture, shift: shift, useHistory: previous != nil,
+            try resolver.encode(primary: primary, motion: probe.texture, shift: shift, useHistory: frame?.hasPreviousFrame == true,
                                 command: command)
         }
         if let readbacks {
@@ -160,7 +160,7 @@ private struct MixedQuality {
     var convergence: Float = 0
 }
 
-private func mixedFixture(oblique: Bool) throws -> (StreetLayout, StreetFrontageMaterial,
+func mixedFixture(oblique: Bool) throws -> (StreetLayout, StreetFrontageMaterial,
                                                      SceneMeshResourceTable, SceneMeshResourceTable.Handle) {
     var rgba: [UInt8] = []
     for y in 0..<64 {
@@ -187,7 +187,7 @@ private func mixedFixture(oblique: Bool) throws -> (StreetLayout, StreetFrontage
     return (layout, material, table, handle)
 }
 
-private func mixedSnapshot(handle: SceneMeshResourceTable.Handle, index: Int, oblique: Bool) throws -> BoxSceneSnapshot {
+func mixedSnapshot(handle: SceneMeshResourceTable.Handle, index: Int, oblique: Bool) throws -> BoxSceneSnapshot {
     let wallOffset: Float = oblique ? -1.5 : 0
     let pan = Float(index) * 0.034
     let actor = Float(index - 2) * 0.34

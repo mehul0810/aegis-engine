@@ -131,6 +131,15 @@ Eight M1 Max release repetitions passed at 128 × 128. The serial mixed-image an
 
 The package diagnostic accepts a two-command limit as an offscreen opt-in. The default remains serial. Two sampled surface targets alternate while coverage and motion are shared tracked textures. Commands must be retaining, committed in order, and use the same queue while work is pending. Only the latest completed receipt can supply history. A pending predecessor yields zero historical vectors without blocking submission. Each command copies its vector output before later work can reuse it. The diagnostic adds no textures in two-command mode.
 
-Run `aegis-benchmark --registered-motion-overlap-check` for the real renderer control. A GPU event holds one command while another submits a moved registered mesh. The benchmark rejects an uncommitted predecessor, a foreign queue, and excess pending work. The second frame matches a serial history frame, the third matches a serial current-only frame, and the next completed frame resumes history without altering earlier readbacks. This fixture verifies the mixed-motion producer separately from the raw HDR resolve. Native composition, representative production workload timing, and GPU error injection remain open.
+Run `aegis-benchmark --registered-motion-overlap-check` for the real renderer control. A GPU event holds one command while another submits a moved registered mesh. The benchmark rejects an uncommitted predecessor, a foreign queue, and excess pending work. The second frame matches a serial history frame, the third matches a serial current-only frame, and the next completed frame resumes history without altering earlier readbacks. The initial fixture verified the mixed-motion producer separately from the raw HDR resolve. Native composition, representative production workload timing, and GPU error injection remain open.
 
 Eight M1 Max release repetitions at 128 × 128 matched the serial captures. The completed predecessor supplied 1,746 accepted history samples, while a pending predecessor supplied zero. The separate raw-color overlap and mixed temporal quality benchmarks still passed.
+
+
+## Composed overlapping motion and HDR resolve
+
+The registered-motion overlap check now encodes real HDR scene color, mixed visibility vectors, and the GPU history resolve in each command. It uses the same checker wall and moving occluder as the serial reference. The frame receipt explicitly reports whether the immediately preceding completed frame was accepted. The color pass uses that receipt to select the history branch, and each command captures raw color, vectors, resolved color, and contribution flags before the shared targets are reused.
+
+On M1 Max at 128 × 128, the first frame, completed-predecessor frame, pending-predecessor frame, and recovery matched serial copy output byte for byte. There were 433 contributed samples with completed history, zero during pending fallback, and 7,069 after recovery. The pending frame matched its current raw color exactly. This check exercises the composed offscreen path. Native presentation and representative in-game history coverage remain unverified.
+
+Eight M1 Max release repetitions passed with two raw targets and one shared scene depth target. The independent raw-color overlap and serial mixed-image quality tests also passed.
