@@ -670,13 +670,14 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Verify an original representative asset in the native consumer and measure compile time, decode time, upload cost, and size. Use the results to guide a production package with independent material/image ownership and configurable budgets.",
+      "nextGate": "Run the measured asset pipeline on an original representative vehicle or building and verify it in the native consumer. Measure isolated upload and physical residency before choosing shared material/image ownership.",
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
-      "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",
+      "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup and offscreen draws. Isolated upload, production asset costs and physical residency remain open.",
       "hardwareValidationGaps": "No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Benchmarks/GPU/AssetPipelineReport.swift",
         "Documentation/development/static-mesh.md",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
       ]

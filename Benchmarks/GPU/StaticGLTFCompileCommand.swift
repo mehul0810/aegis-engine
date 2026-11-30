@@ -18,7 +18,7 @@ enum StaticGLTFCompileCommand {
               "\(input.count) input bytes → \(output.count) \(packFormat) bytes.")
     }
 
-    private static func readBounded(path: String) throws -> Data {
+    static func readBounded(path: String) throws -> Data {
         let descriptor = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
         guard descriptor >= 0 else { throw FileError.input }
         defer { _ = close(descriptor) }

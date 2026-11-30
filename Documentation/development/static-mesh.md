@@ -61,3 +61,38 @@ The binary pack inherits the 768 KiB file budget and the renderer's existing mes
 limits. The glTF/GLB binary export also inherits the current intermediate V5 and image
 import limits. Binary encoding removes text and Base64 at runtime. Compression, shared images,
 arbitrary glTF, material streaming, and production asset size remain separate work.
+
+## Measure an asset through the pipeline
+
+    swift run -c release aegis-benchmark --asset-pipeline-report "/path/to/prop.glb"
+
+The report uses the normal bounded glTF or GLB importer. It checks identical
+V5 and binary decoded meshes and reports source, V5, binary, and logical
+uploaded resource sizes. It samples V5 compilation and each decode path
+12 times after four warmups. Compilation includes validation inside the
+existing compiler.
+
+On Metal, the report measures one empty and one loaded renderer startup.
+Each includes shader and pipeline setup, and the second can benefit from
+caches. Nearby `currentAllocatedSize` readings describe the device's reported
+allocation deltas. They do not measure an isolated upload, resident
+process memory, or exact per-asset allocation. The logical table estimate
+is reported separately.
+
+The common 256 × 256 offscreen preview checks that the mesh changes the
+empty image. It samples serial CPU encode time and GPU command time
+without readback in the timed samples. This workload exercises the real
+mesh upload and draw path. Interactive frame pacing and production asset
+performance need representative gameplay and hardware trials.
+
+    python3 Scripts/test-asset-pipeline-report.py /path/to/aegis-benchmark
+
+The regression creates equivalent original glTF and GLB fixtures, verifies
+the report schema and timing counts, and checks that the containers produce
+the same sizes and visible preview coverage.
+
+In one M1 Max release run, the equivalent tiny fixtures produced 859 bytes
+of V5 JSON, 506 binary bytes, 592 logical resource bytes, and 6,826 changed
+preview pixels. Median V5 decode was approximately 0.04 ms and median
+binary decode approximately 0.002 ms. These eight-vertex results cover one
+synthetic asset and should not be extrapolated to a production model.

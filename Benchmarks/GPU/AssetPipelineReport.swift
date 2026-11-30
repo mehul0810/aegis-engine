@@ -1,0 +1,168 @@
+import AegisAssets
+import AegisCore
+import AegisMetal
+import Dispatch
+import Foundation
+import Metal
+import simd
+
+private enum AssetPipelineError: Error, CustomStringConvertible {
+    case invalidExtension, changedAsset, invalidPreview, missingTiming
+
+    var description: String {
+        switch self {
+        case .invalidExtension: "The asset report expects a .gltf or .glb source."
+        case .changedAsset: "Equivalent compilation or static pack decoding produced a different asset."
+        case .invalidPreview: "The asset could not be submitted or did not change the preview pixels."
+        case .missingTiming: "The asset report did not receive valid timing samples."
+        }
+    }
+}
+
+private struct AssetTiming: Encodable {
+    let medianMS: Double
+    let p95MS: Double
+    let samples: Int
+
+    init(_ values: [Double]) throws {
+        guard let statistics = FrameStatistics(milliseconds: values) else { throw AssetPipelineError.missingTiming }
+        medianMS = statistics.medianMilliseconds
+        p95MS = statistics.p95Milliseconds
+        samples = values.count
+    }
+}
+
+private struct AssetReport: Encodable {
+    let schemaVersion = 1
+    let sourceFormat: String
+    let inputBytes: Int
+    let jsonBytes: Int
+    let binaryBytes: Int
+    let logicalMeshBytes: Int
+    let vertices: Int
+    let triangles: Int
+    let materials: Int
+    let compileV5: AssetTiming
+    let decodeV5: AssetTiming
+    let decodeBinary: AssetTiming
+    let device: String
+    let emptyRendererStartupMS: Double
+    let loadedRendererStartupMS: Double
+    let emptyRendererAllocationDeltaBytes: Int
+    let loadedRendererAllocationDeltaBytes: Int
+    let previewWidth: Int
+    let previewHeight: Int
+    let visibleChangedPixels: Int
+    let previewGPUCommand: AssetTiming
+    let previewCPUEncode: AssetTiming
+}
+
+private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
+    let start = DispatchTime.now().uptimeNanoseconds
+    let result = try run()
+    return (result, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+}
+
+func runAssetPipelineReport(path: String) throws {
+    let fileExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
+    guard fileExtension == "gltf" || fileExtension == "glb" else { throw AssetPipelineError.invalidExtension }
+    let input = try StaticGLTFCompileCommand.readBounded(path: path)
+    let compile = fileExtension == "glb" ? GLTFStaticMeshCompiler.compileGLB : GLTFStaticMeshCompiler.compile
+    let json = try compile(input)
+    let mesh = try StaticMeshPack.decode(json)
+    let binary = try StaticMeshPack.encodeBinary(mesh)
+    guard try StaticMeshPack.decode(binary) == mesh else { throw AssetPipelineError.changedAsset }
+
+    var compileTimes: [Double] = []
+    var jsonTimes: [Double] = []
+    var binaryTimes: [Double] = []
+    for sample in 0..<16 {
+        let (recompiled, compileTime) = try measured { try compile(input) }
+        let (jsonMesh, jsonTime) = try measured { try StaticMeshPack.decode(json) }
+        let (binaryMesh, binaryTime) = try measured { try StaticMeshPack.decode(binary) }
+        guard recompiled == json, jsonMesh == mesh, binaryMesh == mesh else { throw AssetPipelineError.changedAsset }
+        if sample >= 4 {
+            compileTimes.append(compileTime)
+            jsonTimes.append(jsonTime)
+            binaryTimes.append(binaryTime)
+        }
+    }
+
+    guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
+    let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]) else { throw RenderError.resources }
+    let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
+                              playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
+    let allocatedBefore = device.currentAllocatedSize
+    let (baseline, emptyStartup) = try measured {
+        try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout)
+    }
+    let allocatedEmpty = device.currentAllocatedSize
+    let (renderer, loadedStartup) = try measured {
+        try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
+    }
+    let allocatedLoaded = device.currentAllocatedSize
+    // Keep the first renderer live through the second allocation observation.
+    withExtendedLifetime(baseline) {}
+
+    var lower = mesh.vertices[0].position
+    var upper = lower
+    for vertex in mesh.vertices {
+        lower = simd_min(lower, vertex.position)
+        upper = simd_max(upper, vertex.position)
+    }
+    let center = (lower + upper) * 0.5
+    let extent = simd_reduce_max(upper - lower)
+    let centerLimit = 2040 / max(1, simd_reduce_max(simd_abs(center)))
+    let scale = min(64, 4 / extent, centerLimit)
+    let offset = -center * scale
+    let size = 256
+    guard let placement = BoxSceneSnapshot.MeshPlacement(translation: offset, uniformScale: scale, resource: handle),
+          let scene = BoxSceneSnapshot(eye: [3, 2, 6], target: .zero, boxes: [], meshPlacements: [placement]),
+          let empty = BoxSceneSnapshot(eye: scene.eye, target: scene.target, boxes: [], meshPlacements: []),
+          let plan = OffscreenFramePlan(width: size, height: size, maximumBufferBytes: device.maxBufferLength,
+                                        budgetBytes: 2 * 1024 * 1024) else { throw AssetPipelineError.invalidPreview }
+    let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+
+    func draw(_ snapshot: BoxSceneSnapshot, readback: Bool) throws -> (Double, Double) {
+        guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+        let pass = targets.makeScenePass()
+        let (encoded, cpuTime) = measured { renderer.encode(snapshot: snapshot, aspect: 1, pass: pass, command: command) }
+        guard encoded else { throw AssetPipelineError.invalidPreview }
+        if readback { try targets.encodeReadback(command) }
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { throw AssetPipelineError.invalidPreview }
+        let gpuTime = (command.gpuEndTime - command.gpuStartTime) * 1000
+        guard gpuTime.isFinite, gpuTime > 0 else { throw AssetPipelineError.missingTiming }
+        return (cpuTime, gpuTime)
+    }
+
+    _ = try draw(empty, readback: true)
+    let emptyPixels = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+    _ = try draw(scene, readback: true)
+    let meshPixels = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+    let visible = stride(from: 0, to: meshPixels.count, by: 4).reduce(into: 0) { count, index in
+        if !meshPixels[index..<(index + 4)].elementsEqual(emptyPixels[index..<(index + 4)]) { count += 1 }
+    }
+    guard visible > 0 else { throw AssetPipelineError.invalidPreview }
+
+    var cpuTimes: [Double] = []
+    var gpuTimes: [Double] = []
+    for sample in 0..<16 {
+        let (cpu, gpu) = try draw(scene, readback: false)
+        if sample >= 4 { cpuTimes.append(cpu); gpuTimes.append(gpu) }
+    }
+    let report = try AssetReport(
+        sourceFormat: fileExtension, inputBytes: input.count, jsonBytes: json.count, binaryBytes: binary.count,
+        logicalMeshBytes: table.estimatedLogicalBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
+        materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),
+        decodeBinary: AssetTiming(binaryTimes), device: device.name, emptyRendererStartupMS: emptyStartup,
+        loadedRendererStartupMS: loadedStartup, emptyRendererAllocationDeltaBytes: allocatedEmpty - allocatedBefore,
+        loadedRendererAllocationDeltaBytes: allocatedLoaded - allocatedEmpty, previewWidth: size, previewHeight: size,
+        visibleChangedPixels: visible, previewGPUCommand: AssetTiming(gpuTimes), previewCPUEncode: AssetTiming(cpuTimes)
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    print(String(decoding: try encoder.encode(report), as: UTF8.self))
+}

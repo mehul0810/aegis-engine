@@ -36,6 +36,8 @@ For an original synthetic material swatch in the native lab, run `swift run -c r
 
 `swift run -c release aegis-benchmark --compile-static-gltf INPUT.gltf OUTPUT.json` or `--compile-static-glb INPUT.glb OUTPUT.json` compiles the documented, bounded static glTF 2.0 subset into one V5 multi-material mesh. Append `--binary` to write the same validated mesh in the binary runtime format. It accepts embedded opaque PNG/JPEG base-color maps and linear PNG metallic–roughness and tangent-space normal maps within the renderer's current sampling subset. Load the result with `StaticMeshPack.read(from:)` and supply it to `StreetRenderer` or `NativeStreetApp` using `decoration:`. The compiler rejects external resources and unsupported scene features; it is not a general asset pipeline. See [the static mesh and importer limits](Documentation/development/static-mesh.md).
 
+Use `aegis-benchmark --asset-pipeline-report INPUT.glb` for measured compile, decode, renderer startup, and offscreen draw phases for the same validated asset.
+
 `aegis-benchmark --normal-minification-report` measures how normal-map minification changes specular highlights. It compares the minified texture against the average of two separately shaded normal orientations at matched pixels. [Material reference decision](Documentation/adr/0005-metallic-roughness-reference.md#normal-minification-diagnostic).
 
 Set `normalDistributionFiltering: true` when constructing `StreetRenderer` to try coverage-based filtering on a directly lit mapped decoration with up to four authored normal directions. Run `--normal-distribution-report` for matched offscreen motion, image-error, and cost measurements. [Normal distribution decision](Documentation/adr/0020-normal-distribution-filter.md).
