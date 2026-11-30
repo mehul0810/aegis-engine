@@ -263,6 +263,7 @@
         "Sources/Render/MixedTemporalResolve.swift",
         "Sources/Platform/NativeTemporalReference.swift",
         "Samples/NativeWindow/TemporalLab.swift",
+        "Samples/NativeWindow/TemporalLabReport.swift",
         "Benchmarks/GPU/MixedTemporalOverlap.swift",
         "Documentation/adr/0016-metalfx-offscreen-pilot.md",
         "Documentation/architecture/render-capability-audit.md"

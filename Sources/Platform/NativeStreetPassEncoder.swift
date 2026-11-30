@@ -37,6 +37,9 @@ package final class NativeStreetPassEncoder {
     private let enablesTemporalReference: Bool
     private var temporalReference: NativeTemporalReference?
     package private(set) var usedTemporalPreviousFrame = false
+    package var temporalLogicalBytes: Int? {
+        temporalReference.map { $0.width * $0.height * NativeTemporalReference.bytesPerPixel }
+    }
     package var temporalContribution: (any MTLTexture)? { temporalReference?.contribution }
     private let device: any MTLDevice
     private var radiance: [(any MTLTexture)?]

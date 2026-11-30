@@ -152,3 +152,12 @@ Eight M1 Max release repetitions passed with two raw targets and one shared scen
 Additional diagnostic and HDR targets total 60 logical bytes per pixel, before drawable, depth, driver, and other scene allocations. The lab checks a 512 MiB ceiling and one eighth of the device's reported working-set recommendation when available. At 4K the lab targets account for 497,664,000 logical bytes. The option is scoped to the explicit rigid sample. Skinned and streamed scenes keep their established paths.
 
 On M1 Max, `--temporal-lab-check` measured 433 contributions at 128 × 128 and 673 after re-pairing at 256 × 128. Reset and abandoned-command recovery reproduced the first SDR pixels exactly. A gated resize deferred allocation until GPU completion, then matched a fresh resized frame. The release background smoke presented three drawables. The lab check and smoke exercise different evidence. Representative visual quality, displayed 4K cadence, production resource residency, and interactive MetalFX remain open.
+
+
+## Native temporal cost and memory report
+
+`aegis-demo --temporal-lab-report` submits the same 12-position synthetic route through the native pass encoder with HDR-only and temporal HDR. Both use the same output and depth targets. The temporal mode adds raster jitter, mixed-motion validation, and the resolve before tone mapping. The headless report alternates the order of 120 measured pairs after 12 warmup pairs. It reports CPU command-and-encode time, full GPU command time, and serial wall time separately. Untimed contribution readbacks sample one paired frame and an explicit reset. Device allocation and process physical footprint are separate counters and can overlap.
+
+In two release runs on M1 Max, 4K GPU medians were 0.3911 → 1.9668 ms and 0.3927 → 1.9567 ms. At 720p the results varied from 0.2221 → 0.7048 ms to 0.0954 → 0.3109 ms. The paired sample contributed on 550,798 of 921,600 output pixels at 720p and 2,630,277 of 8,294,400 at 4K. Reset contributed zero. During the 4K paired run, the device reported 673,742,848 allocated bytes across both modes and shared resources. Its immediate post-teardown reading was 393,216 bytes. Process physical footprint remained above 612 MB immediately after teardown. This single post-teardown sample cannot determine when process accounting settles or whether sustained resource residency is acceptable.
+
+This synthetic route exercises the native pass encoder offscreen. It provides no display interval, interactive workload, thermal soak, or production image-quality acceptance.

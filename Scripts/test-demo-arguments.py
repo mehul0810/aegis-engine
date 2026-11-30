@@ -103,6 +103,32 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreater(report["resizePairedContributed"], 100)
         self.assertTrue(report["resizeWaitedForPending"])
 
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    def test_native_temporal_report_matches_workloads(self):
+        result = subprocess.run([str(DEMO), "--temporal-lab-report"], check=True,
+                                capture_output=True, text=True, timeout=20)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["schemaVersion"], report["warmupPairs"], report["measuredPairs"]), (1, 12, 120))
+        rows = report["resolutions"]
+        self.assertEqual([(row["width"], row["height"]) for row in rows], [(1280, 720), (3840, 2160)])
+        for row in rows:
+            pixels = row["width"] * row["height"]
+            self.assertEqual(row["outputPixels"], pixels)
+            self.assertEqual(row["hdrOnlyLogicalBytes"], pixels * 8)
+            self.assertEqual(row["temporalLogicalBytes"], pixels * 60)
+            self.assertEqual(row["resetContributedPixels"], 0)
+            self.assertGreater(row["contributedPixels"], 0)
+            self.assertLessEqual(row["contributedPixels"], pixels)
+            for mode in ("hdrOnly", "temporal"):
+                for values in row[mode].values():
+                    self.assertEqual(values["samples"], 120)
+                    self.assertGreater(values["p50MS"], 0)
+                    self.assertLessEqual(values["p50MS"], values["p95MS"])
+                    self.assertLessEqual(values["p95MS"], values["p99MS"])
+            for phase in ("memoryBefore", "memoryAfterHDRSetup", "memoryAfterWarmup",
+                          "memoryAfterTiming", "memoryAfterTeardown"):
+                self.assertGreaterEqual(row[phase]["metalAllocatedBytes"], 0)
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -142,7 +168,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
-                 ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
+                 ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
