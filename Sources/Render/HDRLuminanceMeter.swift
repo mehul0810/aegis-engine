@@ -1,0 +1,78 @@
+import Foundation
+import Metal
+
+/// Serial diagnostic meter. Successful encodes must be committed before reading.
+package final class HDRLuminanceMeter {
+    package struct Reading: Equatable {
+        package let sampledPixels: Int
+        package let validPixels: Int
+        package let medianLuminance: Float?
+    }
+
+    private static let gridLimit = 16
+    private let queue: any MTLCommandQueue
+    private let pipeline: any MTLComputePipelineState
+    private let samples: any MTLBuffer
+    private var pending: (command: any MTLCommandBuffer, count: Int)?
+
+    package init(queue: any MTLCommandQueue) throws {
+        let device = queue.device
+        let options = MTLCompileOptions()
+        options.fastMathEnabled = false
+        guard let shader = Bundle.module.url(forResource: "ToneMap", withExtension: "metal",
+                                             subdirectory: "PostProcessing") else { throw RenderError.resources }
+        let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
+        let byteCount = Self.gridLimit * Self.gridLimit * MemoryLayout<Float>.stride
+        guard let function = library.makeFunction(name: "hdr_luminance_samples"),
+              let samples = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+            throw RenderError.resources
+        }
+        pipeline = try device.makeComputePipelineState(function: function)
+        self.samples = samples
+        self.queue = queue
+    }
+
+    package func encode(source: any MTLTexture, command: any MTLCommandBuffer) -> Bool {
+        let dimensionLimit = Int(UInt32.max) / (2 * Self.gridLimit)
+        guard pending == nil, command.commandQueue === queue, command.status == .notEnqueued,
+              command.retainedReferences, source.device === queue.device,
+              source.pixelFormat == ToneMapPass.sceneFormat, source.textureType == .type2D,
+              source.usage.contains(.shaderRead), source.sampleCount == 1,
+              (1...dimensionLimit).contains(source.width), (1...dimensionLimit).contains(source.height),
+              let encoder = command.makeComputeCommandEncoder() else { return false }
+        let width = min(source.width, Self.gridLimit)
+        let height = min(source.height, Self.gridLimit)
+        var grid = SIMD2(UInt32(width), UInt32(height))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setBuffer(samples, offset: 0, index: 0)
+        encoder.setBytes(&grid, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
+        encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: min(width, pipeline.threadExecutionWidth),
+                                                               height: 1, depth: 1))
+        encoder.endEncoding()
+        pending = (command, width * height)
+        return true
+    }
+
+    /// Reads only completed GPU writes and consumes the pending result.
+    package func takeReading() -> Reading? {
+        guard let pending else { return nil }
+        switch pending.command.status {
+        case .error:
+            self.pending = nil
+            return nil
+        case .completed:
+            self.pending = nil
+            let pointer = samples.contents().assumingMemoryBound(to: Float.self)
+            let values = UnsafeBufferPointer(start: pointer, count: pending.count)
+                .filter { $0.isFinite && $0 >= 0 }.sorted()
+            let sufficient = values.count > pending.count / 2
+            let midpoint = sufficient ? values[(values.count - 1) / 2] : nil
+            let usable = midpoint.flatMap { $0 > 0 ? $0 : nil }
+            return Reading(sampledPixels: pending.count, validPixels: values.count, medianLuminance: usable)
+        default:
+            return nil
+        }
+    }
+}

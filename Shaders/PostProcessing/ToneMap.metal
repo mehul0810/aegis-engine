@@ -36,3 +36,17 @@ fragment float4 tone_map_pbr_neutral(float4 position [[position]],
     const float saturation = 1.0f / (1.0f + 0.15f * (peak - compressed));
     return float4(mix(float3(compressed), adjusted * (compressed / peak), saturation), 1.0f);
 }
+
+// Uniform samples on a bounded grid. Output is scene-linear Rec.709 luminance.
+kernel void hdr_luminance_samples(texture2d<float, access::read> radiance [[texture(0)]],
+                                  device float* readings [[buffer(0)]],
+                                  constant uint2& grid [[buffer(1)]],
+                                  uint2 id [[thread_position_in_grid]]) {
+    if (any(id >= grid)) return;
+    const uint2 size(radiance.get_width(), radiance.get_height());
+    const uint2 coordinate = ((2u * id + 1u) * size) / (2u * grid);
+    const float3 rgb = radiance.read(coordinate).rgb;
+    readings[id.y * grid.x + id.x] = all(isfinite(rgb))
+        ? dot(max(rgb, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f))
+        : -1.0f;
+}

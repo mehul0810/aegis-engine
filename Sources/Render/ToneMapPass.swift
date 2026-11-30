@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 import Metal
 
@@ -9,7 +10,7 @@ public final class ToneMapPass {
 
         /// Zero leaves radiance at its authored level. Each stop doubles exposure.
         public init?(stops: Float) {
-            guard stops.isFinite, (-8...8).contains(stops) else { return nil }
+            guard stops.isFinite, ExposureAdaptation.supportedStops.contains(stops) else { return nil }
             self.stops = stops
             multiplier = exp2f(stops)
         }
@@ -52,7 +53,8 @@ public final class ToneMapPass {
     }
 
     public func encode(source: any MTLTexture, output: any MTLTexture,
-                       command: any MTLCommandBuffer) -> Bool {
+                       command: any MTLCommandBuffer, exposureOverride: Exposure? = nil) -> Bool {
+        guard exposureOverride == nil || exposure != nil else { return false }
         // Explicitly reject mismatches; the shader does not scale or sample outside its source.
         guard source.pixelFormat == Self.sceneFormat, output.pixelFormat == Self.outputFormat,
               source.textureType == .type2D, output.textureType == .type2D,
@@ -68,7 +70,7 @@ public final class ToneMapPass {
         guard let render = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         render.setRenderPipelineState(pipeline)
         render.setFragmentTexture(source, index: 0)
-        if var multiplier = exposure?.multiplier {
+        if var multiplier = (exposureOverride ?? exposure)?.multiplier {
             render.setFragmentBytes(&multiplier, length: MemoryLayout<Float>.size, index: 0)
         }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

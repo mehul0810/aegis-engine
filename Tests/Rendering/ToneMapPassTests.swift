@@ -34,11 +34,12 @@ final class ToneMapPassTests: XCTestCase {
                                                    maximumBufferBytes: device.maxBufferLength, budgetBytes: 4096))
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         let queue = try XCTUnwrap(device.makeCommandQueue())
+        let initial = try XCTUnwrap(ToneMapPass.Exposure(stops: 0))
+        let pass = try ToneMapPass(device: device, style: .pbrNeutral(exposure: initial))
         for stops: Float in [-1, 0, 1] {
             let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: stops))
-            let pass = try ToneMapPass(device: device, style: .pbrNeutral(exposure: exposure))
             let command = try XCTUnwrap(queue.makeCommandBuffer())
-            XCTAssertTrue(pass.encode(source: source, output: targets.output, command: command))
+            XCTAssertTrue(pass.encode(source: source, output: targets.output, command: command, exposureOverride: exposure))
             try targets.encodeReadback(command)
             command.commit()
             command.waitUntilCompleted()
@@ -53,6 +54,44 @@ final class ToneMapPassTests: XCTestCase {
                 XCTAssertEqual(pixels[index * 4 + 3], 255)
             }
         }
+    }
+
+    func testMeterReadsRec709AndRejectsPendingOrInvalidSamples() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                   width: 2, height: 2, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let source = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let meter = try HDRLuminanceMeter(queue: queue)
+
+        func read(_ pixels: [SIMD4<Float16>]) throws -> HDRLuminanceMeter.Reading {
+            pixels.withUnsafeBytes { bytes in
+                source.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0,
+                               withBytes: bytes.baseAddress!, bytesPerRow: 2 * MemoryLayout<SIMD4<Float16>>.stride)
+            }
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            XCTAssertTrue(meter.encode(source: source, command: command))
+            XCTAssertNil(meter.takeReading())
+            XCTAssertFalse(meter.encode(source: source, command: command))
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return try XCTUnwrap(meter.takeReading())
+        }
+
+        let colors = try read([[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1], [Float16.nan, 1, 1, 1]])
+        XCTAssertEqual(colors.sampledPixels, 4)
+        XCTAssertEqual(colors.validPixels, 3)
+        XCTAssertEqual(try XCTUnwrap(colors.medianLuminance), 0.2126, accuracy: 0.0001)
+        let black = try read(Array(repeating: [0, 0, 0, 1], count: 4))
+        XCTAssertEqual(black.validPixels, 4)
+        XCTAssertNil(black.medianLuminance)
+        let invalid: SIMD4<Float16> = [.nan, 0, 0, 1]
+        let sparse = try read([[1, 1, 1, 1], invalid, invalid, invalid])
+        XCTAssertEqual(sparse.validPixels, 1)
+        XCTAssertNil(sparse.medianLuminance)
     }
 
     // Double-precision scalar oracle from the published linear Rec.709 equations.

@@ -1,0 +1,30 @@
+# 0057 — Meter HDR luminance and adapt in stops
+
+## Decision
+
+Sample at most 16 × 16 cell centers from the linear HDR image. Estimate
+luminance with the Rec.709 coefficients. Clamp negative channels to zero,
+discard nonfinite samples, and use the lower median when a strict majority
+of samples is usable. An all-black median leaves exposure unchanged. This
+bounds sampling and avoids letting a small set of bright pixels set exposure.
+[ITU-R BT.709](https://www.itu.int/rec/R-REC-BT.709/en).
+
+The reference uses one 1 KiB shared Metal buffer per meter and consumes
+results only after command completion. Feed the result to the Core
+controller, which targets 0.18 scene-linear luminance by default. Calculate
+the target in log₂ stops with separate brighten and darken rates. Clamp
+stops to −8 through +8 and elapsed input to 100 ms. Reset restores the
+initial setting. A frame binds the current exposure when encoding the
+neutral resolve, then uses its completed measurement for the next frame.
+
+## Verification and scope
+
+`aegis-benchmark --exposure-meter-check` runs the actual Metal meter and
+neutral resolve across dim, black and bright fields. The scalar controller
+and physical Metal tests check the adaptation slope, invalid input,
+Rec.709 coefficients, coverage and reset. Manual exposure and the native
+and legacy defaults retain their existing behavior.
+
+The median is a uniform-grid reference. Representative and moving scenes,
+spatial weighting, native multi-frame resource ownership, manual override
+policy and sustained presentation require separate validation.

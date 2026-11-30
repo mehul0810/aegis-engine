@@ -107,3 +107,11 @@ at 720p and 0.263 → 0.890 ms at 4K. The p95 was 0.067 → 0.473 ms and
 each resolution, with 18,432,000 and 165,888,000 logical bytes for color,
 depth and readback allocations. These observations cover offscreen resolve
 cost, separate from render or display frame time.
+
+`aegis-benchmark --exposure-meter-check` also verifies metering and adaptation
+at 1280 × 720 with uniform linear luminance fields. In an M1 Max release run,
+the dim field reached +2 stops and the bright field reached −2, resolving
+both to sRGB code 105. The black field held the last exposure. The median
+and p95 for the combined meter and resolve were 0.132 and 0.199 ms over
+54 serial commands. The data buffer is 1 KiB. This fixture measures neither
+isolated meter cost nor moving-scene behavior.
