@@ -504,11 +504,12 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit snapshots pair rigid poses by lifetime ID and reject stale mesh versions. A package-only offscreen pass projects registered mesh motion, rejects current depth ties, and tests prior actor identity and sampled depth.",
+      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit snapshots pair rigid poses by lifetime ID and reject stale mesh versions. A package-only offscreen pass projects registered mesh motion, rejects current depth ties, and tests prior actor identity and sampled depth with a bounded packed history format.",
       "limitations": "The offscreen pass validates sampled previous visibility with strict nearest-center, same-actor and depth checks. Exact surface ownership, combined static and dynamic motion, native integration, skinned vectors, and runtime reconstruction remain open.",
       "evidence": [
         "Sources/Render/StreetRigidFixture.swift",
         "Sources/Render/RegisteredMeshMotionDiagnostic.swift",
+        "Benchmarks/GPU/RegisteredMeshMotionReport.swift",
         "Tests/Rendering/RegisteredMeshMotionTests.swift",
         "Tests/Rendering/BoxSceneSnapshotTests.swift",
         "Tests/Rendering/SceneMeshResourceTableTests.swift",

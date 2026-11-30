@@ -5,6 +5,16 @@ import simd
 /// Offscreen projection diagnostic. R/G are previous minus current pixels in
 /// top-left coordinates. B marks a previous projection; A marks sampled visibility.
 package final class RegisteredMeshMotionDiagnostic {
+    package enum SurfaceEncoding {
+        case packed, unpackedReference
+
+        package var logicalBytesPerPixel: Int {
+            self == .packed ? 26 : 34
+        }
+    }
+
+    package static let packedActorLimit = 127
+
     package struct Frame {
         let ticket: RegisteredMeshVersion
         let poses: BoxSceneSnapshot.RegisteredMeshFrame
@@ -40,12 +50,16 @@ package final class RegisteredMeshMotionDiagnostic {
     let depthState: any MTLDepthStencilState
     package let texture: any MTLTexture
 
-    /// Reuses scene depth and allocates 34 logical bytes/pixel for motion, coverage,
-    /// and two sets of sampled actor/depth data.
-    /// Use one retaining command at a time and wait before reading or reusing it.
-    package init(device: any MTLDevice, width: Int, height: Int) throws {
+    /// Reuses scene depth. Wait for the retaining command before reading or reusing the targets.
+    package init(device: any MTLDevice, width: Int, height: Int, encoding: SurfaceEncoding = .packed) throws {
         guard (1...4096).contains(width), (1...2160).contains(height),
-              width * height * 34 <= 288 * 1024 * 1024 else { throw StreetMotionDiagnosticError.invalidSize }
+              encoding == .unpackedReference || BoxSceneSnapshot.maximumMeshPlacements <= Self.packedActorLimit else {
+            throw StreetMotionDiagnosticError.invalidSize
+        }
+        let byteBudget = (encoding == .packed ? 224 : 288) * 1024 * 1024
+        guard width * height * encoding.logicalBytesPerPixel <= byteBudget else {
+            throw StreetMotionDiagnosticError.invalidSize
+        }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
                                                                   width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
@@ -54,7 +68,8 @@ package final class RegisteredMeshMotionDiagnostic {
                                                                           width: width, height: height, mipmapped: false)
         coverageDescriptor.storageMode = .private
         coverageDescriptor.usage = [.renderTarget, .shaderRead]
-        let sampledDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Uint,
+        let sampledFormat: MTLPixelFormat = encoding == .packed ? .r32Uint : .rg32Uint
+        let sampledDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: sampledFormat,
                                                                          width: width, height: height, mipmapped: false)
         sampledDescriptor.storageMode = .private
         sampledDescriptor.usage = [.renderTarget, .shaderRead]
@@ -71,7 +86,10 @@ package final class RegisteredMeshMotionDiagnostic {
         let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.vertexFunction = library.makeFunction(name: "street_registered_motion_vertex")
-        pipelineDescriptor.fragmentFunction = library.makeFunction(name: "street_registered_motion")
+        let constants = MTLFunctionConstantValues()
+        var packed = encoding == .packed
+        constants.setConstantValue(&packed, type: .bool, index: 13)
+        pipelineDescriptor.fragmentFunction = try library.makeFunction(name: "street_registered_motion", constantValues: constants)
         pipelineDescriptor.colorAttachments[0].pixelFormat = descriptor.pixelFormat
         pipelineDescriptor.colorAttachments[1].pixelFormat = sampledDescriptor.pixelFormat
         pipelineDescriptor.depthAttachmentPixelFormat = StreetRenderer.depthFormat

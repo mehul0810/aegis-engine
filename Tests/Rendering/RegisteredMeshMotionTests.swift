@@ -95,6 +95,17 @@ final class RegisteredMeshMotionTests: XCTestCase {
         }
         XCTAssertEqual(stationary.indices.filter { stationary[$0].w == 1 }, interior)
         XCTAssertLessThan(stationary.map { simd_length(SIMD2($0.x, $0.y)) }.max() ?? .infinity, 0.005)
+        let reference = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                            encoding: .unpackedReference)
+        let (referenceOld, _, _) = try render(oldScene, previous: nil, probe: reference)
+        let (referenceCurrent, referenceVectors, referenceColor) = try render(newScene, previous: referenceOld,
+                                                                             probe: reference)
+        XCTAssertEqual(vectors, referenceVectors)
+        XCTAssertEqual(pixels, referenceColor)
+        XCTAssertEqual(stationary, try render(newScene, previous: referenceCurrent, probe: reference).1)
+        XCTAssertEqual(RegisteredMeshMotionDiagnostic.SurfaceEncoding.packed.logicalBytesPerPixel, 26)
+        XCTAssertEqual(RegisteredMeshMotionDiagnostic.SurfaceEncoding.unpackedReference.logicalBytesPerPixel, 34)
+
         let outside = try scene(x: 50, heading: 0, eye: oldScene.eye)
         let (outsideFrame, _, _) = try render(outside, previous: nil)
         XCTAssertTrue(try render(newScene, previous: outsideFrame).1.allSatisfy { $0 == .zero })

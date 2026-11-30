@@ -62,6 +62,14 @@ fragment float4 street_motion_static(MotionVarying in [[stage_in]],
 
 fragment float registered_mesh_coverage() { return 1.0f; }
 
+constant bool registeredMotionPacked [[function_constant(13)]];
+constant float registeredDepthScale = 16777216.0f; // 2^24
+constant uint registeredDepthMask = 0x01ffffffu;
+
+static uint registeredActorSlot(uint2 sampleValue) {
+    return registeredMotionPacked ? (sampleValue.x >> 25) : sampleValue.x;
+}
+
 struct RegisteredOutput {
     float4 motion [[color(0)]];
     uint2 sampledSurface [[color(1)]];
@@ -74,7 +82,12 @@ fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]]
     RegisteredOutput out = { float4(0.0f), uint2(0u) };
     // Accept a projection only if this is the sole matching current fragment.
     if (coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
-    out.sampledSurface = uint2(slots.x, as_type<uint>(in.position.z));
+    if (registeredMotionPacked) {
+        uint depthCode = uint(rint(saturate(in.position.z) * registeredDepthScale));
+        out.sampledSurface = uint2((slots.x << 25) | depthCode, 0u);
+    } else {
+        out.sampledSurface = uint2(slots.x, as_type<uint>(in.position.z));
+    }
     out.motion = projectStreetMotion(in, motion);
     if (out.motion.b == 0.0f || slots.y == 0u) return out;
 
@@ -84,16 +97,17 @@ fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]]
     int2 coordinate = int2(cell);
     if (any(coordinate < 1) || any(coordinate + 1 >= int2(motion.viewportAndPair.xy))) return out;
     uint2 center = priorSurface.read(uint2(coordinate)).rg;
-    if (center.x != slots.y) return out;
+    if (registeredActorSlot(center) != slots.y) return out;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) continue;
-            if (priorSurface.read(uint2(coordinate + int2(x, y))).r != slots.y) return out;
+            if (registeredActorSlot(priorSurface.read(uint2(coordinate + int2(x, y))).rg) != slots.y) return out;
         }
     }
-    float depth = as_type<float>(center.y);
+    float depth = registeredMotionPacked ? float(center.x & registeredDepthMask) / registeredDepthScale : as_type<float>(center.y);
     float expected = in.previousClip.z / in.previousClip.w;
-    if (isfinite(depth) && abs(expected - depth) <= 0.00001f) out.motion.a = 1.0f;
+    float uncertainty = registeredMotionPacked ? (0.5f / registeredDepthScale) : 0.0f;
+    if (isfinite(depth) && abs(expected - depth) <= 0.00001f - uncertainty) out.motion.a = 1.0f;
     return out;
 }
 
