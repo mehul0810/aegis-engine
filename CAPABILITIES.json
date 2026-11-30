@@ -430,7 +430,7 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "A bounded static glTF JSON and GLB subset compiles to V5 JSON with optional binary static mesh export.",
-      "limitations": "No general production importer/compiler, external buffers, textures, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
+      "limitations": "The static importer supports selected embedded textures. External resources, glTF skins and animation, LOD generation, compression, content-addressing, streaming, and provenance remain open.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Documentation/development/static-mesh.md",
@@ -512,7 +512,7 @@
       "maturityLevel": 0,
       "maturity": "planned",
       "summary": "Repository instructions and APIs can be used directly by coding agents with shell, SwiftPM, and Git.",
-      "limitations": "No stable project template, game configuration/schema, scene generator, complete end-to-end project CLI, clean-room cross-tool production exercise, or packaging workflow is supplied.",
+      "limitations": "The pinned sample has project-local configuration, headless testing, and ad hoc signed macOS packaging. A general project template and CLI, distribution packaging, and a clean-room cross-tool production exercise remain open.",
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",
@@ -576,15 +576,18 @@
     {
       "id": "skeletal_skinning_and_character_animation",
       "area": "motion",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The current street lab can represent a placeholder player and has camera continuity utilities.",
-      "limitations": "Core validates the rig, and the opt-in native scene draws it using Metal skinning and game-owned input. A bounded self-contained rig pack and clip sampler are available. Direct DCC import, clip blending, facial animation, and production validation remain open.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "An opt-in native scene can draw a game-supplied rig through Metal skinning and use a game-owned pose update.",
+      "limitations": "The bounded rig pack and headless Blender exporter cover one linear rig and sampled timeline. General character import, clip blending, facial animation, and production validation remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
-        "Documentation/architecture/charter.md"
+        "Sources/Assets/SkinnedMeshPack.swift",
+        "Scripts/export-blender-rig.py",
+        "Tests/Rendering/NativeStreetSceneTests.swift"
       ],
       "dependencies": [
+        "skeletal_animation_runtime",
         "core_math",
         "entity_component_system",
         "production_asset_pipeline"
