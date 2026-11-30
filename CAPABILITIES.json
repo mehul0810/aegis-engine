@@ -168,8 +168,8 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format.",
-      "limitations": "No general glTF support, external resources, textures, animation, skinning, full scene graph, or production asset pipeline.",
+      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format, including embedded opaque sRGB PNG/JPEG base-color maps.",
+      "limitations": "No general glTF support, external resources, metallic-roughness or normal maps, transparent materials, animation, skinning, full scene graph, texture streaming, or production asset pipeline.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
@@ -627,7 +627,7 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Replace the bootstrap JSON mesh pack with a versioned binary runtime package only after specifying stable section layouts, material/image ownership, compatibility with V1–V5, and per-asset budgets. Prove the package with the existing synthetic glTF/GLB source and renderer consumer before adding broader import features.",
+      "nextGate": "Render the imported embedded PNG/JPEG base-color map through the native Metal consumer on physical Apple Silicon and compare a matched image readback; then specify a versioned binary runtime package with stable section layouts, material/image ownership, V1\u2013V5 compatibility, and per-asset budgets.",
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
       "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",

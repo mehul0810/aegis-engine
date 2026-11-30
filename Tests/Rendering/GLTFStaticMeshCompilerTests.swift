@@ -1,7 +1,9 @@
 import AegisAssets
 import AegisCore
 @testable import AegisMetal
+import CoreGraphics
 import Foundation
+import ImageIO
 import Metal
 import XCTest
 
@@ -102,6 +104,126 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let glbOutput = try GLTFStaticMeshCompiler.compileGLB(glbInput)
         XCTAssertEqual(glbOutput, jsonOutput)
         XCTAssertEqual(try GLTFStaticMeshCompiler.compileGLB(glbInput), glbOutput)
+    }
+
+    func testEmbeddedOpaqueBaseColorPNGCompilesToExactV5SRGBPixels() throws {
+        let rgba: [UInt8] = [
+            255, 0, 0, 255, 0, 128, 0, 255,
+            0, 0, 255, 255, 240, 240, 240, 255
+        ]
+        let png = try makePNG(width: 2, height: 2, rgba: rgba)
+        let root = try syntheticObject(baseColorImages: [png])
+        let (binaryRoot, binary) = try binaryData(from: root)
+        let glb = try makeGLB(json(binaryRoot), binary: binary)
+
+        let jsonPack = try GLTFStaticMeshCompiler.compile(json(root))
+        let glbPack = try GLTFStaticMeshCompiler.compileGLB(glb)
+        XCTAssertEqual(glbPack, jsonPack)
+        XCTAssertEqual(try GLTFStaticMeshCompiler.compileGLB(glb), glbPack)
+
+        let mesh = try StaticMeshPack.decode(glbPack)
+        let image = try XCTUnwrap(mesh.materials[0].baseColor)
+        XCTAssertEqual(image.width, 2)
+        XCTAssertEqual(image.height, 2)
+        XCTAssertEqual(image.rgba, rgba, "RGBA8 sRGB pixels must survive the offline import unchanged.")
+        XCTAssertEqual(mesh.materials[0].linearColor, [0.95, 0.03, 0.02])
+    }
+
+    func testImportedBaseColorMaterialCanEncodeThroughStreetRenderer() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for mapped-material renderer encoding.")
+        }
+        let png = try makePNG(width: 2, height: 2,
+                              rgba: Array(repeating: [UInt8(80), 120, 180, 255], count: 4).flatMap { $0 })
+        let mesh = try StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(
+            json(syntheticObject(baseColorImages: [png]))
+        ))
+        let layout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [],
+                                  playerStart: [1, 7], carStart: [1, 2], goal: [1, -32])
+        let renderer = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: layout,
+                                          decoration: mesh)
+        let size = 64
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                                                                  width: size, height: size, mipmapped: false)
+        colorDesc.usage = .renderTarget
+        colorDesc.storageMode = .private
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
+                                                                  width: size, height: size, mipmapped: false)
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+        let pass = MTLRenderPassDescriptor()
+        guard let color = device.makeTexture(descriptor: colorDesc),
+              let depth = device.makeTexture(descriptor: depthDesc),
+              let command = renderer.queue.makeCommandBuffer() else {
+            throw XCTSkip("Metal could not allocate the small texture fixture.")
+        }
+        pass.colorAttachments[0].texture = color
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = StreetRenderer.sky
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        XCTAssertTrue(renderer.encode(scene: StreetSimulation(layout: layout).snapshot, aspect: 1,
+                                       pass: pass, command: command))
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+    }
+
+    func testEmbeddedOpaqueJPEGCompilesToBoundedBaseColorMap() throws {
+        let jpeg = try makeImage(width: 2, height: 2,
+                                 rgba: Array(repeating: [UInt8(80), 120, 180, 255], count: 4).flatMap { $0 },
+                                 type: "public.jpeg")
+        let root = try syntheticObject(baseColorImages: [jpeg], mimeType: "image/jpeg")
+        let pack = try GLTFStaticMeshCompiler.compile(json(root))
+        let image = try XCTUnwrap(StaticMeshPack.decode(pack).materials[0].baseColor)
+        XCTAssertEqual(image.width, 2)
+        XCTAssertEqual(image.height, 2)
+        XCTAssertEqual(image.rgba.count, 16)
+    }
+
+    func testBaseColorImageSubsetRejectsUnsupportedSamplingAlphaAndDecodeBudgets() throws {
+        let opaque = try makePNG(width: 2, height: 2,
+                                 rgba: Array(repeating: [UInt8(80), 120, 180, 255], count: 4).flatMap { $0 })
+        var root = try syntheticObject(baseColorImages: [opaque])
+
+        var images = try XCTUnwrap(root["images"] as? [[String: Any]])
+        images[0] = ["uri": "../private.png", "mimeType": "image/png"]
+        root["images"] = images
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        root = try syntheticObject(baseColorImages: [opaque])
+        var samplers = try XCTUnwrap(root["samplers"] as? [[String: Any]])
+        samplers[0]["wrapS"] = 10497
+        root["samplers"] = samplers
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        root = try syntheticObject(baseColorImages: [opaque])
+        images = try XCTUnwrap(root["images"] as? [[String: Any]])
+        images[0]["mimeType"] = "image/jpeg"
+        root["images"] = images
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        root = try syntheticObject(baseColorImages: [
+            makePNG(width: SceneMesh.BaseColor.maximumDimension + 1, height: 1,
+                    rgba: Array(repeating: [UInt8(90), 100, 110, 255], count: SceneMesh.BaseColor.maximumDimension + 1)
+                        .flatMap { $0 })
+        ])
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        let transparent = try makePNG(width: 1, height: 1, rgba: [0, 0, 0, 0])
+        root = try syntheticObject(baseColorImages: [transparent])
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        let budgetImage = try makePNG(width: 128, height: 128,
+                                      rgba: Array(repeating: [UInt8(60), 70, 80, 255], count: 128 * 128)
+                                          .flatMap { $0 })
+        root = try syntheticObject(baseColorImages: Array(repeating: budgetImage, count: 7))
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root))) {
+            XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .tooLarge)
+        }
     }
 
     func testGLBValidatesChunkStructureAndBinaryPadding() throws {
@@ -233,7 +355,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
 
     private func syntheticGLTF() throws -> Data { try json(syntheticObject()) }
 
-    private func syntheticObject() throws -> [String: Any] {
+    private func syntheticObject(baseColorImages: [Data] = [], mimeType: String = "image/png") throws -> [String: Any] {
         var binary = Data()
         var views: [[String: Any]] = []
         var accessors: [[String: Any]] = []
@@ -283,7 +405,21 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
                                "indices": indices, "material": material, "mode": 4])
         }
 
-        return [
+        var imageEntries: [[String: Any]] = []
+        var textureEntries: [[String: Any]] = []
+        if !baseColorImages.isEmpty {
+            for (index, image) in baseColorImages.enumerated() {
+                while !binary.count.isMultiple(of: 4) { binary.append(0) }
+                let viewIndex = views.count
+                let offset = binary.count
+                binary.append(image)
+                views.append(["buffer": 0, "byteOffset": offset, "byteLength": image.count])
+                imageEntries.append(["bufferView": viewIndex, "mimeType": mimeType])
+                textureEntries.append(["source": index, "sampler": 0])
+            }
+        }
+
+        var root: [String: Any] = [
             "asset": ["version": "2.0", "generator": "AEGIS synthetic regression fixture"],
             "scene": 0, "scenes": [["nodes": [0]]], "nodes": [["mesh": 0]],
             "meshes": [["primitives": primitives]],
@@ -298,6 +434,52 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
                                           "metallicFactor": 0.35, "roughnessFactor": 0.25]]
             ]
         ]
+        if !baseColorImages.isEmpty {
+            var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+            var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
+            pbr["baseColorTexture"] = ["index": 0, "texCoord": 0]
+            materials[0]["pbrMetallicRoughness"] = pbr
+            root["materials"] = materials
+            root["images"] = imageEntries
+            root["textures"] = textureEntries
+            root["samplers"] = [["magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071]]
+        }
+        return root
+    }
+
+    private func binaryData(from source: [String: Any]) throws -> ([String: Any], Data) {
+        var root = source
+        var buffers = try XCTUnwrap(root["buffers"] as? [[String: Any]])
+        let uri = try XCTUnwrap(buffers[0]["uri"] as? String)
+        let prefix = "data:application/octet-stream;base64,"
+        let binary = try XCTUnwrap(Data(base64Encoded: String(uri.dropFirst(prefix.count))))
+        buffers[0] = ["byteLength": binary.count]
+        root["buffers"] = buffers
+        return (root, binary)
+    }
+
+    private func makePNG(width: Int, height: Int, rgba: [UInt8]) throws -> Data {
+        try makeImage(width: width, height: height, rgba: rgba, type: "public.png")
+    }
+
+    private func makeImage(width: Int, height: Int, rgba: [UInt8], type: String) throws -> Data {
+        guard rgba.count == width * height * 4,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(rgba) as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: colorSpace,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+                                      .union(.byteOrder32Big), provider: provider, decode: nil,
+                                  shouldInterpolate: false, intent: .defaultIntent) else {
+            throw XCTSkip("Could not create the synthetic PNG fixture.")
+        }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output, type as CFString, 1, nil) else {
+            throw XCTSkip("ImageIO could not create the synthetic image fixture.")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { throw XCTSkip("Image fixture encoding failed.") }
+        return output as Data
     }
 
     private func json(_ object: Any) throws -> Data {

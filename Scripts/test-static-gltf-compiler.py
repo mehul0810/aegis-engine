@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 def fixture():
@@ -86,6 +87,37 @@ def make_glb(document):
     return struct.pack("<III", 0x46546C67, 2, 12 + len(chunks)) + chunks
 
 
+def synthetic_png(width, height, rgba):
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+    rows = b"".join(b"\0" + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def textured_fixture():
+    document = fixture()
+    entry = document["buffers"][0]
+    prefix = "data:application/octet-stream;base64,"
+    binary = bytearray(base64.b64decode(entry["uri"][len(prefix):], validate=True))
+    pixels = bytes((255, 0, 0, 255, 0, 128, 0, 255,
+                    0, 0, 255, 255, 240, 240, 240, 255))
+    encoded = synthetic_png(2, 2, pixels)
+    binary.extend(b"\0" * (-len(binary) % 4))
+    view = len(document["bufferViews"])
+    document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(encoded)})
+    binary.extend(encoded)
+    entry["uri"] = prefix + base64.b64encode(binary).decode("ascii")
+    entry["byteLength"] = len(binary)
+    document["images"] = [{"bufferView": view, "mimeType": "image/png"}]
+    document["textures"] = [{"source": 0, "sampler": 0}]
+    document["samplers"] = [{"magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071}]
+    document["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0, "texCoord": 0}
+    return document, pixels
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test-static-gltf-compiler.py /path/to/aegis-benchmark")
@@ -124,6 +156,25 @@ def main():
         if glb_output.read_bytes() != outputs[0].read_bytes():
             raise SystemExit("GLB and JSON glTF did not compile to identical V5 bytes")
 
+        textured_document, expected_pixels = textured_fixture()
+        textured_json = root / "textured.gltf"
+        textured_json.write_text(json.dumps(textured_document, separators=(",", ":")), encoding="utf-8")
+        textured_glb = root / "textured.glb"
+        textured_glb.write_bytes(make_glb(textured_fixture()[0]))
+        textured_json_output = root / "textured-json.mesh.json"
+        textured_glb_output = root / "textured-glb.mesh.json"
+        for input_path, output_path in ((textured_json, textured_json_output),
+                                        (textured_glb, textured_glb_output)):
+            result = invoke(executable, input_path, output_path)
+            if result.returncode != 0:
+                raise SystemExit(f"embedded base-color fixture failed: {result.stdout}{result.stderr}")
+        packed = json.loads(textured_glb_output.read_text(encoding="utf-8"))
+        image = packed["materials"][0].get("baseColor", {})
+        if (textured_json_output.read_bytes() != textured_glb_output.read_bytes()
+                or image.get("width") != 2 or image.get("height") != 2
+                or base64.b64decode(image.get("srgbRGBA", "")) != expected_pixels):
+            raise SystemExit("embedded PNG color data or JSON/GLB base-color parity failed")
+
         bad_glb = root / "bad.glb"
         bad_glb.write_bytes(b"glTF" + b"\0" * 20)
         bad_glb_output = root / "should-not-exist-glb.json"
@@ -151,7 +202,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: bounded deterministic two-material V5 output, JSON/GLB parity, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB texture parity, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

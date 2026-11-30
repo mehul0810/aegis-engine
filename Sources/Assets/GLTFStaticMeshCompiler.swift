@@ -1,6 +1,8 @@
 import CoreFoundation
+import CoreGraphics
 import Foundation
 import AegisCore
+import ImageIO
 
 /// Bounded offline importer for a small, static glTF 2.0 subset.
 /// It emits one internal V5 multi-material mesh, not a general glTF runtime.
@@ -14,6 +16,7 @@ public enum GLTFStaticMeshCompilerError: Error, Equatable {
 public enum GLTFStaticMeshCompiler {
     public static let maximumInputBytes = 2 * 1024 * 1024
     public static let maximumBufferBytes = 1024 * 1024
+    public static let maximumDecodedBaseColorBytes = 384 * 1024
 
     private struct BufferView {
         let offset: Int
@@ -35,6 +38,12 @@ public enum GLTFStaticMeshCompiler {
         let color: SIMD3<Float>
         let metallic: Float
         let roughness: Float
+        let baseColor: SceneMesh.BaseColor?
+    }
+
+    private struct ImageTable {
+        let images: [SceneMesh.BaseColor]
+        let bufferViews: [Int]
     }
 
     /// Compile a self-contained JSON glTF containing one identity node and static triangle primitives.
@@ -66,7 +75,8 @@ public enum GLTFStaticMeshCompiler {
         catch { throw GLTFStaticMeshCompilerError.malformed }
 
         _ = try object(root, allowed: ["asset", "scene", "scenes", "nodes", "meshes", "buffers", "bufferViews",
-                                       "accessors", "materials", "extensionsUsed", "extensionsRequired"],
+                                       "accessors", "materials", "images", "textures", "samplers",
+                                       "extensionsUsed", "extensionsRequired"],
                        required: ["asset", "scene", "scenes", "nodes", "meshes", "buffers", "bufferViews",
                                   "accessors", "materials"])
         let asset = try object(root["asset"], allowed: ["version", "generator"], required: ["version"])
@@ -95,7 +105,16 @@ public enum GLTFStaticMeshCompiler {
         let views = try readViews(root["bufferViews"], bufferCount: buffer.count)
         try validateBufferGaps(views, buffer: buffer)
         let accessors = try readAccessors(root["accessors"], viewCount: views.count)
-        let materials = try readMaterials(root["materials"])
+        let images = try readImages(root["images"], views: views, buffer: buffer)
+        let textureSources = try readTextures(root["textures"], imageCount: images.images.count,
+                                              samplerCount: try count(root["samplers"]))
+        let materialTable = try readMaterials(root["materials"], textureSources: textureSources,
+                                              images: images.images)
+        let materials = materialTable.materials
+        guard materialTable.usedTextures.count == textureSources.count,
+              Set(textureSources).count == images.images.count else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
         guard let sourceMeshes = root["meshes"] as? [Any], sourceMeshes.count == 1 else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
@@ -131,6 +150,9 @@ public enum GLTFStaticMeshCompiler {
             let indexAccessor = accessors[indexAccessorNumber]
             let materialIndex = try accessorIndex(primitive["material"], count: materials.count)
             usedMaterials.insert(materialIndex)
+            guard materials[materialIndex].baseColor == nil || uvIndex != nil else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
             guard (3...SceneMesh.vertexLimit).contains(positionAccessor.count),
                   normalAccessor.count == positionAccessor.count,
                   uvIndex.map({ accessors[$0].count == positionAccessor.count }) ?? true,
@@ -189,14 +211,23 @@ public enum GLTFStaticMeshCompiler {
         guard usedAccessors.count == accessors.count, usedMaterials.count == materials.count else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
-        guard Set(usedAccessors.map { accessors[$0].view }).count == views.count else {
+        let accessorViews = Set(usedAccessors.map { accessors[$0].view })
+        let usedViews = accessorViews.union(images.bufferViews)
+        guard usedViews.count == views.count else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
         let outputMaterials: [[String: Any]] = materials.enumerated().map { index, material in
-            ["id": index,
-             "linearColor": [Double(material.color.x), Double(material.color.y), Double(material.color.z)],
-             "metallicRoughness": ["metallic": Double(material.metallic),
-                                   "roughness": Double(material.roughness)]]
+            var packed: [String: Any] = [
+                "id": index,
+                "linearColor": [Double(material.color.x), Double(material.color.y), Double(material.color.z)],
+                "metallicRoughness": ["metallic": Double(material.metallic),
+                                      "roughness": Double(material.roughness)]
+            ]
+            if let image = material.baseColor {
+                packed["baseColor"] = ["width": image.width, "height": image.height,
+                                       "srgbRGBA": Data(image.rgba).base64EncodedString()]
+            }
+            return packed
         }
         let data: Data
         do {
@@ -346,14 +377,18 @@ public enum GLTFStaticMeshCompiler {
         }
     }
 
-    private static func readMaterials(_ value: Any?) throws -> [Material] {
+    private static func readMaterials(_ value: Any?, textureSources: [Int],
+                                      images: [SceneMesh.BaseColor]) throws ->
+        (materials: [Material], usedTextures: Set<Int>) {
         guard let raw = value as? [Any], (1...16).contains(raw.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
-        return try raw.map { item in
+        var usedTextures = Set<Int>()
+        let materials = try raw.map { item in
             let material = try object(item, allowed: ["pbrMetallicRoughness"], required: ["pbrMetallicRoughness"])
             let pbr = try object(material["pbrMetallicRoughness"],
-                                 allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor"], required: [])
+                                 allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture"],
+                                 required: [])
             let colorValues = try pbr["baseColorFactor"].map { try numberVector($0, count: 4) } ?? [1, 1, 1, 1]
             let metallicValue = try pbr["metallicFactor"].map(number) ?? 1
             let roughnessValue = try pbr["roughnessFactor"].map(number) ?? 1
@@ -361,9 +396,136 @@ public enum GLTFStaticMeshCompiler {
                   (0...1).contains(metallicValue), (0...1).contains(roughnessValue) else {
                 throw GLTFStaticMeshCompilerError.unsupported
             }
+            let baseColor: SceneMesh.BaseColor?
+            if let textureInfo = pbr["baseColorTexture"] {
+                let info = try object(textureInfo, allowed: ["index", "texCoord"], required: ["index"])
+                guard (try optionalInteger(info["texCoord"]) ?? 0) == 0 else {
+                    throw GLTFStaticMeshCompilerError.unsupported
+                }
+                let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
+                let imageIndex = textureSources[textureIndex]
+                usedTextures.insert(textureIndex)
+                baseColor = images[imageIndex]
+            } else {
+                baseColor = nil
+            }
             return Material(color: [Float(colorValues[0]), Float(colorValues[1]), Float(colorValues[2])],
-                            metallic: Float(metallicValue), roughness: Float(roughnessValue))
+                            metallic: Float(metallicValue), roughness: Float(roughnessValue), baseColor: baseColor)
         }
+        return (materials, usedTextures)
+    }
+
+    private static func readTextures(_ value: Any?, imageCount: Int, samplerCount: Int) throws -> [Int] {
+        guard let value else {
+            guard imageCount == 0, samplerCount == 0 else { throw GLTFStaticMeshCompilerError.unsupported }
+            return []
+        }
+        guard let raw = value as? [Any], (1...16).contains(raw.count), imageCount > 0,
+              (1...16).contains(samplerCount) else { throw GLTFStaticMeshCompilerError.invalidGeometry }
+        return try raw.map { item in
+            let texture = try object(item, allowed: ["source", "sampler"], required: ["source", "sampler"])
+            let image = try accessorIndex(texture["source"], count: imageCount)
+            let samplerIndex = try accessorIndex(texture["sampler"], count: samplerCount)
+            guard samplerIndex < samplerCount else { throw GLTFStaticMeshCompilerError.unsupported }
+            return image
+        }
+    }
+
+    private static func count(_ value: Any?) throws -> Int {
+        guard let value else { return 0 }
+        guard let array = value as? [Any], array.count <= 16 else { throw GLTFStaticMeshCompilerError.invalidGeometry }
+        for item in array {
+            let sampler = try object(item, allowed: ["magFilter", "minFilter", "wrapS", "wrapT"], required: [])
+            guard (try optionalInteger(sampler["magFilter"]) ?? 9729) == 9729,
+                  (try optionalInteger(sampler["minFilter"]) ?? 9729) == 9729,
+                  (try optionalInteger(sampler["wrapS"]) ?? 10497) == 33071,
+                  (try optionalInteger(sampler["wrapT"]) ?? 10497) == 33071 else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+        }
+        return array.count
+    }
+
+    private static func readImages(_ value: Any?, views: [BufferView], buffer: Data) throws -> ImageTable {
+        guard let value else { return ImageTable(images: [], bufferViews: []) }
+        guard let raw = value as? [Any], (1...16).contains(raw.count) else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        var decodedBytes = 0
+        var images: [SceneMesh.BaseColor] = []
+        var viewIndices: [Int] = []
+        images.reserveCapacity(raw.count)
+        viewIndices.reserveCapacity(raw.count)
+        for item in raw {
+            let image = try object(item, allowed: ["bufferView", "mimeType"], required: ["bufferView", "mimeType"])
+            let viewIndex = try accessorIndex(image["bufferView"], count: views.count)
+            let mimeType = try stringValue(image["mimeType"])
+            guard mimeType == "image/png" || mimeType == "image/jpeg" else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+            let view = views[viewIndex]
+            guard view.target == nil, view.stride == nil else { throw GLTFStaticMeshCompilerError.unsupported }
+            let end = view.offset.addingReportingOverflow(view.length)
+            guard !end.overflow, end.partialValue <= buffer.count else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
+            let data = buffer.subdata(in: view.offset..<end.partialValue)
+            let decoded = try decodeBaseColor(data, mimeType: mimeType,
+                                              remainingDecodedBytes: Self.maximumDecodedBaseColorBytes - decodedBytes)
+            decodedBytes += decoded.rgba.count
+            images.append(decoded)
+            viewIndices.append(viewIndex)
+        }
+        return ImageTable(images: images, bufferViews: viewIndices)
+    }
+
+    private static func decodeBaseColor(_ data: Data, mimeType: String,
+                                        remainingDecodedBytes: Int) throws -> SceneMesh.BaseColor {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let type = CGImageSourceGetType(source) as String? else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let expectedType = mimeType == "image/png" ? "public.png" : "public.jpeg"
+        guard type == expectedType,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let rawWidth = properties[kCGImagePropertyPixelWidth] as? NSNumber,
+              let rawHeight = properties[kCGImagePropertyPixelHeight] as? NSNumber else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let width = rawWidth.intValue, height = rawHeight.intValue
+        guard (1...SceneMesh.BaseColor.maximumDimension).contains(width),
+              (1...SceneMesh.BaseColor.maximumDimension).contains(height) else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        let pixels = width.multipliedReportingOverflow(by: height)
+        let bytes = pixels.partialValue.multipliedReportingOverflow(by: 4)
+        guard !pixels.overflow, !bytes.overflow, bytes.partialValue <= remainingDecodedBytes else {
+            throw GLTFStaticMeshCompilerError.tooLarge
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options),
+              cgImage.width == width, cgImage.height == height,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        var rgba = [UInt8](repeating: 0, count: bytes.partialValue)
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            .union(.byteOrder32Big)
+        let drawn = rgba.withUnsafeMutableBytes { storage -> Bool in
+            guard let context = CGContext(data: storage.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: colorSpace, bitmapInfo: bitmapInfo.rawValue) else { return false }
+            context.interpolationQuality = .none
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { throw GLTFStaticMeshCompilerError.invalidGeometry }
+        // This opaque pipeline intentionally does not accept alpha blending or masks.
+        guard stride(from: 3, to: rgba.count, by: 4).allSatisfy({ rgba[$0] == 255 }),
+              let result = SceneMesh.BaseColor(width: width, height: height, rgba: rgba) else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
+        return result
     }
 
     private static func readVectors(_ accessor: Accessor, expectedType: String, componentType: Int,
