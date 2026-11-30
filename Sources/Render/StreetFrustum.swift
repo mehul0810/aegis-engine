@@ -76,3 +76,35 @@ func forEachStreetVisibleRun(_ bounds: [StreetVisibilityBounds], frustum: Street
     }
     return (submitted, draws)
 }
+
+// Bound the number of draws. When full, combine the pair with the
+// smallest gap; retaining those extra casters is conservative.
+func collectStreetShadowRuns(_ bounds: [StreetVisibilityBounds], frustum: StreetFrustum?,
+                             limit: Int, runs: inout [Range<Int>]) -> Bool {
+    runs.removeAll(keepingCapacity: true)
+    guard let frustum, limit > 0 else { return false }
+    _ = forEachStreetVisibleRun(bounds, frustum: frustum) { range in
+        if runs.count < limit {
+            runs.append(range)
+            return
+        }
+        let last = runs.count - 1
+        var merge = last
+        var gap = range.lowerBound - runs[last].upperBound
+        for index in 0..<last {
+            let candidate = runs[index + 1].lowerBound - runs[index].upperBound
+            if candidate < gap {
+                merge = index
+                gap = candidate
+            }
+        }
+        if merge == last {
+            runs[last] = runs[last].lowerBound..<range.upperBound
+        } else {
+            let end = runs.remove(at: merge + 1).upperBound
+            runs[merge] = runs[merge].lowerBound..<end
+            runs.append(range)
+        }
+    }
+    return true
+}

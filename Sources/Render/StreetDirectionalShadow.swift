@@ -31,6 +31,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     public let filtering: Filtering
     public let anchor: Anchor
     public let farRadius: Float?
+    public let cullStaticCasters: Bool
 
     public var allocatedLogicalTextureBytes: Int {
         Self.logicalTextureBytes * mapCount
@@ -49,7 +50,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
     /// A far radius adds a second nested map and requires the view-target anchor.
     /// The camera-depth anchor fits both maps from its slice settings and the active view.
     public init?(center: SIMD3<Float>, radius: Float, biasMeters: Float? = nil, filtering: Filtering = .hard,
-                 anchor: Anchor = .fixed, farRadius: Float? = nil) {
+                 anchor: Anchor = .fixed, farRadius: Float? = nil, cullStaticCasters: Bool = false) {
         let bias = biasMeters ?? radius * 0.0125
         guard (-1024...1024).contains(center.x), (-1024...1024).contains(center.y),
               (-1024...1024).contains(center.z), (4...32).contains(radius),
@@ -61,6 +62,7 @@ public struct StreetDirectionalShadow: Equatable, Sendable {
         self.filtering = filtering
         self.anchor = anchor
         self.farRadius = farRadius
+        self.cullStaticCasters = cullStaticCasters
     }
 
     // Match the existing fixed sun vector. Z is Metal's 0...1 orthographic depth.

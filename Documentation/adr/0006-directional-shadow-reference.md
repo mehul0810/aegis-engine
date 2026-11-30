@@ -92,3 +92,34 @@ nested versus camera-depth filtered GPU p50 was 0.154 versus 0.144 ms
 at 1280 × 720 and 0.774 versus 0.685 ms at 3840 × 2160. These serial
 timings reflect the selected coverage and workload. Visible timing and
 broader motion stability remain open.
+
+## Conservative static caster selection
+
+`aegis-demo --shadow-lab --shadow-depth-slices --shadow-caster-culling`
+opts into CPU selection. The same flag works with the fixed and nested
+maps. Consumers can pass `cullStaticCasters: true` in
+`StreetDirectionalShadow`. Each map tests the existing static instance
+bounds against its exact Metal clip volume. The camera's visibility decision
+is independent so geometry off camera can still cast into the scene.
+Borderline and invalid bounds remain eligible. An invalid projection keeps the original batch. If selection exceeds eight
+ordered draws, the renderer coalesces the closest runs and includes the
+intervening casters. Existing GPU buffers are reused.
+Moving boxes and registered or deformed meshes retain their previous
+submission rules.
+
+The M1 Max release comparison kept byte-identical pixels across three
+dense-scene camera poses and preserved 81 sRGB code values of center
+shadow contrast from a static building outside the camera. All 43
+legacy images matched the preceding revision. In the 64-building scene,
+each map originally submitted 1,338 static instances. Selection reduced
+that to 255 near and 442 far in eight static draws per map. The same
+workload used 10 alternating warmup pairs and 120 measured pairs.
+
+| Output size | GPU p50 all → selected | CPU encode p50 all → selected | Serial wall p50 all → selected |
+| --- | ---: | ---: | ---: |
+| 1280 × 720 | 0.400 → 0.372 ms | 0.021 → 0.046 ms | 0.661 → 0.661 ms |
+| 3840 × 2160 | 0.895 → 0.882 ms | 0.020 → 0.046 ms | 1.175 → 1.194 ms |
+
+The added CPU work offset the GPU savings in this fixture. Keep the option
+off by default. A spatial hierarchy or GPU-driven batching should earn its
+cost against this reference on a representative workload.

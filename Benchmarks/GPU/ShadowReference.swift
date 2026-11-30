@@ -84,11 +84,13 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     func capture(_ mesh: SceneMesh?, shadow: StreetDirectionalShadow?, palette: StreetInstancedMaterials? = nil,
                  hdr: Bool = false, light: ScenePointLight? = nil, rawHDR: Bool = false,
                  environment: StreetEnvironment? = nil,
-                 snapshot: SceneSnapshot? = nil, boxes: BoxSceneSnapshot? = nil, street: StreetLayout? = nil, resolution: Int = 256) throws -> Data {
+                 snapshot: SceneSnapshot? = nil, boxes: BoxSceneSnapshot? = nil, street: StreetLayout? = nil,
+                 resolution: Int = 256, cameraCulling: Bool = false) throws -> Data {
         let size = resolution
         let format: MTLPixelFormat = hdr || rawHDR ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
         let renderer = try StreetRenderer(color: format, layout: street ?? layout, decoration: mesh, pointLight: light,
-                                          instancedMaterials: palette, directionalShadow: shadow, environment: environment)
+                                          instancedMaterials: palette, directionalShadow: shadow, environment: environment,
+                                          staticFrustumCulling: cameraCulling)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
                                                                    width: size, height: size, mipmapped: false)
         descriptor.usage = hdr ? [.renderTarget, .shaderRead] : .renderTarget
@@ -264,6 +266,44 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
             }
             initialDepthPixels = shadowed
         }
+    }
+
+    guard let culledDepth = StreetDirectionalShadow(center: target, radius: regular.radius, biasMeters: regular.biasMeters,
+                                                    filtering: .filtered, anchor: .cameraDepth(slices),
+                                                    cullStaticCasters: true) else { throw ShadowReferenceError.resource }
+    let blocker = target + sun * 7
+    let blockerCenter = SIMD2(blocker.x, blocker.z)
+    let offCamera = Bounds(blockerCenter - 0.7, blockerCenter + 0.7)
+    let occluderStreet = StreetLayout(footprint: layout.footprint, buildings: [offCamera],
+                                     playerStart: layout.playerStart, carStart: layout.carStart, goal: layout.goal)
+    guard let closeView = BoxSceneSnapshot(eye: eye, target: target, boxes: []) else { throw ShadowReferenceError.resource }
+    let emptyView = try capture(cascadeReceiver, shadow: nil, boxes: closeView)
+    let noShadow = try capture(cascadeReceiver, shadow: nil, boxes: closeView, street: occluderStreet)
+    let complete = try capture(cascadeReceiver, shadow: depthCascades, boxes: closeView, street: occluderStreet)
+    let culled = try capture(cascadeReceiver, shadow: culledDepth, boxes: closeView, street: occluderStreet, cameraCulling: true)
+    let offCameraDrop = darkening(rgb(noShadow), rgb(culled))
+    guard emptyView == noShadow, complete == culled, offCameraDrop > 20 else {
+        throw ShadowReferenceError.invalid("off-camera static caster was visible or failed shadow selection (contrast \(offCameraDrop))")
+    }
+    print("Off-camera static building retained \(offCameraDrop) sRGB codes of center contrast with both cullers enabled.")
+
+    let denseBuildings = (0..<64).map { index in
+        let column = index % 8
+        let row = index / 8
+        let x = Float(column * 7 - 26)
+        let z = row < 2 ? Float(5 - row * 12) : Float(-56 - (row - 2) * 8)
+        return Bounds([x - 2, z - 2], [x + 2, z + 2])
+    }
+    let denseStreet = StreetLayout(footprint: Bounds([-35, -102], [35, 24]), buildings: denseBuildings,
+                                  playerStart: [0, 0], carStart: [2, -4], goal: [0, -96])
+    for shift: Float in [-5, 0, 6] {
+        let offset = SIMD3<Float>(shift, 0, -12)
+        guard let view = BoxSceneSnapshot(eye: eye + offset, target: target + offset, boxes: []) else {
+            throw ShadowReferenceError.resource
+        }
+        let control = try capture(nil, shadow: depthCascades, boxes: view, street: denseStreet)
+        let selected = try capture(nil, shadow: culledDepth, boxes: view, street: denseStreet)
+        guard control == selected else { throw ShadowReferenceError.invalid("static casters changed dense-scene output") }
     }
 
     let palette = StreetInstancedMaterials(road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
@@ -680,13 +720,16 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     // Alternate order within each pair to reduce time-dependent GPU clock/load bias.
     // Both paths use the same geometry, pass and output; each renderer keeps its
     // own bounded shadow map, and each submission completes before the next.
-    func timeAlternating() throws -> (FrameStatistics, FrameStatistics, FrameStatistics, FrameStatistics) {
-        let width = 1280, height = 720, warmup = 10, measured = 120
+    func timeAlternating(first: StreetDirectionalShadow, second: StreetDirectionalShadow,
+                         street: StreetLayout, width: Int = 1280, height: Int = 720) throws
+        -> (gpu: [FrameStatistics], wall: [FrameStatistics], encode: [FrameStatistics]) {
+        let warmup = 10, measured = 120
+        let snapshot = StreetSimulation(layout: street).snapshot
         let mesh = try makeMesh(casterDistance: 1.5, material: .mapped)
-        let hard = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh, directionalShadow: regular)
-        let soft = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh, directionalShadow: filtered)
-        let device = hard.device
-        guard device.registryID == soft.device.registryID,
+        let baseline = try StreetRenderer(color: .bgra8Unorm_srgb, layout: street, decoration: mesh, directionalShadow: first)
+        let candidate = try StreetRenderer(color: .bgra8Unorm_srgb, layout: street, decoration: mesh, directionalShadow: second)
+        let device = baseline.device
+        guard device.registryID == candidate.device.registryID,
               OffscreenFramePlan(width: width, height: height, maximumBufferBytes: device.maxBufferLength,
                                  budgetBytes: 128 * 1024 * 1024) != nil else { throw ShadowReferenceError.resource }
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
@@ -704,30 +747,47 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         pass.depthAttachment.texture = depth
         pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
-        var hardGPU: [Double] = [], softGPU: [Double] = [], hardWall: [Double] = [], softWall: [Double] = []
+        var gpu = [[Double](), [Double]()]
+        var wall = [[Double](), [Double]()]
+        var encode = [[Double](), [Double]()]
         for index in 0..<(warmup + measured) {
-            let pair: [(StreetRenderer, Bool)] = index.isMultiple(of: 2) ? [(hard, false), (soft, true)] : [(soft, true), (hard, false)]
-            for (renderer, isSoft) in pair {
+            let pair = [baseline, candidate]
+            for lane in index.isMultiple(of: 2) ? [0, 1] : [1, 0] {
+                let renderer = pair[lane]
                 let start = ProcessInfo.processInfo.systemUptime
                 guard let command = renderer.queue.makeCommandBuffer(),
-                      renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command)
+                      renderer.encode(scene: snapshot, aspect: Float(width) / Float(height), pass: pass, command: command)
                 else { throw ShadowReferenceError.resource }
+                let encoded = ProcessInfo.processInfo.systemUptime
                 command.commit(); command.waitUntilCompleted()
                 guard command.status == .completed else { throw ShadowReferenceError.command }
                 if index >= warmup {
-                    let gpu = (command.gpuEndTime - command.gpuStartTime) * 1000
-                    let wall = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                    if isSoft { softGPU.append(gpu); softWall.append(wall) }
-                    else { hardGPU.append(gpu); hardWall.append(wall) }
+                    gpu[lane].append((command.gpuEndTime - command.gpuStartTime) * 1000)
+                    wall[lane].append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                    encode[lane].append((encoded - start) * 1000)
                 }
             }
         }
-        guard let hg = FrameStatistics(milliseconds: hardGPU), let sg = FrameStatistics(milliseconds: softGPU),
-              let hw = FrameStatistics(milliseconds: hardWall), let sw = FrameStatistics(milliseconds: softWall),
-              hg.maxMilliseconds > 0, sg.maxMilliseconds > 0 else { throw ShadowReferenceError.command }
-        return (hg, sg, hw, sw)
+        if second.cullStaticCasters {
+            guard let near = candidate.nearShadowCasters, let far = candidate.farShadowCasters,
+                  near.usedSelection, far.usedSelection,
+                  near.submitted < near.total || far.submitted < far.total else {
+                throw ShadowReferenceError.invalid("dense reference removed no static shadow work")
+            }
+            print("Static casters at \(width)×\(height): near \(near.submitted)/\(near.total) in \(near.drawCalls) draws; far \(far.submitted)/\(far.total) in \(far.drawCalls) draws.")
+        }
+        func statistics(_ lanes: [[Double]]) throws -> [FrameStatistics] {
+            try lanes.map {
+                guard let stats = FrameStatistics(milliseconds: $0), stats.maxMilliseconds > 0
+                else { throw ShadowReferenceError.command }
+                return stats
+            }
+        }
+        return try (statistics(gpu), statistics(wall), statistics(encode))
     }
-    let alternating = try timeAlternating()
+    let alternating = try timeAlternating(first: regular, second: filtered, street: layout)
+    let dense720 = try timeAlternating(first: depthCascades, second: culledDepth, street: denseStreet)
+    let dense4K = try timeAlternating(first: depthCascades, second: culledDepth, street: denseStreet, width: 3840, height: 2160)
     func report(_ name: String, _ a: FrameStatistics, _ b: FrameStatistics) {
         print(String(format: "%@ p50/p95/p99/max ms: %.3f/%.3f/%.3f/%.3f → %.3f/%.3f/%.3f/%.3f", name,
                      a.medianMilliseconds, a.p95Milliseconds, a.p99Milliseconds, a.maxMilliseconds,
@@ -753,8 +813,14 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     print("Same scene, nested filtered → camera-depth filtered at 3840×2160:")
     report("GPU", nestedFiltered4K.0, depth4K.0)
     print("Same scene, hard ↔ filtered alternating order; 10 warmup pairs + 120 measured pairs:")
-    report("GPU", alternating.0, alternating.1)
-    report("CPU submission + GPU wait", alternating.2, alternating.3)
+    report("GPU", alternating.gpu[0], alternating.gpu[1])
+    report("CPU submission + GPU wait", alternating.wall[0], alternating.wall[1])
+    for (size, pair) in [("1280×720", dense720), ("3840×2160", dense4K)] {
+        print("64-building scene, all casters ↔ per-map static selection at \(size):")
+        report("GPU", pair.gpu[0], pair.gpu[1])
+        report("CPU encode", pair.encode[0], pair.encode[1])
+        report("CPU submission + GPU wait", pair.wall[0], pair.wall[1])
+    }
     if let directory = evidenceDirectory {
         func writePPM(_ name: String, _ pixels: Data, side: Int) throws {
             guard side == 256 || side == 512, pixels.count == side * side * 4 else { throw ShadowReferenceError.resource }

@@ -72,6 +72,13 @@ public struct StreetVisibilityStatistics: Equatable, Sendable {
     public var culled: Int { total - submitted }
 }
 
+package struct StreetShadowCasterStatistics: Equatable {
+    package let total: Int
+    package let submitted: Int
+    package let drawCalls: Int
+    package let usedSelection: Bool
+}
+
 /// Owns immutable GPU resources. Use one instance from a single render thread.
 public final class StreetRenderer {
     public let device: any MTLDevice
@@ -84,6 +91,9 @@ public final class StreetRenderer {
     private let street: any MTLBuffer
     private let instanceCount: Int
     private let staticBounds: [StreetVisibilityBounds]?
+    private let shadowStaticBounds: [StreetVisibilityBounds]?
+    private static let shadowRunLimit = 8
+    private var shadowCasterRuns = [Range<Int>]()
     private let motionDiagnosticsEnabled: Bool
     private var cameraEpoch: UInt64 = 0
     private weak var activeMotionDiagnostic: StreetMotionDiagnostic?
@@ -148,6 +158,8 @@ public final class StreetRenderer {
     public private(set) var cameraDiagnostic: CameraContinuity.Diagnostic?
     /// Nil until an opt-in visibility encode succeeds. This renderer is single-thread owned.
     public private(set) var visibilityStatistics: StreetVisibilityStatistics?
+    package private(set) var nearShadowCasters: StreetShadowCasterStatistics?
+    package private(set) var farShadowCasters: StreetShadowCasterStatistics?
 
     /// The optional normal distribution path samples up to four authored normals
     /// on one mapped decoration. Requires a normal map and direct lighting.
@@ -255,7 +267,10 @@ public final class StreetRenderer {
         if enableMotionDiagnostics && props.count > Int(UInt16.max) / 6 {
             throw RenderError.badCommand("Motion diagnostic static identity budget exceeded")
         }
-        staticBounds = staticFrustumCulling ? props.map(\.visibilityBounds) : nil
+        let cullShadow = directionalShadow?.cullStaticCasters == true
+        let bounds = staticFrustumCulling || cullShadow ? props.map(\.visibilityBounds) : nil
+        staticBounds = staticFrustumCulling ? bounds : nil
+        shadowStaticBounds = cullShadow ? bounds : nil
         guard let state = device.makeDepthStencilState(descriptor: depth),
               let meshBuffer = device.makeBuffer(bytes: geometry, length: geometry.count * MemoryLayout<Vertex>.stride),
               let streetBuffer = device.makeBuffer(bytes: props, length: props.count * MemoryLayout<Instance>.stride)
@@ -966,6 +981,8 @@ public final class StreetRenderer {
         } else {
             frameShadow = nil
         }
+        var nearCasterStats: StreetShadowCasterStatistics?
+        var farCasterStats: StreetShadowCasterStatistics?
         if let shadow, let frameShadow {
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadow.texture
@@ -991,8 +1008,33 @@ public final class StreetRenderer {
                 }
                 depthView.setVertexBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
                 depthView.setVertexBuffer(mesh, offset: 0, index: 0)
-                depthView.setVertexBuffer(street, offset: 0, index: 1)
-                depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+                let usedSelection: Bool
+                if let bounds = shadowStaticBounds {
+                    let frustum = StreetFrustum(worldToClip: uniform.viewProjection)
+                    usedSelection = collectStreetShadowRuns(bounds, frustum: frustum, limit: Self.shadowRunLimit,
+                                                            runs: &shadowCasterRuns)
+                } else {
+                    usedSelection = false
+                }
+                var submitted = instanceCount
+                var drawCalls = 1
+                if usedSelection {
+                    submitted = 0
+                    drawCalls = shadowCasterRuns.count
+                    for range in shadowCasterRuns {
+                        depthView.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
+                        depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
+                        submitted += range.count
+                    }
+                } else {
+                    depthView.setVertexBuffer(street, offset: 0, index: 1)
+                    depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+                }
+                if shadowStaticBounds != nil {
+                    let stats = StreetShadowCasterStatistics(total: instanceCount, submitted: submitted,
+                                                             drawCalls: drawCalls, usedSelection: usedSelection)
+                    if layer == 0 { nearCasterStats = stats } else { farCasterStats = stats }
+                }
                 if !moving.isEmpty {
                     moving.withUnsafeBytes {
                         if let base = $0.baseAddress { depthView.setVertexBytes(base, length: $0.count, index: 1) }
@@ -1185,6 +1227,8 @@ public final class StreetRenderer {
             diagnostic.register(command, frame: frame, cameraEpoch: cameraEpoch)
         }
         if let nextVisibilityStatistics { visibilityStatistics = nextVisibilityStatistics }
+        nearShadowCasters = nearCasterStats
+        farShadowCasters = farCasterStats
         if motionDiagnostic == nil { activeMotionDiagnostic?.registerUntracked(command, cameraEpoch: cameraEpoch) }
         cameraSession = next
         return true

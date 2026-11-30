@@ -76,6 +76,26 @@ final class StreetFrustumTests: XCTestCase {
                                                                      halfExtent: [0.1, 0.1, 0.1])))
     }
 
+    func testShadowRunsPreserveBoundaryAndCoalesceWhenFragmented() throws {
+        let frustum = try XCTUnwrap(StreetFrustum(worldToClip: matrix_identity_float4x4))
+        let outside = StreetVisibilityBounds(center: [4, 0, 0.5], halfExtent: SIMD3(repeating: 0.2))
+        let partial = StreetVisibilityBounds(center: [1.1, 0, 0.5], halfExtent: SIMD3(repeating: 0.2))
+        let invalid = StreetVisibilityBounds(center: [.nan, 0, 0], halfExtent: .zero)
+        let test = [outside, partial, invalid, outside, partial, outside]
+        var runs = [Range<Int>]()
+        XCTAssertTrue(collectStreetShadowRuns(test, frustum: frustum, limit: 2, runs: &runs))
+        XCTAssertEqual(runs, [1..<3, 4..<5])
+        XCTAssertTrue(collectStreetShadowRuns(test, frustum: frustum, limit: 1, runs: &runs))
+        XCTAssertEqual(runs, [1..<5])
+        let unequal = [partial, outside, partial, outside, outside, outside, partial]
+        XCTAssertTrue(collectStreetShadowRuns(unequal, frustum: frustum, limit: 2, runs: &runs))
+        XCTAssertEqual(runs, [0..<3, 6..<7])
+        XCTAssertFalse(collectStreetShadowRuns(test, frustum: nil, limit: 2, runs: &runs))
+        XCTAssertTrue(runs.isEmpty)
+        XCTAssertTrue(collectStreetShadowRuns([outside], frustum: frustum, limit: 2, runs: &runs))
+        XCTAssertTrue(runs.isEmpty)
+    }
+
     func testProjectedBoxCornersAreNeverRejected() throws {
         let near: Float = 0.08, far: Float = 140, r = far / (near - far)
         let projection = simd_float4x4(columns: ([1.3, 0, 0, 0], [0, 1.7, 0, 0],

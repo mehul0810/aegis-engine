@@ -223,7 +223,7 @@
       "id": "directional_shadows",
       "area": "rendering",
       "summary": "The opt-in directional path supports one fixed or texel-snapped map and two texel-snapped maps with either nested coverage or camera-depth fitting and blended selection.",
-      "limitations": "The camera-depth path uses two game-configured ranges and fixed caster padding. Scalable caster culling, automatic distance selection and production-scene acceptance remain open.",
+      "limitations": "The camera-depth path uses two game-configured ranges and fixed caster padding. An independent opt-in culls static instances against each light clip volume. Mesh and dynamic caster selection, automatic distance selection and production-scene acceptance remain open.",
       "evidence": [
         "Sources/Render/StreetDirectionalShadow.swift",
         "Benchmarks/GPU/ShadowReference.swift",
