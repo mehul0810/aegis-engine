@@ -17,6 +17,24 @@ do {
         print(String(decoding: try encoder.encode(report), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
+    let routeArguments = Array(CommandLine.arguments.dropFirst())
+    if routeArguments == ["--sector-route-check"] {
+        let route = try SectorRoute()
+        print(String(decoding: try route.verify(), as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments == ["--sector-route"] || routeArguments == ["--sector-route", "--window-smoke"] {
+        let route = try SectorRoute()
+        let scene = try route.scene()
+        if routeArguments.count == 2 {
+            let count = try NativeStreetApp.probeWindow(layout: SectorRoute.layout, title: "AEGIS · Sector Route",
+                                                        explicitScene: scene)
+            print("Sector route presented \(count) Metal drawables.")
+        } else {
+            NativeStreetApp.run(layout: SectorRoute.layout, title: "AEGIS · Sector Route", explicitScene: scene)
+        }
+        exit(EXIT_SUCCESS)
+    }
     let layout = try StreetPack.bundledLab()
     var arguments = Array(CommandLine.arguments.dropFirst())[...]
     var smoke = false
@@ -184,7 +202,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --sector-route-check | --sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

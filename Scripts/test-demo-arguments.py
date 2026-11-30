@@ -20,6 +20,17 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
+    def test_sector_route_crossing_collision_and_reset(self):
+        result = subprocess.run([str(DEMO), "--sector-route-check"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        steps = json.loads(result.stdout)
+        self.assertEqual([step["sector"] for step in steps], [0, 1, 2, 2, 0])
+        self.assertEqual([step["residentSectors"] for step in steps], [2, 3, 2, 2, 2])
+        self.assertEqual([step["complete"] for step in steps], [False, False, True, True, False])
+        self.assertAlmostEqual(steps[2]["distanceMeters"], 18)
+        self.assertEqual(steps[3]["distanceMeters"], 21.5)
+        self.assertEqual(steps[-1], steps[0])
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],
@@ -38,7 +49,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--mesh-gallery"], ["--mesh-gallery", "left.mesh.json"],
                  ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
-                 ["--hardware-report", "--window-smoke"], ["--unexpected"]]
+                 ["--hardware-report", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
+                 ["--sector-route", "--mesh-gallery"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

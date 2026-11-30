@@ -49,3 +49,22 @@ changed 30,148 pixels and used procedural grain seeded from its local
 position. The passing player-relative fixture does not establish continuity
 of legacy procedural grain, world-space material patterns, shadow maps,
 temporal history, collision, or window presentation.
+
+## Playable native reference
+
+`aegis-demo --sector-route` uses the native session reducer, a shared PBR tile,
+and a three-sector resident window. A and D or the arrow keys move along the
+lane. E completes the objective beside the amber beacon in sector 2. R resets
+the objective and position. The game rules are in the sample. A one-dimensional
+swept movement clamp stops the player before an end barrier.
+
+`--sector-route-check` injects the native session inputs without opening a
+window. It reports checkpoints for sector 0 → 1 → 2, completing the objective,
+stopping at 21.5 m, and reset. It checks that reset restores the initial
+render snapshot. The resident set peaks at three sectors. This sample uses
+one shared GPU resource and does not stream GPU allocations. It does not
+establish general collision, async loading, or frame-time stability.
+
+The M1 Max background probe completed 154 command buffers and received
+154 callbacks with zero presentation timestamps while the window was
+occluded. Visible keyboard play and presentation cadence remain open.
