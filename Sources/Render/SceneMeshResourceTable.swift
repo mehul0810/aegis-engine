@@ -35,9 +35,11 @@ public struct SceneMeshResourceTable: Sendable {
             // Inputs already obey SceneMesh count and RGBA8 dimension limits.
             total += mesh.vertices.count * 64 + mesh.indices.count * 2
             for material in mesh.materials {
-                total += 12 + 2 * ((material.baseColor?.rgba.count ?? 0)
-                    + (material.metallicRoughnessMap?.rgba.count ?? 0)
-                    + (material.normalMap?.rgba.count ?? 0))
+                let baseColorBytes: Int = material.baseColor?.rgba.count ?? 0
+                let metallicRoughnessBytes: Int = material.metallicRoughnessMap?.rgba.count ?? 0
+                let normalBytes: Int = material.normalMap?.rgba.count ?? 0
+                let textureBytes = baseColorBytes + metallicRoughnessBytes + normalBytes
+                total += 12 + 2 * textureBytes
             }
             guard total <= Self.maximumLogicalBytes else { return nil }
         }
