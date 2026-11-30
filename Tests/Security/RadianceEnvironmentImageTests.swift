@@ -23,8 +23,10 @@ final class RadianceEnvironmentImageTests: XCTestCase {
         XCTAssertEqual(image.width, 8)
         XCTAssertEqual(image.height, 4)
         XCTAssertEqual(image.linearRGB.count, 32)
-        XCTAssertEqual(image.linearRGB[0], [128.5 / 128, 64.5 / 128, 32.5 / 128])
-        XCTAssertEqual(image.linearRGB[7].x, 163.5 / 128)
+        let scale: Float = 1.0 / 128
+        let expected = SIMD3<Float>(128.5, 64.5, 32.5) * scale
+        XCTAssertEqual(image.linearRGB[0], expected)
+        XCTAssertEqual(image.linearRGB[7].x, Float(163.5) * scale)
         XCTAssertEqual(image.linearRGB[24], .zero)
     }
 
