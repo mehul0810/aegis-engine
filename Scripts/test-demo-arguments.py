@@ -104,11 +104,20 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(report["cycles"], 8)
         self.assertTrue(report["resetRestoresPixels"])
         self.assertLessEqual(report["peakLogicalMeshBytes"], report["budgetBytes"])
-        for phase in report["phases"]:
-            if phase["name"] in ("middle", "goal", "return"):
+        phases = report["phases"]
+        cycle_names = ["middle", "goal", "return", "pendingRetirement", "reset"]
+        self.assertEqual([phase["name"] for phase in phases],
+                         ["beforeRenderer", "start"] + cycle_names * report["cycles"])
+        start = phases[1]
+        for offset in range(2, len(phases), len(cycle_names)):
+            middle, goal, returning, pending, reset = phases[offset:offset + len(cycle_names)]
+            for phase in [middle, goal, returning, pending]:
                 self.assertGreater(phase["logicalMeshBytes"], 128 * 1024)
-            if phase["name"] == "reset":
-                self.assertEqual(phase["logicalMeshBytes"], report["phases"][1]["logicalMeshBytes"])
+                self.assertGreater(phase["memory"]["processPhysicalFootprintBytes"], 0)
+            self.assertEqual(pending["installedMeshes"], 2)
+            self.assertEqual(pending["logicalMeshBytes"], returning["logicalMeshBytes"])
+            self.assertNotIn("gpuCommandMS", pending)
+            self.assertEqual(reset["logicalMeshBytes"], start["logicalMeshBytes"])
 
     @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
     def test_exposure_transition_matches_steady_views_and_bounds_each_step(self):

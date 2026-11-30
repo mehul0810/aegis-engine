@@ -291,6 +291,7 @@ final class SectorRoute {
                                                 streaming: streaming)
         let session = NativeStreetSceneSession(scene: scene)
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let heldTargets = try mappedGoalPack.map { _ in try StreetOffscreenBindings.allocate(plan: plan, device: device) }
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
         let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
         let left = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
@@ -311,13 +312,31 @@ final class SectorRoute {
             for _ in 0..<3 { advance(idle) }
         }
 
-        func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil) throws -> Data {
-            guard let command = renderer.queue.makeCommandBuffer(),
-                  renderer.encode(snapshot: snapshot ?? session.snapshot, aspect: 1, pass: targets.makeScenePass(),
-                                  command: command) else { throw RenderError.resources }
-            try targets.encodeReadback(command)
+        func submit(to bindings: StreetOffscreenBindings, snapshot: BoxSceneSnapshot,
+                    waitingFor fence: (any MTLSharedEvent)? = nil) throws -> any MTLCommandBuffer {
+            guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+            if let fence { command.encodeWaitForEvent(fence, value: 1) }
+            guard renderer.encode(snapshot: snapshot, aspect: 1, pass: bindings.makeScenePass(), command: command)
+            else { throw RenderError.resources }
+            try bindings.encodeReadback(command)
             try stream.trackSubmission(command)
             command.commit()
+            return command
+        }
+
+        func read(_ bindings: StreetOffscreenBindings) -> Data {
+            Data(bytes: bindings.readback.contents(), count: plan.readbackBytes)
+        }
+
+        func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil,
+                     releasing fence: (any MTLSharedEvent)? = nil) throws -> Data {
+            let command = try submit(to: targets, snapshot: snapshot ?? session.snapshot)
+            if let fence {
+                measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
+                                          logicalMeshBytes: stream.logicalMeshBytesInUse(),
+                                          installedMeshes: stream.installedHandles.count)
+                fence.signaledValue = 1
+            }
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
             if measure, let phase {
@@ -327,7 +346,31 @@ final class SectorRoute {
                                           logicalMeshBytes: stream.logicalMeshBytesInUse(),
                                           installedMeshes: stream.installedHandles.count, gpuCommandMS: gpuMS)
             }
-            return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+            return read(targets)
+        }
+
+        func reset(holding goalSnapshot: BoxSceneSnapshot, expectedGoalPixels: Data) async throws -> Data {
+            let initialHandles: Set<SceneMeshResourceTable.Handle> = [streamedHandle(for: 0), streamedHandle(for: 1)]
+            guard let heldTargets else {
+                advance(.init(elapsedSeconds: 0, reset: true))
+                try await settle(around: 0)
+                return try capture("reset")
+            }
+            guard let fence = device.makeSharedEvent() else { throw RenderError.resources }
+            let chargedBeforeReset = stream.logicalMeshBytesInUse()
+            let held = try submit(to: heldTargets, snapshot: goalSnapshot, waitingFor: fence)
+            defer { fence.signaledValue = 1 }
+            advance(.init(elapsedSeconds: 0, reset: true))
+            try await settle(around: 0)
+            guard stream.installedHandles == initialHandles, stream.logicalMeshBytesInUse() == chargedBeforeReset,
+                  held.status != .completed, held.status != .error
+            else { throw RenderError.badCommand("The pending command did not retain the evicted sector charge") }
+            let pixels = try capture("reset", releasing: fence)
+            guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
+                  stream.logicalMeshBytesInUse() < chargedBeforeReset else {
+                throw RenderError.badCommand("The retired sector did not preserve its pixels or release its charge")
+            }
+            return pixels
         }
 
         try await settle(around: 0)
@@ -353,9 +396,10 @@ final class SectorRoute {
                   stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
                 throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
             }
+            let goalSnapshot = session.snapshot
             let atGoal = try capture("goal")
             if mappedGoalPack != nil {
-                let snapshot = session.snapshot
+                let snapshot = goalSnapshot
                 let goalHandle = streamedHandle(for: 2)
                 guard let placements = snapshot.meshPlacements,
                       let control = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
@@ -378,11 +422,10 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")
             }
             _ = try capture("return")
-            advance(.init(elapsedSeconds: 0, reset: true))
-            try await settle(around: 0)
+            let resetPixels = try await reset(holding: goalSnapshot, expectedGoalPixels: atGoal)
             guard route.checkpoint.sector == 0, !route.complete,
                   stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
-                  try capture("reset") == before, atGoal != before, Set(before).count > 12 else {
+                  resetPixels == before, atGoal != before, Set(before).count > 12 else {
                 throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
             }
         }

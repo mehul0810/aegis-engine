@@ -91,3 +91,22 @@ mixed set of 17 uploads was 1.102 ms, and p95 for 16 evictions was
 0.031 ms. The measured commands are serial and offscreen. Measure
 representative in-flight allocations and actual displayed traversal
 before using these numbers as production budgets.
+
+### Pending retirement control
+
+The `--goal-pack` mode now holds an additional command with a Metal shared
+event at each reset. The held command renders the already-verified goal pose
+and uses its own color, depth and readback targets. The route evicts the
+storefront on the CPU and submits the reset frame on the same queue before
+releasing the event. A `pendingRetirement` sample records residency with
+both commands committed. The held goal and new reset pixels must match the
+corresponding serial references byte for byte.
+
+Across eight cycles on M1 Max, logical residency remained at 278,832 bytes
+with two installed handles while the evicted mesh was held, and fell to 560
+bytes after completion. The Metal device counter was 1,392,640 bytes while
+pending and 1,196,032 after each reset. Those totals include the second set
+of readback targets. The sampled process footprint peaked at 21,283,536
+bytes and includes other process allocations. The event deliberately delays
+GPU progress and does not model frame-time overlap in an interactive
+renderer. The report does not treat that delay as an upload or draw timing.
