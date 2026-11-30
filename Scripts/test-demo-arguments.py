@@ -57,7 +57,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--mesh-gallery"], ["--mesh-gallery", "left.mesh.json"],
                  ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
-                 ["--hardware-report", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
+                 ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
                  ["--sector-route", "--mesh-gallery"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

@@ -5,6 +5,14 @@ import AegisPlatform
 import Darwin
 import Foundation
 
+private struct RigPackInspection: Encodable {
+    let joints: Int
+    let vertices: Int
+    let keyframes: Int
+    let durationSeconds: Double
+    let endpointsDiffer: Bool
+}
+
 enum DemoArgumentsError: Error {
     case usage
 }
@@ -33,6 +41,24 @@ do {
         } else {
             NativeStreetApp.run(layout: SectorRoute.layout, title: "AEGIS · Sector Route", explicitScene: scene)
         }
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments.first == "--rig-pack-check" {
+        guard routeArguments.count == 2, !routeArguments[1].isEmpty,
+              !routeArguments[1].hasPrefix("--"), routeArguments[1].utf8.count <= 4096
+        else { throw DemoArgumentsError.usage }
+        let asset = try SkinnedMeshPack.read(from: URL(fileURLWithPath: routeArguments[1]))
+        guard let first = asset.clip.sample(at: 0), let last = asset.clip.sample(at: asset.clip.durationSeconds),
+              asset.binding.palette(for: first) != nil, asset.binding.palette(for: last) != nil
+        else { throw RenderError.badCommand("Could not evaluate the rig pack's endpoint poses") }
+        let report = RigPackInspection(joints: asset.binding.skeleton.joints.count,
+                                       vertices: asset.binding.mesh.vertices.count,
+                                       keyframes: asset.clip.keyframeCount,
+                                       durationSeconds: asset.clip.durationSeconds,
+                                       endpointsDiffer: first.locals != last.locals)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        print(String(decoding: try encoder.encode(report), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--rig-clip-check"] {
@@ -216,7 +242,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

@@ -298,14 +298,15 @@
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, then evaluates rest and animated poses into skinning palettes.",
-      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Direct DCC import and production verification remain open.",
+      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. A headless Blender exporter samples one supported linear rig and timeline. General DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
         "Sources/Core/SkeletalClip.swift",
-        "Tests/Unit/SkeletalClipTests.swift",
         "Sources/Assets/SkinnedMeshPack.swift",
         "Tests/Security/SkinnedMeshPackTests.swift",
+        "Scripts/export-blender-rig.py",
+        "Scripts/test-blender-rig-export.py",
         "Benchmarks/GPU/SkinningReference.swift",
         "Sources/Render/SkinDeformationPass.swift",
         "Tests/Rendering/SkinDeformationPassTests.swift",
@@ -314,8 +315,7 @@
         "Sources/Platform/NativeStreetScene.swift",
         "Samples/NativeWindow/RigLab.swift",
         "Tests/Unit/SkeletonTests.swift",
-        "Documentation/architecture/runtime-plan.md",
-        "Documentation/architecture/charter.md"
+        "Documentation/development/skinned-mesh.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -751,7 +751,7 @@
         "gameplay_sdk_and_audio",
         "entity_component_system"
       ],
-      "nextGate": "Verify a representative original actor in visible play. Add an exporter or bounded DCC rig-and-clip importer, then profile pose and deformation costs before supporting multiple independent actors.",
+      "nextGate": "Export an original representative actor through the bounded Blender path and verify it in visible play. Profile pose and deformation cost and establish asset compatibility before supporting multiple independent actors.",
       "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
       "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
       "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",

@@ -69,14 +69,19 @@ final class NativeStreetSceneTests: XCTestCase {
     func testNativeSkinReducerAndDirectSDRAndHDRPasses() async throws {
         try await MainActor.run {
             let (staticTable, snapshot) = try Self.config()
-            let asset = try SkinnedMeshPack.bundledLab()
+            let asset: SkinnedMeshPack.Asset
+            if let path = ProcessInfo.processInfo.environment["AEGIS_TEST_IMPORTED_RIG_PACK"] {
+                asset = try SkinnedMeshPack.read(from: URL(fileURLWithPath: path))
+            } else {
+                asset = try SkinnedMeshPack.bundledLab()
+            }
             let handle = staticTable.entries[0].handle
             let table = try XCTUnwrap(SceneMeshResourceTable([
                 .init(handle: handle, mesh: asset.binding.mesh), staticTable.entries[1]
             ]))
             let skeleton = asset.binding.skeleton
-            let wrong = try XCTUnwrap(Skeleton(id: 6, joints: skeleton.joints, maximumJoints: 2))
-            let pose = try XCTUnwrap(asset.clip.sample(at: 1.75))
+            let wrong = try XCTUnwrap(Skeleton(id: skeleton.id ^ 1, joints: skeleton.joints, maximumJoints: 2))
+            let pose = try XCTUnwrap(asset.clip.sample(at: asset.clip.durationSeconds * 0.875))
             let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
             let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
             let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: 4096)

@@ -1,0 +1,191 @@
+"""Export one trusted Blender mesh, armature, and sampled timeline to an AEGIS rig pack."""
+
+import argparse
+import base64
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import bpy
+from mathutils import Matrix
+
+# Right-handed Blender Z-up to AEGIS Y-up. The bind and animated bases change identically.
+AXES = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
+AXES_INVERSE = AXES.inverted()
+
+
+def near_matrix(lhs, rhs):
+    return max(abs(lhs[row][col] - rhs[row][col]) for row in range(4) for col in range(4)) <= 1e-5
+
+
+def local_row(matrix):
+    position, rotation, scale = matrix.decompose()
+    if min(scale) <= 0 or not near_matrix(matrix, Matrix.LocRotScale(position, rotation, scale)):
+        raise ValueError("Only finite positive-scale TRS joint transforms are supported")
+    row = [*position, rotation.x, rotation.y, rotation.z, rotation.w, *scale]
+    if not all(math.isfinite(value) for value in row):
+        raise ValueError("Joint transform contains a nonfinite component")
+    return row
+
+
+def ordered_bones(armature):
+    bones = armature.data.bones
+    if not 1 <= len(bones) <= 256:
+        raise ValueError("Expected 1 to 256 bones for the lab profile")
+    result = []
+
+    def append(bone):
+        result.append(bone)
+        for child in sorted(bone.children, key=lambda item: item.name):
+            append(child)
+
+    for root in sorted((bone for bone in bones if bone.parent is None), key=lambda item: item.name):
+        append(root)
+    if any(bone.bbone_segments != 1 for bone in result):
+        raise ValueError("Segmented B-Bones are outside this export subset")
+    return result
+
+
+def mesh_and_influences(obj, bone_indices):
+    mesh = obj.data
+    if not 3 <= len(mesh.vertices) <= 4096 or len(mesh.polygons) > 4096:
+        raise ValueError("Expected bounded static geometry")
+    if mesh.shape_keys or len(mesh.materials) != 1 or mesh.materials[0] is None:
+        raise ValueError("Expected one opaque material and no shape keys")
+    if any(len(face.vertices) != 3 for face in mesh.polygons):
+        raise ValueError("Triangulate the source mesh before exporting")
+    mesh.calc_loop_triangles()
+    indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
+    if not 3 <= len(indices) <= 12288:
+        raise ValueError("Triangle index count is outside the static mesh budget")
+
+    material = mesh.materials[0]
+    color = list(material.diffuse_color)
+    if abs(color[3] - 1) > 1e-6:
+        raise ValueError("Only opaque material settings are supported")
+    vertices = []
+    influences = []
+    axis = AXES.to_3x3()
+    for vertex in mesh.vertices:
+        normal = axis @ vertex.normal
+        if normal.length_squared < 1e-8:
+            raise ValueError("Mesh has an undefined vertex normal")
+        vertices.append([*(axis @ vertex.co), *normal.normalized(), 0, 0])
+        if len(vertex.groups) > 4:
+            raise ValueError("Each vertex can reference at most four groups")
+        entries = []
+        for group in vertex.groups:
+            if group.weight == 0:
+                continue
+            name = obj.vertex_groups[group.group].name
+            if name not in bone_indices:
+                raise ValueError(f"Vertex group {name!r} does not name a deform bone")
+            entries.append((bone_indices[name], group.weight))
+        entries.sort()
+        total = sum(weight for _, weight in entries)
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Every exported vertex needs at least one positive deform weight")
+        padding = [0] * (4 - len(entries))
+        influences.append({
+            "joints": [index for index, _ in entries] + padding,
+            "weights": [weight / total for _, weight in entries] + padding,
+        })
+    pack = {"version": 3, "vertices": vertices, "indices": indices, "linearColor": color[:3],
+            "metallicRoughness": {"metallic": material.metallic, "roughness": material.roughness}}
+    encoded = json.dumps(pack, separators=(",", ":"), allow_nan=False).encode()
+    if len(encoded) > 768 * 1024:
+        raise ValueError("Embedded static mesh exceeds its byte limit")
+    return base64.b64encode(encoded).decode("ascii"), influences
+
+
+def export_rig(args):
+    scene = bpy.context.scene
+    mesh = scene.objects.get(args.mesh)
+    armature = scene.objects.get(args.armature)
+    if mesh is None or mesh.type != "MESH" or armature is None or armature.type != "ARMATURE":
+        raise ValueError("The named mesh and armature must belong to the current scene")
+    if len(mesh.modifiers) != 1:
+        raise ValueError("Expected exactly one linear armature modifier")
+    modifier = mesh.modifiers[0]
+    if (modifier.type != "ARMATURE" or modifier.object != armature or not modifier.show_viewport
+            or modifier.vertex_group or not modifier.use_vertex_groups or modifier.use_bone_envelopes
+            or modifier.use_deform_preserve_volume or modifier.use_multi_modifier):
+        raise ValueError("Unsupported armature modifier configuration")
+    if not near_matrix(armature.matrix_world.inverted() @ mesh.matrix_world, Matrix.Identity(4)):
+        raise ValueError("Apply or align the mesh transform to the armature before export")
+
+    bones = ordered_bones(armature)
+    order = {bone.name: index for index, bone in enumerate(bones)}
+    count = args.last_frame - args.first_frame + 1
+    if count < 2 or count * len(bones) > 4096:
+        raise ValueError("Expected at least two frames and at most 4096 sampled bone keys")
+    if not -1048574 <= args.first_frame <= args.last_frame <= 1048574:
+        raise ValueError("Frame bounds are outside Blender's timeline limits")
+    fps = scene.render.fps / scene.render.fps_base
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Invalid scene frame rate")
+
+    def rows(matrices):
+        result = []
+        for bone in bones:
+            local = matrices[bone.name]
+            if bone.parent:
+                local = matrices[bone.parent.name].inverted() @ local
+            result.append(local_row(AXES @ local @ AXES_INVERSE))
+        return result
+
+    mesh_bytes, influences = mesh_and_influences(mesh, {bone.name: order[bone.name] for bone in bones if bone.use_deform})
+    rest = rows({bone.name: bone.matrix_local.copy() for bone in bones})
+    tracks = [{"joint": index, "keys": []} for index in range(len(bones))]
+    original_frame = scene.frame_current
+    original_subframe = scene.frame_subframe
+    try:
+        for frame in range(args.first_frame, args.last_frame + 1):
+            scene.frame_set(frame)
+            evaluated = armature.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            sampled = rows({bone.name: evaluated.pose.bones[bone.name].matrix.copy() for bone in bones})
+            for track, local in zip(tracks, sampled):
+                track["keys"].append({"time": (frame - args.first_frame) / fps, "local": local})
+    finally:
+        scene.frame_set(original_frame, subframe=original_subframe)
+    joints = [{"id": index, "parent": order[bone.parent.name] if bone.parent else None, "rest": local}
+              for index, (bone, local) in enumerate(zip(bones, rest))]
+    pack = {"version": 1, "skeletonID": args.skeleton_id, "mesh": mesh_bytes, "joints": joints,
+            "influences": influences, "clip": {"duration": (count - 1) / fps, "tracks": tracks}}
+    output = json.dumps(pack, separators=(",", ":"), sort_keys=True, allow_nan=False).encode() + b"\n"
+    # Generated strings contain no structural punctuation. This is the same token
+    # accounting that the runtime scan uses for this canonical output.
+    tokens = sum(output.count(character) for character in (b"{", b"[", b",", b":")) + output.count(b'"') // 2
+    if len(output) > 2 * 1024 * 1024 or tokens > 100_000:
+        raise ValueError("Rig pack exceeds the lab file or JSON structure budget")
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mesh", required=True)
+    parser.add_argument("--armature", required=True)
+    parser.add_argument("--skeleton-id", type=int, required=True)
+    parser.add_argument("--first-frame", type=int, required=True)
+    parser.add_argument("--last-frame", type=int, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    if not 0 <= args.skeleton_id < 2**64:
+        parser.error("--skeleton-id must fit UInt64")
+    output = export_rig(args)
+    with tempfile.NamedTemporaryFile(dir=args.output.parent, prefix=".aegis-rig-", delete=False) as staged:
+        staging = Path(staged.name)
+        try:
+            staged.write(output)
+            staged.flush()
+            os.link(staging, args.output)
+        finally:
+            staging.unlink()
+    print(f"Exported {len(output)} bytes to {args.output}")
+
+
+if __name__ == "__main__":
+    main()

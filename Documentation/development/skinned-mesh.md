@@ -39,3 +39,44 @@ time and reset. The rig lab demonstrates the public API.
 This is an engine-specific authoring format. Direct glTF skin and animation
 import, Blender integration, clip libraries and production asset profiling
 remain open.
+
+## Blender export
+
+Use an installed Blender to export one mesh and its armature from a trusted
+local `.blend` file. The command runs in the background with automatic
+Python execution disabled. Blender opens the source project before AEGIS
+applies output budgets, so this is an offline authoring step.
+
+    blender --background --factory-startup --disable-autoexec SOURCE.blend \
+      --python-exit-code 1 --python Scripts/export-blender-rig.py -- \
+      --mesh Panel --armature Rig --skeleton-id 77 --first-frame 1 --last-frame 3 \
+      --output actor.rig.json
+
+    swift run -c release aegis-demo --rig-pack-check actor.rig.json
+
+The exporter samples every whole frame in the inclusive range at the
+scene's frame rate. It converts Z-up bind geometry and rig transforms to
+AEGIS Y-up and writes parent-before-child local tracks. It expects
+triangulated geometry, an aligned mesh and armature, one linear armature
+modifier, an opaque material, and at most four deform groups per vertex.
+Shape keys, segmented B-Bones, envelope weights, preserve-volume skinning,
+and mirrored or sheared local transforms are outside this subset. The
+mesh uses vertex normals and material display color, roughness, and
+metalness. The material node graph, texture maps, and custom split normals
+are outside this export. The engine's authoring-pack limits still apply.
+The output path must be new.
+
+The fixture test creates its own source project and leaves Blender outside
+the normal engine build and CI dependency chain.
+
+    python3 Scripts/test-blender-rig-export.py /path/to/blender /path/to/aegis-demo
+
+Use `--output-dir NEW_DIRECTORY` to preserve the synthetic source and
+exports. Run the native Metal test against the retained file with
+`AEGIS_TEST_IMPORTED_RIG_PACK=/absolute/path/to/first.json`.
+
+    swift test --filter NativeStreetSceneTests.testNativeSkinReducerAndDirectSDRAndHDRPasses
+
+The validated workflow uses Blender 5.3 and one original two-bone panel.
+It does not establish general Blender shader compatibility, direct glTF
+rig import, or production character quality.
