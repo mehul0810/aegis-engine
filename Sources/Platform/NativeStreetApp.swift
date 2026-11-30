@@ -65,7 +65,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     private var displayedStage: String?
     var inspectDrawable: ((CAMetalDrawable) -> Void)?
     weak var probe: WindowProbe?
-    var simulation: StreetSimulation
+    private var simulation: StreetSimulation?
+    private let explicitScene: NativeStreetScene?
     private var lastFrame = CACurrentMediaTime()
     private let passEncoder: NativeStreetPassEncoder
     private let submissions = NativeFrameSubmissions()
@@ -76,20 +77,24 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
     init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?,
-         colorPath: NativeStreetColorPath) throws {
+         colorPath: NativeStreetColorPath, explicitScene: NativeStreetScene?) throws {
         self.renderer = renderer
         passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device)
         self.title = title
         self.presentation = presentation
-        simulation = StreetSimulation(layout: layout)
+        self.explicitScene = explicitScene
+        simulation = explicitScene == nil ? StreetSimulation(layout: layout) : nil
     }
 
     func stopSubmissions() { submissions.close() }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-    func draw(in view: MTKView) {
-        guard let view = view as? StreetView else { return }
-        probe?.record(.draw)
+    private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
+        if let explicitScene {
+            _ = view.takeInput()
+            return .explicit(explicitScene.snapshot)
+        }
+        guard var simulation else { return nil }
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
@@ -104,6 +109,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         simulation.advance(elapsed: dt, controls: input)
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
+        self.simulation = simulation
         let scene = simulation.snapshot
         if let lastDriving, lastDriving != scene.driving {
             renderer.resetCamera()
@@ -116,6 +122,13 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
             displayedStage = stage
         }
+        return .gameplay(scene)
+    }
+
+    func draw(in view: MTKView) {
+        guard let view = view as? StreetView else { return }
+        probe?.record(.draw)
+        guard let input = frameInput(for: view) else { return }
         let drawableSize = view.drawableSize
         guard drawableSize.width.isFinite, drawableSize.height.isFinite,
               drawableSize.width > 0, drawableSize.height > 0 else { probe?.record(.invalidSize); return }
@@ -135,7 +148,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         guard let command = renderer.queue.makeCommandBuffer() else {
             probe?.record(.noCommand); return
         }
-        let encoded = passEncoder.encode(renderer: renderer, scene: scene, frame: frame, slot: ticket.slot,
+        let encoded = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
                                          command: command, elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
             cameraDiagnosticCaptured?(diagnostic)
@@ -184,6 +197,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let intervalsURL: URL?
     private let frameRate: NativeStreetFrameRate
     private let colorPath: NativeStreetColorPath
+    private let explicitScene: NativeStreetScene?
     private let cameraOccluders: CameraOccluders
     private let cameraContinuity: StreetCameraContinuityOptions?
     private let instancedMaterials: StreetInstancedMaterials?
@@ -206,11 +220,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
          diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
          staticFrustumCulling: Bool = false,
          colorPath: NativeStreetColorPath = .directSDR,
+         explicitScene: NativeStreetScene? = nil,
          cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
          cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         self.probe = probe
         self.frameRate = frameRate
         self.colorPath = colorPath
+        self.explicitScene = explicitScene
         self.cameraOccluders = cameraOccluders
         self.cameraContinuity = cameraContinuity
         self.instancedMaterials = instancedMaterials
@@ -237,7 +253,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                            environment: environment, diffuseProbe: diffuseProbe,
-                           staticFrustumCulling: staticFrustumCulling)
+                           staticFrustumCulling: staticFrustumCulling, meshTable: explicitScene?.meshTable)
     }
 
     /// The native window and headless tests use the same startup and resource ownership.
@@ -246,7 +262,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try session.start {
             let renderer = try makeRenderer(device: device)
             let coordinator = try Driver(renderer: renderer, layout: layout, title: title, presentation: presentation,
-                                         colorPath: colorPath)
+                                         colorPath: colorPath, explicitScene: explicitScene)
             coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
             coordinator.cameraStatusChanged = cameraStatusChanged
             coordinator.probe = probe
@@ -405,6 +421,7 @@ public enum NativeStreetApp {
                            diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                            staticFrustumCulling: Bool = false,
                            colorPath: NativeStreetColorPath = .directSDR,
+                           explicitScene: NativeStreetScene? = nil,
                            cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
         let app = NSApplication.shared
@@ -414,7 +431,8 @@ public enum NativeStreetApp {
                                    instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
                                    directionalShadow: directionalShadow, environment: environment,
                                    diffuseProbe: diffuseProbe, staticFrustumCulling: staticFrustumCulling,
-                                   colorPath: colorPath, cameraDiagnosticCaptured: cameraDiagnosticCaptured,
+                                   colorPath: colorPath, explicitScene: explicitScene,
+                                   cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
@@ -481,6 +499,7 @@ extension NativeStreetApp {
                                    diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                                    staticFrustumCulling: Bool = false,
                                    colorPath: NativeStreetColorPath = .directSDR,
+                                   explicitScene: NativeStreetScene? = nil,
                                    cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
@@ -492,7 +511,8 @@ extension NativeStreetApp {
                                    frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                                    environment: environment, diffuseProbe: diffuseProbe,
                                    staticFrustumCulling: staticFrustumCulling,
-                                   colorPath: colorPath, cameraDiagnosticCaptured: cameraDiagnosticCaptured,
+                                   colorPath: colorPath, explicitScene: explicitScene,
+                                   cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged)
         app.setActivationPolicy(.accessory)
         app.delegate = delegate

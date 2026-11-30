@@ -100,3 +100,5 @@ Gameplay, authored content, and mission rules should move out of the lab domain 
 SwiftPM is the primary build. For CMake-based tooling, `cmake -S . -B .build/cmake` and `cmake --build .build/cmake` delegate to SwiftPM. Build the `aegis-test` target to run its tests through CMake.
 
 See [architecture](ARCHITECTURE.md), [testing](TESTING.md), [performance](PERFORMANCE.md), [security](SECURITY.md), [roadmap](ROADMAP.md), and [contributing](CONTRIBUTING.md). A project license has not yet been selected.
+
+Open two trusted local mesh packs with `swift run -c release aegis-demo --mesh-gallery LEFT.mesh.json RIGHT.mesh.json`. The gallery uses an explicit camera and no sample gameplay; it expects metre-scale assets authored around the local origin. Add `--window-smoke` for the background presentation probe or `--hdr-resolve` for the reference HDR scene path.

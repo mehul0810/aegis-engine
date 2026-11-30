@@ -23,6 +23,7 @@ do {
     var filteredShadows = false
     var environmentLab = false
     var frustumCulling = false
+    var gallery: (String, String)?
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -32,6 +33,12 @@ do {
             smoke = true
         case "--hdr-resolve" where !hdrResolve:
             hdrResolve = true
+        case "--mesh-gallery" where gallery == nil:
+            guard let left = arguments.popFirst(), let right = arguments.popFirst(),
+                  [left, right].allSatisfy({ !$0.isEmpty && !$0.hasPrefix("--") && $0.utf8.count <= 4096 }) else {
+                throw DemoArgumentsError.usage
+            }
+            gallery = (left, right)
         case "--camera-continuity" where !continuity:
             continuity = true
         case "--material-lab" where !materialLab && !mappedMaterialLab:
@@ -65,6 +72,13 @@ do {
         }
     }
     guard !filteredShadows || shadowLab else { throw DemoArgumentsError.usage }
+    guard gallery == nil || (!materialLab && !mappedMaterialLab && !continuity) else { throw DemoArgumentsError.usage }
+    let explicitScene: NativeStreetScene?
+    if let (left, right) = gallery {
+        explicitScene = try makeMeshGallery(left: left, right: right)
+    } else {
+        explicitScene = nil
+    }
     // Original synthetic swatch, not production art. It is decorative and has no collider.
     let decoration: SceneMesh?
     if materialLab || mappedMaterialLab {
@@ -149,17 +163,17 @@ do {
                                                     cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                                                     directionalShadow: shadow, environment: environment,
                                                     staticFrustumCulling: frustumCulling,
-                                                    colorPath: colorPath, cameraStatusChanged: report)
+                                                    colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                             cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                             directionalShadow: shadow, environment: environment,
                             staticFrustumCulling: frustumCulling,
-                            colorPath: colorPath, cameraStatusChanged: report)
+                            colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--hdr-resolve] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

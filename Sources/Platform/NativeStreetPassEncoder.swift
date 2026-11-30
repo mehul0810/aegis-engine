@@ -54,7 +54,7 @@ final class NativeStreetPassEncoder {
         return texture
     }
 
-    func encode(renderer: StreetRenderer, scene: SceneSnapshot, frame: NativeStreetFrameAttachments,
+    func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Bool {
         let scenePass: MTLRenderPassDescriptor
         let source: (any MTLTexture)?
@@ -71,8 +71,14 @@ final class NativeStreetPassEncoder {
         for pass in schedule {
             switch pass {
             case .scene:
-                guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
-                                      elapsed: elapsed) else { return false }
+                switch input {
+                case let .gameplay(scene):
+                    guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
+                                          elapsed: elapsed) else { return false }
+                case let .explicit(snapshot):
+                    guard renderer.encode(snapshot: snapshot, aspect: frame.aspect, pass: scenePass, command: command)
+                    else { return false }
+                }
             case .toneMap:
                 guard let resolve, let source, resolve.encode(source: source, output: frame.output, command: command)
                 else { return false }

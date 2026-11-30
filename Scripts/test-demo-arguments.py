@@ -22,7 +22,11 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--frustum-culling", "--frustum-culling"],
                  ["--material-lab", "--mapped-material-lab"], ["--mapped-material-lab", "--material-lab"],
                  ["--instanced-materials", "--instanced-materials"],
-                 ["--frontage-lab", "--frontage-lab"], ["--unexpected"]]
+                 ["--frontage-lab", "--frontage-lab"], ["--hdr-resolve", "--hdr-resolve"],
+                 ["--mesh-gallery"], ["--mesh-gallery", "left.mesh.json"],
+                 ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
+                 ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
+                 ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)
