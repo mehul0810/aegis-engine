@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 
 DEMO = Path(sys.argv.pop(1)).resolve()
@@ -76,6 +77,38 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreaterEqual(timing["medianMS"], 0)
             self.assertLessEqual(timing["medianMS"], timing["p95MS"])
             self.assertLessEqual(timing["p95MS"], timing["maximumMS"])
+
+    def test_streamed_sector_rejects_invalid_goal_pack_before_metal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pack = Path(directory) / "invalid.mesh"
+            pack.write_bytes(b"not a mesh")
+            result = subprocess.run([str(DEMO), "--streamed-sector-route-report", "--goal-pack", str(pack)],
+                                    capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid goal sector pack", result.stderr)
+
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device and sibling aegis-benchmark")
+    def test_streamed_sector_loads_and_evicts_compiled_storefront(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "storefront.gltf"
+            pack = Path(directory) / "storefront.mesh"
+            generator = Path(__file__).with_name("generate-storefront-fixture.py")
+            subprocess.run([sys.executable, str(generator), str(source)], check=True, timeout=10)
+            benchmark = DEMO.with_name("aegis-benchmark")
+            subprocess.run([str(benchmark), "--compile-static-gltf", str(source), str(pack), "--binary"],
+                           check=True, capture_output=True, timeout=10)
+            result = subprocess.run([str(DEMO), "--streamed-sector-route-report", "--goal-pack", str(pack)],
+                                    check=True, capture_output=True, text=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertGreater(report["goalPackChangedPixels"], 100)
+        self.assertEqual(report["cycles"], 8)
+        self.assertTrue(report["resetRestoresPixels"])
+        self.assertLessEqual(report["peakLogicalMeshBytes"], report["budgetBytes"])
+        for phase in report["phases"]:
+            if phase["name"] in ("middle", "goal", "return"):
+                self.assertGreater(phase["logicalMeshBytes"], 128 * 1024)
+            if phase["name"] == "reset":
+                self.assertEqual(phase["logicalMeshBytes"], report["phases"][1]["logicalMeshBytes"])
 
     @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
     def test_exposure_transition_matches_steady_views_and_bounds_each_step(self):
@@ -193,6 +226,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
+                 ["--streamed-sector-route-report", "--goal-pack"],
+                 ["--streamed-sector-route-report", "--goal-pack", "--window-smoke"],
                  ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"],
                  ["--temporal-residency-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
                  ["--temporal-lab", "--fps"], ["--temporal-lab", "--fps", "121"],

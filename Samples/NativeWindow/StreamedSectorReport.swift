@@ -35,6 +35,7 @@ struct StreamedSectorReport: Encodable {
     let cycles: Int
     let budgetBytes: Int
     let peakLogicalMeshBytes: Int
+    let goalPackChangedPixels: Int?
     let updateCPU: [String: Timing]
     let loadSettlementWall: Timing?
     let phases: [Phase]
@@ -67,9 +68,11 @@ struct StreamedSectorMeasurements {
                             memory: memory, gpuCommandMS: gpuCommandMS))
     }
 
-    func report(device: String, width: Int, height: Int, cycles: Int, budgetBytes: Int) -> StreamedSectorReport {
+    func report(device: String, width: Int, height: Int, cycles: Int, budgetBytes: Int,
+                goalPackChangedPixels: Int?) -> StreamedSectorReport {
         .init(device: device, width: width, height: height, cycles: cycles, budgetBytes: budgetBytes,
-              peakLogicalMeshBytes: peakLogicalMeshBytes, updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
+              peakLogicalMeshBytes: peakLogicalMeshBytes, goalPackChangedPixels: goalPackChangedPixels,
+              updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
               loadSettlementWall: .init(loadSettlements), phases: phases, resetRestoresPixels: true)
     }
 

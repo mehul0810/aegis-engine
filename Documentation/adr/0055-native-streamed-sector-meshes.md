@@ -61,3 +61,33 @@ These small bundled packs and serial captures establish repeatability for
 the fixture. Representative asset sizes, overlapping native frames,
 visible hitches, thermal behavior, and sustained display cadence remain
 unmeasured by this report.
+
+## Compiled mapped asset control
+
+Use the existing original storefront fixture to compare the same scripted
+route with heavier geometry and mapped materials. Generate it and compile it
+offline before passing it to the report.
+
+    python3 Scripts/generate-storefront-fixture.py /tmp/aegis-stream-storefront.gltf
+    swift run -c release aegis-benchmark --compile-static-gltf /tmp/aegis-stream-storefront.gltf /tmp/aegis-stream-storefront.mesh --binary
+    swift run -c release aegis-demo --streamed-sector-route-report --goal-pack /tmp/aegis-stream-storefront.mesh
+
+The optional pack replaces the last sector's rendered mesh and uses the
+sample's fixed storefront placement. Route collision and the objective keep
+the existing sample rules. The sample preflights the pack with the same
+bounded decoder before requesting a device, so measured loads can have warm
+file data. The async loader decodes it again on each admission. The sample
+reserves 320 KiB per sector for this run and the renderer allows a fourth
+reservation for retirement. The packed byte count does not determine its
+decoded and GPU logical charge. The regular report keeps its original budget.
+
+On the M1 Max, the 143,458-byte binary pack changed 3,482 of 16,384 pixels
+at each goal against the same pose with just that placement omitted. The
+eight cycles peaked at 278,832 logical mesh bytes and reset to 560 bytes
+with exact pixel parity. Device allocation was 1,163,264 bytes at the
+goal and 966,656 bytes at every reset. Process physical footprint peaked
+at 15,303,352 bytes at the capture checkpoints. CPU update p95 for the
+mixed set of 17 uploads was 1.102 ms, and p95 for 16 evictions was
+0.031 ms. The measured commands are serial and offscreen. Measure
+representative in-flight allocations and actual displayed traversal
+before using these numbers as production budgets.

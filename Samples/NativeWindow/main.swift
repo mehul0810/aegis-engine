@@ -62,9 +62,20 @@ do {
         print(String(decoding: try runExposureRouteCheck(), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
-    if routeArguments == ["--streamed-sector-route-check"] || routeArguments == ["--streamed-sector-route-report"] {
-        let measure = routeArguments == ["--streamed-sector-route-report"]
-        print(String(decoding: try await SectorRoute.verifyStreamed(measure: measure), as: UTF8.self))
+    if routeArguments == ["--streamed-sector-route-check"] {
+        print(String(decoding: try await SectorRoute.verifyStreamed(), as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments.first == "--streamed-sector-route-report" {
+        let goalPack: URL?
+        if routeArguments.count == 1 {
+            goalPack = nil
+        } else if routeArguments.count == 3, routeArguments[1] == "--goal-pack", !routeArguments[2].hasPrefix("-") {
+            goalPack = URL(fileURLWithPath: routeArguments[2])
+        } else {
+            throw DemoArgumentsError.usage
+        }
+        print(String(decoding: try await SectorRoute.verifyStreamed(measure: true, mappedGoalPack: goalPack), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--async-sector-route-check"] {
@@ -323,7 +334,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

@@ -13,6 +13,7 @@ final class SectorRoute {
     private static let tile = SceneMeshResourceTable.Handle(rawValue: 1)
     private static let handleBytes = MemoryLayout<SceneMeshResourceTable.Handle>.stride
     private static let tileReservationBytes = 512
+    private static let mappedSectorReservationBytes = 320 * 1024
     private static let sectorWidth = 8.0
     private static let collisionLimit = 21.5
 
@@ -29,6 +30,7 @@ final class SectorRoute {
     private var asyncRequestedSector: Int?
     private var resetPending = false
     private let sectorBytes: Int
+    private let mappedGoalSector: Bool
     private var installedMeshes: Set<SceneMeshResourceTable.Handle>?
     private var installedRevision = 0
     private var lastInstalledRevision = 0
@@ -40,9 +42,12 @@ final class SectorRoute {
         let complete: Bool
     }
 
-    init(bootMesh: SceneMesh? = nil, asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
+    init(bootMesh: SceneMesh? = nil, mappedGoalSector: Bool = false,
+         asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
         let floor = try bootMesh ?? Self.sharedFloor()
-        sectorBytes = bootMesh == nil ? Self.handleBytes : Self.tileReservationBytes
+        self.mappedGoalSector = mappedGoalSector
+        sectorBytes = mappedGoalSector ? Self.mappedSectorReservationBytes
+            : (bootMesh == nil ? Self.handleBytes : Self.tileReservationBytes)
         if bootMesh != nil { installedMeshes = [Self.tile] }
         guard let table = SceneMeshResourceTable([.init(handle: Self.tile, mesh: floor)]),
               let origin = WorldPosition(meters: [1e12, 0, 1e12]),
@@ -95,12 +100,22 @@ final class SectorRoute {
         Bundle.module.url(forResource: "sector-\(sector)", withExtension: "mesh.json", subdirectory: "SectorFixtures")
     }
 
-    static func asyncRoute(streamedGeometry: Bool = false) throws -> SectorRoute {
+    static func asyncRoute(streamedGeometry: Bool = false, mappedGoalPack: URL? = nil) throws -> SectorRoute {
         let tile = Self.tile
-        let files = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
+        var sectorFiles = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
+        if let mappedGoalPack {
+            guard streamedGeometry else { throw RenderError.resources }
+            do {
+                _ = try loadPack(sector: 2, url: mappedGoalPack, reservedBytes: mappedSectorReservationBytes)
+            } catch {
+                throw RenderError.badCommand("Invalid goal sector pack: \(error)")
+            }
+            sectorFiles[2] = mappedGoalPack
+        }
+        let files = sectorFiles
         let bootMesh = streamedGeometry ? try loadPack(sector: 0, url: files[0],
                                                        reservedBytes: Self.tileReservationBytes) : nil
-        let route = try SectorRoute(bootMesh: bootMesh) { request in
+        let route = try SectorRoute(bootMesh: bootMesh, mappedGoalSector: mappedGoalPack != nil) { request in
             guard streamedGeometry else { return SectorRouteMesh(handle: tile) }
             guard files.indices.contains(request.id) else { throw SectorAssetError.missingPack(request.id) }
             let mesh = try Self.loadPack(sector: request.id, url: files[request.id], reservedBytes: request.residentBytes)
@@ -146,9 +161,12 @@ final class SectorRoute {
         let placements = try requests.compactMap { request -> BoxSceneSnapshot.MeshPlacement? in
             let handle = asyncLoads == nil ? window.payload(for: request.id)?.handle : visibleMesh(for: request.id)
             guard let handle else { return nil }
-            guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8),
-                  let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local, resource: handle)
-            else { throw RenderError.resources }
+            guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8) else {
+                throw RenderError.resources
+            }
+            let fixtureOffset: SIMD3<Float> = mappedGoalSector && request.id == 2 ? [4, 0, -2] : .zero
+            guard let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local + fixtureOffset,
+                                                                 resource: handle) else { throw RenderError.resources }
             return placement
         }
         let endPosition = Float(Self.collisionLimit + 0.5 - distance)
@@ -252,14 +270,14 @@ final class SectorRoute {
         return candidate
     }
 
-    static func verifyStreamed(measure: Bool = false) async throws -> Data {
+    static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil) async throws -> Data {
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
             throw RenderError.badCommand("The sector loader accepted a mesh above its declared reservation")
         } catch SectorAssetError.reservationExceeded(0) {
             // Expected: the same valid pack loads under the route's normal budget.
         }
-        let route = try asyncRoute(streamedGeometry: true)
+        let route = try asyncRoute(streamedGeometry: true, mappedGoalPack: mappedGoalPack)
         let scene = try route.scene()
         guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
               let device = MTLCreateSystemDefaultDevice(),
@@ -293,16 +311,16 @@ final class SectorRoute {
             for _ in 0..<3 { advance(idle) }
         }
 
-        func capture(_ phase: String) throws -> Data {
+        func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil) throws -> Data {
             guard let command = renderer.queue.makeCommandBuffer(),
-                  renderer.encode(snapshot: session.snapshot, aspect: 1, pass: targets.makeScenePass(),
+                  renderer.encode(snapshot: snapshot ?? session.snapshot, aspect: 1, pass: targets.makeScenePass(),
                                   command: command) else { throw RenderError.resources }
             try targets.encodeReadback(command)
             try stream.trackSubmission(command)
             command.commit()
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
-            if measure {
+            if measure, let phase {
                 let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
                 guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
                 measurements?.recordPhase(phase, memory: .init(device: device),
@@ -319,6 +337,7 @@ final class SectorRoute {
         }
         let cycles = measure ? 8 : 1
         var goal = route.checkpoint
+        var goalPackChangedPixels: Int?
         for _ in 0..<cycles {
             for _ in 0..<80 { advance(right) }
             try await settle(around: 1)
@@ -335,6 +354,24 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
             }
             let atGoal = try capture("goal")
+            if mappedGoalPack != nil {
+                let snapshot = session.snapshot
+                let goalHandle = streamedHandle(for: 2)
+                guard let placements = snapshot.meshPlacements,
+                      let control = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                                                     meshPlacements: placements.filter { $0.resource != goalHandle })
+                else { throw RenderError.resources }
+                let withoutPack = try capture(snapshot: control)
+                var changed = 0
+                for pixel in stride(from: 0, to: atGoal.count, by: 4) {
+                    let channels = pixel..<(pixel + 4)
+                    if !atGoal[channels].elementsEqual(withoutPack[channels]) { changed += 1 }
+                }
+                guard changed > 100, goalPackChangedPixels == nil || goalPackChangedPixels == changed else {
+                    throw RenderError.badCommand("Goal sector pack did not contribute repeatable visible pixels")
+                }
+                goalPackChangedPixels = changed
+            }
             for _ in 0..<90 { advance(left) }
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
@@ -356,7 +393,8 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route exceeded its logical mesh budget")
             }
             return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height,
-                                                          cycles: cycles, budgetBytes: route.meshBudgetBytes))
+                                                          cycles: cycles, budgetBytes: route.meshBudgetBytes,
+                                                          goalPackChangedPixels: goalPackChangedPixels))
         }
         return try encoder.encode([goal, route.checkpoint])
     }
