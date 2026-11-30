@@ -107,4 +107,6 @@ Add `--gallery-controls` to move the camera with WASD or the arrow keys, switch 
 
 See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a separate SwiftPM consumer with a versioned fixture, a deterministic playable objective, offscreen Metal readback checks, and a native window smoke.
 
+Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON snapshot of CPU, memory, thermal, Metal and display capabilities. It works without creating a window. See [the capability report contract](Documentation/adr/0047-native-hardware-report.md).
+
 Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare a fixed pose across a rebase and sector change. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).

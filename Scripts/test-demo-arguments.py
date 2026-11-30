@@ -1,6 +1,7 @@
 """Check malformed demo arguments fail before a window is opened."""
 
 from pathlib import Path
+import json
 import subprocess
 import sys
 import unittest
@@ -9,6 +10,16 @@ DEMO = Path(sys.argv.pop(1)).resolve()
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def test_headless_hardware_report(self):
+        result = subprocess.run([str(DEMO), "--hardware-report"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 1)
+        self.assertGreater(report["activeLogicalCPUCount"], 0)
+        self.assertGreater(report["physicalMemoryBytes"], 0)
+        self.assertNotIn("requestedFPS", report)
+        self.assertNotIn("measuredFPS", report)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],
@@ -27,7 +38,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--mesh-gallery"], ["--mesh-gallery", "left.mesh.json"],
                  ["--mesh-gallery", "left.mesh.json", "--window-smoke"],
                  ["--mesh-gallery", "left.mesh.json", "right.mesh.json", "--camera-continuity"],
-                 ["--unexpected"]]
+                 ["--hardware-report", "--window-smoke"], ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
                 result = subprocess.run([str(DEMO), *arguments], capture_output=True, text=True, timeout=5)

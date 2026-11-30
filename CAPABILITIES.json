@@ -330,11 +330,13 @@
       "area": "platform",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The Metal device and selected display properties are queried for lab diagnostics.",
-      "limitations": "There is no unified Apple Silicon CPU/GPU, memory pressure, thermal, display, storage, OS availability, and quality-profile contract.",
+      "summary": "A versioned native JSON report queries available Metal capabilities, memory, active logical CPUs, macOS version, thermal state, and the selected display.",
+      "limitations": "The report is a point-in-time diagnostic. Storage, memory pressure, representative performance and quality recommendation remain open.",
       "evidence": [
         "Sources/Platform/NativeStreetApp.swift",
         "Sources/Render/RenderCapacity.swift",
+        "Sources/Platform/NativeHardwareReport.swift",
+        "Tests/Rendering/NativeHardwareReportTests.swift",
         "Documentation/architecture/render-roadmap.md"
       ],
       "dependencies": []
@@ -693,7 +695,7 @@
         "hardware_adaptive_quality",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Define capability records from queried APIs (not chip-name assumptions), implement a diagnostic-only profile recommendation with bounded inputs, and verify it on two distinct Apple GPU/display configurations before runtime changes.",
+      "nextGate": "Compare the capability report on two distinct Apple GPU/display configurations. Implement a diagnostic-only profile recommendation driven by measured workloads and a game-defined quality floor before changing runtime settings.",
       "technicalDebt": "Requested cadence, advertised refresh and drawable dimensions are reported separately, but no runtime quality selector exists.",
       "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
       "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
