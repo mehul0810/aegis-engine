@@ -59,14 +59,16 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "There is no central engine lifecycle, system registration, or dependency-ordering API.",
-      "limitations": "The current lab executable owns its own setup and shutdown; repeated general engine lifecycle and leak acceptance are not established.",
+      "summary": "A synchronous Core session owns one resource and guards startup, teardown and retry. The native street host uses it to own its rendering driver.",
+      "limitations": "This is a single-resource lifecycle contract. There is no system registration, dependency scheduler, GPU drain policy, or long-duration resource acceptance.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
-        "Package.swift"
+        "Sources/Core/RuntimeSession.swift",
+        "Sources/Platform/NativeStreetApp.swift",
+        "Tests/Rendering/NativeStreetLifecycleTests.swift"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "core_math"
       ]
@@ -591,11 +593,11 @@
         "job_system",
         "core_math"
       ],
-      "nextGate": "Build on the integrated configurable fixed-step clock by defining a small Core-owned lifecycle/configuration contract with repeatable init-shutdown and explicit bounded ownership; add a real native-lab consumer before expanding it.",
-      "technicalDebt": "Lifecycle and setup/shutdown logic is owned by sample code; no common system ordering or structured error boundary.",
+      "nextGate": "Build on the native lab’s session ownership by measuring repeatable start, submission, and teardown resource use, then define a bounded in-flight frame and resource contract for generic scene submission.",
+      "technicalDebt": "One Core contract owns the street driver; multiple subsystem ordering, resource budgets, and asynchronous teardown policy remain open.",
       "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
       "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
-      "hardwareValidationGaps": "No repeated init/shutdown leak or memory-pressure profile on physical Apple Silicon.",
+      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. Long-duration process footprint, in-flight teardown and memory-pressure profiles remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Platform/NativeStreetApp.swift"

@@ -163,7 +163,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let presentation: NativeStreetPresentation?
     private var view: StreetView?
     private var window: NSWindow?
-    private var driver: Driver?
+    private let session = RuntimeSession<Driver>()
     private let probe: WindowProbe?
     private let intervals: PresentationIntervals?
     private let intervalsURL: URL?
@@ -222,18 +222,28 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            staticFrustumCulling: staticFrustumCulling)
     }
 
+    /// The native window and headless tests use the same startup and resource ownership.
+    @discardableResult
+    func startSession(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+        try session.start {
+            let renderer = try makeRenderer(device: device)
+            let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
+            coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
+            coordinator.cameraStatusChanged = cameraStatusChanged
+            coordinator.probe = probe
+            return coordinator
+        }.renderer
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let renderer = try makeRenderer()
+            let renderer = try startSession()
+            guard let coordinator = session.resource else { return }
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = frameRate.rawValue
-            let coordinator = Driver(renderer: renderer, layout: layout, title: title, presentation: presentation)
-            coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
-            coordinator.cameraStatusChanged = cameraStatusChanged
-            coordinator.probe = probe
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
@@ -244,7 +254,6 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.delegate = self
             view = scene
             window = w
-            driver = coordinator
             if intervals != nil || probe != nil {
                 coordinator.inspectDrawable = { [weak probe, intervals] drawable in
                     if let intervals, let index = intervals.submit() {
@@ -284,7 +293,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         print(PresentationRateReport.describe(requested: view.preferredFramesPerSecond,
                                               screenMaximum: window.screen?.maximumFramesPerSecond))
     }
-    func applicationWillTerminate(_ notification: Notification) { reportSaveIntervals() }
+    func applicationWillTerminate(_ notification: Notification) {
+        reportSaveIntervals()
+        stopSession()
+    }
 
     func saveIntervals() throws {
         guard let intervalsURL, let capture = intervals?.finish() else { return }
@@ -312,10 +324,19 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                                     visible: window.map { $0.occlusionState.contains(.visible) })
     }
 
-    func closeProbeWindow() {
-        driver?.inspectDrawable = nil
-        view?.isPaused = true
-        window?.orderOut(nil)
+    func stopSession() {
+        session.stop { driver in
+            view?.isPaused = true
+            view?.delegate = nil
+            driver.inspectDrawable = nil
+            driver.cameraDiagnosticCaptured = nil
+            driver.cameraStatusChanged = nil
+            window?.delegate = nil
+            window?.orderOut(nil)
+            window?.contentView = nil
+            view = nil
+            window = nil
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -378,6 +399,8 @@ public enum NativeStreetApp {
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
         delegate.reportSaveIntervals()
+        delegate.stopSession()
+        if app.delegate === delegate { app.delegate = nil }
     }
 }
 
@@ -460,8 +483,10 @@ extension NativeStreetApp {
             print(probe.diagnostics.report)
             print(delegate.probeContext())
         }
-        delegate.closeProbeWindow()
-        app.delegate = nil
+        defer {
+            delegate.stopSession()
+            if app.delegate === delegate { app.delegate = nil }
+        }
         try delegate.saveIntervals()
         return try result.get()
     }
