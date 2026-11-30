@@ -23,7 +23,9 @@ to restart. A or the left arrow moves in the other direction.
 `--play-check` drives the same game update with a fixed input sequence without creating a window
 or requesting a GPU. It reports early action rejection, movement, objective completion and reset.
 `--play-render-check` adds 256 × 256 offscreen Metal readbacks. It requires a visible pixel change
-when the objective completes and byte-identical pixels after reset.
+when the objective completes and byte-identical pixels after reset. It also
+reports pixel changes at the start and objective approach against same-pose
+controls with the first mesh placement removed.
 
 Edit `Sources/PinnedScene/Fixtures/scene.json` to change the camera or the placement of the two
 bundled assets, then rebuild. The source accepts only its two named asset slots. Use the engine's

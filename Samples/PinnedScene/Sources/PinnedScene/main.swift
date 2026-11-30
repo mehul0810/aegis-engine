@@ -154,6 +154,8 @@ private struct PlayReport: Encodable {
     let resetRestoresSnapshot: Bool
     let completionChangesPixels: Bool?
     let resetRestoresPixels: Bool?
+    let firstMeshInitialChangedPixels: Int?
+    let firstMeshReachedChangedPixels: Int?
 }
 
 @MainActor
@@ -162,12 +164,14 @@ private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture
     session.advance(.init(elapsedSeconds: 0, action: true))
     let earlyAction = game.state
     let initialPixels = try capture?.render(session.snapshot)
+    let initialCoverage = try initialPixels.flatMap { try capture?.firstMeshCoverage(session.snapshot, reference: $0) }
     for _ in 0..<40 {
         session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
     }
     let reached = game.state
     let reachedSnapshot = session.snapshot
     let reachedPixels = try capture?.render(session.snapshot)
+    let reachedCoverage = try reachedPixels.flatMap { try capture?.firstMeshCoverage(session.snapshot, reference: $0) }
     session.advance(.init(elapsedSeconds: 0, action: true))
     let completed = game.state
     let completedChangesSnapshot = reachedSnapshot != session.snapshot
@@ -178,7 +182,9 @@ private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture
                       reset: game.state, completedChangesSnapshot: completedChangesSnapshot,
                       resetRestoresSnapshot: session.snapshot == scene.snapshot,
                       completionChangesPixels: completedPixels.map { $0 != reachedPixels },
-                      resetRestoresPixels: resetPixels.map { $0 == initialPixels })
+                      resetRestoresPixels: resetPixels.map { $0 == initialPixels },
+                      firstMeshInitialChangedPixels: initialCoverage,
+                      firstMeshReachedChangedPixels: reachedCoverage)
 }
 
 private func printJSON(_ value: some Encodable) throws {

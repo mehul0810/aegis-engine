@@ -684,10 +684,12 @@
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
       "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup, registered mesh setup phases and offscreen draws. The same report samples process footprint and Metal allocation through startup, draw and teardown. Representative asset costs and resource attribution remain open.",
-      "hardwareValidationGaps": "No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
+      "hardwareValidationGaps": "An original synthetic storefront passed deterministic compilation, asset memory sampling and two offscreen views in a pinned native consumer. Visible and production-quality asset acceptance remain open.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Benchmarks/GPU/AssetPipelineReport.swift",
+        "Scripts/generate-storefront-fixture.py",
+        "Samples/PinnedScene/Sources/PinnedScene/PlayCapture.swift",
         "Documentation/development/static-mesh.md",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
       ]

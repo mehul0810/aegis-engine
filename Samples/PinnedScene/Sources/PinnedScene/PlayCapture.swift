@@ -33,6 +33,21 @@ final class PlayCapture {
         return device.makeTexture(descriptor: descriptor)
     }
 
+    func firstMeshCoverage(_ snapshot: BoxSceneSnapshot, reference: Data) throws -> Int {
+        guard let placements = snapshot.meshPlacements, !placements.isEmpty else { return 0 }
+        guard let control = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                                             meshPlacements: Array(placements.dropFirst())) else {
+            throw SceneError("Could not build the first mesh coverage control")
+        }
+        let withoutFirstMesh = try render(control)
+        return stride(from: 0, to: reference.count, by: 4).reduce(into: 0) { count, index in
+            let pixel = index..<(index + 4)
+            if !reference[pixel].elementsEqual(withoutFirstMesh[pixel]) {
+                count += 1
+            }
+        }
+    }
+
     func render(_ snapshot: BoxSceneSnapshot) throws -> Data {
         guard let command = renderer.queue.makeCommandBuffer() else { throw SceneError("Could not make capture command") }
         let pass = MTLRenderPassDescriptor()

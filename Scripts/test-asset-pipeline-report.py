@@ -81,6 +81,22 @@ def check(executable, directory):
         raise SystemExit("Texture sharing changed preview coverage")
     reports.extend(duplicate_reports)
 
+    storefront = runpy.run_path(Path(__file__).with_name("generate-storefront-fixture.py"))["generate"]
+    source = directory / "storefront.gltf"
+    generated = json.dumps(storefront(), separators=(",", ":"))
+    if json.dumps(storefront(), separators=(",", ":")) != generated:
+        raise SystemExit("Storefront generation is not deterministic")
+    source.write_text(generated, encoding="utf-8")
+    result = subprocess.run([executable, "--asset-pipeline-report", source], capture_output=True,
+                            text=True, check=True, timeout=20)
+    report = json.loads(result.stdout)
+    check_memory(report)
+    if (report["vertices"], report["triangles"], report["materials"]) != (240, 120, 4):
+        raise SystemExit(f"Unexpected storefront geometry: {report}")
+    if report["visibleChangedPixels"] < 1000 or report["logicalTextureUploadedBytes"] < 131072:
+        raise SystemExit(f"Missing storefront render or mapped material evidence: {report}")
+    reports.append(report)
+
     for report in reports:
         print(json.dumps(report, sort_keys=True))
 

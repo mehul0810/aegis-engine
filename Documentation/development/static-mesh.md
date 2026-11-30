@@ -143,3 +143,29 @@ For the eight-vertex GLB fixture on the M1 Max, one loaded startup took
 0.045 ms, and material pipeline creation 0.136 ms. The remaining startup
 includes shared renderer initialization and other work. Timings vary with
 pipeline caches and do not establish a production upload budget.
+
+
+## Run the original storefront fixture
+
+Generate the storefront from this repository using Python's standard library.
+The source defines a 6.2 m façade with a 1.4 m doorway, side returns, trim,
+opaque inset panels, and procedural masonry color and roughness maps.
+
+    python3 Scripts/generate-storefront-fixture.py /tmp/aegis-storefront.gltf
+    swift run -c release aegis-benchmark --compile-static-gltf /tmp/aegis-storefront.gltf /tmp/aegis-storefront.mesh.json
+    swift run -c release aegis-benchmark --asset-pipeline-report /tmp/aegis-storefront.gltf
+
+For a pinned consumer check, copy `Samples/PinnedScene` to a separate directory,
+replace its bundled `Fixtures/left.mesh.json` with the compiled V5 file, and
+set the first placement's translation in `Fixtures/scene.json` to
+`[-3, 0, -5]`. Keep the sample's GitHub dependency pin and run
+`swift run -c release PinnedScene --play-render-check` from the copy.
+The two views compare the first placement with the same-pose image that omits it.
+
+On the M1 Max, the fixture compiled to 240 vertices, 120 triangles, and four
+materials. It used 243,073 bytes as V5 JSON and 143,458 bytes in binary.
+The 256 × 256 preview changed 6,869 pixels. The Metal allocation counter
+increased by 192 KiB between the empty and both-live renderer samples.
+The pinned sample changed 4,486 and 4,243 pixels in the two views, and reset
+restored identical pixels. The fixture is synthetic and the checks are
+offscreen. A visible production asset and its resource cost remain open.
