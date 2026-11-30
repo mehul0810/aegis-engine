@@ -190,6 +190,77 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertEqual(try read(control), expectedStable)
     }
 
+    func testTrackedMeshPosesRejectReusedHandlesAcrossResourceLifetimes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        typealias Placement = BoxSceneSnapshot.MeshPlacement
+        typealias ID = BoxSceneSnapshot.ActorID
+        let moving = ID(rawValue: 1), unmoved = ID(rawValue: 2)
+        let a = SceneMeshResourceTable.Handle(rawValue: 1), b = SceneMeshResourceTable.Handle(rawValue: 2)
+        func entry(_ handle: SceneMeshResourceTable.Handle, color: SIMD3<Float>) throws -> SceneMeshResourceTable.Entry {
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: color))
+            return .init(handle: handle, mesh: mesh)
+        }
+        let red = try entry(a, color: [1, 0, 0]), blue = try entry(a, color: [0, 0, 1])
+        let green = try entry(b, color: [0, 1, 0])
+        let table = try XCTUnwrap(SceneMeshResourceTable([red, green]))
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                          meshTable: table.enablingOffscreenReplacement())
+        let session = try StreetMeshReplacementSession(renderer: renderer, layout: .testStreet, table: table,
+                                                        budgetBytes: 2 * table.estimatedLogicalBytes)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128,
+                                                    maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let eye: SIMD3<Float> = [0, 3, 8], target: SIMD3<Float> = [0, 1.5, -8]
+        func scene(_ placements: [Placement]) -> BoxSceneSnapshot? {
+            BoxSceneSnapshot(eye: eye, target: target, boxes: [], meshPlacements: placements)
+        }
+        func read(_ placements: [Placement]) throws -> (BoxSceneSnapshot.RegisteredMeshFrame, Data) {
+            let snapshot = try XCTUnwrap(scene(placements))
+            let command = try XCTUnwrap(session.makeCommandBuffer())
+            let frame = try XCTUnwrap(renderer.encodeTrackedMeshes(snapshot: snapshot, aspect: 1,
+                                                                    pass: targets.makeScenePass(), command: command))
+            try targets.encodeReadback(command)
+            try session.trackSubmission(command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return (frame, Data(bytes: targets.readback.contents(), count: plan.readbackBytes))
+        }
+        let left = try XCTUnwrap(Placement(translation: [-1.5, 0, 0], resource: a, actorID: moving))
+        let rotated = try XCTUnwrap(Placement(translation: [-1, 0, 0], headingRadians: 0.5,
+                                              resource: a, actorID: moving))
+        let right = try XCTUnwrap(Placement(translation: [1.5, 0, 0], resource: b, actorID: unmoved))
+        let scaled = try XCTUnwrap(Placement(translation: left.translation, uniformScale: 2, resource: a, actorID: moving))
+        XCTAssertNil(scene([left, rotated]))
+        let conflictingBox = try XCTUnwrap(BoxSceneSnapshot.Box(center: .zero, size: [1, 1, 1],
+                                                                linearColor: [1, 1, 1], actorID: moving))
+        XCTAssertNil(BoxSceneSnapshot(eye: eye, target: target, boxes: [conflictingBox], meshPlacements: [left]))
+        let (first, firstPixels) = try read([left, right])
+        let (next, nextPixels) = try read([right, rotated])
+        let pairs = next.rigidPairs(previous: first)
+        XCTAssertEqual(pairs.map(\.actorID), [unmoved, moving])
+        XCTAssertEqual(pairs.map(\.previous), [right, left])
+        XCTAssertEqual(pairs.map(\.current), [right, rotated])
+        XCTAssertNotEqual(firstPixels, nextPixels)
+        XCTAssertEqual(next.rigidPairs(previous: nil), [])
+        XCTAssertEqual(try read([scaled, right]).0.rigidPairs(previous: first).map(\.actorID), [unmoved])
+
+        try session.replaceMesh(with: blue)
+        let (replaced, replacedPixels) = try read([right, rotated])
+        XCTAssertEqual(replaced.rigidPairs(previous: next).map(\.actorID), [unmoved])
+        XCTAssertNotEqual(replacedPixels, nextPixels)
+        try session.evictMesh(a)
+        let command = try XCTUnwrap(session.makeCommandBuffer())
+        let missing = try XCTUnwrap(scene([left]))
+        XCTAssertNil(renderer.encodeTrackedMeshes(snapshot: missing, aspect: 1,
+                                                   pass: targets.makeScenePass(), command: command))
+        try session.addMesh(blue)
+        let (reinstated, reinstatedPixels) = try read([right, rotated])
+        XCTAssertEqual(reinstated.rigidPairs(previous: replaced).map(\.actorID), [unmoved])
+        XCTAssertEqual(reinstatedPixels, replacedPixels)
+    }
+
     func testOffscreenReplacementChargesTheRetiredTableUntilMetalCompletes() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))

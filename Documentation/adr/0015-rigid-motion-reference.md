@@ -25,4 +25,11 @@ A MetalFX pilot still needs a real actor identity and generation contract, lifec
 
 A game using `BoxSceneSnapshot` can supply a lifetime `ActorID` with each box. IDs are scoped to a game-owned scene stream and must change on actor replacement or respawn. Snapshot construction rejects duplicate supplied IDs. `rigidBoxPairs(previous:)` matches same-size boxes by ID in current submission order and skips new, absent, anonymous, and resized boxes. The caller supplies the immediately preceding successful snapshot and passes nil across cuts, resets, or failed or skipped submissions. A Metal regression confirms byte-identical color output with and without IDs.
 
-The pair supplies CPU pose data. The renderer's shader inputs and history path stay independent of the ID. Moving registered meshes still need a resource version tied to their identity. A later GPU pass must synchronize completion, project reference points with the actual cameras, and test viewport exits, occluded surfaces, and disocclusion before a temporal consumer can use its output.
+The pair supplies CPU pose data. The renderer's shader inputs and history path stay independent of the ID. A later GPU pass must synchronize completion, project reference points with the actual cameras, and test viewport exits, occluded surfaces, and disocclusion before a temporal consumer can use its output.
+
+
+## Registered rigid mesh poses
+
+`StreetRenderer.encodeTrackedMeshes` encodes the explicit scene and stamps each identified, rigid registered placement with the version of the upload it used. Each upload owns an independent marker, so replacing an entry, evicting and re-adding a handle, or replacing the entire renderer invalidates older pose pairs. Unaffected uploads remain pairable. The frame keeps only pose values and version markers. Metal resource retirement stays with the existing submission owner.
+
+`RegisteredMeshFrame.rigidPairs(previous:)` pairs lifetime IDs and upload versions at unchanged scale. Duplicate IDs across boxes and placements are rejected when constructing the snapshot. Anonymous placements, legacy decorations, and the configured skinned mesh are excluded. Callers reuse only receipts from consecutive successfully completed commands on the same scene stream and clear the previous receipt across cuts, view changes that invalidate history, skipped frames, and failures. The offscreen test verifies motion and readback across reordering, replacement, and eviction followed by reuse of the same handle. The GPU motion shader and native history integration remain open.

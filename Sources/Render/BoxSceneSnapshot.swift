@@ -34,16 +34,18 @@ public struct BoxSceneSnapshot: Equatable, Sendable {
     public struct MeshPlacement: Equatable, Sendable {
         /// Nil selects the renderer's legacy decoration.
         public let resource: SceneMeshResourceTable.Handle?
+        public let actorID: ActorID?
         public let translation: SIMD3<Float>
         public let uniformScale: Float
         public let headingRadians: Float
 
         /// Uniform positive scale preserves the uploaded normal and tangent frame.
         public init?(translation: SIMD3<Float>, uniformScale: Float = 1, headingRadians: Float = 0,
-                     resource: SceneMeshResourceTable.Handle? = nil) {
+                     resource: SceneMeshResourceTable.Handle? = nil, actorID: ActorID? = nil) {
             guard translation.indices.allSatisfy({ (-2048...2048).contains(translation[$0]) }),
                   (0.001...64).contains(uniformScale), headingRadians.isFinite else { return nil }
             self.resource = resource
+            self.actorID = actorID
             self.translation = translation
             self.uniformScale = uniformScale
             self.headingRadians = headingRadians
@@ -75,6 +77,9 @@ public struct BoxSceneSnapshot: Equatable, Sendable {
         for box in boxes {
             if let id = box.actorID, !identities.insert(id).inserted { return nil }
         }
+        for placement in meshPlacements ?? [] {
+            if let id = placement.actorID, !identities.insert(id).inserted { return nil }
+        }
         self.eye = eye
         self.target = target
         self.boxes = boxes
@@ -96,4 +101,39 @@ public struct BoxSceneSnapshot: Equatable, Sendable {
             return RigidBoxPair(actorID: id, current: current, previous: prior)
         }
     }
+
+    /// Poses recorded while encoding an explicit scene with registered rigid meshes.
+    /// Entries retain version markers only, leaving GPU resource lifetime with the renderer.
+    public struct RegisteredMeshFrame: Sendable {
+        struct Entry: Sendable {
+            let placement: MeshPlacement
+            let actorID: ActorID
+            let version: RegisteredMeshVersion
+        }
+
+        let entries: [Entry]
+
+        public struct Pair: Equatable, Sendable {
+            public let actorID: ActorID
+            public let current: MeshPlacement
+            public let previous: MeshPlacement
+        }
+
+        /// Use only consecutive successful commands from one scene stream.
+        /// Pass nil across a cut, reset, or skipped or failed frame.
+        /// Matching poses do not establish pixel visibility or history validity.
+        public func rigidPairs(previous: RegisteredMeshFrame?) -> [Pair] {
+            guard let previous else { return [] }
+            let priorByID = Dictionary(uniqueKeysWithValues: previous.entries.map { ($0.actorID, $0) })
+            return entries.compactMap { current in
+                guard let prior = priorByID[current.actorID], prior.version === current.version,
+                      prior.placement.uniformScale == current.placement.uniformScale else { return nil }
+                return Pair(actorID: current.actorID, current: current.placement, previous: prior.placement)
+            }
+        }
+    }
 }
+
+// Each uploaded registration owns a marker. A pose receipt can keep it alive
+// independently of the buffers, textures and command that used the resource.
+final class RegisteredMeshVersion: Sendable {}

@@ -99,6 +99,7 @@ public final class StreetRenderer {
         let material: SceneMesh.MaterialHandle
     }
     private struct Decoration {
+        let version = RegisteredMeshVersion()
         let vertices: any MTLBuffer
         let indices: any MTLBuffer
         let indexCount: Int
@@ -553,6 +554,21 @@ public final class StreetRenderer {
                        command: any MTLCommandBuffer) -> Bool {
         encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
                    motionDiagnostic: nil, referenceRasterShift: nil)
+    }
+
+    /// Encodes an explicit scene and captures the uploaded versions of its identified rigid mesh placements.
+    /// A non-nil receipt means encoding succeeded. Use it as history only after successful GPU completion.
+    /// Submit and mutate registered resources on the renderer's owning executor.
+    public func encodeTrackedMeshes(snapshot: BoxSceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
+                                    command: any MTLCommandBuffer) -> BoxSceneSnapshot.RegisteredMeshFrame? {
+        guard command.commandQueue === queue, command.status == .notEnqueued,
+              encode(snapshot: snapshot, aspect: aspect, pass: pass, command: command) else { return nil }
+        let entries = (snapshot.meshPlacements ?? []).compactMap { placement -> BoxSceneSnapshot.RegisteredMeshFrame.Entry? in
+            guard let id = placement.actorID, let handle = placement.resource, handle != skinnedMesh?.handle,
+                  let version = meshResources[handle]?.version else { return nil }
+            return .init(placement: placement, actorID: id, version: version)
+        }
+        return BoxSceneSnapshot.RegisteredMeshFrame(entries: entries)
     }
 
     /// Encodes deformation followed by the explicit scene. Commit the supplied command

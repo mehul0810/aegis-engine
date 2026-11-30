@@ -408,8 +408,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The renderer and native lab accept an immutable explicit camera, boxes and placements of registered meshes independently of the gameplay snapshot. The native host also accepts optional game-owned snapshot updates with injectable input. Explicit boxes support optional game-owned lifetime IDs and bounded rigid pose pairing.",
-      "limitations": "The native gallery uses the lab background, fixed projection and an immutable upload table. Resident asset management, multiple views, layers, stable identity for registered mesh instances and interpolated state are open.",
+      "summary": "The renderer and native lab accept an immutable explicit camera, boxes and placements of registered meshes independently of the gameplay snapshot. The native host also accepts optional game-owned snapshot updates with injectable input. Explicit boxes and registered rigid meshes support optional game-owned lifetime IDs and bounded pose pairing. Mesh pairs require the same renderer upload on both frames.",
+      "limitations": "The native gallery uses the lab background, fixed projection and an immutable upload table. General resident asset management, multiple views, layers and interpolated state are open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Sources/Render/SceneMeshResourceTable.swift",
@@ -504,11 +504,12 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit box snapshots can pair rigid poses by stable game-owned ID.",
-      "limitations": "Box pose pairs are CPU-side inputs. A general moving-mesh identity contract, integrated dynamic GPU vector pass, skinned vectors, and runtime reconstruction remain open.",
+      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit snapshots can pair rigid box and registered mesh poses by stable game-owned ID, and reject mesh replacements even when handles are reused.",
+      "limitations": "Rigid pose pairs are CPU-side inputs. An integrated dynamic GPU vector pass, skinned vectors, and runtime reconstruction remain open.",
       "evidence": [
         "Sources/Render/StreetRigidFixture.swift",
         "Tests/Rendering/BoxSceneSnapshotTests.swift",
+        "Tests/Rendering/SceneMeshResourceTableTests.swift",
         "Documentation/adr/0015-rigid-motion-reference.md",
         "Documentation/architecture/render-roadmap.md"
       ],
