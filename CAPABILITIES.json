@@ -95,6 +95,14 @@
       "evidence": ["Documentation/architecture/runtime-plan.md", "Sources/Assets/StreetPack.swift", "Documentation/architecture/charter.md"]
     },
     {
+      "id": "large_world_position_math",
+      "area": "world",
+      "status": "implemented_limited",
+      "summary": "WorldPosition stores finite absolute metre coordinates in Double precision and converts them relative to an origin into caller-budgeted local Float coordinates.",
+      "limitations": "The helper is not yet integrated with simulation, rendering, asset placement, or streaming; callers choose the local frame bound and extremely large coordinates have finite floating-point precision.",
+      "evidence": ["Sources/Core/WorldPosition.swift", "Tests/Unit/WorldPositionTests.swift", "Documentation/adr/0025-game-defined-world-coordinates.md"]
+    },
+    {
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "status": "missing",
