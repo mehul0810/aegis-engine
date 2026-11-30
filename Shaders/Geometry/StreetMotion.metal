@@ -66,8 +66,8 @@ constant bool registeredMotionPacked [[function_constant(13)]];
 constant float registeredDepthScale = 16777216.0f; // 2^24
 constant uint registeredDepthMask = 0x01ffffffu;
 
-static uint registeredActorSlot(uint2 sampleValue) {
-    return registeredMotionPacked ? (sampleValue.x >> 25) : sampleValue.x;
+static uint sampledSurfaceID(uint2 sampleValue, bool packed) {
+    return packed ? (sampleValue.x >> 25) : sampleValue.x;
 }
 
 struct RegisteredOutput {
@@ -82,6 +82,27 @@ fragment RegisteredOutput street_combined_motion_static(MotionVarying in [[stage
         out.motion = projectStreetMotion(in, motion);
     }
     return out;
+}
+
+static bool matchesStreetSurface(MotionVarying in, float2 displacement, uint identity, bool packed,
+                                 float2 viewport, texture2d<uint, access::read> priorSurface) {
+    float2 pixel = in.position.xy + displacement;
+    float2 cell = floor(pixel);
+    if (any(abs(pixel - (cell + 0.5f)) > 0.125f)) return false;
+    int2 coordinate = int2(cell);
+    if (any(coordinate < 1) || any(coordinate + 1 >= int2(viewport))) return false;
+    uint2 center = priorSurface.read(uint2(coordinate)).rg;
+    if (sampledSurfaceID(center, packed) != identity) return false;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            if (sampledSurfaceID(priorSurface.read(uint2(coordinate + int2(x, y))).rg, packed) != identity) return false;
+        }
+    }
+    float depth = packed ? float(center.x & registeredDepthMask) / registeredDepthScale : as_type<float>(center.y);
+    float expected = in.previousClip.z / in.previousClip.w;
+    float uncertainty = packed ? (0.5f / registeredDepthScale) : 0.0f;
+    return isfinite(depth) && abs(expected - depth) <= 0.00001f - uncertainty;
 }
 
 fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]],
@@ -100,23 +121,8 @@ fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]]
     out.motion = projectStreetMotion(in, motion);
     if (out.motion.b == 0.0f || slots.y == 0u) return out;
 
-    float2 pixel = in.position.xy + out.motion.xy;
-    float2 cell = floor(pixel);
-    if (any(abs(pixel - (cell + 0.5f)) > 0.125f)) return out;
-    int2 coordinate = int2(cell);
-    if (any(coordinate < 1) || any(coordinate + 1 >= int2(motion.viewportAndPair.xy))) return out;
-    uint2 center = priorSurface.read(uint2(coordinate)).rg;
-    if (registeredActorSlot(center) != slots.y) return out;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            if (x == 0 && y == 0) continue;
-            if (registeredActorSlot(priorSurface.read(uint2(coordinate + int2(x, y))).rg) != slots.y) return out;
-        }
-    }
-    float depth = registeredMotionPacked ? float(center.x & registeredDepthMask) / registeredDepthScale : as_type<float>(center.y);
-    float expected = in.previousClip.z / in.previousClip.w;
-    float uncertainty = registeredMotionPacked ? (0.5f / registeredDepthScale) : 0.0f;
-    if (isfinite(depth) && abs(expected - depth) <= 0.00001f - uncertainty) out.motion.a = 1.0f;
+    if (matchesStreetSurface(in, out.motion.xy, slots.y, registeredMotionPacked,
+                             motion.viewportAndPair.xy, priorSurface)) out.motion.a = 1.0f;
     return out;
 }
 
@@ -140,6 +146,23 @@ vertex HistoryVarying street_history_vertex(uint vid [[vertex_id]], uint iid [[i
     out.position = camera.viewProjection * float4(world, 1.0f);
     out.previousClip = motion.previousViewProjection * float4(world, 1.0f);
     out.identity = iid * 6u + vid / 6u + 1u;
+    return out;
+}
+
+fragment RegisteredOutput street_combined_motion_static_history(HistoryVarying in [[stage_in]],
+        constant MotionUniform &motion [[buffer(0)]], texture2d<float, access::read> coverage [[texture(0)]],
+        texture2d<uint, access::read> priorSurface [[texture(1)]]) {
+    RegisteredOutput out = { float4(0.0f), uint2(0u) };
+    if (in.position.z >= 1.0f || coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
+    // Static face IDs are scoped to one immutable renderer generation.
+    uint identity = in.identity | 0x80000000u;
+    out.sampledSurface = uint2(identity, as_type<uint>(in.position.z));
+    MotionVarying geometry = { in.position, in.previousClip };
+    out.motion = projectStreetMotion(geometry, motion);
+    if (out.motion.b != 0.0f &&
+        matchesStreetSurface(geometry, out.motion.xy, identity, false, motion.viewportAndPair.xy, priorSurface)) {
+        out.motion.a = 1.0f;
+    }
     return out;
 }
 

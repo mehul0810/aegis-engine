@@ -605,7 +605,8 @@ public final class StreetRenderer {
         let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
         let prior = history.previous
         let projectsStatic = diagnostic.staticPipeline != nil && prior?.staticVersion === staticSceneVersion
-        if projectsStatic || !poses.entries.isEmpty {
+        let drawsStatic = diagnostic.validatesStaticHistory || projectsStatic
+        if drawsStatic || !poses.entries.isEmpty {
             guard encodeMeshMotionCoverage(snapshot: snapshot, depth: depth, viewProjection: viewProjection,
                                            diagnostic: diagnostic, command: command) else { return nil }
         }
@@ -626,11 +627,13 @@ public final class StreetRenderer {
         encoder.label = "Registered mesh motion projection"
         encoder.setDepthStencilState(diagnostic.depthState)
         encoder.setFragmentTexture(diagnostic.coverage, index: 0)
-        if projectsStatic, let prior, let staticPipeline = diagnostic.staticPipeline {
+        encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
+        if drawsStatic, let staticPipeline = diagnostic.staticPipeline {
             var camera = Camera(viewProjection: viewProjection, eye: .zero, lightPositionRange: .zero,
                                 lightColorIntensity: .zero, lightRegion: .zero)
-            var uniform = StreetMotionUniform(previousViewProjection: prior.viewProjection,
-                                               viewportAndPair: [Float(output.width), Float(output.height), 1, 0])
+            var uniform = StreetMotionUniform(previousViewProjection: prior?.viewProjection ?? viewProjection,
+                                               viewportAndPair: [Float(output.width), Float(output.height),
+                                                                 projectsStatic ? 1 : 0, 0])
             encoder.setRenderPipelineState(staticPipeline)
             encoder.setVertexBuffer(mesh, offset: 0, index: 0)
             encoder.setVertexBuffer(street, offset: 0, index: 1)
@@ -648,7 +651,6 @@ public final class StreetRenderer {
         let previousPoses = Dictionary(uniqueKeysWithValues: poses.rigidPairs(previous: prior?.poses).map {
             ($0.actorID, $0.previous)
         })
-        encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
         for (index, entry) in poses.entries.enumerated() {
             let placement = entry.placement
             guard let handle = placement.resource, let mesh = meshResources[handle] else { continue }

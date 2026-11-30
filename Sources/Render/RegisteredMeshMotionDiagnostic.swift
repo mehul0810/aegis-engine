@@ -46,6 +46,7 @@ package final class RegisteredMeshMotionDiagnostic {
     }
     let pipeline: any MTLRenderPipelineState
     let staticPipeline: (any MTLRenderPipelineState)?
+    let validatesStaticHistory: Bool
     let coverage: any MTLTexture
     let coveragePipeline: any MTLRenderPipelineState
     let tangentCoveragePipeline: any MTLRenderPipelineState
@@ -54,7 +55,11 @@ package final class RegisteredMeshMotionDiagnostic {
 
     /// Reuses scene depth. Wait for the retaining command before reading or reusing the targets.
     package init(device: any MTLDevice, width: Int, height: Int, encoding: SurfaceEncoding = .packed,
-                 includeStaticProjections: Bool = false) throws {
+                 includeStaticProjections: Bool = false, validateStaticHistory: Bool = false) throws {
+        guard !validateStaticHistory || (includeStaticProjections && encoding == .unpackedReference) else {
+            throw StreetMotionDiagnosticError.invalidConfiguration
+        }
+        validatesStaticHistory = validateStaticHistory
         guard (1...4096).contains(width), (1...2160).contains(height),
               encoding == .unpackedReference || BoxSceneSnapshot.maximumMeshPlacements <= Self.packedActorLimit else {
             throw StreetMotionDiagnosticError.invalidSize
@@ -98,8 +103,10 @@ package final class RegisteredMeshMotionDiagnostic {
         pipelineDescriptor.depthAttachmentPixelFormat = StreetRenderer.depthFormat
         pipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
         if includeStaticProjections {
-            pipelineDescriptor.vertexFunction = library.makeFunction(name: "street_motion_vertex")
-            pipelineDescriptor.fragmentFunction = library.makeFunction(name: "street_combined_motion_static")
+            let vertex = validateStaticHistory ? "street_history_vertex" : "street_motion_vertex"
+            let fragment = validateStaticHistory ? "street_combined_motion_static_history" : "street_combined_motion_static"
+            pipelineDescriptor.vertexFunction = library.makeFunction(name: vertex)
+            pipelineDescriptor.fragmentFunction = library.makeFunction(name: fragment)
             staticPipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
         } else {
             staticPipeline = nil

@@ -240,6 +240,45 @@ final class RegisteredMeshMotionTests: XCTestCase {
         let (_, replacedVectors, _) = try render(newStreet, previous: resetFrame, probe: combinedProbe,
                                                  alternateRenderer: replacementRenderer)
         XCTAssertTrue(replacedVectors.allSatisfy { $0 == .zero })
+        XCTAssertThrowsError(try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                                   includeStaticProjections: true,
+                                                                   validateStaticHistory: true))
+        let exactProbe = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                             encoding: .unpackedReference, includeStaticProjections: true,
+                                                             validateStaticHistory: true)
+        let (movingStaticStart, _, _) = try render(oldStreet, previous: nil, probe: exactProbe)
+        let (_, movingStaticHistory, _) = try render(newStreet, previous: movingStaticStart, probe: exactProbe)
+        let acceptedInMotion = staticPixels.filter { movingStaticHistory[$0].w == 1 }.count
+        XCTAssertGreaterThan(acceptedInMotion, 100)
+        XCTAssertTrue(staticPixels.allSatisfy { pixel in
+            let a = combined[pixel], b = movingStaticHistory[pixel]
+            return a.x == b.x && a.y == b.y && a.z == b.z
+        })
+        let (staticStart, noStaticHistory, _) = try render(newStreet, previous: nil, probe: exactProbe)
+        XCTAssertTrue(noStaticHistory.allSatisfy { $0 == .zero })
+        let (staticStationary, validated, validatedColor) = try render(newStreet, previous: staticStart, probe: exactProbe)
+        XCTAssertEqual(combinedColor, validatedColor)
+        let accepts = staticPixels.filter { validated[$0].w == 1 }
+        XCTAssertGreaterThan(accepts.count, 7000)
+        XCTAssertLessThan(accepts.count, staticPixels.count)
+        let groundX = 32, groundY = 106
+        let groundIndex = groundY * side + groundX
+        XCTAssertEqual(validated[groundIndex].w, 1)
+        let groundPixel = SIMD2<Double>(Double(groundX) + 0.5, Double(groundY) + 0.5)
+        let groundRay = latterCamera.ray(groundPixel)
+        let distance = (0.035 - latterCamera.eye.y) / groundRay.y
+        let ground = latterCamera.eye + distance * groundRay
+        let groundCover = try XCTUnwrap(BoxSceneSnapshot.Box(center: [Float(ground.x), 0.5, Float(ground.z)],
+                                                              size: [2, 0.9, 2], linearColor: [0, 1, 0]))
+        let occludedRoad = try streetScene(eye: newStreet.eye, x: 0.2, boxes: [groundCover])
+        let (roadCovered, coveredRoad, _) = try render(occludedRoad, previous: staticStationary, probe: exactProbe)
+        XCTAssertEqual(coveredRoad[groundIndex], .zero)
+        let (_, uncoveredRoad, _) = try render(newStreet, previous: roadCovered, probe: exactProbe)
+        XCTAssertEqual(uncoveredRoad[groundIndex].z, 1)
+        XCTAssertEqual(uncoveredRoad[groundIndex].w, 0)
+        XCTAssertGreaterThan(staticPixels.filter { uncoveredRoad[$0].w == 1 }.count, 6000)
+        XCTAssertTrue(try render(newStreet, previous: nil, probe: exactProbe).1.allSatisfy { $0 == .zero })
+        print("Sampled static history: \(accepts.count) stationary, \(acceptedInMotion) in motion; road reveal rejected.")
         print("Mixed motion: \(staticPixels.count) static, \(rigidPixels.count) rigid pixels, road max error \(roadError) px.")
         print("Sampled stationary history: \(historyCount) pixels. Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")
     }
