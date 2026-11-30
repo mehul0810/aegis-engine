@@ -44,7 +44,7 @@
       "id": "external_game_consumer",
       "area": "tooling",
       "summary": "A standalone SwiftPM sample pins a public AEGIS revision and consumes its native scene, mesh, and asset APIs without a local override.",
-      "limitations": "The sample covers a static scene and headless inspection. The current sample pin predates the engine's optional update callback. A stable game SDK, packaging, and a general project generator remain open.",
+      "limitations": "The sample runs one game-owned objective with headless checks and offscreen Metal readbacks. A stable game SDK, packaging, and a general project generator remain open.",
       "evidence": [
         "Package.swift",
         "README.md",
@@ -748,8 +748,8 @@
         "ai_programmatic_game_workflow",
         "visual_quality_assurance"
       ],
-      "nextGate": "Repin the standalone sample to the public game-owned update contract and prove a deterministic playable loop with automated controls. Then exercise an independent coding agent building and packaging an original playable project.",
-      "technicalDebt": "The standalone sample has a local schema and headless inspection. A general project template, packaging CLI, and independent-agent production trial are still open.",
+      "nextGate": "Add reproducible packaging for the pinned sample. Then exercise an independent coding agent building, testing, and packaging an original playable project.",
+      "technicalDebt": "The standalone sample has a local schema, headless inspection, and a deterministic objective check. A general project template, packaging CLI, and independent-agent production trial are still open.",
       "securityRisks": "Generated content and scripts are untrusted; avoid implicit code execution and keep workspace paths, subprocesses, and asset inputs constrained.",
       "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
       "hardwareValidationGaps": "No independent coding agent has completed and inspected a game in a clean external project checkout.",

@@ -36,7 +36,7 @@ private struct Inspection: Encodable {
     let logicalMeshBytes: Int
 }
 
-private struct SceneError: Error, CustomStringConvertible {
+struct SceneError: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
@@ -55,7 +55,7 @@ private func vector(_ values: [Float], named name: String) throws -> SIMD3<Float
     return SIMD3(values[0], values[1], values[2])
 }
 
-private func loadScene() throws -> (NativeStreetScene, Inspection) {
+private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, Inspection) {
     let handle = try FileHandle(forReadingFrom: fixture("scene", extension: "json"))
     defer { try? handle.close() }
     let limit = 8 * 1024
@@ -93,26 +93,121 @@ private func loadScene() throws -> (NativeStreetScene, Inspection) {
     guard let snapshot = BoxSceneSnapshot(eye: eye, target: target, boxes: [], meshPlacements: placements) else {
         throw SceneError("Invalid camera or placement list")
     }
-    guard let scene = NativeStreetScene(meshTable: table, snapshot: snapshot) else {
+    guard NativeStreetScene(meshTable: table, snapshot: snapshot) != nil else {
         throw SceneError("A placement references an unregistered mesh ID")
     }
-    return (scene, Inspection(schemaVersion: source.version, registeredMeshes: entries.count,
-                              placedMeshes: placements.count, logicalMeshBytes: table.estimatedLogicalBytes))
+    return (table, snapshot, Inspection(schemaVersion: source.version, registeredMeshes: entries.count,
+                                        placedMeshes: placements.count, logicalMeshBytes: table.estimatedLogicalBytes))
+}
+
+// This sample owns its objective and its presentation state.
+@MainActor
+private final class PanelChallenge {
+    struct State: Codable, Equatable {
+        var offset: Float = 0
+        var completed = false
+    }
+
+    private let initial: BoxSceneSnapshot
+    private(set) var state = State()
+
+    init(initial: BoxSceneSnapshot) {
+        self.initial = initial
+    }
+
+    private func snapshot(for state: State) -> BoxSceneSnapshot? {
+        let shift = SIMD3<Float>(state.offset, 0, 0)
+        let color: SIMD3<Float> = state.completed ? [0.05, 0.9, 0.12] : [0.9, 0.48, 0.05]
+        guard let marker = BoxSceneSnapshot.Box(center: initial.eye + [2, -0.7, -4],
+                                                size: [0.45, 0.45, 0.45], linearColor: color) else { return nil }
+        return BoxSceneSnapshot(eye: initial.eye + shift, target: initial.target + shift,
+                                boxes: [marker], meshPlacements: initial.meshPlacements)
+    }
+
+    func scene(table: SceneMeshResourceTable) throws -> NativeStreetScene {
+        guard let start = snapshot(for: State()),
+              let scene = NativeStreetScene(meshTable: table, snapshot: start, update: { [self] _, input in
+                  var next = state
+                  if input.reset {
+                      next = State()
+                  } else if !next.completed {
+                      next.offset = min(3, max(-3, next.offset + input.horizontal * Float(input.elapsedSeconds) * 3))
+                      if input.action, abs(next.offset - 2) <= 0.2 {
+                          next.completed = true
+                      }
+                  }
+                  guard state != next, let candidate = snapshot(for: next) else { return nil }
+                  state = next
+                  return candidate
+              }) else { throw SceneError("Could not start the panel challenge") }
+        return scene
+    }
+
+}
+
+private struct PlayReport: Encodable {
+    let earlyAction: PanelChallenge.State
+    let reached: PanelChallenge.State
+    let completed: PanelChallenge.State
+    let reset: PanelChallenge.State
+    let completedChangesSnapshot: Bool
+    let resetRestoresSnapshot: Bool
+    let completionChangesPixels: Bool?
+    let resetRestoresPixels: Bool?
+}
+
+@MainActor
+private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture: PlayCapture?) throws -> PlayReport {
+    let session = NativeStreetSceneSession(scene: scene)
+    session.advance(.init(elapsedSeconds: 0, action: true))
+    let earlyAction = game.state
+    let initialPixels = try capture?.render(session.snapshot)
+    for _ in 0..<40 {
+        session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
+    }
+    let reached = game.state
+    let reachedSnapshot = session.snapshot
+    let reachedPixels = try capture?.render(session.snapshot)
+    session.advance(.init(elapsedSeconds: 0, action: true))
+    let completed = game.state
+    let completedChangesSnapshot = reachedSnapshot != session.snapshot
+    let completedPixels = try capture?.render(session.snapshot)
+    session.advance(.init(elapsedSeconds: 0, reset: true))
+    let resetPixels = try capture?.render(session.snapshot)
+    return PlayReport(earlyAction: earlyAction, reached: reached, completed: completed,
+                      reset: game.state, completedChangesSnapshot: completedChangesSnapshot,
+                      resetRestoresSnapshot: session.snapshot == scene.snapshot,
+                      completionChangesPixels: completedPixels.map { $0 != reachedPixels },
+                      resetRestoresPixels: resetPixels.map { $0 == initialPixels })
+}
+
+private func printJSON(_ value: some Encodable) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    print(String(decoding: try encoder.encode(value), as: UTF8.self))
 }
 
 do {
     let args = Array(CommandLine.arguments.dropFirst())
-    guard args.isEmpty || args == ["--inspect"] || args == ["--window-smoke"] else {
-        throw SceneError("Usage: PinnedScene [--inspect|--window-smoke]")
+    guard args.isEmpty || args == ["--inspect"] || args == ["--play-check"] || args == ["--play-render-check"]
+            || args == ["--window-smoke"] else {
+        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--window-smoke]")
     }
-    let (scene, inspection) = try loadScene()
+    let (table, snapshot, inspection) = try loadScene()
+    let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
+                              playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
     if args == ["--inspect"] {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        print(String(decoding: try encoder.encode(inspection), as: UTF8.self))
+        try printJSON(inspection)
+    } else if args == ["--play-check"] || args == ["--play-render-check"] {
+        let game = PanelChallenge(initial: snapshot)
+        let capture = args == ["--play-render-check"] ? try PlayCapture(table: table, layout: layout) : nil
+        let report = try playCheck(game, scene: game.scene(table: table), capture: capture)
+        if capture != nil, report.completionChangesPixels != true || report.resetRestoresPixels != true {
+            throw SceneError("Metal readback mismatch (completion changed: \(report.completionChangesPixels == true), reset restored: \(report.resetRestoresPixels == true))")
+        }
+        try printJSON(report)
     } else {
-        let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
-                                  playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+        let scene = try PanelChallenge(initial: snapshot).scene(table: table)
         if args == ["--window-smoke"] {
             let count = try NativeStreetApp.probeWindow(layout: layout, title: "Pinned AEGIS Scene", explicitScene: scene)
             print("Pinned scene presented \(count) drawables.")
