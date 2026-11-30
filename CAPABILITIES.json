@@ -264,7 +264,7 @@
       "id": "generic_world_streaming",
       "area": "world",
       "summary": "A synchronous Core window reconciles game-selected sectors under count and logical byte budgets with explicit floating-origin conversion.",
-      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample integrates a scripted input check, a simple lane barrier and reset. Async scheduling, physical memory accounting, and verified visible crossing remain open.",
+      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample integrates a scripted input check, a simple lane barrier and reset. The offscreen benchmark verifies a sector mesh replacement with a pending command, same-pose parity, and a visible change in the new sector. Async scheduling, physical memory accounting, and verified visible crossing remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/WorldSectorWindow.swift",

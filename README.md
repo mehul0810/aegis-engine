@@ -113,7 +113,7 @@ See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a se
 
 Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON snapshot of CPU, memory, thermal, Metal and display capabilities. It works without creating a window. See [the capability report contract](Documentation/adr/0047-native-hardware-report.md). Game tools can use the report with the [measured quality advisor](Documentation/adr/0050-measured-quality-advice.md).
 
-Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare a fixed pose across a rebase and sector change. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
+Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and an offscreen mesh table replacement. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
 
 Run `swift run -c release aegis-demo --sector-route` for the opt-in native lane. Use A/D or
 arrows to move, E at the amber beacon, and R to reset. `--sector-route-check` runs the same

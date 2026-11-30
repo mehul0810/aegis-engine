@@ -24,6 +24,7 @@ private func sectorMesh(floor: SIMD3<Float>, marker: SIMD3<Float>) throws -> Sce
 
 private enum WorldCrossingError: Error {
     case invalidFixture, originDiscontinuity(changedPixels: Int, maxChannelDelta: Int), missingSceneResponse
+    case meshReplacementMismatch
 }
 
 /// Move the simulated camera across one sector boundary and compare the actual same-pose
@@ -47,7 +48,11 @@ func runWorldCrossingReference() throws {
     let odd = SceneMeshResourceTable.Handle(rawValue: 1)
     let evenMesh = try sectorMesh(floor: [0.12, 0.21, 0.19], marker: [0.80, 0.12, 0.03])
     let oddMesh = try sectorMesh(floor: [0.22, 0.18, 0.10], marker: [0.04, 0.14, 0.80])
-    guard let table = SceneMeshResourceTable([.init(handle: even, mesh: evenMesh), .init(handle: odd, mesh: oddMesh)]) else {
+    let streamed = SceneMeshResourceTable.Handle(rawValue: 2)
+    let streamedMesh = try sectorMesh(floor: [0.30, 0.12, 0.26], marker: [0.24, 0.80, 0.10])
+    let shared: [SceneMeshResourceTable.Entry] = [.init(handle: even, mesh: evenMesh), .init(handle: odd, mesh: oddMesh)]
+    guard let table = SceneMeshResourceTable(shared),
+          let updatedTable = SceneMeshResourceTable(shared + [.init(handle: streamed, mesh: streamedMesh)]) else {
         throw WorldCrossingError.invalidFixture
     }
     let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
@@ -70,15 +75,17 @@ func runWorldCrossingReference() throws {
         return added
     }
 
-    func render(position: WorldPosition, frameOrigin: WorldPosition, ids: ClosedRange<Int>) throws -> [UInt8] {
+    func snapshot(position: WorldPosition, frameOrigin: WorldPosition, ids: ClosedRange<Int>,
+                  streamedHandle: SceneMeshResourceTable.Handle? = nil) throws -> BoxSceneSnapshot {
         guard let local = position.relative(to: frameOrigin, maximumAxisOffsetMeters: 20) else {
             throw WorldCrossingError.invalidFixture
         }
         var placements: [BoxSceneSnapshot.MeshPlacement] = []
         for id in ids {
-            guard let handle = window.payload(for: id),
+            guard let residentHandle = window.payload(for: id),
                   let offset = window.localOrigin(for: id, relativeTo: frameOrigin, maximumAxisOffsetMeters: 20),
-                  let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local, resource: handle) else {
+                  let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local,
+                                                                 resource: id == 3 ? streamedHandle ?? residentHandle : residentHandle) else {
                 throw WorldCrossingError.invalidFixture
             }
             placements.append(placement)
@@ -86,8 +93,18 @@ func runWorldCrossingReference() throws {
         // Normalize the render frame around the player before GPU projection. At a fixed
         // pose, simulation-origin changes must not alter the camera or any shared placement.
         guard let scene = BoxSceneSnapshot(eye: [0, 2, 6], target: [0, 1, 0],
-                                          boxes: [], meshPlacements: placements),
-              let command = renderer.queue.makeCommandBuffer(),
+                                           boxes: [], meshPlacements: placements) else {
+            throw WorldCrossingError.invalidFixture
+        }
+        return scene
+    }
+
+    func pixels(from bindings: StreetOffscreenBindings) -> [UInt8] {
+        Array(UnsafeRawBufferPointer(start: bindings.readback.contents(), count: plan.readbackBytes))
+    }
+
+    func render(_ scene: BoxSceneSnapshot) throws -> [UInt8] {
+        guard let command = renderer.queue.makeCommandBuffer(),
               renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command) else {
             throw WorldCrossingError.invalidFixture
         }
@@ -95,7 +112,7 @@ func runWorldCrossingReference() throws {
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else { throw WorldCrossingError.invalidFixture }
-        return Array(UnsafeRawBufferPointer(start: targets.readback.contents(), count: plan.readbackBytes))
+        return pixels(from: targets)
     }
 
     func difference(_ a: [UInt8], _ b: [UInt8]) -> (changed: Int, maxChannelDelta: Int) {
@@ -117,11 +134,12 @@ func runWorldCrossingReference() throws {
     guard let before = newOrigin.offset(by: [-0.25, 0, 0]),
           let crossing = before.offset(by: [0.5, 0, 0]) else { throw WorldCrossingError.invalidFixture }
     let initialLoads = try reconcile(0...2)
-    let beforePixels = try render(position: before, frameOrigin: oldOrigin, ids: 0...2)
-    let crossingOld = try render(position: crossing, frameOrigin: oldOrigin, ids: 0...2)
-    let crossingSameSet = try render(position: crossing, frameOrigin: newOrigin, ids: 0...2)
+    let beforePixels = try render(snapshot(position: before, frameOrigin: oldOrigin, ids: 0...2))
+    let crossingOldScene = try snapshot(position: crossing, frameOrigin: oldOrigin, ids: 0...2)
+    let crossingOld = try render(crossingOldScene)
+    let crossingSameSet = try render(snapshot(position: crossing, frameOrigin: newOrigin, ids: 0...2))
     let loads = try initialLoads + reconcile(1...3)
-    let crossingNew = try render(position: crossing, frameOrigin: newOrigin, ids: 1...3)
+    let crossingNew = try render(snapshot(position: crossing, frameOrigin: newOrigin, ids: 1...3))
     let rebased = difference(crossingOld, crossingNew)
     let originOnly = difference(crossingOld, crossingSameSet)
     let sectorOnly = difference(crossingSameSet, crossingNew)
@@ -132,12 +150,55 @@ func runWorldCrossingReference() throws {
     guard moved.changed > 100, moved.maxChannelDelta >= 16, loads == 4, window.residentCount == 3, window.payload(for: 0) == nil else {
         throw WorldCrossingError.missingSceneResponse
     }
+    let replacementBudget = table.estimatedLogicalBytes + updatedTable.estimatedLogicalBytes
+    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: table,
+                                                    budgetBytes: replacementBudget)
+    let replacementTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+    guard let gate = device.makeSharedEvent(), let oldCommand = session.makeCommandBuffer() else {
+        throw WorldCrossingError.invalidFixture
+    }
+    defer { gate.signaledValue = 1 }
+    oldCommand.encodeWaitForEvent(gate, value: 1)
+    try session.submit(crossingOldScene, to: targets, command: oldCommand)
+    try session.replace(with: updatedTable)
+    let bytesWhilePending = session.logicalBytesInUse()
+    guard bytesWhilePending == replacementBudget, let newCommand = session.makeCommandBuffer() else {
+        throw WorldCrossingError.meshReplacementMismatch
+    }
+    let crossingStreamed = try snapshot(position: crossing, frameOrigin: newOrigin, ids: 1...3,
+                                        streamedHandle: streamed)
+    try session.submit(crossingStreamed, to: replacementTargets, command: newCommand)
+    gate.signaledValue = 1
+    oldCommand.waitUntilCompleted()
+    newCommand.waitUntilCompleted()
+    let bytesAfterCompletion = session.logicalBytesInUse()
+    guard oldCommand.status == .completed, newCommand.status == .completed,
+          bytesAfterCompletion == updatedTable.estimatedLogicalBytes,
+          pixels(from: targets) == crossingOld else { throw WorldCrossingError.meshReplacementMismatch }
+    let replacementChanged = difference(crossingNew, pixels(from: replacementTargets)).changed
+    guard replacementChanged == 0 else { throw WorldCrossingError.meshReplacementMismatch }
+
+    let thirdOrigin = try origin(of: 3)
+    guard let thirdPose = thirdOrigin.offset(by: [2, 0, 0]), let thirdCommand = session.makeCommandBuffer() else {
+        throw WorldCrossingError.invalidFixture
+    }
+    let thirdBaseline = try render(snapshot(position: thirdPose, frameOrigin: thirdOrigin, ids: 1...3))
+    let thirdStreamed = try snapshot(position: thirdPose, frameOrigin: thirdOrigin, ids: 1...3,
+                                     streamedHandle: streamed)
+    try session.submit(thirdStreamed, to: replacementTargets, command: thirdCommand)
+    thirdCommand.waitUntilCompleted()
+    guard thirdCommand.status == .completed else { throw WorldCrossingError.meshReplacementMismatch }
+    let thirdChanged = difference(thirdBaseline, pixels(from: replacementTargets)).changed
+    guard thirdChanged > 100 else { throw WorldCrossingError.meshReplacementMismatch }
+
     let report = ["width": size, "height": size, "samePoseRebaseChangedPixels": rebased.changed,
                   "samePoseRebaseMaxChannelDelta": rebased.maxChannelDelta,
                   "originOnlyChangedPixels": originOnly.changed, "sectorSetOnlyChangedPixels": sectorOnly.changed,
                   "crossingMotionChangedPixels": moved.changed, "crossingMotionMaxChannelDelta": moved.maxChannelDelta, "residentSectors": window.residentCount,
                   "logicalResidentBytes": window.residentBytes, "sharedLogicalMeshBytes": table.estimatedLogicalBytes,
-                  "sectorLoads": loads]
+                  "sectorLoads": loads, "replacementAtCrossingChangedPixels": replacementChanged,
+                  "streamedSectorChangedPixels": thirdChanged, "meshReplacementBytesWhilePending": bytesWhilePending,
+                  "meshReplacementBytesAfterCompletion": bytesAfterCompletion]
     let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     print(String(decoding: json, as: UTF8.self))
 }

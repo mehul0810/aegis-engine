@@ -50,6 +50,14 @@ position. The passing player-relative fixture does not establish continuity
 of legacy procedural grain, world-space material patterns, shadow maps,
 temporal history, collision, or window presentation.
 
+A second path adds a distinct mesh for the newly resident sector while the
+old draw waits on a Metal event. The fixed-pose transition changed zero
+pixels, and a matched view inside the added sector changed 20,011 pixels
+against the shared-mesh control. The mesh table charge was 2,800 logical
+bytes during overlap and 1,680 after completion. The fixture synchronously
+rebuilds one offscreen renderer generation. Production streaming still
+needs individual uploads, scheduling, and physical memory measurements.
+
 ## Playable native reference
 
 `aegis-demo --sector-route` uses the native session reducer, a shared PBR tile,
