@@ -102,5 +102,13 @@ final class NativeAdaptiveExposureTests: XCTestCase {
         fresh.commit()
         fresh.waitUntilCompleted()
         XCTAssertEqual(try stops(width: 8), 0.2, accuracy: 0.0001)
+
+        meter.reset()
+        XCTAssertEqual(try stops(width: 8, elapsed: 0.02), 0)
+        let firstAfterReset = try XCTUnwrap(queue.makeCommandBuffer())
+        meter.sample(source: try dimTexture(width: 8), command: firstAfterReset)
+        firstAfterReset.commit()
+        firstAfterReset.waitUntilCompleted()
+        XCTAssertEqual(try stops(width: 8, elapsed: 0.02), 0.04, accuracy: 0.0001)
     }
 }

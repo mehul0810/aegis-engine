@@ -3,12 +3,12 @@ import Metal
 
 /// Validates the single-sample attachments supplied together by MetalKit. The drawable
 /// determines the projection for this command. Use the validated descriptor inside the same draw callback.
-struct NativeStreetFrameAttachments {
+package struct NativeStreetFrameAttachments {
     let pass: MTLRenderPassDescriptor
     let output: any MTLTexture
     let aspect: Float
 
-    init?(pass: MTLRenderPassDescriptor, drawableTexture: any MTLTexture, device: any MTLDevice) {
+    package init?(pass: MTLRenderPassDescriptor, drawableTexture: any MTLTexture, device: any MTLDevice) {
         guard let color = pass.colorAttachments[0], let depth = pass.depthAttachment,
               let depthTexture = depth.texture,
               color.texture === drawableTexture,

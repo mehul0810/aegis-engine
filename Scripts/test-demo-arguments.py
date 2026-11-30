@@ -71,6 +71,25 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(timing["medianMS"], timing["p95MS"])
             self.assertLessEqual(timing["p95MS"], timing["maximumMS"])
 
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    def test_exposure_transition_matches_steady_views_and_bounds_each_step(self):
+        result = subprocess.run([str(DEMO), "--exposure-transition-check"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["schemaVersion"], report["width"], report["height"]), (1, 128, 128))
+        self.assertEqual(report["timedPairs"], 440)
+        self.assertTrue(report["resetRestoresPixels"])
+        self.assertLessEqual(report["maximumBrightenStopsPerStep"], 2 / 30 + 0.001)
+        self.assertLessEqual(report["maximumDarkenStopsPerStep"], 4 / 30 + 0.001)
+        phases = report["checkpoints"]
+        self.assertEqual([phase["phase"] for phase in phases], ["dark", "outbound", "bright", "inbound", "return"])
+        dark, _, bright, _, returned = phases
+        fixed_gap = bright["fixedCenterSRGB"] - dark["fixedCenterSRGB"]
+        meter_gap = abs(bright["automaticCenterSRGB"] - dark["automaticCenterSRGB"])
+        self.assertGreater(fixed_gap, 50)
+        self.assertLess(meter_gap, fixed_gap * 0.5)
+        self.assertLessEqual(abs(returned["automaticCenterSRGB"] - dark["automaticCenterSRGB"]), 2)
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -108,7 +127,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--hardware-report", "--window-smoke"], ["--rig-pack-check"], ["--rig-pack-check", "--window-smoke"], ["--sector-route-check", "--window-smoke"],
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
-                 ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"],
+                 ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

@@ -105,7 +105,7 @@ SwiftPM is the primary build. For CMake-based tooling, `cmake -S . -B .build/cma
 
 See [architecture](ARCHITECTURE.md), [testing](TESTING.md), [performance](PERFORMANCE.md), [security](SECURITY.md), [roadmap](ROADMAP.md), and [contributing](CONTRIBUTING.md). A project license has not yet been selected.
 
-Open two trusted local mesh packs with `swift run -c release aegis-demo --mesh-gallery LEFT.mesh.json RIGHT.mesh.json`. The gallery uses an explicit camera and no sample gameplay; it expects metre-scale assets authored around the local origin. Add `--window-smoke` for the background presentation probe or `--hdr-resolve` for the reference HDR scene path. Choose `--pbr-neutral STOPS` for the opt-in PBR Neutral HDR-to-SDR path with manual exposure instead of `--hdr-resolve`. Choose `--auto-exposure` for the metered neutral resolve.
+Open two trusted local mesh packs with `swift run -c release aegis-demo --mesh-gallery LEFT.mesh.json RIGHT.mesh.json`. The gallery uses an explicit camera and no sample gameplay; it expects metre-scale assets authored around the local origin. Add `--window-smoke` for the background presentation probe or `--hdr-resolve` for the reference HDR scene path. Choose `--pbr-neutral STOPS` for the opt-in PBR Neutral HDR-to-SDR path with manual exposure instead of `--hdr-resolve`. Choose `--auto-exposure` for the metered neutral resolve. `--exposure-transition-check` compares it with fixed exposure through the same scripted Metal camera path.
 
 Add `--gallery-controls` to move the camera with WASD or the arrow keys, switch sides with E, and reset with R. A consumer can pass its own main-actor update to `NativeStreetScene` and inject the same bounded input with `NativeStreetSceneSession.advance` for headless tests.
 

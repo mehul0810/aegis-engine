@@ -27,6 +27,10 @@ do {
         exit(EXIT_SUCCESS)
     }
     let routeArguments = Array(CommandLine.arguments.dropFirst())
+    if routeArguments == ["--exposure-transition-check"] {
+        print(String(decoding: try runExposureRouteCheck(), as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--streamed-sector-route-check"] || routeArguments == ["--streamed-sector-route-report"] {
         let measure = routeArguments == ["--streamed-sector-route-report"]
         print(String(decoding: try await SectorRoute.verifyStreamed(measure: measure), as: UTF8.self))
@@ -284,7 +288,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

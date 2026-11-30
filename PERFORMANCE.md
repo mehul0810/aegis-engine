@@ -115,3 +115,23 @@ both to sRGB code 105. The black field held the last exposure. The median
 and p95 for the combined meter and resolve were 0.132 and 0.199 ms over
 54 serial commands. The data buffer is 1 KiB. This fixture measures neither
 isolated meter cost nor moving-scene behavior.
+
+`aegis-demo --exposure-transition-check` compares fixed and automatic
+neutral exposure on the same 128 × 128 HDR scenes through the native
+pass encoder. It alternates the order of 440 serial draw pairs through
+two camera traversals and three stationary holds. Timing includes scene
+render, tone map and, in the automatic path, the meter. It excludes the
+checkpoint readbacks. The exposure controller uses a scripted 1/30 s
+step independently of wall time. The report includes the average
+8 × 8 center sRGB code at each checkpoint and the greatest exposure
+step in each direction.
+
+In one M1 Max release run, the dark and bright steady views differed by
+172.17 sRGB code values with fixed exposure and 4.85 with metering. The
+first outbound endpoint remained bright at code 207.38 before settling
+to 102.15. The return endpoint initially read 7 and later settled to the
+original dark-view code of 107. The largest changes were 0.0667 stops
+brighter and 0.1333 stops darker per scripted step. Reset was byte-identical.
+GPU p50/p95 was 0.0785/2.537 ms for fixed and 0.1085/2.433 ms for metered.
+The transient brightness and wide timing tails are part of this synthetic
+result. Visible gameplay and production adaptation quality remain open.

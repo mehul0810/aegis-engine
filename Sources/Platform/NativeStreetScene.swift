@@ -166,7 +166,7 @@ public final class NativeStreetSceneSession {
     }
 }
 
-enum NativeStreetFrameInput {
+package enum NativeStreetFrameInput {
     case gameplay(SceneSnapshot)
     case explicit(BoxSceneSnapshot)
     case skinned(BoxSceneSnapshot, Skeleton.Pose)

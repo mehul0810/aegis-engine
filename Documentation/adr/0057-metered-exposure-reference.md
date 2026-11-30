@@ -37,3 +37,10 @@ exposure and the legacy HDR resolve remain independent options.
 The median is a uniform-grid reference. Representative moving scenes,
 spatial weighting, automatic and manual transitions during play, and
 sustained presentation require separate validation.
+
+`aegis-demo --exposure-transition-check` verifies the native pass on a
+matched camera traverse between synthetic dark and bright walls. It
+compares steady output, per-step exposure limits and reset pixels against
+the same camera path with fixed exposure. The first adjustment only
+counts time after a sample has been encoded. This avoids an oversized
+step when callers supply elapsed time on the initial frame.

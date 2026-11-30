@@ -27,7 +27,7 @@ final class NativeAdaptiveExposure {
             reset()
             dimensions = size
         }
-        if let elapsed, elapsed.isFinite, elapsed > 0 {
+        if acceptsPending, let elapsed, elapsed.isFinite, elapsed > 0 {
             elapsedSinceReading = min(0.1, elapsedSinceReading + elapsed)
         }
         if let reading = meter.takeReading() {
@@ -41,7 +41,10 @@ final class NativeAdaptiveExposure {
     }
 
     func sample(source: any MTLTexture, command: any MTLCommandBuffer) {
-        if meter.encode(source: source, command: command) { acceptsPending = true }
+        if meter.encode(source: source, command: command) {
+            elapsedSinceReading = 0
+            acceptsPending = true
+        }
     }
 
     func abandon(_ command: any MTLCommandBuffer) {

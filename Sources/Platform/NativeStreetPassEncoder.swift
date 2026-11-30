@@ -26,8 +26,8 @@ public enum NativeStreetColorPath: Equatable, Sendable {
 
 /// Owned by one driver and accessed on its executor. Only prepare a slot while its
 /// submission ticket is reserved. The ticket is released after Metal completes.
-final class NativeStreetPassEncoder {
-    enum Outcome: Equatable {
+package final class NativeStreetPassEncoder {
+    package enum Outcome: Equatable {
         case rejected, scene, workOnly
     }
     static let maximumBytesPerSlot = 64 * 1024 * 1024
@@ -36,8 +36,9 @@ final class NativeStreetPassEncoder {
     private let adaptiveExposure: NativeAdaptiveExposure?
     private let device: any MTLDevice
     private var radiance: [(any MTLTexture)?]
+    package private(set) var lastAppliedExposureStops: Float?
 
-    init(path: NativeStreetColorPath, device: any MTLDevice, queue: (any MTLCommandQueue)? = nil) throws {
+    package init(path: NativeStreetColorPath, device: any MTLDevice, queue: (any MTLCommandQueue)? = nil) throws {
         self.device = device
         let hdr = path.resolveStyle != nil
         schedule = try StreetFramePass.plan(hdr: hdr, readback: false).orderedPasses
@@ -51,7 +52,7 @@ final class NativeStreetPassEncoder {
         }
     }
 
-    func resetExposure() { adaptiveExposure?.reset() }
+    package func resetExposure() { adaptiveExposure?.reset() }
 
     func abandonExposureReading(_ command: any MTLCommandBuffer) { adaptiveExposure?.abandon(command) }
 
@@ -77,7 +78,7 @@ final class NativeStreetPassEncoder {
         return texture
     }
 
-    func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
+    package func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
         let scenePass: MTLRenderPassDescriptor
         let source: (any MTLTexture)?
@@ -114,6 +115,7 @@ final class NativeStreetPassEncoder {
                 let exposure = adaptiveExposure?.exposure(width: source.width, height: source.height, elapsed: elapsed)
                 guard resolve.encode(source: source, output: frame.output, command: command, exposureOverride: exposure)
                 else { return acquiredSkin ? .workOnly : .rejected }
+                lastAppliedExposureStops = exposure?.stops
                 adaptiveExposure?.sample(source: source, command: command)
             case .readback:
                 return acquiredSkin ? .workOnly : .rejected
