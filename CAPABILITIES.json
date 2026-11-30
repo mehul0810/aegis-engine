@@ -412,7 +412,7 @@
       "area": "assets",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Static mesh packs carry bounded mesh-local material handles and selected mapped material data.",
+      "summary": "Static mesh packs carry bounded mesh-local material handles and selected mapped material data. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge.",
       "limitations": "Registered mesh textures can share identical renderer-local uploads. A physical Metal test verifies in-flight draws across replacement of a whole renderer with a table that reuses a handle. There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
       "evidence": [
         "Sources/Render/SceneMeshTextureUploads.swift",

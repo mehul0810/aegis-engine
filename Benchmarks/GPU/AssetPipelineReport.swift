@@ -8,7 +8,7 @@ import Metal
 import simd
 
 private enum AssetPipelineError: Error, CustomStringConvertible {
-    case invalidExtension, changedAsset, invalidPreview, missingTiming
+    case invalidExtension, changedAsset, invalidPreview, missingTiming, meshBudget(Int)
 
     var description: String {
         switch self {
@@ -16,6 +16,7 @@ private enum AssetPipelineError: Error, CustomStringConvertible {
         case .changedAsset: "Equivalent compilation or static pack decoding produced a different asset."
         case .invalidPreview: "The asset could not be submitted or did not change the preview pixels."
         case .missingTiming: "The asset report did not receive valid timing samples."
+        case let .meshBudget(bytes): "The registered mesh exceeds the requested logical budget of \(bytes) bytes."
         }
     }
 }
@@ -64,6 +65,7 @@ private struct AssetReport: Encodable {
     let jsonBytes: Int
     let binaryBytes: Int
     let logicalMeshBytes: Int
+    let logicalMeshBudgetBytes: Int
     let shareIdenticalTextures: Bool
     let textureRequests: Int
     let textureUploads: Int
@@ -94,13 +96,19 @@ private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
     return (result, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
 }
 
-func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
+func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool, logicalByteBudget: Int) throws {
     let fileExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
     guard fileExtension == "gltf" || fileExtension == "glb" else { throw AssetPipelineError.invalidExtension }
     let input = try StaticGLTFCompileCommand.readBounded(path: path)
     let compile = fileExtension == "glb" ? GLTFStaticMeshCompiler.compileGLB : GLTFStaticMeshCompiler.compile
     let json = try compile(input)
     let mesh = try StaticMeshPack.decode(json)
+    let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)],
+                                             shareIdenticalTextures: shareIdenticalTextures,
+                                             measureUploadTiming: true, logicalByteBudget: logicalByteBudget) else {
+        throw AssetPipelineError.meshBudget(logicalByteBudget)
+    }
     let binary = try StaticMeshPack.encodeBinary(mesh)
     guard try StaticMeshPack.decode(binary) == mesh else { throw AssetPipelineError.changedAsset }
 
@@ -124,7 +132,7 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
         try measureAssetRendering(device: device, sourceFormat: fileExtension, inputBytes: input.count,
                                   jsonBytes: json.count, binaryBytes: binary.count, mesh: mesh,
                                   compileTimes: compileTimes, jsonTimes: jsonTimes, binaryTimes: binaryTimes,
-                                  shareIdenticalTextures: shareIdenticalTextures)
+                                  table: table, handle: handle)
     }
     report.memory.afterRelease = AssetMemorySample(device: device)
     let encoder = JSONEncoder()
@@ -134,11 +142,9 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
 
 private func measureAssetRendering(
     device: MTLDevice, sourceFormat: String, inputBytes: Int, jsonBytes: Int, binaryBytes: Int, mesh: SceneMesh,
-    compileTimes: [Double], jsonTimes: [Double], binaryTimes: [Double], shareIdenticalTextures: Bool
+    compileTimes: [Double], jsonTimes: [Double], binaryTimes: [Double],
+    table: SceneMeshResourceTable, handle: SceneMeshResourceTable.Handle
 ) throws -> AssetReport {
-    let handle = SceneMeshResourceTable.Handle(rawValue: 1)
-    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)],
-                                                 shareIdenticalTextures: shareIdenticalTextures, measureUploadTiming: true) else { throw RenderError.resources }
     let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                               playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
     let beforeRenderers = AssetMemorySample(device: device)
@@ -207,7 +213,8 @@ private func measureAssetRendering(
 
     return try AssetReport(
         sourceFormat: sourceFormat, inputBytes: inputBytes, jsonBytes: jsonBytes, binaryBytes: binaryBytes,
-        logicalMeshBytes: table.estimatedLogicalBytes, shareIdenticalTextures: shareIdenticalTextures,
+        logicalMeshBytes: table.estimatedLogicalBytes, logicalMeshBudgetBytes: table.logicalByteBudget,
+        shareIdenticalTextures: table.shareIdenticalTextures,
         textureRequests: renderer.meshTextureUploads.requests, textureUploads: renderer.meshTextureUploads.uploads,
         logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),

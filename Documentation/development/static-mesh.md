@@ -122,7 +122,9 @@ A registered `SceneMeshResourceTable` can opt in with
 `shareIdenticalTextures: true`. The renderer shares immutable textures
 when size, pixel format, mip policy, and authored bytes match. Static
 lab decoration and frontage uploads keep their existing behavior.
-The table's conservative registration budget charges each map even
+A caller can supply `logicalByteBudget` before creating a renderer. The default
+is 8 MiB. Use the remaining budget after subtracting any older tables whose
+assets are still in use. The table's conservative registration budget charges each map even
 when an upload is shared.
 
 `StreetRenderer.meshTextureUploads` reports requested and created textures
@@ -170,6 +172,13 @@ The pinned sample changed 4,486 and 4,243 pixels in the two views, and reset
 restored identical pixels. The fixture is synthetic and the checks are
 offscreen. A visible production asset and its resource cost remain open.
 
+
+To check the same registration budget from the command line, run
+`aegis-benchmark --asset-pipeline-report INPUT --mesh-budget-bytes BYTES`.
+The report has separate fields for the table charge and configured budget.
+An oversize table fails before Metal device setup. This budget counts logical
+mesh resources. The benchmark's separate device and process counters include
+driver overhead.
 
 ## Mesh handles and command lifetime
 

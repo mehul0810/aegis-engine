@@ -28,7 +28,29 @@ final class SceneMeshResourceTableTests: XCTestCase {
         }
         let large = try XCTUnwrap(SceneMesh(vertices: vertices, indices: Array(repeating: [UInt16(0), 1, 2], count: 16)
                                             .flatMap { $0 }, materials: materials, submeshes: submeshes))
-        XCTAssertNil(SceneMeshResourceTable([.init(handle: .init(rawValue: 1), mesh: large)]))
+        let largeEntry = SceneMeshResourceTable.Entry(handle: .init(rawValue: 1), mesh: large)
+        XCTAssertNil(SceneMeshResourceTable([largeEntry]))
+        let configured = try XCTUnwrap(SceneMeshResourceTable([largeEntry],
+                                                               logicalByteBudget: 9 * 1024 * 1024))
+        XCTAssertGreaterThan(configured.estimatedLogicalBytes, SceneMeshResourceTable.maximumLogicalBytes)
+    }
+
+    func testTableFitsWithinBytesLeftAfterChargingAnOlderTable() throws {
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let oldEntry = SceneMeshResourceTable.Entry(handle: .init(rawValue: 1), mesh: mesh)
+        let newEntry = SceneMeshResourceTable.Entry(handle: .init(rawValue: 2), mesh: mesh)
+        let previous = try XCTUnwrap(SceneMeshResourceTable([oldEntry]))
+        let charge = previous.estimatedLogicalBytes
+        XCTAssertEqual(previous.logicalByteBudget, SceneMeshResourceTable.maximumLogicalBytes)
+        let totalBudget = charge * 2
+        let remaining = totalBudget - charge
+        let accepted = try XCTUnwrap(SceneMeshResourceTable([newEntry], logicalByteBudget: remaining))
+        XCTAssertEqual(accepted.estimatedLogicalBytes, remaining)
+        XCTAssertEqual(accepted.logicalByteBudget, remaining)
+        XCTAssertNil(SceneMeshResourceTable([newEntry], logicalByteBudget: remaining - 1))
+        XCTAssertNil(SceneMeshResourceTable([oldEntry, newEntry], logicalByteBudget: remaining))
+        XCTAssertNil(SceneMeshResourceTable([], logicalByteBudget: -1))
+        XCTAssertNotNil(SceneMeshResourceTable([], logicalByteBudget: 0))
     }
 
     func testReplacedRendererDoesNotChangeAnInFlightMeshOnMetal() throws {

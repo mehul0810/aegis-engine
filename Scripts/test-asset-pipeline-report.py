@@ -97,6 +97,20 @@ def check(executable, directory):
         raise SystemExit(f"Missing storefront render or mapped material evidence: {report}")
     reports.append(report)
 
+    charge = report["logicalMeshBytes"]
+    if report["logicalMeshBudgetBytes"] != 8 * 1024 * 1024:
+        raise SystemExit(f"The default registration budget changed: {report}")
+    command = [executable, "--asset-pipeline-report", source, "--share-identical-textures", "--mesh-budget-bytes"]
+    exact_fit = subprocess.run([*command, str(charge)], capture_output=True, text=True, check=True, timeout=20)
+    fitted = json.loads(exact_fit.stdout)
+    if (fitted["logicalMeshBudgetBytes"] != charge or not fitted["shareIdenticalTextures"]
+            or fitted["visibleChangedPixels"] != report["visibleChangedPixels"]):
+        raise SystemExit(f"Exact budget changed the storefront result: {fitted}")
+    for invalid, diagnostic in ((str(charge - 1), "exceeds the requested logical budget"), ("-1", "Usage:")):
+        rejected = subprocess.run([*command, invalid], capture_output=True, text=True, timeout=20)
+        if rejected.returncode != 1 or not rejected.stdout.startswith("AEGIS benchmark failed:") or diagnostic not in rejected.stdout:
+            raise SystemExit(f"Unexpected registered mesh budget rejection: {rejected}")
+
     for report in reports:
         print(json.dumps(report, sort_keys=True))
 

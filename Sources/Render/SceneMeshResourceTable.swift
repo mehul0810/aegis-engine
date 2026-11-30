@@ -19,17 +19,21 @@ public struct SceneMeshResourceTable: Sendable {
     }
 
     public static let maximumEntries = 8
+    /// Default logical budget for the bounded registration table.
     public static let maximumLogicalBytes = 8 * 1024 * 1024
     public let entries: [Entry]
     public let estimatedLogicalBytes: Int
+    public let logicalByteBudget: Int
     public let shareIdenticalTextures: Bool
     public let measureUploadTiming: Bool
 
     /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
     /// Driver alignment, pipeline state and the legacy decoration are outside this table's budget.
     /// Sharing is renderer-local. The conservative registration charge remains the same.
-    public init?(_ entries: [Entry], shareIdenticalTextures: Bool = false, measureUploadTiming: Bool = false) {
-        guard entries.count <= Self.maximumEntries else { return nil }
+    /// Callers replacing tables can pass the bytes left after charging assets still in use.
+    public init?(_ entries: [Entry], shareIdenticalTextures: Bool = false, measureUploadTiming: Bool = false,
+                 logicalByteBudget: Int = SceneMeshResourceTable.maximumLogicalBytes) {
+        guard entries.count <= Self.maximumEntries, logicalByteBudget >= 0 else { return nil }
         var seen = Set<Handle>()
         var total = 0
         for entry in entries {
@@ -44,11 +48,12 @@ public struct SceneMeshResourceTable: Sendable {
                 let textureBytes = baseColorBytes + metallicRoughnessBytes + normalBytes
                 total += 12 + 2 * textureBytes
             }
-            guard total <= Self.maximumLogicalBytes else { return nil }
+            guard total <= logicalByteBudget else { return nil }
         }
         self.entries = entries
         self.shareIdenticalTextures = shareIdenticalTextures
         self.measureUploadTiming = measureUploadTiming
         estimatedLogicalBytes = total
+        self.logicalByteBudget = logicalByteBudget
     }
 }
