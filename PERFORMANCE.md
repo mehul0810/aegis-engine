@@ -31,6 +31,25 @@ On 2026-11-30, the release run passed image and submission-count checks on an Ap
 
 This single serial run bounds the present CPU scan, sort, and upload path at the standard input limit on one Apple GPU. The fixture has two simple meshes, one visible mesh group per view, flat materials, and no display presentation. It does not establish frame cadence, authored-scene performance, sustained thermals, 4K performance, or production readiness. See the renderer capability entry in [`CAPABILITIES.json`](CAPABILITIES.json).
 
+### Generic scene LOD comparison
+
+Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-lod-report` on a Metal device to compare full-detail submission with opt-in CPU LOD selection. It uses the same 1280×720 two-view snapshots at 256, 1,024, and 4,096 instances; each instance uses a planar mesh tessellated to 512 triangles in full detail and a two-triangle coarse level. The selected error budget is 0.01 pixels. Each tier checks byte-identical full-detail and LOD readbacks, red/green layer isolation, submitted instance counts, and draw calls before timing. Five warmup pairs and 30 measured pairs alternate path order; the report prints CPU encode, GPU, and serial wall p50/p95 (and GPU p99).
+
+The hosted Metal workflow runs this report to catch image or submission regressions. Its timings are runner-specific and are not a reference Apple Silicon result. The fixture does not measure authored geometry, transition stability, display cadence, thermals, or production performance.
+
+Two release runs on 2026-11-30 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. Values below are from the final run. CPU selection overhead increased at every tier; at 4,096 instances median GPU time and serial wall time were lower:
+
+| Instances | Path | CPU encode p50 / p95 (ms) | GPU p50 / p95 / p99 (ms) | Serial wall p50 / p95 (ms) |
+| ---: | :--- | ---: | ---: | ---: |
+| 256 | full | 0.0280 / 0.0405 | 0.1630 / 0.1707 / 0.2084 | 0.4197 / 0.4745 |
+| 256 | LOD | 0.0325 / 0.0379 | 0.1049 / 0.1225 / 0.7282 | 0.3649 / 0.4380 |
+| 1,024 | full | 0.0572 / 0.0681 | 0.4394 / 0.7829 / 0.9553 | 0.7397 / 1.0586 |
+| 1,024 | LOD | 0.0766 / 0.0879 | 0.0992 / 0.1050 / 0.1056 | 0.4242 / 0.4835 |
+| 4,096 | full | 0.1551 / 0.1975 | 0.9672 / 1.2044 / 1.2060 | 1.4899 / 1.7181 |
+| 4,096 | LOD | 0.2378 / 0.3533 | 0.1204 / 0.1312 / 0.1728 | 0.6021 / 0.9440 |
+
+These results show the expected tradeoff in this fixture: CPU planning costs more while the coarse level submits 256 times fewer triangles. Across both runs, the 4,096-instance full/LOD GPU p50 stayed close at 0.929/0.122 and 0.967/0.120 ms; GPU p95 ranged from 1.204–1.686 ms for full detail and 0.131–0.328 ms for LOD. This is synthetic evidence, not a stable performance claim for game geometry; production meshes, materials, transitions, and presentation remain unmeasured. Native visual review of the sample remains open because the desktop is locked. Reassess speed on a representative consuming-game scene and target configuration before relying on LOD for a frame budget.
+
 An ordered-input fast-path prototype was tested against this workload and removed after three release runs raised full-tier CPU encode p95 to 4.0042–4.0954 ms. Three follow-up runs with the existing sort measured 2.3644–2.5445 ms p95 at 65,536 inputs, confirming the prototype was a regression on this target. One follow-up also showed GPU p95 tails above 1.4 ms, reinforcing that this short serial fixture has run-to-run timing variability.
 
 Five historical fallback-lighting release invocations on an Apple M1 Max with macOS 27.0.1 on 2026-11-30 passed image and submission-count checks. Each view submitted 32, 128, or 512 instances in one draw call. The table gives the range across the latest three runs after adding strict cross-layer image checks. Two earlier invocations used the same timed workload before that check and reporting cleanup; they showed GPU p95 of 2.38–3.32 ms and serial wall p95 of 2.67–3.62 ms. The latest three had lower p95 values but GPU p99 reached 0.93 ms. This run-to-run spread is unexplained and should be treated as a measurement limitation.

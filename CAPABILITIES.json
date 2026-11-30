@@ -455,7 +455,7 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions and opt-in CPU screen-space selection among game-authored mesh LODs.",
-      "limitations": "The paths have different scene and ownership contracts. Generic LOD is a flat per-mesh group policy; level generation, transitions, GPU visibility/LOD, residency, unload/streaming, dynamic lighting and shadows remain open. Visible GPU acceptance is pending on a Metal-capable host.",
+      "limitations": "The paths have different scene and ownership contracts. Generic LOD is a flat per-mesh group policy; level generation, transitions, GPU visibility/LOD, residency, unload/streaming, dynamic lighting and shadows remain open. Hosted Metal CI covers offscreen selected-level readback; native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Sources/Render/SceneMeshResourceTable.swift",

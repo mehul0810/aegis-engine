@@ -29,7 +29,7 @@ This key is unshadowed. Ambient response remains the existing placeholder, and t
 
 ## Validation
 
-`RenderSceneSnapshotTests` checks direction normalization, invalid values, view scoping, and snapshot byte accounting. `SceneSnapshotRendererTests` checks uniform packing and has a Metal readback that compares distinct red and blue per-view keys; it was skipped here because `MTLCreateSystemDefaultDevice()` returned no Metal device. `SnapshotLabScene` now supplies a warm key through the native generic-renderer sample, but the window could not be visually inspected in this session. The benchmark fixture now uses red and green per-view keys at 64, 256, and 1,024 instances, but its local invocation also stopped before rendering because no Metal device was available. Offline MSL compilation was unavailable because this host has no Metal Toolchain.
+`RenderSceneSnapshotTests` checks direction normalization, invalid values, view scoping, and snapshot byte accounting. In the initial validation session, the renderer Metal readback and benchmark were skipped because no Metal device/toolchain was available, and the locked desktop prevented visual inspection. A later 2026-11-30 follow-up passed the focused 22-test `SceneSnapshotRendererTests` suite and ran the generic snapshot LOD comparison on an Apple M1 Max; the performance results are recorded in [PERFORMANCE.md](../../PERFORMANCE.md) and remain synthetic. The native sample still needs visual and interactive resize review because the desktop is locked.
 
 ## Follow-up
 

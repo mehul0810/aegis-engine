@@ -23,13 +23,13 @@ Selection stays in the CPU submission planner. The existing immutable mesh table
 ## Consequences
 
 - A game can author a small bounded level set and opt into a camera-relative quality budget using the generic renderer.
-- Lower-detail meshes may reduce submitted geometry, but CPU selection, sorting, material binds, and draw calls can offset gains. No speedup is claimed without a same-workload benchmark on Metal hardware.
+- Lower-detail meshes may reduce submitted geometry, but CPU selection, sorting, material binds, and draw calls can offset gains. No speedup is claimed without a same-workload benchmark on target Apple Silicon hardware.
 - Level transitions may visibly pop. Games remain responsible for authoring compatible geometry and choosing a stable error policy.
-- Current validation is CPU planner coverage. The Metal image readback test is present but was skipped on a host without a Metal device; native visual review and target-hardware performance remain open.
+- Current validation combines CPU planner coverage, hosted Metal image readback, and a synthetic paired offscreen benchmark. Native visual review and representative game-scene performance remain open.
 
 ## Validation
 
-`swift test --disable-sandbox --filter SceneSnapshotRendererTests` covers type validation, the full-detail default, invalid pixel budgets, distance, viewport-height and FOV changes, nonuniform instance scale, and a Metal readback for level selection when a device is available. This test does not verify generated LOD quality, frame-time improvement, native presentation, or production content.
+`swift test --disable-sandbox --filter SceneSnapshotRendererTests` covers type validation, the full-detail default, invalid pixel budgets, distance, viewport-height and FOV changes, nonuniform instance scale, and a Metal readback for level selection when a device is available. The hosted macOS verification run for `7aeb7ca29887535f72dccb07ed13f4920304e0a6` passed this readback test ([run 46473824549](https://github.com/mehul0810/aegis-engine/actions/runs/46473824549)). The `--scene-snapshot-lod-report` benchmark compares a bounded planar fixture at matched resolution and tiers, validates byte-identical full-detail/LOD images, and alternates measured path order. Runner timing is not treated as target-device evidence. These checks do not verify generated LOD quality, native presentation, or production content.
 
 ## Reconsider when
 
