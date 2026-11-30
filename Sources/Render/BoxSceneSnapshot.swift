@@ -22,14 +22,18 @@ public struct BoxSceneSnapshot: Equatable, Sendable {
     }
 
     public struct MeshPlacement: Equatable, Sendable {
+        /// Nil selects the renderer's legacy decoration.
+        public let resource: SceneMeshResourceTable.Handle?
         public let translation: SIMD3<Float>
         public let uniformScale: Float
         public let headingRadians: Float
 
         /// Uniform positive scale preserves the uploaded normal and tangent frame.
-        public init?(translation: SIMD3<Float>, uniformScale: Float = 1, headingRadians: Float = 0) {
+        public init?(translation: SIMD3<Float>, uniformScale: Float = 1, headingRadians: Float = 0,
+                     resource: SceneMeshResourceTable.Handle? = nil) {
             guard translation.indices.allSatisfy({ (-2048...2048).contains(translation[$0]) }),
                   (0.001...64).contains(uniformScale), headingRadians.isFinite else { return nil }
+            self.resource = resource
             self.translation = translation
             self.uniformScale = uniformScale
             self.headingRadians = headingRadians

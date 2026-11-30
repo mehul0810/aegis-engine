@@ -112,6 +112,8 @@ public final class StreetRenderer {
         var firstTint: SIMD3<Float> { materials[draws[0].material]!.tint }
     }
     private let decoration: Decoration?
+    private let meshResources: [SceneMeshResourceTable.Handle: Decoration]
+    private let meshResourceOrder: [SceneMeshResourceTable.Handle]
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
     private let environment: EnvironmentUniform?
@@ -150,7 +152,8 @@ public final class StreetRenderer {
                 diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
                 staticFrustumCulling: Bool = false,
                 enableMotionDiagnostics: Bool = false,
-                normalDistributionFiltering: Bool = false) throws {
+                normalDistributionFiltering: Bool = false,
+                meshTable: SceneMeshResourceTable? = nil) throws {
         let normalDistribution: NormalDistributionMap?
         if normalDistributionFiltering {
             guard directionalShadow == nil, environment == nil, meshData?.materials.count == 1,
@@ -166,7 +169,8 @@ public final class StreetRenderer {
         }
         if diffuseProbe != nil {
             guard environment == nil, !normalDistributionFiltering,
-                  instancedMaterials?.palette != nil || meshData?.hasMetallicRoughness == true || frontageMaterial != nil else {
+                  instancedMaterials?.palette != nil || meshData?.hasMetallicRoughness == true || frontageMaterial != nil
+                    || meshTable?.entries.contains(where: { $0.mesh.hasMetallicRoughness }) == true else {
                 throw RenderError.badCommand("Diffuse image probes require a PBR mesh, selected frontage, or instanced palette and cannot be combined with analytic environment or normal-distribution filtering")
             }
         }
@@ -285,7 +289,7 @@ public final class StreetRenderer {
         } else {
             frontage = nil
         }
-        if let meshData {
+        func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?) throws -> Decoration {
             let authored = meshData.vertices.map {
                 Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
                        texcoord: [$0.uv.x, $0.uv.y, 0, 0])
@@ -382,12 +386,15 @@ public final class StreetRenderer {
                     normalDirections: material.normalMap == nil ? nil : normalDistribution?.directions)
             }
             let draws = meshData.submeshes.map { DecorationDraw(indexRange: $0.indexRange, material: $0.material) }
-            decoration = Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
-                                    tangents: tangentBuffer,
-                                    materials: resources, draws: draws)
-        } else {
-            decoration = nil
+            return Decoration(vertices: vertices, indices: indices, indexCount: meshData.indices.count,
+                              tangents: tangentBuffer, materials: resources, draws: draws)
         }
+        decoration = try meshData.map { try uploadMesh($0, distribution: normalDistribution) }
+        let entries = meshTable?.entries ?? []
+        meshResourceOrder = entries.map(\.handle)
+        meshResources = try Dictionary(uniqueKeysWithValues: entries.map {
+            ($0.handle, try uploadMesh($0.mesh, distribution: nil))
+        })
         instanceCount = props.count
     }
 
@@ -544,7 +551,10 @@ public final class StreetRenderer {
             moving = Self.actors(scene)
             meshPlacements = nil
         case let .boxes(snapshot):
-            guard decoration != nil || (snapshot.meshPlacements?.isEmpty ?? true) else { return false }
+            guard snapshot.meshPlacements?.allSatisfy({ placement in
+                if let handle = placement.resource { return meshResources[handle] != nil }
+                return decoration != nil
+            }) ?? true else { return false }
             eye = snapshot.eye
             target = snapshot.target
             cameraStatus = .legacy
@@ -552,15 +562,30 @@ public final class StreetRenderer {
             moving = snapshot.boxes.map { Instance($0.center, $0.size, $0.linearColor, heading: $0.headingRadians) }
             meshPlacements = snapshot.meshPlacements
         }
-        let meshCount = meshPlacements?.count ?? 1
-        var meshInstances = meshPlacements?.map {
-            Instance($0.translation, SIMD3(repeating: $0.uniformScale), .zero, heading: $0.headingRadians)
-        } ?? []
-        func bindMeshInstances(_ encoder: any MTLRenderCommandEncoder, tint: SIMD3<Float>) {
-            if !meshInstances.isEmpty {
+        var batches: [SceneMeshResourceTable.Handle?: [Instance]] = [:]
+        if let meshPlacements {
+            for placement in meshPlacements {
+                batches[placement.resource, default: []].append(
+                    Instance(placement.translation, SIMD3(repeating: placement.uniformScale), .zero,
+                             heading: placement.headingRadians))
+            }
+        }
+        func forEachMesh(_ draw: (Decoration, [Instance]?) -> Void) {
+            if meshPlacements == nil {
+                if let decoration { draw(decoration, nil) }
+                return
+            }
+            if let decoration, let instances = batches[nil] { draw(decoration, instances) }
+            for handle in meshResourceOrder {
+                if let instances = batches[handle], let asset = meshResources[handle] { draw(asset, instances) }
+            }
+        }
+        func bindMeshInstances(_ encoder: any MTLRenderCommandEncoder, tint: SIMD3<Float>,
+                               instances: inout [Instance]?) {
+            if let indices = instances?.indices {
                 let color = SIMD4(tint, Float(InstancedSurface.legacy.rawValue))
-                for index in meshInstances.indices { meshInstances[index].color = color }
-                meshInstances.withUnsafeBytes {
+                for index in indices { instances?[index].color = color }
+                instances?.withUnsafeBytes {
                     if let bytes = $0.baseAddress { encoder.setVertexBytes(bytes, length: $0.count, index: 1) }
                 }
             } else {
@@ -605,9 +630,11 @@ public final class StreetRenderer {
                 }
                 depthView.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
             }
-            if let decoration, meshCount > 0 {
+            forEachMesh { decoration, instances in
+                var instances = instances
+                let meshCount = instances?.count ?? 1
                 depthView.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
-                bindMeshInstances(depthView, tint: decoration.firstTint)
+                bindMeshInstances(depthView, tint: decoration.firstTint, instances: &instances)
                 depthView.drawIndexedPrimitives(type: .triangle, indexCount: decoration.indexCount, indexType: .uint16,
                                                 indexBuffer: decoration.indices, indexBufferOffset: 0, instanceCount: meshCount)
             }
@@ -696,7 +723,9 @@ public final class StreetRenderer {
             }
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
-        if let decoration, meshCount > 0 {
+        forEachMesh { decoration, instances in
+            var instances = instances
+            let meshCount = instances?.count ?? 1
             view.setVertexBuffer(decoration.vertices, offset: 0, index: 0)
             if let tangents = decoration.tangents { view.setVertexBuffer(tangents, offset: 0, index: 3) }
             for draw in decoration.draws {
@@ -720,7 +749,7 @@ public final class StreetRenderer {
                         view.setFragmentBytes(&scalarFactors, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
                     }
                 }
-                bindMeshInstances(view, tint: material.tint)
+                bindMeshInstances(view, tint: material.tint, instances: &instances)
                 view.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexRange.count, indexType: .uint16,
                                            indexBuffer: decoration.indices,
                                            indexBufferOffset: draw.indexRange.lowerBound * MemoryLayout<UInt16>.stride,

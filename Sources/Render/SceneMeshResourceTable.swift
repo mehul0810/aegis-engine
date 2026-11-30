@@ -1,0 +1,47 @@
+import AegisCore
+
+/// Immutable mesh registration for an explicit street scene. Handles are scoped to
+/// this input table, and each renderer uploads its own copy at initialization.
+public struct SceneMeshResourceTable: Sendable {
+    public struct Handle: RawRepresentable, Hashable, Sendable {
+        public let rawValue: UInt16
+        public init(rawValue: UInt16) { self.rawValue = rawValue }
+    }
+
+    public struct Entry: Sendable {
+        public let handle: Handle
+        public let mesh: SceneMesh
+
+        public init(handle: Handle, mesh: SceneMesh) {
+            self.handle = handle
+            self.mesh = mesh
+        }
+    }
+
+    public static let maximumEntries = 8
+    public static let maximumLogicalBytes = 8 * 1024 * 1024
+    public let entries: [Entry]
+    public let estimatedLogicalBytes: Int
+
+    /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
+    /// Driver alignment, pipeline state and the legacy decoration are outside this table's budget.
+    public init?(_ entries: [Entry]) {
+        guard entries.count <= Self.maximumEntries else { return nil }
+        var seen = Set<Handle>()
+        var total = 0
+        for entry in entries {
+            guard seen.insert(entry.handle).inserted else { return nil }
+            let mesh = entry.mesh
+            // Inputs already obey SceneMesh count and RGBA8 dimension limits.
+            total += mesh.vertices.count * 64 + mesh.indices.count * 2
+            for material in mesh.materials {
+                total += 12 + 2 * ((material.baseColor?.rgba.count ?? 0)
+                    + (material.metallicRoughnessMap?.rgba.count ?? 0)
+                    + (material.normalMap?.rgba.count ?? 0))
+            }
+            guard total <= Self.maximumLogicalBytes else { return nil }
+        }
+        self.entries = entries
+        estimatedLogicalBytes = total
+    }
+}
