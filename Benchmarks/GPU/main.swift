@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --compile-static-gltf INPUT.gltf OUTPUT.json | --compile-static-glb INPUT.glb OUTPUT.json | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --offscreen-overlap-check | --compile-static-gltf INPUT.gltf OUTPUT.json | --compile-static-glb INPUT.glb OUTPUT.json | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -19,6 +19,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
 
 func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
+    if args == ["--offscreen-overlap-check"] { try runOffscreenOverlapReference(); return }
     if args.first == "--compile-static-gltf" || args.first == "--compile-static-glb" {
         guard args.count == 3, !args[1].isEmpty, !args[2].isEmpty,
               !args[1].hasPrefix("--"), !args[2].hasPrefix("--"),
@@ -157,31 +158,8 @@ func run() throws {
     guard let plan = OffscreenFramePlan(width: w, height: h, maximumBufferBytes: profile.maximumBufferBytes,
                                        budgetBytes: labBudget, hdr: hdr)
     else { throw BenchmarkError.budgetExceeded }
-    let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
-    colorDesc.usage = .renderTarget
-    colorDesc.storageMode = .private
-    let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
-                                                            width: w, height: h, mipmapped: false)
-    depthDesc.usage = .renderTarget
-    depthDesc.storageMode = .private
     let stride = plan.readbackStride
-    guard let color = factory.makeTexture(descriptor: colorDesc),
-          let depth = factory.makeTexture(descriptor: depthDesc),
-          let readback = factory.makeBuffer(length: plan.readbackBytes, options: .storageModeShared)
-    else { throw RenderError.resources }
-    let radiance: (any MTLTexture)?
-    if hdr {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
-                                                                  width: w, height: h, mipmapped: false)
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = factory.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
-        radiance = texture
-    } else {
-        radiance = nil
-    }
-    let targets = try StreetOffscreenBindings(plan: plan, device: factory, output: color, depth: depth,
-                                               radiance: radiance, readback: readback)
+    let targets = try StreetOffscreenBindings.allocate(plan: plan, device: factory)
     let pass = targets.makeScenePass()
 
     if let radiance = targets.radiance, let toneMap {

@@ -37,3 +37,7 @@ REN-008 now has an opt-in metallic–roughness reference for one static decorati
 ## Serial offscreen pass plan
 
 The benchmark validates bounded scene, tone map and readback dependencies before encoding. The package-internal plan reports the first and last logical use of each resource in the command buffer. The benchmark binds dedicated Metal textures and a readback buffer with validated format, dimensions, access, storage and device identity. It retains those bindings through command completion. See [ADR 0034](../adr/0034-bounded-offscreen-pass-plan.md) for the boundary and tests.
+
+Run `aegis-benchmark --offscreen-overlap-check` for the two-slot SDR and HDR ownership regression. It
+gates the first GPU command so the test can check admission and readback while work is in flight, then
+compares a reused slot against its original capture. See [ADR 0036](../adr/0036-offscreen-frame-ownership.md).

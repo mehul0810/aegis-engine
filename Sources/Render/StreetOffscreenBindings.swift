@@ -45,6 +45,24 @@ package struct StreetOffscreenBindings {
         self.readback = readback
     }
 
+    package static func allocate(plan: OffscreenFramePlan, device: any MTLDevice) throws -> Self {
+        func makeTexture(_ format: MTLPixelFormat, usage: MTLTextureUsage) throws -> any MTLTexture {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: plan.width,
+                                                                       height: plan.height, mipmapped: false)
+            descriptor.usage = usage
+            descriptor.storageMode = .private
+            guard let texture = device.makeTexture(descriptor: descriptor) else { throw RenderError.resources }
+            return texture
+        }
+        let output = try makeTexture(ToneMapPass.outputFormat, usage: .renderTarget)
+        let depth = try makeTexture(StreetRenderer.depthFormat, usage: .renderTarget)
+        let radiance = plan.hdr ? try makeTexture(ToneMapPass.sceneFormat, usage: [.renderTarget, .shaderRead]) : nil
+        guard let readback = device.makeBuffer(length: plan.readbackBytes, options: .storageModeShared) else {
+            throw RenderError.resources
+        }
+        return try Self(plan: plan, device: device, output: output, depth: depth, radiance: radiance, readback: readback)
+    }
+
     package func makeScenePass() -> MTLRenderPassDescriptor {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = radiance ?? output
