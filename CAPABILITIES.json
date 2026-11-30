@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "project": "AEGIS Engine",
   "worldExtent": {
     "policy": "game_defined",
@@ -17,7 +17,10 @@
           "maximumFootprintMeters": 256,
           "maximumAbsoluteCoordinateMeters": 1024
         },
-        "evidence": ["Sources/Assets/StreetPack.swift", "Tests/Security/ScenePackTests.swift"]
+        "evidence": [
+          "Sources/Assets/StreetPack.swift",
+          "Tests/Security/ScenePackTests.swift"
+        ]
       }
     ]
   },
@@ -25,106 +28,720 @@
     {
       "id": "repository.ai_tool_workflow",
       "area": "tooling",
-      "status": "implemented_limited",
       "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout.",
       "limitations": "No agent gateway, model service, game generator, or automated cross-tool compatibility matrix is provided.",
-      "evidence": ["AGENTS.md", "GEMINI.md", ".github/copilot-instructions.md", "Documentation/architecture/ai-compatible-development.md"]
+      "evidence": [
+        "AGENTS.md",
+        "GEMINI.md",
+        ".github/copilot-instructions.md",
+        "Documentation/architecture/ai-compatible-development.md"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": []
     },
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "status": "partial",
       "summary": "SwiftPM exposes engine library products and a native lab executable that can be inspected and consumed from Swift code.",
       "limitations": "No stable external game SDK, project template, general scene API, or project generator is available; the platform interface is provisional.",
-      "evidence": ["Package.swift", "README.md", "Documentation/architecture/ai-compatible-development.md"]
+      "evidence": [
+        "Package.swift",
+        "README.md",
+        "Documentation/architecture/ai-compatible-development.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "repository.ai_tool_workflow"
+      ]
+    },
+    {
+      "id": "engine_lifecycle",
+      "area": "core",
+      "summary": "There is no central engine lifecycle, system registration, or dependency-ordering API.",
+      "limitations": "The current lab executable owns its own setup and shutdown; repeated general engine lifecycle and leak acceptance are not established.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Package.swift"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "core_math"
+      ]
+    },
+    {
+      "id": "resource_accounting_and_residency",
+      "area": "memory",
+      "summary": "Individual asset inputs and selected render allocations have bounds and validation.",
+      "limitations": "No general CPU/GPU allocation accounting, residency manager, memory-pressure response, or measured production memory budget exists.",
+      "evidence": [
+        "Sources/Render/RenderCapacity.swift",
+        "Sources/Assets/StaticMeshPack.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "engine_lifecycle"
+      ]
+    },
+    {
+      "id": "job_system",
+      "area": "core",
+      "summary": "No bounded asynchronous job system, dependency scheduler, cancellation, or queue instrumentation is implemented.",
+      "limitations": "Swift concurrency usage in isolated code is not a general engine jobs API.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Package.swift"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ]
+    },
+    {
+      "id": "entity_component_system",
+      "area": "simulation",
+      "summary": "No generational entity registry or data-oriented component storage and query system is implemented.",
+      "limitations": "The street lab uses direct simulation state and fixed scene structures; it does not expose a scalable ECS.",
+      "evidence": [
+        "Sources/Core/Simulation.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "core_math",
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ]
+    },
+    {
+      "id": "core_math",
+      "area": "core",
+      "summary": "The lab uses Swift SIMD vectors and includes a finite Double world-position value with relative Float conversion.",
+      "limitations": "There is no general transform/matrix/quaternion/spatial-query library, and existing simulation and rendering paths are not integrated with WorldPosition.",
+      "evidence": [
+        "Sources/Core/Simulation.swift",
+        "Sources/Core/WorldPosition.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": []
     },
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "status": "implemented_limited",
       "summary": "Validated static-mesh packs V1-V5 support bounded geometry, mesh-local material handles, and selected material maps.",
       "limitations": "Bootstrap data format, not a stable SDK or a general material registry, streaming system, or production asset pipeline.",
-      "evidence": ["Sources/Assets/StaticMeshPack.swift", "Sources/Core/SceneMesh.swift", "Documentation/development/static-mesh.md", "Tests/Security/StaticMeshPackTests.swift"]
+      "evidence": [
+        "Sources/Assets/StaticMeshPack.swift",
+        "Sources/Core/SceneMesh.swift",
+        "Documentation/development/static-mesh.md",
+        "Tests/Security/StaticMeshPackTests.swift"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": [
+        "core_math"
+      ]
     },
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "status": "implemented_limited",
       "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON subset into the existing V5 mesh format.",
       "limitations": "No general glTF support, external resources, animation, skinning, full scene graph, or production asset pipeline.",
-      "evidence": ["Sources/Assets/GLTFStaticMeshCompiler.swift", "Scripts/test-static-gltf-compiler.py", "Tests/Rendering/GLTFStaticMeshCompilerTests.swift", "Documentation/development/static-mesh.md"]
+      "evidence": [
+        "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Scripts/test-static-gltf-compiler.py",
+        "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
+        "Documentation/development/static-mesh.md"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ]
     },
     {
       "id": "pbr_materials_and_hdr",
       "area": "rendering",
-      "status": "partial",
       "summary": "The lab has bounded metallic-roughness and normal-map paths, selected instanced material groups, linear offscreen HDR, and an SDR tone-map resolve.",
       "limitations": "Not a production renderer; calibrated exposure, display HDR output, general material management, and representative game-art acceptance remain open.",
-      "evidence": ["Documentation/architecture/render-capability-audit.md", "Sources/Render/StreetRenderer.swift", "Shaders/Geometry/Street.metal"]
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Sources/Render/StreetRenderer.swift",
+        "Shaders/Geometry/Street.metal"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ]
     },
     {
       "id": "directional_shadows",
       "area": "rendering",
-      "status": "partial",
       "summary": "An opt-in bounded single directional shadow map has synthetic Metal controls.",
       "limitations": "No cascaded shadow system or production-scene acceptance.",
-      "evidence": ["Sources/Render/StreetDirectionalShadow.swift", "Benchmarks/GPU/ShadowReference.swift", "Documentation/adr/0006-directional-shadow-reference.md"]
+      "evidence": [
+        "Sources/Render/StreetDirectionalShadow.swift",
+        "Benchmarks/GPU/ShadowReference.swift",
+        "Documentation/adr/0006-directional-shadow-reference.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "pbr_materials_and_hdr"
+      ]
     },
     {
       "id": "diffuse_image_based_lighting",
       "area": "rendering",
-      "status": "partial",
       "summary": "An opt-in bounded equirectangular probe is reduced to nine diffuse spherical-harmonic coefficients for selected material paths.",
       "limitations": "No specular image lighting, local probe blending, probe residency system, or production environment validation.",
-      "evidence": ["Sources/Render/StreetDiffuseEnvironmentProbe.swift", "Documentation/adr/0021-diffuse-image-probe.md", "Documentation/architecture/render-capability-audit.md"]
+      "evidence": [
+        "Sources/Render/StreetDiffuseEnvironmentProbe.swift",
+        "Documentation/adr/0021-diffuse-image-probe.md",
+        "Documentation/architecture/render-capability-audit.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "pbr_materials_and_hdr"
+      ]
     },
     {
       "id": "temporal_reconstruction_and_metalfx",
       "area": "rendering",
-      "status": "research_only",
       "summary": "Static history and a synthetic offscreen MetalFX pilot exist as diagnostic experiments.",
       "limitations": "No production temporal color history or interactive MetalFX integration; quality and ghosting gates remain open.",
-      "evidence": ["Benchmarks/GPU/MetalFXPilot.swift", "Documentation/adr/0016-metalfx-offscreen-pilot.md", "Documentation/architecture/render-capability-audit.md"]
+      "evidence": [
+        "Benchmarks/GPU/MetalFXPilot.swift",
+        "Documentation/adr/0016-metalfx-offscreen-pilot.md",
+        "Documentation/architecture/render-capability-audit.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "rigid_motion_vectors"
+      ]
     },
     {
       "id": "generic_world_streaming",
       "area": "world",
-      "status": "missing",
       "summary": "World extent is game-defined, but a generic partition, streaming, residency, and lifecycle API is not implemented.",
       "limitations": "The current bundled StreetPack is a small lab-only format and cannot represent an unbounded or general game world.",
-      "evidence": ["Documentation/architecture/runtime-plan.md", "Sources/Assets/StreetPack.swift", "Documentation/architecture/charter.md"]
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Assets/StreetPack.swift",
+        "Documentation/architecture/charter.md"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "large_world_position_math",
+        "job_system",
+        "entity_component_system",
+        "resource_accounting_and_residency"
+      ]
     },
     {
       "id": "large_world_position_math",
       "area": "world",
-      "status": "implemented_limited",
       "summary": "WorldPosition stores finite absolute metre coordinates in Double precision and converts them relative to an origin into caller-budgeted local Float coordinates.",
       "limitations": "The helper is not yet integrated with simulation, rendering, asset placement, or streaming; callers choose the local frame bound and extremely large coordinates have finite floating-point precision.",
-      "evidence": ["Sources/Core/WorldPosition.swift", "Tests/Unit/WorldPositionTests.swift", "Documentation/adr/0025-game-defined-world-coordinates.md"]
+      "evidence": [
+        "Sources/Core/WorldPosition.swift",
+        "Tests/Unit/WorldPositionTests.swift",
+        "Documentation/adr/0025-game-defined-world-coordinates.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "core_math"
+      ]
     },
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "status": "missing",
       "summary": "A generic rig, skin, animation, and GPU skinning runtime is not available.",
       "limitations": "The current lab character representation is not a production rigged-player path.",
-      "evidence": ["Documentation/architecture/runtime-plan.md", "Documentation/architecture/charter.md"]
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/architecture/charter.md"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "core_math",
+        "entity_component_system"
+      ]
     },
     {
       "id": "production_physics",
       "area": "simulation",
-      "status": "missing",
       "summary": "The engine does not provide a production rigid-body physics integration.",
       "limitations": "Current lab movement and collision behavior does not establish general vehicle or character physics.",
-      "evidence": ["Documentation/development/repository-and-stack.md", "Documentation/architecture/runtime-plan.md"]
+      "evidence": [
+        "Documentation/development/repository-and-stack.md",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "dependencies": [
+        "core_math",
+        "job_system"
+      ]
     },
     {
-      "id": "interactive_4k_60_on_m1_max",
+      "id": "platform_capability_detection",
+      "area": "platform",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "The Metal device and selected display properties are queried for lab diagnostics.",
+      "limitations": "There is no unified Apple Silicon CPU/GPU, memory pressure, thermal, display, storage, OS availability, and quality-profile contract.",
+      "evidence": [
+        "Sources/Platform/NativeStreetApp.swift",
+        "Sources/Render/RenderCapacity.swift",
+        "Documentation/architecture/render-roadmap.md"
+      ],
+      "dependencies": []
+    },
+    {
+      "id": "render_graph_and_resource_lifetimes",
+      "area": "rendering",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "The street renderer manually sequences fixed passes and owns persistent lab resources.",
+      "limitations": "There is no general dependency graph, transient allocation aliasing/pooling, pass hazard validation, or resource-lifetime manager.",
+      "evidence": [
+        "Sources/Render/StreetRenderer.swift",
+        "Documentation/architecture/render-roadmap.md"
+      ],
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ]
+    },
+    {
+      "id": "generic_scene_render_snapshots",
+      "area": "rendering",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "The lab translates fixed street simulation structures into renderer-specific inputs.",
+      "limitations": "No reusable immutable scene snapshot API covers multiple views, layers, generic entities, or interpolated simulation state.",
+      "evidence": [
+        "Sources/Core/Simulation.swift",
+        "Sources/Render/StreetRenderer.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "dependencies": [
+        "core_math",
+        "entity_component_system"
+      ]
+    },
+    {
+      "id": "material_registry_and_multi_material_assets",
+      "area": "assets",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Static mesh packs carry bounded mesh-local material handles and selected mapped material data.",
+      "limitations": "There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
+      "evidence": [
+        "Sources/Core/SceneMesh.swift",
+        "Sources/Assets/StaticMeshPack.swift",
+        "Documentation/development/static-mesh.md"
+      ],
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ]
+    },
+    {
+      "id": "production_asset_pipeline",
+      "area": "assets",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "A bounded static glTF JSON subset compiles into the existing versioned V5 mesh pack.",
+      "limitations": "No general production importer/compiler, GLB or external buffers, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
+      "evidence": [
+        "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Documentation/development/static-mesh.md",
+        "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
+      ],
+      "dependencies": [
+        "offline_static_gltf_compiler",
+        "resource_accounting_and_residency"
+      ]
+    },
+    {
+      "id": "specular_image_lighting_and_reflections",
+      "area": "rendering",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Synthetic specular probe estimators and prefiltered-data studies exist as isolated benchmark research.",
+      "limitations": "Quality gates rejected the tested prefilter approximations; there is no integrated production specular IBL, reflection probe blending, SSR, or ray-traced reflection path.",
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Documentation/adr/0018-prefiltered-probe-evaluation.md",
+        "Benchmarks/GPU/PrefilterReference.swift"
+      ],
+      "dependencies": [
+        "pbr_materials_and_hdr",
+        "render_graph_and_resource_lifetimes"
+      ]
+    },
+    {
+      "id": "gpu_visibility_and_lod",
+      "area": "rendering",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "The lab has an opt-in CPU frustum reference for selected static instances.",
+      "limitations": "There is no generic scene-bound contract, GPU culling, occlusion hierarchy, indirect rendering, or production LOD system; camera-only culling must preserve shadow casters.",
+      "evidence": [
+        "Sources/Render/StreetFrustum.swift",
+        "Documentation/adr/0008-cpu-frustum-visibility-reference.md",
+        "Documentation/architecture/render-roadmap.md"
+      ],
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "render_graph_and_resource_lifetimes"
+      ]
+    },
+    {
+      "id": "rigid_motion_vectors",
+      "area": "rendering",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle.",
+      "limitations": "No general stable actor identity, moving scene submission, skinned vectors, or runtime reconstruction contract is integrated.",
+      "evidence": [
+        "Sources/Render/StreetRigidFixture.swift",
+        "Documentation/adr/0015-rigid-motion-reference.md",
+        "Documentation/architecture/render-roadmap.md"
+      ],
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "core_math"
+      ]
+    },
+    {
+      "id": "visual_quality_assurance",
+      "area": "tooling",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Synthetic Metal readbacks and benchmark comparators cover bounded renderer paths.",
+      "limitations": "There is no production camera-route capture suite across a complete game, no agent-inspectable gameplay state contract, and no perceptual acceptance corpus.",
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Benchmarks/GPU/main.swift",
+        "TESTING.md"
+      ],
+      "dependencies": []
+    },
+    {
+      "id": "ai_programmatic_game_workflow",
+      "area": "tooling",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "Repository instructions and APIs can be used directly by coding agents with shell, SwiftPM, and Git.",
+      "limitations": "No stable project template, game configuration/schema, scene generator, complete end-to-end project CLI, clean-room cross-tool production exercise, or packaging workflow is supplied.",
+      "evidence": [
+        "AGENTS.md",
+        "Documentation/architecture/ai-compatible-development.md",
+        "Documentation/development/repository-and-stack.md"
+      ],
+      "dependencies": [
+        "repository.ai_tool_workflow",
+        "external_game_consumer"
+      ]
+    },
+    {
+      "id": "hardware_adaptive_quality",
       "area": "performance",
-      "status": "unverified",
-      "summary": "Sustained visible 4K output at 60 FPS on an M1 Max with 32 GB is the first reference target.",
-      "limitations": "Offscreen rendering, smoke frames, requested cadence, and drawable dimensions do not establish representative interactive frame pacing.",
-      "evidence": ["Documentation/architecture/charter.md", "Documentation/architecture/render-roadmap.md", "Documentation/development/first-game-gate.md"]
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "Presentation requests and selected device diagnostics exist in the native lab.",
+      "limitations": "No validated quality-tier policy dynamically balances display cadence, internal resolution, memory pressure, thermal state, and a minimum quality floor.",
+      "evidence": [
+        "Sources/Platform/NativeStreetApp.swift",
+        "Documentation/architecture/charter.md",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "dependencies": [
+        "platform_capability_detection",
+        "resource_accounting_and_residency"
+      ]
+    },
+    {
+      "id": "environment_simulation",
+      "area": "world",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "The lab has fixed lighting and a small analytic environment model for rendering references.",
+      "limitations": "No shared day/night, weather, water, vegetation, wind, and environmental state exists across renderer, gameplay, physics, and audio.",
+      "evidence": [
+        "Sources/Render/StreetEnvironment.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "dependencies": []
+    },
+    {
+      "id": "gameplay_sdk_and_audio",
+      "area": "gameplay",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "The current repository contains a single-purpose street lab and basic controls.",
+      "limitations": "No reusable genre-neutral character, vehicle, interaction, mission, save, UI, accessibility, audio, or multiplayer SDK is available.",
+      "evidence": [
+        "Sources/Core/Simulation.swift",
+        "Sources/Platform/NativeStreetApp.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ],
+      "dependencies": [
+        "engine_lifecycle",
+        "entity_component_system"
+      ]
+    },
+    {
+      "id": "skeletal_skinning_and_character_animation",
+      "area": "motion",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "The current street lab can represent a placeholder player and has camera continuity utilities.",
+      "limitations": "No rig/skin asset contract, pose evaluation, animation state machine, GPU skinning, facial animation, or production player hook is available.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/architecture/charter.md"
+      ],
+      "dependencies": [
+        "core_math",
+        "entity_component_system",
+        "production_asset_pipeline"
+      ]
+    },
+    {
+      "id": "production_interactive_4k60_m1_max",
+      "area": "performance",
+      "maturityLevel": 0,
+      "maturity": "planned",
+      "summary": "A 3840\u00d72160 offscreen rendering route, presentation diagnostics, and physical M1 Max smoke evidence exist separately.",
+      "limitations": "No captured representative game route demonstrates sustained visible 4K at 60 independently rendered FPS with thermal, frame pacing, memory, internal resolution, and quality evidence.",
+      "evidence": [
+        "Documentation/development/first-game-gate.md",
+        "Documentation/architecture/charter.md",
+        "PERFORMANCE.md"
+      ],
+      "dependencies": [
+        "hardware_adaptive_quality",
+        "render_graph_and_resource_lifetimes",
+        "visual_quality_assurance"
+      ]
+    }
+  ],
+  "maturityScale": [
+    {
+      "level": 0,
+      "name": "planned"
+    },
+    {
+      "level": 1,
+      "name": "experimental"
+    },
+    {
+      "level": 2,
+      "name": "integrated"
+    },
+    {
+      "level": 3,
+      "name": "production_validated"
+    },
+    {
+      "level": 4,
+      "name": "release_ready"
+    }
+  ],
+  "implementationRoadmap": [
+    {
+      "id": "core_runtime_and_resource_contracts",
+      "priority": "P0",
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency",
+        "job_system",
+        "core_math"
+      ],
+      "nextGate": "Define and test a small Core-owned lifecycle/configuration contract with repeatable init-shutdown and explicit bounded ownership; add a real native-lab consumer before expanding it.",
+      "technicalDebt": "Lifecycle and setup/shutdown logic is owned by sample code; no common system ordering or structured error boundary.",
+      "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
+      "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
+      "hardwareValidationGaps": "No repeated init/shutdown leak or memory-pressure profile on physical Apple Silicon.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Platform/NativeStreetApp.swift"
+      ]
+    },
+    {
+      "id": "render_graph_and_scene_submission",
+      "priority": "P0",
+      "dependencies": [
+        "render_graph_and_resource_lifetimes",
+        "generic_scene_render_snapshots",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Extract a pass/resource dependency description for the existing street path, validate ordering and lifetimes with deterministic tests, and prove default output equivalence before migrating more passes.",
+      "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
+      "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
+      "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",
+      "hardwareValidationGaps": "No graph-based versus current-path equal-workload capture on Metal hardware.",
+      "evidence": [
+        "Sources/Render/StreetRenderer.swift",
+        "Documentation/architecture/render-roadmap.md"
+      ]
+    },
+    {
+      "id": "reusable_assets_and_materials",
+      "priority": "P0",
+      "dependencies": [
+        "production_asset_pipeline",
+        "material_registry_and_multi_material_assets",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Extend the bounded static compiler only with an explicitly documented format subset and deterministic authored fixture; keep importer limits, provenance, malformed-input tests, and renderer consumption in one end-to-end gate.",
+      "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
+      "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
+      "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",
+      "hardwareValidationGaps": "No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
+      "evidence": [
+        "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Documentation/development/static-mesh.md",
+        "Tests/Rendering/GLTFStaticMeshCompilerTests.swift"
+      ]
+    },
+    {
+      "id": "production_render_quality",
+      "priority": "P0",
+      "dependencies": [
+        "render_graph_and_resource_lifetimes",
+        "pbr_materials_and_hdr",
+        "directional_shadows",
+        "diffuse_image_based_lighting",
+        "specular_image_lighting_and_reflections"
+      ],
+      "nextGate": "Resolve a held-out environment-lighting reference failure with an independent numerical oracle before selecting an integrated specular IBL method; validate visual output and matched GPU cost.",
+      "technicalDebt": "Current lighting and material paths are opt-in lab references; specular IBL and calibrated exposure/tone/color are incomplete.",
+      "securityRisks": "Bound probe dimensions, mip chains, sample counts, and GPU allocation before upload or dispatch.",
+      "performanceBottlenecks": "No combined representative scene captures for shader cost, bandwidth, overdraw, temporal stability, or residency.",
+      "hardwareValidationGaps": "Synthetic offscreen readbacks do not prove a moving authored environment on the native display.",
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Documentation/architecture/render-roadmap.md",
+        "PERFORMANCE.md"
+      ]
+    },
+    {
+      "id": "hardware_adaptive_runtime",
+      "priority": "P0",
+      "dependencies": [
+        "platform_capability_detection",
+        "hardware_adaptive_quality",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Define capability records from queried APIs (not chip-name assumptions), implement a diagnostic-only profile recommendation with bounded inputs, and verify it on two distinct Apple GPU/display configurations before runtime changes.",
+      "technicalDebt": "Requested cadence, advertised refresh and drawable dimensions are reported separately, but no runtime quality selector exists.",
+      "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
+      "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
+      "hardwareValidationGaps": "M1 Max 4K60 remains an unverified target; broad Apple Silicon tier coverage is absent.",
+      "evidence": [
+        "Sources/Platform/NativeStreetApp.swift",
+        "Documentation/architecture/charter.md",
+        "Documentation/development/first-game-gate.md"
+      ]
+    },
+    {
+      "id": "game_defined_world_and_streaming",
+      "priority": "P0",
+      "dependencies": [
+        "large_world_position_math",
+        "generic_world_streaming",
+        "job_system",
+        "entity_component_system",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Integrate game-selected floating origins into a synthetic multi-segment consumer, then load/unload connected adjacent sectors under explicit per-sector and active-window budgets without an engine-wide world cap.",
+      "technicalDebt": "WorldPosition is not integrated; StreetPack contains small lab-only bounds and fixed procedural road assumptions.",
+      "securityRisks": "Sector archives and assets require strict per-input bounds, checked arithmetic, path validation, and decompression budgets.",
+      "performanceBottlenecks": "No active-set versus total-world-size scaling measurements or streaming hitch baseline.",
+      "hardwareValidationGaps": "No visible native route traverses a stream boundary while demonstrating bounded memory and stable frame pacing.",
+      "evidence": [
+        "Sources/Core/WorldPosition.swift",
+        "Sources/Assets/StreetPack.swift",
+        "Documentation/architecture/runtime-plan.md"
+      ]
+    },
+    {
+      "id": "animation_physics_and_gameplay",
+      "priority": "P1",
+      "dependencies": [
+        "skeletal_animation_runtime",
+        "production_physics",
+        "gameplay_sdk_and_audio",
+        "entity_component_system"
+      ],
+      "nextGate": "Specify consumer-supplied rig identity, transform conventions, pose ownership, and malformed-skin validation; render and move an original synthetic rig in the native sample before adding broad gameplay kits.",
+      "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
+      "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
+      "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",
+      "hardwareValidationGaps": "No production rig or representative interactive character and vehicle routes have been validated.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/architecture/charter.md"
+      ]
+    },
+    {
+      "id": "ai_native_game_creation",
+      "priority": "P0",
+      "dependencies": [
+        "repository.ai_tool_workflow",
+        "external_game_consumer",
+        "ai_programmatic_game_workflow",
+        "visual_quality_assurance"
+      ],
+      "nextGate": "Create a clean-room sample consumer that pins an exact AEGIS revision, discovers available public capabilities, generates/loads a small original scene from structured source, builds and runs headlessly with actionable diagnostics.",
+      "technicalDebt": "Instructions and a capability registry exist, but there is no general project template, scene schema, packaging CLI, or independent-agent production trial.",
+      "securityRisks": "Generated content and scripts are untrusted; avoid implicit code execution and keep workspace paths, subprocesses, and asset inputs constrained.",
+      "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
+      "hardwareValidationGaps": "No independent coding agent has completed and inspected a game in a clean external project checkout.",
+      "evidence": [
+        "AGENTS.md",
+        "Documentation/architecture/ai-compatible-development.md",
+        "Documentation/architecture/runtime-plan.md"
+      ]
+    },
+    {
+      "id": "automated_game_and_visual_acceptance",
+      "priority": "P1",
+      "dependencies": [
+        "visual_quality_assurance",
+        "ai_programmatic_game_workflow",
+        "external_game_consumer"
+      ],
+      "nextGate": "Expose one deterministic executable route with virtual input, structured game-state checkpoints, image capture, and source/build/hardware identity in its report.",
+      "technicalDebt": "Current tests cover units and synthetic GPU readbacks, not complete gameplay or independent visual acceptance.",
+      "securityRisks": "Test assets and game-process commands require workspace isolation and bounded runtime, inputs, and output capture.",
+      "performanceBottlenecks": "No stable route-based CPU/GPU/frame-time and memory comparison report.",
+      "hardwareValidationGaps": "Native presentation, full gameplay and image review are not joined in one reproducible test.",
+      "evidence": [
+        "TESTING.md",
+        "Documentation/development/first-game-gate.md",
+        "Documentation/architecture/render-capability-audit.md"
+      ]
     }
   ]
 }

@@ -38,6 +38,6 @@ These files provide context; they do not enforce approvals or make an AI-generat
 
 ## Not provided yet
 
-The repository does not currently provide a stable external game SDK, game-project template, generic scene authoring/streaming API, production asset compiler, skeletal animation runtime, general physics integration, or a tool-agnostic automated agent test suite. These are engineering gates, not capabilities implied by repository instructions. Add each only with a real consumer, documented boundary, security limits, and repeatable acceptance evidence.
+The repository does not currently provide a stable external game SDK, game-project template, general engine lifecycle manager, jobs system, ECS, general resource accounting/residency manager, generic scene authoring/streaming API, production asset compiler, skeletal animation runtime, general physics integration, or a tool-agnostic automated agent test suite. These are engineering gates, not capabilities implied by repository instructions. Add each only with a real consumer, documented boundary, security limits, and repeatable acceptance evidence.
 
 The next practical AI compatibility milestone is a clean external consumer project that pins AEGIS, imports supported products without local path overrides, uses one documented scene/material path, and builds/tests from its own checkout. The current lab does not yet pass that full game-consumer gate.

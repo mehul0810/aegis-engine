@@ -14,7 +14,14 @@ REGISTRY = ROOT / "CAPABILITIES.json"
 MAX_REGISTRY_BYTES = 256 * 1024
 MAX_CAPABILITIES = 128
 MAX_EVIDENCE_PATHS = 16
-STATUSES = {"implemented_limited", "partial", "research_only", "missing", "unverified", "planned"}
+MAX_ROADMAP_ITEMS = 64
+MATURITY_LEVELS = {
+    0: "planned",
+    1: "experimental",
+    2: "integrated",
+    3: "production_validated",
+    4: "release_ready",
+}
 ID_PATTERN = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 
 
@@ -77,10 +84,14 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
         return ["root: expected a JSON object"]
-    if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 1:
-        errors.append("schemaVersion: expected integer 1")
+    if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
+        errors.append("schemaVersion: expected integer 2")
     if not _is_nonempty_string(document.get("project"), 128):
         errors.append("project: expected a non-empty string")
+    scale = document.get("maturityScale")
+    expected_scale = [{"level": level, "name": name} for level, name in MATURITY_LEVELS.items()]
+    if scale != expected_scale:
+        errors.append("maturityScale: must define the required Levels 0–4 in order")
 
     world = document.get("worldExtent")
     if not isinstance(world, dict):
@@ -118,6 +129,7 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
         return errors
 
     seen: set[str] = set()
+    capability_by_id: dict[str, dict[str, Any]] = {}
     for index, entry in enumerate(capabilities):
         label = f"capabilities[{index}]"
         if not isinstance(entry, dict):
@@ -132,13 +144,96 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
             seen.add(identifier)
         if not _is_nonempty_string(entry.get("area"), 64):
             errors.append(f"{label}.area: expected a non-empty string")
-        if entry.get("status") not in STATUSES:
-            errors.append(f"{label}.status: unsupported maturity status")
+        level = entry.get("maturityLevel")
+        maturity = entry.get("maturity")
+        if type(level) is not int or level not in MATURITY_LEVELS:
+            errors.append(f"{label}.maturityLevel: expected integer 0..4")
+        elif maturity != MATURITY_LEVELS[level]:
+            errors.append(f"{label}.maturity: does not match maturity level {level}")
+        elif isinstance(identifier, str):
+            capability_by_id[identifier] = entry
         if not _is_nonempty_string(entry.get("summary")):
             errors.append(f"{label}.summary: expected a non-empty string")
         if not _is_nonempty_string(entry.get("limitations")):
             errors.append(f"{label}.limitations: expected explicit boundaries")
         _validate_evidence(entry.get("evidence"), root, f"{label}.evidence", errors)
+
+    graph: dict[str, list[str]] = {}
+    for identifier, entry in capability_by_id.items():
+        dependencies = entry.get("dependencies")
+        if not isinstance(dependencies, list) or len(dependencies) > MAX_CAPABILITIES:
+            errors.append(f"capabilities.{identifier}.dependencies: expected a bounded array")
+            graph[identifier] = []
+            continue
+        if len(dependencies) != len(set(item for item in dependencies if isinstance(item, str))):
+            errors.append(f"capabilities.{identifier}.dependencies: duplicate dependency")
+        valid: list[str] = []
+        for dependency in dependencies:
+            if not isinstance(dependency, str) or dependency not in capability_by_id:
+                errors.append(f"capabilities.{identifier}.dependencies: unknown capability {dependency}")
+            elif dependency == identifier:
+                errors.append(f"capabilities.{identifier}.dependencies: self-dependency")
+            else:
+                valid.append(dependency)
+        graph[identifier] = valid
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(identifier: str) -> None:
+        if identifier in visited:
+            return
+        if identifier in visiting:
+            errors.append(f"capabilities: dependency cycle includes {identifier}")
+            return
+        visiting.add(identifier)
+        for dependency in graph.get(identifier, []):
+            visit(dependency)
+        visiting.remove(identifier)
+        visited.add(identifier)
+
+    for identifier in graph:
+        visit(identifier)
+
+    roadmap = document.get("implementationRoadmap")
+    if not isinstance(roadmap, list) or not 1 <= len(roadmap) <= MAX_ROADMAP_ITEMS:
+        errors.append(f"implementationRoadmap: expected 1..{MAX_ROADMAP_ITEMS} entries")
+    else:
+        roadmap_ids: set[str] = set()
+        required_roadmap_fields = {
+            "priority": ("P0", "P1", "P2"),
+            "nextGate": (),
+            "technicalDebt": (),
+            "securityRisks": (),
+            "performanceBottlenecks": (),
+            "hardwareValidationGaps": (),
+        }
+        for index, item in enumerate(roadmap):
+            label = f"implementationRoadmap[{index}]"
+            if not isinstance(item, dict):
+                errors.append(f"{label}: expected an object")
+                continue
+            identifier = item.get("id")
+            if not isinstance(identifier, str) or not ID_PATTERN.fullmatch(identifier):
+                errors.append(f"{label}.id: expected a lower-case stable identifier")
+            elif identifier in roadmap_ids:
+                errors.append(f"{label}.id: duplicate roadmap identifier {identifier}")
+            else:
+                roadmap_ids.add(identifier)
+            for field, allowed in required_roadmap_fields.items():
+                value = item.get(field)
+                if allowed and value not in allowed:
+                    errors.append(f"{label}.{field}: expected one of {allowed}")
+                elif not allowed and not _is_nonempty_string(value, 2048):
+                    errors.append(f"{label}.{field}: expected a non-empty summary")
+            dependencies = item.get("dependencies")
+            if not isinstance(dependencies, list) or len(dependencies) > MAX_CAPABILITIES:
+                errors.append(f"{label}.dependencies: expected a bounded array")
+            else:
+                for dependency in dependencies:
+                    if not isinstance(dependency, str) or dependency not in capability_by_id:
+                        errors.append(f"{label}.dependencies: unknown capability {dependency}")
+            _validate_evidence(item.get("evidence"), root, f"{label}.evidence", errors)
     return errors
 
 

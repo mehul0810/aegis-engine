@@ -35,13 +35,23 @@ class CapabilityRegistryTests(unittest.TestCase):
         self.assertEqual(street["scope"], "laboratory_only")
         self.assertEqual(street["limits"]["maximumFootprintMeters"], 256)
 
-    def test_duplicate_ids_and_unknown_status_are_rejected(self) -> None:
+    def test_duplicate_ids_and_maturity_mismatch_are_rejected(self) -> None:
         candidate = copy.deepcopy(self.document)
         candidate["capabilities"][1]["id"] = candidate["capabilities"][0]["id"]
-        candidate["capabilities"][0]["status"] = "production_ready"
+        candidate["capabilities"][0]["maturity"] = "release_ready"
+        candidate["capabilities"][0]["maturityLevel"] = 2
         errors = validator.validate_document(candidate)
         self.assertTrue(any("duplicate identifier" in error for error in errors))
-        self.assertTrue(any("unsupported maturity status" in error for error in errors))
+        self.assertTrue(any("does not match maturity level" in error for error in errors))
+
+    def test_dependency_cycles_and_unknown_items_are_rejected(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        candidate["capabilities"][0]["dependencies"] = [candidate["capabilities"][1]["id"]]
+        candidate["capabilities"][1]["dependencies"] = [candidate["capabilities"][0]["id"]]
+        candidate["implementationRoadmap"][0]["dependencies"].append("unknown_capability")
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("dependency cycle" in error for error in errors))
+        self.assertTrue(any("unknown capability" in error for error in errors))
 
     def test_global_map_limit_and_wrong_lab_limit_are_rejected(self) -> None:
         candidate = copy.deepcopy(self.document)
