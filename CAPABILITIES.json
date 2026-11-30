@@ -68,7 +68,8 @@
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RuntimeSession.swift",
         "Sources/Platform/NativeStreetApp.swift",
-        "Tests/Rendering/NativeStreetLifecycleTests.swift"
+        "Tests/Rendering/NativeStreetLifecycleTests.swift",
+        "Tests/Rendering/NativeFrameSubmissionsTests.swift"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -648,7 +649,7 @@
       "technicalDebt": "One Core contract owns the street driver; multiple subsystem ordering, resource budgets, and asynchronous teardown policy remain open.",
       "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
       "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
-      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. A physical Metal test gates a command through close and completion. Long-duration process footprint, native window teardown with overlapping frames and memory-pressure profiles remain open.",
+      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. A physical Metal test gates a command through close and completion. Native admission tests reject tickets issued by another driver. Long-duration process footprint, native window teardown with overlapping frames and memory-pressure profiles remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Platform/NativeStreetApp.swift"

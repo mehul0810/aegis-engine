@@ -29,6 +29,27 @@ final class NativeFrameSubmissionsTests: XCTestCase {
         XCTAssertEqual(submissions.pending, 0)
     }
 
+    func testTicketsCannotMutateAnotherDriversSlots() throws {
+        let old = NativeFrameSubmissions()
+        let restarted = NativeFrameSubmissions()
+        let stale = try XCTUnwrap(old.reserve())
+        let current = try XCTUnwrap(restarted.reserve())
+        XCTAssertEqual(stale.slot, current.slot)
+        XCTAssertNotEqual(stale, current)
+        XCTAssertTrue(old.submit(stale))
+        old.close()
+
+        XCTAssertFalse(restarted.submit(stale))
+        restarted.abandon(stale)
+        XCTAssertTrue(restarted.submit(current))
+        restarted.complete(stale)
+        XCTAssertEqual(restarted.pending, 1)
+        old.complete(stale)
+        XCTAssertEqual(old.pending, 0)
+        restarted.complete(current)
+        XCTAssertEqual(restarted.pending, 0)
+    }
+
     func testShutdownCancelsReservationsAndPreservesSubmittedWork() throws {
         let submissions = NativeFrameSubmissions()
         let reserved = try XCTUnwrap(submissions.reserve())
