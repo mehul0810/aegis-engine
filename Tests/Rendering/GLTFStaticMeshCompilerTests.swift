@@ -595,7 +595,12 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let scalarMesh = try StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(json(scalarRoot)))
 
         let materialDataPNG = try makePNG(width: 1, height: 1, rgba: [7, 32, 230, 255], alphaInfo: .last)
-        let mappedRoot = try addingMetallicRoughnessImages([materialDataPNG], to: scalarRoot)
+        var mappedSource = scalarRoot
+        // The importer contract requires every texture on a mapped material, including base color,
+        // to use trilinear minification. Keep the scalar-only baseline at linear minification.
+        mappedSource["samplers"] = [["magFilter": 9729, "minFilter": 9987,
+                                     "wrapS": 33071, "wrapT": 33071]]
+        let mappedRoot = try addingMetallicRoughnessImages([materialDataPNG], to: mappedSource)
         let mappedMesh = try StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(json(mappedRoot)))
         XCTAssertEqual(mappedMesh.materials[0].metallicRoughnessMap?.rgba, [7, 32, 230, 255])
         let normalPixels: [UInt8] = [220, 128, 180, 255]
