@@ -3,7 +3,7 @@
 /// Budgets cover declared costs in this window. They exclude loader scratch space and any
 /// resources the caller retains outside the window.
 public struct WorldSectorWindow<ID: Hashable, Payload> {
-    public struct Request {
+    public struct Request: Equatable {
         public let id: ID
         public let origin: WorldPosition
         public let residentBytes: Int
@@ -52,6 +52,14 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
     /// Old sectors are released before new loads. If a load fails, previously loaded and
     /// retained sectors remain usable and a retry loads only the missing sectors.
     public mutating func reconcile(_ requested: [Request], load: (Request) throws -> Payload) throws {
+        try retainRequested(requested)
+        for request in requested where residents[request.id] == nil {
+            let payload = try load(request)
+            admit(request, payload: payload)
+        }
+    }
+
+    mutating func retainRequested(_ requested: [Request]) throws {
         guard requested.count <= maximumSectors else { throw Rejection.tooManySectors }
         var wanted = Set<ID>()
         wanted.reserveCapacity(requested.count)
@@ -74,10 +82,15 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         for id in expired {
             if let resident = residents.removeValue(forKey: id) { residentBytes -= resident.request.residentBytes }
         }
-        for request in requested where residents[request.id] == nil {
-            let payload = try load(request)
-            residents[request.id] = Resident(request: request, payload: payload)
-            residentBytes += request.residentBytes
-        }
+    }
+
+    func contains(_ id: ID) -> Bool { residents[id] != nil }
+
+    // The caller has already validated this request and its reservation.
+    mutating func admit(_ request: Request, payload: Payload) {
+        residents[request.id] = Resident(request: request, payload: payload)
+        residentBytes += request.residentBytes
     }
 }
+
+extension WorldSectorWindow.Request: Sendable where ID: Sendable {}

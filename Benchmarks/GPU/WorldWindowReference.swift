@@ -63,3 +63,46 @@ func runWorldWindowReference() throws {
     encoder.outputFormatting = [.sortedKeys]
     print(String(decoding: try encoder.encode(reports), as: UTF8.self))
 }
+
+func runWorldStreamReference() async throws {
+    typealias Stream = WorldSectorStream<Int, Data>
+    let sectorBytes = 128
+    let sectorCount = 50
+    guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: sectorBytes,
+                              maximumResidentBytes: 3 * sectorBytes, maximumConcurrentLoads: 2, load: { request in
+        Data(repeating: UInt8(truncatingIfNeeded: request.id), count: request.residentBytes)
+    }) else { throw WorldWindowReferenceError.invalidFixture }
+
+    var peakAccountedBytes = 0
+    for current in 0..<sectorCount {
+        let near = max(0, current - 1)
+        let far = min(sectorCount - 1, current + 1)
+        let requests = try (near...far).map { sector in
+            guard let origin = WorldPosition(meters: [1e12 + Double(sector * 100), 0, 0]) else {
+                throw WorldWindowReferenceError.invalidFixture
+            }
+            return Stream.Request(id: sector, origin: origin, residentBytes: sectorBytes)
+        }
+        try await stream.update(requests)
+        let loading = await stream.usage
+        guard loading.loadingCount <= 2 else { throw WorldWindowReferenceError.unexpectedPeakResidency }
+        peakAccountedBytes = max(peakAccountedBytes, loading.residentBytes + loading.loadingBytes)
+        await stream.waitForLoads()
+        let settled = await stream.usage
+        let payload = await stream.payload(for: current)
+        guard settled.loadingCount == 0, settled.residentCount == requests.count,
+              settled.residentBytes == requests.count * sectorBytes,
+              payload?.first == UInt8(truncatingIfNeeded: current) else {
+            throw WorldWindowReferenceError.discontinuousRoute(sector: current)
+        }
+    }
+    try await stream.update([])
+    let closed = await stream.usage
+    guard peakAccountedBytes == 3 * sectorBytes, closed.residentBytes == 0, closed.loadingBytes == 0 else {
+        throw WorldWindowReferenceError.unexpectedPeakResidency
+    }
+    let report = ["sectorsVisited": sectorCount, "peakAccountedLogicalBytes": peakAccountedBytes,
+                  "configuredConcurrentLoads": 2, "residentBytesAfterClear": closed.residentBytes]
+    let json = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+    print(String(decoding: json, as: UTF8.self))
+}
