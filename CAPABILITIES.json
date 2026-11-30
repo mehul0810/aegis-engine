@@ -76,10 +76,12 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Individual asset inputs and selected render allocations have bounds and validation.",
+      "summary": "Individual asset inputs and selected render allocations have bounds and validation. The native driver tracks three frame slots across reservation, commit, completion and shutdown.",
       "limitations": "No general CPU/GPU allocation accounting, residency manager, memory-pressure response, or measured production memory budget exists.",
       "evidence": [
         "Sources/Render/RenderCapacity.swift",
+        "Sources/Platform/NativeFrameSubmissions.swift",
+        "Tests/Rendering/NativeFrameSubmissionsTests.swift",
         "Sources/Assets/StaticMeshPack.swift",
         "Documentation/architecture/runtime-plan.md"
       ],
@@ -593,11 +595,11 @@
         "job_system",
         "core_math"
       ],
-      "nextGate": "Build on the native lab’s session ownership by measuring repeatable start, submission, and teardown resource use, then define a bounded in-flight frame and resource contract for generic scene submission.",
+      "nextGate": "Measure startup, in-flight work, and teardown in the native lab. Define resource lifetime contracts for generic scene and pass submission using the bounded native frame slots as a consumer reference.",
       "technicalDebt": "One Core contract owns the street driver; multiple subsystem ordering, resource budgets, and asynchronous teardown policy remain open.",
       "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
       "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
-      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. Long-duration process footprint, in-flight teardown and memory-pressure profiles remain open.",
+      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. A physical Metal test gates a command through close and completion. Long-duration process footprint, native window teardown with overlapping frames and memory-pressure profiles remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Platform/NativeStreetApp.swift"

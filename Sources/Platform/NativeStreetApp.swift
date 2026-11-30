@@ -67,7 +67,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     weak var probe: WindowProbe?
     var simulation: StreetSimulation
     private var lastFrame = CACurrentMediaTime()
-    private let submissionSlots = DispatchSemaphore(value: 3)
+    private let submissions = NativeFrameSubmissions()
     private var submissionClock = CameraSubmissionClock()
     private var lastDriving: Bool?
     private var lastStatus: StreetCameraStatus?
@@ -80,6 +80,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         self.presentation = presentation
         simulation = StreetSimulation(layout: layout)
     }
+
+    func stopSubmissions() { submissions.close() }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
     func draw(in view: MTKView) {
@@ -112,15 +114,17 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             displayedStage = stage
         }
         guard view.drawableSize.height > 0 else { probe?.record(.invalidSize); return }
-        guard submissionSlots.wait(timeout: .now()) == .success else { probe?.record(.noSlot); return }
+        guard let ticket = submissions.reserve() else { probe?.record(.noSlot); return }
+        var submitted = false
+        defer { if !submitted { submissions.abandon(ticket) } }
         guard let pass = view.currentRenderPassDescriptor else {
-            probe?.record(.noRenderPass); submissionSlots.signal(); return
+            probe?.record(.noRenderPass); return
         }
         guard let drawable = view.currentDrawable else {
-            probe?.record(.noDrawable); submissionSlots.signal(); return
+            probe?.record(.noDrawable); return
         }
         guard let command = renderer.queue.makeCommandBuffer() else {
-            probe?.record(.noCommand); submissionSlots.signal(); return
+            probe?.record(.noCommand); return
         }
         let encoded = renderer.encode(scene: scene, aspect: Float(view.drawableSize.width / view.drawableSize.height),
                                       pass: pass, command: command,
@@ -132,9 +136,12 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             lastStatus = renderer.cameraStatus
             cameraStatusChanged?(renderer.cameraStatus)
         }
-        guard encoded else { probe?.record(.encodingFailed); submissionSlots.signal(); return }
-        let slots = submissionSlots
-        command.addCompletedHandler { _ in slots.signal() }
+        guard encoded else { probe?.record(.encodingFailed); return }
+        // An application callback above can synchronously stop this driver. Promote the
+        // reservation only after callbacks finish, immediately before submission.
+        guard submissions.submit(ticket) else { return }
+        submitted = true
+        command.addCompletedHandler { [submissions] _ in submissions.complete(ticket) }
         if let trackedProbe = probe {
             command.addCompletedHandler { [weak trackedProbe] buffer in
                 let event: WindowProbeDiagnostics.Event
@@ -326,6 +333,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func stopSession() {
         session.stop { driver in
+            driver.stopSubmissions()
             view?.isPaused = true
             view?.delegate = nil
             driver.inspectDrawable = nil
