@@ -106,3 +106,5 @@ Open two trusted local mesh packs with `swift run -c release aegis-demo --mesh-g
 Add `--gallery-controls` to move the camera with WASD or the arrow keys, switch sides with E, and reset with R. A consumer can pass its own main-actor update to `NativeStreetScene` and inject the same bounded input with `NativeStreetSceneSession.advance` for headless tests.
 
 See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a separate SwiftPM consumer with a versioned fixture, a deterministic playable objective, offscreen Metal readback checks, and a native window smoke.
+
+Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
