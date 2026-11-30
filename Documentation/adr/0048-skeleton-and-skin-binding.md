@@ -30,3 +30,23 @@ rest-pose identity skinning, wrong-skeleton poses, hierarchy and budget
 failures, nonfinite transforms and malformed influences. The next gate
 is a synthetic deformed mesh rendered through the actual Metal path, with
 an independent position oracle and an unchanged static-render control.
+
+## Offscreen Metal oracle
+
+`aegis-benchmark --skinning-reference` runs one bounded eight-vertex,
+two-joint fixture. A Metal compute pass applies all four validated influence
+lanes. The render pass reads the deformed positions directly on GPU.
+An independent CPU oracle blends the input position with an explicit
+quarter-turn about the child pivot and supplies a matched render control.
+
+On the M1 Max, maximum position error was 7.45 × 10⁻⁸. Both the bind-pose
+and posed silhouettes matched their controls byte for byte at 256 × 256.
+The pose changed 5,036 pixels. The working buffers charge 576 logical
+bytes excluding oracle and bind controls, the index buffer, frame targets
+and allocation overhead. In 24 compute-only command buffers after four
+warmups, GPU median and p95 were approximately 0.012 ms and 0.013 ms.
+These timings include GPU command overhead for a tiny fixture.
+
+The benchmark shades a flat silhouette. Normal and tangent deformation,
+clip playback, queue-safe palette ownership, production rendering, imported
+rigs, and a native rigged-player hook remain open.
