@@ -63,7 +63,9 @@ def main() -> None:
         sources.joinpath("main.swift").write_bytes(SOURCE.read_bytes())
         scene_sources = package / "Sources" / "SceneDocumentConsumer"
         scene_sources.mkdir(parents=True)
-        scene_sources.joinpath("main.swift").write_bytes(SCENE_PROBE_SOURCE.read_bytes())
+        # Keep this @main source out of main.swift. Swift 6.1 treats executable
+        # targets with generated resource accessors differently when both are present.
+        scene_sources.joinpath("SceneDocumentConsumer.swift").write_bytes(SCENE_PROBE_SOURCE.read_bytes())
         scene_sources.joinpath("scene-v1.json").write_bytes(SCENE_PROBE_FIXTURE.read_bytes())
         scene_sources.joinpath("mesh-9.json").write_bytes(SCENE_MESH_FIXTURE.read_bytes())
 
