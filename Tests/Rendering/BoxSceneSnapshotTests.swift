@@ -22,6 +22,37 @@ final class BoxSceneSnapshotTests: XCTestCase {
                                       boxes: Array(repeating: box, count: BoxSceneSnapshot.maximumBoxes + 1)))
     }
 
+    func testRigidBoxPairsUseActorLifetimeAndIgnoreArrayOrder() throws {
+        typealias Box = BoxSceneSnapshot.Box
+        typealias ActorID = BoxSceneSnapshot.ActorID
+        let a = ActorID(rawValue: 1), b = ActorID(rawValue: 2)
+        let replacement = ActorID(rawValue: 3)
+        func box(_ id: ActorID?, x: Float, size: Float = 1, heading: Float = 0) throws -> Box {
+            try XCTUnwrap(Box(center: [x, 2, 0], size: SIMD3(repeating: size), linearColor: [1, 0, 0],
+                             headingRadians: heading, actorID: id))
+        }
+        func snapshot(_ boxes: [Box]) -> BoxSceneSnapshot? {
+            BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8], boxes: boxes)
+        }
+        let a0 = try box(a, x: -2), b0 = try box(b, x: 2), anonymous = try box(nil, x: 0)
+        let a1 = try box(a, x: -1, heading: .pi / 2), b1 = try box(b, x: 1)
+        let previous = try XCTUnwrap(snapshot([a0, anonymous, b0]))
+        let current = try XCTUnwrap(snapshot([b1, a1, anonymous]))
+        let pairs = current.rigidBoxPairs(previous: previous)
+        XCTAssertEqual(pairs.map(\.actorID), [b, a])
+        XCTAssertEqual(pairs.map(\.previous), [b0, a0])
+        XCTAssertEqual(pairs.map(\.current), [b1, a1])
+        XCTAssertEqual(current.rigidBoxPairs(previous: nil), [])
+        XCTAssertNil(snapshot([a0, a1]))
+        XCTAssertNotNil(snapshot([anonymous, anonymous]))
+        let changedShape = try box(a, x: -1, size: 2)
+        let respawned = try box(replacement, x: 1)
+        let changed = try XCTUnwrap(snapshot([changedShape, respawned]))
+        XCTAssertEqual(changed.rigidBoxPairs(previous: previous), [])
+        let missing = try XCTUnwrap(snapshot([a0]))
+        XCTAssertEqual(current.rigidBoxPairs(previous: missing).map(\.actorID), [a])
+    }
+
     func testExplicitCameraAndBoxesRenderWithoutGameplaySnapshot() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
@@ -46,7 +77,9 @@ final class BoxSceneSnapshotTests: XCTestCase {
         let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 2, 0], size: [2, 2, 2], linearColor: [1, 0, 0]))
         let noActors = try render(boxes: [])
         let filled = try render(boxes: [box])
-        XCTAssertEqual(filled, try render(boxes: [box]))
+        let identified = try XCTUnwrap(BoxSceneSnapshot.Box(center: box.center, size: box.size,
+                                                             linearColor: box.linearColor, actorID: .init(rawValue: 1)))
+        XCTAssertEqual(filled, try render(boxes: [identified]))
         XCTAssertGreaterThan(zip(noActors, filled).filter { $0 != $1 }.count, 500)
         XCTAssertNotEqual(filled, try render(eye: [4, 3, 8], boxes: [box]))
         XCTAssertNil(renderer.cameraDiagnostic)
