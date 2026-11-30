@@ -97,13 +97,14 @@ def synthetic_png(width, height, rgba):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def textured_fixture():
+def textured_fixture(pixels=None):
     document = fixture()
     entry = document["buffers"][0]
     prefix = "data:application/octet-stream;base64,"
     binary = bytearray(base64.b64decode(entry["uri"][len(prefix):], validate=True))
-    pixels = bytes((255, 0, 0, 255, 0, 128, 0, 255,
-                    0, 0, 255, 255, 240, 240, 240, 255))
+    if pixels is None:
+        pixels = bytes((255, 0, 0, 255, 0, 128, 0, 255,
+                        0, 0, 255, 255, 240, 240, 240, 255))
     encoded = synthetic_png(2, 2, pixels)
     binary.extend(b"\0" * (-len(binary) % 4))
     view = len(document["bufferViews"])
@@ -189,6 +190,40 @@ def main():
         if base64.b64decode(packed_map["linearRGBA"]) != expected_pixels:
             raise SystemExit("embedded metallic-roughness map did not preserve linear channel bytes")
 
+        normal_document, normal_pixels = textured_fixture(
+            bytes((128, 245, 176, 255, 128, 10, 176, 255,
+                   128, 128, 255, 255, 128, 128, 255, 255))
+        )
+        material = normal_document["materials"][0]
+        material["normalTexture"] = material["pbrMetallicRoughness"].pop("baseColorTexture")
+        normal_document["samplers"][0]["minFilter"] = 9987
+        buffer = normal_document["buffers"][0]
+        prefix, encoded = buffer["uri"].split(",", 1)
+        binary = bytearray(base64.b64decode(encoded, validate=True))
+        binary.extend(b"\0" * (-len(binary) % 4))
+        tangent = struct.pack("<16f", *([1, 0, 0, -1] * 4))
+        view = len(normal_document["bufferViews"])
+        normal_document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary),
+                                               "byteLength": len(tangent), "target": 34962})
+        binary.extend(tangent)
+        buffer["uri"] = prefix + "," + base64.b64encode(binary).decode("ascii")
+        buffer["byteLength"] = len(binary)
+        attributes = normal_document["meshes"][0]["primitives"][0]["attributes"]
+        attributes["TANGENT"] = len(normal_document["accessors"])
+        normal_document["accessors"].append({"bufferView": view, "componentType": 5126,
+                                             "count": 4, "type": "VEC4"})
+        normal_source = root / "normal.glb"
+        normal_source.write_bytes(make_glb(normal_document))
+        normal_output = root / "normal.mesh.json"
+        result = invoke(executable, normal_source, normal_output)
+        if result.returncode != 0:
+            raise SystemExit(f"embedded normal map failed: {result.stdout}{result.stderr}")
+        normal_pack = json.loads(normal_output.read_text(encoding="utf-8"))
+        normal_map = normal_pack["materials"][0]["normalMap"]
+        if (base64.b64decode(normal_map["linearRGBA"]) != normal_pixels
+                or normal_pack["vertices"][0][8:] != [1, 0, 0, -1]):
+            raise SystemExit("embedded normal map or authored tangent was changed by compilation")
+
         bad_glb = root / "bad.glb"
         bad_glb.write_bytes(b"glTF" + b"\0" * 20)
         bad_glb_output = root / "should-not-exist-glb.json"
@@ -216,7 +251,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB and linear texture checks, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB, linear texture and tangent checks, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

@@ -185,6 +185,78 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         }
     }
 
+    private func normalFixture(green: UInt8 = 245, blue: UInt8 = 176,
+                               tangents: [[Float]]? = Array(repeating: [1, 0, 0, -1], count: 4)) throws -> [String: Any] {
+        let png = try makePNG(width: 1, height: 1, rgba: [128, green, blue, 255])
+        var root = try syntheticObject(baseColorImages: [png], firstTangents: tangents)
+        root["samplers"] = [["magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071]]
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
+        pbr.removeValue(forKey: "baseColorTexture")
+        materials[0]["pbrMetallicRoughness"] = pbr
+        materials[0]["normalTexture"] = ["index": 0]
+        root["materials"] = materials
+        return root
+    }
+
+    func testNormalMapPreservesLinearPixelsAndAuthoredTangentFrames() throws {
+        var root = try normalFixture()
+        let (binaryRoot, binary) = try binaryData(from: root)
+        let pack = try GLTFStaticMeshCompiler.compile(json(root))
+        XCTAssertEqual(pack, try GLTFStaticMeshCompiler.compileGLB(makeGLB(json(binaryRoot), binary: binary)))
+        let mesh = try StaticMeshPack.decode(pack)
+        XCTAssertEqual(mesh.materials[0].normalMap?.rgba, [128, 245, 176, 255])
+        XCTAssertNil(mesh.materials[1].normalMap)
+        XCTAssertEqual(mesh.vertices.prefix(4).map(\.tangent), Array(repeating: SIMD4<Float>(1, 0, 0, -1), count: 4))
+        XCTAssertEqual(mesh.vertices.suffix(4).map(\.tangent), Array(repeating: SIMD4<Float>(0, 1, 0, 1), count: 4))
+
+        for tangents: [[Float]]? in [
+            nil,
+            Array(repeating: [0, 0, 1, 1], count: 4),
+            Array(repeating: [0.5, 0, 0, 1], count: 4),
+            Array(repeating: [1, 0, 0, 0], count: 4),
+            [[1, 0, 0, -1], [1, 0, 0, 1], [1, 0, 0, 1], [1, 0, 0, 1]],
+            Array(repeating: [1, 0, 0, 1], count: 3)
+        ] {
+            XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(normalFixture(tangents: tangents))))
+        }
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(normalFixture(blue: 100))))
+
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        for info: [String: Any] in [["index": 2], ["index": 0, "texCoord": 1], ["index": 0, "scale": 0.5]] {
+            materials[0]["normalTexture"] = info
+            root["materials"] = materials
+            XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+        }
+    }
+
+    func testImportedNormalMapHandednessChangesOnlyItsMaterialOnMetal() throws {
+        func frame(_ sign: Float, _ green: UInt8) throws -> [UInt8] {
+            let root = try normalFixture(green: green, tangents: Array(repeating: [1, 0, 0, sign], count: 4))
+            return try render(StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(json(root))))
+        }
+        let positive = try frame(1, 245)
+        let negative = try frame(-1, 245)
+        let inverseGreen = try frame(1, 10)
+        var changedLeft = 0
+        for y in 72..<184 {
+            for x in 55..<202 where x < 120 || x >= 136 {
+                let i = (y * 256 + x) * 4
+                for channel in 0..<3 {
+                    if abs(Int(negative[i + channel]) - Int(inverseGreen[i + channel])) > 1 {
+                        return XCTFail("Tangent handedness and inverse green did not agree.")
+                    }
+                }
+                let delta = (0..<3).map { abs(Int(negative[i + $0]) - Int(positive[i + $0])) }.max() ?? 0
+                if delta > 1 {
+                    if x < 120 { changedLeft += 1 }
+                    else { return XCTFail("Normal map changed the neighboring material region.") }
+                }
+            }
+        }
+        XCTAssertGreaterThan(changedLeft, 20)
+    }
+
     func testStaticGLBCompilesToTheSameDeterministicV5Pack() throws {
         let jsonRoot = try syntheticObject()
         let jsonInput = try json(jsonRoot)
@@ -452,7 +524,8 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
 
     private func syntheticGLTF() throws -> Data { try json(syntheticObject()) }
 
-    private func syntheticObject(baseColorImages: [Data] = [], mimeType: String = "image/png") throws -> [String: Any] {
+    private func syntheticObject(baseColorImages: [Data] = [], mimeType: String = "image/png",
+                                 firstTangents: [[Float]]? = nil) throws -> [String: Any] {
         var binary = Data()
         var views: [[String: Any]] = []
         var accessors: [[String: Any]] = []
@@ -498,8 +571,12 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
             let uv = appendFloatView(uvs, count: 4, type: "VEC2")
             let indices = appendIndexView()
             let material = primitives.count
-            primitives.append(["attributes": ["POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv],
-                               "indices": indices, "material": material, "mode": 4])
+            var attributes = ["POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv]
+            if material == 0, let firstTangents {
+                attributes["TANGENT"] = appendFloatView(firstTangents.flatMap { $0 },
+                                                       count: firstTangents.count, type: "VEC4")
+            }
+            primitives.append(["attributes": attributes, "indices": indices, "material": material, "mode": 4])
         }
 
         var imageEntries: [[String: Any]] = []
