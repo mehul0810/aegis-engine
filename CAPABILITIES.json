@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "project": "AEGIS Engine",
+  "worldExtent": {
+    "policy": "game_defined",
+    "engineWideMaximumExtentMeters": null,
+    "meaning": "The engine defines no global map-area or world-coordinate maximum. Each game chooses its world extent and partitioning, subject to its own hardware and content budgets.",
+    "boundedOperations": "Bound each input file, asset, partition, decompression operation, active work set, resident resource budget, and allocation. Local safety limits do not cap the total world extent.",
+    "labFormats": [
+      {
+        "id": "StreetPack",
+        "scope": "laboratory_only",
+        "limits": {
+          "maximumBytes": 32768,
+          "maximumBuildings": 64,
+          "maximumInteriors": 8,
+          "maximumFootprintMeters": 256,
+          "maximumAbsoluteCoordinateMeters": 1024
+        },
+        "evidence": ["Sources/Assets/StreetPack.swift", "Tests/Security/ScenePackTests.swift"]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "id": "repository.ai_tool_workflow",
+      "area": "tooling",
+      "status": "implemented_limited",
+      "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout.",
+      "limitations": "No agent gateway, model service, game generator, or automated cross-tool compatibility matrix is provided.",
+      "evidence": ["AGENTS.md", "GEMINI.md", ".github/copilot-instructions.md", "Documentation/architecture/ai-compatible-development.md"]
+    },
+    {
+      "id": "external_game_consumer",
+      "area": "tooling",
+      "status": "partial",
+      "summary": "SwiftPM exposes engine library products and a native lab executable that can be inspected and consumed from Swift code.",
+      "limitations": "No stable external game SDK, project template, general scene API, or project generator is available; the platform interface is provisional.",
+      "evidence": ["Package.swift", "README.md", "Documentation/architecture/ai-compatible-development.md"]
+    },
+    {
+      "id": "static_mesh_and_material_pack",
+      "area": "assets",
+      "status": "implemented_limited",
+      "summary": "Validated static-mesh packs V1-V5 support bounded geometry, mesh-local material handles, and selected material maps.",
+      "limitations": "Bootstrap data format, not a stable SDK or a general material registry, streaming system, or production asset pipeline.",
+      "evidence": ["Sources/Assets/StaticMeshPack.swift", "Sources/Core/SceneMesh.swift", "Documentation/development/static-mesh.md", "Tests/Security/StaticMeshPackTests.swift"]
+    },
+    {
+      "id": "offline_static_gltf_compiler",
+      "area": "assets",
+      "status": "implemented_limited",
+      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON subset into the existing V5 mesh format.",
+      "limitations": "No general glTF support, external resources, animation, skinning, full scene graph, or production asset pipeline.",
+      "evidence": ["Sources/Assets/GLTFStaticMeshCompiler.swift", "Scripts/test-static-gltf-compiler.py", "Tests/Rendering/GLTFStaticMeshCompilerTests.swift", "Documentation/development/static-mesh.md"]
+    },
+    {
+      "id": "pbr_materials_and_hdr",
+      "area": "rendering",
+      "status": "partial",
+      "summary": "The lab has bounded metallic-roughness and normal-map paths, selected instanced material groups, linear offscreen HDR, and an SDR tone-map resolve.",
+      "limitations": "Not a production renderer; calibrated exposure, display HDR output, general material management, and representative game-art acceptance remain open.",
+      "evidence": ["Documentation/architecture/render-capability-audit.md", "Sources/Render/StreetRenderer.swift", "Shaders/Geometry/Street.metal"]
+    },
+    {
+      "id": "directional_shadows",
+      "area": "rendering",
+      "status": "partial",
+      "summary": "An opt-in bounded single directional shadow map has synthetic Metal controls.",
+      "limitations": "No cascaded shadow system or production-scene acceptance.",
+      "evidence": ["Sources/Render/StreetDirectionalShadow.swift", "Benchmarks/GPU/ShadowReference.swift", "Documentation/adr/0006-directional-shadow-reference.md"]
+    },
+    {
+      "id": "diffuse_image_based_lighting",
+      "area": "rendering",
+      "status": "partial",
+      "summary": "An opt-in bounded equirectangular probe is reduced to nine diffuse spherical-harmonic coefficients for selected material paths.",
+      "limitations": "No specular image lighting, local probe blending, probe residency system, or production environment validation.",
+      "evidence": ["Sources/Render/StreetDiffuseEnvironmentProbe.swift", "Documentation/adr/0021-diffuse-image-probe.md", "Documentation/architecture/render-capability-audit.md"]
+    },
+    {
+      "id": "temporal_reconstruction_and_metalfx",
+      "area": "rendering",
+      "status": "research_only",
+      "summary": "Static history and a synthetic offscreen MetalFX pilot exist as diagnostic experiments.",
+      "limitations": "No production temporal color history or interactive MetalFX integration; quality and ghosting gates remain open.",
+      "evidence": ["Benchmarks/GPU/MetalFXPilot.swift", "Documentation/adr/0016-metalfx-offscreen-pilot.md", "Documentation/architecture/render-capability-audit.md"]
+    },
+    {
+      "id": "generic_world_streaming",
+      "area": "world",
+      "status": "missing",
+      "summary": "World extent is game-defined, but a generic partition, streaming, residency, and lifecycle API is not implemented.",
+      "limitations": "The current bundled StreetPack is a small lab-only format and cannot represent an unbounded or general game world.",
+      "evidence": ["Documentation/architecture/runtime-plan.md", "Sources/Assets/StreetPack.swift", "Documentation/architecture/charter.md"]
+    },
+    {
+      "id": "skeletal_animation_runtime",
+      "area": "motion",
+      "status": "missing",
+      "summary": "A generic rig, skin, animation, and GPU skinning runtime is not available.",
+      "limitations": "The current lab character representation is not a production rigged-player path.",
+      "evidence": ["Documentation/architecture/runtime-plan.md", "Documentation/architecture/charter.md"]
+    },
+    {
+      "id": "production_physics",
+      "area": "simulation",
+      "status": "missing",
+      "summary": "The engine does not provide a production rigid-body physics integration.",
+      "limitations": "Current lab movement and collision behavior does not establish general vehicle or character physics.",
+      "evidence": ["Documentation/development/repository-and-stack.md", "Documentation/architecture/runtime-plan.md"]
+    },
+    {
+      "id": "interactive_4k_60_on_m1_max",
+      "area": "performance",
+      "status": "unverified",
+      "summary": "Sustained visible 4K output at 60 FPS on an M1 Max with 32 GB is the first reference target.",
+      "limitations": "Offscreen rendering, smoke frames, requested cadence, and drawable dimensions do not establish representative interactive frame pacing.",
+      "evidence": ["Documentation/architecture/charter.md", "Documentation/architecture/render-roadmap.md", "Documentation/development/first-game-gate.md"]
+    }
+  ]
+}

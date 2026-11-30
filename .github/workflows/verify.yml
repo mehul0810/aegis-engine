@@ -13,6 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
+      - run: python3 Scripts/test-capabilities.py
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: python3 Scripts/test-analyze-frame-intervals.py
       - run: swift test

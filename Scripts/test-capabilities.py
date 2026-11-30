@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Regression tests for the AI-readable capability contract."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("validate_capabilities", ROOT / "Scripts/validate-capabilities.py")
+assert SPEC is not None and SPEC.loader is not None
+validator = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(validator)
+
+
+class CapabilityRegistryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        document, error = validator.load_registry()
+        if error is not None:
+            raise AssertionError(error)
+        cls.document = document
+
+    def test_repository_registry_and_evidence_are_valid(self) -> None:
+        self.assertEqual(validator.validate_document(self.document), [])
+
+    def test_world_extent_is_game_defined_and_lab_bounds_stay_local(self) -> None:
+        world = self.document["worldExtent"]
+        self.assertEqual(world["policy"], "game_defined")
+        self.assertIsNone(world["engineWideMaximumExtentMeters"])
+        street = next(item for item in world["labFormats"] if item["id"] == "StreetPack")
+        self.assertEqual(street["scope"], "laboratory_only")
+        self.assertEqual(street["limits"]["maximumFootprintMeters"], 256)
+
+    def test_duplicate_ids_and_unknown_status_are_rejected(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        candidate["capabilities"][1]["id"] = candidate["capabilities"][0]["id"]
+        candidate["capabilities"][0]["status"] = "production_ready"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("duplicate identifier" in error for error in errors))
+        self.assertTrue(any("unsupported maturity status" in error for error in errors))
+
+    def test_global_map_limit_and_wrong_lab_limit_are_rejected(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        candidate["worldExtent"]["engineWideMaximumExtentMeters"] = 256
+        candidate["worldExtent"]["labFormats"][0]["limits"]["maximumFootprintMeters"] = 512
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("no global map extent cap" in error for error in errors))
+        self.assertTrue(any("StreetPack lab-only limits" in error for error in errors))
+
+    def test_evidence_path_traversal_is_rejected(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        candidate["capabilities"][0]["evidence"][0] = "../private-game/asset"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("escapes repository" in error for error in errors))
+
+    def test_registry_size_is_bounded_before_json_decode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "oversized.json"
+            path.write_bytes(b"{" + b" " * validator.MAX_REGISTRY_BYTES)
+            document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIn("exceeds", error)
+
+    def test_streetpack_registry_bounds_match_source(self) -> None:
+        source = (ROOT / "Sources/Assets/StreetPack.swift").read_text(encoding="utf-8")
+        self.assertIn("maximumBytes = 32 * 1024", source)
+        self.assertIn("maximumBuildings = 64", source)
+        self.assertIn("maximumInteriors = 8", source)
+        self.assertIn("dimensions.x <= 256", source)
+        self.assertIn("dimensions.y <= 256", source)
+        self.assertIn("abs($0) <= 1024", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

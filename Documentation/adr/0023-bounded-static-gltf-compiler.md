@@ -1,4 +1,4 @@
-# ADR 0006: Bounded offline static glTF compiler
+# ADR 0023: Bounded offline static glTF compiler
 
 ## Status
 

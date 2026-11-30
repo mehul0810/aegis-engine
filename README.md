@@ -3,6 +3,12 @@
 
 A native macOS game-engine project for Apple Silicon, built around an original, separate open-world game. This first checkpoint is an **engineering lab**, not the production-quality vertical slice or a downloadable game release.
 
+## AI coding tools
+
+AI coding tools can work directly in this repository. [`AGENTS.md`](AGENTS.md) is the canonical instruction source; [`CAPABILITIES.json`](CAPABILITIES.json) lists what exists and its limits; the [AI-compatible development guide](Documentation/architecture/ai-compatible-development.md) describes the current workflow and gaps. No MCP gateway or model service is required. The engine does not yet provide a stable production SDK, project generator, or one-shot game builder, so agents must use the APIs and commands that exist and report unsupported requirements instead of guessing.
+
+Games define their own world extent. The current 256 m `StreetPack` bound belongs only to a bundled lab format; it is not an engine-wide map limit. Large worlds still need game-selected streaming and resource budgets, with bounded individual inputs and active work.
+
 ## Run locally
 
 Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:

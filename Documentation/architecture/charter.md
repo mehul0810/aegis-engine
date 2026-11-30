@@ -36,7 +36,9 @@ AEGIS is an original, native ARM64 engine for Apple Silicon. Monsoon Republic, t
 | Mode | Offline single player | Optional multiplayer |
 | Hardware | M1 Max, 32 GB unified memory | Capability-based Apple Silicon tiers; other minimum requirements to be determined |
 
-Targets are not results. First unlock a single authored street-to-interior route, then expand toward the stated vertical slice only after its visual, gameplay, hardware and resource checks. Registered, active, dormant and streamed-out entity counts must be reported separately.
+The 0.25 km² first-slice area and 64+ km² long-term goal are game milestones, not engine size limits. Each game defines its total world extent and world partitioning. The engine should not enforce a global map-area or coordinate maximum; it should bound individual inputs, cells/sectors, active work, residency, and allocations so large worlds can be streamed within game-selected hardware budgets.
+
+Targets are not results. First unlock a single authored street-to-interior route, then expand toward the stated vertical slice only after its visual, gameplay, hardware and resource checks. Registered, active, dormant and streamed-out entity counts must be reported separately. The current bundled `StreetPack` is a lab-only format with a 256 m footprint cap and ±1,024 m coordinate bound; these limits do not apply to a general engine world API.
 
 ## Governance
 

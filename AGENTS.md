@@ -9,3 +9,11 @@ Keep modularity, performance, security, scalability, maintainability, and access
 - Report measured results and untested claims separately. Do not describe the lab as production game art, a stable SDK, or proof of 4K/30 on a base M1.
 
 Use Conventional Commits and record significant decisions as ADRs under `Documentation/adr`. Review the [charter](Documentation/architecture/charter.md) and [roadmap](ROADMAP.md) before expanding scope. Keep planned gates distinct from demonstrated results.
+
+## AI coding tools
+
+`AGENTS.md` is the repository's canonical coding-agent instruction file. Tool-specific instruction files should point here and stay short; do not maintain conflicting copies. AI tools work directly in a checkout using the repository, shell, SwiftPM, and GitHub workflows. Do not add a required MCP gateway, model service, API key, or AI runtime dependency.
+
+Before using an API or claiming support, read [`CAPABILITIES.json`](CAPABILITIES.json) and follow its evidence links. It describes current limits, not a promise that every listed path is a stable SDK. Unknown or missing capabilities must be reported as such; do not invent commands or APIs. Use one user request as an iterative development objective: inspect, implement a bounded slice, run the relevant checks, repair failures, and report measured evidence and gaps.
+
+Keep a consuming game's rules, authored assets, credentials, and private fixtures in its own repository. Pin consumers to an exact reviewed AEGIS revision. A game chooses its world extent and loading model: AEGIS must not impose an engine-wide map-area or world-coordinate maximum. Individual files, assets, sectors, active work, resident resources, and allocations still need explicit safety budgets. The bundled `StreetPack` is a small lab fixture format, not a general world API.
