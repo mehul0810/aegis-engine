@@ -14,7 +14,9 @@ final class RegisteredMeshMotionTests: XCTestCase {
                                            indices: [0, 1, 2, 0, 2, 3], linearColor: [1, 0, 0]))
         let handle = SceneMeshResourceTable.Handle(rawValue: 1)
         let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]))
-        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, meshTable: table)
+        let occluderMesh = try XCTUnwrap(SceneMesh(vertices: mesh.vertices, indices: mesh.indices, linearColor: [0, 1, 0]))
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                          decoration: occluderMesh, meshTable: table)
         XCTAssertThrowsError(try RegisteredMeshMotionDiagnostic(device: device, width: Int.max, height: 1))
         let diagnostic = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side)
         let plan = try XCTUnwrap(OffscreenFramePlan(width: side, height: side, maximumBufferBytes: device.maxBufferLength,
@@ -120,6 +122,27 @@ final class RegisteredMeshMotionTests: XCTestCase {
             return (start..<(start + 3)).contains { pixels[$0] != emptyPixels[$0] }
         }
         XCTAssertEqual(eligible, colorMask)
+
+        let coplanar = try XCTUnwrap(Placement(translation: newPlacement.translation, headingRadians: newPlacement.headingRadians))
+        let overlay = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
+                                                     boxes: [], meshPlacements: [coplanar, newPlacement]))
+        let onlyCover = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
+                                                       boxes: [], meshPlacements: [coplanar]))
+        let (_, tiedVectors, tiedPixels) = try render(overlay, previous: current)
+        XCTAssertEqual(tiedPixels, try plainPixels(onlyCover))
+        XCTAssertNotEqual(tiedPixels, pixels)
+        XCTAssertEqual(tiedVectors.filter { $0.z == 1 }.count, 0, "Depth ties must suppress motion")
+
+        let behind = try XCTUnwrap(Placement(translation: newPlacement.translation - [0, 0, 0.3],
+                                              headingRadians: newPlacement.headingRadians))
+        let separated = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
+                                                       boxes: [], meshPlacements: [behind, newPlacement]))
+        XCTAssertEqual(try render(separated, previous: current).1, stationary)
+        let untrackedInstance = try XCTUnwrap(Placement(translation: newPlacement.translation,
+                                                         headingRadians: newPlacement.headingRadians, resource: handle))
+        let duplicateSurface = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
+                                                              boxes: [], meshPlacements: [untrackedInstance, newPlacement]))
+        XCTAssertTrue(try render(duplicateSurface, previous: current).1.allSatisfy { $0 == .zero })
 
         let invalid = bindings.makeScenePass()
         let invalidCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())

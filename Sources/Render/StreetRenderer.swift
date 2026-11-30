@@ -109,6 +109,7 @@ public final class StreetRenderer {
         var firstTint: SIMD3<Float> { materials[draws[0].material]!.tint }
     }
     private let decoration: Decoration?
+    private let supportsMeshMotionCoverage: Bool
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
     private var meshResourceOrder: [SceneMeshResourceTable.Handle]
@@ -193,6 +194,7 @@ public final class StreetRenderer {
             throw RenderError.badCommand("Motion diagnostic layout exceeds the bounded street limits")
         }
         motionDiagnosticsEnabled = enableMotionDiagnostics
+        supportsMeshMotionCoverage = StreetGeometryBudget.supports(layout)
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
         cameraSession = session
@@ -573,13 +575,14 @@ public final class StreetRenderer {
 
     /// A serial offscreen probe. Reuse only the immediately previous frame from
     /// a completed command, and pass nil on cuts, skips, errors or changed targets.
-    /// A depth tie can match another surface at the same depth. Prior occlusion and
-    /// surface ownership are outside the projection diagnostic.
+    /// Current pixels with multiple matching depth fragments emit zero.
+    /// Previous surface visibility remains outside the projection diagnostic.
     package func encodeRegisteredMeshMotion(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
                                             command: any MTLCommandBuffer, diagnostic: RegisteredMeshMotionDiagnostic,
                                             previous: RegisteredMeshMotionDiagnostic.Frame?) -> RegisteredMeshMotionDiagnostic.Frame? {
         let output = diagnostic.texture
-        guard let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
+        guard supportsMeshMotionCoverage,
+              let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
               output.device === device, color.device === device, depth.device === device, command.retainedReferences,
               color.pixelFormat == ToneMapPass.outputFormat, depth.pixelFormat == Self.depthFormat,
               color.textureType == .type2D, depth.textureType == .type2D,
@@ -597,6 +600,14 @@ public final class StreetRenderer {
             return nil
         }
 
+        let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
+        let prior = previous.flatMap { $0.owner === diagnostic.owner ? $0 : nil }
+        let pairs = poses.rigidPairs(previous: prior?.poses)
+        if !pairs.isEmpty {
+            guard encodeMeshMotionCoverage(snapshot: snapshot, depth: depth, viewProjection: viewProjection,
+                                           diagnostic: diagnostic, command: command) else { return nil }
+        }
+
         let vectors = MTLRenderPassDescriptor()
         vectors.colorAttachments[0].texture = output
         vectors.colorAttachments[0].loadAction = .clear
@@ -609,15 +620,15 @@ public final class StreetRenderer {
         encoder.label = "Registered mesh motion projection"
         encoder.setRenderPipelineState(diagnostic.pipeline)
         encoder.setDepthStencilState(diagnostic.depthState)
-        let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
         var currentMatrix = viewProjection
         encoder.setVertexBytes(&currentMatrix, length: MemoryLayout<simd_float4x4>.stride, index: 2)
-        if let previous, previous.owner === diagnostic.owner {
-            var uniform = StreetMotionUniform(previousViewProjection: previous.viewProjection,
+        if let prior, !pairs.isEmpty {
+            var uniform = StreetMotionUniform(previousViewProjection: prior.viewProjection,
                                                viewportAndPair: [Float(output.width), Float(output.height), 1, 0])
             encoder.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
             encoder.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
-            for pair in poses.rigidPairs(previous: previous.poses) {
+            encoder.setFragmentTexture(diagnostic.coverage, index: 0)
+            for pair in pairs {
                 guard let handle = pair.current.resource, let mesh = meshResources[handle] else { continue }
                 var current = Instance(pair.current.translation, SIMD3(repeating: pair.current.uniformScale),
                                        .zero, heading: pair.current.headingRadians)
@@ -632,6 +643,58 @@ public final class StreetRenderer {
         }
         encoder.endEncoding()
         return .init(owner: diagnostic.owner, poses: poses, viewProjection: viewProjection)
+    }
+
+    private func encodeMeshMotionCoverage(snapshot: BoxSceneSnapshot, depth: any MTLTexture,
+                                          viewProjection: simd_float4x4, diagnostic: RegisteredMeshMotionDiagnostic,
+                                          command: any MTLCommandBuffer) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = diagnostic.coverage
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .load
+        pass.depthAttachment.storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        encoder.label = "Registered mesh depth coverage"
+        encoder.setRenderPipelineState(diagnostic.coveragePipeline)
+        encoder.setDepthStencilState(diagnostic.depthState)
+        var camera = Camera(viewProjection: viewProjection, eye: .zero, lightPositionRange: .zero,
+                            lightColorIntensity: .zero, lightRegion: .zero)
+        encoder.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
+        encoder.setVertexBuffer(mesh, offset: 0, index: 0)
+        encoder.setVertexBuffer(street, offset: 0, index: 1)
+        // Replaying even culled procedural boxes can only increase the count.
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
+        let boxes = snapshot.boxes.map { Instance($0.center, $0.size, .zero, heading: $0.headingRadians) }
+        if !boxes.isEmpty {
+            boxes.withUnsafeBytes {
+                if let address = $0.baseAddress { encoder.setVertexBytes(address, length: $0.count, index: 1) }
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: boxes.count)
+        }
+        func draw(_ mesh: Decoration, instance: Instance) {
+            var instance = instance
+            if let tangents = mesh.tangents {
+                encoder.setRenderPipelineState(diagnostic.tangentCoveragePipeline)
+                encoder.setVertexBuffer(tangents, offset: 0, index: 3)
+            } else {
+                encoder.setRenderPipelineState(diagnostic.coveragePipeline)
+            }
+            encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+            encoder.setVertexBytes(&instance, length: MemoryLayout<Instance>.stride, index: 1)
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount, indexType: .uint16,
+                                           indexBuffer: mesh.indices, indexBufferOffset: 0)
+        }
+        for placement in snapshot.meshPlacements ?? [] {
+            let resource = placement.resource.map { meshResources[$0] } ?? decoration
+            guard let resource else { continue }
+            draw(resource, instance: Instance(placement.translation, SIMD3(repeating: placement.uniformScale),
+                                              .zero, heading: placement.headingRadians))
+        }
+        encoder.endEncoding()
+        return true
     }
 
     /// Encodes deformation followed by the explicit scene. Commit the supplied command

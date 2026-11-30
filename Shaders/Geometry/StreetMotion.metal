@@ -40,8 +40,7 @@ vertex MotionVarying street_registered_motion_vertex(uint vid [[vertex_id]],
     return out;
 }
 
-fragment float4 street_motion_static(MotionVarying in [[stage_in]],
-                                     constant MotionUniform &motion [[buffer(0)]]) {
+static float4 projectStreetMotion(MotionVarying in, constant MotionUniform &motion) {
     float4 previous = in.previousClip;
     if (motion.viewportAndPair.z < 0.5f || !all(isfinite(previous)) || previous.w <= 0.0f ||
         previous.z < 0.0f || previous.z > previous.w) return float4(0.0f);
@@ -54,6 +53,21 @@ fragment float4 street_motion_static(MotionVarying in [[stage_in]],
     // B is static-point projection availability. A remains zero: previous
     // depth, identity, disocclusion and temporal reuse are unverified.
     return float4(displacement, 1.0f, 0.0f);
+}
+
+fragment float4 street_motion_static(MotionVarying in [[stage_in]],
+                                     constant MotionUniform &motion [[buffer(0)]]) {
+    return projectStreetMotion(in, motion);
+}
+
+fragment float registered_mesh_coverage() { return 1.0f; }
+
+fragment float4 street_registered_motion(MotionVarying in [[stage_in]],
+                                         constant MotionUniform &motion [[buffer(0)]],
+                                         texture2d<float, access::read> coverage [[texture(0)]]) {
+    // Accept a projection only if this is the sole matching current fragment.
+    if (coverage.read(uint2(in.position.xy)).r != 1.0f) return float4(0.0f);
+    return projectStreetMotion(in, motion);
 }
 
 fragment float4 street_motion_unsupported() { return float4(0.0f); }
