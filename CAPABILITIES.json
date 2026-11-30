@@ -168,8 +168,8 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON subset into the existing V5 mesh format.",
-      "limitations": "No general glTF support, external resources, animation, skinning, full scene graph, or production asset pipeline.",
+      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format.",
+      "limitations": "No general glTF support, external resources, textures, animation, skinning, full scene graph, or production asset pipeline.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
@@ -382,8 +382,8 @@
       "area": "assets",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A bounded static glTF JSON subset compiles into the existing versioned V5 mesh pack.",
-      "limitations": "No general production importer/compiler, GLB or external buffers, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
+      "summary": "A bounded static glTF JSON and GLB subset compiles into the existing versioned V5 mesh pack.",
+      "limitations": "No general production importer/compiler, external buffers, textures, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Documentation/development/static-mesh.md",
@@ -627,7 +627,7 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Extend the bounded static compiler only with an explicitly documented format subset and deterministic authored fixture; keep importer limits, provenance, malformed-input tests, and renderer consumption in one end-to-end gate.",
+      "nextGate": "Replace the bootstrap JSON mesh pack with a versioned binary runtime package only after specifying stable section layouts, material/image ownership, compatibility with V1–V5, and per-asset budgets. Prove the package with the existing synthetic glTF/GLB source and renderer consumer before adding broader import features.",
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
       "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",

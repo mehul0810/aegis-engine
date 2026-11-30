@@ -86,6 +86,86 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertGreaterThan(blueCoverage, 100, "The second imported material was not visible in the Metal output.")
     }
 
+    func testStaticGLBCompilesToTheSameDeterministicV5Pack() throws {
+        let jsonRoot = try syntheticObject()
+        let jsonInput = try json(jsonRoot)
+        var glbRoot = jsonRoot
+        var buffers = try XCTUnwrap(glbRoot["buffers"] as? [[String: Any]])
+        let uri = try XCTUnwrap(buffers[0]["uri"] as? String)
+        let prefix = "data:application/octet-stream;base64,"
+        let binary = try XCTUnwrap(Data(base64Encoded: String(uri.dropFirst(prefix.count))))
+        buffers[0] = ["byteLength": binary.count]
+        glbRoot["buffers"] = buffers
+        let glbInput = try makeGLB(json(glbRoot), binary: binary)
+
+        let jsonOutput = try GLTFStaticMeshCompiler.compile(jsonInput)
+        let glbOutput = try GLTFStaticMeshCompiler.compileGLB(glbInput)
+        XCTAssertEqual(glbOutput, jsonOutput)
+        XCTAssertEqual(try GLTFStaticMeshCompiler.compileGLB(glbInput), glbOutput)
+    }
+
+    func testGLBValidatesChunkStructureAndBinaryPadding() throws {
+        var root = try syntheticObject()
+        var buffers = try XCTUnwrap(root["buffers"] as? [[String: Any]])
+        let uri = try XCTUnwrap(buffers[0]["uri"] as? String)
+        let prefix = "data:application/octet-stream;base64,"
+        let binary = try XCTUnwrap(Data(base64Encoded: String(uri.dropFirst(prefix.count))))
+        buffers[0] = ["byteLength": binary.count + 1]
+        root["buffers"] = buffers
+        let paddedBinary = binary + Data([0])
+        let validPadded = try makeGLB(json(root), binary: paddedBinary)
+        XCTAssertNoThrow(try GLTFStaticMeshCompiler.compileGLB(validPadded))
+
+        var badMagic = validPadded
+        badMagic[0] = 0
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(badMagic))
+
+        var badLength = validPadded
+        writeUInt32LE(UInt32(validPadded.count - 1), at: 8, in: &badLength)
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(badLength))
+
+        var badVersion = validPadded
+        writeUInt32LE(1, at: 4, in: &badVersion)
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(badVersion))
+
+        var badChunk = validPadded
+        badChunk[16] = 0
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(badChunk))
+
+        var nonzeroPadding = validPadded
+        nonzeroPadding[nonzeroPadding.count - 1] = 1
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(nonzeroPadding))
+
+        var oversizedBinaryChunk = validPadded
+        let binaryHeader = 20 + Int(readUInt32LE(validPadded, at: 12))
+        writeUInt32LE(UInt32(GLTFStaticMeshCompiler.maximumBufferBytes + 4), at: binaryHeader,
+                      in: &oversizedBinaryChunk)
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(oversizedBinaryChunk))
+
+        var extraChunk = validPadded
+        appendUInt32LE(4, to: &extraChunk)
+        appendUInt32LE(0x1234_5678, to: &extraChunk)
+        extraChunk.append(contentsOf: [0, 0, 0, 0])
+        writeUInt32LE(UInt32(extraChunk.count), at: 8, in: &extraChunk)
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(extraChunk))
+
+        buffers[0] = ["byteLength": binary.count]
+        root["buffers"] = buffers
+        let missingBinary = try makeGLB(json(root), binary: nil)
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(missingBinary))
+        let tooMuchPadding = try makeGLB(json(root), binary: binary + Data(repeating: 0, count: 4))
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(tooMuchPadding))
+
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(Data(count: 19))) {
+            XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .malformed)
+        }
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileGLB(
+            Data(count: GLTFStaticMeshCompiler.maximumInputBytes + 1)
+        )) {
+            XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .tooLarge)
+        }
+    }
+
     func testRejectsExternalResourcesTransformsTexturesAndBadRanges() throws {
         var root = try syntheticObject()
         root["buffers"] = [["uri": "../asset.bin", "byteLength": 256]]
@@ -222,5 +302,45 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
 
     private func json(_ object: Any) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    private func makeGLB(_ json: Data, binary: Data?) throws -> Data {
+        var jsonChunk = json
+        while !jsonChunk.count.isMultiple(of: 4) { jsonChunk.append(0x20) }
+        var binaryChunk: Data?
+        if var padded = binary {
+            while !padded.count.isMultiple(of: 4) { padded.append(0) }
+            binaryChunk = padded
+        }
+        let binaryChunkSize = binaryChunk.map { 8 + $0.count } ?? 0
+        let totalLength = 12 + 8 + jsonChunk.count + binaryChunkSize
+        var result = Data()
+        appendUInt32LE(0x4654_6C67, to: &result)
+        appendUInt32LE(2, to: &result)
+        appendUInt32LE(UInt32(totalLength), to: &result)
+        appendUInt32LE(UInt32(jsonChunk.count), to: &result)
+        appendUInt32LE(0x4E4F_534A, to: &result)
+        result.append(jsonChunk)
+        if let binaryChunk {
+            appendUInt32LE(UInt32(binaryChunk.count), to: &result)
+            appendUInt32LE(0x004E_4942, to: &result)
+            result.append(binaryChunk)
+        }
+        return result
+    }
+
+    private func appendUInt32LE(_ value: UInt32, to data: inout Data) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+    }
+
+    private func writeUInt32LE(_ value: UInt32, at offset: Int, in data: inout Data) {
+        var littleEndian = value.littleEndian
+        withUnsafeBytes(of: &littleEndian) { data.replaceSubrange(offset..<(offset + 4), with: $0) }
+    }
+
+    private func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset]) | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16) | (UInt32(data[offset + 3]) << 24)
     }
 }

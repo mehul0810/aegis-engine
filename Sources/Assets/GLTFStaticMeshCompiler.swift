@@ -38,9 +38,21 @@ public enum GLTFStaticMeshCompiler {
     }
 
     /// Compile a self-contained JSON glTF containing one identity node and static triangle primitives.
-    /// Buffers must be embedded base64; external paths, GLB, textures, extensions, animation and transforms
+    /// Buffers must be embedded base64; external paths, textures, extensions, animation and transforms
     /// are rejected. The result is deterministic V5 JSON and is re-decoded before it is returned.
     public static func compile(_ source: Data) throws -> Data {
+        try compileJSON(source, binaryChunk: nil, requiresBinaryChunk: false)
+    }
+
+    /// Compile the same bounded static subset from a GLB 2.0 container with one JSON chunk and one
+    /// BIN chunk. The BIN chunk is not decompressed and may contain at most three
+    /// zero padding bytes after the declared glTF buffer length.
+    public static func compileGLB(_ source: Data) throws -> Data {
+        let chunks = try readGLB(source)
+        return try compileJSON(chunks.json, binaryChunk: chunks.binary, requiresBinaryChunk: true)
+    }
+
+    private static func compileJSON(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> Data {
         guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
         try JSONShape.validate(source)
@@ -78,7 +90,8 @@ public enum GLTFStaticMeshCompiler {
         let node = try object(nodes[0], allowed: ["mesh"], required: ["mesh"])
         guard try integer(node["mesh"]) == 0 else { throw GLTFStaticMeshCompilerError.unsupported }
 
-        let buffer = try readBuffer(root["buffers"])
+        let buffer = try readBuffer(root["buffers"], binaryChunk: binaryChunk,
+                                    requiresBinaryChunk: requiresBinaryChunk)
         let views = try readViews(root["bufferViews"], bufferCount: buffer.count)
         try validateBufferGaps(views, buffer: buffer)
         let accessors = try readAccessors(root["accessors"], viewCount: views.count)
@@ -203,13 +216,27 @@ public enum GLTFStaticMeshCompiler {
         return data
     }
 
-    private static func readBuffer(_ value: Any?) throws -> Data {
+    private static func readBuffer(_ value: Any?, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> Data {
         guard let buffers = value as? [Any], buffers.count == 1 else { throw GLTFStaticMeshCompilerError.unsupported }
-        let buffer = try object(buffers[0], allowed: ["uri", "byteLength"], required: ["uri", "byteLength"])
+        let allowed = requiresBinaryChunk ? ["byteLength"] : ["uri", "byteLength"]
+        let required = requiresBinaryChunk ? ["byteLength"] : ["uri", "byteLength"]
+        let buffer = try object(buffers[0], allowed: Set(allowed), required: Set(required))
         let length = try integer(buffer["byteLength"])
-        guard (1...maximumBufferBytes).contains(length), let uri = buffer["uri"] as? String else {
+        guard (1...maximumBufferBytes).contains(length) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
+        if requiresBinaryChunk {
+            guard let binaryChunk, binaryChunk.count >= length else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
+            let padding = binaryChunk.count - length
+            guard (0...3).contains(padding),
+                  binaryChunk[length...].allSatisfy({ $0 == 0 }) else {
+                throw GLTFStaticMeshCompilerError.invalidGeometry
+            }
+            return Data(binaryChunk.prefix(length))
+        }
+        guard let uri = buffer["uri"] as? String else { throw GLTFStaticMeshCompilerError.malformed }
         let prefixes = ["data:application/octet-stream;base64,", "data:application/gltf-buffer;base64,"]
         guard let prefix = prefixes.first(where: { uri.hasPrefix($0) }) else {
             throw GLTFStaticMeshCompilerError.unsupported
@@ -220,6 +247,55 @@ public enum GLTFStaticMeshCompiler {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
         return data
+    }
+
+    private struct GLBChunks {
+        let json: Data
+        let binary: Data
+    }
+
+    private static func readGLB(_ source: Data) throws -> GLBChunks {
+        guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
+        guard source.count >= 20,
+              try uint32LE(source, at: 0) == 0x4654_6C67,
+              try uint32LE(source, at: 4) == 2 else { throw GLTFStaticMeshCompilerError.malformed }
+        let declaredLength = try uint32LE(source, at: 8)
+        guard UInt64(declaredLength) == UInt64(source.count) else { throw GLTFStaticMeshCompilerError.malformed }
+
+        let jsonLength = Int(try uint32LE(source, at: 12))
+        let jsonType = try uint32LE(source, at: 16)
+        guard jsonType == 0x4E4F_534A, jsonLength > 0, jsonLength.isMultiple(of: 4) else {
+            throw GLTFStaticMeshCompilerError.malformed
+        }
+        let jsonStart = 20
+        let jsonEnd = jsonStart.addingReportingOverflow(jsonLength)
+        guard !jsonEnd.overflow, jsonEnd.partialValue <= source.count else {
+            throw GLTFStaticMeshCompilerError.malformed
+        }
+        let json = source.subdata(in: jsonStart..<jsonEnd.partialValue)
+        var cursor = jsonEnd.partialValue
+        guard source.count - cursor >= 8 else { throw GLTFStaticMeshCompilerError.malformed }
+        let binaryLength = Int(try uint32LE(source, at: cursor))
+        let binaryType = try uint32LE(source, at: cursor + 4)
+        guard binaryType == 0x004E_4942,
+              binaryLength.isMultiple(of: 4), binaryLength <= maximumBufferBytes + 3 else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
+        let binaryStart = cursor + 8
+        let binaryEnd = binaryStart.addingReportingOverflow(binaryLength)
+        guard !binaryEnd.overflow, binaryEnd.partialValue == source.count else {
+            throw GLTFStaticMeshCompilerError.malformed
+        }
+        let binary = source.subdata(in: binaryStart..<binaryEnd.partialValue)
+        cursor = binaryEnd.partialValue
+        guard cursor == source.count else { throw GLTFStaticMeshCompilerError.malformed }
+        return GLBChunks(json: json, binary: binary)
+    }
+
+    private static func uint32LE(_ data: Data, at offset: Int) throws -> UInt32 {
+        guard offset >= 0, offset <= data.count - 4 else { throw GLTFStaticMeshCompilerError.malformed }
+        return UInt32(data[offset]) | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16) | (UInt32(data[offset + 3]) << 24)
     }
 
     private static func readViews(_ value: Any?, bufferCount: Int) throws -> [BufferView] {

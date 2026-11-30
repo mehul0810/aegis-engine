@@ -3,12 +3,15 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
-    static func run(sourcePath: String, destinationPath: String) throws {
+    static func run(sourcePath: String, destinationPath: String, isGLB: Bool = false) throws {
         let input = try readBounded(path: sourcePath)
-        let output = try GLTFStaticMeshCompiler.compile(input)
+        let output: Data
+        if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
+        else { output = try GLTFStaticMeshCompiler.compile(input) }
         let mesh = try StaticMeshPack.decode(output)
         try writeNewFile(path: destinationPath, data: output)
-        print("Compiled static glTF: \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
+        let format = isGLB ? "GLB" : "glTF"
+        print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
               "\(input.count) input bytes → \(output.count) V5 bytes.")
     }

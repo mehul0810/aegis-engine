@@ -66,8 +66,24 @@ def fixture():
 
 
 def invoke(executable, source, destination):
-    return subprocess.run([str(executable), "--compile-static-gltf", str(source), str(destination)],
+    flag = "--compile-static-glb" if source.suffix == ".glb" else "--compile-static-gltf"
+    return subprocess.run([str(executable), flag, str(source), str(destination)],
                           capture_output=True, text=True, check=False)
+
+
+def make_glb(document):
+    entry = document["buffers"][0]
+    prefix = "data:application/octet-stream;base64,"
+    uri = entry.pop("uri")
+    if not uri.startswith(prefix):
+        raise SystemExit("synthetic JSON fixture did not contain the expected embedded buffer")
+    binary = base64.b64decode(uri[len(prefix):], validate=True)
+    encoded_json = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    encoded_json += b" " * (-len(encoded_json) % 4)
+    binary += b"\0" * (-len(binary) % 4)
+    chunks = struct.pack("<II", len(encoded_json), 0x4E4F534A) + encoded_json
+    chunks += struct.pack("<II", len(binary), 0x004E4942) + binary
+    return struct.pack("<III", 0x46546C67, 2, 12 + len(chunks)) + chunks
 
 
 def main():
@@ -99,6 +115,22 @@ def main():
         if outputs[0].read_bytes() != outputs[1].read_bytes():
             raise SystemExit("compiler output changed across identical input runs")
 
+        glb = root / "fixture.glb"
+        glb.write_bytes(make_glb(fixture()))
+        glb_output = root / "glb.mesh.json"
+        result = invoke(executable, glb, glb_output)
+        if result.returncode != 0:
+            raise SystemExit(f"valid GLB fixture failed: {result.stdout}{result.stderr}")
+        if glb_output.read_bytes() != outputs[0].read_bytes():
+            raise SystemExit("GLB and JSON glTF did not compile to identical V5 bytes")
+
+        bad_glb = root / "bad.glb"
+        bad_glb.write_bytes(b"glTF" + b"\0" * 20)
+        bad_glb_output = root / "should-not-exist-glb.json"
+        result = invoke(executable, bad_glb, bad_glb_output)
+        if result.returncode == 0 or bad_glb_output.exists():
+            raise SystemExit("compiler accepted malformed GLB data or left output behind")
+
         before = outputs[0].read_bytes()
         result = invoke(executable, source, outputs[0])
         if result.returncode == 0 or outputs[0].read_bytes() != before:
@@ -119,7 +151,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF CLI: bounded two-material compile, deterministic V5 shared mesh, no overwrite, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: bounded deterministic two-material V5 output, JSON/GLB parity, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":
