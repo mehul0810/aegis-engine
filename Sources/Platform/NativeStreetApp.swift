@@ -80,7 +80,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?,
          colorPath: NativeStreetColorPath, explicitScene: NativeStreetScene?) throws {
         self.renderer = renderer
-        passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device, queue: renderer.queue)
+        passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device, queue: renderer.queue,
+                                                  enableTemporalReference: explicitScene?.temporalReferenceEnabled == true)
         self.title = title
         self.presentation = presentation
         explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
@@ -95,13 +96,16 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
 
     func stopSubmissions() { submissions.close() }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { passEncoder.resetTemporalHistory() }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
-        if restart { passEncoder.resetExposure() }
+        if restart {
+            passEncoder.resetExposure()
+            passEncoder.resetTemporalHistory()
+        }
         if let explicitSession {
             let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
                                                 vertical: input.throttle, action: input.interact, reset: restart)
@@ -141,6 +145,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     func draw(in view: MTKView) {
         guard let view = view as? StreetView else { return }
         probe?.record(.draw)
+        var rendered = false
+        defer { if !rendered { passEncoder.resetTemporalHistory() } }
         guard let input = frameInput(for: view) else { return }
         let drawableSize = view.drawableSize
         guard drawableSize.width.isFinite, drawableSize.height.isFinite,
@@ -165,7 +171,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             probe?.record(.noCommand); return
         }
         var committed = false
-        defer { if !committed { passEncoder.abandonExposureReading(command) } }
+        defer { if !committed { passEncoder.abandonUnsubmitted(command) } }
         let outcome = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
                                          command: command, elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
@@ -215,6 +221,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         command.commit()
         committed = true
         if outcome == .scene {
+            rendered = true
             probe?.record(.submitted)
             submissionClock.commit(at: CACurrentMediaTime())
         } else {

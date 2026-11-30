@@ -90,6 +90,19 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLess(meter_gap, fixed_gap * 0.5)
         self.assertLessEqual(abs(returned["automaticCenterSRGB"] - dark["automaticCenterSRGB"]), 2)
 
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    def test_native_temporal_reference_resize_and_reset(self):
+        result = subprocess.run([str(DEMO), "--temporal-lab-check"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["initialContributed"], 0)
+        self.assertGreater(report["pairedContributed"], 100)
+        self.assertTrue(report["resetExact"])
+        self.assertTrue(report["abandonedExact"])
+        self.assertEqual(report["resizeInitialContributed"], 0)
+        self.assertGreater(report["resizePairedContributed"], 100)
+        self.assertTrue(report["resizeWaitedForPending"])
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -129,6 +142,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
+                 ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

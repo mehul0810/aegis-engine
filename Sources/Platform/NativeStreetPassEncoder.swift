@@ -34,11 +34,18 @@ package final class NativeStreetPassEncoder {
     private let schedule: [StreetFramePass]
     private let resolve: ToneMapPass?
     private let adaptiveExposure: NativeAdaptiveExposure?
+    private let enablesTemporalReference: Bool
+    private var temporalReference: NativeTemporalReference?
+    package private(set) var usedTemporalPreviousFrame = false
+    package var temporalContribution: (any MTLTexture)? { temporalReference?.contribution }
     private let device: any MTLDevice
     private var radiance: [(any MTLTexture)?]
     package private(set) var lastAppliedExposureStops: Float?
 
-    package init(path: NativeStreetColorPath, device: any MTLDevice, queue: (any MTLCommandQueue)? = nil) throws {
+    package init(path: NativeStreetColorPath, device: any MTLDevice, queue: (any MTLCommandQueue)? = nil,
+                 enableTemporalReference: Bool = false) throws {
+        guard !enableTemporalReference || path == .linearHDRToSDR else { throw RenderError.resources }
+        enablesTemporalReference = enableTemporalReference
         self.device = device
         let hdr = path.resolveStyle != nil
         schedule = try StreetFramePass.plan(hdr: hdr, readback: false).orderedPasses
@@ -54,7 +61,17 @@ package final class NativeStreetPassEncoder {
 
     package func resetExposure() { adaptiveExposure?.reset() }
 
-    func abandonExposureReading(_ command: any MTLCommandBuffer) { adaptiveExposure?.abandon(command) }
+    package func resetTemporalHistory() {
+        temporalReference?.reset()
+        usedTemporalPreviousFrame = false
+    }
+
+    package func abandonUnsubmitted(_ command: any MTLCommandBuffer) {
+        adaptiveExposure?.abandon(command)
+        temporalReference?.abandon(command)
+        usedTemporalPreviousFrame = false
+    }
+
 
     static func supportsRadiance(width: Int, height: Int) -> Bool {
         guard width > 0, height > 0 else { return false }
@@ -80,6 +97,28 @@ package final class NativeStreetPassEncoder {
 
     package func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
+        usedTemporalPreviousFrame = false
+        if enablesTemporalReference, case let .explicit(snapshot) = input, let resolve {
+            let width = frame.output.width, height = frame.output.height
+            if NativeTemporalReference.supports(width: width, height: height,
+                                                 recommendedBytes: device.recommendedMaxWorkingSetSize),
+               frame.pass.depthAttachment.texture?.storageMode != .memoryless {
+                if temporalReference?.width != width || temporalReference?.height != height {
+                    // Retire the prior dimensions before allocating another set.
+                    guard temporalReference?.hasPendingCommands != true else { return .rejected }
+                    temporalReference = nil
+                    temporalReference = try? NativeTemporalReference(device: device, width: width, height: height)
+                }
+                guard let temporalReference,
+                      let source = try? temporalReference.encode(renderer: renderer, snapshot: snapshot,
+                                                                  pass: frame.pass, command: command),
+                      resolve.encode(source: source, output: frame.output, command: command) else { return .rejected }
+                usedTemporalPreviousFrame = temporalReference.usedPreviousFrame
+                return .scene
+            }
+            resetTemporalHistory()
+            if temporalReference?.hasPendingCommands != true { temporalReference = nil }
+        }
         let scenePass: MTLRenderPassDescriptor
         let source: (any MTLTexture)?
         if resolve != nil {

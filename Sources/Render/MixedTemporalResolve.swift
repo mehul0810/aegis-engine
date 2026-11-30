@@ -1,21 +1,20 @@
-import AegisMetal
 import Metal
 import simd
 
 /// The benchmark retains one raw frame using a copy or rotating render targets.
-final class MixedTemporalResolve {
-    enum HistoryPolicy { case copy, rotate }
+package final class MixedTemporalResolve {
+    package enum HistoryPolicy { case copy, rotate }
 
-    static let bytesPerPixel = 18
-    let output: any MTLTexture
-    let contribution: any MTLTexture
-    let spareRaw: any MTLTexture
+    package static let bytesPerPixel = 18
+    package let output: any MTLTexture
+    package let contribution: any MTLTexture
+    package let spareRaw: any MTLTexture
     private let policy: HistoryPolicy
     private var useSpare = false
     private var hasRawHistory = false
     private let pipeline: any MTLComputePipelineState
 
-    init(device: any MTLDevice, width: Int, height: Int, policy: HistoryPolicy) throws {
+    package init(device: any MTLDevice, width: Int, height: Int, policy: HistoryPolicy) throws {
         guard (1...3840).contains(width), (1...2160).contains(height) else { throw RenderError.resources }
         func texture(_ format: MTLPixelFormat, usage: MTLTextureUsage) throws -> any MTLTexture {
             let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
@@ -26,7 +25,7 @@ final class MixedTemporalResolve {
             guard let texture = device.makeTexture(descriptor: info) else { throw RenderError.resources }
             return texture
         }
-        output = try texture(.rgba16Float, usage: .shaderWrite)
+        output = try texture(.rgba16Float, usage: [.shaderWrite, .shaderRead])
         contribution = try texture(.r16Uint, usage: .shaderWrite)
         self.policy = policy
         spareRaw = try texture(.rgba16Float, usage: policy == .rotate ? [.shaderRead, .renderTarget] : .shaderRead)
@@ -68,14 +67,14 @@ final class MixedTemporalResolve {
         pipeline = try device.makeComputePipelineState(function: function)
     }
 
-    func currentRaw(primary: any MTLTexture) -> any MTLTexture { useSpare ? spareRaw : primary }
+    package func currentRaw(primary: any MTLTexture) -> any MTLTexture { useSpare ? spareRaw : primary }
 
-    func completed(producedHistory: Bool) {
+    package func completed(producedHistory: Bool) {
         hasRawHistory = producedHistory
         if producedHistory && policy == .rotate { useSpare.toggle() }
     }
 
-    func encode(primary: any MTLTexture, motion: any MTLTexture, shift: SIMD2<Float>,
+    package func encode(primary: any MTLTexture, motion: any MTLTexture, shift: SIMD2<Float>,
                 useHistory: Bool, command: any MTLCommandBuffer) throws {
         let current = currentRaw(primary: primary)
         let history = useSpare ? primary : spareRaw
@@ -89,7 +88,7 @@ final class MixedTemporalResolve {
         copy.endEncoding()
     }
 
-    func encodeColor(current: any MTLTexture, history: any MTLTexture, motion: any MTLTexture,
+    package func encodeColor(current: any MTLTexture, history: any MTLTexture, motion: any MTLTexture,
                      shift: SIMD2<Float>, useHistory: Bool, command: any MTLCommandBuffer) throws {
         guard let compute = command.makeComputeCommandEncoder() else { throw RenderError.resources }
         compute.label = "Mixed HDR temporal reference"

@@ -111,6 +111,8 @@ Add `--gallery-controls` to move the camera with WASD or the arrow keys, switch 
 
 See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a separate SwiftPM consumer with a versioned fixture, a deterministic playable objective, offscreen Metal readback checks, and a native window smoke.
 
+Run `swift run -c release aegis-demo --temporal-lab` for the opt-in HDR temporal sample. Use A/D or the left and right arrows to move the foreground panel and camera, and R to reset. Run `--temporal-lab-check` for headless Metal checks or add `--window-smoke` to the lab for a background presentation probe. [Temporal reference and limits](Documentation/adr/0015-rigid-motion-reference.md#native-hdr-temporal-lab).
+
 Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON snapshot of CPU, memory, thermal, Metal and display capabilities. It works without creating a window. See [the capability report contract](Documentation/adr/0047-native-hardware-report.md). Game tools can use the report with the [measured quality advisor](Documentation/adr/0050-measured-quality-advice.md).
 
 Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and individual GPU mesh admission and eviction offscreen. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).

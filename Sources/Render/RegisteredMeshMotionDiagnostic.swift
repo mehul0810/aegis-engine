@@ -54,6 +54,18 @@ package final class RegisteredMeshMotionDiagnostic {
         latest = Submission(ticket: frame.ticket, slot: slot, command: command)
         latestIsUsable = true
     }
+    package var hasPendingCommands: Bool {
+        pending.contains { $0.status != .completed && $0.status != .error }
+    }
+
+    /// Release the reservation of a command the host elected not to submit.
+    package func abandonUnsubmitted(_ command: any MTLCommandBuffer) {
+        guard command.status == .notEnqueued, latest?.command === command else { return }
+        pending.removeAll { $0 === command }
+        latest = nil
+        latestIsUsable = false
+    }
+
     let pipeline: any MTLRenderPipelineState
     let staticPipeline: (any MTLRenderPipelineState)?
     let validatesStaticHistory: Bool

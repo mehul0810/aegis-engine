@@ -6,6 +6,14 @@ import Metal
 import XCTest
 
 final class NativeStreetPassEncoderTests: XCTestCase {
+    func testTemporalLabTargetBudgetIncludesAllHistoryTextures() {
+        let bytes = UInt64(3840 * 2160 * NativeTemporalReference.bytesPerPixel)
+        XCTAssertTrue(NativeTemporalReference.supports(width: 3840, height: 2160, recommendedBytes: bytes * 8))
+        XCTAssertFalse(NativeTemporalReference.supports(width: 3840, height: 2160, recommendedBytes: bytes * 8 - 1))
+        XCTAssertFalse(NativeTemporalReference.supports(width: .max, height: 1, recommendedBytes: 0))
+        XCTAssertFalse(NativeTemporalReference.supports(width: 128, height: 0, recommendedBytes: 0))
+    }
+
     func testHDRBudgetChecksOverflowAndAllows4K() {
         XCTAssertTrue(NativeStreetPassEncoder.supportsRadiance(width: 3840, height: 2160))
         XCTAssertFalse(NativeStreetPassEncoder.supportsRadiance(width: 5120, height: 2880))

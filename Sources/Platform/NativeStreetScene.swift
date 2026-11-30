@@ -56,6 +56,14 @@ public struct NativeStreetScene: Sendable {
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
     package private(set) var meshStreaming: MeshStreaming?
+    package private(set) var temporalReferenceEnabled = false
+
+    package func enablingTemporalReference() throws -> NativeStreetScene {
+        guard skin == nil, meshStreaming == nil else { throw RenderError.resources }
+        var copy = self
+        copy.temporalReferenceEnabled = true
+        return copy
+    }
     let skin: StreetMeshSkin?
     fileprivate let initialPose: Skeleton.Pose?
     fileprivate let skinnedUpdate: SkinnedUpdate?
