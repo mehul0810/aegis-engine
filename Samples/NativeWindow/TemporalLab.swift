@@ -10,6 +10,34 @@ enum TemporalLab {
                                      playerStart: [2, 0], carStart: [-20, 14], goal: [0, -32])
     private static let handle = SceneMeshResourceTable.Handle(rawValue: 1)
 
+    struct WindowOptions {
+        var smoke = false
+        var currentOnly = false
+        var frameRate = NativeStreetFrameRate.thirty
+        var intervalsURL: URL?
+
+        init(_ arguments: ArraySlice<String>) throws {
+            var arguments = arguments
+            var frameRateSet = false
+            while let option = arguments.popFirst() {
+                switch option {
+                case "--window-smoke" where !smoke: smoke = true
+                case "--current-only" where !currentOnly: currentOnly = true
+                case "--fps" where !frameRateSet:
+                    guard let token = arguments.popFirst(), let value = Int(token),
+                          let rate = NativeStreetFrameRate(rawValue: value) else { throw DemoArgumentsError.usage }
+                    frameRate = rate
+                    frameRateSet = true
+                case "--record-presentation" where intervalsURL == nil:
+                    guard let path = arguments.popFirst(), !path.isEmpty, !path.hasPrefix("--"), path.utf8.count <= 4096
+                    else { throw DemoArgumentsError.usage }
+                    intervalsURL = URL(fileURLWithPath: path)
+                default: throw DemoArgumentsError.usage
+                }
+            }
+        }
+    }
+
     static func material() throws -> StreetFrontageMaterial {
         var color: [UInt8] = []
         var factors: [UInt8] = []
@@ -35,7 +63,7 @@ enum TemporalLab {
         return BoxSceneSnapshot(eye: [2, 2.2, pan], target: [9, 2.2, pan], boxes: [], meshPlacements: [mesh])
     }
 
-    static func scene() throws -> NativeStreetScene {
+    static func scene(temporal: Bool = true) throws -> NativeStreetScene {
         let vertices: [SIMD3<Float>] = [[0, -0.75, -0.55], [0, 0.75, -0.55], [0, 0.75, 0.55], [0, -0.75, 0.55]]
         guard let mesh = SceneMesh(vertices: vertices.map { .init(position: $0, normal: [-1, 0, 0]) },
                                    indices: [0, 1, 2, 0, 2, 3], linearColor: [1, 0, 0]),
@@ -47,7 +75,7 @@ enum TemporalLab {
                   let next = min(1.5, max(-1.5, old + input.horizontal * Float(input.elapsedSeconds) * 1.4))
                   return snapshot(position: next)
               }) else { throw RenderError.resources }
-        return try scene.enablingTemporalReference()
+        return temporal ? try scene.enablingTemporalReference() : scene
     }
 
     @MainActor

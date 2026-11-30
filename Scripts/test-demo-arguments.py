@@ -189,6 +189,11 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"],
                  ["--temporal-residency-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
+                 ["--temporal-lab", "--fps"], ["--temporal-lab", "--fps", "121"],
+                 ["--temporal-lab", "--fps", "30", "--fps", "120"],
+                 ["--temporal-lab", "--record-presentation", "--window-smoke"],
+                 ["--temporal-lab", "--record-presentation", "a", "--record-presentation", "b"],
+                 ["--temporal-lab", "--current-only", "--current-only"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

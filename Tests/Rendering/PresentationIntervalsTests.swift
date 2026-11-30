@@ -7,6 +7,26 @@ final class PresentationIntervalsTests: XCTestCase {
         capture.presented(timestamp, at: index, width: width, height: height)
     }
 
+    func testRenderPathCountsOnlyFinitePositivePresentations() throws {
+        let recorder = PresentationIntervals()
+        let first = try XCTUnwrap(recorder.submit())
+        let paired = try XCTUnwrap(recorder.submit())
+        let invalid = try XCTUnwrap(recorder.submit())
+        _ = try XCTUnwrap(recorder.submit())
+        let current = try XCTUnwrap(recorder.submit())
+        recorder.presented(1.02, at: paired, width: 3840, height: 2160, renderPath: .temporal(paired: true))
+        recorder.presented(1, at: first, width: 3840, height: 2160, renderPath: .temporal(paired: false))
+        recorder.presented(0, at: invalid, width: 3840, height: 2160, renderPath: .temporal(paired: true))
+        recorder.presented(1.08, at: current, width: 3840, height: 2160)
+        let result = try XCTUnwrap(recorder.finish())
+        XCTAssertEqual(result.temporalPresented, 2)
+        XCTAssertEqual(result.temporalPairedPresented, 1)
+        XCTAssertEqual(result.currentOnlyPresented, 1)
+        XCTAssertEqual(result.missing, 1)
+        XCTAssertEqual(result.invalid, 1)
+        XCTAssertEqual(result.intervals.count, 1)
+    }
+
     func testOutOfOrderCallbacksKeepSubmissionOrder() throws {
         let capture = PresentationIntervals()
         let indices = (0..<3).compactMap { _ in capture.submit() }

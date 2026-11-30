@@ -5,10 +5,16 @@ import Foundation
 final class PresentationIntervals: @unchecked Sendable {
     static let limit = 10_000
     private let lock = NSLock()
+    enum RenderPath: Sendable {
+        case currentOnly
+        case temporal(paired: Bool)
+    }
+
     private struct Sample {
         let timestamp: Double
         let width: Int
         let height: Int
+        let renderPath: RenderPath
     }
     private var samples: [Sample?] = []
     private var excluded = 0
@@ -26,11 +32,11 @@ final class PresentationIntervals: @unchecked Sendable {
         return samples.count - 1
     }
 
-    func presented(_ timestamp: Double, at index: Int, width: Int, height: Int) {
+    func presented(_ timestamp: Double, at index: Int, width: Int, height: Int, renderPath: RenderPath = .currentOnly) {
         lock.lock()
         defer { lock.unlock() }
         guard !finished, samples.indices.contains(index), samples[index] == nil else { return }
-        samples[index] = Sample(timestamp: timestamp, width: width, height: height)
+        samples[index] = Sample(timestamp: timestamp, width: width, height: height, renderPath: renderPath)
     }
 
     struct Size: Equatable {
@@ -53,6 +59,9 @@ final class PresentationIntervals: @unchecked Sendable {
         let invalidPairs: Int
         let excluded: Int
         let invalidDimensions: Int
+        let temporalPresented: Int
+        let temporalPairedPresented: Int
+        let currentOnlyPresented: Int
         let dimensions: Dimensions
 
         var dimensionsDescription: String {
@@ -76,9 +85,16 @@ final class PresentationIntervals: @unchecked Sendable {
         let completed = samples.compactMap { $0 }
         let invalid = completed.filter { !$0.timestamp.isFinite || $0.timestamp <= 0 }.count
         var invalidDimensions = 0
+        var temporalPresented = 0, temporalPairedPresented = 0, currentOnlyPresented = 0
         var first: Size?
         var other: Size?
         for sample in completed where sample.timestamp.isFinite && sample.timestamp > 0 {
+            switch sample.renderPath {
+            case .currentOnly: currentOnlyPresented += 1
+            case let .temporal(paired):
+                temporalPresented += 1
+                if paired { temporalPairedPresented += 1 }
+            }
             guard sample.width > 0, sample.height > 0 else {
                 invalidDimensions += 1
                 continue
@@ -111,6 +127,8 @@ final class PresentationIntervals: @unchecked Sendable {
         else { dimensions = .unavailable }
         return Capture(intervals: intervals, submitted: samples.count, missing: missing,
                        invalid: invalid, invalidPairs: invalidPairs, excluded: excluded,
-                       invalidDimensions: invalidDimensions, dimensions: dimensions)
+                       invalidDimensions: invalidDimensions, temporalPresented: temporalPresented,
+                       temporalPairedPresented: temporalPairedPresented, currentOnlyPresented: currentOnlyPresented,
+                       dimensions: dimensions)
     }
 }

@@ -36,6 +36,7 @@ package final class NativeStreetPassEncoder {
     private let adaptiveExposure: NativeAdaptiveExposure?
     private let enablesTemporalReference: Bool
     private var temporalReference: NativeTemporalReference?
+    private(set) var usesTemporalReference = false
     package private(set) var usedTemporalPreviousFrame = false
     package var temporalLogicalBytes: Int? { temporalReference?.logicalBytes }
     package var temporalContribution: (any MTLTexture)? { temporalReference?.contribution }
@@ -98,6 +99,7 @@ package final class NativeStreetPassEncoder {
 
     package func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
+        usesTemporalReference = false
         usedTemporalPreviousFrame = false
         if enablesTemporalReference, case let .explicit(snapshot) = input, let resolve {
             let width = frame.output.width, height = frame.output.height
@@ -116,6 +118,7 @@ package final class NativeStreetPassEncoder {
                       let source = try? temporalReference.encode(renderer: renderer, snapshot: snapshot,
                                                                   pass: frame.pass, command: command),
                       resolve.encode(source: source, output: frame.output, command: command) else { return .rejected }
+                usesTemporalReference = true
                 usedTemporalPreviousFrame = temporalReference.usedPreviousFrame
                 return .scene
             }

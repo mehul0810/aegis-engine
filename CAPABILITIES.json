@@ -263,6 +263,7 @@
         "Sources/Render/MixedTemporalResolve.swift",
         "Sources/Platform/NativeTemporalReference.swift",
         "Samples/NativeWindow/TemporalLab.swift",
+        "Sources/Platform/PresentationIntervals.swift",
         "Samples/NativeWindow/TemporalLabReport.swift",
         "Samples/NativeWindow/TemporalResidencyReport.swift",
         "Benchmarks/GPU/MixedTemporalOverlap.swift",

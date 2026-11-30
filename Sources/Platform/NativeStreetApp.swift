@@ -63,7 +63,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
-    var inspectDrawable: ((CAMetalDrawable) -> Void)?
+    var inspectDrawable: ((CAMetalDrawable, PresentationIntervals.RenderPath) -> Void)?
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
     private let explicitSession: NativeStreetSceneSession?
@@ -215,7 +215,9 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             }
         }
         if outcome == .scene {
-            inspectDrawable?(drawable)
+            let path: PresentationIntervals.RenderPath = passEncoder.usesTemporalReference
+                ? .temporal(paired: passEncoder.usedTemporalPreviousFrame) : .currentOnly
+            inspectDrawable?(drawable, path)
             command.present(drawable)
         }
         command.commit()
@@ -341,12 +343,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             view = scene
             window = w
             if intervals != nil || probe != nil {
-                coordinator.inspectDrawable = { [weak probe, intervals] drawable in
+                coordinator.inspectDrawable = { [weak probe, intervals] drawable, path in
                     if let intervals, let index = intervals.submit() {
                         let width = drawable.texture.width
                         let height = drawable.texture.height
                         drawable.addPresentedHandler { drawable in
-                            intervals.presented(drawable.presentedTime, at: index, width: width, height: height)
+                            intervals.presented(drawable.presentedTime, at: index, width: width, height: height,
+                                                renderPath: path)
                         }
                     }
                     probe?.observe(drawable)
@@ -396,6 +399,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         print("Presentation capture: \(capture.intervals.count) intervals; \(capture.submitted) submitted; "
               + "\(capture.missing) callbacks missing at finish; \(capture.invalid) invalid timestamps; "
               + "\(capture.invalidPairs) invalid pairs; \(capture.excluded) submissions beyond limit.")
+        print("Presented render paths: \(capture.temporalPresented) temporal reference "
+              + "(\(capture.temporalPairedPresented) with a completed predecessor); "
+              + "\(capture.currentOnlyPresented) current-only.")
         try Data(text.utf8).write(to: intervalsURL, options: .withoutOverwriting)
     }
 

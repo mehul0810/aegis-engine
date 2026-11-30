@@ -39,16 +39,21 @@ do {
         print(String(decoding: try TemporalLab.verify(), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
-    if routeArguments == ["--temporal-lab"] || routeArguments == ["--temporal-lab", "--window-smoke"] {
-        let scene = try TemporalLab.scene()
+    if routeArguments.first == "--temporal-lab" {
+        let options = try TemporalLab.WindowOptions(routeArguments.dropFirst())
+        let scene = try TemporalLab.scene(temporal: !options.currentOnly)
         let material = try TemporalLab.material()
-        let title = "AEGIS · Temporal lab · A/D move, R reset"
-        if routeArguments.count == 2 {
-            let count = try NativeStreetApp.probeWindow(layout: TemporalLab.layout, title: title, frontageMaterial: material,
-                                                        colorPath: .linearHDRToSDR, explicitScene: scene)
-            print("Temporal lab presented \(count) Metal drawables.")
+        let mode = options.currentOnly ? "Current HDR" : "Temporal HDR"
+        let title = "AEGIS · \(mode) · A/D move, R reset"
+        if options.smoke {
+            let count = try NativeStreetApp.probeWindow(layout: TemporalLab.layout, title: title,
+                                                        intervalsURL: options.intervalsURL, frameRate: options.frameRate,
+                                                        frontageMaterial: material, colorPath: .linearHDRToSDR,
+                                                        explicitScene: scene)
+            print("\(mode) lab presented \(count) Metal drawables.")
         } else {
-            NativeStreetApp.run(layout: TemporalLab.layout, title: title, frontageMaterial: material,
+            NativeStreetApp.run(layout: TemporalLab.layout, title: title, intervalsURL: options.intervalsURL,
+                                frameRate: options.frameRate, frontageMaterial: material,
                                 colorPath: .linearHDRToSDR, explicitScene: scene)
         }
         exit(EXIT_SUCCESS)
@@ -318,7 +323,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--window-smoke] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

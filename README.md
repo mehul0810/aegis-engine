@@ -113,6 +113,8 @@ See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a se
 
 Run `swift run -c release aegis-demo --temporal-lab` for the opt-in HDR temporal sample. Use A/D or the left and right arrows to move the foreground panel and camera, and R to reset. Run `--temporal-lab-check` for headless Metal checks, `--temporal-lab-report` for matched offscreen timing at 720p and 4K, or `--temporal-residency-report` for repeated resize and post-teardown memory. Add `--window-smoke` to the lab for a background presentation probe. [Temporal reference and limits](Documentation/adr/0015-rigid-motion-reference.md#native-hdr-temporal-lab).
 
+For matched temporal and current HDR presentation captures, run the lab twice with the same `--fps 60` request and a new `--record-presentation OUTPUT_FILE` each time. Add `--current-only` to the control. The summary reports the paths used by valid presentations, the observed dimensions, and missing or invalid data. Close the lab to write the interval file.
+
 Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON snapshot of CPU, memory, thermal, Metal and display capabilities. It works without creating a window. See [the capability report contract](Documentation/adr/0047-native-hardware-report.md). Game tools can use the report with the [measured quality advisor](Documentation/adr/0050-measured-quality-advice.md).
 
 Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and individual GPU mesh admission and eviction offscreen. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).

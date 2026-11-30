@@ -177,3 +177,10 @@ The packed format reserves the high bit for static faces. The other 31 bits hold
 The packed native lab uses 52 logical bytes per pixel, down from 60. At 3840 × 2160 that saves 66,355,200 bytes. The M1 Max pan retained all 855 static samples accepted by the exact path. Both HDR quality fixtures retained exact resolved color without accepting new history. A close wall out of the packed depth range kept its projection and rejected its old color. The native reset and resize checks retained their measured contribution counts. This storage change remains scoped to the optional lab.
 
 The packed 4K report contributed on 2,630,277 pixels, the same as the recorded exact-depth paired sample. Device allocation in that report was 606,896,128 bytes across both paths and shared targets, compared with 673,742,848 in the recorded exact-depth runs. These are separate process runs. The packed full-command median was 2.0174 ms, so the evidence establishes a storage reduction without establishing a speedup. The release background probe again presented three drawables.
+
+
+## Native temporal and current HDR presentation capture
+
+The lab accepts the same requested cadence and interval recording as the existing native path. Use `--current-only` for the matched HDR control. Each drawable callback carries the path actually encoded by its command. The capture summary counts temporal presentations, the subset with a completed predecessor, and current-only presentations. The predecessor count reports pairing, which can occur with zero pixels accepted for color history. Missing and invalid callbacks do not enter these counts. The normalized interval file format is unchanged.
+
+On the M1 Max, two release background runs requested 60 FPS on a screen advertising 120 Hz. Both reported three valid presentations and observed 2400 × 1520 drawables. The temporal trace reported three temporal frames and the HDR control three current-only frames. Both interval files contained two intervals and each capture had missing callbacks at finish. These runs verify mode attribution and recorder wiring. A sustained, visible, representative route requires a separate capture.
