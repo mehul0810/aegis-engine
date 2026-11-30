@@ -206,17 +206,28 @@ private func checkMixedFXMotion(_ frame: MixedFXCapture, delta: SIMD2<Float>) th
     return paired
 }
 
-func runMixedMetalFXReference() throws {
+func runMixedMetalFXReference(compareImageQuality: Bool = false) throws {
     guard #available(macOS 14.4, *), let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
-    let (layout, material, table, handle) = try mixedFixture(oblique: false)
+    let front = try runMixedMetalFXTrial(device: device, oblique: false, compareImageQuality: compareImageQuality)
+    if compareImageQuality {
+        let oblique = try runMixedMetalFXTrial(device: device, oblique: true, compareImageQuality: true)
+        print(front && oblique ? "Mixed MetalFX passed the reveal quality gates on both fixtures."
+                               : "Mixed MetalFX rejected by the reveal quality gate. Runtime defaults remain unchanged.")
+    }
+}
+
+@available(macOS 14.4, *)
+private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareImageQuality: Bool) throws -> Bool {
+    let (layout, material, table, handle) = try mixedFixture(oblique: oblique)
     let experiment = try MixedFXHarness(device: device, layout: layout, material: material, table: table)
     let width = MixedFXHarness.width, height = MixedFXHarness.height
     let outWidth = width * 2
     print("\(device.name), mixed MetalFX temporal encode at \(width) × \(height) to \(outWidth) × \(height * 2).")
+    let viewpoint: Float = oblique ? -1.5 : 0
     func scene(_ actor: Float, pan: Float) throws -> BoxSceneSnapshot {
         guard let placement = BoxSceneSnapshot.MeshPlacement(translation: [6, 2.2, actor], resource: handle,
                                                                actorID: .init(rawValue: 1)),
-              let snapshot = BoxSceneSnapshot(eye: [2, 2.2, pan], target: [9, 2.2, pan],
+              let snapshot = BoxSceneSnapshot(eye: [2, 2.2, pan + viewpoint], target: [9, 2.2, pan],
                                                boxes: [], meshPlacements: [placement]) else { throw RenderError.resources }
         return snapshot
     }
@@ -224,10 +235,14 @@ func runMixedMetalFXReference() throws {
     var previousColor: [SIMD4<Float16>]?
     var revealed: [Int] = []
     var times: [Double] = []
+    var reference: [SIMD3<Float>] = []
+    var convergence = MixedFXImageError()
+    var passesQuality = true
     for index in 0..<8 {
         let shift = mixedShifts[index % mixedShifts.count]
         let actor: Float = index < 3 ? -0.68 : 0.68
-        let frame = try experiment.draw(scene(actor, pan: index == 7 ? 0.3 : 0), shift: shift, cut: index == 7)
+        let snapshot = try scene(actor, pan: index == 7 ? 0.3 : 0)
+        let frame = try experiment.draw(snapshot, shift: shift, cut: index == 7)
         func finite(_ color: SIMD4<Float16>) -> Bool {
             color.x.isFinite && color.y.isFinite && color.z.isFinite && color.w.isFinite
         }
@@ -268,6 +283,20 @@ func runMixedMetalFXReference() throws {
             }
             guard revealed.count > 100 else { throw RenderError.badCommand("Mixed MetalFX reveal lacked samples") }
             print("Reveal: \(revealed.count) wall samples projected behind the prior rigid actor; all marked reactive.")
+            if compareImageQuality {
+                let oracle = try MixedFXImageReference(renderer: experiment.renderer, width: outWidth, height: height * 2,
+                                                        pixels: revealed)
+                reference = try oracle.mean(scene: snapshot, grid: 8)
+                let coarse = try oracle.mean(scene: snapshot, grid: 4)
+                // The wall and actor both remain stationary in world space from reveal through tail.
+                for sample in reference.indices where reference[sample].x <= reference[sample].y * 2 + 0.05 {
+                    convergence.add(reference[sample] - coarse[sample])
+                }
+                guard convergence.count > 100 else { throw RenderError.badCommand("Mixed MetalFX reference lacked revealed wall samples") }
+                print(String(format: "%@ reference convergence on %d wall samples, RMS %.6f, peak %.6f.",
+                             oblique ? "Oblique asymmetric" : "Front checker", convergence.count,
+                             convergence.rms, convergence.peak))
+            }
         }
         if (3...6).contains(index) {
             var maxDelta: Float = 0, sum: Float = 0
@@ -280,6 +309,26 @@ func runMixedMetalFXReference() throws {
             print(String(format: "Reveal +%d raw vs identical-input reset RGB RMS %.6f, peak RGB distance %.6f.",
                          index - 3, rms, maxDelta))
         }
+        if compareImageQuality, (3...6).contains(index) {
+            var scalerError = MixedFXImageError(), resetError = MixedFXImageError(), bilinearError = MixedFXImageError()
+            for index in reference.indices {
+                let target = reference[index]
+                if target.x > target.y * 2 + 0.05 { continue }
+                let pixel = revealed[index]
+                scalerError.add(mixedFXRGB(frame.reconstructed[pixel]) - target)
+                resetError.add(mixedFXRGB(frame.resetControl[pixel]) - target)
+                bilinearError.add(mixedFXBilinear(frame.color, width: width, height: height, outputPixel: pixel, shift: shift) - target)
+            }
+            let converged = convergence.rms <= max(0.001, bilinearError.rms * 0.1)
+            let improves = scalerError.rms <= bilinearError.rms
+            let controlled = scalerError.rms <= resetError.rms + convergence.rms
+                && scalerError.peak <= resetError.peak + convergence.peak
+            passesQuality = passesQuality && converged && improves && controlled
+            print(String(format: "Reveal +%d against supersampled output [bilinear/reset/temporal] RMS %.6f / %.6f / %.6f, peak %.6f / %.6f / %.6f. %@",
+                         index - 3, bilinearError.rms, resetError.rms, scalerError.rms,
+                         bilinearError.peak, resetError.peak, scalerError.peak,
+                         converged && improves && controlled ? "Accepted." : "Rejected."))
+        }
         previousShift = shift
         previousColor = frame.color
     }
@@ -287,4 +336,5 @@ func runMixedMetalFXReference() throws {
     print(String(format: "Eight serial commands with input/output readback, GPU p50/p95 %.4f/%.4f ms.",
                  stats.medianMilliseconds, stats.p95Milliseconds))
     print("Mixed MetalFX input and reset controls passed. Reveal differences measure history sensitivity on this fixture.")
+    return passesQuality
 }

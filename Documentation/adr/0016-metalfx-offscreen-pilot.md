@@ -28,3 +28,18 @@ Run `aegis-benchmark --mixed-metalfx-reference` to feed the newer explicit scene
 On the M1 Max stationary control, 196,157 samples passed the input history check and the maximum unjittered residual was 0.00236 input pixels. The CPU bridge comparison covered every vector and reactive mask value. After the foreground actor moved, all 10,181 identified wall reveals were reactive. The first frame and camera cut matched the identical-input reset output. Raw output versus reset still differed at the revealed locations, with RGB RMS values of 0.006869, 0.004907, 0.019570, and 0.010736 across four frames. Those differences report history sensitivity. They do not certify ghosting, detail recovery, or improvement against a higher-resolution image reference. The mixed MetalFX path remains offscreen and disabled by default.
 
 The release input-and-output readback sequence reported full-command median GPU time of 1.8264 ms across eight captures. The separate fixed-car pilot still passed. Its independently measured scaler time and quality metrics remain tied to its own workload.
+
+### Mixed-scene reveal image quality
+
+Run `aegis-benchmark --mixed-metalfx-quality` to compare raw temporal output, identical-input scaler reset, and jitter-aligned current-only bilinear at the same output wall samples over four consecutive frames. The two synthetic fixtures use a front-facing checker and an oblique asymmetric pattern. At reveal the actor moves away and the camera and geometry then stay fixed until the cut. The output reference averages the actual linear HDR renderer at 1280 × 720 over deterministic 4 × 4 and 8 × 8 subpixel grids; the reconstruction input remains 640 × 360. The native reference and low-resolution render share the texture-sampling policy, but derivatives at different render sizes can select different mips. The convergence comparison tests supersampling at output resolution only.
+
+The gate requires 4 × 4 versus 8 × 8 RGB RMS within the larger of 0.001 and 10% of that frame's bilinear RMS, raw temporal RMS no worse than bilinear, and raw temporal RMS and peak RGB distance within the measured reference error of identical-input reset. A successfully measured rejection is printed in the report. Invalid inputs or failed motion/reset controls fail the command.
+
+| Fixture | Wall samples | Reference convergence RMS / peak | Reveal RGB RMS bilinear / reset / temporal | Recovery +2 RGB RMS bilinear / reset / temporal | Full serial GPU p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Front | 10,181 | 0.003318 / 0.080447 | 0.022353 / 0.028017 / 0.028953 | 0.031049 / 0.033730 / 0.019907 | 1.8410 / 5.2912 ms |
+| Oblique | 9,379 | 0.002489 / 0.081351 | 0.016719 / 0.021806 / 0.021710 | 0.023537 / 0.025900 / 0.018965 | 1.8592 / 6.3312 ms |
+
+On M1 Max the input and reset controls passed. Raw temporal trailed bilinear at reveal and +1 and had lower RMS at +2 and +3 in both views. The reference convergence requirement rejected every comparison. The observed differences are specific to these fixtures and do not establish the cause of the error or prove general ghosting. Keep this path offscreen and establish a converged, footprint-matched reference before using this gate to qualify any change for interactive use.
+
+The oracle reuses one RGBA16Float target and one depth32Float target (11,059,200 logical bytes total), and one rectangular readback capped at 7,372,800 bytes at 1280 × 720. It retains only bounded arrays for at most 65,536 selected samples per fixture. Reported command timings include the scaler and capture readbacks and exclude the separate reference renders and reset control. The two samplesets and timings do not establish native display cadence or sustained 4K performance.

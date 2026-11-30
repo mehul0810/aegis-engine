@@ -256,10 +256,11 @@
       "id": "temporal_reconstruction_and_metalfx",
       "area": "rendering",
       "summary": "Static and rigid history feed an opt-in native HDR temporal lab. The offscreen references include mixed-scene quality controls and MetalFX encodes on verified mixed inputs.",
-      "limitations": "The mixed temporal benchmarks verify GPU color against a CPU reference, report offscreen cost, and verify the composed mixed-motion and HDR resolve under same-queue overlap. The native temporal lab is limited to the explicit rigid sample path. Production history, broader ghosting tests, representative presentation, and interactive MetalFX remain open.",
+      "limitations": "The mixed temporal benchmarks verify GPU color against a CPU reference, report offscreen cost, and verify the composed mixed-motion and HDR resolve under same-queue overlap. The native temporal lab is limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. Production history, representative presentation, and interactive MetalFX remain open.",
       "evidence": [
         "Benchmarks/GPU/MetalFXPilot.swift",
         "Benchmarks/GPU/MixedMetalFXReference.swift",
+        "Benchmarks/GPU/MixedMetalFXImageReference.swift",
         "Benchmarks/GPU/MixedTemporalReference.swift",
         "Sources/Render/MixedTemporalResolve.swift",
         "Sources/Platform/NativeTemporalReference.swift",
