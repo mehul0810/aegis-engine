@@ -139,6 +139,54 @@ final class SceneSnapshotRendererTests: XCTestCase {
         }
     }
 
+    func testSubmissionPlanOptInFrustumCullingKeepsIntersectingSpheresAndDropsOutsideMeshes() throws {
+        let view = makeView(1)
+        let mesh = identifier(9)
+        let instances = [
+            makeInstance(10, mesh: 9, x: 0, mask: 1),
+            makeInstance(11, mesh: 9, x: 3, mask: 1), // sphere overlaps the right clip plane
+            makeInstance(12, mesh: 9, x: 4, mask: 1), // sphere lies outside the right clip plane
+            makeInstance(13, mesh: 9, x: 100, mask: 0) // hidden layers are still excluded first
+        ]
+        let snapshot = makeSnapshot(views: [view], instances: instances)
+        let resolved: Set<SceneRenderIdentifier> = [mesh]
+        let unculled = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [mesh: 1],
+            maximumInstances: 8, maximumDrawCalls: 8
+        )
+        let culled = try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [mesh: 1],
+            maximumInstances: 8, maximumDrawCalls: 8,
+            meshBoundingRadii: [mesh: 0.5], cameraFrustumCullingEnabled: true
+        )
+
+        XCTAssertEqual(unculled.instances.count, 3)
+        XCTAssertEqual(culled.instances.count, 2)
+        XCTAssertEqual(culled.instances.map(\.origin.x), [0, 3])
+        XCTAssertEqual(culled.groups, [SceneSnapshotMeshGroup(meshIdentifier: mesh, instanceRange: 0..<2)])
+    }
+
+    func testCameraFrustumUsesAllMetalClipPlanesAndFailsOpenForNonfiniteSphereData() throws {
+        let view = makeView(1)
+        let camera = try XCTUnwrap(SceneSnapshotCameraMath.uniform(for: view, alpha: 1))
+        let frustum = SceneSnapshotCameraFrustum(viewProjection: camera.viewProjection)
+
+        XCTAssertTrue(frustum.intersectsSphere(center: [0, 0, -5], radiusMeters: 0.2))
+        XCTAssertTrue(frustum.intersectsSphere(center: [3, 0, -5], radiusMeters: 0.2))
+        XCTAssertFalse(frustum.intersectsSphere(center: [4, 0, -5], radiusMeters: 0.2))
+        XCTAssertFalse(frustum.intersectsSphere(center: [-4, 0, -5], radiusMeters: 0.2))
+        XCTAssertFalse(frustum.intersectsSphere(center: [0, 4, -5], radiusMeters: 0.2))
+        XCTAssertFalse(frustum.intersectsSphere(center: [0, -4, -5], radiusMeters: 0.2))
+        XCTAssertTrue(frustum.intersectsSphere(center: [0, 0, -0.05], radiusMeters: 0.1))
+        XCTAssertFalse(frustum.intersectsSphere(center: [0, 0, -0.05], radiusMeters: 0.01))
+        XCTAssertTrue(frustum.intersectsSphere(center: [0, 0, -99.9], radiusMeters: 0.2))
+        XCTAssertFalse(frustum.intersectsSphere(center: [0, 0, -101], radiusMeters: 0.2))
+        XCTAssertTrue(frustum.intersectsSphere(center: [Float.infinity, 0, -5], radiusMeters: 0.2))
+        XCTAssertTrue(frustum.intersectsSphere(center: [0, 0, -5], radiusMeters: .infinity))
+    }
+
     func testSubmissionPlanBoundsDrawCallsBeforeEncoding() throws {
         let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
                                     instances: [makeInstance(10, mesh: 9, x: 0, mask: 1)])

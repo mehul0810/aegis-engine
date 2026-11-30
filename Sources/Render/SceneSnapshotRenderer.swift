@@ -63,6 +63,7 @@ public final class SceneSnapshotRenderer {
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
+    private let meshBoundingRadii: [SceneRenderIdentifier: Double]
     private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
     private let depthState: any MTLDepthStencilState
     private let frameBuffers: [any MTLBuffer]
@@ -304,6 +305,7 @@ public final class SceneSnapshotRenderer {
         self.meshes = resourcesByIdentifier
         meshIdentifiers = Set(resourcesByIdentifier.keys)
         submeshCounts = resourcesByIdentifier.mapValues { $0.submeshes.count }
+        meshBoundingRadii = meshBounds
         self.frameBuffers = frameBuffers
         frameSlotPool = SceneSnapshotFrameSlotPool(count: frameBuffers.count)
     }
@@ -311,12 +313,14 @@ public final class SceneSnapshotRenderer {
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
     /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
-    /// opt into the configured game-authored LOD groups.
+    /// opt into the configured game-authored LOD groups. Camera-frustum culling is opt-in
+    /// and uses conservative mesh bounds for this view only.
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer,
-                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
+                       maximumProjectedErrorPixels: Float? = nil,
+                       cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
         guard snapshot.instances.count <= budget.maximumInstances else {
             throw SceneSnapshotRendererError.tooManyInstances(actual: snapshot.instances.count,
                                                               limit: budget.maximumInstances)
@@ -340,6 +344,8 @@ public final class SceneSnapshotRenderer {
             resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
             maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls,
             lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+            meshBoundingRadii: meshBoundingRadii,
+            cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
             viewportHeight: color.height
         )
         let targetAspect = Float(color.width) / Float(color.height)
@@ -430,11 +436,13 @@ public final class SceneSnapshotRenderer {
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
                        command: any MTLCommandBuffer,
-                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
+                       maximumProjectedErrorPixels: Float? = nil,
+                       cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
         try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
                    renderTargets: renderTargets,
                    pass: renderTargets.makeRenderPassDescriptor(), command: command,
-                   maximumProjectedErrorPixels: maximumProjectedErrorPixels)
+                   maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                   cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     }
 
     /// Encodes into a caller-prepared pass that binds the exact textures owned by the target set.
@@ -444,7 +452,8 @@ public final class SceneSnapshotRenderer {
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
                        pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer,
-                       maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotRenderStatistics {
+                       maximumProjectedErrorPixels: Float? = nil,
+                       cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
         guard renderTargets.device.registryID == device.registryID,
               renderTargets.colorPixelFormat == colorPixelFormat,
               pass.colorAttachments[0].texture === renderTargets.colorTexture,
@@ -456,7 +465,8 @@ public final class SceneSnapshotRenderer {
         let statistics = try encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
                                     layerMask: layerMask,
                                     pass: pass, command: command,
-                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels)
+                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
         renderTargets.retainUntilCompleted(by: command)
         return statistics
     }

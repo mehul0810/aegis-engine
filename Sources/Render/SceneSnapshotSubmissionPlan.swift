@@ -101,6 +101,7 @@ public enum SceneSnapshotRendererError: Error, Equatable {
     case duplicateMeshIdentifier(UInt64)
     case invalidLODConfiguration
     case invalidLODPolicy
+    case invalidFrustumCullingBounds
     case tooManyInstances(actual: Int, limit: Int)
     case tooManyTextures(actual: Int, limit: Int)
     case tooManyDrawCalls(actual: Int, limit: Int)
@@ -205,6 +206,70 @@ struct SceneSnapshotLODGroupConfiguration {
     }
 }
 
+/// Conservative clip-space frustum tests for mesh-pivot-centered spheres.
+/// The planes use Metal's depth interval, 0...w, and stay unnormalized so their
+/// support radius can be evaluated directly from the projection matrix.
+struct SceneSnapshotCameraFrustum {
+    private struct Plane {
+        let normal: SIMD3<Double>
+        let distance: Double
+        let normalLength: Double
+
+        init(_ coefficients: SIMD4<Double>) {
+            normal = SIMD3(coefficients.x, coefficients.y, coefficients.z)
+            distance = coefficients.w
+            normalLength = simd_length(normal)
+        }
+
+        func intersectsSphere(center: SIMD3<Double>, radius: Double) -> Bool {
+            let signedDistance = simd_dot(normal, center) + distance
+            let supportRadius = normalLength * radius
+            guard signedDistance.isFinite, supportRadius.isFinite,
+                  normalLength.isFinite, radius.isFinite else { return true }
+            let magnitude = max(1, max(abs(signedDistance), max(abs(distance), supportRadius)))
+            let tolerance = magnitude * Double(Float.ulpOfOne) * 8
+            return signedDistance + supportRadius >= -tolerance
+        }
+    }
+
+    private let left: Plane
+    private let right: Plane
+    private let bottom: Plane
+    private let top: Plane
+    private let near: Plane
+    private let far: Plane
+
+    init(viewProjection: simd_float4x4) {
+        let columns = viewProjection.columns
+        let row0 = SIMD4<Double>(Double(columns.0.x), Double(columns.1.x),
+                                 Double(columns.2.x), Double(columns.3.x))
+        let row1 = SIMD4<Double>(Double(columns.0.y), Double(columns.1.y),
+                                 Double(columns.2.y), Double(columns.3.y))
+        let row2 = SIMD4<Double>(Double(columns.0.z), Double(columns.1.z),
+                                 Double(columns.2.z), Double(columns.3.z))
+        let row3 = SIMD4<Double>(Double(columns.0.w), Double(columns.1.w),
+                                 Double(columns.2.w), Double(columns.3.w))
+        left = Plane(row3 + row0)
+        right = Plane(row3 - row0)
+        bottom = Plane(row3 + row1)
+        top = Plane(row3 - row1)
+        near = Plane(row2)
+        far = Plane(row3 - row2)
+    }
+
+    func intersectsSphere(center: SIMD3<Float>, radiusMeters: Double) -> Bool {
+        guard center.x.isFinite, center.y.isFinite, center.z.isFinite,
+              radiusMeters.isFinite, radiusMeters >= 0 else { return true }
+        let center = SIMD3<Double>(Double(center.x), Double(center.y), Double(center.z))
+        return left.intersectsSphere(center: center, radius: radiusMeters)
+            && right.intersectsSphere(center: center, radius: radiusMeters)
+            && bottom.intersectsSphere(center: center, radius: radiusMeters)
+            && top.intersectsSphere(center: center, radius: radiusMeters)
+            && near.intersectsSphere(center: center, radius: radiusMeters)
+            && far.intersectsSphere(center: center, radius: radiusMeters)
+    }
+}
+
 struct SceneSnapshotSubmissionPlan {
     let view: SceneRenderView
     let camera: SceneSnapshotCameraUniform
@@ -218,6 +283,8 @@ struct SceneSnapshotSubmissionPlan {
                         maximumDrawCalls: Int,
                         lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration] = [:],
                         maximumProjectedErrorPixels: Float? = nil,
+                        meshBoundingRadii: [SceneRenderIdentifier: Double] = [:],
+                        cameraFrustumCullingEnabled: Bool = false,
                         viewportHeight: Int = 1) throws -> Self {
         guard viewportHeight > 0,
               maximumProjectedErrorPixels.map({ $0.isFinite && (0...64).contains($0) }) ?? true else {
@@ -232,6 +299,8 @@ struct SceneSnapshotSubmissionPlan {
               let camera = SceneSnapshotCameraMath.uniform(for: view, alpha: snapshot.interpolationAlpha) else {
             throw SceneSnapshotRendererError.invalidView
         }
+        let frustum = cameraFrustumCullingEnabled
+            ? SceneSnapshotCameraFrustum(viewProjection: camera.viewProjection) : nil
 
         struct Record {
             let instanceIdentifier: SceneRenderIdentifier
@@ -270,6 +339,17 @@ struct SceneSnapshotSubmissionPlan {
                       abs(local.y) <= Float.greatestFiniteMagnitude - displacement,
                       abs(local.z) <= Float.greatestFiniteMagnitude - displacement else {
                     throw SceneSnapshotRendererError.invalidPose
+                }
+
+                if let frustum {
+                    let radius = lodGroups[instance.meshIdentifier]?.conservativeRadiusMeters
+                        ?? meshBoundingRadii[instance.meshIdentifier]
+                    guard let radius, radius.isFinite, radius >= 0 else {
+                        throw SceneSnapshotRendererError.invalidFrustumCullingBounds
+                    }
+                    if !frustum.intersectsSphere(center: local, radiusMeters: radius * Double(scale)) {
+                        continue
+                    }
                 }
 
                 let negativeScaleAxes = (pose.scale.x < 0 ? 1 : 0)
