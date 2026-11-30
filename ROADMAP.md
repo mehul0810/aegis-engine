@@ -17,7 +17,7 @@ The immediate dependency order is: (1) runtime lifecycle and resource contracts;
 
 ## Pending production work
 
-1. **Runtime and submission.** Measure physical resource residency and teardown, then extend the ordered pass and registered mesh contracts to cover streamed resources, stable actor identity and game-controlled views.
+1. **Runtime and submission.** Measure representative resource residency and teardown using the registered-mesh benchmark's process and device counters, then extend the ordered pass and registered mesh contracts to cover streamed resources, stable actor identity and game-controlled views.
 2. **Assets and lighting.** Compile and inspect an original representative vehicle or building in a pinned native consumer. Validate specular environment lighting against held-out reference cases before integrating it. Stable shadow cascades, calibrated exposure, and production temporal history remain open.
 3. **Scale and frame delivery.** Verify a playable sector crossing with memory and hitch telemetry. Use representative visible captures to compare native and reconstructed output, then verify hardware tier and thermal transitions. The background and offscreen checks do not establish displayed cadence.
 4. **Game SDK and agent verification.** Validate an original rigged actor in gameplay, extend reusable physics and gameplay systems, and demonstrate an independent agent building, testing, visually inspecting and packaging a separate pinned game.

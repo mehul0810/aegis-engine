@@ -1,6 +1,7 @@
 import AegisAssets
 import AegisCore
 import AegisMetal
+import Darwin
 import Dispatch
 import Foundation
 import Metal
@@ -32,6 +33,30 @@ private struct AssetTiming: Encodable {
     }
 }
 
+private struct AssetMemorySample: Encodable {
+    let processPhysicalFootprintBytes: UInt64?
+    let metalAllocatedBytes: Int
+
+    init(device: MTLDevice) {
+        var usage = rusage_info_v0()
+        let status = withUnsafeMutablePointer(to: &usage) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V0, $0)
+            }
+        }
+        processPhysicalFootprintBytes = status == 0 ? usage.ri_phys_footprint : nil
+        metalAllocatedBytes = device.currentAllocatedSize
+    }
+}
+
+private struct AssetMemoryTrace: Encodable {
+    let beforeRenderers: AssetMemorySample
+    let emptyRendererLive: AssetMemorySample
+    let bothRenderersLive: AssetMemorySample
+    let afterPreview: AssetMemorySample
+    var afterRelease: AssetMemorySample?
+}
+
 private struct AssetReport: Encodable {
     let schemaVersion = 1
     let sourceFormat: String
@@ -60,6 +85,7 @@ private struct AssetReport: Encodable {
     let visibleChangedPixels: Int
     let previewGPUCommand: AssetTiming
     let previewCPUEncode: AssetTiming
+    var memory: AssetMemoryTrace
 }
 
 private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
@@ -94,20 +120,36 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
     }
 
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
+    var report = try autoreleasepool {
+        try measureAssetRendering(device: device, sourceFormat: fileExtension, inputBytes: input.count,
+                                  jsonBytes: json.count, binaryBytes: binary.count, mesh: mesh,
+                                  compileTimes: compileTimes, jsonTimes: jsonTimes, binaryTimes: binaryTimes,
+                                  shareIdenticalTextures: shareIdenticalTextures)
+    }
+    report.memory.afterRelease = AssetMemorySample(device: device)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    print(String(decoding: try encoder.encode(report), as: UTF8.self))
+}
+
+private func measureAssetRendering(
+    device: MTLDevice, sourceFormat: String, inputBytes: Int, jsonBytes: Int, binaryBytes: Int, mesh: SceneMesh,
+    compileTimes: [Double], jsonTimes: [Double], binaryTimes: [Double], shareIdenticalTextures: Bool
+) throws -> AssetReport {
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
     guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)],
                                                  shareIdenticalTextures: shareIdenticalTextures, measureUploadTiming: true) else { throw RenderError.resources }
     let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                               playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
-    let allocatedBefore = device.currentAllocatedSize
+    let beforeRenderers = AssetMemorySample(device: device)
     let (baseline, emptyStartup) = try measured {
         try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout)
     }
-    let allocatedEmpty = device.currentAllocatedSize
+    let emptyRendererLive = AssetMemorySample(device: device)
     let (renderer, loadedStartup) = try measured {
         try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
     }
-    let allocatedLoaded = device.currentAllocatedSize
+    let bothRenderersLive = AssetMemorySample(device: device)
     guard let registeredMeshSetup = renderer.meshUploadTiming else { throw AssetPipelineError.missingTiming }
     // Keep the first renderer live through the second allocation observation.
     withExtendedLifetime(baseline) {}
@@ -160,19 +202,22 @@ func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
         let (cpu, gpu) = try draw(scene, readback: false)
         if sample >= 4 { cpuTimes.append(cpu); gpuTimes.append(gpu) }
     }
-    let report = try AssetReport(
-        sourceFormat: fileExtension, inputBytes: input.count, jsonBytes: json.count, binaryBytes: binary.count,
+    let afterPreview = AssetMemorySample(device: device)
+    withExtendedLifetime((renderer, targets, emptyPixels, meshPixels)) {}
+
+    return try AssetReport(
+        sourceFormat: sourceFormat, inputBytes: inputBytes, jsonBytes: jsonBytes, binaryBytes: binaryBytes,
         logicalMeshBytes: table.estimatedLogicalBytes, shareIdenticalTextures: shareIdenticalTextures,
         textureRequests: renderer.meshTextureUploads.requests, textureUploads: renderer.meshTextureUploads.uploads,
         logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),
         decodeBinary: AssetTiming(binaryTimes), device: device.name, emptyRendererStartupMS: emptyStartup,
         loadedRendererStartupMS: loadedStartup, registeredMeshSetup: registeredMeshSetup,
-        emptyRendererAllocationDeltaBytes: allocatedEmpty - allocatedBefore,
-        loadedRendererAllocationDeltaBytes: allocatedLoaded - allocatedEmpty, previewWidth: size, previewHeight: size,
-        visibleChangedPixels: visible, previewGPUCommand: AssetTiming(gpuTimes), previewCPUEncode: AssetTiming(cpuTimes)
+        emptyRendererAllocationDeltaBytes: emptyRendererLive.metalAllocatedBytes - beforeRenderers.metalAllocatedBytes,
+        loadedRendererAllocationDeltaBytes: bothRenderersLive.metalAllocatedBytes - emptyRendererLive.metalAllocatedBytes,
+        previewWidth: size, previewHeight: size, visibleChangedPixels: visible,
+        previewGPUCommand: AssetTiming(gpuTimes), previewCPUEncode: AssetTiming(cpuTimes),
+        memory: AssetMemoryTrace(beforeRenderers: beforeRenderers, emptyRendererLive: emptyRendererLive,
+                                 bothRenderersLive: bothRenderersLive, afterPreview: afterPreview)
     )
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    print(String(decoding: try encoder.encode(report), as: UTF8.self))
 }

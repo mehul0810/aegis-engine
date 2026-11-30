@@ -8,6 +8,26 @@ import sys
 import tempfile
 
 
+def check_memory(report):
+    memory = report["memory"]
+    stages = ("beforeRenderers", "emptyRendererLive", "bothRenderersLive", "afterPreview", "afterRelease")
+    if set(memory) != set(stages):
+        raise SystemExit(f"Invalid memory stage schema: {memory}")
+    for stage in stages:
+        sample = memory[stage]
+        if (set(sample) != {"processPhysicalFootprintBytes", "metalAllocatedBytes"}
+                or type(sample["processPhysicalFootprintBytes"]) is not int
+                or sample["processPhysicalFootprintBytes"] <= 0
+                or type(sample["metalAllocatedBytes"]) is not int
+                or sample["metalAllocatedBytes"] < 0):
+            raise SystemExit(f"Invalid {stage} memory sample: {sample}")
+    for field, start, end in (
+            ("emptyRendererAllocationDeltaBytes", "beforeRenderers", "emptyRendererLive"),
+            ("loadedRendererAllocationDeltaBytes", "emptyRendererLive", "bothRenderersLive")):
+        if report[field] != memory[end]["metalAllocatedBytes"] - memory[start]["metalAllocatedBytes"]:
+            raise SystemExit(f"Invalid {field}: {report}")
+
+
 def check(executable, directory):
     fixture = runpy.run_path(Path(__file__).with_name("test-static-gltf-compiler.py"))
     gltf = directory / "fixture.gltf"
@@ -33,6 +53,7 @@ def check(executable, directory):
             raise SystemExit(f"Invalid registered asset phase schema: {setup}")
         if min(setup.values()) < 0 or sum(setup.values()) > report["loadedRendererStartupMS"]:
             raise SystemExit(f"Asset setup phases do not fit within measured startup: {report}")
+        check_memory(report)
         reports.append(report)
     exact = ("jsonBytes", "binaryBytes", "logicalMeshBytes", "visibleChangedPixels")
     if any(reports[0][field] != reports[1][field] for field in exact):
@@ -48,7 +69,9 @@ def check(executable, directory):
     for extra in options:
         result = subprocess.run([executable, "--asset-pipeline-report", duplicate_source, *extra],
                                 capture_output=True, text=True, check=True, timeout=20)
-        duplicate_reports.append(json.loads(result.stdout))
+        report = json.loads(result.stdout)
+        check_memory(report)
+        duplicate_reports.append(report)
     separate, shared = duplicate_reports
     if (separate["textureRequests"], shared["textureRequests"], separate["textureUploads"],
             shared["textureUploads"], separate["logicalTextureUploadedBytes"],

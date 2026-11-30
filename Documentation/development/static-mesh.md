@@ -79,8 +79,24 @@ allocation deltas. The logical table estimate is reported separately.
 The registered mesh timing breakdown measures CPU packing and buffer
 creation, texture lookup or mip generation and upload, and material
 pipeline creation. It excludes built-in street materials and timing is
-off by default for game consumers. These observations do not establish
-GPU transfer duration or physical process residency.
+off by default for game consumers. The timings measure CPU work.
+
+The report samples the benchmark process's physical footprint and Metal's
+device allocation counter before creating renderers, with the empty renderer
+live, with both live, after the offscreen preview, and after the renderers and
+preview resources leave their autorelease pool. Process footprint covers the
+whole process. Metal allocation is a separate device counter and can overlap
+with footprint on unified memory. Read them separately, without assuming
+monotonicity, immediate cache eviction, or per-mesh attribution. A failed
+footprint query omits that reading. The final sample captures immediate teardown,
+with the source and decoded asset still available to the caller.
+
+In one release run on an Apple M1 Max, the eight-vertex GLB fixture
+reported 5.19 MiB of process footprint before renderer setup, 14.81 MiB
+after preview, and 12.06 MiB immediately after release. The Metal counter
+reported 64 KiB, 1,520 KiB, and 720 KiB at those stages. The empty and
+both-live observations each reported 384 KiB of Metal allocations, so this
+workload does not resolve the tiny mesh's individual allocation cost.
 
 The common 256 × 256 offscreen preview checks that the mesh changes the
 empty image. It samples serial CPU encode time and GPU command time
