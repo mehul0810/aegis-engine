@@ -5,13 +5,14 @@ import Metal
 import simd
 
 enum RegisteredMotionComparison {
-    case encodings, staticProjection, staticHistory
+    case encodings, staticProjection, staticHistory, staticSubpixel
 
     var label: String {
         switch self {
         case .encodings: "Unpacked → packed"
         case .staticProjection: "Registered only → static and registered"
         case .staticHistory: "Mixed projection → mixed sampled history"
+        case .staticSubpixel: "Strict → conservative subpixel static history"
         }
     }
 }
@@ -41,7 +42,7 @@ private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: Sce
     switch comparison {
     case .encodings: encodings = [.unpackedReference, .packed]
     case .staticProjection: encodings = [.packed, .packed]
-    case .staticHistory: encodings = [.unpackedReference, .unpackedReference]
+    case .staticHistory, .staticSubpixel: encodings = [.unpackedReference, .unpackedReference]
     }
     let device = renderer.device
     guard let plan = OffscreenFramePlan(width: width, height: height, maximumBufferBytes: device.maxBufferLength,
@@ -49,14 +50,16 @@ private func runRegisteredMotionResolution(renderer: StreetRenderer, handle: Sce
     let logicalBytes = encodings.map { $0.logicalBytesPerPixel * width * height }
     let total = plan.estimatedTotalBytes + logicalBytes.reduce(0, +)
     let recommended = device.recommendedMaxWorkingSetSize
-    let totalBudget = (comparison == .staticHistory ? 640 : 576) * 1024 * 1024
+    let comparesStaticHistory = comparison == .staticHistory || comparison == .staticSubpixel
+    let totalBudget = (comparesStaticHistory ? 640 : 576) * 1024 * 1024
     guard total <= totalBudget, recommended == 0 || UInt64(total) <= recommended / 4 else {
         throw RenderError.badCommand("Matched history targets exceed the offscreen comparison budget")
     }
     let diagnostics = try encodings.enumerated().map { index, encoding in
         try Diagnostic(device: device, width: width, height: height, encoding: encoding,
-                       includeStaticProjections: comparison == .staticHistory || (comparison == .staticProjection && index == 1),
-                       validateStaticHistory: comparison == .staticHistory && index == 1)
+                       includeStaticProjections: comparesStaticHistory || (comparison == .staticProjection && index == 1),
+                       validateStaticHistory: comparison == .staticSubpixel || (comparison == .staticHistory && index == 1),
+                       staticHistorySampling: comparison == .staticSubpixel && index == 1 ? .conservativeSubpixel : .strictNearest)
     }
     let bindings = try StreetOffscreenBindings.allocate(plan: plan, device: device)
     let pass = bindings.makeScenePass()

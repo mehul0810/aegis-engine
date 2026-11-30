@@ -278,6 +278,74 @@ final class RegisteredMeshMotionTests: XCTestCase {
         XCTAssertEqual(uncoveredRoad[groundIndex].w, 0)
         XCTAssertGreaterThan(staticPixels.filter { uncoveredRoad[$0].w == 1 }.count, 6000)
         XCTAssertTrue(try render(newStreet, previous: nil, probe: exactProbe).1.allSatisfy { $0 == .zero })
+        let subpixelProbe = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                                encoding: .unpackedReference, includeStaticProjections: true,
+                                                                validateStaticHistory: true, staticHistorySampling: .conservativeSubpixel)
+        let (subpixelStart, subpixelReset, _) = try render(oldStreet, previous: nil, probe: subpixelProbe)
+        XCTAssertTrue(subpixelReset.allSatisfy { $0 == .zero })
+        let (subpixelFrame, subpixel, subpixelColor) = try render(newStreet, previous: subpixelStart, probe: subpixelProbe)
+        let subpixelCount = staticPixels.filter { subpixel[$0].w == 1 }.count
+        XCTAssertGreaterThan(subpixelCount, acceptedInMotion * 3)
+        XCTAssertEqual(subpixelColor, combinedColor)
+        XCTAssertTrue(staticPixels.allSatisfy { pixel in
+            let baseline = movingStaticHistory[pixel], candidate = subpixel[pixel]
+            return baseline.x == candidate.x && baseline.y == candidate.y && baseline.z == candidate.z
+        })
+        XCTAssertTrue(rigidPixels.allSatisfy { subpixel[$0] == movingStaticHistory[$0] })
+        let (subpixelStill, stationarySubpixel, _) = try render(newStreet, previous: subpixelFrame, probe: subpixelProbe)
+        // The near road exceeds the planar depth-spread limit at 128 × 128.
+        XCTAssertEqual(stationarySubpixel[groundIndex].w, 0)
+        let grazingX = 36, grazingY = 64
+        let grazingIndex = grazingY * side + grazingX
+        let grazingPixel = SIMD2<Double>(Double(grazingX) + 0.5, Double(grazingY) + 0.5)
+        let grazingRay = simd_normalize(latterCamera.ray(grazingPixel))
+        XCTAssertLessThan(abs(grazingRay.y), 0.15)
+        XCTAssertEqual(validated[grazingIndex].w, 1)
+        XCTAssertEqual(stationarySubpixel[grazingIndex].z, 1)
+        XCTAssertEqual(stationarySubpixel[grazingIndex].w, 0)
+        let (subpixelCovered, subpixelDark, _) = try render(occludedRoad, previous: subpixelStill, probe: subpixelProbe)
+        XCTAssertEqual(subpixelDark[groundIndex], .zero)
+        let (_, subpixelReveal, _) = try render(newStreet, previous: subpixelCovered, probe: subpixelProbe)
+        XCTAssertEqual(subpixelReveal[groundIndex].z, 1)
+        XCTAssertEqual(subpixelReveal[groundIndex].w, 0)
+        // At a finer depth sampling rate the same road must accept stable
+        // history before the occluder replaces it, then reject the reveal.
+        let fineSide = 512
+        let fineProbe = try RegisteredMeshMotionDiagnostic(device: device, width: fineSide, height: fineSide,
+                                                            encoding: .unpackedReference, includeStaticProjections: true,
+                                                            validateStaticHistory: true, staticHistorySampling: .conservativeSubpixel)
+        let finePlan = try XCTUnwrap(OffscreenFramePlan(width: fineSide, height: fineSide,
+                                                        maximumBufferBytes: device.maxBufferLength,
+                                                        budgetBytes: 8 * 1024 * 1024))
+        let fineBindings = try StreetOffscreenBindings.allocate(plan: finePlan, device: device)
+        let sampleBuffer = try XCTUnwrap(device.makeBuffer(length: 256, options: .storageModeShared))
+        func sampleGround(_ scene: BoxSceneSnapshot, previous: Frame?) throws -> (Frame, SIMD4<Float>) {
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            let pass = fineBindings.makeScenePass()
+            pass.depthAttachment.storeAction = .store
+            let frame = try XCTUnwrap(renderer.encodeRegisteredMeshMotion(snapshot: scene, pass: pass, command: command,
+                                                                          diagnostic: fineProbe, previous: previous))
+            let encoder = try XCTUnwrap(command.makeBlitCommandEncoder())
+            let sampleX = groundX * 4 + 2, sampleY = groundY * 4 + 2
+            encoder.copy(from: fineProbe.texture, sourceSlice: 0, sourceLevel: 0,
+                         sourceOrigin: .init(x: sampleX, y: sampleY, z: 0), sourceSize: .init(width: 1, height: 1, depth: 1),
+                         to: sampleBuffer, destinationOffset: 0, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return (frame, sampleBuffer.contents().load(as: SIMD4<Float>.self))
+        }
+        let (fineStart, _) = try sampleGround(newStreet, previous: nil)
+        let (fineStationary, fineAccepted) = try sampleGround(newStreet, previous: fineStart)
+        XCTAssertEqual(fineAccepted.z, 1)
+        XCTAssertEqual(fineAccepted.w, 1)
+        let (fineBlocked, fineOccluded) = try sampleGround(occludedRoad, previous: fineStationary)
+        XCTAssertEqual(fineOccluded, .zero)
+        let (_, fineReveal) = try sampleGround(newStreet, previous: fineBlocked)
+        XCTAssertEqual(fineReveal.z, 1)
+        XCTAssertEqual(fineReveal.w, 0)
+        print("Subpixel static pan: \(acceptedInMotion) strict → \(subpixelCount) subpixel; grazing and reveal rejected.")
         print("Sampled static history: \(accepts.count) stationary, \(acceptedInMotion) in motion; road reveal rejected.")
         print("Mixed motion: \(staticPixels.count) static, \(rigidPixels.count) rigid pixels, road max error \(roadError) px.")
         print("Sampled stationary history: \(historyCount) pixels. Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")

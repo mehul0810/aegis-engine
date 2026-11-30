@@ -239,6 +239,61 @@ vertex SubpixelVarying street_history_subpixel_vertex(uint vid [[vertex_id]], ui
     return out;
 }
 
+static bool stableStaticFaceAngles(SubpixelVarying in, constant HistoryEyes &eyes) {
+    // Both camera positions must see the outward face with a margin from grazing.
+    if (eyes.current.w != 1.0f || eyes.previous.w != 1.0f || !all(isfinite(eyes.current)) ||
+        !all(isfinite(eyes.previous)) || !all(isfinite(in.world)) || !all(isfinite(in.normal))) return false;
+    float n2 = dot(in.normal, in.normal);
+    if (!isfinite(n2) || n2 < 1e-8f) return false;
+    float3 n = in.normal * rsqrt(n2), toCurrent = eyes.current.xyz - in.world, toPrevious = eyes.previous.xyz - in.world;
+    float current2 = dot(toCurrent, toCurrent), previous2 = dot(toPrevious, toPrevious);
+    if (!isfinite(current2) || !isfinite(previous2) || current2 < 1e-8f || previous2 < 1e-8f ||
+        dot(n, toCurrent * rsqrt(current2)) < 0.15f || dot(n, toPrevious * rsqrt(previous2)) < 0.15f) return false;
+    return true;
+}
+
+static bool matchesPlanarDepth(float4 depths, float2 fraction, float expected) {
+    if (!all(isfinite(depths)) || any(depths < 0.0f) || any(depths > 1.0f) ||
+        max(max(depths.x, depths.y), max(depths.z, depths.w)) -
+        min(min(depths.x, depths.y), min(depths.z, depths.w)) > 0.00016f ||
+        abs((depths.x + depths.w) - (depths.y + depths.z)) > 0.000002f) return false;
+    float top = mix(depths.x, depths.y, fraction.x);
+    float bottom = mix(depths.z, depths.w, fraction.x);
+    float reconstructed = mix(top, bottom, fraction.y);
+    return isfinite(expected) && all(abs(depths - expected) <= 0.00014f) &&
+           abs(expected - reconstructed) <= 0.00001f;
+}
+
+fragment RegisteredOutput street_combined_motion_static_subpixel(SubpixelVarying in [[stage_in]],
+        constant MotionUniform &motion [[buffer(0)]], constant HistoryEyes &eyes [[buffer(1)]],
+        texture2d<float, access::read> coverage [[texture(0)]], texture2d<uint, access::read> priorSurface [[texture(1)]]) {
+    RegisteredOutput out = { float4(0.0f), uint2(0u) };
+    if (in.position.z >= 1.0f || coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
+    uint identity = in.identity | 0x80000000u;
+    out.sampledSurface = uint2(identity, as_type<uint>(in.position.z));
+    MotionVarying geometry = { in.position, in.previousClip };
+    out.motion = projectStreetMotion(geometry, motion);
+    if (out.motion.b == 0.0f || !stableStaticFaceAngles(in, eyes)) return out;
+
+    float2 samplePosition = in.position.xy + out.motion.xy - 0.5f;
+    int2 first = int2(floor(samplePosition));
+    if (any(first < 1) || any(first + 2 >= int2(motion.viewportAndPair.xy))) return out;
+    for (int y = -1; y <= 2; ++y) {
+        for (int x = -1; x <= 2; ++x) {
+            if (priorSurface.read(uint2(first + int2(x, y))).r != identity) return out;
+        }
+    }
+    uint2 base = uint2(first);
+    float d00 = as_type<float>(priorSurface.read(base).g);
+    float d10 = as_type<float>(priorSurface.read(base + uint2(1, 0)).g);
+    float d01 = as_type<float>(priorSurface.read(base + uint2(0, 1)).g);
+    float d11 = as_type<float>(priorSurface.read(base + uint2(1, 1)).g);
+    float2 fraction = samplePosition - float2(first);
+    float depth = in.previousClip.z / in.previousClip.w;
+    if (matchesPlanarDepth(float4(d00, d10, d01, d11), fraction, depth)) out.motion.a = 1.0f;
+    return out;
+}
+
 fragment HistoryOutput street_history_subpixel_static(SubpixelVarying in [[stage_in]],
         constant MotionUniform &motion [[buffer(0)]], constant HistoryEyes &eyes [[buffer(1)]],
         depth2d<float> oldDepth [[texture(0)]], texture2d<uint, access::read> oldIdentity [[texture(1)]]) {
@@ -254,15 +309,7 @@ fragment HistoryOutput street_history_subpixel_static(SubpixelVarying in [[stage
     if (!all(isfinite(displacement))) return out;
     out.motion = float4(displacement, 1.0f, 0.0f);
 
-    // Both camera positions must see the outward face with a margin from grazing.
-    if (eyes.current.w != 1.0f || eyes.previous.w != 1.0f || !all(isfinite(eyes.current)) ||
-        !all(isfinite(eyes.previous)) || !all(isfinite(in.world)) || !all(isfinite(in.normal))) return out;
-    float n2 = dot(in.normal, in.normal);
-    if (!isfinite(n2) || n2 < 1e-8f) return out;
-    float3 n = in.normal * rsqrt(n2), toCurrent = eyes.current.xyz - in.world, toPrevious = eyes.previous.xyz - in.world;
-    float current2 = dot(toCurrent, toCurrent), previous2 = dot(toPrevious, toPrevious);
-    if (!isfinite(current2) || !isfinite(previous2) || current2 < 1e-8f || previous2 < 1e-8f ||
-        dot(n, toCurrent * rsqrt(current2)) < 0.15f || dot(n, toPrevious * rsqrt(previous2)) < 0.15f) return out;
+    if (!stableStaticFaceAngles(in, eyes)) return out;
 
     // A 4x4 identity neighborhood surrounds the four pixel centers that
     // bracket the projected position. Unsupported/other faces fail closed.
@@ -282,13 +329,7 @@ fragment HistoryOutput street_history_subpixel_static(SubpixelVarying in [[stage
     float d01 = oldDepth.sample(nearest, (float2(first) + float2(0.5f, 1.5f)) / size);
     float d11 = oldDepth.sample(nearest, (float2(first) + float2(1.5f, 1.5f)) / size);
     float4 depths = float4(d00, d10, d01, d11);
-    if (!all(isfinite(depths)) || any(depths < 0.0f) || any(depths > 1.0f) ||
-        max(max(d00, d10), max(d01, d11)) - min(min(d00, d10), min(d01, d11)) > 0.00016f ||
-        abs((d00 + d11) - (d10 + d01)) > 0.000002f) return out;
     float2 fraction = samplePosition - float2(first);
-    float reconstructed = mix(mix(d00, d10, fraction.x), mix(d01, d11, fraction.x), fraction.y);
-    float expected = previous.z / previous.w;
-    if (isfinite(expected) && all(abs(depths - expected) <= 0.00014f) &&
-        abs(expected - reconstructed) <= 0.00001f) out.motion.a = 1.0f;
+    if (matchesPlanarDepth(depths, fraction, previous.z / previous.w)) out.motion.a = 1.0f;
     return out;
 }

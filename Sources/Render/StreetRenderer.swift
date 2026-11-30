@@ -629,7 +629,7 @@ public final class StreetRenderer {
         encoder.setFragmentTexture(diagnostic.coverage, index: 0)
         encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
         if drawsStatic, let staticPipeline = diagnostic.staticPipeline {
-            var camera = Camera(viewProjection: viewProjection, eye: .zero, lightPositionRange: .zero,
+            var camera = Camera(viewProjection: viewProjection, eye: SIMD4(snapshot.eye, 1), lightPositionRange: .zero,
                                 lightColorIntensity: .zero, lightRegion: .zero)
             var uniform = StreetMotionUniform(previousViewProjection: prior?.viewProjection ?? viewProjection,
                                                viewportAndPair: [Float(output.width), Float(output.height),
@@ -640,6 +640,10 @@ public final class StreetRenderer {
             encoder.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
             encoder.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
             encoder.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
+            if diagnostic.staticHistorySampling == .conservativeSubpixel {
+                var eyes = StreetHistoryEyes(current: camera.eye, previousViewProjection: prior?.viewProjection)
+                encoder.setFragmentBytes(&eyes, length: MemoryLayout<StreetHistoryEyes>.stride, index: 1)
+            }
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
         }
         encoder.setRenderPipelineState(diagnostic.pipeline)
