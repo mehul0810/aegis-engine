@@ -113,7 +113,7 @@ See the [standalone pinned scene sample](Samples/PinnedScene/README.md) for a se
 
 Run `swift run -c release aegis-demo --hardware-report` for a versioned JSON snapshot of CPU, memory, thermal, Metal and display capabilities. It works without creating a window. See [the capability report contract](Documentation/adr/0047-native-hardware-report.md). Game tools can use the report with the [measured quality advisor](Documentation/adr/0050-measured-quality-advice.md).
 
-Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and an offscreen mesh table replacement. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
+Run `swift run -c release aegis-benchmark --world-window-check` to traverse two synthetic routes with one game-defined active sector budget. Run `--world-crossing-check` on Metal to compare fixed-pose rebasing, a sector change, and individual GPU mesh admission and eviction offscreen. See [the sector residency contract](Documentation/adr/0046-game-owned-sector-residency.md).
 Use `--world-stream-check` for the headless, bounded asynchronous loader.
 Run `aegis-demo --async-sector-route` for the opt-in native route or
 `--async-sector-route-check` for the deterministic seam and reset checks.

@@ -49,10 +49,14 @@ func runWorldCrossingReference() throws {
     let evenMesh = try sectorMesh(floor: [0.12, 0.21, 0.19], marker: [0.80, 0.12, 0.03])
     let oddMesh = try sectorMesh(floor: [0.22, 0.18, 0.10], marker: [0.04, 0.14, 0.80])
     let streamed = SceneMeshResourceTable.Handle(rawValue: 2)
+    let departing = SceneMeshResourceTable.Handle(rawValue: 3)
     let streamedMesh = try sectorMesh(floor: [0.30, 0.12, 0.26], marker: [0.24, 0.80, 0.10])
     let shared: [SceneMeshResourceTable.Entry] = [.init(handle: even, mesh: evenMesh), .init(handle: odd, mesh: oddMesh)]
-    guard let table = SceneMeshResourceTable(shared),
-          let updatedTable = SceneMeshResourceTable(shared + [.init(handle: streamed, mesh: streamedMesh)]) else {
+    guard let table = SceneMeshResourceTable(shared) else { throw WorldCrossingError.invalidFixture }
+    let departingCharge = SceneMeshResourceTable.logicalBytes(for: evenMesh)
+    let activeMeshBudget = table.estimatedLogicalBytes + departingCharge
+    guard let initialStreamedTable = SceneMeshResourceTable(shared + [.init(handle: departing, mesh: evenMesh)],
+                                                            logicalByteBudget: activeMeshBudget) else {
         throw WorldCrossingError.invalidFixture
     }
     let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout, meshTable: table)
@@ -76,7 +80,7 @@ func runWorldCrossingReference() throws {
     }
 
     func snapshot(position: WorldPosition, frameOrigin: WorldPosition, ids: ClosedRange<Int>,
-                  streamedHandle: SceneMeshResourceTable.Handle? = nil) throws -> BoxSceneSnapshot {
+                  overriddenHandles: [Int: SceneMeshResourceTable.Handle] = [:]) throws -> BoxSceneSnapshot {
         guard let local = position.relative(to: frameOrigin, maximumAxisOffsetMeters: 20) else {
             throw WorldCrossingError.invalidFixture
         }
@@ -85,7 +89,7 @@ func runWorldCrossingReference() throws {
             guard let residentHandle = window.payload(for: id),
                   let offset = window.localOrigin(for: id, relativeTo: frameOrigin, maximumAxisOffsetMeters: 20),
                   let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local,
-                                                                 resource: id == 3 ? streamedHandle ?? residentHandle : residentHandle) else {
+                                                                 resource: overriddenHandles[id] ?? residentHandle) else {
                 throw WorldCrossingError.invalidFixture
             }
             placements.append(placement)
@@ -137,6 +141,8 @@ func runWorldCrossingReference() throws {
     let beforePixels = try render(snapshot(position: before, frameOrigin: oldOrigin, ids: 0...2))
     let crossingOldScene = try snapshot(position: crossing, frameOrigin: oldOrigin, ids: 0...2)
     let crossingOld = try render(crossingOldScene)
+    let crossingDeparting = try snapshot(position: crossing, frameOrigin: oldOrigin, ids: 0...2,
+                                         overriddenHandles: [0: departing])
     let crossingSameSet = try render(snapshot(position: crossing, frameOrigin: newOrigin, ids: 0...2))
     let loads = try initialLoads + reconcile(1...3)
     let crossingNew = try render(snapshot(position: crossing, frameOrigin: newOrigin, ids: 1...3))
@@ -150,8 +156,8 @@ func runWorldCrossingReference() throws {
     guard moved.changed > 100, moved.maxChannelDelta >= 16, loads == 4, window.residentCount == 3, window.payload(for: 0) == nil else {
         throw WorldCrossingError.missingSceneResponse
     }
-    let replacementBudget = table.estimatedLogicalBytes + updatedTable.estimatedLogicalBytes
-    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: table,
+    let replacementBudget = activeMeshBudget + SceneMeshResourceTable.logicalBytes(for: streamedMesh)
+    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: initialStreamedTable,
                                                     budgetBytes: replacementBudget)
     let replacementTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
     guard let gate = device.makeSharedEvent(), let oldCommand = session.makeCommandBuffer() else {
@@ -159,21 +165,24 @@ func runWorldCrossingReference() throws {
     }
     defer { gate.signaledValue = 1 }
     oldCommand.encodeWaitForEvent(gate, value: 1)
-    try session.submit(crossingOldScene, to: targets, command: oldCommand)
-    try session.replace(with: updatedTable)
+    try session.submit(crossingDeparting, to: targets, command: oldCommand)
+    try session.evictMesh(departing)
+    guard session.logicalBytesInUse() == activeMeshBudget else { throw WorldCrossingError.meshReplacementMismatch }
+    try session.addMesh(.init(handle: streamed, mesh: streamedMesh))
     let bytesWhilePending = session.logicalBytesInUse()
-    guard bytesWhilePending == replacementBudget, let newCommand = session.makeCommandBuffer() else {
+    guard bytesWhilePending == replacementBudget, let newCommand = session.makeCommandBuffer(),
+          oldCommand.commandQueue === newCommand.commandQueue else {
         throw WorldCrossingError.meshReplacementMismatch
     }
     let crossingStreamed = try snapshot(position: crossing, frameOrigin: newOrigin, ids: 1...3,
-                                        streamedHandle: streamed)
+                                        overriddenHandles: [3: streamed])
     try session.submit(crossingStreamed, to: replacementTargets, command: newCommand)
     gate.signaledValue = 1
     oldCommand.waitUntilCompleted()
     newCommand.waitUntilCompleted()
     let bytesAfterCompletion = session.logicalBytesInUse()
     guard oldCommand.status == .completed, newCommand.status == .completed,
-          bytesAfterCompletion == updatedTable.estimatedLogicalBytes,
+          bytesAfterCompletion == activeMeshBudget,
           pixels(from: targets) == crossingOld else { throw WorldCrossingError.meshReplacementMismatch }
     let replacementChanged = difference(crossingNew, pixels(from: replacementTargets)).changed
     guard replacementChanged == 0 else { throw WorldCrossingError.meshReplacementMismatch }
@@ -184,7 +193,7 @@ func runWorldCrossingReference() throws {
     }
     let thirdBaseline = try render(snapshot(position: thirdPose, frameOrigin: thirdOrigin, ids: 1...3))
     let thirdStreamed = try snapshot(position: thirdPose, frameOrigin: thirdOrigin, ids: 1...3,
-                                     streamedHandle: streamed)
+                                     overriddenHandles: [3: streamed])
     try session.submit(thirdStreamed, to: replacementTargets, command: thirdCommand)
     thirdCommand.waitUntilCompleted()
     guard thirdCommand.status == .completed else { throw WorldCrossingError.meshReplacementMismatch }
