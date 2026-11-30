@@ -230,6 +230,16 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         }
     }
 
+    func testImportedNormalMapBinaryPackMatchesV5PixelsOnMetal() throws {
+        let jsonPack = try GLTFStaticMeshCompiler.compile(json(normalFixture()))
+        let jsonMesh = try StaticMeshPack.decode(jsonPack)
+        let pack = try StaticMeshPack.encodeBinary(jsonMesh)
+        let binaryMesh = try StaticMeshPack.decode(pack)
+        XCTAssertEqual(binaryMesh, jsonMesh)
+        XCTAssertLessThan(pack.count, jsonPack.count)
+        XCTAssertEqual(try render(binaryMesh), try render(jsonMesh))
+    }
+
     func testImportedNormalMapHandednessChangesOnlyItsMaterialOnMetal() throws {
         func frame(_ sign: Float, _ green: UInt8) throws -> [UInt8] {
             let root = try normalFixture(green: green, tangents: Array(repeating: [1, 0, 0, sign], count: 4))

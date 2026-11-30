@@ -3,17 +3,19 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
-    static func run(sourcePath: String, destinationPath: String, isGLB: Bool = false) throws {
+    static func run(sourcePath: String, destinationPath: String, isGLB: Bool = false, binary: Bool = false) throws {
         let input = try readBounded(path: sourcePath)
-        let output: Data
-        if isGLB { output = try GLTFStaticMeshCompiler.compileGLB(input) }
-        else { output = try GLTFStaticMeshCompiler.compile(input) }
-        let mesh = try StaticMeshPack.decode(output)
+        let json: Data
+        if isGLB { json = try GLTFStaticMeshCompiler.compileGLB(input) }
+        else { json = try GLTFStaticMeshCompiler.compile(input) }
+        let mesh = try StaticMeshPack.decode(json)
+        let output = binary ? try StaticMeshPack.encodeBinary(mesh) : json
+        let packFormat = binary ? "binary" : "V5"
         try writeNewFile(path: destinationPath, data: output)
         let format = isGLB ? "GLB" : "glTF"
         print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
-              "\(input.count) input bytes → \(output.count) V5 bytes.")
+              "\(input.count) input bytes → \(output.count) \(packFormat) bytes.")
     }
 
     private static func readBounded(path: String) throws -> Data {

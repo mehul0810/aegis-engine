@@ -8,7 +8,7 @@ enum BenchmarkError: Error, CustomStringConvertible {
     case invalidArguments, noGeometry, incomplete, budgetExceeded, badToneMap
     var description: String {
         switch self {
-        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --offscreen-overlap-check | --compile-static-gltf INPUT.gltf OUTPUT.json | --compile-static-glb INPUT.glb OUTPUT.json | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
+        case .invalidArguments: "Usage: aegis-benchmark [width 320…4096] [height 200…2160] [frames 20…1200] [--hdr] [--camera-continuity] | --offscreen-overlap-check | --compile-static-gltf INPUT.gltf OUTPUT [--binary] | --compile-static-glb INPUT.glb OUTPUT [--binary] | --room-frontage-check [--evidence-dir EXISTING_DIR] | --frontage-check [--evidence-dir EXISTING_DIR] | --material-check | --static-mesh-preflight PACK.json | --normal-minification-report | --normal-distribution-report [--evidence-dir EXISTING_DIR] | --instanced-check | --shadow-check [--evidence-dir EXISTING_DIR] | --environment-check | --ibl-probe-check [--evidence-dir EXISTING_DIR] | --ibl-prefilter-report [--evidence-dir EXISTING_DIR] | --ibl-directional-report [--evidence-dir EXISTING_DIR] | --visibility-check [--evidence-dir EXISTING_DIR] | --static-density-report [--evidence-dir EXISTING_DIR] | --motion-check [--evidence-dir EXISTING_DIR] | --subpixel-history-check [--evidence-dir EXISTING_DIR] | --history-check [--evidence-dir EXISTING_DIR] | --jitter-reference-check [--evidence-dir EXISTING_DIR] | --street-temporal-check [--evidence-dir EXISTING_DIR] | --rigid-motion-check [--evidence-dir EXISTING_DIR] | --metalfx-pilot [--evidence-dir EXISTING_DIR]"
         case .badToneMap: "The HDR reference sample did not resolve correctly to sRGB."
         case .noGeometry: "Metal readback did not contain the expected rendered geometry."
         case .budgetExceeded: "The requested frame exceeds the lab memory budget or the device buffer limit."
@@ -21,13 +21,14 @@ func run() throws {
     var args = Array(CommandLine.arguments.dropFirst())
     if args == ["--offscreen-overlap-check"] { try runOffscreenOverlapReference(); return }
     if args.first == "--compile-static-gltf" || args.first == "--compile-static-glb" {
-        guard args.count == 3, !args[1].isEmpty, !args[2].isEmpty,
+        let binary = args.count == 4 && args[3] == "--binary"
+        guard args.count == 3 || binary, !args[1].isEmpty, !args[2].isEmpty,
               !args[1].hasPrefix("--"), !args[2].hasPrefix("--"),
               args[1].utf8.count <= 4096, args[2].utf8.count <= 4096 else {
             throw BenchmarkError.invalidArguments
         }
         try StaticGLTFCompileCommand.run(sourcePath: args[1], destinationPath: args[2],
-                                         isGLB: args[0] == "--compile-static-glb")
+                                         isGLB: args[0] == "--compile-static-glb", binary: binary)
         return
     }
     if args.first == "--static-mesh-preflight" {

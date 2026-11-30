@@ -66,10 +66,12 @@ def fixture():
     }
 
 
-def invoke(executable, source, destination):
+def invoke(executable, source, destination, *, binary=False):
     flag = "--compile-static-glb" if source.suffix == ".glb" else "--compile-static-gltf"
-    return subprocess.run([str(executable), flag, str(source), str(destination)],
-                          capture_output=True, text=True, check=False)
+    command = [str(executable), flag, str(source), str(destination)]
+    if binary:
+        command.append("--binary")
+    return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
 def make_glb(document):
@@ -162,6 +164,16 @@ def main():
         textured_json.write_text(json.dumps(textured_document, separators=(",", ":")), encoding="utf-8")
         textured_glb = root / "textured.glb"
         textured_glb.write_bytes(make_glb(textured_fixture()[0]))
+        compact_outputs = [root / "from-gltf.meshbin", root / "from-glb.meshbin"]
+        for input_path, output_path in zip((source, glb), compact_outputs):
+            result = invoke(executable, input_path, output_path, binary=True)
+            if result.returncode != 0:
+                raise SystemExit(f"compiler rejected binary output: {result.stderr}")
+        compact = compact_outputs[0].read_bytes()
+        if (not compact.startswith(b"AEGMSHBN") or compact != compact_outputs[1].read_bytes()
+                or len(compact) >= len(outputs[0].read_bytes())):
+            raise SystemExit("binary outputs mismatched or were larger than the synthetic V5 pack")
+
         textured_json_output = root / "textured-json.mesh.json"
         textured_glb_output = root / "textured-glb.mesh.json"
         for input_path, output_path in ((textured_json, textured_json_output),
@@ -251,7 +263,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB, linear texture and tangent checks, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic two-material V5 and binary output, embedded sRGB, linear texture and tangent checks, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

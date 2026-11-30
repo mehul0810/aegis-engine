@@ -37,4 +37,27 @@ Inputs are capped at 2 MiB, the declared buffer at 1 MiB, buffer-view and access
     swift run -c release aegis-benchmark --compile-static-gltf "/path/to/prop.gltf" "/path/to/prop.mesh.json"
     swift run -c release aegis-benchmark --compile-static-glb "/path/to/prop.glb" "/path/to/prop.mesh.json"
 
-The command reads only a bounded regular file without following a symlink and creates a new output without overwriting an existing file. The output is validated again by `StaticMeshPack.decode`. A consumer loads that single mesh with `StaticMeshPack.read(from:)` or `decode(_:)`, then passes it as `decoration:` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`. A two-material V5 mesh remains one renderer input; materials are selected by its submesh table. Synthetic regressions check deterministic JSON/GLB parity and exact decoded sRGB pixels. Metal tests cover untextured rendering, base-color command encoding, and matched readbacks that vary imported roughness, metalness and normal-map handedness when a device is available; no-device environments skip those checks. The compiler does not generate tangents for normal mapped primitives. No production vehicle/building asset or complete artist export pipeline is included.
+The command reads only a bounded regular file without following a symlink and creates a new output without overwriting an existing file. The V5 intermediate is validated again by `StaticMeshPack.decode`. A consumer loads that single mesh with `StaticMeshPack.read(from:)` or `decode(_:)`, then passes it as `decoration:` to `StreetRenderer`, `NativeStreetApp.run`, or `probeWindow`. A two-material V5 mesh remains one renderer input; materials are selected by its submesh table. Synthetic regressions check deterministic JSON/GLB parity and exact decoded sRGB pixels. Metal tests cover untextured rendering, base-color command encoding, and matched readbacks that vary imported roughness, metalness and normal-map handedness when a device is available; no-device environments skip those checks. The compiler does not generate tangents for normal mapped primitives. No production vehicle/building asset or complete artist export pipeline is included.
+
+## Binary runtime encoding
+
+Append `--binary` to either compile command to write a binary pack. A game reads it with
+the same `StaticMeshPack.read(from:)` or `decode(_:)` API. Use `encodeBinary(_:)` when
+a tool already has a validated `SceneMesh`. JSON output remains the default and
+`--static-mesh-preflight` remains a JSON inspection command.
+
+All integers are unsigned 16-bit little-endian and all floats are little-endian IEEE 754
+binary32. There is no padding. Sections occur in this order.
+
+| Section | Layout |
+| --- | --- |
+| Header | ASCII `AEGMSHBN`, version 1, vertex count, index count, submesh count, material count |
+| Vertices | Twelve floats each, in position XYZ, normal XYZ, UV, tangent XYZW order. Four zeros mean no tangent. |
+| Indices | One integer per index |
+| Submeshes | Three integers each for index start, index count and material ID |
+| Materials | Each starts with material ID, flags, and linear RGB. Flag bits 0–3 enable scalar metallic/roughness, sRGB base color, linear metallic–roughness, and linear normal, respectively. The enabled payloads appear in bit order. Factors are two floats. Maps are width, height and tightly packed RGBA8. |
+
+The binary pack inherits the 768 KiB file budget and the renderer's existing mesh and map
+limits. The glTF/GLB binary export also inherits the current intermediate V5 and image
+import limits. Binary encoding removes text and Base64 at runtime. Compression, shared images,
+arbitrary glTF, material streaming, and production asset size remain separate work.

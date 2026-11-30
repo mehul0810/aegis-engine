@@ -24,8 +24,14 @@ public enum StaticMeshPack {
         return try decode(data)
     }
 
+    /// Serialize a validated mesh in the versioned binary runtime format.
+    public static func encodeBinary(_ mesh: SceneMesh) throws -> Data {
+        try BinaryStaticMeshPack.encode(mesh)
+    }
+
     public static func decode(_ data: Data) throws -> SceneMesh {
         guard data.count <= maximumBytes else { throw StaticMeshPackError.tooLarge }
+        if data.starts(with: BinaryStaticMeshPack.signature) { return try BinaryStaticMeshPack.decode(data) }
         let raw: Pack
         do { raw = try JSONDecoder().decode(Pack.self, from: data) }
         catch { throw StaticMeshPackError.malformed }

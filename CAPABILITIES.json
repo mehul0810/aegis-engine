@@ -86,6 +86,7 @@
         "Sources/Platform/NativeFrameSubmissions.swift",
         "Tests/Rendering/NativeFrameSubmissionsTests.swift",
         "Sources/Assets/StaticMeshPack.swift",
+        "Sources/Assets/BinaryStaticMeshPack.swift",
         "Documentation/architecture/runtime-plan.md"
       ],
       "maturityLevel": 1,
@@ -158,7 +159,7 @@
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "summary": "Validated static-mesh packs V1-V5 support bounded geometry, mesh-local material handles, and selected material maps.",
+      "summary": "Validated JSON V1–V5 and binary V1 static mesh packs support bounded geometry, mesh-local material handles, and selected material maps.",
       "limitations": "Bootstrap data format, not a stable SDK or a general material registry, streaming system, or production asset pipeline.",
       "evidence": [
         "Sources/Assets/StaticMeshPack.swift",
@@ -404,7 +405,7 @@
       "area": "assets",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A bounded static glTF JSON and GLB subset compiles into the existing versioned V5 mesh pack.",
+      "summary": "A bounded static glTF JSON and GLB subset compiles to V5 JSON with optional binary static mesh export.",
       "limitations": "No general production importer/compiler, external buffers, textures, skins, animation, LOD generation, compression, content-addressing, streaming, or provenance manifest is provided.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
@@ -649,7 +650,7 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Use the existing compile-to-Metal checks as regressions while specifying a versioned binary runtime package with stable section layouts, material/image ownership, V1–V5 compatibility, and per-asset budgets. Then verify an original representative asset in the native consumer.",
+      "nextGate": "Verify an original representative asset in the native consumer and measure compile time, decode time, upload cost, and size. Use the results to guide a production package with independent material/image ownership and configurable budgets.",
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
       "performanceBottlenecks": "No import-time, package-size, upload-time, texture residency, or render-time production asset baseline.",
