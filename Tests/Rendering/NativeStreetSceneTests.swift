@@ -76,8 +76,12 @@ final class NativeStreetSceneTests: XCTestCase {
             ]
             let skeleton = try XCTUnwrap(Skeleton(id: 5, joints: joints, maximumJoints: 2))
             let wrong = try XCTUnwrap(Skeleton(id: 6, joints: joints, maximumJoints: 2))
-            let lifted = try XCTUnwrap(Skeleton.Transform(translation: [0, 0.8, 0]))
-            let pose = try XCTUnwrap(skeleton.pose(localTransforms: [lifted, transform]))
+            let lifted = try XCTUnwrap(Skeleton.Transform(translation: [0, 1.6, 0]))
+            let clip = try XCTUnwrap(SkeletalClip(skeleton: skeleton, durationSeconds: 1, tracks: [
+                .init(jointIndex: 0, keyframes: [.init(timeSeconds: 0, transform: transform),
+                                                 .init(timeSeconds: 1, transform: lifted)])
+            ], maximumKeyframes: 2))
+            let pose = try XCTUnwrap(clip.sample(at: 0.5))
             let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
             let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
             let influence = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))

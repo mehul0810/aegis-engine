@@ -36,6 +36,17 @@ enum RigLab {
               let placement = BoxSceneSnapshot.MeshPlacement(translation: [0, 1.5, 0], resource: handle),
               let snapshot = BoxSceneSnapshot(eye: [0, 1.5, 4], target: [0, 1.5, 0],
                                               boxes: [], meshPlacements: [placement]) else { throw RenderError.resources }
+        let extent: Float = 1.3
+        let half = extent / 2
+        guard let start = Skeleton.Transform(translation: child.translation, rotationXYZW: [0, 0, -sin(half), cos(half)]),
+              let end = Skeleton.Transform(translation: child.translation, rotationXYZW: [0, 0, sin(half), cos(half)]),
+              let clip = SkeletalClip(skeleton: skeleton, durationSeconds: 2, tracks: [
+                  .init(jointIndex: 1, keyframes: [
+                      .init(timeSeconds: 0, transform: start),
+                      .init(timeSeconds: 1, transform: child),
+                      .init(timeSeconds: 2, transform: end)
+                  ])
+              ], maximumKeyframes: 3) else { throw RenderError.resources }
         let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: skeleton.restPose)
         let skin = StreetMeshSkin(handle: handle, binding: binding, framesInFlight: 3, budgetBytes: 8192)
         guard let scene = NativeStreetScene(meshTable: table, initialFrame: initial, skin: skin, update: { frame, input in
@@ -43,14 +54,33 @@ enum RigLab {
             guard input.horizontal != 0 || input.action else { return nil }
             let rotation = frame.pose.locals[1].rotationXYZW
             let angle = 2 * atan2(rotation.z, rotation.w)
-            let next = input.action ? (angle > 0 ? -1 : 1) :
-                min(1.3, max(-1.3, angle + input.horizontal * Float(input.elapsedSeconds) * 2))
-            let half = next / 2
-            guard let local = Skeleton.Transform(translation: child.translation,
-                                                  rotationXYZW: [0, 0, sin(half), cos(half)]),
-                  let pose = skeleton.pose(localTransforms: [root, local]) else { return nil }
+            let time = 1 + Double(angle / extent)
+            let next = input.action ? (angle > 0 ? 0.25 : 1.75) : time + Double(input.horizontal) * input.elapsedSeconds
+            guard let pose = clip.sample(at: next) else { return nil }
             return .init(snapshot: frame.snapshot, pose: pose)
         }) else { throw RenderError.resources }
         return scene
+    }
+
+    static func verifyControls() throws -> [Double] {
+        let session = NativeStreetSceneSession(scene: try scene())
+        @MainActor func angle() throws -> Double {
+            guard let pose = session.pose else { throw RenderError.resources }
+            let rotation = pose.locals[1].rotationXYZW
+            return Double(2 * atan2(rotation.z, rotation.w))
+        }
+        let initial = try angle()
+        for _ in 0..<30 {
+            session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
+        }
+        let scrubbed = try angle()
+        session.advance(.init(elapsedSeconds: 0, action: true))
+        let switched = try angle()
+        session.advance(.init(elapsedSeconds: 0, reset: true))
+        let reset = try angle()
+        guard abs(scrubbed - 0.65) < 0.001, abs(switched + 0.975) < 0.001, reset == initial else {
+            throw RenderError.badCommand("Rig clip controls did not produce expected poses")
+        }
+        return [initial, scrubbed, switched, reset]
     }
 }

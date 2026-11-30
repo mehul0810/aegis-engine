@@ -121,3 +121,21 @@ interactive performance and representative rig validation remain open.
 The M1 Max rig background probe completed all 138 submitted commands and
 received 138 callbacks with zero presentation timestamps. The window was
 occluded. Visible keyboard play remains unverified.
+
+## Local transform clips
+
+`SkeletalClip` samples immutable, sparse local transform tracks for a specific
+skeleton. A caller supplies the clip duration and the maximum number of
+keyframes before validation. Each track owns one joint, uses finite strictly
+increasing times, and holds its endpoints outside its authored interval.
+Untracked joints use their rest transforms. The caller owns the clock and
+chooses clamping or looping, including whether a loop's first and last poses
+match.
+
+The sampler searches each track by time, blends translation and scale
+linearly, and uses shortest-arc quaternion interpolation. The native rig lab
+scrubs a three-key clip. `aegis-demo --rig-clip-check` drives the same reducer
+without a GPU or window and verifies the scrub, pose switch and reset.
+The native SDR and HDR-resolved tests drive an interpolated pose through Metal.
+Clip import, blending between clips, event tracks and representative playback
+cost remain open.

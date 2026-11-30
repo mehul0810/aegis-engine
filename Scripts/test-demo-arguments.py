@@ -31,6 +31,14 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(steps[3]["distanceMeters"], 21.5)
         self.assertEqual(steps[-1], steps[0])
 
+    def test_rig_clip_scrub_switch_and_reset(self):
+        result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        angles = json.loads(result.stdout)
+        self.assertEqual(len(angles), 4)
+        for actual, expected in zip(angles, [0, 0.65, -0.975, 0]):
+            self.assertAlmostEqual(actual, expected, places=3)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],
