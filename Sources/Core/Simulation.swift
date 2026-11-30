@@ -88,9 +88,8 @@ public struct StreetLayout: Equatable, Sendable {
 }
 
 public struct StreetSimulation: Sendable {
-    public static let fixedStep = 1.0 / 60.0
-    private static let maximumFrameDelta = 0.10
-    private var remainder: Double = 0
+    public static let fixedStep = FixedStepClock.Configuration.default60Hz.stepIntervalSeconds
+    private var clock = FixedStepClock()
     private var interactWasDown = false
     private var pendingInteract = false
     public let layout: StreetLayout
@@ -104,16 +103,13 @@ public struct StreetSimulation: Sendable {
 
     /// Fixed simulation rate; excessive elapsed time is dropped rather than replaying an unbounded backlog.
     public mutating func advance(elapsed: Double, controls: Controls) {
-        guard elapsed.isFinite, elapsed >= 0 else { return }
+        let clockAdvance = clock.advance(elapsedSeconds: elapsed)
+        guard clockAdvance.status == .advanced else { return }
         pendingInteract = pendingInteract || (controls.interact && !interactWasDown)
         interactWasDown = controls.interact
-        remainder += min(elapsed, Self.maximumFrameDelta)
-        var steps = 0
-        while remainder >= Self.fixedStep, steps < 6 {
+        for _ in 0..<clockAdvance.fixedSteps {
             step(controls: controls, interact: pendingInteract)
             pendingInteract = false
-            remainder -= Self.fixedStep
-            steps += 1
         }
     }
 

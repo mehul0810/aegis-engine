@@ -135,6 +135,20 @@
       "dependencies": []
     },
     {
+      "id": "fixed_step_simulation_clock",
+      "area": "core",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "A configurable Core fixed-step clock bounds updates per call and separately reports time omitted by its frame-delta, step-count, or accumulator-overflow limits; the street simulation consumes its 60 Hz sample configuration.",
+      "limitations": "This is a time accumulator, not an engine lifecycle, scheduler, deterministic replay system, or hardware-adaptive quality controller. The sample chooses the configuration and does not expose a production overload policy.",
+      "evidence": [
+        "Sources/Core/FixedStepClock.swift",
+        "Tests/Unit/FixedStepClockTests.swift",
+        "Documentation/adr/0026-configurable-fixed-step-clock.md"
+      ],
+      "dependencies": []
+    },
+    {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
       "summary": "Validated static-mesh packs V1-V5 support bounded geometry, mesh-local material handles, and selected material maps.",
@@ -577,7 +591,7 @@
         "job_system",
         "core_math"
       ],
-      "nextGate": "Define and test a small Core-owned lifecycle/configuration contract with repeatable init-shutdown and explicit bounded ownership; add a real native-lab consumer before expanding it.",
+      "nextGate": "Build on the integrated configurable fixed-step clock by defining a small Core-owned lifecycle/configuration contract with repeatable init-shutdown and explicit bounded ownership; add a real native-lab consumer before expanding it.",
       "technicalDebt": "Lifecycle and setup/shutdown logic is owned by sample code; no common system ordering or structured error boundary.",
       "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
       "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
