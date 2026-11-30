@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 @testable import AegisPlatform
@@ -158,8 +159,15 @@ final class NativeStreetFrontageTests: XCTestCase {
     func testNativeHostRendersDiffuseProbeMaterial() async throws {
         try await MainActor.run {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            var file = Data("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n".utf8)
+            for _ in 0..<4 {
+                file.append(contentsOf: [2, 2, 0, 8, 136, 192, 136, 192, 136, 192, 136, 129])
+            }
+            let image = try RadianceEnvironmentImage.decodeLinearSRGB(file)
             let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
-                width: 32, height: 16, linearRGB: [SIMD3<Float>](repeating: [1.5, 1.5, 1.5], count: 512)))
+                width: image.width, height: image.height, linearRGB: image.linearRGB))
+            let expected = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
+                width: 8, height: 4, linearRGB: [SIMD3<Float>](repeating: .init(repeating: 1.50390625), count: 32)))
             let vertices = [SceneMesh.Vertex(position: [-4, -1, 9], normal: [0, 0, 1]),
                             SceneMesh.Vertex(position: [4, -1, 9], normal: [0, 0, 1]),
                             SceneMesh.Vertex(position: [4, 6, 9], normal: [0, 0, 1]),
@@ -171,7 +179,7 @@ final class NativeStreetFrontageTests: XCTestCase {
                                        decoration: mesh, pointLight: nil, diffuseProbe: probe)
                 .makeRenderer(device: device)
             let direct = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, layout: .testStreet,
-                                            decoration: mesh, diffuseProbe: probe)
+                                            decoration: mesh, diffuseProbe: expected)
             let baseline = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
                                               layout: .testStreet, decoration: mesh)
             let scene = StreetSimulation(layout: .testStreet).snapshot

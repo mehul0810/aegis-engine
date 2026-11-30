@@ -87,6 +87,7 @@ do {
     var shadowLab = false
     var filteredShadows = false
     var environmentLab = false
+    var hdrProbeURL: URL?
     var frustumCulling = false
     var gallery: (String, String)?
     var galleryControls = false
@@ -121,6 +122,10 @@ do {
             shadowLab = true
         case "--filtered-shadows" where !filteredShadows:
             filteredShadows = true
+        case "--diffuse-linear-srgb-hdr" where hdrProbeURL == nil:
+            guard let path = arguments.popFirst(), !path.isEmpty, !path.hasPrefix("--"), path.utf8.count <= 4096
+            else { throw DemoArgumentsError.usage }
+            hdrProbeURL = URL(fileURLWithPath: path)
         case "--environment-lab" where !environmentLab:
             environmentLab = true
         case "--frustum-culling" where !frustumCulling:
@@ -179,7 +184,14 @@ do {
     } else {
         decoration = nil
     }
-    let surfaces: StreetInstancedMaterials? = (instancedMaterials || environmentLab) ? StreetInstancedMaterials(
+    guard hdrProbeURL == nil || !environmentLab else { throw DemoArgumentsError.usage }
+    let diffuseProbe = try hdrProbeURL.map { url in
+        let image = try RadianceEnvironmentImage.readLinearSRGB(from: url)
+        guard let probe = StreetDiffuseEnvironmentProbe(width: image.width, height: image.height, linearRGB: image.linearRGB)
+        else { throw RenderError.badCommand("HDR diffuse probe requires finite linear radiance in 0…32") }
+        return probe
+    }
+    let surfaces: StreetInstancedMaterials? = (instancedMaterials || environmentLab || diffuseProbe != nil) ? StreetInstancedMaterials(
         road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.9)!,
         structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.75)!,
         vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.65, roughness: 0.35)!) : nil
@@ -230,19 +242,19 @@ do {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                                                     cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
-                                                    directionalShadow: shadow, environment: environment,
+                                                    directionalShadow: shadow, environment: environment, diffuseProbe: diffuseProbe,
                                                     staticFrustumCulling: frustumCulling,
                                                     colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                             cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
-                            directionalShadow: shadow, environment: environment,
+                            directionalShadow: shadow, environment: environment, diffuseProbe: diffuseProbe,
                             staticFrustumCulling: frustumCulling,
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

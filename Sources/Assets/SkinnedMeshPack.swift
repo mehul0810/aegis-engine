@@ -1,5 +1,4 @@
 import AegisCore
-import Darwin
 import Foundation
 
 /// Bounded self-contained authoring pack for one skinned mesh and one local transform clip.
@@ -40,21 +39,10 @@ public enum SkinnedMeshPack {
 
     /// Reads the caller-selected local regular file, without following its final symlink.
     public static func read(from url: URL, limits: Limits = .lab) throws -> Asset {
-        guard url.isFileURL, !url.path.utf8.contains(0) else { throw Rejection.invalidFile }
-        let descriptor = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
-        guard descriptor >= 0 else { throw Rejection.invalidFile }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
-        else { throw Rejection.invalidFile }
-        guard metadata.st_size <= limits.maximumBytes else { throw Rejection.tooLarge }
-        var data = Data()
-        while data.count <= limits.maximumBytes {
-            let readSize = min(64 * 1024, limits.maximumBytes + 1 - data.count)
-            guard let part = try handle.read(upToCount: readSize), !part.isEmpty else { break }
-            data.append(part)
-        }
+        let data: Data
+        do { data = try BoundedAssetFile.read(url, maximumBytes: limits.maximumBytes) }
+        catch BoundedAssetFile.Rejection.tooLarge { throw Rejection.tooLarge }
+        catch BoundedAssetFile.Rejection.invalidFile { throw Rejection.invalidFile }
         return try decode(data, limits: limits)
     }
 
