@@ -1,0 +1,170 @@
+import AegisCore
+import AegisMetal
+import Foundation
+import Metal
+import simd
+import XCTest
+
+final class RegisteredMeshMotionTests: XCTestCase {
+    func testProjectionUsesCameraAndRigidPoseWithConservativeControls() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let side = 128
+        let rect: [SIMD3<Float>] = [[-1, 1, 0], [1, 1, 0], [1, 3, 0], [-1, 3, 0]]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: rect.map { .init(position: $0, normal: [0, 0, 1]) },
+                                           indices: [0, 1, 2, 0, 2, 3], linearColor: [1, 0, 0]))
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]))
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, meshTable: table)
+        XCTAssertThrowsError(try RegisteredMeshMotionDiagnostic(device: device, width: Int.max, height: 1))
+        let diagnostic = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: side, height: side, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let bindings = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let count = side * side
+        let vectorStride = side * MemoryLayout<SIMD4<Float>>.stride
+        let readback = try XCTUnwrap(device.makeBuffer(length: vectorStride * side, options: .storageModeShared))
+
+        typealias Placement = BoxSceneSnapshot.MeshPlacement
+        typealias Frame = RegisteredMeshMotionDiagnostic.Frame
+        func scene(x: Float, heading: Float, eye: SIMD3<Float>, id: UInt64 = 9,
+                   boxes: [BoxSceneSnapshot.Box] = []) throws -> BoxSceneSnapshot {
+            let placement = try XCTUnwrap(Placement(translation: [x, 0, 90], headingRadians: heading,
+                                                      resource: handle, actorID: .init(rawValue: id)))
+            return try XCTUnwrap(BoxSceneSnapshot(eye: eye, target: [0, 2, 90], boxes: boxes,
+                                                  meshPlacements: [placement]))
+        }
+        func render(_ scene: BoxSceneSnapshot, previous: Frame?,
+                    probe: RegisteredMeshMotionDiagnostic? = nil) throws -> (Frame, [SIMD4<Float>], Data) {
+            let active = probe ?? diagnostic
+            let pass = bindings.makeScenePass()
+            pass.depthAttachment.storeAction = .store
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            let frame = try XCTUnwrap(renderer.encodeRegisteredMeshMotion(snapshot: scene, pass: pass, command: command,
+                                                                          diagnostic: active, previous: previous))
+            let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+            blit.copy(from: active.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
+                      sourceSize: .init(width: side, height: side, depth: 1), to: readback,
+                      destinationOffset: 0, destinationBytesPerRow: vectorStride,
+                      destinationBytesPerImage: vectorStride * side)
+            blit.endEncoding()
+            try bindings.encodeReadback(command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let vec = readback.contents().bindMemory(to: SIMD4<Float>.self, capacity: count)
+            let pixels = Data(bytes: bindings.readback.contents(), count: plan.readbackBytes)
+            return (frame, Array(UnsafeBufferPointer(start: vec, count: count)), pixels)
+        }
+        let oldScene = try scene(x: -0.65, heading: -0.1, eye: [0, 2, 96])
+        let newScene = try scene(x: 0.45, heading: 0.4, eye: [0.8, 2.3, 96.4])
+        let (old, initial, _) = try render(oldScene, previous: nil)
+        XCTAssertTrue(initial.allSatisfy { $0 == .zero })
+        let (current, vectors, pixels) = try render(newScene, previous: old)
+        let eligible = vectors.indices.filter { vectors[$0].z == 1 }
+        XCTAssertGreaterThan(eligible.count, 700)
+        XCTAssertTrue(vectors.allSatisfy { $0.w == 0 && ($0.z == 1 || $0 == .zero) })
+
+        let oldPlacement = try XCTUnwrap(oldScene.meshPlacements?.first)
+        let newPlacement = try XCTUnwrap(newScene.meshPlacements?.first)
+        let previousCamera = OracleCamera(oldScene, side: side)
+        let currentCamera = OracleCamera(newScene, side: side)
+        let planeOrigin = double(newPlacement.translation)
+        let newAngle = Double(newPlacement.headingRadians), oldAngle = Double(oldPlacement.headingRadians)
+        let planeNormal = SIMD3<Double>(-sin(newAngle), 0, cos(newAngle))
+        var maximumError = 0.0
+        for index in eligible {
+            let pixel = SIMD2<Double>(Double(index % side) + 0.5, Double(index / side) + 0.5)
+            let ray = currentCamera.ray(pixel)
+            let distance = simd_dot(planeOrigin - currentCamera.eye, planeNormal) / simd_dot(ray, planeNormal)
+            let local = rotate(currentCamera.eye + distance * ray - planeOrigin, angle: -newAngle)
+            let priorPoint = double(oldPlacement.translation) + rotate(local, angle: oldAngle)
+            let expected = previousCamera.project(priorPoint) - pixel
+            let actual = SIMD2<Double>(Double(vectors[index].x), Double(vectors[index].y))
+            maximumError = max(maximumError, simd_length(actual - expected))
+        }
+        XCTAssertLessThan(maximumError, 0.005)
+        let (_, stationary, _) = try render(newScene, previous: current)
+        XCTAssertEqual(stationary.filter { $0.z == 1 }.count, eligible.count)
+        XCTAssertLessThan(stationary.map { simd_length(SIMD2($0.x, $0.y)) }.max() ?? .infinity, 0.005)
+        let outside = try scene(x: 50, heading: 0, eye: oldScene.eye)
+        let (outsideFrame, _, _) = try render(outside, previous: nil)
+        XCTAssertTrue(try render(newScene, previous: outsideFrame).1.allSatisfy { $0 == .zero })
+        let newActor = try scene(x: 0.45, heading: 0.4, eye: newScene.eye, id: 10)
+        XCTAssertTrue(try render(newActor, previous: current).1.allSatisfy { $0 == .zero })
+        let recreated = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side)
+        XCTAssertTrue(try render(newScene, previous: current, probe: recreated).1.allSatisfy { $0 == .zero })
+
+        let cover = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 2, 92], size: [5, 5, 0.3], linearColor: [0, 1, 0]))
+        let covered = try scene(x: 0.45, heading: 0.4, eye: newScene.eye, boxes: [cover])
+        let (coveredFrame, hidden, _) = try render(covered, previous: current)
+        XCTAssertTrue(hidden.allSatisfy { $0 == .zero })
+        let (_, reveal, _) = try render(newScene, previous: coveredFrame)
+        XCTAssertEqual(reveal.filter { $0.z == 1 }.count, eligible.count)
+        XCTAssertTrue(reveal.allSatisfy { $0.w == 0 })
+
+        func plainPixels(_ scene: BoxSceneSnapshot) throws -> Data {
+            let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: bindings.makeScenePass(), command: command))
+            try bindings.encodeReadback(command)
+            command.commit()
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return Data(bytes: bindings.readback.contents(), count: plan.readbackBytes)
+        }
+        XCTAssertEqual(pixels, try plainPixels(newScene))
+        let emptyScene = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
+                                                        boxes: [], meshPlacements: []))
+        let emptyPixels = try plainPixels(emptyScene)
+        let colorMask = (0..<count).filter { index in
+            let start = index * 4
+            return (start..<(start + 3)).contains { pixels[$0] != emptyPixels[$0] }
+        }
+        XCTAssertEqual(eligible, colorMask)
+
+        let invalid = bindings.makeScenePass()
+        let invalidCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        XCTAssertNil(renderer.encodeRegisteredMeshMotion(snapshot: newScene, pass: invalid, command: invalidCommand,
+                                                          diagnostic: diagnostic, previous: current))
+        print("Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")
+    }
+
+    private func double(_ v: SIMD3<Float>) -> SIMD3<Double> {
+        SIMD3(Double(v.x), Double(v.y), Double(v.z))
+    }
+
+    private func rotate(_ p: SIMD3<Double>, angle: Double) -> SIMD3<Double> {
+        let s = sin(angle), c = cos(angle)
+        return [c * p.x - s * p.z, p.y, s * p.x + c * p.z]
+    }
+
+    private struct OracleCamera {
+        let eye: SIMD3<Double>
+        let forward: SIMD3<Double>
+        let right: SIMD3<Double>
+        let up: SIMD3<Double>
+        let halfExtent: Double
+        let tangent = tan(Double.pi / 6)
+
+        init(_ scene: BoxSceneSnapshot, side: Int) {
+            eye = [Double(scene.eye.x), Double(scene.eye.y), Double(scene.eye.z)]
+            let target = SIMD3<Double>(Double(scene.target.x), Double(scene.target.y), Double(scene.target.z))
+            forward = simd_normalize(target - eye)
+            right = simd_normalize(simd_cross(forward, SIMD3<Double>(0, 1, 0)))
+            up = simd_cross(right, forward)
+            halfExtent = Double(side) / 2
+        }
+
+        func ray(_ pixel: SIMD2<Double>) -> SIMD3<Double> {
+            let u = (pixel.x / halfExtent - 1) * tangent
+            let v = (1 - pixel.y / halfExtent) * tangent
+            return forward + right * u + up * v
+        }
+
+        func project(_ point: SIMD3<Double>) -> SIMD2<Double> {
+            let offset = point - eye
+            let depth = simd_dot(offset, forward) * tangent
+            return [(1 + simd_dot(offset, right) / depth) * halfExtent,
+                    (1 - simd_dot(offset, up) / depth) * halfExtent]
+        }
+    }
+}

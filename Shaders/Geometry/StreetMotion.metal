@@ -25,6 +25,21 @@ vertex MotionVarying street_motion_vertex(uint vid [[vertex_id]], uint iid [[ins
     return out;
 }
 
+vertex MotionVarying street_registered_motion_vertex(uint vid [[vertex_id]],
+        const device Vertex *mesh [[buffer(0)]], constant Instance &current [[buffer(1)]],
+        constant float4x4 &viewProjection [[buffer(2)]], constant Instance &previous [[buffer(3)]],
+        constant MotionUniform &motion [[buffer(4)]]) {
+    float3 local = mesh[vid].point.xyz * current.scaleMaterial.xyz;
+    float s = sin(current.originHeading.w), c = cos(current.originHeading.w);
+    float3 world = current.originHeading.xyz + float3(c*local.x-s*local.z, local.y, s*local.x+c*local.z);
+    float ps = sin(previous.originHeading.w), pc = cos(previous.originHeading.w);
+    float3 oldWorld = previous.originHeading.xyz + float3(pc*local.x-ps*local.z, local.y, ps*local.x+pc*local.z);
+    MotionVarying out;
+    out.position = viewProjection * float4(world, 1.0f);
+    out.previousClip = motion.previousViewProjection * float4(oldWorld, 1.0f);
+    return out;
+}
+
 fragment float4 street_motion_static(MotionVarying in [[stage_in]],
                                      constant MotionUniform &motion [[buffer(0)]]) {
     float4 previous = in.previousClip;

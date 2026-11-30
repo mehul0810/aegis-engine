@@ -571,6 +571,69 @@ public final class StreetRenderer {
         return BoxSceneSnapshot.RegisteredMeshFrame(entries: entries)
     }
 
+    /// A serial offscreen probe. Reuse only the immediately previous frame from
+    /// a completed command, and pass nil on cuts, skips, errors or changed targets.
+    /// A depth tie can match another surface at the same depth. Prior occlusion and
+    /// surface ownership are outside the projection diagnostic.
+    package func encodeRegisteredMeshMotion(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
+                                            command: any MTLCommandBuffer, diagnostic: RegisteredMeshMotionDiagnostic,
+                                            previous: RegisteredMeshMotionDiagnostic.Frame?) -> RegisteredMeshMotionDiagnostic.Frame? {
+        let output = diagnostic.texture
+        guard let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
+              output.device === device, color.device === device, depth.device === device, command.retainedReferences,
+              color.pixelFormat == ToneMapPass.outputFormat, depth.pixelFormat == Self.depthFormat,
+              color.textureType == .type2D, depth.textureType == .type2D,
+              color.sampleCount == 1, depth.sampleCount == 1, depth.storageMode != .memoryless,
+              color.width == output.width, color.height == output.height,
+              depth.width == output.width, depth.height == output.height,
+              pass.colorAttachments[0].level == 0, pass.depthAttachment.level == 0,
+              pass.depthAttachment.loadAction == .clear, pass.depthAttachment.clearDepth == 1,
+              pass.depthAttachment.storeAction == .store,
+              pass.renderTargetArrayLength <= 1, pass.rasterizationRateMap == nil,
+              (pass.renderTargetWidth == 0 || pass.renderTargetWidth == output.width),
+              (pass.renderTargetHeight == 0 || pass.renderTargetHeight == output.height) else { return nil }
+        let aspect = Float(output.width) / Float(output.height)
+        guard let poses = encodeTrackedMeshes(snapshot: snapshot, aspect: aspect, pass: pass, command: command) else {
+            return nil
+        }
+
+        let vectors = MTLRenderPassDescriptor()
+        vectors.colorAttachments[0].texture = output
+        vectors.colorAttachments[0].loadAction = .clear
+        vectors.colorAttachments[0].storeAction = .store
+        vectors.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        vectors.depthAttachment.texture = depth
+        vectors.depthAttachment.loadAction = .load
+        vectors.depthAttachment.storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: vectors) else { return nil }
+        encoder.label = "Registered mesh motion projection"
+        encoder.setRenderPipelineState(diagnostic.pipeline)
+        encoder.setDepthStencilState(diagnostic.depthState)
+        let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
+        var currentMatrix = viewProjection
+        encoder.setVertexBytes(&currentMatrix, length: MemoryLayout<simd_float4x4>.stride, index: 2)
+        if let previous, previous.owner === diagnostic.owner {
+            var uniform = StreetMotionUniform(previousViewProjection: previous.viewProjection,
+                                               viewportAndPair: [Float(output.width), Float(output.height), 1, 0])
+            encoder.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
+            encoder.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
+            for pair in poses.rigidPairs(previous: previous.poses) {
+                guard let handle = pair.current.resource, let mesh = meshResources[handle] else { continue }
+                var current = Instance(pair.current.translation, SIMD3(repeating: pair.current.uniformScale),
+                                       .zero, heading: pair.current.headingRadians)
+                var prior = Instance(pair.previous.translation, SIMD3(repeating: pair.previous.uniformScale),
+                                     .zero, heading: pair.previous.headingRadians)
+                encoder.setVertexBytes(&current, length: MemoryLayout<Instance>.stride, index: 1)
+                encoder.setVertexBytes(&prior, length: MemoryLayout<Instance>.stride, index: 3)
+                encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+                encoder.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount, indexType: .uint16,
+                                               indexBuffer: mesh.indices, indexBufferOffset: 0)
+            }
+        }
+        encoder.endEncoding()
+        return .init(owner: diagnostic.owner, poses: poses, viewProjection: viewProjection)
+    }
+
     /// Encodes deformation followed by the explicit scene. Commit the supplied command
     /// after this method returns. Present a drawable only for `.sceneEncoded`.
     /// A throw means no deformation slot was acquired by this call.
