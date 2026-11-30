@@ -3,15 +3,36 @@ import Metal
 import simd
 
 /// Offscreen projection diagnostic. R/G are previous minus current pixels in
-/// top-left coordinates. B marks an in-viewport previous projection. A is zero.
+/// top-left coordinates. B marks a previous projection; A marks sampled visibility.
 package final class RegisteredMeshMotionDiagnostic {
     package struct Frame {
-        let owner: RegisteredMeshVersion
+        let ticket: RegisteredMeshVersion
         let poses: BoxSceneSnapshot.RegisteredMeshFrame
         let viewProjection: simd_float4x4
     }
 
-    let owner = RegisteredMeshVersion()
+    private struct Submission {
+        let ticket: RegisteredMeshVersion
+        let slot: Int
+        let command: any MTLCommandBuffer
+    }
+
+    private var latest: Submission?
+    let sampledSurface: [any MTLTexture]
+
+    /// A receipt is usable only while its completed output is the latest one.
+    /// Keep even an uncommitted command reserved until its owner submits it.
+    func prepare(previous: Frame?) -> (previous: Frame?, slot: Int)? {
+        guard let latest else { return (nil, 0) }
+        guard latest.command.status == .completed || latest.command.status == .error else { return nil }
+        self.latest = nil
+        let usable = latest.command.status == .completed && previous?.ticket === latest.ticket
+        return (usable ? previous : nil, 1 - latest.slot)
+    }
+
+    func submitted(_ frame: Frame, slot: Int, command: any MTLCommandBuffer) {
+        latest = Submission(ticket: frame.ticket, slot: slot, command: command)
+    }
     let pipeline: any MTLRenderPipelineState
     let coverage: any MTLTexture
     let coveragePipeline: any MTLRenderPipelineState
@@ -19,11 +40,12 @@ package final class RegisteredMeshMotionDiagnostic {
     let depthState: any MTLDepthStencilState
     package let texture: any MTLTexture
 
-    /// Reuses scene depth and allocates 18 logical bytes/pixel for motion and coverage.
+    /// Reuses scene depth and allocates 34 logical bytes/pixel for motion, coverage,
+    /// and two sets of sampled actor/depth data.
     /// Use one retaining command at a time and wait before reading or reusing it.
     package init(device: any MTLDevice, width: Int, height: Int) throws {
         guard (1...4096).contains(width), (1...2160).contains(height),
-              width * height * 18 <= 160 * 1024 * 1024 else { throw StreetMotionDiagnosticError.invalidSize }
+              width * height * 34 <= 288 * 1024 * 1024 else { throw StreetMotionDiagnosticError.invalidSize }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float,
                                                                   width: width, height: height, mipmapped: false)
         descriptor.storageMode = .private
@@ -32,6 +54,10 @@ package final class RegisteredMeshMotionDiagnostic {
                                                                           width: width, height: height, mipmapped: false)
         coverageDescriptor.storageMode = .private
         coverageDescriptor.usage = [.renderTarget, .shaderRead]
+        let sampledDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Uint,
+                                                                         width: width, height: height, mipmapped: false)
+        sampledDescriptor.storageMode = .private
+        sampledDescriptor.usage = [.renderTarget, .shaderRead]
         let compare = MTLDepthStencilDescriptor()
         compare.depthCompareFunction = .equal
         compare.isDepthWriteEnabled = false
@@ -39,12 +65,15 @@ package final class RegisteredMeshMotionDiagnostic {
               let geometryURL = Bundle.module.url(forResource: "Street", withExtension: "metal", subdirectory: "Geometry"),
               let texture = device.makeTexture(descriptor: descriptor),
               let coverage = device.makeTexture(descriptor: coverageDescriptor),
+              let sampled0 = device.makeTexture(descriptor: sampledDescriptor),
+              let sampled1 = device.makeTexture(descriptor: sampledDescriptor),
               let state = device.makeDepthStencilState(descriptor: compare) else { throw RenderError.resources }
         let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
         let pipelineDescriptor = MTLRenderPipelineDescriptor()
         pipelineDescriptor.vertexFunction = library.makeFunction(name: "street_registered_motion_vertex")
         pipelineDescriptor.fragmentFunction = library.makeFunction(name: "street_registered_motion")
         pipelineDescriptor.colorAttachments[0].pixelFormat = descriptor.pixelFormat
+        pipelineDescriptor.colorAttachments[1].pixelFormat = sampledDescriptor.pixelFormat
         pipelineDescriptor.depthAttachmentPixelFormat = StreetRenderer.depthFormat
         pipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
         let geometryLibrary = try device.makeLibrary(source: String(contentsOf: geometryURL, encoding: .utf8), options: nil)
@@ -60,6 +89,7 @@ package final class RegisteredMeshMotionDiagnostic {
         coveragePipeline = try device.makeRenderPipelineState(descriptor: coveragePipelineDescriptor)
         coveragePipelineDescriptor.vertexFunction = geometryLibrary.makeFunction(name: "street_vertex_tangent")
         tangentCoveragePipeline = try device.makeRenderPipelineState(descriptor: coveragePipelineDescriptor)
+        sampledSurface = [sampled0, sampled1]
         self.coverage = coverage
         self.texture = texture
         depthState = state

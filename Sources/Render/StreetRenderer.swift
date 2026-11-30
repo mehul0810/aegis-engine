@@ -576,7 +576,7 @@ public final class StreetRenderer {
     /// A serial offscreen probe. Reuse only the immediately previous frame from
     /// a completed command, and pass nil on cuts, skips, errors or changed targets.
     /// Current pixels with multiple matching depth fragments emit zero.
-    /// Previous surface visibility remains outside the projection diagnostic.
+    /// Alpha encodes a narrowly sampled previous visibility check.
     package func encodeRegisteredMeshMotion(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
                                             command: any MTLCommandBuffer, diagnostic: RegisteredMeshMotionDiagnostic,
                                             previous: RegisteredMeshMotionDiagnostic.Frame?) -> RegisteredMeshMotionDiagnostic.Frame? {
@@ -594,16 +594,16 @@ public final class StreetRenderer {
               pass.depthAttachment.storeAction == .store,
               pass.renderTargetArrayLength <= 1, pass.rasterizationRateMap == nil,
               (pass.renderTargetWidth == 0 || pass.renderTargetWidth == output.width),
-              (pass.renderTargetHeight == 0 || pass.renderTargetHeight == output.height) else { return nil }
+              (pass.renderTargetHeight == 0 || pass.renderTargetHeight == output.height),
+              let history = diagnostic.prepare(previous: previous) else { return nil }
         let aspect = Float(output.width) / Float(output.height)
         guard let poses = encodeTrackedMeshes(snapshot: snapshot, aspect: aspect, pass: pass, command: command) else {
             return nil
         }
 
         let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
-        let prior = previous.flatMap { $0.owner === diagnostic.owner ? $0 : nil }
-        let pairs = poses.rigidPairs(previous: prior?.poses)
-        if !pairs.isEmpty {
+        let prior = history.previous
+        if !poses.entries.isEmpty {
             guard encodeMeshMotionCoverage(snapshot: snapshot, depth: depth, viewProjection: viewProjection,
                                            diagnostic: diagnostic, command: command) else { return nil }
         }
@@ -613,6 +613,10 @@ public final class StreetRenderer {
         vectors.colorAttachments[0].loadAction = .clear
         vectors.colorAttachments[0].storeAction = .store
         vectors.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        vectors.colorAttachments[1].texture = diagnostic.sampledSurface[history.slot]
+        vectors.colorAttachments[1].loadAction = .clear
+        vectors.colorAttachments[1].storeAction = .store
+        vectors.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0)
         vectors.depthAttachment.texture = depth
         vectors.depthAttachment.loadAction = .load
         vectors.depthAttachment.storeAction = .store
@@ -622,27 +626,42 @@ public final class StreetRenderer {
         encoder.setDepthStencilState(diagnostic.depthState)
         var currentMatrix = viewProjection
         encoder.setVertexBytes(&currentMatrix, length: MemoryLayout<simd_float4x4>.stride, index: 2)
-        if let prior, !pairs.isEmpty {
-            var uniform = StreetMotionUniform(previousViewProjection: prior.viewProjection,
-                                               viewportAndPair: [Float(output.width), Float(output.height), 1, 0])
+        let previousSlots = Dictionary(uniqueKeysWithValues: (prior?.poses.entries ?? []).enumerated().map {
+            ($0.element.actorID, UInt32($0.offset + 1))
+        })
+        let previousPoses = Dictionary(uniqueKeysWithValues: poses.rigidPairs(previous: prior?.poses).map {
+            ($0.actorID, $0.previous)
+        })
+        encoder.setFragmentTexture(diagnostic.coverage, index: 0)
+        encoder.setFragmentTexture(diagnostic.sampledSurface[1 - history.slot], index: 1)
+        for (index, entry) in poses.entries.enumerated() {
+            let placement = entry.placement
+            guard let handle = placement.resource, let mesh = meshResources[handle] else { continue }
+            let previousPose = previousPoses[entry.actorID]
+            let priorPlacement = previousPose ?? placement
+            let previousSlot = previousPose == nil ? 0 : (previousSlots[entry.actorID] ?? 0)
+            var slots = SIMD2(UInt32(index + 1), previousSlot)
+            var uniform = StreetMotionUniform(previousViewProjection: prior?.viewProjection ?? viewProjection,
+                                               viewportAndPair: [Float(output.width), Float(output.height),
+                                                                 previousSlot == 0 ? 0 : 1, 0])
+            var current = Instance(placement.translation, SIMD3(repeating: placement.uniformScale),
+                                   .zero, heading: placement.headingRadians)
+            var previousInstance = Instance(priorPlacement.translation, SIMD3(repeating: priorPlacement.uniformScale),
+                                            .zero, heading: priorPlacement.headingRadians)
+            encoder.setVertexBytes(&current, length: MemoryLayout<Instance>.stride, index: 1)
+            encoder.setVertexBytes(&previousInstance, length: MemoryLayout<Instance>.stride, index: 3)
             encoder.setVertexBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 4)
             encoder.setFragmentBytes(&uniform, length: MemoryLayout<StreetMotionUniform>.stride, index: 0)
-            encoder.setFragmentTexture(diagnostic.coverage, index: 0)
-            for pair in pairs {
-                guard let handle = pair.current.resource, let mesh = meshResources[handle] else { continue }
-                var current = Instance(pair.current.translation, SIMD3(repeating: pair.current.uniformScale),
-                                       .zero, heading: pair.current.headingRadians)
-                var prior = Instance(pair.previous.translation, SIMD3(repeating: pair.previous.uniformScale),
-                                     .zero, heading: pair.previous.headingRadians)
-                encoder.setVertexBytes(&current, length: MemoryLayout<Instance>.stride, index: 1)
-                encoder.setVertexBytes(&prior, length: MemoryLayout<Instance>.stride, index: 3)
-                encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
-                encoder.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount, indexType: .uint16,
-                                               indexBuffer: mesh.indices, indexBufferOffset: 0)
-            }
+            encoder.setFragmentBytes(&slots, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
+            encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
+            encoder.drawIndexedPrimitives(type: .triangle, indexCount: mesh.indexCount, indexType: .uint16,
+                                           indexBuffer: mesh.indices, indexBufferOffset: 0)
         }
         encoder.endEncoding()
-        return .init(owner: diagnostic.owner, poses: poses, viewProjection: viewProjection)
+        let frame = RegisteredMeshMotionDiagnostic.Frame(ticket: RegisteredMeshVersion(), poses: poses,
+                                                         viewProjection: viewProjection)
+        diagnostic.submitted(frame, slot: history.slot, command: command)
+        return frame
     }
 
     private func encodeMeshMotionCoverage(snapshot: BoxSceneSnapshot, depth: any MTLTexture,

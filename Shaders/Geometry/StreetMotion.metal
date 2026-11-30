@@ -62,12 +62,39 @@ fragment float4 street_motion_static(MotionVarying in [[stage_in]],
 
 fragment float registered_mesh_coverage() { return 1.0f; }
 
-fragment float4 street_registered_motion(MotionVarying in [[stage_in]],
-                                         constant MotionUniform &motion [[buffer(0)]],
-                                         texture2d<float, access::read> coverage [[texture(0)]]) {
+struct RegisteredOutput {
+    float4 motion [[color(0)]];
+    uint2 sampledSurface [[color(1)]];
+};
+
+fragment RegisteredOutput street_registered_motion(MotionVarying in [[stage_in]],
+        constant MotionUniform &motion [[buffer(0)]], constant uint2 &slots [[buffer(1)]],
+        texture2d<float, access::read> coverage [[texture(0)]],
+        texture2d<uint, access::read> priorSurface [[texture(1)]]) {
+    RegisteredOutput out = { float4(0.0f), uint2(0u) };
     // Accept a projection only if this is the sole matching current fragment.
-    if (coverage.read(uint2(in.position.xy)).r != 1.0f) return float4(0.0f);
-    return projectStreetMotion(in, motion);
+    if (coverage.read(uint2(in.position.xy)).r != 1.0f) return out;
+    out.sampledSurface = uint2(slots.x, as_type<uint>(in.position.z));
+    out.motion = projectStreetMotion(in, motion);
+    if (out.motion.b == 0.0f || slots.y == 0u) return out;
+
+    float2 pixel = in.position.xy + out.motion.xy;
+    float2 cell = floor(pixel);
+    if (any(abs(pixel - (cell + 0.5f)) > 0.125f)) return out;
+    int2 coordinate = int2(cell);
+    if (any(coordinate < 1) || any(coordinate + 1 >= int2(motion.viewportAndPair.xy))) return out;
+    uint2 center = priorSurface.read(uint2(coordinate)).rg;
+    if (center.x != slots.y) return out;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) continue;
+            if (priorSurface.read(uint2(coordinate + int2(x, y))).r != slots.y) return out;
+        }
+    }
+    float depth = as_type<float>(center.y);
+    float expected = in.previousClip.z / in.previousClip.w;
+    if (isfinite(depth) && abs(expected - depth) <= 0.00001f) out.motion.a = 1.0f;
+    return out;
 }
 
 fragment float4 street_motion_unsupported() { return float4(0.0f); }

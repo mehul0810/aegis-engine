@@ -64,7 +64,7 @@ final class RegisteredMeshMotionTests: XCTestCase {
         let (current, vectors, pixels) = try render(newScene, previous: old)
         let eligible = vectors.indices.filter { vectors[$0].z == 1 }
         XCTAssertGreaterThan(eligible.count, 700)
-        XCTAssertTrue(vectors.allSatisfy { $0.w == 0 && ($0.z == 1 || $0 == .zero) })
+        XCTAssertTrue(vectors.allSatisfy { ($0.z == 1 && ($0.w == 0 || $0.w == 1)) || $0 == .zero })
 
         let oldPlacement = try XCTUnwrap(oldScene.meshPlacements?.first)
         let newPlacement = try XCTUnwrap(newScene.meshPlacements?.first)
@@ -87,18 +87,27 @@ final class RegisteredMeshMotionTests: XCTestCase {
         XCTAssertLessThan(maximumError, 0.005)
         let (_, stationary, _) = try render(newScene, previous: current)
         XCTAssertEqual(stationary.filter { $0.z == 1 }.count, eligible.count)
+        let historyCount = stationary.filter { $0.w == 1 }.count
+        XCTAssertGreaterThan(historyCount, 900)
+        let shape = Set(eligible)
+        let interior = eligible.filter { index in
+            (-1...1).allSatisfy { y in (-1...1).allSatisfy { x in shape.contains(index + y * side + x) } }
+        }
+        XCTAssertEqual(stationary.indices.filter { stationary[$0].w == 1 }, interior)
         XCTAssertLessThan(stationary.map { simd_length(SIMD2($0.x, $0.y)) }.max() ?? .infinity, 0.005)
         let outside = try scene(x: 50, heading: 0, eye: oldScene.eye)
         let (outsideFrame, _, _) = try render(outside, previous: nil)
         XCTAssertTrue(try render(newScene, previous: outsideFrame).1.allSatisfy { $0 == .zero })
+        XCTAssertTrue(try render(newScene, previous: current).1.allSatisfy { $0 == .zero }, "Stale receipt")
+        func seed() throws -> Frame { try render(newScene, previous: nil).0 }
         let newActor = try scene(x: 0.45, heading: 0.4, eye: newScene.eye, id: 10)
-        XCTAssertTrue(try render(newActor, previous: current).1.allSatisfy { $0 == .zero })
+        XCTAssertTrue(try render(newActor, previous: seed()).1.allSatisfy { $0 == .zero })
         let recreated = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side)
         XCTAssertTrue(try render(newScene, previous: current, probe: recreated).1.allSatisfy { $0 == .zero })
 
         let cover = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 2, 92], size: [5, 5, 0.3], linearColor: [0, 1, 0]))
         let covered = try scene(x: 0.45, heading: 0.4, eye: newScene.eye, boxes: [cover])
-        let (coveredFrame, hidden, _) = try render(covered, previous: current)
+        let (coveredFrame, hidden, _) = try render(covered, previous: seed())
         XCTAssertTrue(hidden.allSatisfy { $0 == .zero })
         let (_, reveal, _) = try render(newScene, previous: coveredFrame)
         XCTAssertEqual(reveal.filter { $0.z == 1 }.count, eligible.count)
@@ -123,12 +132,32 @@ final class RegisteredMeshMotionTests: XCTestCase {
         }
         XCTAssertEqual(eligible, colorMask)
 
+        let otherActor = try XCTUnwrap(Placement(translation: [0.45, -2, 92], uniformScale: 2,
+                                                  resource: handle, actorID: .init(rawValue: 10)))
+        let otherFirst = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target, boxes: [],
+                                                        meshPlacements: [otherActor, newPlacement]))
+        let (otherFrame, _, _) = try render(otherFirst, previous: nil)
+        let (_, otherReveal, _) = try render(newScene, previous: otherFrame)
+        XCTAssertEqual(otherReveal.filter { $0.z == 1 }.count, eligible.count)
+        XCTAssertTrue(otherReveal.allSatisfy { $0.w == 0 })
+
+        let sideActor = try XCTUnwrap(Placement(translation: [-3.2, 0, 90], resource: handle,
+                                                 actorID: .init(rawValue: 10)))
+        let firstOrder = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target, boxes: [],
+                                                        meshPlacements: [sideActor, newPlacement]))
+        let secondOrder = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target, boxes: [],
+                                                         meshPlacements: [newPlacement, sideActor]))
+        let (orderedFrame, _, _) = try render(firstOrder, previous: nil)
+        let (_, reordered, _) = try render(secondOrder, previous: orderedFrame)
+        XCTAssertEqual(eligible.filter { reordered[$0].w == 1 }, interior)
+        XCTAssertGreaterThan(reordered.filter { $0.w == 1 }.count, historyCount)
+
         let coplanar = try XCTUnwrap(Placement(translation: newPlacement.translation, headingRadians: newPlacement.headingRadians))
         let overlay = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
                                                      boxes: [], meshPlacements: [coplanar, newPlacement]))
         let onlyCover = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
                                                        boxes: [], meshPlacements: [coplanar]))
-        let (_, tiedVectors, tiedPixels) = try render(overlay, previous: current)
+        let (_, tiedVectors, tiedPixels) = try render(overlay, previous: seed())
         XCTAssertEqual(tiedPixels, try plainPixels(onlyCover))
         XCTAssertNotEqual(tiedPixels, pixels)
         XCTAssertEqual(tiedVectors.filter { $0.z == 1 }.count, 0, "Depth ties must suppress motion")
@@ -137,18 +166,18 @@ final class RegisteredMeshMotionTests: XCTestCase {
                                               headingRadians: newPlacement.headingRadians))
         let separated = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
                                                        boxes: [], meshPlacements: [behind, newPlacement]))
-        XCTAssertEqual(try render(separated, previous: current).1, stationary)
+        XCTAssertEqual(try render(separated, previous: seed()).1, stationary)
         let untrackedInstance = try XCTUnwrap(Placement(translation: newPlacement.translation,
                                                          headingRadians: newPlacement.headingRadians, resource: handle))
         let duplicateSurface = try XCTUnwrap(BoxSceneSnapshot(eye: newScene.eye, target: newScene.target,
                                                               boxes: [], meshPlacements: [untrackedInstance, newPlacement]))
-        XCTAssertTrue(try render(duplicateSurface, previous: current).1.allSatisfy { $0 == .zero })
+        XCTAssertTrue(try render(duplicateSurface, previous: seed()).1.allSatisfy { $0 == .zero })
 
         let invalid = bindings.makeScenePass()
         let invalidCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())
         XCTAssertNil(renderer.encodeRegisteredMeshMotion(snapshot: newScene, pass: invalid, command: invalidCommand,
                                                           diagnostic: diagnostic, previous: current))
-        print("Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")
+        print("Sampled stationary history: \(historyCount) pixels. Registered mesh oracle: \(eligible.count) pixels, max error \(maximumError) px on \(device.name)")
     }
 
     private func double(_ v: SIMD3<Float>) -> SIMD3<Double> {
