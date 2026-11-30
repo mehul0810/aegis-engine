@@ -6,7 +6,7 @@ struct WindowProbeDiagnostics {
 
     enum Event: Sendable {
         case draw, invalidSize, noSlot, noRenderPass, noDrawable, invalidAttachments, invalidSceneUpdate, noCommand, encodingFailed
-        case submitted, gpuCompleted, gpuFailed, gpuOther
+        case submitted, workOnlySubmitted, gpuCompleted, gpuFailed, gpuOther
     }
 
     private(set) var draws = 0
@@ -19,6 +19,7 @@ struct WindowProbeDiagnostics {
     private(set) var noCommand = 0
     private(set) var encodingFailed = 0
     private(set) var submitted = 0
+    private(set) var workOnlySubmitted = 0
     private(set) var gpuCompleted = 0
     private(set) var gpuFailed = 0
     private(set) var gpuOther = 0
@@ -44,6 +45,7 @@ struct WindowProbeDiagnostics {
         case .noCommand: increment(&noCommand)
         case .encodingFailed: increment(&encodingFailed)
         case .submitted: increment(&submitted)
+        case .workOnlySubmitted: increment(&workOnlySubmitted)
         case .gpuCompleted: increment(&gpuCompleted)
         case .gpuFailed: increment(&gpuFailed)
         case .gpuOther: increment(&gpuOther)
@@ -74,7 +76,9 @@ struct WindowProbeDiagnostics {
     var pendingPresentationCallbacks: Int { max(0, submitted - callbacks) }
     var pendingGPUCompletions: Int {
         // Saturating subtraction avoids overflow even for malformed event sequences.
-        max(0, max(0, max(0, submitted - gpuCompleted) - gpuFailed) - gpuOther)
+        let total = submitted.addingReportingOverflow(workOnlySubmitted)
+        let commands = total.overflow ? Int.max : total.partialValue
+        return max(0, max(0, max(0, commands - gpuCompleted) - gpuFailed) - gpuOther)
     }
 
     static func displayReport(activeDisplays: UInt32?, hasScreen: Bool?, visible: Bool?) -> String {
@@ -89,7 +93,7 @@ struct WindowProbeDiagnostics {
         Native presentation probe diagnostics at finish (counts are a snapshot):
         Draw callbacks: \(draws); invalid drawable size: \(invalidSize); no submission slot: \(noSlot).
         Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); invalid frame attachments: \(invalidAttachments); rejected scene updates: \(invalidSceneUpdate); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
-        Committed command buffers: \(submitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
+        Committed presentation requests: \(submitted); work-only commands: \(workOnlySubmitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
         Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).
         """
     }

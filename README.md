@@ -117,3 +117,5 @@ game update headlessly and prints the boundary, collision, objective, and reset 
 
 Run `swift run -c release aegis-benchmark --skinning-reference` on Metal for the checked synthetic rig and CPU silhouette comparison. Direct renderer consumers can opt into
 `StreetMeshSkin` and `encodeSkinned` for one registered mesh and an explicit pose. See [the skinning reference](Documentation/adr/0048-skeleton-and-skin-binding.md).
+
+Run `swift run -c release aegis-demo --rig-lab` for the game-owned pose sample. Use A/D or arrows to bend the arm, E to switch pose and R to reset.

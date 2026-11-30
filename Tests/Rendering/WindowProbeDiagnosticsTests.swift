@@ -2,6 +2,17 @@
 import XCTest
 
 final class WindowProbeDiagnosticsTests: XCTestCase {
+    func testWorkOnlyCommandsDoNotExpectPresentationCallbacks() {
+        var diagnostics = WindowProbeDiagnostics()
+        diagnostics.record(.workOnlySubmitted)
+        XCTAssertEqual(diagnostics.pendingGPUCompletions, 1)
+        XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 0)
+        XCTAssertFalse(diagnostics.recordPresentation(1))
+        diagnostics.record(.gpuCompleted)
+        XCTAssertEqual(diagnostics.pendingGPUCompletions, 0)
+        XCTAssertEqual(diagnostics.presented, 0)
+    }
+
     func testPresentationRequiresFinitePositiveTimestamp() {
         var diagnostics = WindowProbeDiagnostics()
         for timestamp in [0, -0.0, -1, .nan, .infinity, -.infinity] as [Double] {

@@ -65,6 +65,78 @@ final class NativeStreetSceneTests: XCTestCase {
         }
     }
 
+    func testNativeSkinReducerAndDirectSDRAndHDRPasses() async throws {
+        try await MainActor.run {
+            let (table, snapshot) = try Self.config()
+            let entry = table.entries[0]
+            let transform = try XCTUnwrap(Skeleton.Transform())
+            let joints = [
+                Skeleton.Joint(id: 1, parentIndex: nil, restLocal: transform),
+                Skeleton.Joint(id: 2, parentIndex: 0, restLocal: transform)
+            ]
+            let skeleton = try XCTUnwrap(Skeleton(id: 5, joints: joints, maximumJoints: 2))
+            let wrong = try XCTUnwrap(Skeleton(id: 6, joints: joints, maximumJoints: 2))
+            let lifted = try XCTUnwrap(Skeleton.Transform(translation: [0, 0.8, 0]))
+            let pose = try XCTUnwrap(skeleton.pose(localTransforms: [lifted, transform]))
+            let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
+            let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
+            let influence = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))
+            let binding = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: entry.mesh,
+                                                   influences: Array(repeating: influence, count: entry.mesh.vertices.count)))
+            let skin = StreetMeshSkin(handle: entry.handle, binding: binding, framesInFlight: 3, budgetBytes: 4096)
+            let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: skeleton.restPose)
+            let config = try XCTUnwrap(NativeStreetScene(meshTable: table, initialFrame: initial, skin: skin) { frame, input in
+                if input.reset { return initial }
+                if input.action { return .init(snapshot: frame.snapshot, pose: wrong.restPose) }
+                if input.vertical != 0 { return .init(snapshot: frame.snapshot, pose: overflow) }
+                if input.horizontal != 0 { return .init(snapshot: frame.snapshot, pose: pose) }
+                return nil
+            })
+            let session = NativeStreetSceneSession(scene: config)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, action: true)), .rejectedResource)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, vertical: 1)), .rejectedResource)
+            XCTAssertEqual(session.pose?.locals, initial.pose.locals)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, horizontal: 1)), .updated)
+            XCTAssertEqual(session.pose?.locals, pose.locals)
+            XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .updated)
+            XCTAssertEqual(session.pose?.locals, initial.pose.locals)
+
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+            let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
+                                                        budgetBytes: 2 * 1024 * 1024))
+            let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
+                                      playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
+            for path: NativeStreetColorPath in [.directSDR, .linearHDRToSDR] {
+                let host = Application(layout: layout, title: "Skin fixture", presentation: nil, decoration: nil,
+                                       pointLight: nil, colorPath: path, explicitScene: config)
+                let renderer = try host.startSession(device: device)
+                defer { host.stopSession() }
+                let encoder = try NativeStreetPassEncoder(path: path, device: device)
+                let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+                let frame = try XCTUnwrap(NativeStreetFrameAttachments(pass: targets.makeScenePass(),
+                                                                      drawableTexture: targets.output, device: device))
+                @MainActor func capture() throws -> Data {
+                    let candidatePose = session.pose
+                    let pose = try XCTUnwrap(candidatePose)
+                    let snapshot = session.snapshot
+                    let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                    XCTAssertEqual(encoder.encode(renderer: renderer, input: .skinned(snapshot, pose),
+                                                  frame: frame, slot: 0, command: command, elapsed: nil), .scene)
+                    try targets.encodeReadback(command)
+                    command.commit()
+                    command.waitUntilCompleted()
+                    XCTAssertEqual(command.status, .completed)
+                    return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+                }
+                let baseline = try capture()
+                XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, horizontal: 1)), .updated)
+                XCTAssertNotEqual(try capture(), baseline)
+                XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .updated)
+                XCTAssertEqual(try capture(), baseline)
+            }
+        }
+    }
+
     func testNativeExplicitSceneRoutesRegisteredMeshesThroughPassPlan() async throws {
         try await MainActor.run {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
@@ -89,8 +161,8 @@ final class NativeStreetSceneTests: XCTestCase {
             let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device)
             func render(_ snapshot: BoxSceneSnapshot) throws -> Data {
                 let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-                XCTAssertTrue(encoder.encode(renderer: renderer, input: .explicit(snapshot), frame: frame,
-                                             slot: 0, command: command, elapsed: nil))
+                XCTAssertEqual(encoder.encode(renderer: renderer, input: .explicit(snapshot), frame: frame,
+                                             slot: 0, command: command, elapsed: nil), .scene)
                 try targets.encodeReadback(command)
                 command.commit()
                 command.waitUntilCompleted()

@@ -95,3 +95,29 @@ encoded before either command was submitted. Wrong mesh registration and
 missing placement were rejected. The native game host, independent poses
 for different placements of one handle, rig import, and representative
 animation timing remain open.
+
+## Native game-owned poses
+
+A consumer creates a `NativeStreetScene.SkinnedFrame` and uses the skinned
+scene initializer with `StreetMeshSkin`. The native host uses three in-flight
+slots. An optional `SkinnedUpdate` receives the previous snapshot and pose
+together and returns their replacement. An invalid handle, a foreign
+skeleton, or a nonfinite evaluated palette leaves the last accepted frame
+intact. At present the native session validates the changed pose and the
+renderer evaluates the palette again while encoding. This should be measured
+before integrating a large rig.
+
+The native driver commits any acquired deformation work even if it cannot
+present a frame. Work-only commands retire their slots and are counted
+separately from requests that expect presentation callbacks. Tests verify
+movement and byte-identical reset in both SDR and HDR-resolved native pass
+readbacks. The tests exercise the error accounting separately.
+
+Run `aegis-demo --rig-lab` for an original synthetic arm. Move with A/D
+or the left and right arrows, switch pose with E, or restore bind pose with R.
+The importer, animation clips, multiple separately posed characters,
+interactive performance and representative rig validation remain open.
+
+The M1 Max rig background probe completed all 138 submitted commands and
+received 138 callbacks with zero presentation timestamps. The window was
+occluded. Visible keyboard play remains unverified.

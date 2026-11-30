@@ -53,8 +53,8 @@ final class NativeStreetPassEncoderTests: XCTestCase {
                 let frame = try XCTUnwrap(NativeStreetFrameAttachments(pass: targets.makeScenePass(),
                                                                     drawableTexture: targets.output, device: device))
                 let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-                XCTAssertTrue(encoder.encode(renderer: renderer, input: .gameplay(scene), frame: frame, slot: 0,
-                                             command: command, elapsed: nil))
+                XCTAssertEqual(encoder.encode(renderer: renderer, input: .gameplay(scene), frame: frame, slot: 0,
+                                             command: command, elapsed: nil), .scene)
                 try targets.encodeReadback(command)
                 command.commit()
                 command.waitUntilCompleted()

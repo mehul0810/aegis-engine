@@ -24,9 +24,24 @@ public struct NativeStreetSceneInput: Equatable, Sendable {
 public struct NativeStreetScene: Sendable {
     public typealias Update = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> BoxSceneSnapshot?
 
+    public struct SkinnedFrame: Sendable {
+        public let snapshot: BoxSceneSnapshot
+        public let pose: Skeleton.Pose
+
+        public init(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose) {
+            self.snapshot = snapshot
+            self.pose = pose
+        }
+    }
+
+    public typealias SkinnedUpdate = @MainActor @Sendable (SkinnedFrame, NativeStreetSceneInput) -> SkinnedFrame?
+
     public let meshTable: SceneMeshResourceTable
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
+    let skin: StreetMeshSkin?
+    fileprivate let initialPose: Skeleton.Pose?
+    fileprivate let skinnedUpdate: SkinnedUpdate?
     private let handles: Set<SceneMeshResourceTable.Handle>
 
     public init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot, update: Update? = nil) {
@@ -35,7 +50,41 @@ public struct NativeStreetScene: Sendable {
         self.meshTable = meshTable
         self.snapshot = snapshot
         self.update = update
+        skin = nil
+        initialPose = nil
+        skinnedUpdate = nil
         self.handles = handles
+    }
+
+    /// The native host reserves three slots. Configure the skin for that same
+    /// count and register its exact source mesh in the scene table.
+    public init?(meshTable: SceneMeshResourceTable, initialFrame: SkinnedFrame, skin: StreetMeshSkin,
+                 update: SkinnedUpdate? = nil) {
+        let handles = Set(meshTable.entries.map(\.handle))
+        guard skin.framesInFlight == NativeFrameSubmissions.capacity, skin.budgetBytes > 0,
+              meshTable.entries.first(where: { $0.handle == skin.handle })?.mesh == skin.binding.mesh,
+              Self.valid(initialFrame.snapshot, handles: handles),
+              Self.valid(initialFrame, skin: skin),
+              skin.binding.palette(for: initialFrame.pose) != nil else { return nil }
+        self.meshTable = meshTable
+        snapshot = initialFrame.snapshot
+        self.skin = skin
+        initialPose = initialFrame.pose
+        skinnedUpdate = update
+        self.update = nil
+        self.handles = handles
+    }
+
+    fileprivate func supports(_ frame: SkinnedFrame) -> Bool {
+        guard let skin else { return false }
+        return supports(frame.snapshot) && Self.valid(frame, skin: skin)
+            && skin.binding.palette(for: frame.pose) != nil
+    }
+
+    private static func valid(_ frame: SkinnedFrame, skin: StreetMeshSkin) -> Bool {
+        let skeleton = skin.binding.skeleton
+        return frame.pose.skeletonID == skeleton.id && frame.pose.locals.count == skeleton.joints.count
+            && frame.snapshot.meshPlacements?.contains(where: { $0.resource == skin.handle }) == true
     }
 
     fileprivate func supports(_ snapshot: BoxSceneSnapshot) -> Bool {
@@ -60,19 +109,27 @@ public final class NativeStreetSceneSession {
     private let scene: NativeStreetScene
     private var updating = false
     public private(set) var snapshot: BoxSceneSnapshot
+    public private(set) var pose: Skeleton.Pose?
 
     public init(scene: NativeStreetScene) {
         self.scene = scene
         snapshot = scene.snapshot
+        pose = scene.initialPose
     }
 
     @discardableResult
     public func advance(_ input: NativeStreetSceneInput) -> AdvanceResult {
         guard !updating else { return .alreadyUpdating }
-        guard let update = scene.update else { return .unchanged }
         updating = true
         defer { updating = false }
-        guard let candidate = update(snapshot, input) else { return .unchanged }
+        if let pose, let update = scene.skinnedUpdate {
+            guard let candidate = update(.init(snapshot: snapshot, pose: pose), input) else { return .unchanged }
+            guard scene.supports(candidate) else { return .rejectedResource }
+            snapshot = candidate.snapshot
+            self.pose = candidate.pose
+            return .updated
+        }
+        guard let update = scene.update, let candidate = update(snapshot, input) else { return .unchanged }
         guard scene.supports(candidate) else { return .rejectedResource }
         snapshot = candidate
         return .updated
@@ -82,4 +139,10 @@ public final class NativeStreetSceneSession {
 enum NativeStreetFrameInput {
     case gameplay(SceneSnapshot)
     case explicit(BoxSceneSnapshot)
+    case skinned(BoxSceneSnapshot, Skeleton.Pose)
+
+    var usesSkin: Bool {
+        if case .skinned = self { return true }
+        return false
+    }
 }

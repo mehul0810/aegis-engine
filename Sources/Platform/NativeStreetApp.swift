@@ -98,6 +98,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
                                                 vertical: input.throttle, action: input.interact, reset: restart)
             if explicitSession.advance(sample) == .rejectedResource { probe?.record(.invalidSceneUpdate) }
+            if let pose = explicitSession.pose { return .skinned(explicitSession.snapshot, pose) }
             return .explicit(explicitSession.snapshot)
         }
         guard var simulation else { return nil }
@@ -150,7 +151,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         guard let command = renderer.queue.makeCommandBuffer() else {
             probe?.record(.noCommand); return
         }
-        let encoded = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
+        let outcome = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
                                          command: command, elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
             cameraDiagnosticCaptured?(diagnostic)
@@ -159,10 +160,16 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             lastStatus = renderer.cameraStatus
             cameraStatusChanged?(renderer.cameraStatus)
         }
-        guard encoded else { probe?.record(.encodingFailed); return }
+        if outcome != .scene { probe?.record(.encodingFailed) }
+        guard outcome != .rejected else { return }
         // An application callback above can synchronously stop this driver. Promote the
         // reservation only after callbacks finish, immediately before submission.
-        guard submissions.submit(ticket) else { return }
+        guard submissions.submit(ticket) else {
+            // A skinned command already owns deformation buffers. Retire them without presenting
+            // even if an application callback closed this driver.
+            if input.usesSkin { command.commit() }
+            return
+        }
         submitted = true
         command.addCompletedHandler { [submissions] _ in submissions.complete(ticket) }
         if let trackedProbe = probe {
@@ -176,11 +183,17 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
                 Task { @MainActor [weak trackedProbe] in trackedProbe?.record(event) }
             }
         }
-        inspectDrawable?(drawable)
-        command.present(drawable)
+        if outcome == .scene {
+            inspectDrawable?(drawable)
+            command.present(drawable)
+        }
         command.commit()
-        probe?.record(.submitted)
-        submissionClock.commit(at: CACurrentMediaTime())
+        if outcome == .scene {
+            probe?.record(.submitted)
+            submissionClock.commit(at: CACurrentMediaTime())
+        } else {
+            probe?.record(.workOnlySubmitted)
+        }
     }
 }
 
@@ -255,7 +268,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                            environment: environment, diffuseProbe: diffuseProbe,
-                           staticFrustumCulling: staticFrustumCulling, meshTable: explicitScene?.meshTable)
+                           staticFrustumCulling: staticFrustumCulling, meshTable: explicitScene?.meshTable, skin: explicitScene?.skin)
     }
 
     /// The native window and headless tests use the same startup and resource ownership.

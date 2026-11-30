@@ -18,6 +18,9 @@ public enum NativeStreetColorPath: Sendable {
 /// Owned by one driver and accessed on its executor. Only prepare a slot while its
 /// submission ticket is reserved. The ticket is released after Metal completes.
 final class NativeStreetPassEncoder {
+    enum Outcome: Equatable {
+        case rejected, scene, workOnly
+    }
     static let maximumBytesPerSlot = 64 * 1024 * 1024
     private let schedule: [StreetFramePass]
     private let resolve: ToneMapPass?
@@ -55,12 +58,12 @@ final class NativeStreetPassEncoder {
     }
 
     func encode(renderer: StreetRenderer, input: NativeStreetFrameInput, frame: NativeStreetFrameAttachments,
-                slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Bool {
+                slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
         let scenePass: MTLRenderPassDescriptor
         let source: (any MTLTexture)?
         if resolve != nil {
             guard let texture = sceneTexture(slot: slot, width: frame.output.width, height: frame.output.height),
-                  let copied = frame.pass.copy() as? MTLRenderPassDescriptor else { return false }
+                  let copied = frame.pass.copy() as? MTLRenderPassDescriptor else { return .rejected }
             copied.colorAttachments[0].texture = texture
             scenePass = copied
             source = texture
@@ -68,24 +71,33 @@ final class NativeStreetPassEncoder {
             scenePass = frame.pass
             source = nil
         }
+        var acquiredSkin = false
         for pass in schedule {
             switch pass {
             case .scene:
                 switch input {
                 case let .gameplay(scene):
                     guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
-                                          elapsed: elapsed) else { return false }
+                                          elapsed: elapsed) else { return .rejected }
                 case let .explicit(snapshot):
                     guard renderer.encode(snapshot: snapshot, aspect: frame.aspect, pass: scenePass, command: command)
-                    else { return false }
+                    else { return .rejected }
+                case let .skinned(snapshot, pose):
+                    guard let result = try? renderer.encodeSkinned(snapshot: snapshot, pose: pose, slot: slot,
+                                                                   aspect: frame.aspect, pass: scenePass, command: command)
+                    else { return .rejected }
+                    if result == .deformationOnly { return .workOnly }
+                    acquiredSkin = true
                 }
             case .toneMap:
                 guard let resolve, let source, resolve.encode(source: source, output: frame.output, command: command)
-                else { return false }
+                else {
+                    return acquiredSkin ? .workOnly : .rejected
+                }
             case .readback:
-                return false
+                return acquiredSkin ? .workOnly : .rejected
             }
         }
-        return true
+        return .scene
     }
 }
