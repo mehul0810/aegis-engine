@@ -175,6 +175,20 @@ def main():
                 or base64.b64decode(image.get("srgbRGBA", "")) != expected_pixels):
             raise SystemExit("embedded PNG color data or JSON/GLB base-color parity failed")
 
+        linear_document, expected_pixels = textured_fixture()
+        pbr = linear_document["materials"][0]["pbrMetallicRoughness"]
+        pbr["metallicRoughnessTexture"] = pbr.pop("baseColorTexture")
+        linear_document["samplers"][0]["minFilter"] = 9987
+        linear_source = root / "linear.glb"
+        linear_source.write_bytes(make_glb(linear_document))
+        linear_output = root / "linear.mesh.json"
+        result = invoke(executable, linear_source, linear_output)
+        if result.returncode != 0:
+            raise SystemExit(f"embedded linear map failed: {result.stdout}{result.stderr}")
+        packed_map = json.loads(linear_output.read_text(encoding="utf-8"))["materials"][0]["metallicRoughnessMap"]
+        if base64.b64decode(packed_map["linearRGBA"]) != expected_pixels:
+            raise SystemExit("embedded metallic-roughness map did not preserve linear channel bytes")
+
         bad_glb = root / "bad.glb"
         bad_glb.write_bytes(b"glTF" + b"\0" * 20)
         bad_glb_output = root / "should-not-exist-glb.json"
@@ -202,7 +216,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB texture parity, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic two-material V5 output, embedded sRGB and linear texture checks, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

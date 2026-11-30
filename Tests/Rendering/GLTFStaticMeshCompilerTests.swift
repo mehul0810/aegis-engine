@@ -25,6 +25,28 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertEqual(mesh.materials[1].metallicRoughness?.metallic, 0.35)
         XCTAssertEqual(mesh.materials[1].metallicRoughness?.roughness, 0.25)
 
+        let size = 256
+        let rowBytes = size * 4
+        let pixels = try render(mesh, size: size)
+        var redCoverage = 0
+        var blueCoverage = 0
+        for y in 72..<184 {
+            for x in 55..<128 {
+                let offset = y * rowBytes + x * 4
+                if Int(pixels[offset + 2]) > Int(pixels[offset]) + 24,
+                   Int(pixels[offset + 2]) > Int(pixels[offset + 1]) + 24 { redCoverage += 1 }
+            }
+            for x in 128..<202 {
+                let offset = y * rowBytes + x * 4
+                if Int(pixels[offset]) > Int(pixels[offset + 2]) + 24,
+                   Int(pixels[offset]) > Int(pixels[offset + 1]) + 24 { blueCoverage += 1 }
+            }
+        }
+        XCTAssertGreaterThan(redCoverage, 100, "The first imported material was not visible in the Metal output.")
+        XCTAssertGreaterThan(blueCoverage, 100, "The second imported material was not visible in the Metal output.")
+    }
+
+    private func render(_ mesh: SceneMesh, size: Int = 256) throws -> [UInt8] {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("No Metal device is available for the renderer-consumption check.")
         }
@@ -32,7 +54,6 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
                                   playerStart: [1, 7], carStart: [1, 2], goal: [1, -32])
         let scene = StreetSimulation(layout: layout).snapshot
         let renderer = try StreetRenderer(color: .bgra8Unorm_srgb, layout: layout, decoration: mesh)
-        let size = 256
         let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
                                                                         width: size, height: size, mipmapped: false)
         colorDescriptor.usage = .renderTarget
@@ -58,8 +79,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
         guard renderer.encode(scene: scene, aspect: 1, pass: pass, command: command) else {
-            XCTFail("The imported collection was rejected by the renderer.")
-            return
+            throw RenderError.badCommand("The imported collection was rejected by the renderer.")
         }
         guard let blit = command.makeBlitCommandEncoder() else { throw XCTSkip("No Metal blit encoder.") }
         blit.copy(from: color, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0, y: 0, z: 0),
@@ -69,23 +89,100 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
-        let pixels = readback.contents().assumingMemoryBound(to: UInt8.self)
-        var redCoverage = 0
-        var blueCoverage = 0
-        for y in 72..<184 {
-            for x in 55..<128 {
-                let offset = y * rowBytes + x * 4
-                if Int(pixels[offset + 2]) > Int(pixels[offset]) + 24,
-                   Int(pixels[offset + 2]) > Int(pixels[offset + 1]) + 24 { redCoverage += 1 }
-            }
-            for x in 128..<202 {
-                let offset = y * rowBytes + x * 4
-                if Int(pixels[offset]) > Int(pixels[offset + 2]) + 24,
-                   Int(pixels[offset]) > Int(pixels[offset + 1]) + 24 { blueCoverage += 1 }
-            }
+        return Array(UnsafeBufferPointer(start: readback.contents().assumingMemoryBound(to: UInt8.self),
+                                         count: rowBytes * size))
+    }
+
+    private func metallicRoughnessFixture(roughness: UInt8, metalness: UInt8) throws -> [String: Any] {
+        let png = try makePNG(width: 2, height: 1, rgba: [49, roughness, metalness, 255, 49, roughness, metalness, 255])
+        var root = try syntheticObject(baseColorImages: [png])
+        root["samplers"] = [["magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071]]
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        materials[0]["pbrMetallicRoughness"] = [
+            "baseColorFactor": [0.95, 0.03, 0.02, 1], "metallicFactor": 1, "roughnessFactor": 0.8,
+            "metallicRoughnessTexture": ["index": 0]
+        ]
+        root["materials"] = materials
+        return root
+    }
+
+    func testMetallicRoughnessPreservesLinearSamplesAndContainerParity() throws {
+        var root = try metallicRoughnessFixture(roughness: 64, metalness: 192)
+        let (binaryRoot, binary) = try binaryData(from: root)
+        let pack = try GLTFStaticMeshCompiler.compile(json(root))
+        XCTAssertEqual(pack, try GLTFStaticMeshCompiler.compileGLB(makeGLB(json(binaryRoot), binary: binary)))
+        let mesh = try StaticMeshPack.decode(pack)
+        let map = try XCTUnwrap(mesh.materials[0].metallicRoughnessMap)
+        XCTAssertEqual(map.rgba, [49, 64, 192, 255, 49, 64, 192, 255])
+        XCTAssertEqual(mesh.materials[0].metallicRoughness?.roughness, 0.8)
+        XCTAssertNil(mesh.materials[0].baseColor)
+        XCTAssertNil(mesh.materials[1].metallicRoughnessMap)
+
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
+        for info in [["index": 1], ["index": 0, "texCoord": 1]] {
+            pbr["metallicRoughnessTexture"] = info
+            materials[0]["pbrMetallicRoughness"] = pbr
+            root["materials"] = materials
+            XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
         }
-        XCTAssertGreaterThan(redCoverage, 100, "The first imported material was not visible in the Metal output.")
-        XCTAssertGreaterThan(blueCoverage, 100, "The second imported material was not visible in the Metal output.")
+        pbr["metallicRoughnessTexture"] = ["index": 0]
+        pbr["baseColorTexture"] = ["index": 0]
+        materials[0]["pbrMetallicRoughness"] = pbr
+        root["materials"] = materials
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+
+        root = try metallicRoughnessFixture(roughness: 64, metalness: 192)
+        root["samplers"] = [["magFilter": 9729, "minFilter": 9729, "wrapS": 33071, "wrapT": 33071]]
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+    }
+
+    func testOneMaterialCanImportDistinctColorAndLinearMaps() throws {
+        let color = try makePNG(width: 1, height: 1, rgba: [40, 90, 160, 255])
+        let data = try makePNG(width: 1, height: 1, rgba: [17, 55, 200, 255])
+        var root = try syntheticObject(baseColorImages: [color, data])
+        root["samplers"] = [["magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071]]
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
+        pbr["metallicRoughnessTexture"] = ["index": 1]
+        materials[0]["pbrMetallicRoughness"] = pbr
+        root["materials"] = materials
+        let pack = try StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(json(root)))
+        XCTAssertEqual(pack.materials[0].baseColor?.rgba, [40, 90, 160, 255])
+        XCTAssertEqual(pack.materials[0].metallicRoughnessMap?.rgba, [17, 55, 200, 255])
+
+        var meshes = try XCTUnwrap(root["meshes"] as? [[String: Any]])
+        var primitives = try XCTUnwrap(meshes[0]["primitives"] as? [[String: Any]])
+        var attributes = try XCTUnwrap(primitives[0]["attributes"] as? [String: Int])
+        attributes.removeValue(forKey: "TEXCOORD_0")
+        primitives[0]["attributes"] = attributes
+        meshes[0]["primitives"] = primitives
+        root["meshes"] = meshes
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root))) {
+            XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .unsupported)
+        }
+    }
+
+    func testImportedMetallicRoughnessChangesOnlyItsMaterialRegionOnMetal() throws {
+        func frame(_ green: UInt8, _ blue: UInt8) throws -> [UInt8] {
+            let pack = try GLTFStaticMeshCompiler.compile(json(metallicRoughnessFixture(roughness: green, metalness: blue)))
+            return try render(StaticMeshPack.decode(pack))
+        }
+        let baseline = try frame(255, 0)
+        for changed in [try frame(64, 0), try frame(255, 255)] {
+            var changedLeft = 0
+            for y in 72..<184 {
+                for x in 55..<202 where x < 120 || x >= 136 {
+                    let i = (y * 256 + x) * 4
+                    let delta = (0..<3).map { abs(Int(baseline[i + $0]) - Int(changed[i + $0])) }.max() ?? 0
+                    if delta > 1 {
+                        if x < 128 { changedLeft += 1 }
+                        else { return XCTFail("Map changed the neighboring material region.") }
+                    }
+                }
+            }
+            XCTAssertGreaterThan(changedLeft, 20)
+        }
     }
 
     func testStaticGLBCompilesToTheSameDeterministicV5Pack() throws {

@@ -168,8 +168,8 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format, including embedded opaque sRGB PNG/JPEG base-color maps.",
-      "limitations": "No general glTF support, external resources, metallic-roughness or normal maps, transparent materials, animation, skinning, full scene graph, texture streaming, or production asset pipeline.",
+      "summary": "An offline compiler converts a documented, bounded static glTF 2.0 JSON or GLB subset into the existing V5 mesh format, including embedded opaque sRGB PNG/JPEG base-color maps and linear metallic-roughness PNG maps.",
+      "limitations": "No general glTF support, external resources, normal maps, transparent materials, animation, skinning, full scene graph, texture streaming, or production asset pipeline.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
