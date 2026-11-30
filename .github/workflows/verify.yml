@@ -25,6 +25,9 @@ jobs:
       - name: Compare generic scene LOD submission on Metal
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-lod-report
+      - name: Compare generic scene frustum culling on Metal
+        run: >-
+          "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-culling-report
       - name: Verify the exact remote consumer pin
         run: python3 Scripts/test-clean-room-consumer.py
       - name: Run the consumer against its reviewed remote pin

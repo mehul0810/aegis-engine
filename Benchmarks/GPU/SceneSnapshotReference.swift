@@ -356,6 +356,130 @@ func runSceneSnapshotLODReport() throws {
     print("Matched synthetic geometry and serial timing only; this does not establish authored-scene image quality, target-device speedup, display cadence, sustained thermals, or production performance.")
 }
 
+/// Compares full submission with opt-in conservative per-view camera-frustum culling.
+/// The same offscreen scene must produce byte-identical images before timings are collected.
+func runSceneSnapshotCullingReport() throws {
+    let width = 1280
+    let height = 720
+    let warmupCount = 5
+    let sampleCount = 30
+    let instanceTiers = [1_024, 4_096, 16_384]
+    let horizontalExtent = 40.0
+    let verticalExtent = 24.0
+    let depth = 8.0
+    let scale: Float = 0.2
+    guard let device = MTLCreateSystemDefaultDevice() else { throw SceneSnapshotReferenceError.unavailable }
+    guard let redMesh = makeTessellatedQuad(color: [0.95, 0.04, 0.03], subdivisions: 16),
+          let greenMesh = makeTessellatedQuad(color: [0.03, 0.9, 0.06], subdivisions: 16) else {
+        throw SceneSnapshotReferenceError.invalidFixture
+    }
+
+    let rendererBudget = SceneSnapshotRendererBudget(maximumMeshes: 2,
+                                                     maximumInstances: instanceTiers.last!,
+                                                     maximumResourceBytes: 8 * 1_024 * 1_024,
+                                                     maximumDrawCalls: 2)!
+    let renderer = try SceneSnapshotRenderer(
+        device: device, color: .bgra8Unorm_srgb,
+        meshes: [SceneRenderMesh(identifier: identifier(2), mesh: greenMesh),
+                 SceneRenderMesh(identifier: identifier(7), mesh: redMesh)],
+        budget: rendererBudget
+    )
+    let origin = WorldPosition(meters: .zero)!
+    let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: Float.pi / 3,
+                                                aspectRatio: Float(width) / Float(height),
+                                                nearPlaneMeters: 0.1, farPlaneMeters: 100)!
+    let redKey = SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                            linearColor: [1, 0, 0], intensity: 3)!
+    let greenKey = SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                              linearColor: [0, 1, 0], intensity: 3)!
+    let views = [makeView(1, cameraX: -0.05, origin: origin, projection: projection,
+                          directionalLight: redKey),
+                 makeView(2, cameraX: 0.05, origin: origin, projection: projection,
+                          directionalLight: greenKey)]
+    let colors = try makeTargetPair(device: device, format: .bgra8Unorm_srgb, width: width, height: height)
+    let depths = try makeTargetPair(device: device, format: StreetRenderer.depthFormat, width: width, height: height)
+    let passes = [makePass(color: colors[0], depth: depths[0]), makePass(color: colors[1], depth: depths[1])]
+    let pixelBytesPerView = width * height * 4
+    guard let readback = device.makeBuffer(length: pixelBytesPerView * 2, options: .storageModeShared) else {
+        throw SceneSnapshotReferenceError.resource
+    }
+    let targetAllocatedBytes = colors.reduce(0) { $0 + $1.allocatedSize }
+        + depths.reduce(0) { $0 + $1.allocatedSize }
+
+    print("Generic scene snapshot camera-frustum culling comparison (offscreen, synthetic)")
+    print("Device: \(device.name); OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    print("Resolution: \(width)x\(height); views: 2; warmup pairs: \(warmupCount); measured pairs/tier: \(sampleCount)")
+    print("Instance tiers: \(instanceTiers.map { $0.formatted() }.joined(separator: ", ")); bounds: ±\(horizontalExtent)m × ±\(verticalExtent)m at \(depth)m; scale: \(scale)")
+    print("Renderer logical bytes: \(renderer.logicalResourceByteCount); color/depth target allocated bytes: \(targetAllocatedBytes)")
+    print("Triangles per registered mesh: \(redMesh.indices.count / 3)")
+    print("Instances | path | visible/view | draws/view | CPU encode p50/p95 ms | GPU p50/p95/p99 ms | serial wall p50/p95 ms")
+
+    for (tierIndex, instanceCount) in instanceTiers.enumerated() {
+        let snapshot = try makeSnapshot(frameIdentifier: UInt64(30_000 + tierIndex),
+                                        instanceCount: instanceCount, views: views,
+                                        horizontalExtentMeters: horizontalExtent,
+                                        verticalExtentMeters: verticalExtent,
+                                        depthMeters: depth, instanceScale: scale)
+        let fullImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                   passes: passes, readback: readback, capturePixels: true,
+                                   width: width, height: height)
+        let culledImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                     passes: passes, readback: readback, capturePixels: true,
+                                     width: width, height: height,
+                                     cameraFrustumCullingEnabled: true)
+        let fullVisible = instanceCount / 2
+        let redVisible = culledImage.redStatistics.submittedInstances
+        let greenVisible = culledImage.greenStatistics.submittedInstances
+        guard validCullingImage(fullImage, culledImage, instanceCount: instanceCount,
+                                redVisible: redVisible, greenVisible: greenVisible,
+                                pixelBytesPerView: pixelBytesPerView) else {
+            throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) changed pixels, layers, or expected submissions")
+        }
+
+        var fullSamples: [SceneSnapshotSample] = []
+        var culledSamples: [SceneSnapshotSample] = []
+        fullSamples.reserveCapacity(sampleCount)
+        culledSamples.reserveCapacity(sampleCount)
+        for pair in 0..<(warmupCount + sampleCount) {
+            let measure = pair >= warmupCount
+            let fullSample: SceneSnapshotSample
+            let culledSample: SceneSnapshotSample
+            if pair.isMultiple(of: 2) {
+                fullSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                        passes: passes, readback: readback, capturePixels: false,
+                                        width: width, height: height)
+                culledSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                          passes: passes, readback: readback, capturePixels: false,
+                                          width: width, height: height,
+                                          cameraFrustumCullingEnabled: true)
+            } else {
+                culledSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                          passes: passes, readback: readback, capturePixels: false,
+                                          width: width, height: height,
+                                          cameraFrustumCullingEnabled: true)
+                fullSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                        passes: passes, readback: readback, capturePixels: false,
+                                        width: width, height: height)
+            }
+            guard validCullingStatistics(fullSample, instanceCount: instanceCount,
+                                         redVisible: fullVisible, greenVisible: fullVisible),
+                  validCullingStatistics(culledSample, instanceCount: instanceCount,
+                                         redVisible: redVisible, greenVisible: greenVisible,
+                                         requiresReduction: true) else {
+                throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) submission counts changed during measurement")
+            }
+            if measure {
+                fullSamples.append(fullSample)
+                culledSamples.append(culledSample)
+            }
+        }
+
+        try printCullingComparisonSamples("full", instanceCount: instanceCount, samples: fullSamples)
+        try printCullingComparisonSamples("culled", instanceCount: instanceCount, samples: culledSamples)
+    }
+    print("CPU frustum scanning is measured together with render submission. The synthetic fixture does not establish authored-scene quality, target-device speedup, display cadence, sustained thermals, or production performance.")
+}
+
 /// Matched direct-versus-render-graph output check using the same renderer, scene and passes.
 func runSceneSnapshotGraphReference() throws {
     let width = 1280
@@ -497,16 +621,19 @@ func runSceneSnapshotGraphReference() throws {
 private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
                     colors: [any MTLTexture], depths: [any MTLTexture], passes: [MTLRenderPassDescriptor],
                     readback: any MTLBuffer, capturePixels: Bool, width: Int, height: Int,
-                    maximumProjectedErrorPixels: Float? = nil) throws -> SceneSnapshotSample {
+                    maximumProjectedErrorPixels: Float? = nil,
+                    cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotSample {
     let start = ProcessInfo.processInfo.systemUptime
     guard let command = renderer.queue.makeCommandBuffer() else { throw SceneSnapshotReferenceError.resource }
     let encodeStart = ProcessInfo.processInfo.systemUptime
     let red = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
                                   pass: passes[0], command: command,
-                                  maximumProjectedErrorPixels: maximumProjectedErrorPixels)
+                                  maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                                  cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     let green = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
                                     pass: passes[1], command: command,
-                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels)
+                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
         guard let blit = command.makeBlitCommandEncoder() else { throw SceneSnapshotReferenceError.resource }
@@ -599,9 +726,15 @@ private func printComparisonSamples(_ path: String, instanceCount: Int,
 }
 
 private func makeSnapshot(frameIdentifier: UInt64, instanceCount: Int,
-                          views: [SceneRenderView]) throws -> RenderSceneSnapshot {
+                          views: [SceneRenderView], horizontalExtentMeters: Double = 7,
+                          verticalExtentMeters: Double = 4, depthMeters: Double = 8,
+                          instanceScale: Float = 0.09) throws -> RenderSceneSnapshot {
     let gridSize = Int(Double(instanceCount).squareRoot())
-    guard gridSize * gridSize == instanceCount, gridSize.isMultiple(of: 2) else {
+    guard gridSize * gridSize == instanceCount, gridSize.isMultiple(of: 2),
+          horizontalExtentMeters.isFinite, horizontalExtentMeters > 0,
+          verticalExtentMeters.isFinite, verticalExtentMeters > 0,
+          depthMeters.isFinite, depthMeters > 0,
+          instanceScale.isFinite, instanceScale > 0 else {
         throw SceneSnapshotReferenceError.invalidFixture
     }
     var instances: [SceneRenderInstance] = []
@@ -609,11 +742,13 @@ private func makeSnapshot(frameIdentifier: UInt64, instanceCount: Int,
     for row in 0..<gridSize {
         for column in 0..<gridSize {
             let value = row * gridSize + column
-            let x = -7.0 + 14.0 * Double(column) / Double(gridSize - 1)
-            let y = -4.0 + 8.0 * Double(row) / Double(gridSize - 1)
-            let position = WorldPosition(meters: [x, y, -8])!
+            let x = -horizontalExtentMeters
+                + 2 * horizontalExtentMeters * Double(column) / Double(gridSize - 1)
+            let y = -verticalExtentMeters
+                + 2 * verticalExtentMeters * Double(row) / Double(gridSize - 1)
+            let position = WorldPosition(meters: [x, y, -depthMeters])!
             let pose = SceneRenderPose(position: position, orientation: .identity,
-                                       scale: SIMD3<Float>(repeating: 0.09))!
+                                       scale: SIMD3<Float>(repeating: instanceScale))!
             let id = UInt64(value + 1)
             let mesh = value.isMultiple(of: 2) ? identifier(7) : identifier(2)
             let mask: UInt64 = value.isMultiple(of: 2) ? 1 : 2
@@ -709,6 +844,46 @@ private func validLODImage(_ sample: SceneSnapshotSample, instanceCount: Int,
         && countDominantPixels(pixels, offset: 0, count: pixelBytesPerView, channel: 1) == 0
         && countDominantPixels(pixels, offset: pixelBytesPerView, count: pixelBytesPerView, channel: 1) > 100
         && countDominantPixels(pixels, offset: pixelBytesPerView, count: pixelBytesPerView, channel: 2) == 0
+}
+
+private func validCullingStatistics(_ sample: SceneSnapshotSample, instanceCount: Int,
+                                    redVisible: Int, greenVisible: Int,
+                                    requiresReduction: Bool = false) -> Bool {
+    let fullVisible = instanceCount / 2
+    guard redVisible > 0, greenVisible > 0,
+          redVisible <= fullVisible, greenVisible <= fullVisible,
+          sample.redStatistics.submittedInstances == redVisible,
+          sample.greenStatistics.submittedInstances == greenVisible,
+          sample.redStatistics.drawCalls == 1,
+          sample.greenStatistics.drawCalls == 1 else { return false }
+    return !requiresReduction || (redVisible < fullVisible && greenVisible < fullVisible)
+}
+
+private func validCullingImage(_ full: SceneSnapshotSample, _ culled: SceneSnapshotSample,
+                               instanceCount: Int, redVisible: Int, greenVisible: Int,
+                               pixelBytesPerView: Int) -> Bool {
+    guard let fullPixels = full.pixels, let culledPixels = culled.pixels,
+          fullPixels == culledPixels,
+          validCullingStatistics(full, instanceCount: instanceCount,
+                                 redVisible: instanceCount / 2, greenVisible: instanceCount / 2),
+          validCullingStatistics(culled, instanceCount: instanceCount,
+                                 redVisible: redVisible, greenVisible: greenVisible,
+                                 requiresReduction: true) else { return false }
+    return countDominantPixels(culledPixels, offset: 0, count: pixelBytesPerView, channel: 2) > 100
+        && countDominantPixels(culledPixels, offset: 0, count: pixelBytesPerView, channel: 1) == 0
+        && countDominantPixels(culledPixels, offset: pixelBytesPerView, count: pixelBytesPerView, channel: 1) > 100
+        && countDominantPixels(culledPixels, offset: pixelBytesPerView, count: pixelBytesPerView, channel: 2) == 0
+}
+
+private func printCullingComparisonSamples(_ path: String, instanceCount: Int,
+                                           samples: [SceneSnapshotSample]) throws {
+    guard let encode = FrameStatistics(milliseconds: samples.map(\.encodeMilliseconds)),
+          let gpu = FrameStatistics(milliseconds: samples.map(\.gpuMilliseconds)),
+          let wall = FrameStatistics(milliseconds: samples.map(\.wallMilliseconds)),
+          let first = samples.first else {
+        throw SceneSnapshotReferenceError.statistics
+    }
+    print("\(instanceCount.formatted()) | \(path) | \(first.redStatistics.submittedInstances.formatted())/\(first.greenStatistics.submittedInstances.formatted()) | \(first.redStatistics.drawCalls)/\(first.greenStatistics.drawCalls) | \(format(encode.medianMilliseconds))/\(format(encode.p95Milliseconds)) | \(format(gpu.medianMilliseconds))/\(format(gpu.p95Milliseconds))/\(format(gpu.p99Milliseconds)) | \(format(wall.medianMilliseconds))/\(format(wall.p95Milliseconds))")
 }
 
 private func printLODComparisonSamples(_ path: String, instanceCount: Int,

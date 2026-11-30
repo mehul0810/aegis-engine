@@ -454,8 +454,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions and opt-in CPU screen-space selection among game-authored mesh LODs.",
-      "limitations": "The paths have different scene and ownership contracts. Generic LOD is a flat per-mesh group policy; level generation, transitions, GPU visibility/LOD, residency, unload/streaming, dynamic lighting and shadows remain open. Hosted Metal CI covers offscreen selected-level readback; native visual acceptance and representative game-scene quality and performance remain open.",
+      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs.",
+      "limitations": "The paths have different scene and ownership contracts. Generic culling scans layer-visible instances on the CPU using conservative registered-mesh bounds and is disabled by default; generic LOD is a flat per-mesh group policy. Spatial hierarchy, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, dynamic lighting and shadows remain open. Hosted Metal CI covers offscreen selected-level readback and matched culling output; native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Sources/Render/SceneMeshResourceTable.swift",
@@ -471,8 +471,8 @@
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Benchmarks/GPU/SceneSnapshotReference.swift",
         "Documentation/adr/0061-generic-metal-scene-submission.md",
-        "Documentation/adr/0060-generic-render-scene-snapshots.md",
-        "Documentation/adr/0065-per-view-directional-light-for-scene-snapshots.md"
+        "Documentation/adr/0065-per-view-directional-light-for-scene-snapshots.md",
+        "Documentation/adr/0074-opt-in-generic-scene-frustum-culling.md"
       ],
       "dependencies": [
         "core_math",
@@ -550,8 +550,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The lab has an opt-in CPU frustum reference for selected static instances and the generic snapshot renderer can select among game-authored mesh levels using a bounded screen-space geometric-error policy.",
-      "limitations": "The generic renderer does not have camera-frustum culling, occlusion hierarchy, indirect rendering, generated LODs, transition fades, or production LOD acceptance; camera-only culling must preserve shadow casters.",
+      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy.",
+      "limitations": "Generic camera-frustum culling and LOD selection are opt-in CPU paths that scan bounded submissions; there is no GPU visibility buffer, spatial hierarchy, occlusion, indirect rendering, generated LODs, transition fades, or production-scene acceptance. Street shadow-caster selection remains independent from camera visibility.",
       "evidence": [
         "Sources/Render/StreetFrustum.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift",
@@ -559,6 +559,7 @@
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Documentation/adr/0008-cpu-frustum-visibility-reference.md",
         "Documentation/adr/0073-opt-in-screen-space-scene-lod.md",
+        "Documentation/adr/0074-opt-in-generic-scene-frustum-culling.md",
         "Documentation/architecture/render-roadmap.md"
       ],
       "dependencies": [

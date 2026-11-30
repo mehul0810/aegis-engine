@@ -1,0 +1,13 @@
+# ADR 0074: Opt-in generic scene frustum culling
+
+**Status:** accepted as a limited CPU reference, not GPU visibility completion.
+
+**Context:** `SceneSnapshotRenderer` builds a bounded submission plan for one selected camera view at a time. It already resolves registered mesh resources and computes a conservative radius around each mesh pivot. A caller may want to avoid encoding meshes that cannot affect that view, while keeping the existing default path and renderer-neutral snapshot contract stable.
+
+**Decision:** Each `SceneSnapshotRenderer.encode` overload accepts `cameraFrustumCullingEnabled`, defaulting to `false`. When enabled, the planner derives six unnormalized planes from that view's Metal clip transform. It tests a conservative sphere around each mesh pivot against Metal's `0…w` clip-space depth interval. Mesh radius is multiplied by the largest absolute pose scale, and configured LOD groups use their conservative group radius. Intersections are retained with a float-roundoff tolerance. Invalid sphere data fails open; missing or invalid registered bounds reject the request before encoding.
+
+The option applies only to the selected camera view. It does not add an engine-wide visibility state, mutate the snapshot, or change another view's result. It also does not affect the separate Street shadow-caster path. Statistics count the instances remaining after culling. With the default argument, the previous submission behavior is preserved.
+
+**Alternatives and tradeoffs:** A spatial hierarchy, GPU compaction, indirect drawing, or occlusion system may scale better for large scenes, but each needs a separate lifetime and correctness design. The current CPU scan is bounded by the snapshot's existing maximum instance count and has no extra persistent allocation. It may cost more CPU time than it saves in GPU work, especially when most instances are visible, so the option remains explicit until representative game workloads demonstrate a useful tradeoff.
+
+**Validation and revisit:** Unit tests cover intersecting and offscreen bounds, all six Metal clip planes, and fail-open handling for nonfinite sphere data. `aegis-benchmark --scene-snapshot-culling-report` renders identical full and culled two-view workloads, checks byte-for-byte output equality, layer isolation, stable submitted counts, and alternating-order CPU/GPU timing. This synthetic benchmark does not establish production-scene quality, visible presentation, or a general speedup. Revisit with a representative pinned consumer scene before considering automatic activation or spatial/GPU acceleration.

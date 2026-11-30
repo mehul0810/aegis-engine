@@ -235,3 +235,17 @@ result. Visible gameplay and production adaptation quality remain open.
 ### Static-mesh runtime format
 
 Run `swift run -c release aegis-benchmark --static-mesh-format-check` to compare runtime decoding of the same V5 mesh through JSON and Binary Runtime Container V2. The deterministic matched fixture has 1,024 vertices, 1,922 triangles, one 128×128 sRGB base-color map, and one 128×128 linear metallic–roughness map. Each invocation performs 8 warmups and 80 serial decodes per format with alternating order; the report checks decoded `SceneMesh` equality and prints package bytes plus CPU p50/p95. One release run on an Apple ARM64 Mac with macOS 27.0.1 and Swift 6.4 reported JSON size 314,647 bytes versus 191,992 binary bytes (39.0% smaller), with JSON decode p50/p95 of 5.760/5.947 ms and binary V2 decode p50/p95 of 0.521/0.538 ms. The same run decoded a 4,255,208-byte V2 pack containing one 1,024×1,024 RGBA8 base-color map at p50/p95 of 10.824/11.019 ms after 8 warmups and across 80 serial samples. These are single-run synthetic CPU measurements, not a production asset latency baseline. The measurements exclude glTF import, GPU upload, mip generation, physical texture residency, rendering, and authored production assets, and they do not prove whole-game performance.
+
+### Generic scene camera-frustum culling
+
+Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-culling-report` on a Metal device to compare full submission with opt-in per-view CPU frustum culling. The matched 1280×720 fixture uses two views, 512-triangle meshes, and 1,024, 4,096, and 16,384 total instances across a mostly offscreen grid. Each tier checks exact byte-for-byte image equality, red/green layer isolation, stable visible counts, and one draw call per view. Five warmup pairs and 30 measured pairs alternate path order. CPU encode includes the frustum scan; GPU and serial wall timing cover both view submissions.
+
+Three release runs on an Apple M1 Max with macOS 27.0.1 all passed image and submission checks. Values below show the range of p50 results across those runs; the table lists full path followed by culling path:
+
+| Total inputs | Visible per view, full → culled | CPU encode p50 ms, full → culled | GPU p50 ms, full → culled | Serial wall p50 ms, full → culled |
+| ---: | :---: | :---: | :---: | :---: |
+| 1,024 | 512 → 18 | 0.0608–0.0644 → 0.0828–0.0858 | 0.1619–0.1661 → 0.0971–0.1003 | 0.4674–0.5208 → 0.4144–0.4267 |
+| 4,096 | 2,048 → 84 | 0.1850–0.2013 → 0.2753–0.2913 | 0.5376–0.7025 → 0.1140–0.1436 | 1.0025–1.1432 → 0.6592–0.6710 |
+| 16,384 | 8,192 → 364 | 0.6843–0.7836 → 1.0056–1.1382 | 0.9920–2.0259 → 0.1646–0.3077 | 1.9535–3.0653 → 1.4362–1.6690 |
+
+The fixture shows a consistent p50 GPU and serial-wall reduction while CPU encode rises as it scans more instances. Timing tails were unstable: at 16,384 inputs the culling path's GPU p95 ranged from 0.1773 to 4.4126 ms across the three runs, and serial-wall p95 ranged from 1.6185 to 5.8216 ms. This is a synthetic mostly-offscreen workload with repeated planar geometry, not a production asset or frame. Keep culling opt-in until representative consumer scenes confirm the CPU/GPU tradeoff and frame-time tails. It does not implement occlusion, a spatial hierarchy, GPU visibility, or visible native presentation. See [ADR 0074](Documentation/adr/0074-opt-in-generic-scene-frustum-culling.md).

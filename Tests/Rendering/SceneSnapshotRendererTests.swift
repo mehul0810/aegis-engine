@@ -155,6 +155,14 @@ final class SceneSnapshotRendererTests: XCTestCase {
             resolvedMeshIdentifiers: resolved, submeshCounts: [mesh: 1],
             maximumInstances: 8, maximumDrawCalls: 8
         )
+        XCTAssertThrowsError(try SceneSnapshotSubmissionPlan.compile(
+            snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+            resolvedMeshIdentifiers: resolved, submeshCounts: [mesh: 1],
+            maximumInstances: 8, maximumDrawCalls: 8,
+            cameraFrustumCullingEnabled: true
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidFrustumCullingBounds)
+        }
         let culled = try SceneSnapshotSubmissionPlan.compile(
             snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
             resolvedMeshIdentifiers: resolved, submeshCounts: [mesh: 1],
