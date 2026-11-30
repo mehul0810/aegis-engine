@@ -129,6 +129,25 @@ class DemoArgumentsTest(unittest.TestCase):
                           "memoryAfterTiming", "memoryAfterTeardown"):
                 self.assertGreaterEqual(row[phase]["metalAllocatedBytes"], 0)
 
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    def test_native_temporal_residency_report_resets_every_resize(self):
+        result = subprocess.run([str(DEMO), "--temporal-residency-report"], check=True,
+                                capture_output=True, text=True, timeout=20)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 1)
+        phases = report["phases"]
+        self.assertEqual([phase["cycle"] for phase in phases], [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual([(phase["width"], phase["height"]) for phase in phases], [(1280, 720), (3840, 2160)] * 4)
+        for phase in phases:
+            self.assertFalse(phase["firstFrameUsedHistory"])
+            self.assertTrue(phase["secondFrameUsedHistory"])
+            self.assertEqual(phase["logicalTemporalBytes"], phase["width"] * phase["height"] * 60)
+            self.assertGreaterEqual(phase["memory"]["metalAllocatedBytes"], 0)
+        teardown = report["afterTeardown"]
+        self.assertEqual([phase["requestedDelayMS"] for phase in teardown], [0, 100, 500, 1500])
+        self.assertEqual([phase["elapsedMS"] for phase in teardown],
+                         sorted(phase["elapsedMS"] for phase in teardown))
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -168,7 +187,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--sector-route", "--mesh-gallery"], ["--async-sector-route-check", "--window-smoke"],
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
-                 ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
+                 ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"],
+                 ["--temporal-residency-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

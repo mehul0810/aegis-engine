@@ -161,3 +161,10 @@ On M1 Max, `--temporal-lab-check` measured 433 contributions at 128 × 128 and 6
 In two release runs on M1 Max, 4K GPU medians were 0.3911 → 1.9668 ms and 0.3927 → 1.9567 ms. At 720p the results varied from 0.2221 → 0.7048 ms to 0.0954 → 0.3109 ms. The paired sample contributed on 550,798 of 921,600 output pixels at 720p and 2,630,277 of 8,294,400 at 4K. Reset contributed zero. During the 4K paired run, the device reported 673,742,848 allocated bytes across both modes and shared resources. Its immediate post-teardown reading was 393,216 bytes. Process physical footprint remained above 612 MB immediately after teardown. This single post-teardown sample cannot determine when process accounting settles or whether sustained resource residency is acceptable.
 
 This synthetic route exercises the native pass encoder offscreen. It provides no display interval, interactive workload, thermal soak, or production image-quality acceptance.
+
+
+## Repeated native resize and teardown
+
+`aegis-demo --temporal-residency-report` keeps one encoder and both offscreen output/depth sets alive while alternating 720p and 4K four times. Each size renders two frames. The first clears history and the second re-pairs. The command releases the renderer, encoder, and offscreen targets before sampling device allocation and process physical footprint at four intervals, with requested and actual delays recorded.
+
+In two M1 Max release runs, reported Metal allocation was exactly 170,639,360 bytes at each 720p phase and 618,053,632 at each 4K phase, including the shared output sets. It fell to 737,280 bytes at teardown and remained there through the delayed samples. Process physical footprint was approximately 593 MB immediately after teardown, fell to 153 MB at the first delayed sample around 110 ms, and held there through approximately 1.6 seconds. Repeated size changes showed no growth in live device allocations during this fixture. The process counter and device counter describe different accounting. Long sessions, game assets, memory pressure, and production residency remain open.
