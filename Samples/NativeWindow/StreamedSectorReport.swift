@@ -28,10 +28,13 @@ struct StreamedSectorReport: Encodable {
         let gpuCommandMS: Double?
     }
 
-    let schemaVersion = 1
+    let schemaVersion = 2
     let device: String
     let width: Int
     let height: Int
+    let cycles: Int
+    let budgetBytes: Int
+    let peakLogicalMeshBytes: Int
     let updateCPU: [String: Timing]
     let loadSettlementWall: Timing?
     let phases: [Phase]
@@ -40,10 +43,12 @@ struct StreamedSectorReport: Encodable {
 
 struct StreamedSectorMeasurements {
     private var updates: [String: [Double]] = [:]
+    private(set) var peakLogicalMeshBytes = 0
     private(set) var loadSettlements: [Double] = []
     private(set) var phases: [StreamedSectorReport.Phase] = []
 
-    mutating func recordUpdate(_ milliseconds: Double, change: NativeStreetMeshStream.ChangeResult) {
+    mutating func recordUpdate(_ milliseconds: Double, change: NativeStreetMeshStream.ChangeResult, logicalMeshBytes: Int) {
+        peakLogicalMeshBytes = max(peakLogicalMeshBytes, logicalMeshBytes)
         let category: String
         switch change {
         case .unchanged: category = "withoutMutation"
@@ -62,8 +67,9 @@ struct StreamedSectorMeasurements {
                             memory: memory, gpuCommandMS: gpuCommandMS))
     }
 
-    func report(device: String, width: Int, height: Int) -> StreamedSectorReport {
-        .init(device: device, width: width, height: height, updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
+    func report(device: String, width: Int, height: Int, cycles: Int, budgetBytes: Int) -> StreamedSectorReport {
+        .init(device: device, width: width, height: height, cycles: cycles, budgetBytes: budgetBytes,
+              peakLogicalMeshBytes: peakLogicalMeshBytes, updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
               loadSettlementWall: .init(loadSettlements), phases: phases, resetRestoresPixels: true)
     }
 

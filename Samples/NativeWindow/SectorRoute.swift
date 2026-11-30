@@ -186,6 +186,8 @@ final class SectorRoute {
         return nil
     }
 
+    private var meshBudgetBytes: Int { 4 * sectorBytes }
+
     func scene() throws -> NativeStreetScene {
         if let asyncLoads, asyncLoads.ready[sector] == nil { throw RenderError.resources }
         let initial = try snapshot(distance: distance, complete: complete)
@@ -196,8 +198,7 @@ final class SectorRoute {
         if installedMeshes == nil {
             scene = NativeStreetScene(meshTable: table, snapshot: initial, update: update)
         } else {
-            let budget = 4 * sectorBytes
-            let streaming = NativeStreetScene.MeshStreaming(budgetBytes: budget) { [self] installed, snapshot in
+            let streaming = NativeStreetScene.MeshStreaming(budgetBytes: meshBudgetBytes) { [self] installed, snapshot in
                 nextMeshChange(installed: installed, snapshot: snapshot)
             }
             scene = NativeStreetScene(meshTable: table, snapshot: initial, meshStreaming: streaming, update: update)
@@ -274,11 +275,15 @@ final class SectorRoute {
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
         let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
+        let left = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
 
         func advance(_ input: NativeStreetSceneInput) {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
             _ = stream.advance(session, input: input)
-            measurements?.recordUpdate(StreamedSectorMeasurements.milliseconds(since: start), change: stream.lastChange)
+            if measure {
+                let elapsed = StreamedSectorMeasurements.milliseconds(since: start)
+                measurements?.recordUpdate(elapsed, change: stream.lastChange, logicalMeshBytes: stream.logicalMeshBytesInUse())
+            }
         }
 
         func settle(around sector: Int) async throws {
@@ -312,28 +317,46 @@ final class SectorRoute {
         guard stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)] else {
             throw RenderError.badCommand("The streamed route did not install its first neighbor")
         }
-        for _ in 0..<80 { advance(right) }
-        try await settle(around: 1)
-        for _ in 0..<90 { advance(right) }
-        try await settle(around: 2)
-        advance(.init(elapsedSeconds: 0, action: true))
-        let goal = route.checkpoint
-        guard goal.sector == 2, goal.complete,
-              stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
-            throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
-        }
-        let atGoal = try capture("goal")
-        advance(.init(elapsedSeconds: 0, reset: true))
-        try await settle(around: 0)
-        guard route.checkpoint.sector == 0, !route.complete,
-              stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
-              try capture("reset") == before, atGoal != before, Set(before).count > 12 else {
-            throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
+        let cycles = measure ? 8 : 1
+        var goal = route.checkpoint
+        for _ in 0..<cycles {
+            for _ in 0..<80 { advance(right) }
+            try await settle(around: 1)
+            guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
+                throw RenderError.badCommand("The streamed route did not reach its three-mesh window")
+            }
+            _ = try capture("middle")
+            for _ in 0..<90 { advance(right) }
+            try await settle(around: 2)
+            advance(.init(elapsedSeconds: 0, action: true))
+            goal = route.checkpoint
+            guard goal.sector == 2, goal.complete,
+                  stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
+                throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
+            }
+            let atGoal = try capture("goal")
+            for _ in 0..<90 { advance(left) }
+            try await settle(around: 1)
+            guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
+                throw RenderError.badCommand("The streamed route did not repopulate the window on return")
+            }
+            _ = try capture("return")
+            advance(.init(elapsedSeconds: 0, reset: true))
+            try await settle(around: 0)
+            guard route.checkpoint.sector == 0, !route.complete,
+                  stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
+                  try capture("reset") == before, atGoal != before, Set(before).count > 12 else {
+                throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
+            }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         if let measurements {
-            return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height))
+            guard measurements.peakLogicalMeshBytes <= route.meshBudgetBytes else {
+                throw RenderError.badCommand("The streamed route exceeded its logical mesh budget")
+            }
+            return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height,
+                                                          cycles: cycles, budgetBytes: route.meshBudgetBytes))
         }
         return try encoder.encode([goal, route.checkpoint])
     }

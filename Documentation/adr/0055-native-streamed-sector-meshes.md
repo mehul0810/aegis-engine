@@ -33,3 +33,31 @@ old and new pixels. A background smoke on M1 Max presented three drawables.
 The sample uses declared logical charges. Visible traversal, representative
 upload latency, physical memory, production file streaming and multiple
 active frames need additional evidence.
+
+## Repeated residency report
+
+`aegis-demo --streamed-sector-route-report` emits schema 2 JSON. It runs
+eight cycles on one renderer, crosses 0 → 1 → 2 → 1, and resets to sector 0
+each time. Every cycle visits the three-mesh window in both directions,
+evicts the starting mesh before capturing the goal, and checks that reset
+restores the starting mesh set and exact pixels. The scripted check runs
+one cycle and retains its goal and reset checkpoint format.
+
+A release run on the M1 Max measured 17 uploads and 16 evictions. Peak
+logical mesh residency was 840 bytes against the 2,048-byte budget and
+returned to 560 bytes at every reset. The 128 × 128 offscreen captures all
+reported 966,656 device-allocated bytes after startup. Process footprint
+was 14,222,032 bytes at the first start and ranged from 14,320,336 to
+14,566,096 bytes across resets. CPU update p95 was 0.0019 ms without a
+mutation, 0.0633 ms with upload, and 0.0179 ms with eviction. Load
+settlement wall time p95 was 0.4241 ms over 33 samples, including scheduled
+drain steps that can do no work.
+
+Update categories exclude telemetry and readback. The allocation and
+footprint snapshots are taken after completed commands and cannot show
+the intervening physical high-water mark. A separate offscreen control
+still holds a GPU command during eviction to test the retirement charge.
+These small bundled packs and serial captures establish repeatability for
+the fixture. Representative asset sizes, overlapping native frames,
+visible hitches, thermal behavior, and sustained display cadence remain
+unmeasured by this report.
