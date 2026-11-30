@@ -191,3 +191,9 @@ behind a shared event, drops its renderer, and submits a second draw with
 the same handle and a different material. Both readbacks keep their own
 material. Replacing individual live table entries and streaming their
 uploads remain separate work.
+
+Run `aegis-benchmark --offscreen-overlap-check` to exercise the bounded
+replacement session. It admits a second table under an aggregate logical
+budget and retires the first charge when its retaining Metal command finishes.
+See [the resource lifetime decision](../adr/0052-offscreen-mesh-replacement.md)
+for ownership and measurement scope.

@@ -80,10 +80,12 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Individual asset inputs and selected render allocations have bounds and validation. The native driver tracks three frame slots across reservation, commit, completion and shutdown.",
+      "summary": "Individual asset inputs and selected render allocations have bounds and validation. The native driver tracks three frame slots across reservation, commit, completion and shutdown. An offscreen reference charges both mesh generations until the retired Metal command completes.",
       "limitations": "No general CPU/GPU allocation accounting, residency manager, memory-pressure response, or measured production memory budget exists.",
       "evidence": [
         "Sources/Render/RenderCapacity.swift",
+        "Sources/Render/StreetMeshReplacementSession.swift",
+        "Documentation/adr/0052-offscreen-mesh-replacement.md",
         "Sources/Platform/NativeFrameSubmissions.swift",
         "Tests/Rendering/NativeFrameSubmissionsTests.swift",
         "Sources/Assets/StaticMeshPack.swift",

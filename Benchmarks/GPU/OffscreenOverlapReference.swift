@@ -83,5 +83,55 @@ func runOffscreenOverlapReference() throws {
         pool.release(second)
         print("Offscreen overlap \(hdr ? "HDR + resolve" : "SDR"): two distinct captures, exact reuse parity, "
               + "\(pool.estimatedBytes) logical bytes at \(size)×\(size) for two slots.")
+        if !hdr { try checkMeshReplacement(layout: layout, plan: allocation, device: renderer.device) }
     }
+}
+
+private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan,
+                                  device: any MTLDevice) throws {
+    let vertices = [
+        SceneMesh.Vertex(position: [-1, 0.5, 0], normal: [0, 0, 1]),
+        SceneMesh.Vertex(position: [1, 0.5, 0], normal: [0, 0, 1]),
+        SceneMesh.Vertex(position: [0, 2.5, 0], normal: [0, 0, 1]),
+    ]
+    let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+    func table(color: SIMD3<Float>) throws -> SceneMeshResourceTable {
+        guard let mesh = SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: color),
+              let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]) else {
+            throw RenderError.resources
+        }
+        return table
+    }
+
+    let first = try table(color: [1, 0, 0])
+    let next = try table(color: [0, 0, 1])
+    let budget = first.estimatedLogicalBytes + next.estimatedLogicalBytes
+    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: first, budgetBytes: budget)
+    let firstTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+    let nextTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+    guard let placement = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: handle),
+          let snapshot = BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8], boxes: [],
+                                         meshPlacements: [placement]),
+          let gate = device.makeSharedEvent(), let initial = session.makeCommandBuffer() else {
+        throw RenderError.resources
+    }
+    defer { gate.signaledValue = 1 }
+    initial.encodeWaitForEvent(gate, value: 1)
+    try session.submit(snapshot, to: firstTargets, command: initial)
+    try session.replace(with: next)
+    guard let replacement = session.makeCommandBuffer(), session.logicalBytesInUse() == budget else {
+        throw RenderError.badCommand("Mesh replacement: old and new tables must both be charged while the first draw waits")
+    }
+    try session.submit(snapshot, to: nextTargets, command: replacement)
+    gate.signaledValue = 1
+    initial.waitUntilCompleted()
+    replacement.waitUntilCompleted()
+    let oldPixels = Data(bytes: firstTargets.readback.contents(), count: plan.readbackBytes)
+    let newPixels = Data(bytes: nextTargets.readback.contents(), count: plan.readbackBytes)
+    guard initial.status == .completed, replacement.status == .completed,
+          oldPixels != newPixels, session.logicalBytesInUse() == next.estimatedLogicalBytes else {
+        throw RenderError.badCommand("Mesh replacement: expected distinct captures and only the new charge after completion")
+    }
+    print("Mesh replacement: \(budget) logical bytes while both tables were live, "
+          + "\(next.estimatedLogicalBytes) after completion at \(plan.width)×\(plan.height).")
 }
