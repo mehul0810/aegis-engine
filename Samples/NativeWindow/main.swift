@@ -94,6 +94,7 @@ do {
     var smoke = false
     var hdrResolve = false
     var neutralExposure: ToneMapPass.Exposure?
+    var automaticExposure = false
     var continuity = false
     var materialLab = false
     var mappedMaterialLab = false
@@ -113,12 +114,14 @@ do {
         switch argument {
         case "--window-smoke" where !smoke:
             smoke = true
-        case "--hdr-resolve" where !hdrResolve && neutralExposure == nil:
+        case "--hdr-resolve" where !hdrResolve && neutralExposure == nil && !automaticExposure:
             hdrResolve = true
-        case "--pbr-neutral" where !hdrResolve && neutralExposure == nil:
+        case "--pbr-neutral" where !hdrResolve && neutralExposure == nil && !automaticExposure:
             guard let token = arguments.popFirst(), let stops = Float(token),
                   let value = ToneMapPass.Exposure(stops: stops) else { throw DemoArgumentsError.usage }
             neutralExposure = value
+        case "--auto-exposure" where !hdrResolve && neutralExposure == nil && !automaticExposure:
+            automaticExposure = true
         case "--mesh-gallery" where gallery == nil:
             guard let left = arguments.popFirst(), let right = arguments.popFirst(),
                   [left, right].allSatisfy({ !$0.isEmpty && !$0.hasPrefix("--") && $0.utf8.count <= 4096 }) else {
@@ -257,7 +260,10 @@ do {
         report = nil
     }
     let colorPath: NativeStreetColorPath
-    if let neutralExposure {
+    if automaticExposure {
+        guard let settings = ExposureAdaptation() else { throw RenderError.resources }
+        colorPath = .meteredPBRNeutral(settings)
+    } else if let neutralExposure {
         colorPath = .pbrNeutral(exposure: neutralExposure)
     } else {
         colorPath = hdrResolve ? .linearHDRToSDR : .directSDR
@@ -278,7 +284,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

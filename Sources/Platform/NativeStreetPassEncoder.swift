@@ -7,6 +7,7 @@ public enum NativeStreetColorPath: Equatable, Sendable {
     case directSDR
     case linearHDRToSDR
     case pbrNeutral(exposure: ToneMapPass.Exposure)
+    case meteredPBRNeutral(ExposureAdaptation)
 
     var sceneFormat: MTLPixelFormat {
         resolveStyle == nil ? ToneMapPass.outputFormat : ToneMapPass.sceneFormat
@@ -17,6 +18,8 @@ public enum NativeStreetColorPath: Equatable, Sendable {
         case .directSDR: nil
         case .linearHDRToSDR: .reference
         case let .pbrNeutral(exposure): .pbrNeutral(exposure: exposure)
+        case let .meteredPBRNeutral(settings):
+            ToneMapPass.Exposure(stops: settings.stops).map { .pbrNeutral(exposure: $0) }
         }
     }
 }
@@ -30,16 +33,27 @@ final class NativeStreetPassEncoder {
     static let maximumBytesPerSlot = 64 * 1024 * 1024
     private let schedule: [StreetFramePass]
     private let resolve: ToneMapPass?
+    private let adaptiveExposure: NativeAdaptiveExposure?
     private let device: any MTLDevice
     private var radiance: [(any MTLTexture)?]
 
-    init(path: NativeStreetColorPath, device: any MTLDevice) throws {
+    init(path: NativeStreetColorPath, device: any MTLDevice, queue: (any MTLCommandQueue)? = nil) throws {
         self.device = device
         let hdr = path.resolveStyle != nil
         schedule = try StreetFramePass.plan(hdr: hdr, readback: false).orderedPasses
         resolve = try path.resolveStyle.map { try ToneMapPass(device: device, style: $0) }
         radiance = hdr ? Array(repeating: nil, count: NativeFrameSubmissions.capacity) : []
+        if case let .meteredPBRNeutral(settings) = path {
+            guard let queue, queue.device === device, resolve != nil else { throw RenderError.resources }
+            adaptiveExposure = try NativeAdaptiveExposure(queue: queue, adaptation: settings)
+        } else {
+            adaptiveExposure = nil
+        }
     }
+
+    func resetExposure() { adaptiveExposure?.reset() }
+
+    func abandonExposureReading(_ command: any MTLCommandBuffer) { adaptiveExposure?.abandon(command) }
 
     static func supportsRadiance(width: Int, height: Int) -> Bool {
         guard width > 0, height > 0 else { return false }
@@ -96,10 +110,11 @@ final class NativeStreetPassEncoder {
                     acquiredSkin = true
                 }
             case .toneMap:
-                guard let resolve, let source, resolve.encode(source: source, output: frame.output, command: command)
-                else {
-                    return acquiredSkin ? .workOnly : .rejected
-                }
+                guard let resolve, let source else { return acquiredSkin ? .workOnly : .rejected }
+                let exposure = adaptiveExposure?.exposure(width: source.width, height: source.height, elapsed: elapsed)
+                guard resolve.encode(source: source, output: frame.output, command: command, exposureOverride: exposure)
+                else { return acquiredSkin ? .workOnly : .rejected }
+                adaptiveExposure?.sample(source: source, command: command)
             case .readback:
                 return acquiredSkin ? .workOnly : .rejected
             }

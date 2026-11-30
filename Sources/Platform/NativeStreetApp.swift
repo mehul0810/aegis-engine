@@ -80,7 +80,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
     init(renderer: StreetRenderer, layout: StreetLayout, title: String, presentation: NativeStreetPresentation?,
          colorPath: NativeStreetColorPath, explicitScene: NativeStreetScene?) throws {
         self.renderer = renderer
-        passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device)
+        passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device, queue: renderer.queue)
         self.title = title
         self.presentation = presentation
         explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
@@ -101,6 +101,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         let dt = now - lastFrame
         lastFrame = now
         let (input, restart) = view.takeInput()
+        if restart { passEncoder.resetExposure() }
         if let explicitSession {
             let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
                                                 vertical: input.throttle, action: input.interact, reset: restart)
@@ -125,6 +126,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         if let lastDriving, lastDriving != scene.driving {
             renderer.resetCamera()
             submissionClock.reset()
+            passEncoder.resetExposure()
         }
         lastDriving = scene.driving
         let stage = presentation?.update(scene) ?? (scene.goalReached ? "Route complete • R to replay" :
@@ -162,6 +164,8 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         guard let command = renderer.queue.makeCommandBuffer() else {
             probe?.record(.noCommand); return
         }
+        var committed = false
+        defer { if !committed { passEncoder.abandonExposureReading(command) } }
         let outcome = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
                                          command: command, elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
@@ -178,7 +182,10 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
         guard submissions.submit(ticket) else {
             // A skinned command already owns deformation buffers. Retire them without presenting
             // even if an application callback closed this driver.
-            if input.usesSkin { command.commit() }
+            if input.usesSkin {
+                command.commit()
+                committed = true
+            }
             return
         }
         do {
@@ -206,6 +213,7 @@ private final class Driver: NSObject, @preconcurrency MTKViewDelegate {
             command.present(drawable)
         }
         command.commit()
+        committed = true
         if outcome == .scene {
             probe?.record(.submitted)
             submissionClock.commit(at: CACurrentMediaTime())

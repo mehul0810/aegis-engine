@@ -25,6 +25,15 @@ and physical Metal tests check the adaptation slope, invalid input,
 Rec.709 coefficients, coverage and reset. Manual exposure and the native
 and legacy defaults retain their existing behavior.
 
-The median is a uniform-grid reference. Representative and moving scenes,
-spatial weighting, native multi-frame resource ownership, manual override
-policy and sustained presentation require separate validation.
+## Opt-in native path
+
+`aegis-demo --auto-exposure` uses PBR Neutral and reads the last completed
+meter result. It skips new sampling while a reading is in flight, leaving
+the normal render queue and frame slots independent. A discarded command
+releases its meter reservation. Resizing, restarting and toggling the
+street driving camera reset the exposure and ignore old readings. Manual
+exposure and the legacy HDR resolve remain independent options.
+
+The median is a uniform-grid reference. Representative moving scenes,
+spatial weighting, automatic and manual transitions during play, and
+sustained presentation require separate validation.

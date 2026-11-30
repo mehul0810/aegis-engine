@@ -36,13 +36,16 @@ final class NativeStreetPassEncoderTests: XCTestCase {
             let size = 256
             let planBudget = 2 * 1024 * 1024
             let exposure = try XCTUnwrap(ToneMapPass.Exposure(stops: 1))
-            let paths: [NativeStreetColorPath] = [.directSDR, .linearHDRToSDR, .pbrNeutral(exposure: exposure)]
+            let settings = try XCTUnwrap(ExposureAdaptation(initialStops: -0.5))
+            let paths: [NativeStreetColorPath] = [
+                .directSDR, .linearHDRToSDR, .pbrNeutral(exposure: exposure), .meteredPBRNeutral(settings),
+            ]
             for path in paths {
                 let resolve = try path.resolveStyle.map { try ToneMapPass(device: device, style: $0) }
                 let host = Application(layout: layout, title: "Native pass parity fixture", presentation: nil,
                                        decoration: nil, pointLight: nil, colorPath: path)
                 let renderer = try host.makeRenderer(device: device)
-                let encoder = try NativeStreetPassEncoder(path: path, device: device)
+                let encoder = try NativeStreetPassEncoder(path: path, device: device, queue: renderer.queue)
                 let expected = try readStreetPixels(renderer, device: device, scene: scene,
                                                     toneMap: resolve)
                 renderer.resetCamera()

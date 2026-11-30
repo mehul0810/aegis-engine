@@ -55,6 +55,13 @@ package final class HDRLuminanceMeter {
         return true
     }
 
+    /// Releases an encoded reading when its owner will discard the uncommitted command.
+    package func abandonUnsubmitted(_ command: any MTLCommandBuffer) -> Bool {
+        guard pending?.command === command, command.status == .notEnqueued else { return false }
+        pending = nil
+        return true
+    }
+
     /// Reads only completed GPU writes and consumes the pending result.
     package func takeReading() -> Reading? {
         guard let pending else { return nil }
