@@ -110,6 +110,7 @@ public final class StreetRenderer {
     }
     private let decoration: Decoration?
     private let supportsMeshMotionCoverage: Bool
+    private let sceneColorFormat: MTLPixelFormat
     private let staticSceneVersion = RegisteredMeshVersion()
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
@@ -196,6 +197,7 @@ public final class StreetRenderer {
         }
         motionDiagnosticsEnabled = enableMotionDiagnostics
         supportsMeshMotionCoverage = StreetGeometryBudget.supports(layout)
+        sceneColorFormat = color
         guard let session = StreetCameraSession(layout: layout, occluders: cameraOccluders, options: cameraContinuity)
         else { throw RenderError.badCommand("Invalid camera continuity configuration") }
         cameraSession = session
@@ -556,7 +558,7 @@ public final class StreetRenderer {
     public func encode(snapshot: BoxSceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                        command: any MTLCommandBuffer) -> Bool {
         encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
-                   motionDiagnostic: nil, referenceRasterShift: nil)
+                   motionDiagnostic: nil, referenceRasterTransform: nil)
     }
 
     /// Encodes an explicit scene and captures the uploaded versions of its identified rigid mesh placements.
@@ -566,6 +568,10 @@ public final class StreetRenderer {
                                     command: any MTLCommandBuffer) -> BoxSceneSnapshot.RegisteredMeshFrame? {
         guard command.commandQueue === queue, command.status == .notEnqueued,
               encode(snapshot: snapshot, aspect: aspect, pass: pass, command: command) else { return nil }
+        return trackedMeshPoses(snapshot)
+    }
+
+    private func trackedMeshPoses(_ snapshot: BoxSceneSnapshot) -> BoxSceneSnapshot.RegisteredMeshFrame {
         let entries = (snapshot.meshPlacements ?? []).compactMap { placement -> BoxSceneSnapshot.RegisteredMeshFrame.Entry? in
             guard let id = placement.actorID, let handle = placement.resource, handle != skinnedMesh?.handle,
                   let version = meshResources[handle]?.version else { return nil }
@@ -574,18 +580,32 @@ public final class StreetRenderer {
         return BoxSceneSnapshot.RegisteredMeshFrame(entries: entries)
     }
 
+    /// Package-only color control for a shifted reference at the same mip derivatives.
+    package func encodeBoxRasterReference(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
+                                          command: any MTLCommandBuffer, rasterShiftPixels: SIMD2<Float>) -> Bool {
+        guard let color = pass.colorAttachments[0].texture, color.pixelFormat == sceneColorFormat,
+              let transform = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: color.width, height: color.height)
+        else { return false }
+        return encodeImpl(input: .boxes(snapshot), aspect: Float(color.width) / Float(color.height), pass: pass,
+                          command: command, elapsed: nil, motionDiagnostic: nil,
+                          referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform)
+    }
+
     /// A serial offscreen probe. Reuse only the immediately previous frame from
     /// a completed command, and pass nil on cuts, skips, errors or changed targets.
     /// Current pixels with multiple matching depth fragments emit zero.
     /// Alpha encodes a narrowly sampled previous visibility check.
     package func encodeRegisteredMeshMotion(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
                                             command: any MTLCommandBuffer, diagnostic: RegisteredMeshMotionDiagnostic,
-                                            previous: RegisteredMeshMotionDiagnostic.Frame?) -> RegisteredMeshMotionDiagnostic.Frame? {
+                                            previous: RegisteredMeshMotionDiagnostic.Frame?,
+                                            rasterShiftPixels: SIMD2<Float> = .zero) -> RegisteredMeshMotionDiagnostic.Frame? {
         let output = diagnostic.texture
         guard supportsMeshMotionCoverage,
               let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
               output.device === device, color.device === device, depth.device === device, command.retainedReferences,
-              color.pixelFormat == ToneMapPass.outputFormat, depth.pixelFormat == Self.depthFormat,
+              color.pixelFormat == sceneColorFormat,
+              color.pixelFormat == ToneMapPass.outputFormat || color.pixelFormat == ToneMapPass.sceneFormat,
+              depth.pixelFormat == Self.depthFormat,
               color.textureType == .type2D, depth.textureType == .type2D,
               color.sampleCount == 1, depth.sampleCount == 1, depth.storageMode != .memoryless,
               color.width == output.width, color.height == output.height,
@@ -596,13 +616,16 @@ public final class StreetRenderer {
               pass.renderTargetArrayLength <= 1, pass.rasterizationRateMap == nil,
               (pass.renderTargetWidth == 0 || pass.renderTargetWidth == output.width),
               (pass.renderTargetHeight == 0 || pass.renderTargetHeight == output.height),
+              let raster = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: output.width, height: output.height),
+              command.commandQueue === queue, command.status == .notEnqueued,
               let history = diagnostic.prepare(previous: previous) else { return nil }
         let aspect = Float(output.width) / Float(output.height)
-        guard let poses = encodeTrackedMeshes(snapshot: snapshot, aspect: aspect, pass: pass, command: command) else {
-            return nil
-        }
-
-        let viewProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
+        let shift = rasterShiftPixels == .zero ? nil : raster
+        guard encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
+                         motionDiagnostic: nil, referenceRasterTransform: shift) else { return nil }
+        let poses = trackedMeshPoses(snapshot)
+        let baseProjection = Self.projection(aspect) * Self.lookAt(snapshot.eye, snapshot.target)
+        let viewProjection = shift.map { $0 * baseProjection } ?? baseProjection
         let prior = history.previous
         let projectsStatic = diagnostic.staticPipeline != nil && prior?.staticVersion === staticSceneVersion
         let drawsStatic = diagnostic.validatesStaticHistory || projectsStatic
@@ -751,7 +774,7 @@ public final class StreetRenderer {
               }) else { throw RenderError.badCommand("Invalid explicit skin submission") }
         let output = try skinnedMesh.pass.encode(pose: pose, slot: slot, command: command)
         let encoded = encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
-                                 motionDiagnostic: nil, referenceRasterShift: nil, skinOutput: output)
+                                 motionDiagnostic: nil, referenceRasterTransform: nil, skinOutput: output)
         return encoded ? .sceneEncoded : .deformationOnly
     }
 
@@ -765,7 +788,7 @@ public final class StreetRenderer {
                        command: any MTLCommandBuffer, elapsed: Float? = nil,
                        motionDiagnostic: StreetMotionDiagnostic? = nil) -> Bool {
         encodeImpl(input: .street(scene), aspect: aspect, pass: pass, command: command, elapsed: elapsed,
-                   motionDiagnostic: motionDiagnostic, referenceRasterShift: nil)
+                   motionDiagnostic: motionDiagnostic, referenceRasterTransform: nil)
     }
 
     // Package-only, serial offscreen research seam. Positive shifts move
@@ -775,16 +798,17 @@ public final class StreetRenderer {
     package func encodeJitterReference(scene: SceneSnapshot, aspect: Float, pass: MTLRenderPassDescriptor,
                                        command: any MTLCommandBuffer, motionDiagnostic: StreetMotionDiagnostic,
                                        rasterShiftPixels: SIMD2<Float>) -> Bool {
-        guard StreetReferenceRasterShift.matrix(rasterShiftPixels,width:motionDiagnostic.width,height:motionDiagnostic.height) != nil else {
+        guard let transform = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: motionDiagnostic.width,
+                                                                 height: motionDiagnostic.height) else {
             motionDiagnostic.invalidate(.invalidInput); return false
         }
         return encodeImpl(input: .street(scene), aspect: aspect, pass: pass, command: command, elapsed: nil,
-                          motionDiagnostic: motionDiagnostic, referenceRasterShift: rasterShiftPixels)
+                          motionDiagnostic: motionDiagnostic, referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform)
     }
 
     private func encodeImpl(input: FrameInput, aspect: Float, pass: MTLRenderPassDescriptor,
                             command: any MTLCommandBuffer, elapsed: Float?,
-                            motionDiagnostic: StreetMotionDiagnostic?, referenceRasterShift: SIMD2<Float>?,
+                            motionDiagnostic: StreetMotionDiagnostic?, referenceRasterTransform: simd_float4x4?,
                             skinOutput: SkinDeformationPass.Output? = nil) -> Bool {
         cameraDiagnostic = nil
         guard aspect.isFinite && aspect > 0 else {
@@ -889,12 +913,7 @@ public final class StreetRenderer {
             }
         }
         var viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
-        if let shift = referenceRasterShift, shift != .zero, let diagnostic = motionDiagnostic {
-            guard let rasterShift=StreetReferenceRasterShift.matrix(shift,width:diagnostic.width,height:diagnostic.height) else {
-                diagnostic.invalidate(.invalidInput); return false
-            }
-            viewProjection = rasterShift * viewProjection
-        }
+        if let referenceRasterTransform { viewProjection = referenceRasterTransform * viewProjection }
         var motionFrame: StreetMotionFrame?
         if let diagnostic = motionDiagnostic {
             guard let frame = diagnostic.prepare(matrix: viewProjection, cameraEpoch: cameraEpoch, driving: input.driving) else {
