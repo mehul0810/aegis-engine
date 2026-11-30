@@ -28,7 +28,8 @@ private final class MixedTemporalHarness {
     private let height: Int
 
     init(device: any MTLDevice, layout: StreetLayout, material: StreetFrontageMaterial,
-         table: SceneMeshResourceTable, width: Int = mixedSide, height: Int = mixedSide, capture: Bool = true) throws {
+         table: SceneMeshResourceTable, width: Int = mixedSide, height: Int = mixedSide, capture: Bool = true,
+         historyPolicy: MixedTemporalResolve.HistoryPolicy = .rotate) throws {
         guard [mixedSide, 1280, 3840].contains(width), (1...2160).contains(height),
               let plan = OffscreenFramePlan(width: width, height: height, maximumBufferBytes: device.maxBufferLength,
                                              budgetBytes: 192 * 1024 * 1024, hdr: true) else { throw RenderError.resources }
@@ -52,7 +53,7 @@ private final class MixedTemporalHarness {
                                                     includeStaticProjections: true, validateStaticHistory: true,
                                                     staticHistorySampling: .conservativeSubpixel)
         targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
-        resolver = try MixedTemporalResolve(device: device, width: width, height: height)
+        resolver = try MixedTemporalResolve(device: device, width: width, height: height, policy: historyPolicy)
     }
 
     func draw(_ scene: BoxSceneSnapshot, shift: SIMD2<Float>, previous: RegisteredMeshMotionDiagnostic.Frame?,
@@ -60,7 +61,10 @@ private final class MixedTemporalHarness {
         let start = ProcessInfo.processInfo.systemUptime
         let pass = targets.makeScenePass()
         pass.depthAttachment.storeAction = .store
-        guard let command = renderer.queue.makeCommandBuffer(), let color = targets.radiance else { throw RenderError.resources }
+        guard let command = renderer.queue.makeCommandBuffer(), let primary = targets.radiance else { throw RenderError.resources }
+        // Color-only references can use the next target without changing the history role.
+        let color = resolver.currentRaw(primary: primary)
+        pass.colorAttachments[0].texture = color
         let frame: RegisteredMeshMotionDiagnostic.Frame?
         if diagnostic {
             guard let encoded = renderer.encodeRegisteredMeshMotion(snapshot: scene, pass: pass, command: command,
@@ -75,7 +79,7 @@ private final class MixedTemporalHarness {
             frame = nil
         }
         if diagnostic && resolve {
-            try resolver.encode(current: color, motion: probe.texture, shift: shift, useHistory: previous != nil,
+            try resolver.encode(primary: primary, motion: probe.texture, shift: shift, useHistory: previous != nil,
                                 command: command)
         }
         if let readbacks {
@@ -98,6 +102,7 @@ private final class MixedTemporalHarness {
         command.commit()
         command.waitUntilCompleted()
         guard command.status == .completed else { throw RenderError.badCommand("Mixed temporal GPU command failed") }
+        if diagnostic { resolver.completed(producedHistory: resolve) }
         let gpuMilliseconds = (command.gpuEndTime - command.gpuStartTime) * 1000
         let count = width * height
         func array<T>(_ buffer: (any MTLBuffer)?, _ type: T.Type) -> [T] {
@@ -196,6 +201,8 @@ private func mixedSnapshot(handle: SceneMeshResourceTable.Handle, index: Int, ob
 private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws -> Bool {
     let (layout, material, table, handle) = try mixedFixture(oblique: oblique)
     let harness = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table)
+    let copied = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table, historyPolicy: .copy)
+    var copiedPrevious: RegisteredMeshMotionDiagnostic.Frame?
     let count = mixedSide * mixedSide
     var previous: MixedCapture?
     var previousErrors: (raw: [SIMD3<Float>], resolved: [SIMD3<Float>], mask: [Bool])?
@@ -204,6 +211,12 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
         let scene = try mixedSnapshot(handle: handle, index: index, oblique: oblique)
         let shift = mixedShifts[index % mixedShifts.count]
         let capture = try harness.draw(scene, shift: shift, previous: previous?.frame, diagnostic: true)
+        let copiedFrame = try copied.draw(scene, shift: shift, previous: copiedPrevious, diagnostic: true)
+        copiedPrevious = copiedFrame.frame
+        guard copiedFrame.color == capture.color, copiedFrame.vectors == capture.vectors,
+              copiedFrame.resolved == capture.resolved, copiedFrame.contribution == capture.contribution else {
+            throw RenderError.badCommand("Rotating raw targets changed the temporal reference")
+        }
         let control = try harness.draw(scene, shift: shift, previous: nil, diagnostic: false)
         guard capture.color == control.color else { throw RenderError.badCommand("Mixed diagnostic changed the shifted color input") }
         let oracle = try harness.reference(scene, grid: 12)
@@ -264,9 +277,17 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
         previousErrors = (rawErrors, resolvedErrors, mask)
         if index == 5 {
             let cut = try harness.draw(scene, shift: shift, previous: nil, diagnostic: true)
-            guard cut.vectors.allSatisfy({ $0 == .zero }), cut.color == capture.color,
+            let copiedCut = try copied.draw(scene, shift: shift, previous: nil, diagnostic: true)
+            guard copiedCut.resolved == cut.resolved, copiedCut.contribution == cut.contribution,
+                  cut.vectors.allSatisfy({ $0 == .zero }), cut.color == capture.color,
                   cut.resolved == cut.color, cut.contribution.allSatisfy({ $0 == 0 }) else {
                 throw RenderError.badCommand("Mixed cut changed current-only output")
+            }
+            let skipped = try harness.draw(scene, shift: shift, previous: cut.frame, diagnostic: true, resolve: false)
+            let afterSkip = try harness.draw(scene, shift: shift, previous: skipped.frame, diagnostic: true)
+            guard afterSkip.vectors.contains(where: { $0.w == 1 }), afterSkip.resolved == afterSkip.color,
+                  afterSkip.contribution.allSatisfy({ $0 == 0 }) else {
+                throw RenderError.badCommand("Mixed resolve reused a raw image after a skipped resolve")
             }
         }
     }
@@ -281,7 +302,7 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
     let name = oblique ? "Oblique asymmetric holdout" : "Front checker"
     print(String(format: "%@ RMS %.6f → %.6f; screen-space residual change %.6f → %.6f; grid convergence %.6f.",
                  name, baseline, candidate, baselineChange, candidateChange, convergence))
-    print("GPU matched CPU RGBA16Float rounding and contribution at every pixel. Changed contribution \(quality.used) of \(quality.eligible) eligible; revealed \(quality.revealed), altered \(quality.alteredReveal).")
+    print("Copy, rotation, and CPU matched RGBA16Float rounding and contribution at every pixel. Changed contribution \(quality.used) of \(quality.eligible) eligible; revealed \(quality.revealed), altered \(quality.alteredReveal).")
     return convergence < baseline * 0.2 && candidate < baseline && candidateChange < baselineChange && quality.alteredReveal == 0
 }
 
@@ -293,7 +314,7 @@ func runMixedTemporalReference() throws {
     print(front && holdout ? "Mixed temporal quality gates passed on both fixtures." : "Mixed temporal candidate rejected by one or more quality gates.")
 }
 
-func runMixedTemporalGPUReport() throws {
+func runMixedTemporalGPUReport(compareRotation: Bool = false) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     let (layout, material, table, handle) = try mixedFixture(oblique: false)
     let warmups = 12, frames = 120
@@ -305,9 +326,10 @@ func runMixedTemporalGPUReport() throws {
         guard logicalBytes <= 1200 * 1024 * 1024, recommended == 0 || UInt64(logicalBytes) <= recommended / 4 else {
             throw RenderError.badCommand("Matched mixed resolve targets exceed the offscreen benchmark budget")
         }
-        let harnesses = try (0..<2).map { _ in
+        let harnesses = try (0..<2).map { index in
             try MixedTemporalHarness(device: device, layout: layout, material: material, table: table,
-                                     width: width, height: height, capture: false)
+                                     width: width, height: height, capture: false,
+                                     historyPolicy: compareRotation && index == 1 ? .rotate : .copy)
         }
         var gpu = [[Double]](repeating: [], count: 2)
         var cpu = [[Double]](repeating: [], count: 2)
@@ -317,7 +339,7 @@ func runMixedTemporalGPUReport() throws {
             let shift = mixedShifts[index % mixedShifts.count]
             for variant in index.isMultiple(of: 2) ? [0, 1] : [1, 0] {
                 let result = try harnesses[variant].draw(scene, shift: shift, previous: previous[variant],
-                                                         diagnostic: true, resolve: variant == 1)
+                                                         diagnostic: true, resolve: compareRotation || variant == 1)
                 guard result.gpuMilliseconds > 0 else { throw RenderError.badCommand("Mixed GPU timestamps unavailable") }
                 previous[variant] = result.frame
                 if index >= warmups {
@@ -327,7 +349,8 @@ func runMixedTemporalGPUReport() throws {
             }
         }
         print("\(device.name), \(width) × \(height) HDR offscreen. \(warmups) warmup pairs and \(frames) measured alternating pairs.")
-        print("Motion diagnostics only → GPU resolve plus raw history copy. Extra resolve targets \(width * height * MixedTemporalResolve.bytesPerPixel) logical bytes.")
+        let label = compareRotation ? "Raw history copy → rotating raw targets" : "Motion diagnostics only → GPU resolve plus raw history copy"
+        print("\(label). Resolve targets \(width * height * MixedTemporalResolve.bytesPerPixel) logical bytes.")
         for (label, samples) in [("Full GPU command", gpu), ("CPU command and encode", cpu)] {
             guard let before = FrameStatistics(milliseconds: samples[0]),
                   let after = FrameStatistics(milliseconds: samples[1]) else { throw RenderError.resources }

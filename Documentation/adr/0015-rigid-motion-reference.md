@@ -107,3 +107,12 @@ The mixed benchmark now dispatches a Metal compute resolve and checks every HDR 
 Run `aegis-benchmark --mixed-temporal-gpu-report` for matched sequences at 720p and 4K. Both variants render the same HDR scene and encode the same mixed visibility diagnostics. The candidate adds the GPU resolve and raw history copy. The timings exclude CPU readback and compare full command execution. Display throughput requires a separate measurement. Resolve targets are 18 logical bytes per pixel, including previous raw color, output color, and contribution flags. They add 16,588,800 bytes at 720p and 149,299,200 bytes at 4K before driver overhead. This implementation is confined to the benchmark.
 
 On the M1 Max, GPU and CPU matched all 196,608 resolved HDR pixels and contribution flags across the two six-frame trials, with zero changes at the 3,450 measured reveals. At 720p, matched GPU command medians were 0.2258 → 0.3529 ms and 0.2176 → 0.3355 ms. At 4K they were 1.3116 → 1.9142 ms and 1.3175 → 1.9249 ms. Each run alternated 120 pairs after 12 warmup pairs. Relative to motion-only, resolve plus copy cost approximately 0.12 ms at 720p and 0.60 ms at 4K in this fixture.
+
+
+## Rotating raw HDR targets
+
+The benchmark can now swap current and previous raw HDR targets after each successful GPU command. The second raw target replaces the same-sized copy history texture. No extra textures are needed. Supersampled color-only captures use the next raw target and never advance the rotation. A camera cut or omitted resolve makes the next result use current color until a matching raw frame has been retained.
+
+Both GPU policies matched the CPU-rounded HDR color and contribution flags for every measured pixel. The cut, moving reveal, and skipped-resolve controls produced current-only color. Run `aegis-benchmark --mixed-temporal-rotation-report` to compare the two forms of history storage with the same scene, motion pass, resolve, and texture budget.
+
+On the M1 Max, full GPU command medians fell from 0.3492 to 0.3100 ms and 0.3415 to 0.2994 ms at 720p. At 4K they fell from 1.8941 to 1.7355 ms and 1.8970 to 1.7380 ms. Each release run alternated 120 measured pairs after 12 warmups. Resolve storage remains 18 logical bytes per pixel. The timing comparison is serial and offscreen.
