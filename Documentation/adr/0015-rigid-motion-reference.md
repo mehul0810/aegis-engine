@@ -116,3 +116,12 @@ The benchmark can now swap current and previous raw HDR targets after each succe
 Both GPU policies matched the CPU-rounded HDR color and contribution flags for every measured pixel. The cut, moving reveal, and skipped-resolve controls produced current-only color. Run `aegis-benchmark --mixed-temporal-rotation-report` to compare the two forms of history storage with the same scene, motion pass, resolve, and texture budget.
 
 On the M1 Max, full GPU command medians fell from 0.3492 to 0.3100 ms and 0.3415 to 0.2994 ms at 720p. At 4K they fell from 1.8941 to 1.7355 ms and 1.8970 to 1.7380 ms. Each release run alternated 120 measured pairs after 12 warmups. Resolve storage remains 18 logical bytes per pixel. The timing comparison is serial and offscreen.
+
+
+## Overlapping raw-color commands
+
+Run `aegis-benchmark --mixed-temporal-overlap-check` to verify the raw-color lifetime independently of the serial mixed-motion diagnostic. The fixture submits at most two retaining commands to one Metal queue. The raw, motion, resolve, and contribution textures use tracked hazards. Each command copies its result to separate readback buffers before any later command can overwrite the shared targets. [Apple Metal resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization).
+
+A shared event holds the second command after a completed first frame. The second can read the first frame's raw color. The third sees a pending predecessor and uses current-only color. The fixture rejects a third outstanding submission and a foreign command queue. After the event releases both commands, it checks every color and contribution pixel, then verifies history recovery, cut fallback, and exact retention of the earlier readbacks while the targets are reused. The motion input is synthetic. Real mixed-motion history still needs bounded overlapping submission and integration into the native host.
+
+Eight M1 Max release repetitions passed at 128 × 128. The serial mixed-image and HDR/SDR offscreen overlap regressions also passed. The fixture tests pending-frame fallback and command validation. GPU error injection and multi-queue execution are outside this reference.

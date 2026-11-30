@@ -9,7 +9,7 @@ final class MixedTemporalResolve {
     static let bytesPerPixel = 18
     let output: any MTLTexture
     let contribution: any MTLTexture
-    private let spareRaw: any MTLTexture
+    let spareRaw: any MTLTexture
     private let policy: HistoryPolicy
     private var useSpare = false
     private var hasRawHistory = false
@@ -21,6 +21,7 @@ final class MixedTemporalResolve {
             let info = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
                                                                  height: height, mipmapped: false)
             info.storageMode = .private
+            info.hazardTrackingMode = .tracked
             info.usage = usage
             guard let texture = device.makeTexture(descriptor: info) else { throw RenderError.resources }
             return texture
@@ -78,6 +79,18 @@ final class MixedTemporalResolve {
                 useHistory: Bool, command: any MTLCommandBuffer) throws {
         let current = currentRaw(primary: primary)
         let history = useSpare ? primary : spareRaw
+        try encodeColor(current: current, history: history, motion: motion, shift: shift,
+                        useHistory: useHistory && hasRawHistory, command: command)
+        guard policy == .copy else { return }
+        guard let copy = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+        let origin = MTLOrigin(x: 0, y: 0, z: 0)
+        copy.copy(from: current, sourceSlice: 0, sourceLevel: 0, sourceOrigin: origin, sourceSize: .init(width: current.width, height: current.height, depth: 1),
+                  to: history, destinationSlice: 0, destinationLevel: 0, destinationOrigin: origin)
+        copy.endEncoding()
+    }
+
+    func encodeColor(current: any MTLTexture, history: any MTLTexture, motion: any MTLTexture,
+                     shift: SIMD2<Float>, useHistory: Bool, command: any MTLCommandBuffer) throws {
         guard let compute = command.makeComputeCommandEncoder() else { throw RenderError.resources }
         compute.label = "Mixed HDR temporal reference"
         compute.setComputePipelineState(pipeline)
@@ -87,16 +100,10 @@ final class MixedTemporalResolve {
         compute.setTexture(output, index: 3)
         compute.setTexture(contribution, index: 4)
         var options = (SIMD4(Float(output.width), Float(output.height), shift.x, shift.y),
-                       SIMD4<Float>(useHistory && hasRawHistory ? 1 : 0, 0, 0, 0))
+                       SIMD4<Float>(useHistory ? 1 : 0, 0, 0, 0))
         compute.setBytes(&options, length: MemoryLayout.size(ofValue: options), index: 0)
         let size = MTLSize(width: output.width, height: output.height, depth: 1)
         compute.dispatchThreads(size, threadsPerThreadgroup: .init(width: 8, height: 8, depth: 1))
         compute.endEncoding()
-        guard policy == .copy else { return }
-        guard let copy = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-        let origin = MTLOrigin(x: 0, y: 0, z: 0)
-        copy.copy(from: current, sourceSlice: 0, sourceLevel: 0, sourceOrigin: origin, sourceSize: size,
-                  to: history, destinationSlice: 0, destinationLevel: 0, destinationOrigin: origin)
-        copy.endEncoding()
     }
 }

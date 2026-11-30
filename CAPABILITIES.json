@@ -256,11 +256,12 @@
       "id": "temporal_reconstruction_and_metalfx",
       "area": "rendering",
       "summary": "Static and rigid history, a mixed-scene temporal quality reference, and a synthetic offscreen MetalFX pilot exist as diagnostic experiments.",
-      "limitations": "The mixed temporal benchmark verifies the GPU resolve against a CPU reference and reports synthetic image error and offscreen cost. Production temporal color history, broader ghosting tests, and interactive MetalFX remain open.",
+      "limitations": "The mixed temporal benchmarks verify GPU color against a CPU reference, report offscreen cost, and check overlapping raw target reuse on one queue. Production temporal color history, broader ghosting tests, and interactive MetalFX remain open.",
       "evidence": [
         "Benchmarks/GPU/MetalFXPilot.swift",
         "Benchmarks/GPU/MixedTemporalReference.swift",
         "Benchmarks/GPU/MixedTemporalResolve.swift",
+        "Benchmarks/GPU/MixedTemporalOverlap.swift",
         "Documentation/adr/0016-metalfx-offscreen-pilot.md",
         "Documentation/architecture/render-capability-audit.md"
       ],
