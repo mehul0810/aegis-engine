@@ -410,8 +410,10 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "Static mesh packs carry bounded mesh-local material handles and selected mapped material data.",
-      "limitations": "There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
+      "limitations": "Registered mesh textures can share identical renderer-local uploads. There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
       "evidence": [
+        "Sources/Render/SceneMeshTextureUploads.swift",
+        "Tests/Rendering/SceneMeshTextureSharingTests.swift",
         "Sources/Core/SceneMesh.swift",
         "Sources/Assets/StaticMeshPack.swift",
         "Documentation/development/static-mesh.md"
@@ -670,7 +672,7 @@
         "material_registry_and_multi_material_assets",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Run the measured asset pipeline on an original representative vehicle or building and verify it in the native consumer. Measure isolated upload and physical residency before choosing shared material/image ownership.",
+      "nextGate": "Run the measured asset pipeline on an original representative vehicle or building and verify it in the native consumer. Measure isolated upload and physical residency before extending renderer-local texture sharing to streamed assets and managed ownership.",
       "technicalDebt": "V5 is a bootstrap pack; the compiler omits production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
       "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup and offscreen draws. Isolated upload, production asset costs and physical residency remain open.",

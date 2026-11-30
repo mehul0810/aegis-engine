@@ -39,6 +39,10 @@ private struct AssetReport: Encodable {
     let jsonBytes: Int
     let binaryBytes: Int
     let logicalMeshBytes: Int
+    let shareIdenticalTextures: Bool
+    let textureRequests: Int
+    let textureUploads: Int
+    let logicalTextureUploadedBytes: Int
     let vertices: Int
     let triangles: Int
     let materials: Int
@@ -63,7 +67,7 @@ private func measured<T>(_ run: () throws -> T) rethrows -> (T, Double) {
     return (result, Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
 }
 
-func runAssetPipelineReport(path: String) throws {
+func runAssetPipelineReport(path: String, shareIdenticalTextures: Bool) throws {
     let fileExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
     guard fileExtension == "gltf" || fileExtension == "glb" else { throw AssetPipelineError.invalidExtension }
     let input = try StaticGLTFCompileCommand.readBounded(path: path)
@@ -90,7 +94,7 @@ func runAssetPipelineReport(path: String) throws {
 
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     let handle = SceneMeshResourceTable.Handle(rawValue: 1)
-    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)]) else { throw RenderError.resources }
+    guard let table = SceneMeshResourceTable([.init(handle: handle, mesh: mesh)], shareIdenticalTextures: shareIdenticalTextures) else { throw RenderError.resources }
     let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                               playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
     let allocatedBefore = device.currentAllocatedSize
@@ -155,7 +159,9 @@ func runAssetPipelineReport(path: String) throws {
     }
     let report = try AssetReport(
         sourceFormat: fileExtension, inputBytes: input.count, jsonBytes: json.count, binaryBytes: binary.count,
-        logicalMeshBytes: table.estimatedLogicalBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
+        logicalMeshBytes: table.estimatedLogicalBytes, shareIdenticalTextures: shareIdenticalTextures,
+        textureRequests: renderer.meshTextureUploads.requests, textureUploads: renderer.meshTextureUploads.uploads,
+        logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),
         decodeBinary: AssetTiming(binaryTimes), device: device.name, emptyRendererStartupMS: emptyStartup,
         loadedRendererStartupMS: loadedStartup, emptyRendererAllocationDeltaBytes: allocatedEmpty - allocatedBefore,

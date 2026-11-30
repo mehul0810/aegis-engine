@@ -110,6 +110,7 @@ public final class StreetRenderer {
     private let decoration: Decoration?
     private let meshResources: [SceneMeshResourceTable.Handle: Decoration]
     private let meshResourceOrder: [SceneMeshResourceTable.Handle]
+    public let meshTextureUploads: SceneMeshTextureUploadStatistics
     private let skinnedMesh: (handle: SceneMeshResourceTable.Handle, pass: SkinDeformationPass)?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
@@ -294,7 +295,20 @@ public final class StreetRenderer {
         } else {
             frontage = nil
         }
-        func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?) throws -> Decoration {
+        var registeredTextureUploads = SceneMeshTextureUploads(shareIdentical: meshTable?.shareIdenticalTextures == true)
+        func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
+                        registered: Bool = false) throws -> Decoration {
+            func upload(mapped: Bool, width: Int, height: Int, rgba: [UInt8],
+                        format: MTLPixelFormat) throws -> any MTLTexture {
+                func make() throws -> any MTLTexture {
+                    try Self.upload(device: device, mapped: mapped, width: width, height: height, rgba: rgba, format: format)
+                }
+                if registered {
+                    return try registeredTextureUploads.texture(format: format, width: width, height: height,
+                                                                mipmapped: mapped, rgba: rgba, upload: make)
+                }
+                return try make()
+            }
             let authored = meshData.vertices.map {
                 Vertex(point: SIMD4($0.position, 1), normal: SIMD4($0.normal, 0),
                        texcoord: [$0.uv.x, $0.uv.y, 0, 0])
@@ -318,10 +332,10 @@ public final class StreetRenderer {
                 let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
                 let texture: (any MTLTexture)?
                 if let image = material.baseColor {
-                    texture = try Self.upload(device: device, mapped: mapped, width: image.width, height: image.height,
+                    texture = try upload(mapped: mapped, width: image.width, height: image.height,
                                               rgba: image.rgba, format: .rgba8Unorm_srgb)
                 } else if mapped {
-                    texture = try Self.upload(device: device, mapped: true, width: 1, height: 1,
+                    texture = try upload(mapped: true, width: 1, height: 1,
                                               rgba: [255, 255, 255, 255], format: .rgba8Unorm_srgb)
                 } else {
                     texture = nil
@@ -330,18 +344,18 @@ public final class StreetRenderer {
                 let normalMap: (any MTLTexture)?
                 if mapped {
                     if let image = material.metallicRoughnessMap {
-                        materialMap = try Self.upload(device: device, mapped: true, width: image.width,
+                        materialMap = try upload(mapped: true, width: image.width,
                                                       height: image.height, rgba: image.rgba, format: .rgba8Unorm)
                     } else {
-                        materialMap = try Self.upload(device: device, mapped: true, width: 1, height: 1,
+                        materialMap = try upload(mapped: true, width: 1, height: 1,
                                                       rgba: [255, 255, 255, 255], format: .rgba8Unorm)
                     }
                     if let image = material.normalMap {
                         let directions = normalDistribution?.weights ?? image.rgba
-                        normalMap = try Self.upload(device: device, mapped: true, width: image.width,
+                        normalMap = try upload(mapped: true, width: image.width,
                                                     height: image.height, rgba: directions, format: .rgba8Unorm)
                     } else {
-                        normalMap = try Self.upload(device: device, mapped: true, width: 1, height: 1,
+                        normalMap = try upload(mapped: true, width: 1, height: 1,
                                                     rgba: [128, 128, 255, 255], format: .rgba8Unorm)
                     }
                 } else {
@@ -398,8 +412,9 @@ public final class StreetRenderer {
         let entries = meshTable?.entries ?? []
         meshResourceOrder = entries.map(\.handle)
         meshResources = try Dictionary(uniqueKeysWithValues: entries.map {
-            ($0.handle, try uploadMesh($0.mesh, distribution: nil))
+            ($0.handle, try uploadMesh($0.mesh, distribution: nil, registered: true))
         })
+        meshTextureUploads = registeredTextureUploads.statistics
         instanceCount = props.count
     }
 

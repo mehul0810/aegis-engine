@@ -22,10 +22,12 @@ public struct SceneMeshResourceTable: Sendable {
     public static let maximumLogicalBytes = 8 * 1024 * 1024
     public let entries: [Entry]
     public let estimatedLogicalBytes: Int
+    public let shareIdenticalTextures: Bool
 
     /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
     /// Driver alignment, pipeline state and the legacy decoration are outside this table's budget.
-    public init?(_ entries: [Entry]) {
+    /// Sharing is renderer-local. The conservative registration charge remains the same.
+    public init?(_ entries: [Entry], shareIdenticalTextures: Bool = false) {
         guard entries.count <= Self.maximumEntries else { return nil }
         var seen = Set<Handle>()
         var total = 0
@@ -44,6 +46,7 @@ public struct SceneMeshResourceTable: Sendable {
             guard total <= Self.maximumLogicalBytes else { return nil }
         }
         self.entries = entries
+        self.shareIdenticalTextures = shareIdenticalTextures
         estimatedLogicalBytes = total
     }
 }

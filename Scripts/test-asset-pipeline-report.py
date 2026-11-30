@@ -32,6 +32,27 @@ def check(executable, directory):
     exact = ("jsonBytes", "binaryBytes", "logicalMeshBytes", "visibleChangedPixels")
     if any(reports[0][field] != reports[1][field] for field in exact):
         raise SystemExit(f"The equivalent containers produced different assets: {reports}")
+    repeated = fixture["textured_fixture"]()[0]
+    material = repeated["materials"][1]["pbrMetallicRoughness"]
+    material["baseColorTexture"] = {"index": 0, "texCoord": 0}
+    duplicate_source = directory / "duplicate-maps.gltf"
+    duplicate_source.write_text(json.dumps(repeated), encoding="utf-8")
+
+    options = ([], ["--share-identical-textures"])
+    duplicate_reports = []
+    for extra in options:
+        result = subprocess.run([executable, "--asset-pipeline-report", duplicate_source, *extra],
+                                capture_output=True, text=True, check=True, timeout=20)
+        duplicate_reports.append(json.loads(result.stdout))
+    separate, shared = duplicate_reports
+    if (separate["textureRequests"], shared["textureRequests"], separate["textureUploads"],
+            shared["textureUploads"], separate["logicalTextureUploadedBytes"],
+            shared["logicalTextureUploadedBytes"]) != (2, 2, 2, 1, 32, 16):
+        raise SystemExit(f"Unexpected shared texture upload counts: {duplicate_reports}")
+    if separate["visibleChangedPixels"] != shared["visibleChangedPixels"]:
+        raise SystemExit("Texture sharing changed preview coverage")
+    reports.extend(duplicate_reports)
+
     for report in reports:
         print(json.dumps(report, sort_keys=True))
 

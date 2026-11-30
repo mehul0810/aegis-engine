@@ -96,3 +96,25 @@ of V5 JSON, 506 binary bytes, 592 logical resource bytes, and 6,826 changed
 preview pixels. Median V5 decode was approximately 0.04 ms and median
 binary decode approximately 0.002 ms. These eight-vertex results cover one
 synthetic asset and should not be extrapolated to a production model.
+
+### Share identical resident textures
+
+A registered `SceneMeshResourceTable` can opt in with
+`shareIdenticalTextures: true`. The renderer shares immutable textures
+when size, pixel format, mip policy, and authored bytes match. Static
+lab decoration and frontage uploads keep their existing behavior.
+The table's conservative registration budget charges each map even
+when an upload is shared.
+
+`StreetRenderer.meshTextureUploads` reports requested and created textures
+plus logical RGBA8 bytes across their uploaded mip levels. Add
+`--share-identical-textures` to the asset pipeline report to measure the
+same source with sharing enabled. The matched Metal regression reduces
+seven uploads to four and 104 mip bytes to 60, with byte-identical
+rendered output. It also separates sRGB from linear data and single
+level from mipmapped storage even when the input bytes match.
+
+Keys and CPU source bytes used for matching are released after renderer
+setup. This scope shares uploads inside one renderer. Cross-session
+ownership, eviction, streaming, and measured physical residency remain
+separate gates.
