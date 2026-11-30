@@ -61,3 +61,34 @@ With the same offscreen scene, hard one-map versus two-map GPU p50 was
 The two-map path adds 1 MiB of logical depth storage. These numbers cover
 sequential runs on a synthetic scene and do not establish displayed frame
 time or temporal stability on production geometry.
+
+## Camera-depth slices
+
+`aegis-demo --shadow-lab --shadow-depth-slices` opts into the two camera-depth
+maps. A caller sets `anchor: .cameraDepth(slices)` with a validated
+`StreetDirectionalShadow.DepthSlices(splitMeters:farMeters:)`; the lab
+uses a 12 m split and 56 m far distance. The nested and fixed modes remain
+available. Camera-depth mode uses the unjittered camera FOV and view. The
+projection encloses each frustum slice in a rounded, padded sphere, so
+rotation cannot change its scale at a fixed aspect ratio. All three light
+axes snap to the layer's texel size. The depth range includes 24 m of
+additional caster coverage toward the sun. Receiver selection uses signed
+camera-forward distance, with a shared overlap around the split and a final
+fade to unshadowed at the far limit. This reuses the two 512 × 512 atlas
+tiles and the established same-queue caster draw path.
+[Fit, interval selection and blending reference](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/cascaded-shadow-maps).
+
+Shadow distance is game-configured. Casters beyond the fixed padding can
+fall outside the depth range. Both maps submit the current caster list. Production validation still needs representative motion,
+contact and off-camera geometry at multiple quality settings.
+
+The M1 Max release fixture kept 81 sRGB code values of center shadow
+contrast from 3 to 24 m, including samples on both sides of the 8 m split.
+Contrast fell to 28 at 27.2 m and reached zero beyond the 28 m limit.
+The absent-caster control stayed lit, the return view matched exactly, and
+three queued camera-depth frames matched serial renders. All 43 legacy
+PPM images matched the previous revision. On the same synthetic scene,
+nested versus camera-depth filtered GPU p50 was 0.154 versus 0.144 ms
+at 1280 × 720 and 0.774 versus 0.685 ms at 3840 × 2160. These serial
+timings reflect the selected coverage and workload. Visible timing and
+broader motion stability remain open.

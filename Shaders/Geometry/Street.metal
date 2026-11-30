@@ -9,6 +9,8 @@ struct DirectionalShadow {
     float4 parameters;
     float4x4 farViewProjection;
     float4 farParameters;
+    float4 depthPlane;
+    float4 depthSelection;
 };
 struct Environment { float4 upper; float4 lower; };
 struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
@@ -156,6 +158,19 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
     float2 farUV = shadow_uv(farPosition);
     // Derivatives must be evaluated uniformly before selecting by receiver coverage.
     float2 farSlope = filtered ? shadow_slope(farUV, farPosition.z) : float2(0.0f);
+    if (shadow.depthSelection.w > 0.0f) {
+        float depth = dot(float4(world, 1.0f), shadow.depthPlane);
+        if (depth >= shadow.depthSelection.w) return 1.0f;
+        if (depth <= shadow.depthSelection.x) {
+            return shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, 0);
+        }
+        float farVisibility = shadow_layer(farPosition, farUV, farSlope, shadow.farParameters, shadowMap, 1);
+        if (depth >= shadow.depthSelection.y) {
+            return mix(farVisibility, 1.0f, smoothstep(shadow.depthSelection.z, shadow.depthSelection.w, depth));
+        }
+        float nearVisibility = shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, 0);
+        return mix(nearVisibility, farVisibility, smoothstep(shadow.depthSelection.x, shadow.depthSelection.y, depth));
+    }
     float z = abs(nearPosition.z * 2.0f - 1.0f);
     float edge = max(max(abs(nearPosition.x), abs(nearPosition.y)), z);
     if (edge <= 0.75f) return shadow_layer(nearPosition, nearUV, nearSlope, shadow.parameters, shadowMap, 0);

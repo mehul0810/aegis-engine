@@ -91,6 +91,48 @@ final class StreetDirectionalShadowTests: XCTestCase {
         XCTAssertEqual(farOrigin.columns.3.z - biased.z, options.biasMeters / 128, accuracy: 0.000001)
     }
 
+    func testCameraDepthSlicesConservativelyEncloseRotatingFrustaAndCasterPadding() throws {
+        typealias Slices = StreetDirectionalShadow.DepthSlices
+        for (split, far): (Float, Float) in [(1, 10), (8, 11.9), (8, 121), (.nan, 32), (8, .infinity)] {
+            XCTAssertNil(Slices(splitMeters: split, farMeters: far))
+        }
+        let slices = try XCTUnwrap(Slices(splitMeters: 8, farMeters: 28))
+        let shadow = try XCTUnwrap(StreetDirectionalShadow(center: .zero, radius: 8, anchor: .cameraDepth(slices)))
+        XCTAssertEqual(shadow.allocatedLogicalTextureBytes, 2_097_152)
+        let eye: SIMD3<Float> = [81, 4, -68]
+        let scale: SIMD2<Float> = [1.1, 1.7]
+        var prior: SIMD2<Float>?
+        for direction: SIMD3<Float> in [[0, 0, -1], [0.8, -0.6, 0.4], [-0.3, 0.8, -0.7]] {
+            let forward = simd_normalize(direction)
+            let right = simd_normalize(simd_cross(forward, [0, 1, 0]))
+            let up = simd_cross(right, forward)
+            let view = simd_float4x4(columns: ([right.x, up.x, -forward.x, 0],
+                                               [right.y, up.y, -forward.y, 0],
+                                               [right.z, up.z, -forward.z, 0], [0, 0, 0, 1]))
+            let near = StreetRenderer.cameraNearPlane
+            let frame = try XCTUnwrap(shadow.depthFrame(eye: eye, view: view, nearPlane: near, projectionScale: scale))
+            if let prior { XCTAssertEqual(prior, frame.inverseDepthRanges) }
+            prior = frame.inverseDepthRanges
+            XCTAssertEqual(simd_dot(frame.depthPlane, SIMD4(eye + forward * 8, 1)), 8, accuracy: 0.00002)
+            let layers = [(frame.near, near, frame.selection.y), (frame.far, frame.selection.x, frame.selection.w)]
+            for (matrix, start, end) in layers {
+                for depth in [start, end] {
+                    for x: Float in [-1, 1] {
+                        for y: Float in [-1, 1] {
+                            let corner = eye + forward * depth + right * (x * depth / scale.x) + up * (y * depth / scale.y)
+                            for padding: Float in [0, 23] {
+                                let point = matrix * SIMD4(corner + StreetDirectionalShadow.sun * padding, 1)
+                                XCTAssertLessThan(abs(point.x), 1)
+                                XCTAssertLessThan(abs(point.y), 1)
+                                XCTAssertTrue((0...1).contains(point.z))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testStreetBudgetRejectsUnboundedInputs() {
         let building = Bounds([-12, -10], [-9, -5])
         func layout(_ footprint: Bounds, _ count: Int) -> StreetLayout {

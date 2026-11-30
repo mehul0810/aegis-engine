@@ -229,6 +229,43 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         }
     }
 
+    guard let slices = StreetDirectionalShadow.DepthSlices(splitMeters: 8, farMeters: 28),
+          let depthCascades = StreetDirectionalShadow(center: target, radius: regular.radius, biasMeters: regular.biasMeters,
+                                                       filtering: .filtered, anchor: .cameraDepth(slices))
+    else { throw ShadowReferenceError.resource }
+    var initialDepthPixels: Data?
+    var previousFullContrast: Int?
+    for depth: Float in [3, 6, 7.2, 8, 8.8, 12, 20, 24, 27.2, 30, 3] {
+        let camera = target - ray * depth
+        guard let view = BoxSceneSnapshot(eye: camera, target: target, boxes: []) else {
+            throw ShadowReferenceError.resource
+        }
+        let lit = try capture(cascadeCaster, shadow: nil, boxes: view)
+        let cleared = try capture(cascadeReceiver, shadow: depthCascades, boxes: view)
+        let shadowed = try capture(cascadeCaster, shadow: depthCascades, boxes: view)
+        let contrast = darkening(rgb(lit), rgb(shadowed))
+        print("Camera-depth shadows at \(depth) m: center contrast \(contrast).")
+        guard maxDelta(rgb(lit), rgb(cleared)) <= 2 else {
+            throw ShadowReferenceError.invalid("depth cascade absent-caster control at \(depth) m")
+        }
+        if depth < 26 {
+            guard contrast > 20 else { throw ShadowReferenceError.invalid("lost depth cascade at \(depth) m") }
+            previousFullContrast = contrast
+        } else if depth < 28 {
+            guard let previousFullContrast, contrast > 2, contrast < previousFullContrast else {
+                throw ShadowReferenceError.invalid("depth cascade far fade")
+            }
+        } else if contrast > 2 {
+            throw ShadowReferenceError.invalid("shadow persisted beyond camera-depth range")
+        }
+        if depth == 3 {
+            if let initialDepthPixels, initialDepthPixels != shadowed {
+                throw ShadowReferenceError.invalid("depth cascade return repeated a different image")
+            }
+            initialDepthPixels = shadowed
+        }
+    }
+
     let palette = StreetInstancedMaterials(road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
                                            structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7),
                                            vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.7, roughness: 0.3))
@@ -576,7 +613,7 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         }
         return readbacks.map { Data(bytes: $0.contents(), count: size * size * 4) }
     }
-    for (name, shadow) in [("single", regular), ("nested", cascades)] {
+    for (name, shadow) in [("single", regular), ("nested", cascades), ("camera-depth", depthCascades)] {
         let serial = try sequence(shadow: shadow, queued: false)
         let queued = try sequence(shadow: shadow, queued: true)
         guard serial[0] != serial[1], serial[1] != serial[2], serial == queued else {
@@ -636,6 +673,10 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     let cascades720 = try time(shadow: cascades)
     let following4K = try time(shadow: following, width: 3840, height: 2160)
     let cascades4K = try time(shadow: cascades, width: 3840, height: 2160)
+    let nestedFiltered720 = try time(shadow: filteredCascades)
+    let nestedFiltered4K = try time(shadow: filteredCascades, width: 3840, height: 2160)
+    let depth720 = try time(shadow: depthCascades)
+    let depth4K = try time(shadow: depthCascades, width: 3840, height: 2160)
     // Alternate order within each pair to reduce time-dependent GPU clock/load bias.
     // Both paths use the same geometry, pass and output; each renderer keeps its
     // own bounded shadow map, and each submission completes before the next.
@@ -707,6 +748,10 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     print("Same scene, one → two hard maps at 3840×2160:")
     report("GPU", following4K.0, cascades4K.0)
     report("CPU submission + GPU wait", following4K.1, cascades4K.1)
+    print("Same scene, nested filtered → camera-depth filtered at 1280×720:")
+    report("GPU", nestedFiltered720.0, depth720.0)
+    print("Same scene, nested filtered → camera-depth filtered at 3840×2160:")
+    report("GPU", nestedFiltered4K.0, depth4K.0)
     print("Same scene, hard ↔ filtered alternating order; 10 warmup pairs + 120 measured pairs:")
     report("GPU", alternating.0, alternating.1)
     report("CPU submission + GPU wait", alternating.2, alternating.3)

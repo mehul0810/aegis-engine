@@ -51,9 +51,11 @@ private struct Camera {
 
 private struct ShadowUniform {
     var viewProjection: simd_float4x4
-    let parameters: SIMD4<Float>
+    var parameters: SIMD4<Float>
     var farViewProjection = matrix_identity_float4x4
     var farParameters = SIMD4<Float>.zero
+    var depthPlane = SIMD4<Float>.zero
+    var depthSelection = SIMD4<Float>.zero
 }
 
 private struct EnvironmentUniform {
@@ -263,7 +265,7 @@ public final class StreetRenderer {
         street = streetBuffer
         if let options = directionalShadow {
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.depthFormat,
-                width: StreetDirectionalShadow.resolution * (options.farRadius == nil ? 1 : 2),
+                width: StreetDirectionalShadow.resolution * options.mapCount,
                 height: StreetDirectionalShadow.resolution, mipmapped: false)
             descriptor.storageMode = .private
             descriptor.hazardTrackingMode = .tracked
@@ -922,7 +924,9 @@ public final class StreetRenderer {
                 encoder.setVertexBytes(&identity, length: MemoryLayout<Instance>.stride, index: 1)
             }
         }
-        var viewProjection = Self.projection(aspect) * Self.lookAt(eye, target)
+        let projection = Self.projection(aspect)
+        let viewMatrix = Self.lookAt(eye, target)
+        var viewProjection = projection * viewMatrix
         if let referenceRasterTransform { viewProjection = referenceRasterTransform * viewProjection }
         var motionFrame: StreetMotionFrame?
         if let diagnostic = motionDiagnostic {
@@ -931,17 +935,36 @@ public final class StreetRenderer {
             }
             motionFrame = frame
         }
-        let frameShadow = shadow.map { resource in
+        let frameShadow: ShadowUniform?
+        if let resource = shadow {
             var uniform = resource.uniform
             uniform.viewProjection = resource.options.lightViewProjection(following: target)
-            if let radius = resource.options.farRadius,
+            if case .cameraDepth = resource.options.anchor {
+                guard let depth = resource.options.depthFrame(eye: eye, view: viewMatrix, nearPlane: Self.cameraNearPlane,
+                                                              projectionScale: [projection[0].x, projection[1].y])
+                else {
+                    (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
+                    return false
+                }
+                uniform.viewProjection = depth.near
+                uniform.farViewProjection = depth.far
+                uniform.farParameters = uniform.parameters
+                uniform.parameters.w = depth.inverseDepthRanges.x
+                uniform.parameters.x = resource.options.biasMeters * depth.inverseDepthRanges.x
+                uniform.farParameters.w = depth.inverseDepthRanges.y
+                uniform.farParameters.x = resource.options.biasMeters * depth.inverseDepthRanges.y
+                uniform.depthPlane = depth.depthPlane
+                uniform.depthSelection = depth.selection
+            } else if let radius = resource.options.farRadius,
                let projection = resource.options.farLightViewProjection(following: target) {
                 uniform.farViewProjection = projection
                 uniform.farParameters = resource.uniform.parameters
                 uniform.farParameters.x = resource.options.biasMeters / (4 * radius)
                 uniform.farParameters.w = 1 / (4 * radius)
             }
-            return uniform
+            frameShadow = uniform
+        } else {
+            frameShadow = nil
         }
         if let shadow, let frameShadow {
             let shadowPass = MTLRenderPassDescriptor()
@@ -956,7 +979,7 @@ public final class StreetRenderer {
             depthView.setRenderPipelineState(shadow.pipeline)
             depthView.setDepthStencilState(depthState)
             let tileSize = StreetDirectionalShadow.resolution
-            let layerCount = shadow.options.farRadius == nil ? 1 : 2
+            let layerCount = shadow.options.mapCount
             for layer in 0..<layerCount {
                 var uniform = frameShadow
                 if layerCount == 2 {
@@ -1174,8 +1197,10 @@ public final class StreetRenderer {
                                      blockers: blockers, occluders: occluders)
     }
 
+    static let cameraNearPlane: Float = 0.08
+
     private static func projection(_ aspect: Float) -> simd_float4x4 {
-        let near: Float = 0.08, far: Float = 140
+        let near = cameraNearPlane, far: Float = 140
         let y = 1 / tan(Float.pi / 6)
         let r = far / (near - far)
         return simd_float4x4(columns: ([y/aspect,0,0,0], [0,y,0,0], [0,0,r,-1], [0,0,near*r,0]))

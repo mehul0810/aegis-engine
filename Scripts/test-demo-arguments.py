@@ -214,6 +214,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--shadow-lab", "--shadow-lab"],
                  ["--filtered-shadows"], ["--follow-shadow-target"], ["--shadow-cascades"],
                  ["--shadow-lab", "--shadow-cascades", "--shadow-cascades"],
+                 ["--shadow-depth-slices"], ["--shadow-lab", "--shadow-depth-slices", "--shadow-cascades"],
+                 ["--shadow-lab", "--shadow-depth-slices", "--follow-shadow-target"],
                  ["--shadow-lab", "--follow-shadow-target", "--follow-shadow-target"], ["--shadow-lab", "--filtered-shadows", "--filtered-shadows"],
                  ["--environment-lab", "--environment-lab"], ["--diffuse-linear-srgb-hdr"],
                  ["--diffuse-linear-srgb-hdr", "--window-smoke"],
