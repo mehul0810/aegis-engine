@@ -141,8 +141,8 @@ func run() throws {
     let h = try integer(1, default: 720, range: 200...2160)
     let frames = try integer(2, default: 240, range: 20...1200)
     // Validate both variants once, outside the measured encode loop.
-    let renderPlan = try StreetOffscreenPass.plan(hdr: hdr, readback: false)
-    let capturePlan = try StreetOffscreenPass.plan(hdr: hdr, readback: true)
+    let renderPlan = try StreetFramePass.plan(hdr: hdr, readback: false)
+    let capturePlan = try StreetFramePass.plan(hdr: hdr, readback: true)
     let fmt = MTLPixelFormat.bgra8Unorm_srgb
     let layout = try StreetPack.bundledLab()
     let camera = continuity ? StreetCameraContinuityOptions(

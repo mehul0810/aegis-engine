@@ -12,7 +12,7 @@ func runOffscreenOverlapReference() throws {
         let renderer = try StreetRenderer(color: hdr ? ToneMapPass.sceneFormat : ToneMapPass.outputFormat,
                                           layout: layout)
         let resolve = hdr ? try ToneMapPass(device: renderer.device) : nil
-        let schedule = try StreetOffscreenPass.plan(hdr: hdr, readback: true)
+        let schedule = try StreetFramePass.plan(hdr: hdr, readback: true)
         guard let allocation = OffscreenFramePlan(width: size, height: size,
                                                   maximumBufferBytes: renderer.device.maxBufferLength,
                                                   budgetBytes: budget, hdr: hdr),

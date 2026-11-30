@@ -1,6 +1,6 @@
-/// Dependencies exercised by the serial street benchmark. Optional internal street
+/// Outer dependencies shared by the native host and offscreen street benchmark. Optional internal street
 /// passes still belong to the renderer and are outside this outer plan.
-package enum StreetOffscreenPass: Hashable {
+package enum StreetFramePass: Hashable {
     case scene, toneMap, readback
 
     package enum Resource: Hashable {

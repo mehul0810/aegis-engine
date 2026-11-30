@@ -4,7 +4,7 @@ import Foundation
 /// and rejects new submissions. Already committed work releases its slot on Metal completion.
 final class NativeFrameSubmissions: @unchecked Sendable {
     struct Ticket: Equatable, Sendable {
-        fileprivate let slot: Int
+        let slot: Int
         fileprivate let serial: UInt64
     }
 
@@ -13,8 +13,9 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     }
 
     // Metal can complete on a different thread. Every mutable field is protected by this lock.
+    static let capacity = 3
     private let lock = NSLock()
-    private var slots = Array(repeating: Slot.free, count: 3)
+    private var slots = Array(repeating: Slot.free, count: capacity)
     private var serial: UInt64 = 0
     private var closed = false
 

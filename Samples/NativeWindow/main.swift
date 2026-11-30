@@ -13,6 +13,7 @@ do {
     let layout = try StreetPack.bundledLab()
     var arguments = Array(CommandLine.arguments.dropFirst())[...]
     var smoke = false
+    var hdrResolve = false
     var continuity = false
     var materialLab = false
     var mappedMaterialLab = false
@@ -29,6 +30,8 @@ do {
         switch argument {
         case "--window-smoke" where !smoke:
             smoke = true
+        case "--hdr-resolve" where !hdrResolve:
+            hdrResolve = true
         case "--camera-continuity" where !continuity:
             continuity = true
         case "--material-lab" where !materialLab && !mappedMaterialLab:
@@ -139,21 +142,24 @@ do {
     } else {
         report = nil
     }
+    let colorPath: NativeStreetColorPath = hdrResolve ? .linearHDRToSDR : .directSDR
     if smoke {
         let count = try NativeStreetApp.probeWindow(layout: layout, title: "AEGIS · Presentation Check",
                                                     decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                                                     cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                                                     directionalShadow: shadow, environment: environment,
-                                                    staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
+                                                    staticFrustumCulling: frustumCulling,
+                                                    colorPath: colorPath, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
         NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
                             cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
                             directionalShadow: shadow, environment: environment,
-                            staticFrustumCulling: frustumCulling, cameraStatusChanged: report)
+                            staticFrustumCulling: frustumCulling,
+                            colorPath: colorPath, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo [--window-smoke] [--hdr-resolve] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

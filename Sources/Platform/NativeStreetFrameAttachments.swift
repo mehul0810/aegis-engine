@@ -5,6 +5,7 @@ import Metal
 /// determines the projection for this command. Use the validated descriptor inside the same draw callback.
 struct NativeStreetFrameAttachments {
     let pass: MTLRenderPassDescriptor
+    let output: any MTLTexture
     let aspect: Float
 
     init?(pass: MTLRenderPassDescriptor, drawableTexture: any MTLTexture, device: any MTLDevice) {
@@ -24,6 +25,7 @@ struct NativeStreetFrameAttachments {
               pass.renderTargetWidth == 0 || pass.renderTargetWidth == drawableTexture.width,
               pass.renderTargetHeight == 0 || pass.renderTargetHeight == drawableTexture.height else { return nil }
         self.pass = pass
+        output = drawableTexture
         aspect = Float(drawableTexture.width) / Float(drawableTexture.height)
     }
 }

@@ -4,7 +4,7 @@ import Metal
 /// this value and wait for GPU completion before reading or reusing its storage.
 package struct StreetOffscreenBindings {
     package enum ValidationError: Error, Equatable {
-        case invalidTexture(StreetOffscreenPass.Resource)
+        case invalidTexture(StreetFramePass.Resource)
         case invalidReadbackBuffer
         case hdrBindingMismatch
     }

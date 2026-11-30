@@ -63,7 +63,7 @@ func readStreetPixels(_ renderer: StreetRenderer, device: any MTLDevice, scene: 
         blit.endEncoding()
     }
     if usePlan {
-        let plan = try StreetOffscreenPass.plan(hdr: toneMap != nil, readback: true)
+        let plan = try StreetFramePass.plan(hdr: toneMap != nil, readback: true)
         for step in plan.orderedPasses {
             switch step {
             case .scene: encodeScene()

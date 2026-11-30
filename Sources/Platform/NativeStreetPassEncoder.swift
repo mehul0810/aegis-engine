@@ -1,0 +1,85 @@
+import AegisCore
+import AegisMetal
+import Metal
+
+/// The native lab supports direct SDR or a linear HDR scene resolved to the same SDR drawable.
+public enum NativeStreetColorPath: Sendable {
+    case directSDR
+    case linearHDRToSDR
+
+    var sceneFormat: MTLPixelFormat {
+        switch self {
+        case .directSDR: ToneMapPass.outputFormat
+        case .linearHDRToSDR: ToneMapPass.sceneFormat
+        }
+    }
+}
+
+/// Owned by one driver and accessed on its executor. Only prepare a slot while its
+/// submission ticket is reserved. The ticket is released after Metal completes.
+final class NativeStreetPassEncoder {
+    static let maximumBytesPerSlot = 64 * 1024 * 1024
+    private let schedule: [StreetFramePass]
+    private let resolve: ToneMapPass?
+    private let device: any MTLDevice
+    private var radiance: [(any MTLTexture)?]
+
+    init(path: NativeStreetColorPath, device: any MTLDevice) throws {
+        self.device = device
+        let hdr = path == .linearHDRToSDR
+        schedule = try StreetFramePass.plan(hdr: hdr, readback: false).orderedPasses
+        resolve = hdr ? try ToneMapPass(device: device) : nil
+        radiance = hdr ? Array(repeating: nil, count: NativeFrameSubmissions.capacity) : []
+    }
+
+    static func supportsRadiance(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        let pixels = width.multipliedReportingOverflow(by: height)
+        return !pixels.overflow && pixels.partialValue <= maximumBytesPerSlot / 8
+    }
+
+    func sceneTexture(slot: Int, width: Int, height: Int) -> (any MTLTexture)? {
+        guard radiance.indices.contains(slot), Self.supportsRadiance(width: width, height: height) else { return nil }
+        if let texture = radiance[slot], texture.width == width, texture.height == height { return texture }
+
+        // The driver can reuse this slot only after the previous command completes.
+        // Release the old size before allocating its replacement.
+        radiance[slot] = nil
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                   width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = [.renderTarget, .shaderRead]
+        let texture = device.makeTexture(descriptor: descriptor)
+        radiance[slot] = texture
+        return texture
+    }
+
+    func encode(renderer: StreetRenderer, scene: SceneSnapshot, frame: NativeStreetFrameAttachments,
+                slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Bool {
+        let scenePass: MTLRenderPassDescriptor
+        let source: (any MTLTexture)?
+        if resolve != nil {
+            guard let texture = sceneTexture(slot: slot, width: frame.output.width, height: frame.output.height),
+                  let copied = frame.pass.copy() as? MTLRenderPassDescriptor else { return false }
+            copied.colorAttachments[0].texture = texture
+            scenePass = copied
+            source = texture
+        } else {
+            scenePass = frame.pass
+            source = nil
+        }
+        for pass in schedule {
+            switch pass {
+            case .scene:
+                guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
+                                      elapsed: elapsed) else { return false }
+            case .toneMap:
+                guard let resolve, let source, resolve.encode(source: source, output: frame.output, command: command)
+                else { return false }
+            case .readback:
+                return false
+            }
+        }
+        return true
+    }
+}

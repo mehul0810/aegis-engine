@@ -7,16 +7,16 @@ final class FramePassPlanTests: XCTestCase {
     private typealias Plan = FramePassPlan<Int, Int>
 
     func testStreetVariantsDeclareOrderAndResourceUse() throws {
-        let sceneOnly = try StreetOffscreenPass.plan(hdr: false, readback: false)
+        let sceneOnly = try StreetFramePass.plan(hdr: false, readback: false)
         XCTAssertEqual(sceneOnly.orderedPasses, [.scene])
         XCTAssertEqual(sceneOnly.uses, [.depth: 0...0, .output: 0...0])
-        let sdrCapture = try StreetOffscreenPass.plan(hdr: false, readback: true)
+        let sdrCapture = try StreetFramePass.plan(hdr: false, readback: true)
         XCTAssertEqual(sdrCapture.orderedPasses, [.scene, .readback])
         XCTAssertEqual(sdrCapture.uses, [.depth: 0...0, .output: 0...1, .readbackBuffer: 1...1])
-        let hdr = try StreetOffscreenPass.plan(hdr: true, readback: false)
+        let hdr = try StreetFramePass.plan(hdr: true, readback: false)
         XCTAssertEqual(hdr.orderedPasses, [.scene, .toneMap])
         XCTAssertNil(hdr.uses[.readbackBuffer])
-        let hdrCapture = try StreetOffscreenPass.plan(hdr: true, readback: true)
+        let hdrCapture = try StreetFramePass.plan(hdr: true, readback: true)
         XCTAssertEqual(hdrCapture.orderedPasses, [.scene, .toneMap, .readback])
         XCTAssertEqual(hdrCapture.uses, [.depth: 0...0, .hdrScene: 0...1, .output: 1...2, .readbackBuffer: 2...2])
     }

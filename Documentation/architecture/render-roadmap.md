@@ -41,3 +41,7 @@ The benchmark validates bounded scene, tone map and readback dependencies before
 Run `aegis-benchmark --offscreen-overlap-check` for the two-slot SDR and HDR ownership regression. It
 gates the first GPU command so the test can check admission and readback while work is in flight, then
 compares a reused slot against its original capture. See [ADR 0036](../adr/0036-offscreen-frame-ownership.md).
+
+The native lab shares the scene and tone-map schedule. Run `aegis-demo --hdr-resolve` for the opt-in
+linear HDR scene resolved to an SDR drawable. Each of the three submitted-frame slots may retain
+one private HDR texture, with a logical limit of 64 MiB per slot. See [ADR 0038](../adr/0038-native-hdr-resolve.md).
