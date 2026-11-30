@@ -265,6 +265,7 @@
         "Sources/Core/WorldSectorWindow.swift",
         "Tests/Unit/WorldSectorWindowTests.swift",
         "Benchmarks/GPU/WorldWindowReference.swift",
+        "Benchmarks/GPU/WorldCrossingReference.swift",
         "Documentation/architecture/charter.md"
       ],
       "maturityLevel": 1,
@@ -280,7 +281,7 @@
       "id": "large_world_position_math",
       "area": "world",
       "summary": "WorldPosition stores finite absolute metre coordinates in Double precision and converts them relative to an origin into caller-budgeted local Float coordinates.",
-      "limitations": "The bounded sector window uses game-defined origins. Simulation and render snapshots do not yet consume the local frames across sector boundaries. Extremely large coordinates retain finite floating-point precision.",
+      "limitations": "The bounded sector window uses game-defined origins; an offscreen fixture builds player-relative render snapshots across one scripted boundary. Native gameplay integration is open. Extremely large coordinates retain finite floating-point precision.",
       "evidence": [
         "Sources/Core/WorldPosition.swift",
         "Tests/Unit/WorldPositionTests.swift",
@@ -713,7 +714,7 @@
         "entity_component_system",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Feed bounded sector payloads and game-selected origins into a synthetic simulation and native render snapshot. Test a visible boundary crossing before adding async scheduling and measured physical residency.",
+      "nextGate": "Exercise a native boundary crossing using the verified player-relative snapshot path with a synthetic connected route. Add collision, actual visible presentation and physical residency measurements before evaluating asynchronous streaming.",
       "technicalDebt": "The synchronous window uses WorldPosition. The street fixture still owns local bounds and fixed procedural road assumptions.",
       "securityRisks": "Sector archives and assets require strict per-input bounds, checked arithmetic, path validation, and decompression budgets.",
       "performanceBottlenecks": "A headless route matches peak logical residency across 500 m and 500 km fixtures. Physical residency and streaming hitch baselines remain open.",

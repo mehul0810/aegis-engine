@@ -27,3 +27,25 @@ work per step, and both routes peak at three sectors and 384 logical bytes.
 The fixture checks continuity at a floating-origin boundary. Its results
 do not establish physical process memory, async streaming latency,
 simulation stability, visible traversal, or a game size limit.
+
+## Rendered boundary reference
+
+Run `aegis-benchmark --world-crossing-check` on a Metal device. Four serial
+256 × 256 readbacks separate a 0.5 m scripted move, a simulation-origin
+change at a fixed pose, and an eviction plus load of offscreen sectors at
+that pose. The fixture converts local placements into a player-relative GPU
+frame before submission. Two shared mesh resources supply PBR floor and
+marker geometry. The lab's static background is behind the camera.
+
+On the M1 Max, the rebase and set change produced zero changed pixels at
+the same pose, while movement changed 3,827 pixels. Three resident sector
+handles charged six logical bytes; the two shared meshes were accounted
+separately at 1,120 logical bytes. GPU allocations, loader scratch, and
+process footprint are outside those counts.
+
+The direct rebase trial that submitted shifting sector-local coordinates to
+the PBR shader changed 548 pixels at the fixed pose. A legacy-box trial
+changed 30,148 pixels and used procedural grain seeded from its local
+position. The passing player-relative fixture does not establish continuity
+of legacy procedural grain, world-space material patterns, shadow maps,
+temporal history, collision, or window presentation.
