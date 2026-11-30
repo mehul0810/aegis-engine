@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "skeletonID": 1,
+  "mesh": "eyJ2ZXJzaW9uIjozLCJ2ZXJ0aWNlcyI6W1stMC44NSwtMC4xOSwwLDAsMCwxLDAsMF0sWy0wLjg1LDAuMTksMCwwLDAsMSwwLDBdLFstMC4yNSwtMC4xOSwwLDAsMCwxLDAsMF0sWy0wLjI1LDAuMTksMCwwLDAsMSwwLDBdLFswLjEsLTAuMTksMCwwLDAsMSwwLDBdLFswLjEsMC4xOSwwLDAsMCwxLDAsMF0sWzAuOCwtMC4xOSwwLDAsMCwxLDAsMF0sWzAuOCwwLjE5LDAsMCwwLDEsMCwwXV0sImluZGljZXMiOlswLDIsMSwxLDIsMywyLDQsMywzLDQsNSw0LDYsNSw1LDYsN10sImxpbmVhckNvbG9yIjpbMC44LDAuMTgsMC4wNDVdLCJtZXRhbGxpY1JvdWdobmVzcyI6eyJtZXRhbGxpYyI6MC4xMiwicm91Z2huZXNzIjowLjY1fX0=",
+  "joints": [
+    {
+      "id": 1,
+      "parent": null,
+      "rest": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+        1.0,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "id": 2,
+      "parent": 0,
+      "rest": [
+        -0.25,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+        1.0,
+        1,
+        1,
+        1
+      ]
+    }
+  ],
+  "influences": [
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0.75,
+        0.25,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0.75,
+        0.25,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0.35,
+        0.65,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0.35,
+        0.65,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0,
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "joints": [
+        0,
+        1,
+        0,
+        0
+      ],
+      "weights": [
+        0,
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "clip": {
+    "duration": 2,
+    "tracks": [
+      {
+        "joint": 1,
+        "keys": [
+          {
+            "time": 0,
+            "local": [
+              -0.25,
+              0,
+              0,
+              0,
+              0,
+              -0.6051864057360395,
+              0.7960837985490559,
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "time": 1,
+            "local": [
+              -0.25,
+              0,
+              0,
+              0,
+              0,
+              0.0,
+              1.0,
+              1,
+              1,
+              1
+            ]
+          },
+          {
+            "time": 2,
+            "local": [
+              -0.25,
+              0,
+              0,
+              0,
+              0,
+              0.6051864057360395,
+              0.7960837985490559,
+              1,
+              1,
+              1
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

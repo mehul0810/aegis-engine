@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 @testable import AegisPlatform
@@ -67,27 +68,18 @@ final class NativeStreetSceneTests: XCTestCase {
 
     func testNativeSkinReducerAndDirectSDRAndHDRPasses() async throws {
         try await MainActor.run {
-            let (table, snapshot) = try Self.config()
-            let entry = table.entries[0]
-            let transform = try XCTUnwrap(Skeleton.Transform())
-            let joints = [
-                Skeleton.Joint(id: 1, parentIndex: nil, restLocal: transform),
-                Skeleton.Joint(id: 2, parentIndex: 0, restLocal: transform)
-            ]
-            let skeleton = try XCTUnwrap(Skeleton(id: 5, joints: joints, maximumJoints: 2))
-            let wrong = try XCTUnwrap(Skeleton(id: 6, joints: joints, maximumJoints: 2))
-            let lifted = try XCTUnwrap(Skeleton.Transform(translation: [0, 1.6, 0]))
-            let clip = try XCTUnwrap(SkeletalClip(skeleton: skeleton, durationSeconds: 1, tracks: [
-                .init(jointIndex: 0, keyframes: [.init(timeSeconds: 0, transform: transform),
-                                                 .init(timeSeconds: 1, transform: lifted)])
-            ], maximumKeyframes: 2))
-            let pose = try XCTUnwrap(clip.sample(at: 0.5))
+            let (staticTable, snapshot) = try Self.config()
+            let asset = try SkinnedMeshPack.bundledLab()
+            let handle = staticTable.entries[0].handle
+            let table = try XCTUnwrap(SceneMeshResourceTable([
+                .init(handle: handle, mesh: asset.binding.mesh), staticTable.entries[1]
+            ]))
+            let skeleton = asset.binding.skeleton
+            let wrong = try XCTUnwrap(Skeleton(id: 6, joints: skeleton.joints, maximumJoints: 2))
+            let pose = try XCTUnwrap(asset.clip.sample(at: 1.75))
             let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
             let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
-            let influence = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))
-            let binding = try XCTUnwrap(SkinBinding(skeleton: skeleton, mesh: entry.mesh,
-                                                   influences: Array(repeating: influence, count: entry.mesh.vertices.count)))
-            let skin = StreetMeshSkin(handle: entry.handle, binding: binding, framesInFlight: 3, budgetBytes: 4096)
+            let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: 4096)
             let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: skeleton.restPose)
             let config = try XCTUnwrap(NativeStreetScene(meshTable: table, initialFrame: initial, skin: skin) { frame, input in
                 if input.reset { return initial }

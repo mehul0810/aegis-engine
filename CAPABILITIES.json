@@ -298,12 +298,14 @@
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, then evaluates rest and animated poses into skinning palettes.",
-      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. Rig and clip import and production verification remain open.",
+      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Direct DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
         "Sources/Core/SkeletalClip.swift",
         "Tests/Unit/SkeletalClipTests.swift",
+        "Sources/Assets/SkinnedMeshPack.swift",
+        "Tests/Security/SkinnedMeshPackTests.swift",
         "Benchmarks/GPU/SkinningReference.swift",
         "Sources/Render/SkinDeformationPass.swift",
         "Tests/Rendering/SkinDeformationPassTests.swift",
@@ -570,7 +572,7 @@
       "maturityLevel": 0,
       "maturity": "planned",
       "summary": "The current street lab can represent a placeholder player and has camera continuity utilities.",
-      "limitations": "Core validates the rig, and the opt-in native scene draws it using Metal skinning and game-owned input. Bounded clip sampling is available. Asset import, clip blending, facial animation, and production validation remain open.",
+      "limitations": "Core validates the rig, and the opt-in native scene draws it using Metal skinning and game-owned input. A bounded self-contained rig pack and clip sampler are available. Direct DCC import, clip blending, facial animation, and production validation remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Documentation/architecture/charter.md"
@@ -749,7 +751,7 @@
         "gameplay_sdk_and_audio",
         "entity_component_system"
       ],
-      "nextGate": "Verify the native rig sample in visible play and add bounded rig and clip import for an original representative actor. Profile pose and deformation costs before supporting multiple independent actors.",
+      "nextGate": "Verify a representative original actor in visible play. Add an exporter or bounded DCC rig-and-clip importer, then profile pose and deformation costs before supporting multiple independent actors.",
       "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
       "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
       "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",

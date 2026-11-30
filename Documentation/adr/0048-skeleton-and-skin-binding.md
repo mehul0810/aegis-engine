@@ -139,3 +139,13 @@ without a GPU or window and verifies the scrub, pose switch and reset.
 The native SDR and HDR-resolved tests drive an interpolated pose through Metal.
 Clip import, blending between clips, event tracks and representative playback
 cost remain open.
+
+## Data-driven rig fixture
+
+AegisAssets now loads a self-contained [rig and clip pack](../development/skinned-mesh.md).
+The lab consumes the bundled file instead of constructing its mesh, weights
+and tracks in Swift. It reuses static mesh decoding, Core rig validation and
+the native pose reducer. Apply the shared JSON shape scan to both pack
+layers before decoding. Keep direct glTF rig import as a separate gate
+because hierarchy conversion and explicit inverse binds need their own
+validated source contract.

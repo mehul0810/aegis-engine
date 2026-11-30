@@ -74,7 +74,9 @@ public enum GLTFStaticMeshCompiler {
     private static func compileJSON(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> Data {
         guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
-        try JSONShape.validate(source)
+        do { try JSONPackShape.validate(source, maximumTokens: 100_000) }
+        catch JSONPackShape.Rejection.tooLarge { throw GLTFStaticMeshCompilerError.tooLarge }
+        catch { throw GLTFStaticMeshCompilerError.malformed }
         let root: [String: Any]
         do {
             guard let object = try JSONSerialization.jsonObject(with: source) as? [String: Any] else {
@@ -808,36 +810,5 @@ public enum GLTFStaticMeshCompiler {
     private static func numberVector(_ value: Any, count: Int) throws -> [Double] {
         guard let items = value as? [Any], items.count == count else { throw GLTFStaticMeshCompilerError.malformed }
         return try items.map(number)
-    }
-}
-
-private enum JSONShape {
-    static func validate(_ data: Data) throws {
-        var depth = 0
-        var tokens = 0
-        var inString = false
-        var escaped = false
-        for byte in data {
-            if inString {
-                if escaped { escaped = false }
-                else if byte == 0x5c { escaped = true }
-                else if byte == 0x22 { inString = false }
-                continue
-            }
-            switch byte {
-            case 0x22: inString = true; tokens += 1
-            case 0x7b, 0x5b:
-                depth += 1
-                tokens += 1
-                guard depth <= 16 else { throw GLTFStaticMeshCompilerError.malformed }
-            case 0x7d, 0x5d:
-                depth -= 1
-                guard depth >= 0 else { throw GLTFStaticMeshCompilerError.malformed }
-            case 0x2c, 0x3a: tokens += 1
-            default: break
-            }
-            guard tokens <= 100_000 else { throw GLTFStaticMeshCompilerError.tooLarge }
-        }
-        guard depth == 0, !inString, !escaped else { throw GLTFStaticMeshCompilerError.malformed }
     }
 }
