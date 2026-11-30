@@ -46,11 +46,11 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     let sun = simd_normalize(SIMD3<Float>(-0.64, 0.74, 0.33))
     enum Material { case legacy, textured, scalar, texturedScalar, mapped }
     func makeMesh(casterDistance: Float?, material: Material, casterShift: SIMD2<Float> = .zero,
-                  casterHalf: SIMD2<Float>? = nil) throws -> SceneMesh {
+                  casterHalf: SIMD2<Float>? = nil, translation: SIMD3<Float> = .zero) throws -> SceneMesh {
         let normal: SIMD3<Float> = [0, 0, 1]
         let tangent: SIMD4<Float>? = material == .mapped ? [1, 0, 0, 1] : nil
         func vertex(_ position: SIMD3<Float>, _ uv: SIMD2<Float>) -> SceneMesh.Vertex {
-            SceneMesh.Vertex(position: position, normal: normal, uv: uv, tangent: tangent)
+            SceneMesh.Vertex(position: position + translation, normal: normal, uv: uv, tangent: tangent)
         }
         var vertices = [vertex([-4, -1, 9], [0, 0]), vertex([4, -1, 9], [1, 0]),
                         vertex([4, 6, 9], [1, 1]), vertex([-4, 6, 9], [0, 1])]
@@ -84,7 +84,7 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     func capture(_ mesh: SceneMesh?, shadow: StreetDirectionalShadow?, palette: StreetInstancedMaterials? = nil,
                  hdr: Bool = false, light: ScenePointLight? = nil, rawHDR: Bool = false,
                  environment: StreetEnvironment? = nil,
-                 snapshot: SceneSnapshot? = nil, street: StreetLayout? = nil, resolution: Int = 256) throws -> Data {
+                 snapshot: SceneSnapshot? = nil, boxes: BoxSceneSnapshot? = nil, street: StreetLayout? = nil, resolution: Int = 256) throws -> Data {
         let size = resolution
         let format: MTLPixelFormat = hdr || rawHDR ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
         let renderer = try StreetRenderer(color: format, layout: street ?? layout, decoration: mesh, pointLight: light,
@@ -108,7 +108,13 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         pass.depthAttachment.texture = depth
         pass.depthAttachment.loadAction = .clear; pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
-        guard renderer.encode(scene: snapshot ?? scene, aspect: 1, pass: pass, command: command) else { throw ShadowReferenceError.resource }
+        let encoded: Bool
+        if let boxes {
+            encoded = renderer.encode(snapshot: boxes, aspect: 1, pass: pass, command: command)
+        } else {
+            encoded = renderer.encode(scene: snapshot ?? scene, aspect: 1, pass: pass, command: command)
+        }
+        guard encoded else { throw ShadowReferenceError.resource }
         let output: any MTLTexture
         if hdr && !rawHDR {
             let resolvedDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
@@ -144,6 +150,38 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         }
     }
     let regular = try options()
+    guard let following = StreetDirectionalShadow(center: target, radius: regular.radius, anchor: .viewTarget) else {
+        throw ShadowReferenceError.resource
+    }
+    let lightRight = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), sun))
+    var trackedAtStart: Data?
+    for distance: Float in [0, 24, -24, 0] {
+        let offset = lightRight * distance
+        guard let view = BoxSceneSnapshot(eye: eye + offset, target: target + offset, boxes: []) else {
+            throw ShadowReferenceError.resource
+        }
+        let receiver = try makeMesh(casterDistance: nil, material: .scalar, translation: offset)
+        let caster = try makeMesh(casterDistance: 10, material: .scalar, casterHalf: [0.5, 0.5],
+                                  translation: offset)
+        let lit = try capture(caster, shadow: nil, boxes: view)
+        let noCaster = try capture(receiver, shadow: nil, boxes: view)
+        let fixed = try capture(caster, shadow: regular, boxes: view)
+        let tracked = try capture(caster, shadow: following, boxes: view)
+        let trackedWithoutCaster = try capture(receiver, shadow: following, boxes: view)
+        let fixedDrop = darkening(rgb(lit), rgb(fixed))
+        let trackedDrop = darkening(rgb(lit), rgb(tracked))
+        print("View-target shadow offset \(distance) m: fixed/follow center darkening \(fixedDrop)/\(trackedDrop), follow changed \(changedPixels(lit, tracked)) pixels.")
+        guard lit == noCaster, trackedWithoutCaster == noCaster, trackedDrop > 20,
+              distance == 0 ? fixedDrop > 20 : fixed == lit else {
+            throw ShadowReferenceError.invalid("view-target coverage or matched caster controls failed")
+        }
+        if distance == 0 {
+            if let trackedAtStart, tracked != trackedAtStart {
+                throw ShadowReferenceError.invalid("return to the initial target changed shadow pixels")
+            }
+            trackedAtStart = tracked
+        }
+    }
     let palette = StreetInstancedMaterials(road: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8),
                                            structures: SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7),
                                            vehicleBody: SceneMesh.MetallicRoughness(metallic: 0.7, roughness: 0.3))
@@ -544,6 +582,7 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         return (gpuStats, wallStats)
     }
     let off = try time(shadow: nil), on = try time(shadow: regular), filteredOn = try time(shadow: filtered)
+    let followingOn = try time(shadow: following)
     // Alternate order within each pair to reduce time-dependent GPU clock/load bias.
     // Both paths use the same geometry, pass and output; each renderer keeps its
     // own bounded shadow map, and each submission completes before the next.
@@ -606,6 +645,9 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
     print("Same scene and depth map, hard → filtered shadow:")
     report("GPU", on.0, filteredOn.0)
     report("CPU submission + GPU wait", on.1, filteredOn.1)
+    print("Same scene and texture size, fixed hard → view-target hard:")
+    report("GPU", on.0, followingOn.0)
+    report("CPU submission + GPU wait", on.1, followingOn.1)
     print("Same scene, hard ↔ filtered alternating order; 10 warmup pairs + 120 measured pairs:")
     report("GPU", alternating.0, alternating.1)
     report("CPU submission + GPU wait", alternating.2, alternating.3)

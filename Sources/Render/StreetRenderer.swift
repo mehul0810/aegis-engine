@@ -130,6 +130,7 @@ public final class StreetRenderer {
     private struct ShadowResources {
         let texture: any MTLTexture
         let pipeline: any MTLRenderPipelineState
+        let options: StreetDirectionalShadow
         let uniform: ShadowUniform
     }
     private let shadow: ShadowResources?
@@ -266,7 +267,7 @@ public final class StreetRenderer {
                 throw RenderError.resources
             }
             shadow = ShadowResources(texture: texture, pipeline: try device.makeRenderPipelineState(descriptor: shadowPipeline),
-                                     uniform: ShadowUniform(viewProjection: options.lightViewProjection,
+                                     options: options, uniform: ShadowUniform(viewProjection: options.lightViewProjection,
                                                             parameters: [options.depthBias, options.filtering == .filtered ? 1 : 0,
                                                                          1 / Float(StreetDirectionalShadow.resolution),
                                                                          1 / (4 * options.radius)]))
@@ -719,7 +720,12 @@ public final class StreetRenderer {
             }
             motionFrame = frame
         }
-        if let shadow {
+        let frameShadow = shadow.map { resource in
+            guard resource.options.anchor == .viewTarget else { return resource.uniform }
+            return ShadowUniform(viewProjection: resource.options.lightViewProjection(following: target),
+                                 parameters: resource.uniform.parameters)
+        }
+        if let shadow, var uniform = frameShadow {
             let shadowPass = MTLRenderPassDescriptor()
             shadowPass.depthAttachment.texture = shadow.texture
             shadowPass.depthAttachment.loadAction = .clear
@@ -731,7 +737,6 @@ public final class StreetRenderer {
             depthView.label = "Street directional shadow"
             depthView.setRenderPipelineState(shadow.pipeline)
             depthView.setDepthStencilState(depthState)
-            var uniform = shadow.uniform
             depthView.setVertexBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
             depthView.setVertexBuffer(mesh, offset: 0, index: 0)
             depthView.setVertexBuffer(street, offset: 0, index: 1)
@@ -774,8 +779,7 @@ public final class StreetRenderer {
         diffuseProbe?.shaderCoefficients.withUnsafeBytes {
             if let bytes = $0.baseAddress { view.setFragmentBytes(bytes, length: $0.count, index: 6) }
         }
-        if let shadow {
-            var uniform = shadow.uniform
+        if let shadow, var uniform = frameShadow {
             view.setFragmentBytes(&uniform, length: MemoryLayout<ShadowUniform>.stride, index: 2)
             view.setFragmentTexture(shadow.texture, index: 3)
         }

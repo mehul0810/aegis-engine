@@ -45,6 +45,28 @@ final class StreetDirectionalShadowTests: XCTestCase {
         for i in 0..<4 { XCTAssertEqual(hard.lightViewProjection[i], filtered.lightViewProjection[i]) }
     }
 
+    func testViewTargetSnapsInTheLightPlaneWithFixedDepth() throws {
+        let moving = try XCTUnwrap(StreetDirectionalShadow(center: [2, 1, -3], radius: 8, anchor: .viewTarget))
+        let fixed = try XCTUnwrap(StreetDirectionalShadow(center: moving.center, radius: moving.radius))
+        let oneTexel = StreetDirectionalShadow.lightRight * (2 * moving.radius / Float(StreetDirectionalShadow.resolution))
+        let origin = moving.lightViewProjection(following: .zero)
+        let smallStep = moving.lightViewProjection(following: oneTexel * 0.25)
+        let positive = moving.lightViewProjection(following: oneTexel * 0.75)
+        let negative = moving.lightViewProjection(following: oneTexel * -0.75)
+        let invalid = moving.lightViewProjection(following: [.nan, 0, 0])
+        let outside = moving.lightViewProjection(following: [0, 2049, 0])
+        for column in 0..<4 {
+            XCTAssertEqual(origin[column], smallStep[column])
+            XCTAssertEqual(invalid[column], fixed.lightViewProjection[column])
+            XCTAssertEqual(outside[column], fixed.lightViewProjection[column])
+            XCTAssertEqual(fixed.lightViewProjection(following: oneTexel)[column], fixed.lightViewProjection[column])
+        }
+        XCTAssertEqual(positive.columns.3.x, -2 / Float(StreetDirectionalShadow.resolution), accuracy: 0.000001)
+        XCTAssertEqual(negative.columns.3.x, 2 / Float(StreetDirectionalShadow.resolution), accuracy: 0.000001)
+        XCTAssertEqual(positive.columns.3.y, origin.columns.3.y)
+        XCTAssertEqual(positive.columns.3.z, fixed.lightViewProjection.columns.3.z)
+    }
+
     func testStreetBudgetRejectsUnboundedInputs() {
         let building = Bounds([-12, -10], [-9, -5])
         func layout(_ footprint: Bounds, _ count: Int) -> StreetLayout {

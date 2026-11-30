@@ -106,6 +106,7 @@ do {
     var frontageLab = false
     var shadowLab = false
     var filteredShadows = false
+    var followShadowTarget = false
     var environmentLab = false
     var hdrProbeURL: URL?
     var frustumCulling = false
@@ -148,6 +149,8 @@ do {
             shadowLab = true
         case "--filtered-shadows" where !filteredShadows:
             filteredShadows = true
+        case "--follow-shadow-target" where !followShadowTarget:
+            followShadowTarget = true
         case "--diffuse-linear-srgb-hdr" where hdrProbeURL == nil:
             guard let path = arguments.popFirst(), !path.isEmpty, !path.hasPrefix("--"), path.utf8.count <= 4096
             else { throw DemoArgumentsError.usage }
@@ -170,7 +173,7 @@ do {
             throw DemoArgumentsError.usage
         }
     }
-    guard !filteredShadows || shadowLab else { throw DemoArgumentsError.usage }
+    guard !(filteredShadows || followShadowTarget) || shadowLab else { throw DemoArgumentsError.usage }
     guard !galleryControls || gallery != nil else { throw DemoArgumentsError.usage }
     guard gallery == nil || (!materialLab && !mappedMaterialLab && !continuity) else { throw DemoArgumentsError.usage }
     let explicitScene: NativeStreetScene?
@@ -243,7 +246,8 @@ do {
     let shadow: StreetDirectionalShadow?
     if shadowLab {
         guard let options = StreetDirectionalShadow(center: [layout.playerStart.x, 2, layout.playerStart.y], radius: 24,
-                                                     filtering: filteredShadows ? .filtered : .hard)
+                                                     filtering: filteredShadows ? .filtered : .hard,
+                                                     anchor: followShadowTarget ? .viewTarget : .fixed)
         else { throw RenderError.resources }
         shadow = options
     } else {
@@ -288,7 +292,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --hardware-report | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

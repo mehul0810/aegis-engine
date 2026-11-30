@@ -221,8 +221,8 @@
     {
       "id": "directional_shadows",
       "area": "rendering",
-      "summary": "An opt-in bounded single directional shadow map has synthetic Metal controls.",
-      "limitations": "No cascaded shadow system or production-scene acceptance.",
+      "summary": "One opt-in directional shadow map supports a fixed or texel-snapped view-target anchor with synthetic Metal controls.",
+      "limitations": "Light-axis coverage stays fixed. Cascade splits, cross-fade, and production-scene acceptance remain open.",
       "evidence": [
         "Sources/Render/StreetDirectionalShadow.swift",
         "Benchmarks/GPU/ShadowReference.swift",
