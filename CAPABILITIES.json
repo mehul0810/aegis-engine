@@ -43,15 +43,17 @@
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "summary": "SwiftPM exposes engine library products and a native lab executable that can be inspected and consumed from Swift code.",
-      "limitations": "No stable external game SDK, project template, general scene API, or project generator is available; the platform interface is provisional.",
+      "summary": "A standalone SwiftPM sample pins a public AEGIS revision and consumes its native scene, mesh, and asset APIs without a local override.",
+      "limitations": "The sample covers a static scene and headless inspection. A stable game SDK, game-owned updates, packaging, and a general project generator remain open.",
       "evidence": [
         "Package.swift",
         "README.md",
+        "Samples/PinnedScene/Package.swift",
+        "Samples/PinnedScene/Sources/PinnedScene/main.swift",
         "Documentation/architecture/ai-compatible-development.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "repository.ai_tool_workflow"
       ]
@@ -745,8 +747,8 @@
         "ai_programmatic_game_workflow",
         "visual_quality_assurance"
       ],
-      "nextGate": "Create a clean-room sample consumer that pins an exact AEGIS revision, discovers available public capabilities, generates/loads a small original scene from structured source, builds and runs headlessly with actionable diagnostics.",
-      "technicalDebt": "Instructions and a capability registry exist, but there is no general project template, scene schema, packaging CLI, or independent-agent production trial.",
+      "nextGate": "Extend the exact-pin standalone scene sample with public game-owned updates and automated controls. Then exercise an independent coding agent building and packaging an original playable project.",
+      "technicalDebt": "The standalone sample has a local schema and headless inspection. A general project template, packaging CLI, and independent-agent production trial are still open.",
       "securityRisks": "Generated content and scripts are untrusted; avoid implicit code execution and keep workspace paths, subprocesses, and asset inputs constrained.",
       "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
       "hardwareValidationGaps": "No independent coding agent has completed and inspected a game in a clean external project checkout.",
