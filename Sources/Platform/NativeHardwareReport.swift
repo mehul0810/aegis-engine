@@ -1,3 +1,4 @@
+import AegisCore
 import AegisMetal
 import AppKit
 import CoreGraphics
@@ -74,5 +75,23 @@ public struct NativeHardwareReport: Encodable, Sendable {
         }
         gpu = device.map(GPU.init)
         display = screen.map(Display.init)
+    }
+
+    /// Intersects game-selected policy budgets with queried hardware ceilings.
+    /// Missing device, display or thermal information leaves this decision unavailable.
+    public func qualityDevice(physicalBudgetBytes: UInt64, gpuBudgetBytes: UInt64) -> QualityProfileAdvisor.Device? {
+        guard let gpu, let ceiling = display?.advertisedMaximumFPS else { return nil }
+        let thermal: QualityProfileAdvisor.Thermal
+        switch thermalState {
+        case "nominal": thermal = .nominal
+        case "fair": thermal = .fair
+        case "serious": thermal = .serious
+        case "critical": thermal = .critical
+        default: return nil
+        }
+        return .init(advertisedMaximumFPS: ceiling, physicalBudgetBytes: min(physicalBudgetBytes, physicalMemoryBytes),
+                     gpuBudgetBytes: min(gpuBudgetBytes, gpu.recommendedWorkingSetBytes),
+                     supportsSpatial: gpu.supportsMetalFXSpatial, supportsTemporal: gpu.supportsMetalFXTemporal,
+                     thermal: thermal)
     }
 }

@@ -524,12 +524,15 @@
     {
       "id": "hardware_adaptive_quality",
       "area": "performance",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "Presentation requests and selected device diagnostics exist in the native lab.",
-      "limitations": "No validated quality-tier policy dynamically balances display cadence, internal resolution, memory pressure, thermal state, and a minimum quality floor.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor.",
+      "limitations": "The advisor does not apply settings. Representative interactive measurements, pressure-aware runtime adaptation, transition validation and a second hardware configuration are open.",
       "evidence": [
-        "Sources/Platform/NativeStreetApp.swift",
+        "Sources/Core/QualityProfileAdvisor.swift",
+        "Tests/Unit/QualityProfileAdvisorTests.swift",
+        "Sources/Platform/NativeHardwareReport.swift",
+        "Documentation/adr/0050-measured-quality-advice.md",
         "Documentation/architecture/charter.md",
         "Documentation/architecture/runtime-plan.md"
       ],
@@ -713,7 +716,7 @@
         "hardware_adaptive_quality",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Compare the capability report on two distinct Apple GPU/display configurations. Implement a diagnostic-only profile recommendation driven by measured workloads and a game-defined quality floor before changing runtime settings.",
+      "nextGate": "Feed representative visible route measurements into the diagnostic advisor on two distinct Apple GPU/display configurations. Validate memory-pressure responses and quality transitions before enabling runtime adaptation.",
       "technicalDebt": "Requested cadence, advertised refresh and drawable dimensions are reported separately, but no runtime quality selector exists.",
       "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
       "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
