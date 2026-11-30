@@ -13,7 +13,8 @@ package final class RegisteredMeshMotionDiagnostic {
         }
     }
 
-    package static let packedActorLimit = 127
+    package static let packedActorLimit = 63
+    package static let packedStaticFaceLimit = 8191
 
     package struct Frame {
         package let hasPreviousFrame: Bool
@@ -69,6 +70,7 @@ package final class RegisteredMeshMotionDiagnostic {
     let pipeline: any MTLRenderPipelineState
     let staticPipeline: (any MTLRenderPipelineState)?
     let validatesStaticHistory: Bool
+    let encoding: SurfaceEncoding
     let staticHistorySampling: StreetStaticHistorySampling
     let coverage: any MTLTexture
     let coveragePipeline: any MTLRenderPipelineState
@@ -82,11 +84,12 @@ package final class RegisteredMeshMotionDiagnostic {
                  includeStaticProjections: Bool = false, validateStaticHistory: Bool = false,
                  staticHistorySampling: StreetStaticHistorySampling = .strictNearest, framesInFlight: Int = 1) throws {
         guard (1...2).contains(framesInFlight),
-              !validateStaticHistory || (includeStaticProjections && encoding == .unpackedReference),
+              !validateStaticHistory || includeStaticProjections,
               validateStaticHistory || staticHistorySampling == .strictNearest else {
             throw StreetMotionDiagnosticError.invalidConfiguration
         }
         self.framesInFlight = framesInFlight
+        self.encoding = encoding
         validatesStaticHistory = validateStaticHistory
         self.staticHistorySampling = staticHistorySampling
         guard (1...4096).contains(width), (1...2160).contains(height),
@@ -148,7 +151,9 @@ package final class RegisteredMeshMotionDiagnostic {
                 fragment = "street_combined_motion_static"
             }
             pipelineDescriptor.vertexFunction = library.makeFunction(name: vertex)
-            pipelineDescriptor.fragmentFunction = library.makeFunction(name: fragment)
+            pipelineDescriptor.fragmentFunction = validateStaticHistory
+                ? try library.makeFunction(name: fragment, constantValues: constants)
+                : library.makeFunction(name: fragment)
             staticPipeline = try device.makeRenderPipelineState(descriptor: pipelineDescriptor)
         } else {
             staticPipeline = nil

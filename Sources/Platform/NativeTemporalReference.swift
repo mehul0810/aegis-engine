@@ -4,12 +4,15 @@ import simd
 
 /// Opt-in native lab path for explicit rigid scenes. All commands use one queue.
 final class NativeTemporalReference {
-    static let bytesPerPixel = 8 + MixedTemporalResolve.bytesPerPixel
-        + RegisteredMeshMotionDiagnostic.SurfaceEncoding.unpackedReference.logicalBytesPerPixel
+    static func bytesPerPixel(encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding) -> Int {
+        8 + MixedTemporalResolve.bytesPerPixel + encoding.logicalBytesPerPixel
+    }
     private static let shifts: [SIMD2<Float>] = [[-0.25, -0.25], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25]]
 
     let width: Int
     let height: Int
+    let encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding
+    var logicalBytes: Int { width * height * Self.bytesPerPixel(encoding: encoding) }
     private let diagnostic: RegisteredMeshMotionDiagnostic
     private let resolve: MixedTemporalResolve
     private let raw: [any MTLTexture]
@@ -21,19 +24,22 @@ final class NativeTemporalReference {
     var contribution: any MTLTexture { resolve.contribution }
     private(set) var usedPreviousFrame = false
 
-    static func supports(width: Int, height: Int, recommendedBytes: UInt64) -> Bool {
+    static func supports(width: Int, height: Int, recommendedBytes: UInt64,
+                         encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding = .packed) -> Bool {
         guard (1...3840).contains(width), (1...2160).contains(height) else { return false }
-        let bytes = width * height * bytesPerPixel
+        let bytes = width * height * bytesPerPixel(encoding: encoding)
         return bytes <= 512 * 1024 * 1024 && (recommendedBytes == 0 || UInt64(bytes) <= recommendedBytes / 8)
     }
 
-    init(device: any MTLDevice, width: Int, height: Int) throws {
-        guard Self.supports(width: width, height: height, recommendedBytes: device.recommendedMaxWorkingSetSize)
+    init(device: any MTLDevice, width: Int, height: Int, encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding) throws {
+        guard Self.supports(width: width, height: height, recommendedBytes: device.recommendedMaxWorkingSetSize,
+                            encoding: encoding)
         else { throw RenderError.resources }
         self.width = width
         self.height = height
+        self.encoding = encoding
         diagnostic = try RegisteredMeshMotionDiagnostic(device: device, width: width, height: height,
-                                                        encoding: .unpackedReference, includeStaticProjections: true,
+                                                        encoding: encoding, includeStaticProjections: true,
                                                         validateStaticHistory: true, staticHistorySampling: .conservativeSubpixel,
                                                         framesInFlight: 2)
         resolve = try MixedTemporalResolve(device: device, width: width, height: height, policy: .rotate)

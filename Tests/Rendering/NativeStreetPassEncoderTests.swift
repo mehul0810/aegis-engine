@@ -7,7 +7,7 @@ import XCTest
 
 final class NativeStreetPassEncoderTests: XCTestCase {
     func testTemporalLabTargetBudgetIncludesAllHistoryTextures() {
-        let bytes = UInt64(3840 * 2160 * NativeTemporalReference.bytesPerPixel)
+        let bytes = UInt64(3840 * 2160 * NativeTemporalReference.bytesPerPixel(encoding: .packed))
         XCTAssertTrue(NativeTemporalReference.supports(width: 3840, height: 2160, recommendedBytes: bytes * 8))
         XCTAssertFalse(NativeTemporalReference.supports(width: 3840, height: 2160, recommendedBytes: bytes * 8 - 1))
         XCTAssertFalse(NativeTemporalReference.supports(width: .max, height: 1, recommendedBytes: 0))

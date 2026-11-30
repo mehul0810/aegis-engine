@@ -37,9 +37,7 @@ package final class NativeStreetPassEncoder {
     private let enablesTemporalReference: Bool
     private var temporalReference: NativeTemporalReference?
     package private(set) var usedTemporalPreviousFrame = false
-    package var temporalLogicalBytes: Int? {
-        temporalReference.map { $0.width * $0.height * NativeTemporalReference.bytesPerPixel }
-    }
+    package var temporalLogicalBytes: Int? { temporalReference?.logicalBytes }
     package var temporalContribution: (any MTLTexture)? { temporalReference?.contribution }
     private let device: any MTLDevice
     private var radiance: [(any MTLTexture)?]
@@ -103,14 +101,16 @@ package final class NativeStreetPassEncoder {
         usedTemporalPreviousFrame = false
         if enablesTemporalReference, case let .explicit(snapshot) = input, let resolve {
             let width = frame.output.width, height = frame.output.height
+            let encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding = renderer.supportsPackedStaticHistory ? .packed : .unpackedReference
             if NativeTemporalReference.supports(width: width, height: height,
-                                                 recommendedBytes: device.recommendedMaxWorkingSetSize),
+                                                 recommendedBytes: device.recommendedMaxWorkingSetSize,
+                                                 encoding: encoding),
                frame.pass.depthAttachment.texture?.storageMode != .memoryless {
-                if temporalReference?.width != width || temporalReference?.height != height {
+                if temporalReference?.width != width || temporalReference?.height != height || temporalReference?.encoding != encoding {
                     // Retire the prior dimensions before allocating another set.
                     guard temporalReference?.hasPendingCommands != true else { return .rejected }
                     temporalReference = nil
-                    temporalReference = try? NativeTemporalReference(device: device, width: width, height: height)
+                    temporalReference = try? NativeTemporalReference(device: device, width: width, height: height, encoding: encoding)
                 }
                 guard let temporalReference,
                       let source = try? temporalReference.encode(renderer: renderer, snapshot: snapshot,

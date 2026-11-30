@@ -241,7 +241,6 @@ final class RegisteredMeshMotionTests: XCTestCase {
                                                  alternateRenderer: replacementRenderer)
         XCTAssertTrue(replacedVectors.allSatisfy { $0 == .zero })
         XCTAssertThrowsError(try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
-                                                                   includeStaticProjections: true,
                                                                    validateStaticHistory: true))
         let exactProbe = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
                                                              encoding: .unpackedReference, includeStaticProjections: true,
@@ -345,6 +344,23 @@ final class RegisteredMeshMotionTests: XCTestCase {
         let (_, fineReveal) = try sampleGround(newStreet, previous: fineBlocked)
         XCTAssertEqual(fineReveal.z, 1)
         XCTAssertEqual(fineReveal.w, 0)
+        let packedStatic = try RegisteredMeshMotionDiagnostic(device: device, width: side, height: side,
+                                                               includeStaticProjections: true, validateStaticHistory: true,
+                                                               staticHistorySampling: .conservativeSubpixel)
+        let (packedStart, _, _) = try render(oldStreet, previous: nil, probe: packedStatic)
+        let (packedFrame, packed, packedColor) = try render(newStreet, previous: packedStart, probe: packedStatic)
+        XCTAssertEqual(packedColor, subpixelColor)
+        let packedCount = staticPixels.filter { packed[$0].w == 1 }.count
+        XCTAssertGreaterThan(packedCount * 10, subpixelCount * 9)
+        XCTAssertTrue(packed.indices.allSatisfy { index in
+            let p = packed[index], exact = subpixel[index]
+            return p.x == exact.x && p.y == exact.y && p.z == exact.z && p.w <= exact.w
+        })
+        let (packedOccluded, _, _) = try render(occludedRoad, previous: packedFrame, probe: packedStatic)
+        let (_, packedReveal, _) = try render(newStreet, previous: packedOccluded, probe: packedStatic)
+        XCTAssertEqual(packedReveal[groundIndex].z, 1)
+        XCTAssertEqual(packedReveal[groundIndex].w, 0)
+        print("Packed mixed history: \(packedCount) / \(subpixelCount) exact static pan samples.")
         print("Subpixel static pan: \(acceptedInMotion) strict → \(subpixelCount) subpixel; grazing and reveal rejected.")
         print("Sampled static history: \(accepts.count) stationary, \(acceptedInMotion) in motion; road reveal rejected.")
         print("Mixed motion: \(staticPixels.count) static, \(rigidPixels.count) rigid pixels, road max error \(roadError) px.")

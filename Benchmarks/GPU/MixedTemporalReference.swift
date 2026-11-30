@@ -29,7 +29,8 @@ final class MixedTemporalHarness {
 
     init(device: any MTLDevice, layout: StreetLayout, material: StreetFrontageMaterial,
          table: SceneMeshResourceTable, width: Int = mixedSide, height: Int = mixedSide, capture: Bool = true,
-         historyPolicy: MixedTemporalResolve.HistoryPolicy = .rotate) throws {
+         historyPolicy: MixedTemporalResolve.HistoryPolicy = .rotate,
+         historyEncoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding = .unpackedReference) throws {
         guard [mixedSide, 1280, 3840].contains(width), (1...2160).contains(height),
               let plan = OffscreenFramePlan(width: width, height: height, maximumBufferBytes: device.maxBufferLength,
                                              budgetBytes: 192 * 1024 * 1024, hdr: true) else { throw RenderError.resources }
@@ -49,7 +50,7 @@ final class MixedTemporalHarness {
         }
         renderer = try StreetRenderer(device: device, color: ToneMapPass.sceneFormat,
                                       layout: layout, frontageMaterial: material, meshTable: table)
-        probe = try RegisteredMeshMotionDiagnostic(device: device, width: width, height: height, encoding: .unpackedReference,
+        probe = try RegisteredMeshMotionDiagnostic(device: device, width: width, height: height, encoding: historyEncoding,
                                                     includeStaticProjections: true, validateStaticHistory: true,
                                                     staticHistorySampling: .conservativeSubpixel)
         targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
@@ -202,6 +203,10 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
     let (layout, material, table, handle) = try mixedFixture(oblique: oblique)
     let harness = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table)
     let copied = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table, historyPolicy: .copy)
+    let packed = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table,
+                                         historyEncoding: .packed)
+    var packedPrevious: RegisteredMeshMotionDiagnostic.Frame?
+    var exactContribution = 0, packedContribution = 0
     var copiedPrevious: RegisteredMeshMotionDiagnostic.Frame?
     let count = mixedSide * mixedSide
     var previous: MixedCapture?
@@ -216,6 +221,20 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
         guard copiedFrame.color == capture.color, copiedFrame.vectors == capture.vectors,
               copiedFrame.resolved == capture.resolved, copiedFrame.contribution == capture.contribution else {
             throw RenderError.badCommand("Rotating raw targets changed the temporal reference")
+        }
+        let packedFrame = try packed.draw(scene, shift: shift, previous: packedPrevious, diagnostic: true)
+        packedPrevious = packedFrame.frame
+        guard packedFrame.color == capture.color else { throw RenderError.badCommand("Packed history changed scene color") }
+        for index in capture.vectors.indices {
+            let a = capture.vectors[index], b = packedFrame.vectors[index]
+            let contribution = packedFrame.contribution[index]
+            guard a.x == b.x, a.y == b.y, a.z == b.z, b.w <= a.w,
+                  contribution <= capture.contribution[index],
+                  packedFrame.resolved[index] == (contribution == 0 ? capture.color[index] : capture.resolved[index]) else {
+                throw RenderError.badCommand("Packed history broadened acceptance or changed the selected color")
+            }
+            if capture.resolved[index] != capture.color[index] { exactContribution += 1 }
+            if packedFrame.resolved[index] != capture.color[index] { packedContribution += 1 }
         }
         let control = try harness.draw(scene, shift: shift, previous: nil, diagnostic: false)
         guard capture.color == control.color else { throw RenderError.badCommand("Mixed diagnostic changed the shifted color input") }
@@ -303,12 +322,35 @@ private func runMixedTemporalTrial(device: any MTLDevice, oblique: Bool) throws 
     print(String(format: "%@ RMS %.6f → %.6f; screen-space residual change %.6f → %.6f; grid convergence %.6f.",
                  name, baseline, candidate, baselineChange, candidateChange, convergence))
     print("Copy, rotation, and CPU matched RGBA16Float rounding and contribution at every pixel. Changed contribution \(quality.used) of \(quality.eligible) eligible; revealed \(quality.revealed), altered \(quality.alteredReveal).")
+    guard packedContribution * 10 > exactContribution * 9 else {
+        throw RenderError.badCommand("Packed mixed history lost too much contribution")
+    }
+    print("Packed history changed \(packedContribution) of \(exactContribution) exact-reference pixels without adding accepted samples.")
     return convergence < baseline * 0.2 && candidate < baseline && candidateChange < baselineChange && quality.alteredReveal == 0
+}
+
+private func checkPackedNearDepth(device: any MTLDevice) throws {
+    let (layout, material, table, _) = try mixedFixture(oblique: false)
+    guard let scene = BoxSceneSnapshot(eye: [8.5, 2.2, 0], target: [9, 2.2, 0],
+                                        boxes: [], meshPlacements: []) else { throw RenderError.resources }
+    let exact = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table)
+    let packed = try MixedTemporalHarness(device: device, layout: layout, material: material, table: table,
+                                          historyEncoding: .packed)
+    let a = try exact.draw(scene, shift: .zero, previous: nil, diagnostic: true)
+    let b = try packed.draw(scene, shift: .zero, previous: nil, diagnostic: true)
+    let exactFrame = try exact.draw(scene, shift: .zero, previous: a.frame, diagnostic: true)
+    let packedFrame = try packed.draw(scene, shift: .zero, previous: b.frame, diagnostic: true)
+    let center = (mixedSide / 2) * mixedSide + mixedSide / 2
+    guard exactFrame.vectors[center].w == 1, packedFrame.vectors[center].z == 1, packedFrame.vectors[center].w == 0,
+          packedFrame.color == exactFrame.color else {
+        throw RenderError.badCommand("Packed static history accepted a depth outside the supported range")
+    }
 }
 
 func runMixedTemporalReference() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
     print("\(device.name), 128 × 128 linear HDR offscreen, 8 × 8 and 12 × 12 same-frame raster grids.")
+    try checkPackedNearDepth(device: device)
     let front = try runMixedTemporalTrial(device: device, oblique: false)
     let holdout = try runMixedTemporalTrial(device: device, oblique: true)
     print(front && holdout ? "Mixed temporal quality gates passed on both fixtures." : "Mixed temporal candidate rejected by one or more quality gates.")

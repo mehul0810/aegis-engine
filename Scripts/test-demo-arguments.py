@@ -115,7 +115,7 @@ class DemoArgumentsTest(unittest.TestCase):
             pixels = row["width"] * row["height"]
             self.assertEqual(row["outputPixels"], pixels)
             self.assertEqual(row["hdrOnlyLogicalBytes"], pixels * 8)
-            self.assertEqual(row["temporalLogicalBytes"], pixels * 60)
+            self.assertEqual(row["temporalLogicalBytes"], pixels * 52)
             self.assertEqual(row["resetContributedPixels"], 0)
             self.assertGreater(row["contributedPixels"], 0)
             self.assertLessEqual(row["contributedPixels"], pixels)
@@ -141,7 +141,7 @@ class DemoArgumentsTest(unittest.TestCase):
         for phase in phases:
             self.assertFalse(phase["firstFrameUsedHistory"])
             self.assertTrue(phase["secondFrameUsedHistory"])
-            self.assertEqual(phase["logicalTemporalBytes"], phase["width"] * phase["height"] * 60)
+            self.assertEqual(phase["logicalTemporalBytes"], phase["width"] * phase["height"] * 52)
             self.assertGreaterEqual(phase["memory"]["metalAllocatedBytes"], 0)
         teardown = report["afterTeardown"]
         self.assertEqual([phase["requestedDelayMS"] for phase in teardown], [0, 100, 500, 1500])

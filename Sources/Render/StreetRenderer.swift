@@ -591,6 +591,10 @@ public final class StreetRenderer {
                           referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform)
     }
 
+    package var supportsPackedStaticHistory: Bool {
+        instanceCount <= RegisteredMeshMotionDiagnostic.packedStaticFaceLimit / 6
+    }
+
     /// Offscreen probe, serial by default. Submit a successful encode in order.
     /// History requires the latest completed receipt. Pass nil on cuts, skips,
     /// errors or changed targets. Copy shared vectors inside their own command.
@@ -602,6 +606,7 @@ public final class StreetRenderer {
                                             rasterShiftPixels: SIMD2<Float> = .zero) -> RegisteredMeshMotionDiagnostic.Frame? {
         let output = diagnostic.texture
         guard supportsMeshMotionCoverage,
+              !diagnostic.validatesStaticHistory || diagnostic.encoding == .unpackedReference || supportsPackedStaticHistory,
               let color = pass.colorAttachments[0].texture, let depth = pass.depthAttachment.texture,
               output.device === device, color.device === device, depth.device === device, command.retainedReferences,
               color.pixelFormat == sceneColorFormat,
