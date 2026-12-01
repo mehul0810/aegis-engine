@@ -530,8 +530,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and a CPU arbitrary-HDR alias MIS reference against numerical controls.",
-      "limitations": "The lower-budget image estimator misses a smooth-metal case. The arbitrary-HDR CPU reference has no GPU runtime result; analytic MIS has high isolated 4K cost. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.",
+      "summary": "Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and a CPU arbitrary-HDR alias MIS reference against numerical controls. PlanarReflectionView supplies an experimental mirrored projection and clip plane for local geometry.",
+      "limitations": "The lower-budget image estimator misses a smooth-metal case. The arbitrary-HDR CPU reference has no GPU runtime result; analytic MIS has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/adr/0018-prefiltered-probe-evaluation.md",
@@ -541,7 +541,10 @@
         "Benchmarks/GPU/DirectionalProbeReport.swift",
         "Benchmarks/GPU/DirectionalProbeSampling.swift",
         "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
-        "Scripts/test-ibl-hdr-importance.py"
+        "Scripts/test-ibl-hdr-importance.py",
+        "Sources/Core/PlanarReflectionView.swift",
+        "Tests/Unit/PlanarReflectionViewTests.swift",
+        "Documentation/adr/0078-planar-reflection-view.md"
       ],
       "dependencies": [
         "pbr_materials_and_hdr",
