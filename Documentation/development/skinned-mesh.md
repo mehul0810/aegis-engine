@@ -34,6 +34,13 @@ binding through `StreetMeshSkin` and sample `asset.clip` for the initial
 and later frames of a `NativeStreetScene.SkinnedFrame`. The game owns clip
 time and reset. The rig lab demonstrates the public API.
 
+To correct an existing two-segment pose toward a local-space target, use
+[`TwoBoneReach.solve`](../../Sources/Core/TwoBoneReach.swift). It keeps the
+root and segment lengths, uses a caller-supplied bend direction,
+and clamps targets outside the chain's reach. A parallel bend direction falls
+back to the original joint. The caller supplies terrain contacts
+and applies the resulting joint positions to its own deformation path.
+
     swift run -c release aegis-demo --rig-clip-check
 
 This is an engine-specific authoring format. Direct glTF skin and animation
