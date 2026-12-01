@@ -393,6 +393,19 @@
       ]
     },
     {
+      "id": "camera_occluder_local_origin",
+      "area": "camera",
+      "summary": "Camera-only 3D occluder boxes can share a finite world-space origin while retaining bounded local coordinates and the existing world-space wall checks.",
+      "limitations": "Each group accepts up to 64 boxes within local ±1024 coordinates. Callers select groups and account for Float precision at their world coordinates. Collision volumes do not affect gameplay physics.",
+      "evidence": [
+        "Sources/Core/FollowCamera.swift",
+        "Tests/Unit/FollowCameraTests.swift"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "heightfield_normal",
       "area": "geometry",
       "summary": "Core computes an upward-facing heightfield normal from four opposite height samples and caller-specified axis spacing.",

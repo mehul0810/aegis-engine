@@ -8,3 +8,4 @@
 - Added a bounded reader for caller-described, tightly packed RGBA8 raster files.
 - Added a critically damped three-component response for constant targets.
 - Added centered heightfield normal sampling with independent axis spacing.
+- Added finite world origins for bounded camera occluder groups.

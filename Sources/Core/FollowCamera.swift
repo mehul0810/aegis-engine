@@ -1,6 +1,7 @@
 import simd
 
-/// Optional, camera-only world-space boxes. These do not affect walking or vehicle collision.
+/// Optional camera-only boxes, expressed relative to a shared world-space origin.
+/// These do not affect walking or vehicle collision.
 public struct CameraOccluders: Sendable {
     public struct Volume: Sendable {
         public let lower: SIMD3<Float>
@@ -17,14 +18,25 @@ public struct CameraOccluders: Sendable {
     }
 
     public static let limit = 64
-    public static let empty = CameraOccluders(validated: [])
+    public static let empty = CameraOccluders(validated: [], origin: .zero)
     let volumes: [Volume]
+    public let origin: SIMD3<Float>
 
-    private init(validated: [Volume]) { volumes = validated }
+    private init(validated: [Volume], origin: SIMD3<Float>) {
+        volumes = validated
+        self.origin = origin
+    }
 
     public init?(_ volumes: [Volume]) {
+        self.init(volumes, origin: .zero)
+    }
+
+    /// Places the bounded local volumes at a finite world-space origin.
+    public init?(_ volumes: [Volume], origin: SIMD3<Float>) {
         guard volumes.count <= Self.limit else { return nil }
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return nil }
         self.volumes = volumes
+        self.origin = origin
     }
 }
 
@@ -85,9 +97,11 @@ public enum FollowCamera {
               anchor.x.isFinite, anchor.y.isFinite,
               (0..<3).allSatisfy({ target[$0].isFinite && eye[$0].isFinite }) else { return eye }
         let delta = eye - target
+        let localTarget = target - occluders.origin
         let originalArm = SIMD2<Float>(eye.x, eye.z) - anchor
         let armSquared = simd_length_squared(originalArm)
-        guard armSquared.isFinite, armSquared > 0, simd_length_squared(delta).isFinite else { return eye }
+        guard armSquared.isFinite, armSquared > 0, simd_length_squared(delta).isFinite,
+              localTarget.x.isFinite, localTarget.y.isFinite, localTarget.z.isFinite else { return eye }
         var fraction: Float = 1
         var hit = false
         let padding: Float = 0.15
@@ -99,13 +113,13 @@ public enum FollowCamera {
                 let lower = volume.lower[axis] - padding
                 let upper = volume.upper[axis] + padding
                 if delta[axis] == 0 {
-                    if target[axis] < lower || target[axis] > upper {
+                    if localTarget[axis] < lower || localTarget[axis] > upper {
                         intersects = false
                         break
                     }
                 } else {
-                    let a = (lower - target[axis]) / delta[axis]
-                    let b = (upper - target[axis]) / delta[axis]
+                    let a = (lower - localTarget[axis]) / delta[axis]
+                    let b = (upper - localTarget[axis]) / delta[axis]
                     enter = max(enter, min(a, b))
                     leave = min(leave, max(a, b))
                     if enter > leave {

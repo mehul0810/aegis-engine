@@ -95,4 +95,60 @@ final class FollowCameraTests: XCTestCase {
         XCTAssertEqual(FollowCamera.clearEye(anchor: [0, 0], target: [0, 1, 1], eye: extremeEye,
                                              blockers: [], occluders: volumes), extremeEye)
     }
+
+    func testTranslatedOccluderRetainsPaddingAndWorldCoordinates() throws {
+        let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 2, -3.5], upper: [1, 4, -2.5]))
+        let original = try XCTUnwrap(CameraOccluders([plate]))
+        let zeroOrigin = try XCTUnwrap(CameraOccluders([plate], origin: .zero))
+        let target: SIMD3<Float> = [0, 1, 6], eye: SIMD3<Float> = [0, 3, -4]
+        let baseline = FollowCamera.clearEye(anchor: [0, 0], target: target, eye: eye,
+                                             blockers: [], occluders: original)
+        XCTAssertEqual(baseline.z, -2.35, accuracy: 0.0001)
+        XCTAssertEqual(FollowCamera.clearEye(anchor: [0, 0], target: target, eye: eye,
+                                             blockers: [], occluders: zeroOrigin), baseline)
+        let origin: SIMD3<Float> = [4096, 80, -8192]
+        let translated = try XCTUnwrap(CameraOccluders([plate], origin: origin))
+        let result = FollowCamera.clearEye(anchor: [origin.x, origin.z], target: target + origin,
+                                           eye: eye + origin, blockers: [], occluders: translated)
+        XCTAssertEqual(result.x - origin.x, baseline.x, accuracy: 0.001)
+        XCTAssertEqual(result.y - origin.y, baseline.y, accuracy: 0.001)
+        XCTAssertEqual(result.z - origin.z, baseline.z, accuracy: 0.001)
+        let high = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 5, -3.5], upper: [1, 6, -2.5]))
+        let above = try XCTUnwrap(CameraOccluders([high], origin: origin))
+        XCTAssertEqual(FollowCamera.clearEye(anchor: [origin.x, origin.z], target: target + origin,
+                                             eye: eye + origin, blockers: [], occluders: above), eye + origin)
+    }
+
+    func testTranslatedGroupHonorsWorldSpaceWalls() throws {
+        let origin: SIMD3<Float> = [4096, 80, -8192]
+        let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [0.3, 2, -3], upper: [2, 4, -2]))
+        let group = try XCTUnwrap(CameraOccluders([plate], origin: origin))
+        let anchor = SIMD2<Float>(origin.x, origin.z)
+        let eye = origin + SIMD3<Float>(0, 3, -4)
+        let target = origin + SIMD3<Float>(4, 1, 6)
+        let candidate = FollowCamera.clearEye(anchor: anchor, target: target, eye: eye,
+                                              blockers: [], occluders: group)
+        XCTAssertNotEqual(candidate, eye)
+        let wall = Bounds([origin.x + 0.2, origin.z - 3], [origin.x + 2, origin.z - 0.5])
+        XCTAssertEqual(FollowCamera.clearEye(anchor: anchor, target: target, eye: eye,
+                                             blockers: [wall], occluders: group), eye)
+        let transitionWall = Bounds([origin.x + 0.45, origin.z - 3.3], [origin.x + 0.65, origin.z - 2.7])
+        XCTAssertEqual(FollowCamera.clearEye(anchor: anchor, target: target, eye: eye,
+                                             blockers: [transitionWall], occluders: group), eye)
+    }
+
+    func testTranslatedGroupValidatesOriginAndHandlesUnrepresentableDifference() throws {
+        let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 0, -1], upper: [1, 2, 1]))
+        for origin: SIMD3<Float> in [[.nan, 0, 0], [0, .infinity, 0], [0, 0, -.infinity]] {
+            XCTAssertNil(CameraOccluders([plate], origin: origin))
+        }
+        let extreme = try XCTUnwrap(CameraOccluders([plate], origin: [.greatestFiniteMagnitude, 0, 0]))
+        XCTAssertNotNil(CameraOccluders([plate], origin: [1_000_000, 0, -1_000_000]))
+        XCTAssertNil(CameraOccluders(Array(repeating: plate, count: CameraOccluders.limit + 1),
+                                     origin: [1_000_000, 0, -1_000_000]))
+        let eye: SIMD3<Float> = [-Float.greatestFiniteMagnitude, 1, -1]
+        let target: SIMD3<Float> = [-Float.greatestFiniteMagnitude, 1, 1]
+        XCTAssertEqual(FollowCamera.clearEye(anchor: [-Float.greatestFiniteMagnitude, 0], target: target,
+                                             eye: eye, blockers: [], occluders: extreme), eye)
+    }
 }
