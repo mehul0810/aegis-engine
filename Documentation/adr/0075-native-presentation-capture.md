@@ -12,6 +12,8 @@ Sample process footprint, Metal device allocation, and thermal state at startup,
 
 Maintain the existing interval format and refuse to overwrite a file. The finished report keeps its summary and intervals independently of the destination, so a failed write can be retried from the same evidence. A pause marks the run incomplete for uninterrupted cadence comparisons even when its drawable dimensions stayed fixed. The caller chooses where to save and how to retain the console diagnostics. The capture registers no callbacks or queries counters unless the host creates it. It sends no data externally.
 
+An automated host can cap its workload with `maximumSubmissions` and stop submitting before polling `pendingCallbacks` with a deadline. A callback can arrive with an invalid timestamp, and a dropped frame can leave a callback pending indefinitely. After `finish()`, check `isCompleteAtFixedSize` and match `intervalCount` against the expected submission count minus one before using the report as uninterrupted cadence evidence.
+
 ## Validation
 
 Regression tests exercise missing and reordered callbacks, pause boundaries, bounded storage, mixed dimensions, and resource sampling. The interval analyzer remains the check for the saved format. Use a native run on the same device and drawable dimensions to assess cadence and sampling overhead before treating measurements as a game performance result.

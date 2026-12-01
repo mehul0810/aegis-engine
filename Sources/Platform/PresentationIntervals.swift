@@ -21,8 +21,15 @@ final class PresentationIntervals: @unchecked Sendable {
         var presentation: Sample?
     }
     private var samples: [Slot] = []
+    private var received = 0
     private var excluded = 0
     private var finished = false
+
+    var pendingCallbacks: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished ? 0 : samples.count - received
+    }
 
     func submit(startsSegment: Bool = false) -> Int? {
         lock.lock()
@@ -41,6 +48,7 @@ final class PresentationIntervals: @unchecked Sendable {
         defer { lock.unlock() }
         guard !finished, samples.indices.contains(index), samples[index].presentation == nil else { return }
         samples[index].presentation = Sample(timestamp: timestamp, width: width, height: height, renderPath: renderPath)
+        received += 1
     }
 
     struct Size: Equatable {

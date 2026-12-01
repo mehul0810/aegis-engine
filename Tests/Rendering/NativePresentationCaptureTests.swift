@@ -13,7 +13,10 @@ final class NativePresentationCaptureTests: XCTestCase {
         let destination = directory.appendingPathComponent("intervals.txt")
 
         let capture = NativePresentationCapture(device: device)
+        XCTAssertEqual(capture.pendingCallbacks, 0)
         let report = try XCTUnwrap(capture.finish())
+        XCTAssertEqual(report.intervalCount, 0)
+        XCTAssertFalse(report.isCompleteAtFixedSize)
         XCTAssertTrue(report.summary.contains("0 intervals; 0 submitted"))
         XCTAssertTrue(report.summary.contains("Presentation resource samples: 2"))
         XCTAssertNil(capture.finish())

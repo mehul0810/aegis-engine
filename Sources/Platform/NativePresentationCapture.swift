@@ -8,7 +8,12 @@ import QuartzCore
 public final class NativePresentationCapture {
     public struct Report: Sendable {
         public let summary: String
+        /// True when every recorded submission produced a valid presentation at the same size
+        /// and the interval sequence contains no pauses, exclusions or invalid pairs.
+        public let isCompleteAtFixedSize: Bool
         fileprivate let intervals: [Double]
+
+        public var intervalCount: Int { intervals.count }
 
         /// Write one interval in milliseconds per line and refuse to overwrite a file.
         public func writeIntervals(to url: URL) throws {
@@ -21,6 +26,13 @@ public final class NativePresentationCapture {
     private let device: any MTLDevice
     private let intervals = PresentationIntervals()
     private var resources = PresentationResourceSamples()
+
+    /// Maximum submissions retained by one capture.
+    public static let maximumSubmissions = PresentationIntervals.limit
+
+    /// Outstanding callbacks for the accepted submissions. Stop observing new drawables
+    /// before polling this value, and set a deadline in case the compositor drops a frame.
+    public var pendingCallbacks: Int { intervals.pendingCallbacks }
 
     public init(device: any MTLDevice) {
         self.device = device
@@ -57,7 +69,10 @@ public final class NativePresentationCapture {
         Presented render paths: \(capture.temporalPresented) temporal reference (\(capture.temporalPairedPresented) with a completed predecessor); \(capture.currentOnlyPresented) current-only.
         \(resources.description)
         """
-        return Report(summary: summary, intervals: capture.intervals)
+        let isCompleteAtFixedSize: Bool
+        if case .fixed = capture.dimensions { isCompleteAtFixedSize = true }
+        else { isCompleteAtFixedSize = false }
+        return Report(summary: summary, isCompleteAtFixedSize: isCompleteAtFixedSize, intervals: capture.intervals)
     }
 
     private func sampleResources(final: Bool = false) {
