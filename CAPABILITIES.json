@@ -393,6 +393,19 @@
       ]
     },
     {
+      "id": "heightfield_normal",
+      "area": "geometry",
+      "summary": "Core computes an upward-facing heightfield normal from four opposite height samples and caller-specified axis spacing.",
+      "limitations": "The caller supplies world-consistent neighbor heights and handles terrain boundaries, sampling policy and mesh integration. Invalid and non-finite inputs are rejected.",
+      "evidence": [
+        "Sources/Core/HeightfieldNormal.swift",
+        "Tests/Unit/HeightfieldNormalTests.swift"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "damped_response3",
       "area": "motion",
       "summary": "Core supplies a three-component critically damped response for a target held constant over each step, preserving velocity between steps.",
