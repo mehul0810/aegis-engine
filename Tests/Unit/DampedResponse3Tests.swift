@@ -65,4 +65,13 @@ final class DampedResponse3Tests: XCTestCase {
                                        angularFrequency: .leastNonzeroMagnitude, seconds: 1))
         XCTAssertEqual(response.value, value)
     }
+
+    func testSettlingRetainsSmallNonzeroTargetAfterLargePosition() {
+        var response = DampedResponse3()
+        let extreme: SIMD3<Float> = [.greatestFiniteMagnitude, -.greatestFiniteMagnitude, 0]
+        XCTAssertTrue(response.advance(toward: extreme, angularFrequency: 1, seconds: 200))
+        let target: SIMD3<Float> = [1, -1e-20, 0.125]
+        XCTAssertTrue(response.advance(toward: target, angularFrequency: 1, seconds: 200))
+        XCTAssertEqual(response.value, target)
+    }
 }

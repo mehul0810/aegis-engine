@@ -30,7 +30,14 @@ public struct DampedResponse3: Sendable {
         for axis in 0..<3 {
             let displacement = Double(target[axis]) - Double(value[axis])
             let initialVelocity = Double(velocity[axis])
-            let position = Double(value[axis]) + displacement * weight + initialVelocity * time * decay
+            // Anchor to the nearer endpoint to retain small values when the
+            // other endpoint is many orders of magnitude larger.
+            let position: Double
+            if weight < 0.5 {
+                position = Double(value[axis]) + displacement * weight + initialVelocity * time * decay
+            } else {
+                position = Double(target[axis]) - displacement * (1 + phase) * decay + initialVelocity * time * decay
+            }
             let speed = initialVelocity * (1 - phase) * decay + omega * displacement * phase * decay
             guard position.isFinite, speed.isFinite, abs(position) <= limit, abs(speed) <= limit
             else { return false }
