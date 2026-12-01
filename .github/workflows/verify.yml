@@ -13,6 +13,20 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
+      - name: Verify the engine version
+        run: |
+          python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+
+          version = Path("VERSION").read_text(encoding="utf-8")
+          if re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\n", version) is None:
+              raise SystemExit("VERSION must be one MAJOR.MINOR.PATCH line followed by a newline")
+          heading = f"## {version.strip()} "
+          if not any(line.startswith(heading) or line == heading.rstrip()
+                     for line in Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()):
+              raise SystemExit("CHANGELOG.md must contain a heading for VERSION")
+          PYTHON
       - run: python3 Scripts/test-capabilities.py
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: python3 Scripts/test-analyze-frame-intervals.py

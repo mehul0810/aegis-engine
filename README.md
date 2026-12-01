@@ -3,6 +3,10 @@
 
 A native macOS game-engine project for Apple Silicon, built around an original, separate open-world game. This first checkpoint is an **engineering lab**, not the production-quality vertical slice or a downloadable game release.
 
+## Versioning
+
+[`VERSION`](VERSION) records the current development version as `MAJOR.MINOR.PATCH`. It is not a release tag or a promise of a stable SDK. Release tags, when approved, match that version and are never moved. Projects built on AEGIS continue to pin an exact reviewed Git revision. The Pinned Scene sample has its own macOS app version and build number.
+
 ## AI coding tools
 
 AI coding tools can work directly in this repository. [`AGENTS.md`](AGENTS.md) is the canonical instruction source; [`CAPABILITIES.json`](CAPABILITIES.json) lists what exists and its limits; the [AI-compatible development guide](Documentation/architecture/ai-compatible-development.md) describes the current workflow and gaps. The [clean-room consumer](Examples/CleanRoomGame/README.md) tests an exact SwiftPM pin and a small headless route; its candidate-checkout path loads an experimental [scene document](Documentation/development/scene-document.md), resolves a game-owned static mesh, and adapts it to the renderer input contract. No MCP gateway or model service is required. The engine does not yet provide a stable production SDK, project generator, or one-shot game builder, so agents must use the APIs and commands that exist and report unsupported requirements instead of guessing.
