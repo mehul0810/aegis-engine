@@ -497,7 +497,7 @@
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling.",
-      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. A headless Blender exporter samples one supported linear rig and timeline. General DCC import and production verification remain open.",
+      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Offline Blender and OpenUSD tools compile documented subsets of one linear rig and timeline. General DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
@@ -507,12 +507,12 @@
         "Sources/Assets/SkinnedMeshPack.swift",
         "Tests/Security/SkinnedMeshPackTests.swift",
         "Scripts/export-blender-rig.py",
+        "Scripts/compile-usd-skel.py",
         "Sources/Render/SkinDeformationPass.swift",
         "Tests/Rendering/SkinDeformationPassTests.swift",
         "Sources/Render/StreetMeshSkin.swift",
         "Tests/Rendering/StreetSkinnedMeshTests.swift",
         "Sources/Platform/NativeStreetScene.swift",
-        "Samples/NativeWindow/RigLab.swift",
         "Tests/Unit/SkeletonTests.swift",
         "Documentation/development/skinned-mesh.md"
       ],

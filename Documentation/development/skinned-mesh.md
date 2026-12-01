@@ -94,3 +94,50 @@ exports. Run the native Metal test against the retained file with
 The validated workflow uses Blender 5.3 and one original two-bone panel.
 It does not establish general Blender shader compatibility, direct glTF
 rig import, or production character quality.
+
+## OpenUSD offline compilation
+
+A trusted local single-layer USD, USDA, or USDC stage can be converted offline
+with Python and the `pxr` OpenUSD bindings. For example, Blender 5.3 includes
+its own Python with those bindings. The compiler opens the stage before it can
+check all content budgets, so it is intended for trusted local authoring input.
+It writes a new file and reports the source SHA-256 in its JSON result.
+
+    /path/to/python3 Scripts/compile-usd-skel.py source.usdc \
+      --mesh /Root/Panel --skeleton /Root/Rig --animation /Root/Walk \
+      --skeleton-id 77 --start 1 --end 3 --output actor.rig.json
+
+    swift run -c release aegis-demo --rig-pack-check actor.rig.json
+
+Name one Mesh, Skeleton and SkelAnimation by absolute prim path. The mesh must
+bind the named skeleton, have static aligned transforms, identity geometry bind,
+classic linear skinning, a triangulated right-handed mesh with vertex normals,
+and one opaque display color. Optional non-indexed `primvars:st` vertex UVs are
+preserved in original vertex order. External assets and layers, blend shapes,
+subdivision, indexed skin or UV primvars, face-varying data, and material graphs
+are outside this subset. A mesh may have up to 4,096 vertices and 4,096
+triangles and at most four skin influences per vertex. Influences are remapped
+from the mesh's joint order and normalized. More than four lanes are rejected.
+
+The skeleton's authored joint paths must be unique and parent-before-child.
+Its global rest transforms must match its bind transforms. The named animation
+may use a different joint order or omit joints, which retain their rest locals.
+The compiler samples every integer USD time code in the inclusive range and
+converts `timeCodesPerSecond` to seconds. It converts Y-up or Z-up stage units
+to right-handed Y-up metres. Joint transforms must decompose into finite,
+positive-scale TRS without shear. Joint IDs are the original skeleton order,
+starting at zero. An ID identifies the whole compatible layout and bind pose,
+so the consumer assigns it and must not reuse it for a different skeleton.
+A stage is limited to 64 MiB, 256 joints and 4,096 total sampled joint keys.
+The generated pack must also satisfy the existing lab byte and structure caps.
+The input is selected explicitly and the compiler does not add USD to the game
+runtime. It does not compile USD materials, textures, blend shapes, or scenes.
+
+Run the synthetic conversion and refusal fixtures using the same Python:
+
+    /path/to/python3 Scripts/test-usd-skel-compiler.py /path/to/aegis-demo
+
+Use `--output-dir NEW_DIRECTORY` to retain the generated original fixture and
+pack. Set `AEGIS_TEST_IMPORTED_RIG_PACK` to that pack when running the native
+Metal test described above. These tests cover a small two-joint panel; they do
+not establish broad USD compatibility or production character quality.
