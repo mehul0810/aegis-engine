@@ -54,6 +54,13 @@ public final class ToneMapPass {
 
     public func encode(source: any MTLTexture, output: any MTLTexture,
                        command: any MTLCommandBuffer, exposureOverride: Exposure? = nil) -> Bool {
+        encode(source: source, output: output, command: command, exposureOverride: exposureOverride, profiler: nil)
+    }
+
+    /// Attach the existing resolve pass to a serial offscreen measurement.
+    public func encode(source: any MTLTexture, output: any MTLTexture,
+                       command: any MTLCommandBuffer, exposureOverride: Exposure? = nil,
+                       profiler: SerialRenderPassProfiler?) -> Bool {
         guard exposureOverride == nil || exposure != nil else { return false }
         // Explicitly reject mismatches; the shader does not scale or sample outside its source.
         guard source.pixelFormat == Self.sceneFormat, output.pixelFormat == Self.outputFormat,
@@ -67,7 +74,9 @@ public final class ToneMapPass {
         pass.colorAttachments[0].texture = output
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
+        guard profiler?.attach(to: pass, command: command) != false else { return false }
         guard let render = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        render.label = "HDR to SDR resolve"
         render.setRenderPipelineState(pipeline)
         render.setFragmentTexture(source, index: 0)
         if var multiplier = (exposureOverride ?? exposure)?.multiplier {

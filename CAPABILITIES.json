@@ -643,7 +643,7 @@
       "area": "performance",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor. The opt-in native street presentation capture reports sampled process footprint, Metal device allocation and thermal conditions.",
+      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor. Native capture reports sampled resource conditions. A serial Metal profiler measures render stages offscreen when the device supports stage boundary timestamps.",
       "limitations": "The advisor does not apply settings. Presentation resource sampling can miss peaks between reads. Representative interactive measurements, pressure-aware runtime adaptation, transition validation and a second hardware configuration are open.",
       "evidence": [
         "Sources/Core/QualityProfileAdvisor.swift",
@@ -656,6 +656,9 @@
         "Sources/Platform/NativePresentationCapture.swift",
         "Sources/Platform/PresentationResourceSamples.swift",
         "Tests/Rendering/PresentationResourceSamplesTests.swift",
+        "Sources/Render/SerialRenderPassProfiler.swift",
+        "Tests/Rendering/SerialRenderPassProfilerTests.swift",
+        "Documentation/adr/0076-serial-metal-render-pass-timestamps.md",
         "Documentation/adr/0075-native-presentation-capture.md",
         "Documentation/development/first-game-gate.md"
       ],
