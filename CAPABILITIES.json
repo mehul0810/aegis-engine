@@ -393,6 +393,21 @@
       ]
     },
     {
+      "id": "bounded_metal_cube_array_upload",
+      "area": "rendering",
+      "summary": "AegisMetal creates bounded mipmapped RGBA8 cube-array textures from exact-sized faces in Metal slice order, with linear or sRGB interpretation.",
+      "limitations": "This synchronous upload uses shared storage, reports logical texel bytes rather than driver allocation, and filters each cube face independently. It does not capture scenes, manage probe lifetimes or provide seam-aware filtering.",
+      "evidence": [
+        "Sources/Render/CubeArrayTexture.swift",
+        "Sources/Render/MaterialMipChain.swift",
+        "Tests/Rendering/CubeArrayTextureTests.swift",
+        "Documentation/adr/0082-bounded-cube-array-upload.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "rectangular_opening_diffuse_visibility",
       "area": "lighting",
       "summary": "Core computes normalized diffuse visibility of a double-sided rectangular opening, clipping its visible polygon at the receiver horizon before spherical edge integration.",

@@ -10,3 +10,4 @@
 - Added centered heightfield normal sampling with independent axis spacing.
 - Added finite world origins for bounded camera occluder groups.
 - Added a horizon-clipped diffuse visibility reference for rectangular openings.
+- Added a bounded Metal cube-array upload with linear or sRGB mipmaps.
