@@ -202,6 +202,20 @@
       ]
     },
     {
+      "id": "raw_rgba8_raster",
+      "area": "assets",
+      "summary": "A bounded regular-file reader loads tightly packed, headerless four-channel 8-bit raster data for caller-specified dimensions up to 1024 on either axis.",
+      "limitations": "The caller supplies dimensions, row orientation, color space and channel meaning. This reader performs no image decoding, color conversion or texture upload. Terminal symlinks and non-regular files are rejected.",
+      "evidence": [
+        "Sources/Assets/RawRGBA8Raster.swift",
+        "Sources/Assets/BoundedAssetFile.swift",
+        "Tests/Security/RawRGBA8RasterTests.swift"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
       "summary": "The offline compiler accepts a documented bounded static glTF JSON or GLB subset, including selected embedded material textures, for experimental static mesh export.",

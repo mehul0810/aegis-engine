@@ -5,3 +5,4 @@
 - Added the native Metal lab, repeatable offscreen benchmark, validated street scene, and follow-camera obstruction handling.
 - Organized the repository by subsystem while retaining existing SwiftPM module and executable names.
 - Added a local-space two-bone reach solve for correcting an authored joint chain toward a target.
+- Added a bounded reader for caller-described, tightly packed RGBA8 raster files.
