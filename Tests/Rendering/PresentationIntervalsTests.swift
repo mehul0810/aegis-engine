@@ -64,6 +64,24 @@ final class PresentationIntervalsTests: XCTestCase {
         XCTAssertEqual(result.intervals[0], 100, accuracy: 0.000_001)
     }
 
+    func testPauseBoundarySkipsOnlyTheIntervalAcrossResume() throws {
+        let recorder = PresentationIntervals()
+        let first = try XCTUnwrap(recorder.submit())
+        let second = try XCTUnwrap(recorder.submit())
+        let resumed = try XCTUnwrap(recorder.submit(startsSegment: true))
+        let following = try XCTUnwrap(recorder.submit())
+        record(recorder, 1.01, at: second)
+        record(recorder, 20.02, at: following)
+        record(recorder, 1, at: first)
+        record(recorder, 20, at: resumed)
+        let result = try XCTUnwrap(recorder.finish())
+        XCTAssertEqual(result.segmentBreaks, 1)
+        XCTAssertEqual(result.intervals.count, 2)
+        XCTAssertEqual(result.intervals.first ?? 0, 10, accuracy: 0.000_001)
+        XCTAssertEqual(result.intervals.last ?? 0, 20, accuracy: 0.000_001)
+        XCTAssertEqual(result.dimensions, .incomplete(.init(width: 3840, height: 2160)))
+    }
+
     func testSubmissionBoundAndExcessInterval() throws {
         let capture = PresentationIntervals()
         for _ in 0..<PresentationIntervals.limit { XCTAssertNotNil(capture.submit()) }

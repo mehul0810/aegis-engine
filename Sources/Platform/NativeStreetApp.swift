@@ -260,7 +260,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private let session = RuntimeSession<Driver>()
     private let probe: WindowProbe?
-    private let intervals: PresentationIntervals?
+    private var presentationCapture: NativePresentationCapture?
     private let intervalsURL: URL?
     private let frameRate: NativeStreetFrameRate
     private let colorPath: NativeStreetColorPath
@@ -305,7 +305,6 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.cameraDiagnosticCaptured = cameraDiagnosticCaptured
         self.cameraStatusChanged = cameraStatusChanged
         self.intervalsURL = intervalsURL
-        self.intervals = intervalsURL == nil ? nil : PresentationIntervals()
         self.layout = layout
         self.decoration = decoration
         self.pointLight = pointLight
@@ -373,16 +372,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.delegate = self
             view = scene
             window = w
-            if intervals != nil || probe != nil {
-                coordinator.inspectDrawable = { [weak probe, intervals] drawable, path in
-                    if let intervals, let index = intervals.submit() {
-                        let width = drawable.texture.width
-                        let height = drawable.texture.height
-                        drawable.addPresentedHandler { drawable in
-                            intervals.presented(drawable.presentedTime, at: index, width: width, height: height,
-                                                renderPath: path)
-                        }
-                    }
+            if intervalsURL != nil {
+                presentationCapture = NativePresentationCapture(device: renderer.device)
+            }
+            if presentationCapture != nil || probe != nil {
+                coordinator.inspectDrawable = { [weak probe, presentationCapture] drawable, path in
+                    presentationCapture?.observe(drawable, renderPath: path)
                     probe?.observe(drawable)
                 }
             }
@@ -408,6 +403,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
     func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
+    func windowWillClose(_ notification: Notification) { reportSaveIntervals() }
 
     private func reportPresentationCapabilities() {
         guard let window, let view else { return }
@@ -420,21 +416,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func saveIntervals() throws {
-        guard let intervalsURL, let capture = intervals?.finish() else { return }
-        let locale = Locale(identifier: "en_US_POSIX")
-        let text = capture.intervals.map { String(format: "%.17f\n", locale: locale, $0) }.joined()
+        guard let intervalsURL, let report = presentationCapture?.finish() else { return }
         print("Presentation capture context at finish:")
         print(PresentationRateReport.describe(requested: view?.preferredFramesPerSecond ?? frameRate.rawValue,
                                               screenMaximum: window?.screen?.maximumFramesPerSecond))
-        print("Presented drawable dimensions: \(capture.dimensionsDescription); "
-              + "\(capture.invalidDimensions) invalid dimension samples.")
-        print("Presentation capture: \(capture.intervals.count) intervals; \(capture.submitted) submitted; "
-              + "\(capture.missing) callbacks missing at finish; \(capture.invalid) invalid timestamps; "
-              + "\(capture.invalidPairs) invalid pairs; \(capture.excluded) submissions beyond limit.")
-        print("Presented render paths: \(capture.temporalPresented) temporal reference "
-              + "(\(capture.temporalPairedPresented) with a completed predecessor); "
-              + "\(capture.currentOnlyPresented) current-only.")
-        try Data(text.utf8).write(to: intervalsURL, options: .withoutOverwriting)
+        print(report.summary)
+        try report.writeIntervals(to: intervalsURL)
     }
 
     func reportSaveIntervals() {

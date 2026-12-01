@@ -16,11 +16,15 @@ final class PresentationIntervals: @unchecked Sendable {
         let height: Int
         let renderPath: RenderPath
     }
-    private var samples: [Sample?] = []
+    private struct Slot {
+        let startsSegment: Bool
+        var presentation: Sample?
+    }
+    private var samples: [Slot] = []
     private var excluded = 0
     private var finished = false
 
-    func submit() -> Int? {
+    func submit(startsSegment: Bool = false) -> Int? {
         lock.lock()
         defer { lock.unlock() }
         guard !finished else { return nil }
@@ -28,15 +32,15 @@ final class PresentationIntervals: @unchecked Sendable {
             excluded = excluded == Int.max ? Int.max : excluded + 1
             return nil
         }
-        samples.append(nil)
+        samples.append(Slot(startsSegment: startsSegment, presentation: nil))
         return samples.count - 1
     }
 
     func presented(_ timestamp: Double, at index: Int, width: Int, height: Int, renderPath: RenderPath = .currentOnly) {
         lock.lock()
         defer { lock.unlock() }
-        guard !finished, samples.indices.contains(index), samples[index] == nil else { return }
-        samples[index] = Sample(timestamp: timestamp, width: width, height: height, renderPath: renderPath)
+        guard !finished, samples.indices.contains(index), samples[index].presentation == nil else { return }
+        samples[index].presentation = Sample(timestamp: timestamp, width: width, height: height, renderPath: renderPath)
     }
 
     struct Size: Equatable {
@@ -57,6 +61,7 @@ final class PresentationIntervals: @unchecked Sendable {
         let missing: Int
         let invalid: Int
         let invalidPairs: Int
+        let segmentBreaks: Int
         let excluded: Int
         let invalidDimensions: Int
         let temporalPresented: Int
@@ -81,8 +86,8 @@ final class PresentationIntervals: @unchecked Sendable {
         defer { lock.unlock() }
         guard !finished else { return nil }
         finished = true
-        let missing = samples.filter { $0 == nil }.count
-        let completed = samples.compactMap { $0 }
+        let completed = samples.compactMap(\.presentation)
+        let missing = samples.count - completed.count
         let invalid = completed.filter { !$0.timestamp.isFinite || $0.timestamp <= 0 }.count
         var invalidDimensions = 0
         var temporalPresented = 0, temporalPairedPresented = 0, currentOnlyPresented = 0
@@ -105,9 +110,15 @@ final class PresentationIntervals: @unchecked Sendable {
         }
         var intervals: [Double] = []
         var invalidPairs = 0
+        var segmentBreaks = 0
         if samples.count > 1 {
             for index in 1..<samples.count {
-                guard let previous = samples[index - 1]?.timestamp, let current = samples[index]?.timestamp,
+                if samples[index].startsSegment {
+                    segmentBreaks += 1
+                    continue
+                }
+                guard let previous = samples[index - 1].presentation?.timestamp,
+                      let current = samples[index].presentation?.timestamp,
                       previous.isFinite, current.isFinite, previous > 0, current > 0 else { continue }
                 let milliseconds = (current - previous) * 1000
                 // A bounded textual representation also keeps the output under the analyzer's 1 MiB limit.
@@ -119,14 +130,14 @@ final class PresentationIntervals: @unchecked Sendable {
                 intervals.append(milliseconds)
             }
         }
-        let incomplete = missing > 0 || invalid > 0 || invalidPairs > 0 || excluded > 0
+        let incomplete = missing > 0 || invalid > 0 || invalidPairs > 0 || excluded > 0 || segmentBreaks > 0
             || invalidDimensions > 0 || intervals.isEmpty
         let dimensions: Dimensions
         if let first, let other { dimensions = .mixed(first, other, incomplete: incomplete) }
         else if let first { dimensions = incomplete ? .incomplete(first) : .fixed(first) }
         else { dimensions = .unavailable }
         return Capture(intervals: intervals, submitted: samples.count, missing: missing,
-                       invalid: invalid, invalidPairs: invalidPairs, excluded: excluded,
+                       invalid: invalid, invalidPairs: invalidPairs, segmentBreaks: segmentBreaks, excluded: excluded,
                        invalidDimensions: invalidDimensions, temporalPresented: temporalPresented,
                        temporalPairedPresented: temporalPairedPresented, currentOnlyPresented: currentOnlyPresented,
                        dimensions: dimensions)

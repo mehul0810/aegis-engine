@@ -21,6 +21,14 @@ Budget large asset reads and allocations; prefer immutable shared GPU resources 
 2. Run the native AppKit build and repeat the route, including focus loss, entering/exiting, blocked movement and restart. Later capture native cadence with Apple's Metal Performance HUD and Instruments during a fixed warmed run.
 3. Record device GPU, OS/SDK, source revision, rendering resolution, art/config version, hardware thermal state, frame-time p95/p99, peak GPU/unified allocations and observations from the same moving shots. Verify on the base target before making external performance claims.
 
+### Resource readings during a presentation capture
+
+Close a native street session started with `--record-presentation OUTPUT_FILE` to print memory and thermal readings alongside the interval summary. The host samples after renderer startup, at most once per second while recording drawable submissions, and once at close before renderer teardown. Keep the console summary with the interval file. The file still contains one presentation interval in milliseconds per line and works with `Scripts/analyze-frame-intervals.py`.
+
+The summary reports the highest sampled process physical footprint and Metal device allocation separately because they can overlap on unified memory. It also reports the initial, highest sampled and final thermal state, plus the number of missing footprint reads. Brief peaks between samples can be missed. Sampling during submission stops when the interval recorder reaches its limit. Use the fixed-dimension, callback and exclusion counts in the same summary before accepting a run as display evidence.
+
+A game that owns its Metal window can use `NativePresentationCapture` from `AegisPlatform`. Create it with the rendering device at startup, call `observe(_:startsSegment:)` before presenting each recorded drawable, and call `finish()` before teardown. Pass `startsSegment: true` on the first submission after a pause to drop the interval that crosses the pause and mark the capture incomplete. Log the returned summary and call `writeIntervals(to:)` on the report. A report can be saved to a new path if the first write fails. It refuses to overwrite an existing file. See [ADR 0075](../adr/0075-native-presentation-capture.md).
+
 ## Camera rejection diagnostics
 
 Set `diagnosticsEnabled: true` in `StreetCameraContinuityOptions`. Offscreen consumers can read

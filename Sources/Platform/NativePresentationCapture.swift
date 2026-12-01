@@ -1,0 +1,67 @@
+import Foundation
+import Metal
+import QuartzCore
+
+/// An opt-in, bounded capture for a native Metal window. Create it before the first frame
+/// and finish it before releasing the renderer. The host owns the window and submission.
+@MainActor
+public final class NativePresentationCapture {
+    public struct Report: Sendable {
+        public let summary: String
+        fileprivate let intervals: [Double]
+
+        /// Write one interval in milliseconds per line and refuse to overwrite a file.
+        public func writeIntervals(to url: URL) throws {
+            let locale = Locale(identifier: "en_US_POSIX")
+            let text = intervals.map { String(format: "%.17f\n", locale: locale, $0) }.joined()
+            try Data(text.utf8).write(to: url, options: .withoutOverwriting)
+        }
+    }
+
+    private let device: any MTLDevice
+    private let intervals = PresentationIntervals()
+    private var resources = PresentationResourceSamples()
+
+    public init(device: any MTLDevice) {
+        self.device = device
+        sampleResources()
+    }
+
+    /// Observe a drawable immediately before presenting it. After resuming a paused
+    /// window, mark its first submission so the capture excludes the time spent paused.
+    public func observe(_ drawable: any CAMetalDrawable, startsSegment: Bool = false) {
+        observe(drawable, startsSegment: startsSegment, renderPath: .currentOnly)
+    }
+
+    func observe(_ drawable: any CAMetalDrawable, startsSegment: Bool = false,
+                 renderPath: PresentationIntervals.RenderPath) {
+        guard let index = intervals.submit(startsSegment: startsSegment) else { return }
+        let width = drawable.texture.width
+        let height = drawable.texture.height
+        sampleResources()
+        let intervals = self.intervals
+        drawable.addPresentedHandler { drawable in
+            intervals.presented(drawable.presentedTime, at: index, width: width, height: height,
+                                renderPath: renderPath)
+        }
+    }
+
+    /// Freeze this capture before the renderer is torn down. Late callbacks are
+    /// ignored and a repeated finish returns nil.
+    public func finish() -> Report? {
+        guard let capture = intervals.finish() else { return nil }
+        sampleResources(final: true)
+        let summary = """
+        Presented drawable dimensions: \(capture.dimensionsDescription); \(capture.invalidDimensions) invalid dimension samples.
+        Presentation capture: \(capture.intervals.count) intervals; \(capture.submitted) submitted; \(capture.missing) callbacks missing at finish; \(capture.invalid) invalid timestamps; \(capture.invalidPairs) invalid pairs; \(capture.segmentBreaks) pause boundaries; \(capture.excluded) submissions beyond limit.
+        Presented render paths: \(capture.temporalPresented) temporal reference (\(capture.temporalPairedPresented) with a completed predecessor); \(capture.currentOnlyPresented) current-only.
+        \(resources.description)
+        """
+        return Report(summary: summary, intervals: capture.intervals)
+    }
+
+    private func sampleResources(final: Bool = false) {
+        let device = self.device
+        resources.record(at: CACurrentMediaTime(), final: final) { .init(device: device) }
+    }
+}

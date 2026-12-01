@@ -643,8 +643,8 @@
       "area": "performance",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor.",
-      "limitations": "The advisor does not apply settings. Representative interactive measurements, pressure-aware runtime adaptation, transition validation and a second hardware configuration are open.",
+      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor. The opt-in native street presentation capture reports sampled process footprint, Metal device allocation and thermal conditions.",
+      "limitations": "The advisor does not apply settings. Presentation resource sampling can miss peaks between reads. Representative interactive measurements, pressure-aware runtime adaptation, transition validation and a second hardware configuration are open.",
       "evidence": [
         "Sources/Core/QualityProfileAdvisor.swift",
         "Tests/Unit/QualityProfileAdvisorTests.swift",
@@ -652,7 +652,12 @@
         "Documentation/adr/0050-measured-quality-advice.md",
         "Documentation/architecture/charter.md",
         "Documentation/architecture/runtime-plan.md",
-        "Sources/Platform/NativeStreetApp.swift"
+        "Sources/Platform/NativeStreetApp.swift",
+        "Sources/Platform/NativePresentationCapture.swift",
+        "Sources/Platform/PresentationResourceSamples.swift",
+        "Tests/Rendering/PresentationResourceSamplesTests.swift",
+        "Documentation/adr/0075-native-presentation-capture.md",
+        "Documentation/development/first-game-gate.md"
       ],
       "dependencies": [
         "platform_capability_detection",
