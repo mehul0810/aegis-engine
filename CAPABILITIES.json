@@ -166,6 +166,23 @@
       "dependencies": []
     },
     {
+      "id": "axis_aligned_interior_geometry",
+      "area": "simulation",
+      "summary": "Core can construct a ground-floor room with a doorway in any of its four axis-aligned walls and provide wall rectangles to the lab pedestrian collision path.",
+      "limitations": "This is not a general interior, physics, navigation, or rendering system. StreetPack keeps its original X-facing lab-only wire format; the initializer rejects dimensions or Float coordinates that cannot represent the walls and opening.",
+      "evidence": [
+        "Sources/Core/StreetInterior.swift",
+        "Sources/Core/Simulation.swift",
+        "Tests/Unit/StreetInteriorTests.swift",
+        "Documentation/development/street-pack.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "core_math"
+      ]
+    },
+    {
       "id": "fixed_step_simulation_clock",
       "area": "core",
       "maturityLevel": 2,
