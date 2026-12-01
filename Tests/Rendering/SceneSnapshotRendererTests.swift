@@ -248,7 +248,7 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertEqual(far.groups.map(\.meshIdentifier), [identifier(8)])
 
         let shortViewport = try compile(nearSnapshot, resolved: resolved, submeshes: submeshes,
-                                        lodGroups: lodGroups, maximumError: 8, viewportHeight: 32)
+                                        lodGroups: lodGroups, maximumError: 13, viewportHeight: 32)
         XCTAssertEqual(shortViewport.groups.map(\.meshIdentifier), [identifier(8)])
 
         let wideFOVSnapshot = makeSnapshot(views: [makeView(1, verticalFieldOfViewRadians: 2.6)],
@@ -262,6 +262,46 @@ final class SceneSnapshotRendererTests: XCTestCase {
         let nearPlane = try compile(nearPlaneSnapshot, resolved: resolved, submeshes: submeshes,
                                     lodGroups: lodGroups, maximumError: 64, viewportHeight: 128)
         XCTAssertEqual(nearPlane.groups.map(\.meshIdentifier), [identifier(7)])
+    }
+
+    func testSubmissionPlanBoundsOffAxisDepthErrorConservatively() throws {
+        let group = try XCTUnwrap(makeLODGroup(full: 7, coarse: 8, error: 0.5))
+        let config = SceneSnapshotLODGroupConfiguration(levels: group.levels,
+                                                        conservativeRadiusMeters: 0.5)
+        let snapshot = makeSnapshot(views: [makeView(1, aspectRatio: 2)], instances: [
+            makeInstance(10, mesh: 7, x: 5.5, mask: 1, z: -5)
+        ])
+        let resolved: Set<SceneRenderIdentifier> = [identifier(7), identifier(8)]
+        let submeshes = [identifier(7): 1, identifier(8): 1]
+        let focalPixels = 128 / (2 * tan(Double.pi / 6))
+        let actualDepthDisplacement = focalPixels * 5.5 / 4.5 - focalPixels * 5.5 / 5
+        XCTAssertGreaterThan(actualDepthDisplacement, 13)
+
+        let belowActualError = try compile(snapshot, resolved: resolved, submeshes: submeshes,
+                                           lodGroups: [identifier(7): config], maximumError: 13,
+                                           viewportWidth: 256, viewportHeight: 128)
+        XCTAssertEqual(belowActualError.groups.map(\.meshIdentifier), [identifier(7)])
+
+        let aboveConservativeBound = try compile(snapshot, resolved: resolved, submeshes: submeshes,
+                                                 lodGroups: [identifier(7): config], maximumError: 25,
+                                                 viewportWidth: 256, viewportHeight: 128)
+        XCTAssertEqual(aboveConservativeBound.groups.map(\.meshIdentifier), [identifier(8)])
+    }
+
+    func testSubmissionPlanFallsBackWhenLargeLocalCoordinatesExceedFloatPrecision() throws {
+        let group = try XCTUnwrap(makeLODGroup(full: 7, coarse: 8, error: 0.5))
+        let config = SceneSnapshotLODGroupConfiguration(levels: group.levels,
+                                                        conservativeRadiusMeters: 6.5)
+        let largeCoordinate = 100_000_000.0
+        let snapshot = makeSnapshot(
+            views: [makeView(1, cameraX: largeCoordinate, maximumAxisOffsetMeters: 200_000_000)],
+            instances: [makeInstance(10, mesh: 7, x: largeCoordinate, mask: 1, z: -90)]
+        )
+        let plan = try compile(snapshot, resolved: [identifier(7), identifier(8)],
+                               submeshes: [identifier(7): 1, identifier(8): 1],
+                               lodGroups: [identifier(7): config], maximumError: 1,
+                               viewportWidth: 128, viewportHeight: 128)
+        XCTAssertEqual(plan.groups.map(\.meshIdentifier), [identifier(7)])
     }
 
     func testSubmissionPlanUsesLargestScaleAxisAndDefaultsToFullDetail() throws {
@@ -300,6 +340,11 @@ final class SceneSnapshotRendererTests: XCTestCase {
         }
         XCTAssertThrowsError(try compile(snapshot, resolved: [], submeshes: [:],
                                          lodGroups: [:], maximumError: nil, viewportHeight: 0)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidLODPolicy)
+        }
+        XCTAssertThrowsError(try compile(snapshot, resolved: [], submeshes: [:],
+                                         lodGroups: [:], maximumError: nil,
+                                         viewportWidth: 0, viewportHeight: 128)) {
             XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidLODPolicy)
         }
     }
@@ -487,12 +532,14 @@ final class SceneSnapshotRendererTests: XCTestCase {
             throw XCTSkip("No Metal device is available for scene LOD image validation.")
         }
         let fullID = identifier(31), coarseID = identifier(32)
+        let fullMesh = makeQuad(color: [0.95, 0.04, 0.03])
+        let coarseMesh = makeTriangle(color: [0.03, 0.9, 0.06])
         let group = try XCTUnwrap(makeLODGroup(full: fullID.rawValue, coarse: coarseID.rawValue,
                                                error: 0.8))
         let renderer = try SceneSnapshotRenderer(
             device: device, color: .bgra8Unorm_srgb,
-            meshes: [SceneRenderMesh(identifier: fullID, mesh: makeQuad(color: [0.95, 0.04, 0.03])),
-                     SceneRenderMesh(identifier: coarseID, mesh: makeQuad(color: [0.03, 0.9, 0.06]))],
+            meshes: [SceneRenderMesh(identifier: fullID, mesh: fullMesh),
+                     SceneRenderMesh(identifier: coarseID, mesh: coarseMesh)],
             lodGroups: [group]
         )
         let snapshot = makeSnapshot(views: [makeView(1)],
@@ -507,8 +554,37 @@ final class SceneSnapshotRendererTests: XCTestCase {
                                      device: device, size: 128, maximumProjectedErrorPixels: 64)
         XCTAssertEqual(coarseFrame.statistics.submittedInstances, 1)
         XCTAssertEqual(coarseFrame.statistics.drawCalls, 1)
+        XCTAssertEqual(fullDetailFrame.statistics.submittedTriangles, fullMesh.indices.count / 3)
+        XCTAssertEqual(coarseFrame.statistics.submittedTriangles, coarseMesh.indices.count / 3)
         XCTAssertGreaterThan(countDominant(coarseFrame.pixels, size: 128, channel: 1, leftHalf: false), 100)
         XCTAssertEqual(countDominant(coarseFrame.pixels, size: 128, channel: 2, leftHalf: false), 0)
+    }
+
+    func testMetalPathKeepsFullLODWhenLargeOriginMakesFloatRoundingVisible() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for large-origin LOD validation.")
+        }
+        let fullID = identifier(41), coarseID = identifier(42)
+        let fullMesh = makeOffsetQuad(color: [0.95, 0.04, 0.03], xOffset: 3.9)
+        let coarseMesh = makeOffsetTriangle(color: [0.95, 0.04, 0.03], xOffset: 4.4)
+        let group = try XCTUnwrap(makeLODGroup(full: fullID, coarse: coarseID, error: 0.5))
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: fullID, mesh: fullMesh),
+                     SceneRenderMesh(identifier: coarseID, mesh: coarseMesh)],
+            lodGroups: [group]
+        )
+        let largeCoordinate = 100_000_000.0
+        let snapshot = makeSnapshot(
+            views: [makeView(1, cameraX: largeCoordinate, maximumAxisOffsetMeters: 200_000_000)],
+            instances: [makeInstance(20, mesh: fullID.rawValue, x: largeCoordinate,
+                                     mask: 1, z: -90)]
+        )
+
+        let budgetedFrame = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: 1,
+                                       device: device, size: 128,
+                                       maximumProjectedErrorPixels: 1)
+        XCTAssertEqual(budgetedFrame.statistics.submittedTriangles, fullMesh.indices.count / 3)
     }
 
     func testGraphTargetGenerationRendersResizesAndStaysAliveUntilCommandCompletion() throws {
@@ -702,6 +778,43 @@ final class SceneSnapshotRendererTests: XCTestCase {
                          linearColor: color, metallicRoughness: factors)!
     }
 
+    private func makeOffsetQuad(color: SIMD3<Float>, xOffset: Float) -> SceneMesh {
+        let normal = SIMD3<Float>(0, 0, 1)
+        let vertices = [
+            SceneMesh.Vertex(position: [xOffset, -1, 0], normal: normal, uv: [0, 0]),
+            SceneMesh.Vertex(position: [xOffset + 2, -1, 0], normal: normal, uv: [1, 0]),
+            SceneMesh.Vertex(position: [xOffset + 2, 1, 0], normal: normal, uv: [1, 1]),
+            SceneMesh.Vertex(position: [xOffset, 1, 0], normal: normal, uv: [0, 1])
+        ]
+        let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)!
+        return SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                         linearColor: color, metallicRoughness: factors)!
+    }
+
+    private func makeOffsetTriangle(color: SIMD3<Float>, xOffset: Float) -> SceneMesh {
+        let normal = SIMD3<Float>(0, 0, 1)
+        let vertices = [
+            SceneMesh.Vertex(position: [xOffset, -1, 0], normal: normal),
+            SceneMesh.Vertex(position: [xOffset + 2, -1, 0], normal: normal),
+            SceneMesh.Vertex(position: [xOffset + 2, 1, 0], normal: normal)
+        ]
+        let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)!
+        return SceneMesh(vertices: vertices, indices: [0, 1, 2],
+                         linearColor: color, metallicRoughness: factors)!
+    }
+
+    private func makeTriangle(color: SIMD3<Float>) -> SceneMesh {
+        let normal = SIMD3<Float>(0, 0, 1)
+        let vertices = [
+            SceneMesh.Vertex(position: [-1, -1, 0], normal: normal),
+            SceneMesh.Vertex(position: [1, -1, 0], normal: normal),
+            SceneMesh.Vertex(position: [1, 1, 0], normal: normal)
+        ]
+        let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)!
+        return SceneMesh(vertices: vertices, indices: [0, 1, 2],
+                         linearColor: color, metallicRoughness: factors)!
+    }
+
     private func makeTarget(device: any MTLDevice, format: MTLPixelFormat, size: Int) -> (any MTLTexture)? {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
                                                                    width: size, height: size,
@@ -731,18 +844,22 @@ final class SceneSnapshotRendererTests: XCTestCase {
     }
 
     private func makeView(_ id: UInt64, mask: UInt64 = .max,
+                          cameraX: Double = 0,
+                          maximumAxisOffsetMeters: Double = 10_000,
                           orientation: SceneRenderOrientation = .identity,
                           directionalLight: SceneRenderDirectionalLight? = nil,
                           verticalFieldOfViewRadians: Float = Float.pi / 3,
+                          aspectRatio: Float = 1,
                           nearPlaneMeters: Float = 0.1) -> SceneRenderView {
         let origin = WorldPosition(meters: .zero)!
-        let camera = SceneCameraPose(position: origin, orientation: orientation)
+        let cameraPosition = WorldPosition(meters: [cameraX, 0, 0])!
+        let camera = SceneCameraPose(position: cameraPosition, orientation: orientation)
         let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: verticalFieldOfViewRadians,
-                                                   aspectRatio: 1, nearPlaneMeters: nearPlaneMeters,
+                                                   aspectRatio: aspectRatio, nearPlaneMeters: nearPlaneMeters,
                                                    farPlaneMeters: 100)!
         return SceneRenderView(identifier: identifier(id), previousCameraPose: camera, currentCameraPose: camera,
                                projection: projection, worldOrigin: origin,
-                               maximumAxisOffsetMeters: 10_000, visibilityMask: mask,
+                               maximumAxisOffsetMeters: maximumAxisOffsetMeters, visibilityMask: mask,
                                directionalLight: directionalLight)!
     }
 
@@ -787,12 +904,14 @@ final class SceneSnapshotRendererTests: XCTestCase {
                          resolved: Set<SceneRenderIdentifier>,
                          submeshes: [SceneRenderIdentifier: Int],
                          lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration],
-                         maximumError: Float?, viewportHeight: Int) throws -> SceneSnapshotSubmissionPlan {
+                         maximumError: Float?, viewportWidth: Int? = nil,
+                         viewportHeight: Int) throws -> SceneSnapshotSubmissionPlan {
         try SceneSnapshotSubmissionPlan.compile(
             snapshot: snapshot, viewIdentifier: identifier(1), layerMask: .max,
             resolvedMeshIdentifiers: resolved, submeshCounts: submeshes,
             maximumInstances: 32, maximumDrawCalls: 32, lodGroups: lodGroups,
-            maximumProjectedErrorPixels: maximumError, viewportHeight: viewportHeight
+            maximumProjectedErrorPixels: maximumError, viewportWidth: viewportWidth,
+            viewportHeight: viewportHeight
         )
     }
 }

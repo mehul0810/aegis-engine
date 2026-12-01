@@ -285,8 +285,9 @@ struct SceneSnapshotSubmissionPlan {
                         maximumProjectedErrorPixels: Float? = nil,
                         meshBoundingRadii: [SceneRenderIdentifier: Double] = [:],
                         cameraFrustumCullingEnabled: Bool = false,
+                        viewportWidth: Int? = nil,
                         viewportHeight: Int = 1) throws -> Self {
-        guard viewportHeight > 0,
+        guard viewportHeight > 0, viewportWidth.map({ $0 > 0 }) ?? true,
               maximumProjectedErrorPixels.map({ $0.isFinite && (0...64).contains($0) }) ?? true else {
             throw SceneSnapshotRendererError.invalidLODPolicy
         }
@@ -309,13 +310,21 @@ struct SceneSnapshotSubmissionPlan {
         }
 
         let visibleMask = view.visibilityMask & layerMask
-        let lodProjectionScale: Double?
+        let lodProjection: (focalPixels: Double, halfFOVTangent: Double, aspectRatio: Double)?
         if let maximumProjectedErrorPixels, maximumProjectedErrorPixels > 0 {
             let halfFOVTangent = tan(Double(view.projection.verticalFieldOfViewRadians) * 0.5)
-            let value = Double(viewportHeight) / (2 * halfFOVTangent)
-            lodProjectionScale = value.isFinite && value > 0 ? value : nil
+            let aspectRatio = Double(view.projection.aspectRatio)
+            let verticalFocalPixels = Double(viewportHeight) / (2 * halfFOVTangent)
+            let horizontalFocalPixels = viewportWidth.map {
+                Double($0) / (2 * halfFOVTangent * aspectRatio)
+            } ?? verticalFocalPixels
+            let focalPixels = max(verticalFocalPixels, horizontalFocalPixels)
+            lodProjection = halfFOVTangent.isFinite && halfFOVTangent > 0
+                && aspectRatio.isFinite && aspectRatio > 0
+                && focalPixels.isFinite && focalPixels > 0
+                ? (focalPixels, halfFOVTangent, aspectRatio) : nil
         } else {
-            lodProjectionScale = nil
+            lodProjection = nil
         }
         var records: [Record] = []
         if visibleMask != 0 {
@@ -358,7 +367,7 @@ struct SceneSnapshotSubmissionPlan {
                 let tangentHandedness: Float = negativeScaleAxes.isMultiple(of: 2) ? 1 : -1
                 let physicalMeshIdentifier = Self.selectedMeshIdentifier(
                     logicalIdentifier: instance.meshIdentifier, pose: pose, localPosition: local,
-                    camera: camera, projectionScale: lodProjectionScale,
+                    camera: camera, projection: lodProjection,
                     minimumCameraDepth: Double(view.projection.nearPlaneMeters),
                     maximumProjectedErrorPixels: maximumProjectedErrorPixels, lodGroups: lodGroups
                 )
@@ -419,7 +428,9 @@ struct SceneSnapshotSubmissionPlan {
 
     private static func selectedMeshIdentifier(
         logicalIdentifier: SceneRenderIdentifier, pose: SceneRenderPose, localPosition: SIMD3<Float>,
-        camera: SceneSnapshotCameraUniform, projectionScale: Double?, minimumCameraDepth: Double,
+        camera: SceneSnapshotCameraUniform,
+        projection: (focalPixels: Double, halfFOVTangent: Double, aspectRatio: Double)?,
+        minimumCameraDepth: Double,
         maximumProjectedErrorPixels: Float?,
         lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
     ) -> SceneRenderIdentifier {
@@ -427,20 +438,59 @@ struct SceneSnapshotSubmissionPlan {
               let group = lodGroups[logicalIdentifier] else { return logicalIdentifier }
         let fullDetailIdentifier = group.levels[0].meshIdentifier
         guard maximumProjectedErrorPixels > 0 else { return fullDetailIdentifier }
-        guard let projectionScale else { return fullDetailIdentifier }
+        guard let projection else { return fullDetailIdentifier }
 
         let clip = camera.viewProjection * SIMD4<Float>(localPosition, 1)
         let cameraDepth = Double(clip.w)
+        let cameraPoint = SIMD3(
+            Double(clip.x) * projection.halfFOVTangent * projection.aspectRatio,
+            Double(clip.y) * projection.halfFOVTangent,
+            cameraDepth
+        )
         let largestScale = Double(max(abs(pose.scale.x), max(abs(pose.scale.y), abs(pose.scale.z))))
-        let nearestDepth = cameraDepth - group.conservativeRadiusMeters * largestScale
-        guard cameraDepth.isFinite, largestScale.isFinite, nearestDepth.isFinite,
-              nearestDepth >= minimumCameraDepth else { return fullDetailIdentifier }
-        let pixelsPerMeter = projectionScale / nearestDepth
-        guard pixelsPerMeter.isFinite, pixelsPerMeter > 0 else { return fullDetailIdentifier }
+        let roundoffSafety = 1 + Double(Float.ulpOfOne) * 32
+        let uninflatedRadius = group.conservativeRadiusMeters * largestScale
+        let cameraPositionMagnitude = max(abs(Double(camera.eye.x)),
+                                          max(abs(Double(camera.eye.y)), abs(Double(camera.eye.z))))
+        let instancePositionMagnitude = abs(Double(localPosition.x))
+            + abs(Double(localPosition.y)) + abs(Double(localPosition.z))
+        let coordinateMagnitude = max(1, instancePositionMagnitude + cameraPositionMagnitude + uninflatedRadius)
+        // gamma(32) bounds a chain of at most 32 Float roundings. The factor 16 bounds
+        // intermediate magnitudes for the normalized-quaternion vertex transform and the
+        // four-term camera transform. FMA reduces the operation count; it does not increase
+        // this standard round-to-nearest error bound. Separate copies cover the planner
+        // center and enclosing sphere, then the full and coarse transformed vertices.
+        let unitRoundoff = Double(Float.ulpOfOne) * 0.5
+        let gamma = 32 * unitRoundoff / (1 - 32 * unitRoundoff)
+        let transformRoundoffMeters = 16 * gamma * coordinateMagnitude
+        let radius = uninflatedRadius * roundoffSafety + 2 * transformRoundoffMeters
+        let nearestDepth = cameraDepth - radius
+        let maximumHorizontalDistance = sqrt(cameraPoint.x * cameraPoint.x + cameraPoint.y * cameraPoint.y) + radius
+        guard cameraDepth.isFinite, cameraPoint.x.isFinite, cameraPoint.y.isFinite,
+              largestScale.isFinite, coordinateMagnitude.isFinite, transformRoundoffMeters.isFinite,
+              radius.isFinite, nearestDepth.isFinite,
+              nearestDepth >= minimumCameraDepth,
+              maximumHorizontalDistance.isFinite else { return fullDetailIdentifier }
 
         var selected = fullDetailIdentifier
         for level in group.levels.dropFirst() {
-            let projectedError = Double(level.geometricErrorMeters) * largestScale * pixelsPerMeter
+            let geometricError = Double(level.geometricErrorMeters) * largestScale
+                + 2 * transformRoundoffMeters
+            let nearestCoarseDepth = nearestDepth - geometricError
+            guard geometricError.isFinite, nearestCoarseDepth.isFinite,
+                  nearestCoarseDepth >= minimumCameraDepth else { return fullDetailIdentifier }
+            // For perspective projection, the exact finite difference is bounded by
+            // f * error * |p| / (depth * (depth - error)). At depth D, `maximumHorizontalDistance`
+            // bounds hypot(p.x, p.y), and this ratio decreases as D increases, so its
+            // maximum occurs at nearestDepth. Float operation error is already included
+            // in the inflated radius and effective geometric error above.
+            let denominator = nearestDepth * nearestCoarseDepth
+            guard denominator.isFinite, denominator > 0 else { return fullDetailIdentifier }
+            let maximumPositionDistance = sqrt(nearestDepth * nearestDepth
+                                               + maximumHorizontalDistance * maximumHorizontalDistance)
+            guard maximumPositionDistance.isFinite else { return fullDetailIdentifier }
+            let projectedError = projection.focalPixels * geometricError
+                * maximumPositionDistance / denominator * roundoffSafety
             guard projectedError.isFinite else { return fullDetailIdentifier }
             if projectedError <= Double(maximumProjectedErrorPixels) {
                 selected = level.meshIdentifier

@@ -229,7 +229,7 @@ func runSceneSnapshotLODReport() throws {
     let sampleCount = 30
     let instanceTiers = [256, 1_024, 4_096]
     let subdivisions = 16
-    let projectedErrorBudget: Float = 0.01
+    let projectedErrorBudget: Float = 0.5
     let geometricErrorMeters: Float = 0.000_001
     guard let device = MTLCreateSystemDefaultDevice() else { throw SceneSnapshotReferenceError.unavailable }
     guard let redFull = makeTessellatedQuad(color: [0.95, 0.04, 0.03], subdivisions: subdivisions),
@@ -241,6 +241,8 @@ func runSceneSnapshotLODReport() throws {
     let greenID = identifier(2)
     let redCoarseID = identifier(8)
     let greenCoarseID = identifier(3)
+    let redCoarse = makeQuad(color: [0.95, 0.04, 0.03])
+    let greenCoarse = makeQuad(color: [0.03, 0.9, 0.06])
     guard let fullError = SceneRenderLODLevel(meshIdentifier: redID, geometricErrorMeters: 0),
           let redCoarseError = SceneRenderLODLevel(meshIdentifier: redCoarseID,
                                                    geometricErrorMeters: geometricErrorMeters),
@@ -260,8 +262,8 @@ func runSceneSnapshotLODReport() throws {
         device: device, color: .bgra8Unorm_srgb,
         meshes: [SceneRenderMesh(identifier: greenID, mesh: greenFull),
                  SceneRenderMesh(identifier: redID, mesh: redFull),
-                 SceneRenderMesh(identifier: greenCoarseID, mesh: makeQuad(color: [0.03, 0.9, 0.06])),
-                 SceneRenderMesh(identifier: redCoarseID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))],
+                 SceneRenderMesh(identifier: greenCoarseID, mesh: greenCoarse),
+                 SceneRenderMesh(identifier: redCoarseID, mesh: redCoarse)],
         budget: rendererBudget, lodGroups: [redLOD, greenLOD]
     )
 
@@ -287,7 +289,12 @@ func runSceneSnapshotLODReport() throws {
     let targetAllocatedBytes = colors.reduce(0) { $0 + $1.allocatedSize }
         + depths.reduce(0) { $0 + $1.allocatedSize }
     let fullTriangleCount = redFull.indices.count / 3
-    let coarseTriangleCount = makeQuad(color: [0.95, 0.04, 0.03]).indices.count / 3
+    let coarseTriangleCount = redCoarse.indices.count / 3
+    guard greenFull.indices.count / 3 == fullTriangleCount,
+          greenCoarse.indices.count / 3 == coarseTriangleCount,
+          coarseTriangleCount < fullTriangleCount else {
+        throw SceneSnapshotReferenceError.invalidFixture
+    }
 
     print("Generic scene snapshot LOD comparison (offscreen, synthetic)")
     print("Device: \(device.name); OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
@@ -295,11 +302,14 @@ func runSceneSnapshotLODReport() throws {
     print("Instance tiers: \(instanceTiers.map { $0.formatted() }.joined(separator: ", ")); full/coarse triangles per mesh: \(fullTriangleCount)/\(coarseTriangleCount)")
     print("Projected error budget: \(projectedErrorBudget) pixels; LOD geometric-error bound: \(geometricErrorMeters) meters")
     print("Renderer logical bytes: \(renderer.logicalResourceByteCount); color/depth target allocated bytes: \(targetAllocatedBytes)")
-    print("Instances | path | visible/view | draws/view | CPU encode p50/p95 ms | GPU p50/p95/p99 ms | serial wall p50/p95 ms")
+    print("Instances | path | visible/view | draws/view | submitted triangles/view | CPU encode p50/p95 ms | GPU p50/p95/p99 ms | serial wall p50/p95 ms")
 
     for (tierIndex, instanceCount) in instanceTiers.enumerated() {
         let snapshot = try makeSnapshot(frameIdentifier: UInt64(20_000 + tierIndex),
                                         instanceCount: instanceCount, views: views)
+        let visiblePerView = instanceCount / 2
+        let expectedFullTriangles = fullTriangleCount * visiblePerView
+        let expectedCoarseTriangles = coarseTriangleCount * visiblePerView
         let fullImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
                                    passes: passes, readback: readback, capturePixels: true,
                                    width: width, height: height)
@@ -309,8 +319,12 @@ func runSceneSnapshotLODReport() throws {
                                   maximumProjectedErrorPixels: projectedErrorBudget)
         guard let fullPixels = fullImage.pixels, let lodPixels = lodImage.pixels,
               fullPixels == lodPixels,
-              validLODImage(fullImage, instanceCount: instanceCount, pixelBytesPerView: pixelBytesPerView),
-              validLODImage(lodImage, instanceCount: instanceCount, pixelBytesPerView: pixelBytesPerView) else {
+              validLODImage(fullImage, instanceCount: instanceCount,
+                            expectedTriangles: expectedFullTriangles,
+                            pixelBytesPerView: pixelBytesPerView),
+              validLODImage(lodImage, instanceCount: instanceCount,
+                            expectedTriangles: expectedCoarseTriangles,
+                            pixelBytesPerView: pixelBytesPerView) else {
             throw SceneSnapshotReferenceError.image("LOD tier \(instanceCount) changed pixels, layers, or submission counts")
         }
 
@@ -340,8 +354,10 @@ func runSceneSnapshotLODReport() throws {
                                         passes: passes, readback: readback, capturePixels: false,
                                         width: width, height: height)
             }
-            guard validLODStatistics(fullSample, instanceCount: instanceCount),
-                  validLODStatistics(lodSample, instanceCount: instanceCount) else {
+            guard validLODStatistics(fullSample, instanceCount: instanceCount,
+                                     expectedTriangles: expectedFullTriangles),
+                  validLODStatistics(lodSample, instanceCount: instanceCount,
+                                     expectedTriangles: expectedCoarseTriangles) else {
                 throw SceneSnapshotReferenceError.image("LOD tier \(instanceCount) submission counts changed during measurement")
             }
             if measure {
@@ -829,17 +845,23 @@ private func makeTessellatedQuad(color: SIMD3<Float>, subdivisions: Int) -> Scen
     return SceneMesh(vertices: vertices, indices: indices, linearColor: color, metallicRoughness: factors)
 }
 
-private func validLODStatistics(_ sample: SceneSnapshotSample, instanceCount: Int) -> Bool {
+private func validLODStatistics(_ sample: SceneSnapshotSample, instanceCount: Int,
+                                expectedTriangles: Int) -> Bool {
     let visiblePerView = instanceCount / 2
     return sample.redStatistics.submittedInstances == visiblePerView
         && sample.greenStatistics.submittedInstances == visiblePerView
+        && sample.redStatistics.submittedTriangles == expectedTriangles
+        && sample.greenStatistics.submittedTriangles == expectedTriangles
         && sample.redStatistics.drawCalls == 1
         && sample.greenStatistics.drawCalls == 1
 }
 
 private func validLODImage(_ sample: SceneSnapshotSample, instanceCount: Int,
+                           expectedTriangles: Int,
                            pixelBytesPerView: Int) -> Bool {
-    guard let pixels = sample.pixels, validLODStatistics(sample, instanceCount: instanceCount) else { return false }
+    guard let pixels = sample.pixels,
+          validLODStatistics(sample, instanceCount: instanceCount,
+                             expectedTriangles: expectedTriangles) else { return false }
     return countDominantPixels(pixels, offset: 0, count: pixelBytesPerView, channel: 2) > 100
         && countDominantPixels(pixels, offset: 0, count: pixelBytesPerView, channel: 1) == 0
         && countDominantPixels(pixels, offset: pixelBytesPerView, count: pixelBytesPerView, channel: 1) > 100
@@ -894,7 +916,7 @@ private func printLODComparisonSamples(_ path: String, instanceCount: Int,
         throw SceneSnapshotReferenceError.statistics
     }
     let sample = samples[0]
-    print("\(instanceCount.formatted()) | \(path) | \(sample.redStatistics.submittedInstances.formatted())/\(sample.greenStatistics.submittedInstances.formatted()) | \(sample.redStatistics.drawCalls)/\(sample.greenStatistics.drawCalls) | \(format(encode.medianMilliseconds))/\(format(encode.p95Milliseconds)) | \(format(gpu.medianMilliseconds))/\(format(gpu.p95Milliseconds))/\(format(gpu.p99Milliseconds)) | \(format(wall.medianMilliseconds))/\(format(wall.p95Milliseconds))")
+    print("\(instanceCount.formatted()) | \(path) | \(sample.redStatistics.submittedInstances.formatted())/\(sample.greenStatistics.submittedInstances.formatted()) | \(sample.redStatistics.drawCalls)/\(sample.greenStatistics.drawCalls) | \(sample.redStatistics.submittedTriangles.formatted())/\(sample.greenStatistics.submittedTriangles.formatted()) | \(format(encode.medianMilliseconds))/\(format(encode.p95Milliseconds)) | \(format(gpu.medianMilliseconds))/\(format(gpu.p95Milliseconds))/\(format(gpu.p99Milliseconds)) | \(format(wall.medianMilliseconds))/\(format(wall.p95Milliseconds))")
 }
 
 private func makeTargetPair(device: any MTLDevice, format: MTLPixelFormat,

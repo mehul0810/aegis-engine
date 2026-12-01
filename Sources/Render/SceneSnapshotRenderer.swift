@@ -63,6 +63,7 @@ public final class SceneSnapshotRenderer {
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
+    private let meshTriangleCounts: [SceneRenderIdentifier: Int]
     private let meshBoundingRadii: [SceneRenderIdentifier: Double]
     private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
     private let depthState: any MTLDepthStencilState
@@ -305,6 +306,9 @@ public final class SceneSnapshotRenderer {
         self.meshes = resourcesByIdentifier
         meshIdentifiers = Set(resourcesByIdentifier.keys)
         submeshCounts = resourcesByIdentifier.mapValues { $0.submeshes.count }
+        meshTriangleCounts = resourcesByIdentifier.mapValues { mesh in
+            mesh.submeshes.reduce(0) { $0 + $1.indexRange.count / 3 }
+        }
         meshBoundingRadii = meshBounds
         self.frameBuffers = frameBuffers
         frameSlotPool = SceneSnapshotFrameSlotPool(count: frameBuffers.count)
@@ -346,6 +350,7 @@ public final class SceneSnapshotRenderer {
             lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
             meshBoundingRadii: meshBoundingRadii,
             cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+            viewportWidth: color.width,
             viewportHeight: color.height
         )
         let targetAspect = Float(color.width) / Float(color.height)
@@ -427,7 +432,11 @@ public final class SceneSnapshotRenderer {
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
-                                             drawCalls: plan.drawCalls)
+                                             drawCalls: plan.drawCalls,
+                                             submittedTriangles: plan.groups.reduce(0) { total, group in
+                                                 total + meshTriangleCounts[group.meshIdentifier, default: 0]
+                                                     * group.instanceRange.count
+                                             })
     }
 
     /// Encodes into a tracked render-graph target generation and retains that generation
@@ -665,4 +674,5 @@ public struct SceneSnapshotRenderStatistics: Equatable, Sendable {
     public let viewIdentifier: SceneRenderIdentifier
     public let submittedInstances: Int
     public let drawCalls: Int
+    package let submittedTriangles: Int
 }

@@ -33,22 +33,22 @@ This single serial run bounds the present CPU scan, sort, and upload path at the
 
 ### Generic scene LOD comparison
 
-Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-lod-report` on a Metal device to compare full-detail submission with opt-in CPU LOD selection. It uses the same 1280×720 two-view snapshots at 256, 1,024, and 4,096 instances; each instance uses a planar mesh tessellated to 512 triangles in full detail and a two-triangle coarse level. The selected error budget is 0.01 pixels. Each tier checks byte-identical full-detail and LOD readbacks, red/green layer isolation, submitted instance counts, and draw calls before timing. Five warmup pairs and 30 measured pairs alternate path order; the report prints CPU encode, GPU, and serial wall p50/p95 (and GPU p99).
+Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-lod-report` on a Metal device to compare full-detail submission with opt-in CPU LOD selection. It uses the same 1280×720 two-view snapshots at 256, 1,024, and 4,096 instances; each instance uses a planar mesh tessellated to 512 triangles in full detail and a two-triangle coarse level. The selected error budget is 0.5 pixels, including the planner's coordinate-dependent Float allowance. Each tier checks byte-identical full-detail and LOD readbacks, red/green layer isolation, submitted instance and triangle counts, and draw calls before timing. Five warmup pairs and 30 measured pairs alternate path order; the report prints CPU encode, GPU, and serial wall p50/p95 (and GPU p99).
 
 The hosted Metal workflow runs this report to catch image or submission regressions. Its timings are runner-specific and are not a reference Apple Silicon result. The fixture does not measure authored geometry, transition stability, display cadence, thermals, or production performance.
 
-Two release runs on 2026-11-30 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. Values below are from the final run. CPU selection overhead increased at every tier; at 4,096 instances median GPU time and serial wall time were lower:
+Three release runs on 2026-12-01 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. The table shows the minimum–maximum p50 and p95 values across those runs; GPU p99 shows the full range. LOD submitted 256× fewer triangles at every tier. CPU encode p50 was higher for LOD in every paired run; GPU p50 and serial wall p50 were lower in every paired run, but p95 tails varied substantially:
 
-| Instances | Path | CPU encode p50 / p95 (ms) | GPU p50 / p95 / p99 (ms) | Serial wall p50 / p95 (ms) |
-| ---: | :--- | ---: | ---: | ---: |
-| 256 | full | 0.0280 / 0.0405 | 0.1630 / 0.1707 / 0.2084 | 0.4197 / 0.4745 |
-| 256 | LOD | 0.0325 / 0.0379 | 0.1049 / 0.1225 / 0.7282 | 0.3649 / 0.4380 |
-| 1,024 | full | 0.0572 / 0.0681 | 0.4394 / 0.7829 / 0.9553 | 0.7397 / 1.0586 |
-| 1,024 | LOD | 0.0766 / 0.0879 | 0.0992 / 0.1050 / 0.1056 | 0.4242 / 0.4835 |
-| 4,096 | full | 0.1551 / 0.1975 | 0.9672 / 1.2044 / 1.2060 | 1.4899 / 1.7181 |
-| 4,096 | LOD | 0.2378 / 0.3533 | 0.1204 / 0.1312 / 0.1728 | 0.6021 / 0.9440 |
+| Instances | Path | Submitted triangles/view | CPU encode p50 / p95 (ms), range | GPU p50 / p95 / p99 (ms), range | Serial wall p50 / p95 (ms), range |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 256 | full | 65,536 | 0.0300–0.0307 / 0.0364–0.1591 | 0.1609–0.1615 / 0.1658–0.2865 / 0.3236–0.4695 | 0.4113–0.4236 / 0.4629–0.7500 |
+| 256 | LOD | 256 | 0.0373–0.0380 / 0.0463–0.1082 | 0.0960–0.1015 / 0.1117–0.7635 / 0.4687–1.0351 | 0.3552–0.3632 / 0.7401–1.0556 |
+| 1,024 | full | 262,144 | 0.0605–0.0618 / 0.0698–0.0772 | 0.1891–0.4399 / 0.1999–0.9825 / 0.2477–0.9978 | 0.4648–0.7465 / 0.8411–1.2952 |
+| 1,024 | LOD | 1,024 | 0.0877–0.0885 / 0.0958–0.1168 | 0.0752–0.0951 / 0.0868–0.3407 / 0.3422–0.5317 | 0.4102–0.4270 / 0.4796–0.6213 |
+| 4,096 | full | 1,048,576 | 0.1792–0.1836 / 0.2074–0.2510 | 0.4300–1.3525 / 0.6970–2.0674 / 0.9365–2.1235 | 0.9016–1.8023 / 1.1357–2.5699 |
+| 4,096 | LOD | 4,096 | 0.2897–0.2993 / 0.3261–0.3458 | 0.0852–0.1441 / 0.1100–0.5370 / 0.1490–0.6514 | 0.6378–0.6884 / 0.8073–1.0546 |
 
-These results show the expected tradeoff in this fixture: CPU planning costs more while the coarse level submits 256 times fewer triangles. Across both runs, the 4,096-instance full/LOD GPU p50 stayed close at 0.929/0.122 and 0.967/0.120 ms; GPU p95 ranged from 1.204–1.686 ms for full detail and 0.131–0.328 ms for LOD. This is synthetic evidence, not a stable performance claim for game geometry; production meshes, materials, transitions, and presentation remain unmeasured. Native visual review of the sample remains open because the desktop is locked. Reassess speed on a representative consuming-game scene and target configuration before relying on LOD for a frame budget.
+Treat this as evidence that the planner selects the intended coarse mesh and that this planar fixture can reduce GPU work, not as a general frame-time improvement. Production meshes, materials, transitions, and presentation remain unmeasured. Native visual review of the sample remains open because the desktop was locked. Reassess on a representative consuming-game scene and target configuration before relying on LOD for a frame budget.
 
 An ordered-input fast-path prototype was tested against this workload and removed after three release runs raised full-tier CPU encode p95 to 4.0042–4.0954 ms. Three follow-up runs with the existing sort measured 2.3644–2.5445 ms p95 at 65,536 inputs, confirming the prototype was a regression on this target. One follow-up also showed GPU p95 tails above 1.4 ms, reinforcing that this short serial fixture has run-to-run timing variability.
 
