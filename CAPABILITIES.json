@@ -393,6 +393,19 @@
       ]
     },
     {
+      "id": "damped_response3",
+      "area": "motion",
+      "summary": "Core supplies a three-component critically damped response for a target held constant over each step, preserving velocity between steps.",
+      "limitations": "The caller selects targets, time steps and angular frequency. Invalid inputs and unrepresentable states are rejected; it does not model collisions or constrain movement.",
+      "evidence": [
+        "Sources/Core/DampedResponse3.swift",
+        "Tests/Unit/DampedResponse3Tests.swift"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "skeletal_animation_runtime",
       "area": "motion",
       "summary": "Core validates skeleton hierarchies and four-lane skin bindings, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling.",
