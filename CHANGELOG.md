@@ -9,3 +9,4 @@
 - Added a critically damped three-component response for constant targets.
 - Added centered heightfield normal sampling with independent axis spacing.
 - Added finite world origins for bounded camera occluder groups.
+- Added a horizon-clipped diffuse visibility reference for rectangular openings.

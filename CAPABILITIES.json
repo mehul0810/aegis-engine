@@ -393,6 +393,20 @@
       ]
     },
     {
+      "id": "rectangular_opening_diffuse_visibility",
+      "area": "lighting",
+      "summary": "Core computes normalized diffuse visibility of a double-sided rectangular opening, clipping its visible polygon at the receiver horizon before spherical edge integration.",
+      "limitations": "This CPU geometry reference excludes scene blockers, material transport and interreflection. The caller supplies finite orthogonal axes and a unit receiving normal; invalid or coplanar queries return zero.",
+      "evidence": [
+        "Sources/Core/RectangularLightOpening.swift",
+        "Tests/Unit/RectangularLightOpeningTests.swift",
+        "Documentation/adr/0081-rectangular-opening-diffuse-visibility.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": ["core_math"]
+    },
+    {
       "id": "camera_occluder_local_origin",
       "area": "camera",
       "summary": "Camera-only 3D occluder boxes can share a finite world-space origin while retaining bounded local coordinates and the existing world-space wall checks.",
