@@ -425,6 +425,22 @@
       "dependencies": ["core_math"]
     },
     {
+      "id": "queued_hdr_lighting_lookup",
+      "area": "lighting",
+      "summary": "AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.",
+      "limitations": "The caller encodes and reads on one retaining command from the owning queue. The pass exposes no historical texture versions, cross-queue synchronization, lighting model or projection policy. Logical bytes exclude driver alignment.",
+      "evidence": [
+        "Sources/Render/HDRLightingLookupPass.swift",
+        "Tests/Rendering/HDRLightingLookupPassTests.swift",
+        "Documentation/adr/0083-queued-hdr-lighting-lookup.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "core_math"
+      ]
+    },
+    {
       "id": "rectangular_opening_diffuse_visibility",
       "area": "lighting",
       "summary": "Core computes normalized diffuse visibility of a double-sided rectangular opening, clipping its visible polygon at the receiver horizon before spherical edge integration.",

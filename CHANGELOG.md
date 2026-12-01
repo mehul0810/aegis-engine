@@ -11,3 +11,4 @@
 - Added finite world origins for bounded camera occluder groups.
 - Added a horizon-clipped diffuse visibility reference for rectangular openings.
 - Added a bounded Metal cube-array upload with linear or sRGB mipmaps.
+- Added a bounded GPU lighting lookup that reuses one HDR texture across queued frames.
