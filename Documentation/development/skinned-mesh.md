@@ -41,6 +41,13 @@ and clamps targets outside the chain's reach. A parallel bend direction falls
 back to the original joint. The caller supplies terrain contacts
 and applies the resulting joint positions to its own deformation path.
 
+[`MonotoneCubic.sample`](../../Sources/Core/MonotoneCubic.swift) is a separate
+position-key helper for uniformly spaced samples. Supply the neighboring keys
+and a segment progress in 0...1. It preserves the segment endpoints and bounds,
+and adjacent segments with shared keys have the same first derivative. Nonfinite
+keys and invalid progress are rejected. The caller owns key selection, wrapping,
+and playback timing. `SkeletalClip` continues to interpolate its own tracks.
+
     swift run -c release aegis-demo --rig-clip-check
 
 This is an engine-specific authoring format. Direct glTF skin and animation
