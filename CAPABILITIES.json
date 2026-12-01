@@ -245,6 +245,24 @@
       ]
     },
     {
+      "id": "screen_space_contact_occlusion",
+      "area": "rendering",
+      "summary": "An experimental Metal pass derives a bounded ambient contact visibility mask and linear view depth from an opaque perspective depth buffer.",
+      "limitations": "The caller owns the opaque depth pass and uses the mask for ambient lighting. One symmetric non-reversed perspective view is supported. Screen edges, thin geometry and hidden occluders limit coverage; there is no temporal accumulation or global illumination.",
+      "evidence": [
+        "Sources/Render/ScreenSpaceContactOcclusionPass.swift",
+        "Shaders/PostProcessing/ContactOcclusion.metal",
+        "Tests/Rendering/ScreenSpaceContactOcclusionPassTests.swift",
+        "Documentation/adr/0079-screen-space-contact-occlusion.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "pbr_materials_and_hdr",
+        "render_graph_and_resource_lifetimes"
+      ]
+    },
+    {
       "id": "directional_shadows",
       "area": "rendering",
       "summary": "The opt-in directional path supports one fixed or texel-snapped map and two texel-snapped maps with either nested coverage or camera-depth fitting and blended selection.",

@@ -23,7 +23,7 @@ This audit maps the [renderer roadmap](render-roadmap.md) to the public engine. 
 | REN-017 MetalFX | Partial research | An [offscreen benchmark-only pilot](../../Benchmarks/GPU/MetalFXPilot.swift) encodes a synthetic street and one fixed car; [the decision](../adr/0016-metalfx-offscreen-pilot.md) records mask, quality and history limitations. The renderer and native host do not integrate MetalFX. |
 | REN-018 dynamic resolution | Missing | No runtime resolution controller or reconstruction. |
 | REN-019 GI probes | Missing | No global-illumination probes. |
-| REN-020 SSAO | Missing | No screen-space ambient occlusion. |
+| REN-020 SSAO | Experimental | [Contact occlusion](../adr/0079-screen-space-contact-occlusion.md) derives a bounded mask and linear view depth for a forward material that can separate ambient and direct lighting. The caller supplies matching opaque depth and owns the render targets. |
 | REN-021 SSR | Missing | No screen-space reflections. |
 | REN-022 reflection probe blending | Missing | No reflection-probe system. |
 | REN-023 contact shadows | Missing | No contact-shadow pass. |
