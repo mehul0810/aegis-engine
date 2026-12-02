@@ -13,6 +13,8 @@ void aegis_physics_destroy(AegisPhysicsWorld *world);
 AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                                        const uint64_t *old_ids, uint64_t *new_ids, uint32_t count);
 typedef struct { uint64_t body; float fraction; AegisPhysicsVector normal; } AegisPhysicsHit;
+typedef struct { uint64_t body; float depth; AegisPhysicsVector normal; } AegisPhysicsOverlap;
+int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsOverlap *out);
 int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector displacement, AegisPhysicsHit *out);
 int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector target, float seconds);
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector position,

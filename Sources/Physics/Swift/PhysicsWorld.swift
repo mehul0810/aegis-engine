@@ -20,6 +20,13 @@ public struct PhysicsHit: Sendable {
     public let normal: SIMD3<Float>
 }
 
+public struct PhysicsOverlap: Sendable {
+    public let body: PhysicsBody
+    /// Distance along normal required to separate the query body, in metres.
+    public let depth: Float
+    public let normal: SIMD3<Float>
+}
+
 public enum PhysicsMotion: Sendable { case stationary, dynamic, kinematic, queryOnly }
 
 public enum PhysicsError: Error, Equatable {
@@ -131,6 +138,26 @@ public final class PhysicsWorld: @unchecked Sendable {
         }
         return PhysicsHit(body: PhysicsBody(world: identity, generation: match.key),
                           fraction: result.fraction, normal: [result.normal.x, result.normal.y, result.normal.z])
+    }
+
+    /// Finds the deepest current overlap with a dynamic body. This is a query
+    /// only; callers must collision-check any correction before applying it.
+    public func overlapDynamic(_ body: PhysicsBody) throws -> PhysicsOverlap? {
+        lock.lock()
+        defer { lock.unlock() }
+        let record = try find(body)
+        guard record.motion == .kinematic || record.motion == .queryOnly else { throw PhysicsError.invalidInput }
+        var result = AegisPhysicsOverlap()
+        guard aegis_physics_overlap_dynamic(native, record.native, &result) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        guard result.body != 0 else { return nil }
+        guard let match = records.first(where: { $0.value.native == result.body }) else {
+            throw PhysicsError.simulationFailed
+        }
+        return PhysicsOverlap(body: PhysicsBody(world: identity, generation: match.key),
+                              depth: result.depth,
+                              normal: [result.normal.x, result.normal.y, result.normal.z])
     }
 
     public func remove(_ body: PhysicsBody) throws {

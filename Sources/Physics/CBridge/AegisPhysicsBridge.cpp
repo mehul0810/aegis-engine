@@ -280,3 +280,33 @@ int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t value, AegisPh
     }
     return 1;
 }
+
+int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsOverlap *out) {
+    if (!world || !out) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(value);
+    if (world->failed || it == world->bodies.end() || (it->second.motion != 2 && it->second.motion != 3)) return 0;
+    auto &interface = world->system.GetBodyInterface();
+    auto id = it->second.native;
+    auto shape = interface.GetShape(id);
+    const auto position = interface.GetCenterOfMassPosition(id);
+    const auto rotation = interface.GetRotation(id);
+    ClosestHitCollisionCollector<CollideShapeCollector> collector;
+    DynamicFilter filter(id);
+    world->system.GetNarrowPhaseQuery().CollideShape(shape, Vec3::sOne(),
+        RMat44::sRotationTranslation(rotation, position), CollideShapeSettings(),
+        RVec3::sZero(), collector, BroadPhaseLayerFilter(), ObjectLayerFilter(), filter);
+    *out = {0, 0, {0, 0, 0}};
+    if (!collector.HadHit() || collector.mHit.mPenetrationDepth <= 0) return 1;
+    for (const auto &record : world->bodies) {
+        if (record.second.native == collector.mHit.mBodyID2) { out->body = record.first; break; }
+    }
+    if (!out->body) return 0;
+    auto axis = collector.mHit.mPenetrationAxis;
+    if (axis.LengthSq() <= 1.0e-12f) return 0;
+    auto normal = -axis.Normalized();
+    out->depth = collector.mHit.mPenetrationDepth;
+    out->normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
+    return std::isfinite(out->depth) && std::isfinite(out->normal.x) &&
+        std::isfinite(out->normal.y) && std::isfinite(out->normal.z);
+}

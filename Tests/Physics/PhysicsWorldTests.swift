@@ -143,6 +143,19 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertLessThan(try world.transform(of: box).position.x, 0.2)
     }
 
+    func testQueryOverlapReportsOutwardNormalAndDepth() throws {
+        let world = try PhysicsWorld(maxBodies: 3, gravity: .zero)
+        let proxy = try world.createBox(position: [-0.8, 0, 0], halfExtent: [0.5, 0.5, 0.5], motion: .queryOnly)
+        let crate = try world.createBox(position: [0, 0, 0], halfExtent: [0.5, 0.5, 0.5], motion: .dynamic)
+        let overlap = try XCTUnwrap(world.overlapDynamic(proxy))
+        XCTAssertEqual(overlap.body, crate)
+        XCTAssertEqual(overlap.depth, 0.2, accuracy: 0.02)
+        XCTAssertLessThan(overlap.normal.x, -0.99)
+        XCTAssertThrowsError(try world.overlapDynamic(crate))
+        try world.remove(crate)
+        XCTAssertNil(try world.overlapDynamic(proxy))
+    }
+
     func testBoundsAndBodyOwnership() throws {
         let a = try PhysicsWorld(maxBodies: 1)
         let b = try PhysicsWorld(maxBodies: 1)
