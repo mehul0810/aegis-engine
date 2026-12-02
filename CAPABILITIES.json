@@ -526,11 +526,14 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "The engine does not provide a production rigid-body physics integration.",
-      "limitations": "Current lab movement and collision behavior does not establish general vehicle or character physics.",
+      "summary": "Experimental planar character velocity and longitudinal vehicle steps are available. A production rigid-body physics integration remains planned.",
+      "limitations": "The planar steps require game-owned contacts and steering. They do not simulate wheel traction, dynamic rigid bodies, collision impulses or continuous collision detection.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
-        "Documentation/architecture/runtime-plan.md"
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Core/PlanarVelocity.swift",
+        "Sources/Core/PlanarVehicleMotion.swift",
+        "Documentation/adr/0085-planar-motion-steps.md"
       ],
       "maturityLevel": 0,
       "maturity": "planned",

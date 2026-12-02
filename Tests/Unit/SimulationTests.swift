@@ -18,6 +18,27 @@ final class SimulationTests: XCTestCase {
         XCTAssertFalse(scene.snapshot.driving)
     }
 
+    func testVehicleStopsAtWallAndCanReverseAfterContact() {
+        let layout = StreetLayout(
+            footprint: Bounds([-30, -30], [30, 30]),
+            buildings: [Bounds([-10, -12], [10, -11.9])],
+            playerStart: [0, 2], carStart: [0, 0], goal: [20, 20]
+        )
+        var scene = StreetSimulation(layout: layout)
+        scene.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(interact: true))
+        XCTAssertTrue(scene.snapshot.driving)
+        for _ in 0..<300 {
+            scene.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1))
+        }
+        XCTAssertEqual(scene.snapshot.speed, 0, accuracy: 0.0001)
+        let stopped = scene.snapshot.car.position.y
+        for _ in 0..<60 {
+            scene.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: -1))
+        }
+        XCTAssertGreaterThan(scene.snapshot.car.position.y, stopped)
+        XCTAssertLessThan(scene.snapshot.speed, 0)
+    }
+
     func testPressIsRetainedUntilNextTick() {
         var scene = StreetSimulation()
         for _ in 0..<45 { scene.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1)) }

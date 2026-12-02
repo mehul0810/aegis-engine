@@ -172,7 +172,10 @@ public struct StreetSimulation: Sendable {
             }
             let proposed = snapshot.car.position + snapshot.car.forward * snapshot.speed * dt
             let moved = move(snapshot.car.position, towards: proposed, radius: 2.35)
-            if simd_distance(moved, proposed) > 0.001 { snapshot.speed *= 0.4 }
+            // Retain the velocity component along the vehicle heading after
+            // the axis-aligned movement has been clipped by a wall.
+            let traveled = moved - snapshot.car.position
+            snapshot.speed = simd_dot(traveled, snapshot.car.forward) / dt
             snapshot.car.position = moved
             if simd_distance(moved, layout.goal) < 3 { snapshot.goalReached = true }
         } else {
