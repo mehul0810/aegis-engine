@@ -6,13 +6,25 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .library(name: "AegisCore", targets: ["AegisCore"]),
+        .library(name: "AegisPhysics", targets: ["AegisPhysics"]),
         .library(name: "AegisMetal", targets: ["AegisMetal"]),
         .library(name: "AegisAssets", targets: ["AegisAssets"]),
         .library(name: "AegisPlatform", targets: ["AegisPlatform"]),
         .executable(name: "aegis-demo", targets: ["AegisDemo"]),
         .executable(name: "aegis-benchmark", targets: ["AegisBenchmark"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/untoldengine/JoltPhysics.git",
+                 revision: "31563d34c249147beadee0eb61994dc3b65b57bf")
+    ],
     targets: [
+        .target(name: "AegisPhysicsBridge", dependencies: [
+            .product(name: "JoltPhysics", package: "JoltPhysics")
+        ], path: "Sources/Physics/CBridge", cxxSettings: [
+            .define("NDEBUG", .when(configuration: .release))
+        ]),
+        .target(name: "AegisPhysics", dependencies: ["AegisPhysicsBridge"], path: "Sources/Physics/Swift"),
+        .testTarget(name: "AegisPhysicsTests", dependencies: ["AegisPhysics"], path: "Tests/Physics"),
         .target(name: "AegisCore", path: "Sources/Core"),
         .target(name: "AegisAssets", dependencies: ["AegisCore"], path: "Sources/Assets",
                 resources: [.copy("Scenes")]),
@@ -20,7 +32,7 @@ let package = Package(
         // Explicit source and resource paths prevent other subsystems entering this module.
         .target(name: "AegisMetal", dependencies: ["AegisCore"], path: ".",
                 exclude: ["Benchmarks", "Documentation", "Examples", "Samples", "Scripts", "Tests", "Sources/Core", "Sources/Assets",
-                          "Sources/Platform", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
+                          "Sources/Platform", "Sources/Physics", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CAPABILITIES.json", "CONTRIBUTING.md", "GEMINI.md", "PERFORMANCE.md", "README.md",
                           "ROADMAP.md", "SECURITY.md", "TESTING.md"],
                 sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing")]),
@@ -33,5 +45,6 @@ let package = Package(
                     path: "Tests", exclude: ["Rendering"], sources: ["Unit", "Security"]),
         .testTarget(name: "AegisRenderTests", dependencies: ["AegisAssets", "AegisMetal", "AegisPlatform"],
                     path: "Tests/Rendering")
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )
