@@ -96,8 +96,8 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Selected asset inputs and renderer allocations have limits. The street host tracks frame submissions and mesh replacement; the generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget.",
-      "limitations": "Logical asset bytes exclude capacity, allocator and decoding overhead and GPU resources. Target counters only cover heaps sharing the budget. General physical CPU/GPU accounting, pressure response and production residency budgets remain open.",
+      "summary": "Selected asset inputs and renderer allocations have limits. Core now provides an experimental phase-aware ledger for caller-estimated decode, staging, resident, and in-flight retirement charges, with independent logical-byte and live-lease limits plus aggregate OS/Metal measurements. The street host tracks frame submissions and mesh replacement; the generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget.",
+      "limitations": "The new ledger is not yet wired to asset, renderer, stream, or native-host ownership. Caller estimates do not measure allocations; OS process footprint and Metal device allocation remain aggregate readings that may overlap on unified memory. Priority and hysteresis policy, pressure-driven eviction/degradation, complete charge/release integration, and physical-device high-water/recovery traces remain open. Existing target counters only cover heaps sharing that budget.",
       "evidence": [
         "Sources/Render/RenderCapacity.swift",
         "Sources/Render/StreetMeshReplacementSession.swift",
@@ -111,7 +111,10 @@
         "Sources/Core/SceneMesh.swift",
         "Documentation/adr/0071-scene-mesh-logical-payload-budget.md",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
-        "Documentation/adr/0068-shared-render-target-residency-budget.md"
+        "Documentation/adr/0068-shared-render-target-residency-budget.md",
+        "Sources/Core/ResourceResidencyBudget.swift",
+        "Tests/Unit/ResourceResidencyBudgetTests.swift",
+        "Documentation/adr/0089-phase-aware-resource-residency-accounting.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
