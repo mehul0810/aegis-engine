@@ -139,6 +139,8 @@ and eviction sample. `--streamed-sector-route-check` runs it with scripted input
 offscreen Metal readback. `--streamed-sector-route-report` repeats eight
 cycles and reports update timing, peak logical residency, and memory snapshots.
 Add `--goal-pack PACK` to stream the [compiled storefront fixture](Documentation/adr/0055-native-streamed-sector-meshes.md#compiled-mapped-asset-control).
+The [two-cell storefront benchmark](Documentation/development/two-cell-storefront.md)
+compares a Blender-authored change in both native placements without opening a window.
 See [the async loading contract](Documentation/adr/0053-asynchronous-sector-loading.md) for request, cancellation and retry behavior.
 
 Run `swift run -c release aegis-demo --sector-route` for the opt-in native lane. Use A/D or

@@ -18,3 +18,8 @@ Rendering allocation arithmetic is covered without a GPU. The repository does no
 The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` or `--fps 120` to test another request. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
 To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. Check the summary for presented drawable dimensions and any incomplete or mixed-resolution capture. This short background capture tests the recording path only; it is not an interactive pacing baseline.
+
+For the opt-in Blender-to-Metal two-cell test, follow the
+[two-cell storefront benchmark](Documentation/development/two-cell-storefront.md).
+It uses temporary files and background runs only. It is separate from SwiftPM
+unit tests and the window smoke test.
