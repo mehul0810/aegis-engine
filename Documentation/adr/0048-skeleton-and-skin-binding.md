@@ -137,8 +137,13 @@ linearly, and uses shortest-arc quaternion interpolation. The native rig lab
 scrubs a three-key clip. `aegis-demo --rig-clip-check` drives the same reducer
 without a GPU or window and verifies the scrub, pose switch and reset.
 The native SDR and HDR-resolved tests drive an interpolated pose through Metal.
-Clip import, blending between clips, event tracks and representative playback
-cost remain open.
+For a crossfade, sample each clip at its own time and pass the two poses and a
+weight in 0...1 to `Skeleton.blendedPose(from:to:weight:)`. Both endpoints
+must match the rig identity and joint count. The blend uses the same local
+TRS interpolation as clip sampling before hierarchy or inverse-bind evaluation.
+The caller owns transition timing. The [transition fixture](../../Tests/Unit/SkeletalTransitionTests.swift)
+checks the hierarchy and skinning palette against a hand-calculated midpoint.
+Foot contacts, event tracks and representative playback cost remain open.
 
 ## Data-driven rig fixture
 
