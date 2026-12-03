@@ -8,6 +8,7 @@ enum RenderGraphScheduleError: Error, Equatable, Sendable {
     case unknownOutput(String)
     case outputNotWritten(String)
     case outputNotStored(String)
+    case undefinedStoredAttachment(pass: String, resource: String)
     case readAfterDiscard(String)
     case tooManyColorAttachments(pass: String)
     case tooManyDepthAttachments(pass: String)
@@ -17,6 +18,7 @@ enum RenderGraphScheduleError: Error, Equatable, Sendable {
 enum RenderGraphAttachmentLoadIntent: Equatable, Sendable {
     case clear
     case load
+    /// The attachment starts undefined and may only be discarded by this schedule.
     case dontCare
 }
 
@@ -156,6 +158,7 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                     }
                     attachmentWidth = texture.width
                     attachmentHeight = texture.height
+                    try validateAttachmentContents(load, store, pass: pass.identifier, resource: identifier)
                     if load == .load {
                         reads.insert(identifier)
                         inputs.insert(identifier)
@@ -177,6 +180,7 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                     }
                     attachmentWidth = texture.width
                     attachmentHeight = texture.height
+                    try validateAttachmentContents(load, store, pass: pass.identifier, resource: identifier)
                     if load == .load {
                         reads.insert(identifier)
                         inputs.insert(identifier)
@@ -230,6 +234,15 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
         let orderedPasses = graphPlan.orderedPassIdentifiers.compactMap { passByIdentifier[$0] }
         return RenderGraphPassSchedule(graphPlan: graphPlan, orderedPasses: orderedPasses,
                                        inputs: inputs, outputs: outputs)
+    }
+
+    private static func validateAttachmentContents(_ load: RenderGraphAttachmentLoadIntent,
+                                                   _ store: RenderGraphAttachmentStoreIntent,
+                                                   pass: String, resource: String) throws {
+        // A store preserves the result, but does not initialize pixels a draw did not touch.
+        guard load != .dontCare || store != .store else {
+            throw RenderGraphScheduleError.undefinedStoredAttachment(pass: pass, resource: resource)
+        }
     }
 
     func makeExecution() -> RenderGraphPassScheduleExecution {

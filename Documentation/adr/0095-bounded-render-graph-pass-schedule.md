@@ -1,4 +1,4 @@
-# ADR 0089: Define a bounded render-graph pass schedule contract
+# ADR 0095: Define a bounded render-graph pass schedule contract
 
 ## Status
 
@@ -19,7 +19,10 @@ texture usage and format, one color and one depth attachment with matching exten
 references, duplicate use, stored graph outputs, discarded resources and resource-derived plus
 explicit dependency order. Caller-owned texture metadata can be marked external independently of
 initial availability; it is validated but excluded from graph allocations. Uninitialized external
-targets can be cleared or overwritten, while sampling or loading them before a write is rejected.
+targets can be cleared, while sampling or loading them before a write is rejected. Store is
+allowed only after a clear or load of defined contents. Discarding initial contents leaves
+untouched pixels undefined, and this contract cannot prove full draw coverage, so an attachment
+with a discard load must also discard its result.
 The schedule exposes an execution cursor that accepts only the compiled order and declares a
 single-queue policy.
 

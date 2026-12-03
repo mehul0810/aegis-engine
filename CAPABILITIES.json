@@ -590,7 +590,7 @@
         "Benchmarks/GPU/SceneSnapshotReference.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
         "Documentation/adr/0068-shared-render-target-residency-budget.md",
-        "Documentation/adr/0089-bounded-render-graph-pass-schedule.md"
+        "Documentation/adr/0095-bounded-render-graph-pass-schedule.md"
       ],
       "dependencies": [
         "engine_lifecycle",

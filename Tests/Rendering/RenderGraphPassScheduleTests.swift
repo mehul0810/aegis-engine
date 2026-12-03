@@ -13,12 +13,12 @@ final class RenderGraphPassScheduleTests: XCTestCase {
         let passes = [
             pass("resolve", uses: [
                 use("scene.color", .sampledTexture),
-                use("output.color", .colorAttachment(load: .dontCare, store: .store))
+                use("output.color", .colorAttachment(load: .clear, store: .store))
             ]),
             pass("opaque", uses: [
                 use("scene.input", .sampledTexture),
                 use("scene.color", .colorAttachment(load: .clear, store: .store)),
-                use("scene.depth", .depthAttachment(load: .clear, store: .dontCare))
+                use("scene.depth", .depthAttachment(load: .dontCare, store: .dontCare))
             ])
         ]
 
@@ -124,6 +124,37 @@ final class RenderGraphPassScheduleTests: XCTestCase {
             use("drawable", .sampledTexture)
         ])], outputs: ["drawable"])) {
             XCTAssertEqual($0 as? RenderGraphError, .resourceReadBeforeWrite("drawable"))
+        }
+    }
+
+    func testDiscardLoadCannotSupplyStoredGraphOutput() {
+        let resources = [texture("output", format: .rgba8Unorm, usage: [.renderTarget])]
+        let passes = [pass("draw", uses: [
+            use("output", .colorAttachment(load: .dontCare, store: .store))
+        ])]
+
+        XCTAssertThrowsError(try compile(resources: resources, passes: passes, outputs: ["output"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError,
+                           .undefinedStoredAttachment(pass: "draw", resource: "output"))
+        }
+    }
+
+    func testDiscardLoadCannotSupplySampledIntermediateDepth() {
+        let resources = [
+            texture("depth", format: .depth32Float, usage: [.renderTarget, .shaderRead]),
+            texture("output", format: .rgba8Unorm, usage: [.renderTarget])
+        ]
+        let passes = [
+            pass("opaque", uses: [use("depth", .depthAttachment(load: .dontCare, store: .store))]),
+            pass("resolve", uses: [
+                use("depth", .sampledTexture),
+                use("output", .colorAttachment(load: .clear, store: .store))
+            ])
+        ]
+
+        XCTAssertThrowsError(try compile(resources: resources, passes: passes, outputs: ["output"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError,
+                           .undefinedStoredAttachment(pass: "opaque", resource: "depth"))
         }
     }
 
