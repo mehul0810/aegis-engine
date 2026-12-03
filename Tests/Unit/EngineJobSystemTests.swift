@@ -184,14 +184,17 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
 
     private actor JobGate {
         private var continuation: CheckedContinuation<Void, Never>?
+        private var isReleased = false
 
         func pause() async {
+            guard !isReleased else { return }
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
             }
         }
 
         func release() {
+            isReleased = true
             continuation?.resume()
             continuation = nil
         }
