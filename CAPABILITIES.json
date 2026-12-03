@@ -543,7 +543,7 @@
         "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
         "Tests/Physics/PhysicsWorldTests.swift",
         "Documentation/adr/0086-jolt-experimental-evaluation.md",
-        "Documentation/adr/0089-physics-world-lifecycle-budget.md"
+        "Documentation/adr/0090-physics-world-lifecycle-budget.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",

@@ -1,4 +1,4 @@
-# ADR 0089: Bound active Jolt world scratch reservations
+# ADR 0090: Bound active Jolt world scratch reservations
 
 ## Status
 
