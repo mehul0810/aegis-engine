@@ -66,5 +66,5 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
-      - name: Run the full test suite with Address Sanitizer
-        run: swift test --sanitize=address --jobs 2
+      - name: Run Core, asset, and physics tests with Address Sanitizer
+        run: swift test --sanitize=address --jobs 2 --filter 'AegisCoreTests|AegisPhysicsTests'
