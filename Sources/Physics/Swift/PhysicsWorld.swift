@@ -54,10 +54,17 @@ public enum PhysicsError: Error, Equatable {
 }
 
 /// A caller-owned local frame. Each public operation is serialized per world.
+/// The caller chooses the thread and cadence for synchronous fixed-step handoff;
+/// the world does not create a background simulation thread. The per-call lock
+/// does not make a multi-call tick atomic, so callers must order each tick's
+/// movement inputs and `step` together on their simulation executor.
 public final class PhysicsWorld: @unchecked Sendable {
     private struct Record { let native: UInt64; let motion: PhysicsMotion }
     private struct CharacterRecord { let native: UInt64 }
     public static let maximumCharacters = 16
+    /// Process-wide cap. Each world reserves a fixed scratch buffer of this size.
+    public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
+    public static let scratchAllocatorCapacityBytesPerWorld = Int(AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES)
     private let lock = NSLock()
     private let identity = UUID()
     private let native: OpaquePointer
@@ -73,8 +80,12 @@ public final class PhysicsWorld: @unchecked Sendable {
         guard (1...256).contains(maxBodies), Self.valid(gravity, limit: 1000) else {
             throw PhysicsError.invalidInput
         }
-        guard let world = aegis_physics_create(UInt32(maxBodies), Self.vector(gravity)) else {
-            throw PhysicsError.capacityReached
+        var result = Int32(AEGIS_PHYSICS_WORLD_CREATE_FAILED)
+        guard let world = aegis_physics_create(UInt32(maxBodies), Self.vector(gravity), &result) else {
+            if result == AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED {
+                throw PhysicsError.capacityReached
+            }
+            throw PhysicsError.simulationFailed
         }
         native = world
         maximumBodies = maxBodies
@@ -127,11 +138,17 @@ public final class PhysicsWorld: @unchecked Sendable {
         let keys = records.keys.sorted()
         let old = keys.map { records[$0]!.native }
         var new = [UInt64](repeating: 0, count: keys.count)
+        var result = Int32(AEGIS_PHYSICS_WORLD_CREATE_FAILED)
         guard let copy = old.withUnsafeBufferPointer({ oldPtr in
             new.withUnsafeMutableBufferPointer { newPtr in
-                aegis_physics_clone(native, oldPtr.baseAddress, newPtr.baseAddress, UInt32(keys.count))
+                aegis_physics_clone(native, oldPtr.baseAddress, newPtr.baseAddress, UInt32(keys.count), &result)
             }
-        }) else { throw PhysicsError.simulationFailed }
+        }) else {
+            if result == AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED {
+                throw PhysicsError.capacityReached
+            }
+            throw PhysicsError.simulationFailed
+        }
         let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity)
         var mapping: [PhysicsBody: PhysicsBody] = [:]
         for (index, key) in keys.enumerated() {
@@ -296,8 +313,8 @@ public final class PhysicsWorld: @unchecked Sendable {
                                 rotation: [value.rotation.x, value.rotation.y, value.rotation.z, value.rotation.w])
     }
 
-    /// Runs one physics tick. Jolt may have partially advanced on an update error;
-    /// the world is invalidated and the caller should recreate it.
+    /// Runs one synchronous physics tick of at most 50 ms. Jolt may have partially
+    /// advanced on an update error; the world is invalidated and must be recreated.
     public func step(seconds: Float) throws {
         lock.lock()
         defer { lock.unlock() }

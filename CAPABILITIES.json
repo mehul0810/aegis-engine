@@ -532,7 +532,7 @@
       "id": "production_physics",
       "area": "simulation",
       "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries.",
-      "limitations": "The Jolt bridge is not production validated. Its fixed 16 MiB scratch allocator aborts on exhaustion, world teardown must be synchronized, and process-global factory coexistence is unresolved. Virtual controllers are limited to 16 per world, world-Y gravity, and non-clonable characters. Vehicle traction, dense-contact recovery, game animation integration, and route performance remain open.",
+      "limitations": "The Jolt bridge is not production validated. Swift serializes individual operations per world and synchronously hands off one fixed step at a time; callers own thread scheduling and must order a whole multi-call tick themselves. A process-wide cap of eight active worlds bounds the fixed 16 MiB scratch-buffer reservation per world (128 MiB at the cap), and world creation/cloning fail with capacityReached at admission limits. This does not account for all Jolt world/body memory or unqualified low-level allocator failures, and the scratch allocator still aborts if a single update exceeds its buffer. Process-global factory coexistence is unresolved. Virtual controllers are limited to 16 per world, world-Y gravity, and non-clonable characters. Vehicle traction, dense-contact recovery, game animation integration, and route performance remain open.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
         "Documentation/architecture/runtime-plan.md",
@@ -542,7 +542,8 @@
         "Sources/Physics/Swift/PhysicsWorld.swift",
         "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
         "Tests/Physics/PhysicsWorldTests.swift",
-        "Documentation/adr/0086-jolt-experimental-evaluation.md"
+        "Documentation/adr/0086-jolt-experimental-evaluation.md",
+        "Documentation/adr/0089-physics-world-lifecycle-budget.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
