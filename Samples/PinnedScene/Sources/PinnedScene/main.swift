@@ -42,7 +42,16 @@ struct SceneError: Error, CustomStringConvertible {
 }
 
 private func fixture(_ name: String, extension ext: String) throws -> URL {
-    guard let url = Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures") else {
+    let resources: Bundle
+    if Bundle.main.bundleURL.pathExtension == "app" {
+        // Native SwiftPM accessors can look beside Contents instead of inside Resources.
+        guard let url = Bundle.main.url(forResource: "PinnedScene_PinnedScene", withExtension: "bundle"),
+              let packaged = Bundle(url: url) else { throw SceneError("Missing packaged scene bundle") }
+        resources = packaged
+    } else {
+        resources = .module
+    }
+    guard let url = resources.url(forResource: name, withExtension: ext, subdirectory: "Fixtures") else {
         throw SceneError("Missing bundled fixture \(name).\(ext)")
     }
     return url
