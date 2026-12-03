@@ -1,0 +1,43 @@
+# ADR 0091: held-out arbitrary-HDR specular gate
+
+**Status:** frozen numerical gate for issue #7; benchmark-only. No runtime lighting path is adopted.
+
+## Context
+
+The arbitrary-HDR MIS reference currently covers medium and rough materials, but its material grid does not include the smooth-metal failure called out by issue #7. A held-out set must be fixed before comparing a new proposal so candidate tuning cannot change the inputs or acceptance rule.
+
+## Frozen inputs and grid
+
+Use two original, deterministic, linear-RGB 64×32 lat-long maps. Build rows north-to-south and columns left-to-right. Clamp every channel to `[0, 32]`; write no external image, asset, or game content.
+
+- `heldout-sun-slit`: for each row let `t = y / 31`; initialize every texel to `(0.018, 0.024, 0.055) * (1-t) + (0.065, 0.048, 0.032) * t`. Then set the inclusive rectangle `(12...16, 13...19)` to `(1.5, 0.55, 0.18)`, `(45...46, 5...6)` to `(32, 24, 12)`, and `(7, 4...5)` to `(8, 20, 32)`.
+- `heldout-gallery-panels`: initialize rows `y < 16` to `(0.025, 0.03, 0.05)` and remaining rows to `(0.04, 0.03, 0.025)`. Then set the inclusive rectangle `(8...11, 7...14)` to `(24, 14, 8)`, `(42...44, 18...23)` to `(3, 16, 28)`, and `(54...57, 5...8)` to `(30, 4, 1)`.
+
+For each map, evaluate six fixed view cases with `N·V = [0.22, 0.38, 0.58, 0.78, 0.94, 0.47]`, azimuth `[-1.15, -0.55, 0.05, 0.55, 1.15, 2.10]` radians, and the last case using the normalized surface normal `(0.31, 0.22, 0.925)`; the other normals are `(0, 0, 1)`. Each case is fully metallic with roughness `[0.08, 0.12, 0.20, 0.35]`. This yields 48 fixed map/view/material cases.
+
+All views use a negative local tangent sign. The surface frame is `T = normalize(cross((0,1,0), N))`, `B = cross(N,T)`, except that the unrotated normal uses the resulting equivalent local XY frame; world view direction is `T * Vx + B * Vy + N * Vz`. The report includes a SHA-256 digest over width and height followed by row-major RGB `Float64.bitPattern` values serialized little-endian. Frozen digests: `heldout-sun-slit` = `e7f5c34c073dd8a2ed83eb7a5ec249d1cf6c36bd1893f03c8fadcf8a2dbce8d1`; `heldout-gallery-panels` = `7457c47bab9f2f1f303793fcd01700f596be05b13b7e932ada0f81798b944239`.
+
+## Frozen reference and candidate measures
+
+Reference the outgoing-hemisphere Cook–Torrance GGX integral with `alpha = roughness²`, `D = alpha² / (π * (N·H² * (alpha² - 1) + 1)²)`, Schlick Fresnel, and separable Smith visibility: `G = 4 * N·L * N·V / ((N·L + sqrt(alpha² + (1-alpha²)*(N·L)²)) * (N·V + sqrt(alpha² + (1-alpha²)*(N·V)²)))`. Use bilinear lat-long radiance lookup and midpoint quadrature tiers `512×1024`, `1024×2048`, and `2048×4096` (polar × azimuth); report both successive deltas and require the final two tiers to agree in every channel within `max(0.005, 1% of the finer value)`. If the final tier does not converge, the case is unresolved and cannot count as a pass.
+
+Compare the existing NDF-GGX plus environment-alias balanced MIS estimator with one bounded view-aware candidate, visible-normal (VNDF) GGX plus the same environment-alias proposal and balance heuristic. For both, fix the per-proposal sample grid at `[32, 64, 128, 256, 512, 1024]` and eight deterministic sequence shifts through 1024. The GGX proposals share Cranley–Patterson shifted radical-inverse inputs in bases 2 and 3 (streams 31 and 37); the environment proposal uses bases 5, 7, and 11 (streams 13, 17, and 23). This shifts both proposals for both candidates. Report mean and maximum per-case maximum-channel absolute error, maximum per-case relative error (denominator floor `1e-5`), misses, and shifted-sequence misses. A case passes only when every channel satisfies `abs(candidate-reference) <= max(0.01, 0.03 * abs(reference))`.
+
+The 48 cases, both HDR maps, oracle equation, quadrature/refinement rule, sample counts, sequence shifts, and tolerance above are frozen before candidate implementation. Candidate results are evidence, not runtime acceptance. The optional Metal probe repeats each held-out query over 320×180 outputs at 64 and 512 samples per proposal; it uploads CPU-precomputed directions and environment PDFs, then measures the compute evaluation and bilinear texture fetch. It excludes GPU proposal construction, alias-table preparation, PDF calculation for generated samples, upload, scene integration, temporal work, and display cost. Its GPU time is a bounded compute-path measurement, not a full IBL frame budget. Visual transitions, renderer integration, and authored HDR validation remain separate gates.
+
+## Results on the frozen gate
+
+The independent Double oracle converged on all 48 cases. Both candidates were evaluated with the same shifted GGX sequence dimensions and alias environment proposal. Miss counts below aggregate all eight deterministic shifts (384 results per candidate/sample count); each error statistic summarizes the first deterministic shift in each of the 48 cases:
+
+| Candidate | Samples/proposal | Misses / 384 | First-shift mean max-channel absolute error | First-shift maximum absolute error | First-shift maximum relative error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NDF-GGX MIS | 512 | 23 | 0.00899 | 0.20507 | 16.10% |
+| Visible-normal GGX MIS | 512 | 15 | 0.00599 | 0.16294 | 19.72% |
+| NDF-GGX MIS | 1,024 | 15 | 0.00430 | 0.04837 | 15.81% |
+| Visible-normal GGX MIS | 1,024 | 9 | 0.00389 | 0.03843 | 8.19% |
+
+Neither candidate meets the numerical gate at 1,024 samples per proposal. On an Apple M1 Max, the seven-run 320×180 Metal evaluation at 512 samples per proposal had median timings of 4.28 ms for NDF MIS and 4.28 ms for visible-normal MIS on `heldout-sun-slit`, and 4.25 and 4.25 ms respectively on `heldout-gallery-panels`. The maximum GPU-versus-Double-CPU candidate difference was `6.39e-5` absolute and `0.030%` relative. The shader evaluated precomputed sample directions and environment PDFs, so it does not measure GPU proposal generation or full renderer workload. The [reference figure](../development/heldout-hdr-specular-reference.svg) shows tone-mapped synthetic inputs and per-case sequence misses.
+
+## Consequences
+
+The held-out gate can show whether view-aware sampling improves smooth-metal accuracy at a fixed work budget. Even a numerical pass cannot authorize integration until a corresponding Metal path has matched output, a physical GPU cost measurement in a representative workload, and native visual review. Runtime fallback and lighting ownership remain unchanged.
