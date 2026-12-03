@@ -43,7 +43,7 @@
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "summary": "A pinned standalone scene sample and an independent clean-room fixture exercise separate game-owned scene and asset paths.",
+      "summary": "The pinned standalone scene sample exercises a game-owned interaction and version-1 checkpoint across headless processes. A separate clean-room fixture exercises the street simulation and a candidate scene and asset path.",
       "limitations": "The pinned sample includes headless checks and locally signed packaging; the candidate fixture submits a synthetic frame when Metal is available. Neither is a stable game SDK, distribution workflow, or independent-agent production trial.",
       "evidence": [
         "Package.swift",
@@ -51,6 +51,7 @@
         "Samples/PinnedScene/Package.swift",
         "Samples/PinnedScene/Scripts/package-app.py",
         "Samples/PinnedScene/Sources/PinnedScene/main.swift",
+        "Documentation/development/starter-sdk-boundary.md",
         "Documentation/architecture/ai-compatible-development.md",
         "Examples/CleanRoomGame/Package.swift",
         "Examples/CleanRoomGame/README.md",

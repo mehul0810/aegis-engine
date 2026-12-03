@@ -7,6 +7,45 @@ import subprocess
 import sys
 
 
+def check_checkpoint(executable, route):
+    saved = subprocess.run([executable, "--checkpoint"], check=True, capture_output=True, timeout=5).stdout
+    if json.loads(saved) != {"version": 1, "state": route["reached"]}:
+        raise SystemExit("Checkpoint disagrees with the uninterrupted approach")
+
+    def resume(data):
+        return subprocess.run([executable, "--resume-check"], input=data, capture_output=True, timeout=5)
+
+    def verify(data, before, after, changed):
+        result = resume(data)
+        result.check_returncode()
+        report = json.loads(result.stdout)
+        if (report["restored"] != before or report["afterAction"] != after
+                or abs(report["restoredCameraOffset"] - before["offset"]) > 1e-5
+                or report["snapshotChanged"] is not changed):
+            raise SystemExit(f"Resume disagrees with the uninterrupted route: {report}")
+
+    verify(saved.ljust(1024, b" "), route["reached"], route["completed"], True)
+    # Keep this v1 input independent of the current writer.
+    approach_v1 = b'{"version":1,"state":{"offset":2,"completed":false}}'
+    verify(approach_v1, {"offset": 2, "completed": False}, {"offset": 2, "completed": True}, True)
+    for state in [route["earlyAction"], route["completed"]]:
+        verify(json.dumps({"version": 1, "state": state}).encode(), state, state, False)
+
+    invalid = [
+        (b"", b"1 to 1024 bytes"),
+        (approach_v1.decode().encode("utf-16-le"), b"must be UTF-8 JSON"),
+        (saved[:len(saved) // 2], b"PinnedScene:"),
+        (b'{"version":2}', b"Unsupported panel checkpoint version 2"),
+        (b'{"version":1,"state":{"offset":4,"completed":false}}', b"Invalid panel checkpoint state"),
+        (b'{"version":1,"state":{"offset":0,"completed":true}}', b"Invalid panel checkpoint state"),
+        (saved.ljust(1025, b" "), b"1 to 1024 bytes"),
+    ]
+    for data, message in invalid:
+        result = resume(data)
+        if result.returncode <= 0 or result.stdout or message not in result.stderr:
+            raise SystemExit(f"Invalid checkpoint returned {result.returncode}: {result.stderr!r}")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: check.py /path/to/PinnedScene")
@@ -25,10 +64,11 @@ def main():
             or not route["completed"]["completed"] or not route["completedChangesSnapshot"]
             or route["completed"]["offset"] != route["reached"]["offset"]):
         raise SystemExit(f"Movement or completion failed: {route}")
+    check_checkpoint(executable, route)
     bad = subprocess.run([str(executable), "--unknown"], capture_output=True, text=True, timeout=5)
     if bad.returncode == 0 or "Usage: PinnedScene" not in bad.stderr:
         raise SystemExit("Unknown argument did not fail with usage")
-    print("Pinned scene inspection, playable objective, reset and argument checks passed.")
+    print("Pinned scene inspection, playable objective, reset, cross-process checkpoint and argument checks passed.")
 
 
 if __name__ == "__main__":
