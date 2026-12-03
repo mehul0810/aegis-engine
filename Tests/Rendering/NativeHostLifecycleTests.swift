@@ -1,0 +1,240 @@
+import AegisCore
+import XCTest
+@testable import AegisPlatform
+
+@MainActor
+final class NativeHostLifecycleTests: XCTestCase {
+    private final class MarkerResource {}
+    private enum StartupFailure: Error, Equatable { case injected(String) }
+
+    func testSubsystemStartupFailuresRollBackThroughTheGenericHostRoute() async throws {
+        let stages = ["sector-jobs", "physics", "renderer"]
+        for failedStage in stages {
+            let events = EventLog()
+            let graph = stages.enumerated().map { index, identifier in
+                EngineSubsystem(identifier: identifier,
+                                dependencies: index == 0 ? [] : [stages[index - 1]],
+                                start: {
+                    events.append("+\(identifier)")
+                    if identifier == failedStage { throw StartupFailure.injected(identifier) }
+                }, stop: { events.append("-\(identifier)") })
+            }
+            let runtime = try makeRuntime(graph: graph)
+            let lifecycle = NativeHostLifecycle(runtime: runtime)
+
+            XCTAssertThrowsError(try lifecycle.start()) { error in
+                let failure = error as? EngineSubsystemStartFailure
+                XCTAssertEqual(failure?.subsystemIdentifier, failedStage)
+                XCTAssertEqual(failure?.underlyingError as? StartupFailure, .injected(failedStage))
+            }
+            let failedIndex = try XCTUnwrap(stages.firstIndex(of: failedStage))
+            var expected = stages.prefix(failedIndex + 1).map { "+\($0)" }
+            expected += stages[..<failedIndex].reversed().map { "-\($0)" }
+            XCTAssertEqual(events.values, expected)
+            XCTAssertEqual(runtime.state, .created)
+            XCTAssertEqual(runtime.ownedResourceCount, 0)
+
+            let result = await lifecycle.shutdown(timeout: 1)
+            guard case .stopped = result else {
+                XCTFail("failed startup did not leave an empty host lifecycle to shut down")
+                continue
+            }
+            XCTAssertEqual(events.values, expected)
+        }
+    }
+
+    func testFrameAdmissionJobDrainAndResourceReleaseFollowHostShutdownOrder() async throws {
+        let events = EventLog()
+        let runtime = try makeRuntime(graph: [
+            EngineSubsystem(identifier: "sector-jobs", start: { events.append("+sector-jobs") },
+                            stop: { events.append("-sector-jobs") }),
+            EngineSubsystem(identifier: "physics", dependencies: ["sector-jobs"],
+                            start: { events.append("+physics") }, stop: { events.append("-physics") }),
+            EngineSubsystem(identifier: "renderer", dependencies: ["physics"],
+                            start: { events.append("+renderer") }, stop: { events.append("-renderer") })
+        ])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+
+        weak var weakMarker: MarkerResource?
+        let resourceHandle: EngineResourceHandle<MarkerResource>
+        do {
+            let marker = MarkerResource()
+            weakMarker = marker
+            resourceHandle = try runtime.retainResource(marker)
+        }
+
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+        XCTAssertTrue(lifecycle.submissions.submit(frame))
+        let gate = JobGate()
+        let jobStarted = expectation(description: "load job started")
+        let job = try runtime.submitJob {
+            jobStarted.fulfill()
+            await gate.pause()
+            return 1
+        }
+        await fulfillment(of: [jobStarted], timeout: 3)
+
+        lifecycle.stopAdmission()
+        XCTAssertEqual(runtime.state, .stopping)
+        XCTAssertTrue(lifecycle.submissions.metrics.isClosed)
+        XCTAssertNil(lifecycle.submissions.reserve())
+        var clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
+        XCTAssertThrowsError(try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60.0)) {
+            XCTAssertEqual($0 as? EngineRuntimeError,
+                           .invalidState(operation: .advanceClock, currentState: .stopping))
+        }
+        XCTAssertThrowsError(try runtime.submitJob { 2 }) {
+            XCTAssertEqual($0 as? EngineRuntimeError,
+                           .invalidState(operation: .submitJob, currentState: .stopping))
+        }
+        XCTAssertThrowsError(try runtime.retainResource(MarkerResource())) {
+            XCTAssertEqual($0 as? EngineRuntimeError,
+                           .invalidState(operation: .retainResource, currentState: .stopping))
+        }
+
+        let waitingForFrame = await lifecycle.shutdown(timeout: 0.01)
+        guard case let .waitingForFrames(frameMetrics) = waitingForFrame else {
+            XCTFail("host released runtime before its committed frame retired")
+            return
+        }
+        XCTAssertEqual(frameMetrics.pendingCount, 1)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        resourceHandle.release()
+        XCTAssertNotNil(weakMarker)
+        XCTAssertEqual(events.values, ["+sector-jobs", "+physics", "+renderer"])
+
+        lifecycle.submissions.complete(frame)
+        let waitingForJob = await lifecycle.shutdown(timeout: 0.01)
+        guard case let .waitingForJobs(runningJobCount, metrics) = waitingForJob else {
+            XCTFail("host did not retain owners while a canceled loader was still running")
+            return
+        }
+        XCTAssertEqual(runningJobCount, 1)
+        XCTAssertEqual(metrics?.queuedJobCount, 0)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        XCTAssertNotNil(weakMarker)
+        XCTAssertEqual(events.values, ["+sector-jobs", "+physics", "+renderer"])
+
+        await gate.release()
+        do {
+            _ = try await job.value()
+            XCTFail("stopped job returned a value")
+        } catch is CancellationError {
+            // The runtime retires the job after its non-cooperative loader returns.
+        }
+
+        let stopped = await lifecycle.shutdown(timeout: 2)
+        guard case let .stopped(releasedResourceCount, frameMetrics, jobMetrics) = stopped else {
+            XCTFail("host did not finish after both frame and job retirement")
+            return
+        }
+        XCTAssertEqual(releasedResourceCount, 1)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(events.values, ["+sector-jobs", "+physics", "+renderer",
+                                       "-renderer", "-physics", "-sector-jobs"])
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(resourceHandle.resource)
+        XCTAssertNil(weakMarker)
+        XCTAssertEqual(frameMetrics.submittedCount, 1)
+        XCTAssertEqual(frameMetrics.retiredCount, 1)
+        XCTAssertEqual(frameMetrics.rejectedCount, 1)
+        XCTAssertEqual(jobMetrics?.submittedCount, 1)
+        XCTAssertEqual(jobMetrics?.cancelledCount, 1)
+        XCTAssertEqual(jobMetrics?.runningJobCount, 0)
+        XCTAssertEqual(jobMetrics?.queuedJobCount, 0)
+
+        let repeated = await lifecycle.shutdown(timeout: 2)
+        XCTAssertEqual(repeated, stopped)
+    }
+
+    func testRepeatedHostRestartAndLateFrameCompletionRemainSessionScoped() async throws {
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))
+
+        for _ in 0..<8 {
+            let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+            let lifecycle = NativeHostLifecycle(runtime: runtime)
+            try lifecycle.start()
+            let handle = try runtime.retainResource(MarkerResource())
+            let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+            XCTAssertTrue(lifecycle.submissions.submit(frame))
+            let timedOut = await lifecycle.shutdown(timeout: 0.01)
+            guard case .waitingForFrames = timedOut else {
+                XCTFail("committed frame should keep the session alive")
+                continue
+            }
+            XCTAssertEqual(runtime.ownedResourceCount, 1)
+            lifecycle.submissions.complete(frame)
+            let stopped = await lifecycle.shutdown(timeout: 2)
+            guard case let .stopped(releasedCount, frameMetrics, jobs) = stopped else {
+                XCTFail("session failed to retire after its frame completed")
+                continue
+            }
+            XCTAssertEqual(releasedCount, 1)
+            XCTAssertNil(handle.resource)
+            XCTAssertEqual(runtime.ownedResourceCount, 0)
+            XCTAssertEqual(frameMetrics.submittedCount, 1)
+            XCTAssertEqual(frameMetrics.retiredCount, 1)
+            XCTAssertEqual(jobs?.runningJobCount, 0)
+        }
+
+        let oldRuntime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        let oldLifecycle = NativeHostLifecycle(runtime: oldRuntime)
+        try oldLifecycle.start()
+        let oldFrame = try XCTUnwrap(oldLifecycle.submissions.reserve())
+        XCTAssertTrue(oldLifecycle.submissions.submit(oldFrame))
+        XCTAssertFalse(oldLifecycle.submissions.canReplaceTargetGeneration)
+        oldLifecycle.stopAdmission()
+        XCTAssertFalse(oldLifecycle.submissions.canReplaceTargetGeneration)
+        XCTAssertNil(oldLifecycle.submissions.reserve())
+
+        let newRuntime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        let newLifecycle = NativeHostLifecycle(runtime: newRuntime)
+        try newLifecycle.start()
+        let newFrame = try XCTUnwrap(newLifecycle.submissions.reserve())
+        XCTAssertTrue(newLifecycle.submissions.submit(newFrame))
+
+        oldLifecycle.submissions.complete(oldFrame)
+        XCTAssertEqual(oldLifecycle.submissions.metrics.pendingCount, 0)
+        XCTAssertTrue(oldLifecycle.submissions.canReplaceTargetGeneration)
+        XCTAssertEqual(newLifecycle.submissions.metrics.pendingCount, 1)
+        newLifecycle.submissions.complete(newFrame)
+
+        guard case .stopped = await oldLifecycle.shutdown(timeout: 2),
+              case .stopped = await newLifecycle.shutdown(timeout: 2) else {
+            XCTFail("both isolated host sessions should shut down")
+            return
+        }
+    }
+
+    private func makeRuntime(graph: [EngineSubsystem]) throws -> EngineRuntime {
+        let jobConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))
+        return try EngineRuntime(configuration: .nativeLab, subsystems: graph,
+                                 jobSystemConfiguration: jobConfiguration)
+    }
+
+    private final class EventLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String] = []
+        var values: [String] { lock.lock(); defer { lock.unlock() }; return storage }
+        func append(_ value: String) { lock.lock(); defer { lock.unlock() }; storage.append(value) }
+    }
+
+    private actor JobGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var isReleased = false
+
+        func pause() async {
+            guard !isReleased else { return }
+            await withCheckedContinuation { continuation in self.continuation = continuation }
+        }
+
+        func release() {
+            isReleased = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+}

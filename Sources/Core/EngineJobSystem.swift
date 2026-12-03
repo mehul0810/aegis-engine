@@ -1,5 +1,10 @@
 import Foundation
 
+public enum EngineJobDrainResult: Equatable, Sendable {
+    case drained
+    case timedOut(runningJobCount: Int)
+}
+
 public enum EngineJobQoS: Sendable, Equatable {
     case background
     case utility
@@ -122,16 +127,22 @@ public final class EngineJobSystem: @unchecked Sendable {
         let qos: EngineJobQoS
         let operation: @Sendable () async throws -> any Sendable
         let resolve: @Sendable (Result<any Sendable, any Error>) -> Void
+        let onCompletion: @Sendable (Result<any Sendable, any Error>) async -> Void
+        let didRetire: @Sendable () -> Void
     }
 
     private let lock = NSLock()
     private let clock = ContinuousClock()
+    private let runningCompletionGroup = DispatchGroup()
+    private let retirementSignal = EngineJobRetirementSignal()
     private let systemIdentifier = UUID()
     private let configuration: EngineJobSystemConfiguration
     private var nextIdentifier: UInt64 = 1
     private var queue: [Job] = []
     private var running: [UInt64: Task<Void, Never>] = [:]
     private var isShutDown = false
+    private var completionNotificationRegistered = false
+    private var completionNotificationRegistrationCount = 0
     private var submittedCount: UInt64 = 0
     private var succeededCount: UInt64 = 0
     private var failedCount: UInt64 = 0
@@ -163,6 +174,17 @@ public final class EngineJobSystem: @unchecked Sendable {
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
         operation: @escaping @Sendable () async throws -> Output
+    ) throws -> EngineJobHandle<Output> {
+        try submit(qos: qos, dependencies: dependencies, operation: operation,
+                   onCompletion: { _ in }, didRetire: {})
+    }
+
+    func submit<Output: Sendable>(
+        qos: EngineJobQoS = .utility,
+        dependencies: [EngineJobDependency] = [],
+        operation: @escaping @Sendable () async throws -> Output,
+        onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in },
+        didRetire: @escaping @Sendable () -> Void = {}
     ) throws -> EngineJobHandle<Output> {
         let result = EngineJobPromise<Output>()
         let completion = EngineJobPromise<Void>()
@@ -210,7 +232,18 @@ public final class EngineJobSystem: @unchecked Sendable {
                 _ = result.resolve(.failure(error))
                 _ = completion.resolve(.failure(error))
             }
-        })
+        }, onCompletion: { outcome in
+            switch outcome {
+            case let .success(value):
+                guard let output = value as? Output else {
+                    await onCompletion(.failure(EngineJobSystemError.resultTypeMismatch))
+                    return
+                }
+                await onCompletion(.success(output))
+            case let .failure(error):
+                await onCompletion(.failure(error))
+            }
+        }, didRetire: didRetire)
         queue.append(job)
         increment(&submittedCount)
         peakQueueDepth = max(peakQueueDepth, queue.count)
@@ -224,24 +257,50 @@ public final class EngineJobSystem: @unchecked Sendable {
         return handle
     }
 
-    /// Cancels queued jobs immediately and waits for running jobs to return after cancellation.
+    /// Closes admission, cancels queued work immediately, and requests cancellation of active jobs.
+    /// A running operation must cooperate; it continues to own captured resources until return.
+    public func stopAdmission() {
+        let groupToNotify = synchronized { () -> DispatchGroup? in
+            guard !isShutDown else { return nil }
+            isShutDown = true
+            let queued = queue
+            queue.removeAll(keepingCapacity: false)
+            for job in queued {
+                job.resolve(.failure(CancellationError()))
+                increment(&cancelledCount)
+            }
+            for task in running.values { task.cancel() }
+            guard !completionNotificationRegistered else { return nil }
+            completionNotificationRegistered = true
+            completionNotificationRegistrationCount += 1
+            return runningCompletionGroup
+        }
+        groupToNotify?.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
+            signal.complete()
+        }
+    }
+
+    /// Closes admission, cancels queued work, and waits a bounded interval for all admitted work
+    /// and its completion callbacks to retire. A timeout only reports unfinished jobs; it does not
+    /// free them. Repeated waits share one completion observer and remove timed-out waiters.
+    public func drain(timeout: TimeInterval) async -> EngineJobDrainResult {
+        stopAdmission()
+        let drained = await retirementSignal.wait(timeout: timeout)
+        return drained ? .drained : .timedOut(runningJobCount: metrics.runningJobCount)
+    }
+
+    /// Cancels queued and cooperative running work, then waits without a timeout.
     /// Long-running operations must check task cancellation at bounded intervals.
     /// Call shutdown from outside work submitted to this executor to avoid waiting on itself.
     public func shutdown() async {
-        let tasks: [Task<Void, Never>] = synchronized {
-            if !isShutDown {
-                isShutDown = true
-                let queued = queue
-                queue.removeAll(keepingCapacity: false)
-                for job in queued {
-                    job.resolve(.failure(CancellationError()))
-                    increment(&cancelledCount)
-                }
-                for task in running.values { task.cancel() }
-            }
-            return Array(running.values)
-        }
-        for task in tasks { await task.value }
+        stopAdmission()
+        _ = await retirementSignal.wait(timeout: nil)
+    }
+
+    var pendingDrainWaiterCount: Int { retirementSignal.pendingWaiterCount }
+
+    var drainCompletionObserverCount: Int {
+        synchronized { completionNotificationRegistrationCount }
     }
 
     deinit {
@@ -302,6 +361,8 @@ public final class EngineJobSystem: @unchecked Sendable {
             let queueWait = nanoseconds(job.enqueuedAt.duration(to: clock.now))
             cumulativeQueueWaitNanoseconds = saturatedAdd(cumulativeQueueWaitNanoseconds, queueWait)
             maximumQueueWaitNanoseconds = max(maximumQueueWaitNanoseconds, queueWait)
+            runningCompletionGroup.enter()
+            let completionGroup = runningCompletionGroup
             let task = Task.detached(priority: job.qos.taskPriority) { [weak self] in
                 let outcome: Result<any Sendable, any Error>
                 do {
@@ -312,8 +373,11 @@ public final class EngineJobSystem: @unchecked Sendable {
                 } catch {
                     outcome = .failure(error)
                 }
+                await job.onCompletion(outcome)
                 job.resolve(outcome)
                 if let self { self.finish(identifier: job.identifier, outcome: outcome) }
+                job.didRetire()
+                completionGroup.leave()
             }
             running[job.identifier] = task
         }
@@ -359,6 +423,77 @@ public final class EngineJobSystem: @unchecked Sendable {
     private func saturatedAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
         let result = lhs.addingReportingOverflow(rhs)
         return result.overflow ? .max : result.partialValue
+    }
+}
+
+private final class EngineJobRetirementSignal: @unchecked Sendable {
+    private struct Waiter {
+        let continuation: CheckedContinuation<Bool, Never>
+        let timeout: DispatchWorkItem?
+    }
+
+    private let lock = NSLock()
+    private var completed = false
+    private var waiters: [UUID: Waiter] = [:]
+
+    var pendingWaiterCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiters.count
+    }
+
+    func wait(timeout: TimeInterval?) async -> Bool {
+        let seconds = timeout.map { $0.isFinite ? min(max(0, $0), 60) : 0 }
+        return await withCheckedContinuation { continuation in
+            let identifier = UUID()
+            let timeoutWork = seconds.map { _ in
+                DispatchWorkItem { [weak self] in self?.resolve(identifier, completed: false) }
+            }
+
+            lock.lock()
+            guard !completed else {
+                lock.unlock()
+                timeoutWork?.cancel()
+                continuation.resume(returning: true)
+                return
+            }
+            waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
+            lock.unlock()
+
+            if let seconds, let timeoutWork {
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + seconds, execute: timeoutWork
+                )
+            }
+        }
+    }
+
+    func complete() {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        let waiting = Array(waiters.values)
+        waiters.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        for waiter in waiting {
+            waiter.timeout?.cancel()
+            waiter.continuation.resume(returning: true)
+        }
+    }
+
+    private func resolve(_ identifier: UUID, completed: Bool) {
+        lock.lock()
+        guard let waiter = waiters.removeValue(forKey: identifier) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        waiter.timeout?.cancel()
+        waiter.continuation.resume(returning: completed)
     }
 }
 

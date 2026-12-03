@@ -89,11 +89,14 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
     private let viewIdentifier: SceneRenderIdentifier
     private let title: String
     private let snapshotProvider: NativeSceneSnapshotProvider
-    private var runtime: EngineRuntime?
+    private var lifecycle: NativeHostLifecycle?
     private var view: MTKView?
     private var window: NSWindow?
     private var driver: SnapshotDriver?
     private var isShuttingDown = false
+    private var shutdownComplete = false
+    private var shouldReplyToTerminate = false
+    private var shouldTerminateAfterWindowClose = false
 
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
@@ -105,18 +108,31 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let runtime = EngineRuntime(configuration: .nativeLab)
-            try runtime.start()
-            self.runtime = runtime
-            let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes)
-            let rendererHandle = try runtime.retainResource(renderer)
+            guard let jobConfiguration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                                                                       maximumQueuedJobs: 8) else {
+                throw SnapshotHostError.invalidJobConfiguration
+            }
+            let rendererOwner = SnapshotRendererOwner(meshes: meshes)
+            let runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [
+                EngineSubsystem(identifier: "snapshot-renderer", start: {
+                    try rendererOwner.start()
+                }, stop: {
+                    rendererOwner.stop()
+                })
+            ], jobSystemConfiguration: jobConfiguration)
+            let lifecycle = NativeHostLifecycle(runtime: runtime)
+            self.lifecycle = lifecycle
+            try lifecycle.start()
+            guard let renderer = rendererOwner.renderer else { throw SnapshotHostError.rendererNotStarted }
+            let rendererHandle = try lifecycle.runtime.retainResource(renderer)
             let sceneView = MTKView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800),
                                     device: renderer.device)
             sceneView.colorPixelFormat = .bgra8Unorm_srgb
             sceneView.depthStencilPixelFormat = .invalid
             sceneView.framebufferOnly = false
             sceneView.preferredFramesPerSecond = 60
-            let coordinator = SnapshotDriver(renderer: rendererHandle, viewIdentifier: viewIdentifier,
+            let coordinator = SnapshotDriver(renderer: rendererHandle, submissions: lifecycle.submissions,
+                                             viewIdentifier: viewIdentifier,
                                              snapshotProvider: snapshotProvider)
             sceneView.delegate = coordinator
 
@@ -142,19 +158,29 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
     }
 
     func windowWillClose(_ notification: Notification) {
+        shouldTerminateAfterWindowClose = true
         shutdown()
-        NSApp.terminate(nil)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !shutdownComplete else { return .terminateNow }
+        shouldReplyToTerminate = true
+        shutdown()
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         shutdown()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func shutdown() {
         guard !isShuttingDown else { return }
         isShuttingDown = true
+        let retiringDriver = driver
+        let retiringLifecycle = lifecycle
+        retiringLifecycle?.stopAdmission()
         view?.delegate = nil
         view?.isPaused = true
         window?.delegate = nil
@@ -163,17 +189,89 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
         driver = nil
         view = nil
         window = nil
-        _ = runtime?.shutdown()
-        runtime = nil
+        lifecycle = nil
+
+        Task { @MainActor in
+            var interval: TimeInterval = 1
+            var finished = retiringLifecycle == nil
+            while let retiringLifecycle, !finished {
+                switch await retiringLifecycle.shutdown(timeout: interval) {
+                case let .waitingForFrames(frames):
+                    let jobs = retiringLifecycle.runtime.jobMetrics
+                    let driverFrames = retiringDriver?.submissionMetrics ?? frames
+                    print("Generic scene shutdown waiting for GPU retirement: \(frames.pendingCount) frames pending; "
+                          + "frames submitted/retired/rejected \(driverFrames.submittedCount)/\(driverFrames.retiredCount)/\(driverFrames.rejectedCount); "
+                          + "jobs running/queued \(jobs?.runningJobCount ?? 0)/\(jobs?.queuedJobCount ?? 0).")
+                case let .waitingForJobs(runningJobCount, metrics):
+                    print("Generic scene shutdown waiting for \(runningJobCount) job(s); "
+                          + "queued \(metrics?.queuedJobCount ?? 0), cancelled \(metrics?.cancelledCount ?? 0). "
+                          + "Resources remain retained.")
+                case let .stopped(releasedResourceCount, frames, jobs):
+                    print("Generic scene shutdown retired frames \(frames.submittedCount)/\(frames.retiredCount) "
+                          + "(peak \(frames.peakPendingCount), rejected \(frames.rejectedCount)); "
+                          + "jobs submitted/succeeded/failed/cancelled/rejected "
+                          + "\(jobs?.submittedCount ?? 0)/\(jobs?.succeededCount ?? 0)/\(jobs?.failedCount ?? 0)/"
+                          + "\(jobs?.cancelledCount ?? 0)/\(jobs?.rejectedCount ?? 0); "
+                          + "resources released \(releasedResourceCount).")
+                    finished = true
+                }
+                if !finished {
+                    try? await Task.sleep(for: .seconds(interval))
+                    interval = min(interval * 2, 30)
+                }
+            }
+            shutdownComplete = true
+            if shouldReplyToTerminate {
+                shouldReplyToTerminate = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else if shouldTerminateAfterWindowClose {
+                shouldTerminateAfterWindowClose = false
+                NSApp.terminate(nil)
+            }
+            // Keep the old driver and its target set alive until every submitted command retires.
+            _ = retiringDriver
+        }
+    }
+}
+
+private enum SnapshotHostError: Error {
+    case invalidJobConfiguration
+    case rendererNotStarted
+}
+
+private final class SnapshotRendererOwner: @unchecked Sendable {
+    private let lock = NSLock()
+    private let meshes: [SceneRenderMesh]
+    private var storedRenderer: SceneSnapshotRenderer?
+
+    init(meshes: [SceneRenderMesh]) { self.meshes = meshes }
+
+    var renderer: SceneSnapshotRenderer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedRenderer
+    }
+
+    func start() throws {
+        let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes)
+        lock.lock()
+        storedRenderer = renderer
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        storedRenderer = nil
+        lock.unlock()
     }
 }
 
 @MainActor
 private final class SnapshotDriver: NSObject, MTKViewDelegate {
     private let rendererHandle: EngineResourceHandle<SceneSnapshotRenderer>
+    private let submissions: NativeFrameSubmissions
     private let viewIdentifier: SceneRenderIdentifier
     private let snapshotProvider: NativeSceneSnapshotProvider
-    private let submissionSlots = DispatchSemaphore(value: 3)
     private var targets: SceneSnapshotRenderTargetSet?
     private var resizeRetryGate = SnapshotTargetResizeRetryGate()
     private var resizeTiming = SnapshotTargetResizeTiming()
@@ -181,14 +279,18 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
     private let startTime = CACurrentMediaTime()
     private var lastFailureReportAt: Double?
 
-    init(renderer: EngineResourceHandle<SceneSnapshotRenderer>, viewIdentifier: SceneRenderIdentifier,
+    init(renderer: EngineResourceHandle<SceneSnapshotRenderer>, submissions: NativeFrameSubmissions,
+         viewIdentifier: SceneRenderIdentifier,
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         rendererHandle = renderer
+        self.submissions = submissions
         self.viewIdentifier = viewIdentifier
         self.snapshotProvider = snapshotProvider
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    var submissionMetrics: NativeFrameSubmissionMetrics { submissions.metrics }
 
     func draw(in view: MTKView) {
         guard let renderer = rendererHandle.resource,
@@ -196,21 +298,27 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
         let width = drawable.texture.width
         let height = drawable.texture.height
         guard let targets = targetSet(width: width, height: height, device: renderer.device) else { return }
-        guard submissionSlots.wait(timeout: .now()) == .success else { return }
+        guard let ticket = submissions.reserve() else { return }
+        var submitted = false
+        defer { if !submitted { submissions.abandon(ticket) } }
 
         guard width > 0, height > 0,
               let snapshot = snapshotProvider(Float(width) / Float(height), frameIdentifier,
                                               CACurrentMediaTime() - startTime),
               let command = renderer.queue.makeCommandBuffer() else {
-            submissionSlots.signal()
             return
         }
         frameIdentifier &+= 1
-        command.addCompletedHandler { [weak self, submissionSlots] completed in
-            submissionSlots.signal()
-            guard completed.status == .error else { return }
-            let message = completed.error?.localizedDescription ?? "Metal command buffer failed without details."
-            Task { @MainActor [weak self] in self?.reportFrameFailure(message) }
+        func trackRetirement() -> Bool {
+            guard submissions.submit(ticket) else { return false }
+            submitted = true
+            command.addCompletedHandler { [weak self, submissions, ticket] completed in
+                submissions.complete(ticket)
+                guard completed.status == .error else { return }
+                let message = completed.error?.localizedDescription ?? "Metal command buffer failed without details."
+                Task { @MainActor [weak self] in self?.reportFrameFailure(message) }
+            }
+            return true
         }
 
         do {
@@ -219,6 +327,7 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
                                     renderTargets: targets, pass: pass, command: command)
             guard let blit = command.makeBlitCommandEncoder() else {
                 reportFrameFailure("Metal could not create a blit encoder for the drawable.")
+                guard trackRetirement() else { return }
                 command.commit()
                 return
             }
@@ -229,9 +338,11 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
                       destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
             blit.endEncoding()
             command.present(drawable)
+            guard trackRetirement() else { return }
             command.commit()
         } catch {
             reportFrameFailure("Scene encode was rejected: \(error)")
+            guard trackRetirement() else { return }
             command.commit()
         }
     }
@@ -248,15 +359,7 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
 
         // Wait without blocking AppKit. A retry proceeds only after every command using the old
         // generation has completed, bounding resize overlap to the old and new target sets.
-        var drainedSlots = 0
-        while drainedSlots < 3 {
-            guard submissionSlots.wait(timeout: .now()) == .success else {
-                for _ in 0..<drainedSlots { submissionSlots.signal() }
-                return nil
-            }
-            drainedSlots += 1
-        }
-        defer { for _ in 0..<drainedSlots { submissionSlots.signal() } }
+        guard submissions.canReplaceTargetGeneration else { return nil }
 
         let allocationStart = ProcessInfo.processInfo.systemUptime
         do {

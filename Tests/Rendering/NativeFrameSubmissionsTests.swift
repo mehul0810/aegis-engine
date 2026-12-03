@@ -69,6 +69,58 @@ final class NativeFrameSubmissionsTests: XCTestCase {
         XCTAssertNotNil(restarted.reserve())
     }
 
+    func testTargetGenerationReplacementWaitsForReservationsAndCommittedFrames() throws {
+        let submissions = NativeFrameSubmissions()
+        XCTAssertTrue(submissions.canReplaceTargetGeneration)
+
+        let reservation = try XCTUnwrap(submissions.reserve())
+        XCTAssertFalse(submissions.canReplaceTargetGeneration)
+        submissions.abandon(reservation)
+        XCTAssertTrue(submissions.canReplaceTargetGeneration)
+
+        let ticket = try XCTUnwrap(submissions.reserve())
+        XCTAssertTrue(submissions.submit(ticket))
+        XCTAssertFalse(submissions.canReplaceTargetGeneration)
+        submissions.close()
+        XCTAssertFalse(submissions.canReplaceTargetGeneration)
+        submissions.complete(ticket)
+        XCTAssertTrue(submissions.canReplaceTargetGeneration)
+    }
+
+    func testTimedRetirementKeepsCommittedFrameUntilCompletionAndTracksCounters() async throws {
+        let oldSession = NativeFrameSubmissions()
+        let ticket = try XCTUnwrap(oldSession.reserve())
+        XCTAssertTrue(oldSession.submit(ticket))
+        oldSession.close()
+
+        for _ in 0..<4 {
+            let timedOut = await oldSession.waitForRetirement(timeout: 0.01)
+            XCTAssertFalse(timedOut)
+            XCTAssertEqual(oldSession.pendingRetirementWaiterCount, 0)
+        }
+        XCTAssertEqual(oldSession.retirementObserverRegistrationCount, 1)
+        XCTAssertEqual(oldSession.metrics.pendingCount, 1)
+        XCTAssertTrue(oldSession.metrics.isClosed)
+        XCTAssertEqual(oldSession.metrics.submittedCount, 1)
+        XCTAssertEqual(oldSession.metrics.retiredCount, 0)
+        XCTAssertEqual(oldSession.metrics.peakPendingCount, 1)
+
+        let newSession = NativeFrameSubmissions()
+        let newTicket = try XCTUnwrap(newSession.reserve())
+        XCTAssertTrue(newSession.submit(newTicket))
+        oldSession.complete(ticket)
+        XCTAssertEqual(oldSession.metrics.pendingCount, 0)
+        XCTAssertEqual(newSession.metrics.pendingCount, 1)
+        XCTAssertEqual(newSession.metrics.retiredCount, 0)
+
+        newSession.close()
+        newSession.complete(newTicket)
+        let retired = await newSession.waitForRetirement(timeout: 1)
+        XCTAssertTrue(retired)
+        XCTAssertEqual(newSession.metrics.pendingCount, 0)
+        XCTAssertEqual(newSession.metrics.retiredCount, 1)
+    }
+
     func testMetalCompletionClearsPendingWorkAfterClose() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())

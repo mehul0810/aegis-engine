@@ -29,6 +29,7 @@ public enum EngineRuntimeState: String, Equatable, Sendable {
     case created
     case starting
     case running
+    case stopping
     case stopped
 }
 
@@ -37,6 +38,7 @@ public enum EngineRuntimeOperation: String, Equatable, Sendable {
     case advanceClock
     case resetClock
     case retainResource
+    case submitJob
 }
 
 public enum EngineRuntimeError: Error, Equatable, Sendable {
@@ -44,6 +46,7 @@ public enum EngineRuntimeError: Error, Equatable, Sendable {
     case clockConfigurationMismatch
     case ownedResourceLimitReached(limit: Int)
     case resourceIdentifierExhausted
+    case jobSystemUnavailable
 }
 
 public struct EngineRuntimeShutdownReport: Equatable, Sendable {
@@ -54,34 +57,48 @@ public struct EngineRuntimeShutdownReport: Equatable, Sendable {
     }
 }
 
-/// Owns one session's lifecycle, fixed-step policy and registered strong references.
+public enum EngineRuntimeDrainResult: Equatable, Sendable {
+    case drained
+    case timedOut(runningJobCount: Int)
+}
+
+/// Owns one session's lifecycle, fixed-step policy, optional job executor, subsystem graph,
+/// and registered strong references.
 ///
 /// Clock accumulators remain value-owned by their systems, so copying a simulation copies its
-/// timing state too. Runtime-gated clock updates and the resource registry are synchronized.
-/// Resources returned by a handle retain their own thread-safety requirements. Shutdown releases
-/// every registered reference and is idempotent; create a new runtime to start another session.
+/// timing state too. Runtime-gated clock updates, job submission, and the resource registry are
+/// synchronized. Stop admission, drain jobs, then call synchronous `shutdown()` on the lifecycle
+/// executor to stop subsystems and release resources. Keep the runtime alive through that sequence.
+/// Create a new runtime to start another session.
 public final class EngineRuntime: @unchecked Sendable {
     public let configuration: EngineConfiguration
 
     private let lock = NSLock()
     private let lifecycleLock = NSRecursiveLock()
+    private let sessionGateLock = NSLock()
     private let subsystemRuntime: EngineSubsystemRuntime?
+    private let ownedJobSystem: EngineJobSystem?
     private var runtimeState = EngineRuntimeState.created
     private var nextResourceIdentifier: UInt64 = 1
     private var resources: [UInt64: AnyObject] = [:]
 
-    public init(configuration: EngineConfiguration) {
+    public init(configuration: EngineConfiguration,
+                jobSystemConfiguration: EngineJobSystemConfiguration? = nil) {
         self.configuration = configuration
         subsystemRuntime = nil
+        ownedJobSystem = jobSystemConfiguration.map { EngineJobSystem(configuration: $0) }
     }
 
     /// Creates a session that owns a bounded dependency-ordered subsystem graph.
     ///
-    /// Hooks run synchronously on the executor calling `start` or `shutdown`. A hook may retain
-    /// resources while the runtime is `.starting`, but must not call lifecycle methods recursively.
-    public init(configuration: EngineConfiguration, subsystems: [EngineSubsystem]) throws {
+    /// Hooks run synchronously on the executor calling `start`, `stopAdmission`, or `shutdown`.
+    /// A hook may retain resources while the runtime is `.starting`, but must not call lifecycle
+    /// methods recursively. Jobs are admitted through the runtime only after startup succeeds.
+    public init(configuration: EngineConfiguration, subsystems: [EngineSubsystem],
+                jobSystemConfiguration: EngineJobSystemConfiguration? = nil) throws {
         self.configuration = configuration
         subsystemRuntime = subsystems.isEmpty ? nil : try EngineSubsystemRuntime(subsystems)
+        ownedJobSystem = jobSystemConfiguration.map { EngineJobSystem(configuration: $0) }
     }
 
     public var state: EngineRuntimeState {
@@ -91,6 +108,8 @@ public final class EngineRuntime: @unchecked Sendable {
     public var ownedResourceCount: Int {
         synchronized { resources.count }
     }
+
+    public var jobMetrics: EngineJobSystemMetrics? { ownedJobSystem?.metrics }
 
     public func start() throws {
         lifecycleLock.lock()
@@ -145,6 +164,51 @@ public final class EngineRuntime: @unchecked Sendable {
         }
     }
 
+    /// Admits work only while the session is running. The retirement capture keeps the runtime's
+    /// owners alive until executor bookkeeping and the operation have both finished.
+    public func submitJob<Output: Sendable>(
+        qos: EngineJobQoS = .utility,
+        dependencies: [EngineJobDependency] = [],
+        operation: @escaping @Sendable () async throws -> Output
+    ) throws -> EngineJobHandle<Output> {
+        try submitJob(qos: qos, dependencies: dependencies, operation: operation,
+                      onCompletion: { _ in })
+    }
+
+    /// Internal consumers may attach async completion work to the job's retirement boundary.
+    /// Runtime drain includes this callback before the job is considered retired.
+    func submitJob<Output: Sendable>(
+        qos: EngineJobQoS = .utility,
+        dependencies: [EngineJobDependency] = [],
+        operation: @escaping @Sendable () async throws -> Output,
+        onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void
+    ) throws -> EngineJobHandle<Output> {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        guard synchronized({ runtimeState == .running }) else {
+            throw EngineRuntimeError.invalidState(operation: .submitJob, currentState: state)
+        }
+        guard let ownedJobSystem else { throw EngineRuntimeError.jobSystemUnavailable }
+        return try ownedJobSystem.submit(qos: qos, dependencies: dependencies,
+                                         operation: operation, onCompletion: onCompletion,
+                                         didRetire: { [self] in
+            _ = self.configuration
+        })
+    }
+
+    /// Runs a small synchronous publication or mutation only while this session is running.
+    /// The non-reentrant session gate remains held for the operation. It must not suspend, invoke
+    /// caller code, submit jobs, or call lifecycle methods.
+    @discardableResult
+    func withRunningSession(_ operation: () throws -> Void) rethrows -> Bool {
+        sessionGateLock.lock()
+        defer { sessionGateLock.unlock() }
+        guard synchronized({ runtimeState == .running }) else { return false }
+        try operation()
+        return true
+    }
+
     /// Registers a resource that remains strongly owned until its handle or the runtime releases it.
     public func retainResource<Resource: AnyObject>(_ resource: Resource) throws -> EngineResourceHandle<Resource> {
         let identifier = try synchronized { () throws -> UInt64 in
@@ -165,25 +229,62 @@ public final class EngineRuntime: @unchecked Sendable {
         return EngineResourceHandle(runtime: self, identifier: identifier)
     }
 
-    /// Releases all registered resources. A runtime cannot be restarted after shutdown.
+    /// Stops admission and releases owners when no jobs remain active. If a job ignores
+    /// cancellation, this compatibility API leaves the runtime `.stopping` and releases nothing.
+    /// Drain asynchronously, then call this method again on the lifecycle executor.
     @discardableResult
     public func shutdown() -> EngineRuntimeShutdownReport {
+        stopAdmission()
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
 
-        let shouldShutdown = synchronized { () -> Bool in
-            guard runtimeState != .stopped, runtimeState != .starting else { return false }
-            runtimeState = .stopped
-            return true
+        guard synchronized({ runtimeState != .stopped && runtimeState != .starting }) else {
+            return EngineRuntimeShutdownReport(releasedResourceCount: 0)
         }
-        guard shouldShutdown else {
+        guard (ownedJobSystem?.metrics.runningJobCount ?? 0) == 0 else {
             return EngineRuntimeShutdownReport(releasedResourceCount: 0)
         }
 
+        return releaseAfterDrain()
+    }
+
+    /// Stops all new work and waits up to `timeout` seconds for jobs to retire. This async method
+    /// never runs synchronous subsystem hooks. After `.drained`, call `shutdown()` on the lifecycle
+    /// executor to release resources. A timeout is diagnostic only and leaves owners intact.
+    public func shutdownAndDrain(timeout: TimeInterval) async -> EngineRuntimeDrainResult {
+        stopAdmission()
+        if let ownedJobSystem {
+            if case let .timedOut(runningJobCount) = await ownedJobSystem.drain(timeout: timeout) {
+                return .timedOut(runningJobCount: runningJobCount)
+            }
+        }
+        return .drained
+    }
+
+    /// Closes job admission and gates clock/resource access without releasing owners. A native
+    /// host closes frame admission first, waits for GPU retirement, then drains jobs and shuts down.
+    public func stopAdmission() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        sessionGateLock.lock()
+        let shouldClose = synchronized { () -> Bool in
+            guard runtimeState != .stopped, runtimeState != .stopping, runtimeState != .starting else {
+                return false
+            }
+            runtimeState = .stopping
+            return true
+        }
+        sessionGateLock.unlock()
+        guard shouldClose else { return }
+        ownedJobSystem?.stopAdmission()
+    }
+
+    private func releaseAfterDrain() -> EngineRuntimeShutdownReport {
         subsystemRuntime?.shutdown()
         let releasedResources: [AnyObject] = synchronized {
             let values = Array(resources.values)
             resources.removeAll(keepingCapacity: false)
+            runtimeState = .stopped
             return values
         }
         let report = EngineRuntimeShutdownReport(releasedResourceCount: releasedResources.count)
@@ -197,12 +298,16 @@ public final class EngineRuntime: @unchecked Sendable {
 
     fileprivate func releaseResource(_ identifier: UInt64) {
         let releasedResource: AnyObject? = synchronized {
-            resources.removeValue(forKey: identifier)
+            guard runtimeState != .stopping else { return nil }
+            return resources.removeValue(forKey: identifier)
         }
         withExtendedLifetime(releasedResource) {}
     }
 
     deinit {
+        // A runtime configured with an owned executor must be explicitly stopped and drained by
+        // its lifecycle owner so synchronous hooks remain on the caller's lifecycle executor.
+        guard ownedJobSystem == nil else { return }
         _ = shutdown()
     }
 

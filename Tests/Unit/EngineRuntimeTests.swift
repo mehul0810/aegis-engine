@@ -1,9 +1,33 @@
+import Foundation
 import XCTest
 import simd
 @testable import AegisCore
 
 final class EngineRuntimeTests: XCTestCase {
     private final class MarkerResource {}
+
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = false
+        var value: Bool { lock.lock(); defer { lock.unlock() }; return storage }
+        func set() { lock.lock(); defer { lock.unlock() }; storage = true }
+    }
+
+    private actor CompletionGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var released = false
+
+        func pause() async {
+            guard !released else { return }
+            await withCheckedContinuation { continuation in self.continuation = continuation }
+        }
+
+        func release() {
+            released = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
 
     private func configuration(maximumOwnedResources: Int = 2,
                                stepIntervalSeconds: Double = 0.02,
@@ -217,4 +241,38 @@ final class EngineRuntimeTests: XCTestCase {
             XCTAssertNil(StreetSimulation(runtime: runtime))
         }
     }
+
+    func testRuntimeDrainIncludesCompletionCallbacksAndRejectsLatePublication() async throws {
+        let jobConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, activeProcessorCount: 1
+        ))
+        let runtime = EngineRuntime(configuration: .nativeLab,
+                                     jobSystemConfiguration: jobConfiguration)
+        try runtime.start()
+
+        let callbackStarted = expectation(description: "completion callback started")
+        let gate = CompletionGate()
+        let published = LockedFlag()
+        let job = try runtime.submitJob(operation: { 42 }, onCompletion: { result in
+            guard case .success = result else { return }
+            callbackStarted.fulfill()
+            await gate.pause()
+            _ = runtime.withRunningSession { published.set() }
+        })
+        await fulfillment(of: [callbackStarted], timeout: 3)
+
+        let timedOut = await runtime.shutdownAndDrain(timeout: 0.01)
+        XCTAssertEqual(timedOut, .timedOut(runningJobCount: 1))
+        XCTAssertFalse(published.value)
+
+        await gate.release()
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertFalse(published.value)
+        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+        XCTAssertEqual(runtime.state, .stopped)
+        let jobValue = try await job.value()
+        XCTAssertEqual(jobValue, 42)
+    }
+
 }
