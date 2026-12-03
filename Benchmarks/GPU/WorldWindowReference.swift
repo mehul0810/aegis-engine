@@ -7,6 +7,7 @@ private struct WorldWindowReport: Encodable {
     let sectorLoads: Int
     let peakResidentSectors: Int
     let peakLogicalBytes: Int
+    let routeElapsedNanoseconds: UInt64
 }
 
 private enum WorldWindowReferenceError: Error {
@@ -30,6 +31,7 @@ func runWorldWindowReference() throws {
             return point
         }
         var previousOrigin = try origin(at: 0)
+        let routeStart = DispatchTime.now().uptimeNanoseconds
         for current in 0..<sectors {
             let frameOrigin = try origin(at: current)
             let near = max(0, current - 1)
@@ -54,8 +56,10 @@ func runWorldWindowReference() throws {
         guard loads == sectors, peakCount == 3, peakBytes == 3 * sectorBytes else {
             throw WorldWindowReferenceError.unexpectedPeakResidency
         }
+        let elapsed = DispatchTime.now().uptimeNanoseconds - routeStart
         return WorldWindowReport(authoredMeters: sectors * sectorMeters, sectorsVisited: sectors, sectorLoads: loads,
-                                 peakResidentSectors: peakCount, peakLogicalBytes: peakBytes)
+                                 peakResidentSectors: peakCount, peakLogicalBytes: peakBytes,
+                                 routeElapsedNanoseconds: elapsed)
     }
 
     let reports = try [runRoute(sectors: 5), runRoute(sectors: 5_000)]

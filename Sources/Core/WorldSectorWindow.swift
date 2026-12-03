@@ -1,4 +1,4 @@
-/// Synchronous residency for a game-selected set of sectors. The game owns discovery,
+/// Synchronous residency for a game-selected set of sector generations. The game owns discovery,
 /// payload loading and the accounting used to estimate each payload's resident bytes.
 /// Budgets cover declared costs in this window. They exclude loader scratch space and any
 /// resources the caller retains outside the window.
@@ -7,16 +7,19 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         public let id: ID
         public let origin: WorldPosition
         public let residentBytes: Int
+        public let generationID: UInt64
 
-        public init(id: ID, origin: WorldPosition, residentBytes: Int) {
+        public init(id: ID, origin: WorldPosition, residentBytes: Int, generationID: UInt64 = 0) {
             self.id = id
             self.origin = origin
             self.residentBytes = residentBytes
+            self.generationID = generationID
         }
     }
 
     public enum Rejection: Error, Equatable {
-        case tooManySectors, duplicateSector, invalidSectorCost, windowBudgetExceeded, changedResidentSector
+        case tooManySectors, duplicateSector, invalidSectorCost, windowBudgetExceeded
+        case changedResidentSector, payloadDoesNotMatchRequest
     }
 
     private struct Resident {
@@ -24,10 +27,16 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         let payload: Payload
     }
 
+    private struct Key: Hashable {
+        let id: ID
+        let generationID: UInt64
+    }
+
     private let maximumSectors: Int
     private let maximumSectorBytes: Int
     private let maximumResidentBytes: Int
-    private var residents: [ID: Resident] = [:]
+    private var residents: [Key: Resident] = [:]
+    private var residentGenerationsByID: [ID: Set<UInt64>] = [:]
     public private(set) var residentBytes = 0
     public var residentCount: Int { residents.count }
 
@@ -40,38 +49,60 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         self.maximumResidentBytes = maximumResidentBytes
     }
 
-    public func payload(for id: ID) -> Payload? { residents[id]?.payload }
+    /// Returns a payload only when exactly one generation for `id` is resident.
+    public func payload(for id: ID) -> Payload? {
+        guard let generationID = uniqueResidentGenerationID(for: id) else { return nil }
+        return payload(for: id, generationID: generationID)
+    }
+
+    public func payload(for id: ID, generationID: UInt64) -> Payload? {
+        residents[Key(id: id, generationID: generationID)]?.payload
+    }
 
     /// Composes the sector's world origin with a caller-owned floating origin.
     public func localOrigin(for id: ID, relativeTo origin: WorldPosition,
                             maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {
-        residents[id]?.request.origin.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+        guard let generationID = uniqueResidentGenerationID(for: id) else { return nil }
+        return localOrigin(for: id, generationID: generationID, relativeTo: origin,
+                           maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+    }
+
+    public func localOrigin(for id: ID, generationID: UInt64, relativeTo origin: WorldPosition,
+                            maximumAxisOffsetMeters: Double) -> SIMD3<Float>? {
+        residents[Key(id: id, generationID: generationID)]?.request.origin
+            .relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
     }
 
     /// Replaces the desired active set. Invalid requests leave the existing window intact.
-    /// Old sectors are released before new loads. If a load fails, previously loaded and
-    /// retained sectors remain usable and a retry loads only the missing sectors.
-    public mutating func reconcile(_ requested: [Request], load: (Request) throws -> Payload) throws {
+    /// Old generations are released before new loads. If a load fails, previously loaded and
+    /// retained sectors remain usable and a retry loads only the missing generations. The
+    /// generic default validator accepts any payload for source compatibility; pass a validator
+    /// for manifest-bearing payloads, such as `WorldSectorGeneration.matches(request:payload:)`.
+    public mutating func reconcile(_ requested: [Request],
+                                   validate: (Request, Payload) -> Bool = { _, _ in true },
+                                   load: (Request) throws -> Payload) throws {
         try retainRequested(requested)
-        for request in requested where residents[request.id] == nil {
+        for request in requested where residents[Key(id: request.id, generationID: request.generationID)] == nil {
             let payload = try load(request)
+            guard validate(request, payload) else { throw Rejection.payloadDoesNotMatchRequest }
             admit(request, payload: payload)
         }
     }
 
     mutating func retainRequested(_ requested: [Request]) throws {
         guard requested.count <= maximumSectors else { throw Rejection.tooManySectors }
-        var wanted = Set<ID>()
+        var wanted = Set<Key>()
         wanted.reserveCapacity(requested.count)
         var remaining = maximumResidentBytes
         for request in requested {
-            guard wanted.insert(request.id).inserted else { throw Rejection.duplicateSector }
+            let key = Key(id: request.id, generationID: request.generationID)
+            guard wanted.insert(key).inserted else { throw Rejection.duplicateSector }
             guard (1...maximumSectorBytes).contains(request.residentBytes) else {
                 throw Rejection.invalidSectorCost
             }
             guard request.residentBytes <= remaining else { throw Rejection.windowBudgetExceeded }
             remaining -= request.residentBytes
-            if let resident = residents[request.id]?.request {
+            if let resident = residents[key]?.request {
                 guard resident.origin == request.origin, resident.residentBytes == request.residentBytes else {
                     throw Rejection.changedResidentSector
                 }
@@ -79,17 +110,36 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         }
 
         let expired = residents.keys.filter { !wanted.contains($0) }
-        for id in expired {
-            if let resident = residents.removeValue(forKey: id) { residentBytes -= resident.request.residentBytes }
-        }
+        for key in expired { removeResident(for: key) }
     }
 
-    func contains(_ id: ID) -> Bool { residents[id] != nil }
+    func contains(_ id: ID, generationID: UInt64) -> Bool {
+        residents[Key(id: id, generationID: generationID)] != nil
+    }
 
     // The caller has already validated this request and its reservation.
     mutating func admit(_ request: Request, payload: Payload) {
-        residents[request.id] = Resident(request: request, payload: payload)
+        let key = Key(id: request.id, generationID: request.generationID)
+        residents[key] = Resident(request: request, payload: payload)
+        residentGenerationsByID[request.id, default: []].insert(request.generationID)
         residentBytes += request.residentBytes
+    }
+
+    private func uniqueResidentGenerationID(for id: ID) -> UInt64? {
+        guard let generationIDs = residentGenerationsByID[id], generationIDs.count == 1 else { return nil }
+        return generationIDs.first
+    }
+
+    private mutating func removeResident(for key: Key) {
+        guard let resident = residents.removeValue(forKey: key) else { return }
+        residentBytes -= resident.request.residentBytes
+        guard var generationIDs = residentGenerationsByID[key.id] else { return }
+        generationIDs.remove(key.generationID)
+        if generationIDs.isEmpty {
+            residentGenerationsByID.removeValue(forKey: key.id)
+        } else {
+            residentGenerationsByID[key.id] = generationIDs
+        }
     }
 }
 
