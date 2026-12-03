@@ -18,3 +18,13 @@ Rendering allocation arithmetic is covered without a GPU. The repository does no
 The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` or `--fps 120` to test another request. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
 To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. Check the summary for presented drawable dimensions and any incomplete or mixed-resolution capture. This short background capture tests the recording path only; it is not an interactive pacing baseline.
+
+## Offline asset regressions
+
+After the release build, run the same synthetic asset-report fixture as baseline CI on a Mac with Metal access.
+
+    bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
+
+To include the headless rig regressions, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. Blender 5.3.0 and its bundled Python 3.13.13 with OpenUSD 26.08 were exercised locally.
+
+The runner prints versions and elapsed time for each requested fixture. It reports a skip for each omitted tool path and exits with a failure if the benchmark or any requested fixture fails.
