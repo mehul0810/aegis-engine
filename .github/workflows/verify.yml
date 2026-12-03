@@ -50,6 +50,7 @@ jobs:
         run: python3 Scripts/run-clean-room-candidate.py
       - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-static-gltf-compiler.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - run: python3 Scripts/test-asset-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check image probe reference and sampling inputs
         run: >-

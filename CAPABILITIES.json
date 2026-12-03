@@ -207,8 +207,8 @@
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. JSON preflights shape and bounds typed array decoding.",
-      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. Logical payload accounting excludes temporary decoding and physical memory; format and importer compatibility must be validated against the merged implementation.",
+      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. JSON preflights shape and bounds typed array decoding. A versioned, hash-checked offline manifest compiles an original synthetic static glTF fixture through the existing importer.",
+      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. The first manifest profile covers one bounded static glTF subset and synthetic fixture; Blender, LOD and mip generation, cross-asset material sharing, pinned-consumer qualification and physical upload measurements remain open. Logical payload accounting excludes temporary decoding and physical memory.",
       "evidence": [
         "Sources/Assets/StaticMeshPack.swift",
         "Sources/Core/SceneMesh.swift",
@@ -218,7 +218,12 @@
         "Sources/Assets/SceneMeshAssetCatalog.swift",
         "Documentation/adr/0069-bounded-legacy-json-pack-decoding.md",
         "Documentation/development/scene-document.md",
-        "Tests/Security/SceneMeshAssetCatalogTests.swift"
+        "Tests/Security/SceneMeshAssetCatalogTests.swift",
+        "Scripts/compile-asset-manifest.py",
+        "Scripts/test-asset-manifest.py",
+        "Tests/Fixtures/AssetManifestV1/manifest.v1.json",
+        "Documentation/development/asset-manifest-v1.md",
+        "Documentation/adr/0089-versioned-offline-asset-manifest.md"
       ],
       "maturityLevel": 2,
       "maturity": "integrated",
