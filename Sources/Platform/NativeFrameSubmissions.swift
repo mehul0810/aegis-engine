@@ -1,5 +1,15 @@
 import Foundation
 
+struct NativeFrameSubmissionMetrics: Equatable, Sendable {
+    let isClosed: Bool
+    let reservedCount: Int
+    let pendingCount: Int
+    let submittedCount: UInt64
+    let retiredCount: UInt64
+    let rejectedCount: UInt64
+    let peakPendingCount: Int
+}
+
 /// Three reusable admission slots owned by one native driver. Stop cancels reservations
 /// and rejects new submissions. Already committed work releases its slot on Metal completion.
 final class NativeFrameSubmissions: @unchecked Sendable {
@@ -21,15 +31,26 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     // Metal can complete on a different thread. Every mutable field is protected by this lock.
     static let capacity = 3
     private let lock = NSLock()
+    private let completionGroup = DispatchGroup()
+    private let retirementSignal = FrameRetirementSignal()
     private let owner = Owner()
     private var slots = Array(repeating: Slot.free, count: capacity)
     private var serial: UInt64 = 0
     private var closed = false
+    private var submittedCount: UInt64 = 0
+    private var retiredCount: UInt64 = 0
+    private var rejectedCount: UInt64 = 0
+    private var peakPendingCount = 0
+    private var completionObserverRegistered = false
+    private var completionObserverRegistrationCount = 0
 
     func reserve() -> Ticket? {
         lock.withLock {
             guard !closed, serial < UInt64.max,
-                  let slot = slots.firstIndex(where: { if case .free = $0 { true } else { false } }) else { return nil }
+                  let slot = slots.firstIndex(where: { if case .free = $0 { true } else { false } }) else {
+                increment(&rejectedCount)
+                return nil
+            }
             serial += 1
             slots[slot] = .reserved(serial)
             return Ticket(owner: owner, slot: slot, serial: serial)
@@ -44,36 +65,166 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     }
 
     func submit(_ ticket: Ticket) -> Bool {
-        guard ticket.owner === owner else { return false }
+        guard ticket.owner === owner else {
+            lock.withLock { increment(&rejectedCount) }
+            return false
+        }
         return lock.withLock {
-            guard !closed, case .reserved(ticket.serial) = slots[ticket.slot] else { return false }
+            guard !closed, case .reserved(ticket.serial) = slots[ticket.slot] else {
+                increment(&rejectedCount)
+                return false
+            }
+            completionGroup.enter()
             slots[ticket.slot] = .submitted(ticket.serial)
+            increment(&submittedCount)
+            let pending = slots.reduce(into: 0) { count, slot in
+                if case .submitted = slot { count += 1 }
+            }
+            peakPendingCount = max(peakPendingCount, pending)
             return true
         }
     }
 
     func complete(_ ticket: Ticket) {
         guard ticket.owner === owner else { return }
-        lock.withLock {
-            if case .submitted(ticket.serial) = slots[ticket.slot] { slots[ticket.slot] = .free }
+        let retired = lock.withLock { () -> Bool in
+            guard case .submitted(ticket.serial) = slots[ticket.slot] else { return false }
+            slots[ticket.slot] = .free
+            increment(&retiredCount)
+            return true
         }
+        if retired { completionGroup.leave() }
     }
 
     /// Cancels pending reservations. Committed work retains its accounting until completion.
     func close() {
-        lock.withLock {
+        let groupToNotify = lock.withLock { () -> DispatchGroup? in
+            guard !closed else { return nil }
             closed = true
             for index in slots.indices {
                 if case .reserved = slots[index] { slots[index] = .free }
             }
+            guard !completionObserverRegistered else { return nil }
+            completionObserverRegistered = true
+            completionObserverRegistrationCount += 1
+            return completionGroup
+        }
+        groupToNotify?.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
+            signal.complete()
         }
     }
 
     var pending: Int {
+        metrics.pendingCount
+    }
+
+    /// A render-target generation can be replaced only when no draw owns a reservation or command.
+    var canReplaceTargetGeneration: Bool {
+        let current = metrics
+        return current.reservedCount == 0 && current.pendingCount == 0
+    }
+
+    var metrics: NativeFrameSubmissionMetrics {
         lock.withLock {
-            slots.reduce(into: 0) { total, slot in
-                if case .submitted = slot { total += 1 }
+            var reserved = 0
+            var pending = 0
+            for slot in slots {
+                switch slot {
+                case .free: break
+                case .reserved: reserved += 1
+                case .submitted: pending += 1
             }
+            }
+            return NativeFrameSubmissionMetrics(isClosed: closed, reservedCount: reserved,
+                                                pendingCount: pending, submittedCount: submittedCount,
+                                                retiredCount: retiredCount, rejectedCount: rejectedCount,
+                                                peakPendingCount: peakPendingCount)
         }
+    }
+
+    /// Waits off the caller's executor. Close admission first; timeouts remove their waiter while
+    /// sharing the single completion observer registered by close.
+    func waitForRetirement(timeout: TimeInterval) async -> Bool {
+        guard lock.withLock({ closed }) else { return false }
+        return await retirementSignal.wait(timeout: timeout)
+    }
+
+    var pendingRetirementWaiterCount: Int { retirementSignal.pendingWaiterCount }
+
+    var retirementObserverRegistrationCount: Int {
+        lock.withLock { completionObserverRegistrationCount }
+    }
+
+    private func increment(_ value: inout UInt64) {
+        if value < UInt64.max { value += 1 }
+    }
+}
+
+private final class FrameRetirementSignal: @unchecked Sendable {
+    private struct Waiter {
+        let continuation: CheckedContinuation<Bool, Never>
+        let timeout: DispatchWorkItem?
+    }
+
+    private let lock = NSLock()
+    private var completed = false
+    private var waiters: [UUID: Waiter] = [:]
+
+    var pendingWaiterCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiters.count
+    }
+
+    func wait(timeout: TimeInterval) async -> Bool {
+        let seconds = timeout.isFinite ? min(max(0, timeout), 60) : 0
+        return await withCheckedContinuation { continuation in
+            let identifier = UUID()
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.resolve(identifier, completed: false)
+            }
+
+            lock.lock()
+            guard !completed else {
+                lock.unlock()
+                timeoutWork.cancel()
+                continuation.resume(returning: true)
+                return
+            }
+            waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
+            lock.unlock()
+
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + seconds, execute: timeoutWork
+            )
+        }
+    }
+
+    func complete() {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        let waiting = Array(waiters.values)
+        waiters.removeAll(keepingCapacity: false)
+        lock.unlock()
+
+        for waiter in waiting {
+            waiter.timeout?.cancel()
+            waiter.continuation.resume(returning: true)
+        }
+    }
+
+    private func resolve(_ identifier: UUID, completed: Bool) {
+        lock.lock()
+        guard let waiter = waiters.removeValue(forKey: identifier) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        waiter.timeout?.cancel()
+        waiter.continuation.resume(returning: completed)
     }
 }

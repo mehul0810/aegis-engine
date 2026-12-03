@@ -1,3 +1,9 @@
+import Foundation
+
+public enum WorldSectorStreamError: Error, Equatable, Sendable {
+    case stopped
+}
+
 /// Asynchronously loads game-selected sectors. Order desired requests by priority.
 /// Requests identify a content generation as well as a sector. Keep the currently visible
 /// generation in the requested set while staging its replacement; both generations count
@@ -12,6 +18,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     public typealias Load = @Sendable (Request) async throws -> Payload
     public typealias Validate = @Sendable (Request, Payload) -> Bool
+    private typealias Completion = @Sendable (Result<Payload, any Error>) async -> Void
+    private typealias Submit = @Sendable (Request, SectorCompletionHandler<Payload>) throws -> EngineJobHandle<Payload>
 
     public enum Failure: Error, Equatable {
         case payloadDoesNotMatchRequest
@@ -39,10 +47,11 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private var window: WorldSectorWindow<ID, Payload>
     private let maximumLoads: Int
     private let maximumResidentBytes: Int
-    private let jobSystem: EngineJobSystem
-    private let ownsJobSystem: Bool
-    private let load: Load
+    private let submit: Submit
+    private let ownedJobSystem: EngineJobSystem?
+    private let runtimeOwner: EngineRuntime?
     private let validate: Validate
+    private var isStopped = false
     private var requested: [Request] = []
     private var requestedByKey: [Key: Request] = [:]
     private var requestedGenerationsByID: [ID: Set<UInt64>] = [:]
@@ -71,17 +80,46 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         self.window = window
         maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
-        self.jobSystem = scheduler
-        ownsJobSystem = jobSystem == nil
+        submit = { request, onCompletion in
+            try scheduler.submit(qos: .utility, operation: {
+                try Task.checkCancellation()
+                return try await load(request)
+            }, onCompletion: onCompletion.operation)
+        }
+        ownedJobSystem = jobSystem == nil ? scheduler : nil
+        runtimeOwner = nil
         self.validate = validate
-        self.load = load
+    }
+
+    /// Creates a stream whose load jobs are admitted and canceled by the owning runtime.
+    public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
+                 maximumConcurrentLoads: Int, runtime: EngineRuntime,
+                 validate: @escaping Validate = { _, _ in true },
+                 load: @escaping Load) {
+        guard maximumConcurrentLoads > 0, maximumConcurrentLoads <= maximumSectors,
+              maximumSectors <= EngineJobSystemConfiguration.maximumPendingQueueLimit,
+              runtime.jobMetrics != nil,
+              let window = WorldSectorWindow<ID, Payload>(maximumSectors: maximumSectors,
+                                                         maximumSectorBytes: maximumSectorBytes,
+                                                         maximumResidentBytes: maximumResidentBytes) else { return nil }
+        self.window = window
+        self.maximumLoads = maximumConcurrentLoads
+        self.maximumResidentBytes = maximumResidentBytes
+        submit = { request, onCompletion in
+            try runtime.submitJob(qos: .utility, operation: {
+                try Task.checkCancellation()
+                return try await load(request)
+            }, onCompletion: onCompletion.operation)
+        }
+        ownedJobSystem = nil
+        runtimeOwner = runtime
+        self.validate = validate
     }
 
     deinit {
         for job in jobs.values { job.handle.cancel() }
-        if ownsJobSystem {
-            let jobSystem = jobSystem
-            Task { await jobSystem.shutdown() }
+        if let ownedJobSystem {
+            Task { await ownedJobSystem.shutdown() }
         }
     }
 
@@ -140,6 +178,56 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     /// capacity and byte budget. A configured payload validator rejects stale or mis-keyed loader results.
     /// An obsolete job keeps its reservation until the supplied loader actually returns.
     public func update(_ requested: [Request], retryFailedLoads: Bool = false) throws {
+        guard !isStopped else { throw WorldSectorStreamError.stopped }
+        guard let runtimeOwner else {
+            try applyUpdate(requested, retryFailedLoads: retryFailedLoads)
+            schedule()
+            return
+        }
+
+        // Build the replacement state outside the runtime gate. IDs are caller-defined Hashable
+        // values, and retiring a payload can run its deinitializer; neither may run under a lock
+        // that stopAdmission must acquire.
+        var nextWindow = window
+        try nextWindow.retainRequested(requested)
+        let wanted = Dictionary(uniqueKeysWithValues: requested.map {
+            (Key(id: $0.id, generationID: $0.generationID), $0)
+        })
+        var generationsByID: [ID: Set<UInt64>] = [:]
+        for request in requested {
+            generationsByID[request.id, default: []].insert(request.generationID)
+        }
+        let nextFailures = retryFailedLoads
+            ? [:]
+            : failures.filter { wanted[$0.key] == $0.value.request }
+
+        let displacedWindow = window
+        let displacedRequested = self.requested
+        let displacedByKey = requestedByKey
+        let displacedGenerationsByID = requestedGenerationsByID
+        let displacedFailures = failures
+        let wasRunning = runtimeOwner.withRunningSession {
+            self.window = nextWindow
+            self.requested = requested
+            self.requestedByKey = wanted
+            self.requestedGenerationsByID = generationsByID
+            self.failures = nextFailures
+        }
+        withExtendedLifetime((displacedWindow, displacedRequested, displacedByKey,
+                              displacedGenerationsByID, displacedFailures)) {}
+        guard wasRunning else {
+            stopForRuntimeShutdown()
+            throw WorldSectorStreamError.stopped
+        }
+
+        for (key, job) in jobs where !job.obsolete && wanted[key] != job.request {
+            jobs[key]?.obsolete = true
+            job.handle.cancel()
+        }
+        schedule()
+    }
+
+    private func applyUpdate(_ requested: [Request], retryFailedLoads: Bool) throws {
         try window.retainRequested(requested)
         let wanted = Dictionary(uniqueKeysWithValues: requested.map {
             (Key(id: $0.id, generationID: $0.generationID), $0)
@@ -160,7 +248,6 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             jobs[key]?.obsolete = true
             job.handle.cancel()
         }
-        schedule()
     }
 
     /// For deterministic checks or shutdown. Call after the final update; this waits
@@ -186,15 +273,18 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             let remaining = maximumResidentBytes - window.residentBytes - reservedBytes
             guard request.residentBytes <= remaining else { return }
             do {
-                let handle = try jobSystem.submit(qos: .utility) { [load] in
-                    try Task.checkCancellation()
-                    return try await load(request)
+                let completionState = SectorCompletionState()
+                let completionHandler = SectorCompletionHandler<Payload> { [weak self, completionState] result in
+                    guard completionState.markHandled(), let self else { return }
+                    await self.finish(key, request: request, result: result)
                 }
-                let completion = Task.detached(priority: .utility) { [weak self] in
+                let handle = try submit(request, completionHandler)
+                let completion = Task.detached(priority: .utility) { [weak self, completionState] in
                     let result: Result<Payload, any Error>
                     do { result = .success(try await handle.value()) }
                     catch { result = .failure(error) }
-                    if let self { await self.finish(key, request: request, result: result) }
+                    guard completionState.markHandled(), let self else { return }
+                    await self.finish(key, request: request, result: result)
                 }
                 jobs[key] = Job(request: request, handle: handle, completion: completion)
                 reservedBytes += request.residentBytes
@@ -207,18 +297,78 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private func finish(_ key: Key, request: Request, result: Result<Payload, any Error>) {
         guard let job = jobs.removeValue(forKey: key) else { return }
         reservedBytes -= request.residentBytes
-        if !job.obsolete {
-            switch result {
-            case let .success(payload):
-                guard validate(request, payload) else {
-                    failures[key] = (request, Failure.payloadDoesNotMatchRequest)
-                    schedule()
-                    return
-                }
-                window.admit(request, payload: payload)
-            case let .failure(error): failures[key] = (request, error)
+
+        // Validation is caller code. Run it before entering the session gate, then re-check the
+        // runtime under that gate immediately before publishing the result.
+        let validatedResult: Result<Payload, any Error>
+        switch result {
+        case let .success(payload):
+            validatedResult = validate(request, payload)
+                ? .success(payload)
+                : .failure(Failure.payloadDoesNotMatchRequest)
+        case let .failure(error):
+            validatedResult = .failure(error)
+        }
+
+        var nextWindow = window
+        var nextFailures = failures
+        if !job.obsolete && !isStopped {
+            switch validatedResult {
+            case let .success(payload): nextWindow.admit(request, payload: payload)
+            case let .failure(error): nextFailures[key] = (request, error)
             }
         }
+
+        if let runtimeOwner {
+            let displacedWindow = window
+            let displacedFailures = failures
+            let accepted = runtimeOwner.withRunningSession {
+                self.window = nextWindow
+                self.failures = nextFailures
+            }
+            withExtendedLifetime((displacedWindow, displacedFailures)) {}
+            guard accepted else {
+                stopForRuntimeShutdown()
+                return
+            }
+        } else {
+            window = nextWindow
+            failures = nextFailures
+        }
         schedule()
+    }
+
+    private func stopForRuntimeShutdown() {
+        guard !isStopped else { return }
+        isStopped = true
+        requested.removeAll(keepingCapacity: false)
+        requestedByKey.removeAll(keepingCapacity: false)
+        requestedGenerationsByID.removeAll(keepingCapacity: false)
+        failures.removeAll(keepingCapacity: false)
+        for (key, job) in Array(jobs) where !job.obsolete {
+            jobs[key]?.obsolete = true
+            job.handle.cancel()
+        }
+    }
+}
+
+private final class SectorCompletionState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handled = false
+
+    func markHandled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !handled else { return false }
+        handled = true
+        return true
+    }
+}
+
+private final class SectorCompletionHandler<Payload: Sendable>: @unchecked Sendable {
+    let operation: @Sendable (Result<Payload, any Error>) async -> Void
+
+    init(_ operation: @escaping @Sendable (Result<Payload, any Error>) async -> Void) {
+        self.operation = operation
     }
 }

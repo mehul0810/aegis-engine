@@ -1,9 +1,33 @@
+import Foundation
 import XCTest
 import simd
 @testable import AegisCore
 
 final class EngineRuntimeTests: XCTestCase {
     private final class MarkerResource {}
+
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = false
+        var value: Bool { lock.lock(); defer { lock.unlock() }; return storage }
+        func set() { lock.lock(); defer { lock.unlock() }; storage = true }
+    }
+
+    private actor CompletionGate {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var released = false
+
+        func pause() async {
+            guard !released else { return }
+            await withCheckedContinuation { continuation in self.continuation = continuation }
+        }
+
+        func release() {
+            released = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
 
     private func configuration(maximumOwnedResources: Int = 2,
                                stepIntervalSeconds: Double = 0.02,
@@ -16,6 +40,46 @@ final class EngineRuntimeTests: XCTestCase {
         ))
         return try XCTUnwrap(EngineConfiguration(fixedStepClock: clock,
                                                  maximumOwnedResources: maximumOwnedResources))
+    }
+
+    func testShutdownCancellationCanReadMetricsAndReenterStopAdmission() async throws {
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))
+        let runtime = try EngineRuntime(configuration: configuration(), subsystems: [],
+                                        jobSystemConfiguration: jobs)
+        try runtime.start()
+        let gate = CompletionGate()
+        let started = expectation(description: "job installed its cancellation handler")
+        let handlerReturned = expectation(description: "handler safely reentered runtime")
+        let shutdownReturned = expectation(description: "stop-admission returned")
+        let reentered = LockedFlag()
+        let handle = try runtime.submitJob {
+            await withTaskCancellationHandler {
+                started.fulfill()
+                await gate.pause()
+            } onCancel: {
+                guard runtime.jobMetrics?.runningJobCount == 1 else { return }
+                runtime.stopAdmission()
+                reentered.set()
+                handlerReturned.fulfill()
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        Task.detached {
+            runtime.stopAdmission()
+            shutdownReturned.fulfill()
+        }
+        await fulfillment(of: [handlerReturned, shutdownReturned], timeout: 3)
+        await gate.release()
+        guard reentered.value else { return }
+        do {
+            try await handle.value()
+            XCTFail("Stopped job returned successfully")
+        } catch is CancellationError {}
+        let result = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(result, .drained)
+        _ = runtime.shutdown()
+        XCTAssertEqual(runtime.state, .stopped)
     }
 
     func testLifecycleAndClockAreBoundedAndCannotRestartAfterShutdown() throws {
@@ -217,4 +281,38 @@ final class EngineRuntimeTests: XCTestCase {
             XCTAssertNil(StreetSimulation(runtime: runtime))
         }
     }
+
+    func testRuntimeDrainIncludesCompletionCallbacksAndRejectsLatePublication() async throws {
+        let jobConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, activeProcessorCount: 1
+        ))
+        let runtime = EngineRuntime(configuration: .nativeLab,
+                                     jobSystemConfiguration: jobConfiguration)
+        try runtime.start()
+
+        let callbackStarted = expectation(description: "completion callback started")
+        let gate = CompletionGate()
+        let published = LockedFlag()
+        let job = try runtime.submitJob(operation: { 42 }, onCompletion: { result in
+            guard case .success = result else { return }
+            callbackStarted.fulfill()
+            await gate.pause()
+            _ = runtime.withRunningSession { published.set() }
+        })
+        await fulfillment(of: [callbackStarted], timeout: 3)
+
+        let timedOut = await runtime.shutdownAndDrain(timeout: 0.01)
+        XCTAssertEqual(timedOut, .timedOut(runningJobCount: 1))
+        XCTAssertFalse(published.value)
+
+        await gate.release()
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertFalse(published.value)
+        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+        XCTAssertEqual(runtime.state, .stopped)
+        let jobValue = try await job.value()
+        XCTAssertEqual(jobValue, 42)
+    }
+
 }

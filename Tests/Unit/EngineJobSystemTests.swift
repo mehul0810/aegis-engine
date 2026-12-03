@@ -142,6 +142,36 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(metrics.cancelledCount, 2)
     }
 
+    func testHandleCancellationCanReadExecutorMetrics() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "job installed its cancellation handler")
+        let returned = expectation(description: "handle cancellation returned")
+        let observedMetrics = LockedFlag()
+        let handle = try system.submit {
+            await withTaskCancellationHandler {
+                started.fulfill()
+                await gate.pause()
+            } onCancel: {
+                if system.metrics.runningJobCount == 1 { observedMetrics.set() }
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        Task.detached {
+            handle.cancel()
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 3)
+        XCTAssertTrue(observedMetrics.value)
+        await gate.release()
+        guard observedMetrics.value else { return }
+        let result = await system.drain(timeout: 2)
+        XCTAssertEqual(result, .drained)
+        XCTAssertEqual(system.metrics.cancelledCount, 1)
+    }
+
     func testShutdownCancelsQueuedAndCooperativeRunningJobs() async throws {
         let system = EngineJobSystem(configuration: try XCTUnwrap(
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2,
@@ -180,6 +210,82 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try system.submit { 3 }) {
             XCTAssertEqual($0 as? EngineJobSystemError, .alreadyShutDown)
         }
+    }
+
+    func testStopAdmissionAndBoundedDrainRetainNonCooperativeWorkUntilItReturns() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "non-cooperative work started")
+        let running = try system.submit {
+            started.fulfill()
+            await gate.pause()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = try system.submit { 2 }
+
+        system.stopAdmission()
+        XCTAssertThrowsError(try system.submit { 3 }) {
+            XCTAssertEqual($0 as? EngineJobSystemError, .alreadyShutDown)
+        }
+        do {
+            _ = try await queued.value()
+            XCTFail("queued work survived stop-admission")
+        } catch is CancellationError {
+            // Queued work is retired immediately.
+        }
+        for _ in 0..<4 {
+            let timedOut = await system.drain(timeout: 0.01)
+            XCTAssertEqual(timedOut, .timedOut(runningJobCount: 1))
+            XCTAssertEqual(system.pendingDrainWaiterCount, 0)
+        }
+        XCTAssertEqual(system.drainCompletionObserverCount, 1)
+        XCTAssertEqual(system.metrics.runningJobCount, 1)
+        XCTAssertEqual(system.metrics.queuedJobCount, 0)
+
+        await gate.release()
+        do {
+            _ = try await running.value()
+            XCTFail("canceled running work returned a value")
+        } catch is CancellationError {
+            // Cancellation is checked after the supplied operation returns.
+        }
+        let drained = await system.drain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertEqual(system.metrics.runningJobCount, 0)
+        XCTAssertEqual(system.metrics.cancelledCount, 2)
+    }
+
+    func testMultipleDrainWaitersResumeAfterTheSameJobRetires() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "job started")
+        let handle = try system.submit {
+            started.fulfill()
+            await gate.pause()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+        system.stopAdmission()
+
+        let waiters = (0..<8).map { _ in Task { await system.drain(timeout: 2) } }
+        await Task.yield()
+        await gate.release()
+        do {
+            _ = try await handle.value()
+            XCTFail("stopped job returned a value")
+        } catch is CancellationError {
+            // Expected after the gated operation returns.
+        }
+        for waiter in waiters {
+            let result = await waiter.value
+            XCTAssertEqual(result, .drained)
+        }
+        XCTAssertEqual(system.metrics.runningJobCount, 0)
     }
 
     private actor JobGate {

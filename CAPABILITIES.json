@@ -71,8 +71,8 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "Core has an experimental EngineRuntime for fixed-step policy and bounded references. Its optional initializer owns a bounded synchronous subsystem graph with dependency ordering, startup rollback, and reverse-order shutdown.",
-      "limitations": "Subsystem hooks run synchronously on the executor calling EngineRuntime start or shutdown; callers must use one lifecycle executor. The graph is not wired into the native host. Byte-level resource accounting, asynchronous startup, GPU drain policy, and long-duration lifecycle acceptance remain open.",
+      "summary": "Core has an experimental EngineRuntime for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The generic snapshot host closes frame admission and waits for committed Metal commands and runtime jobs before releasing resources.",
+      "limitations": "Subsystem hooks remain synchronous on the lifecycle caller's executor; hooks must not reenter lifecycle methods. Timed drain reports unfinished jobs and retains owners. Synthetic startup, retirement, and repeated-session tests pass on the tested revision. Copy-on-write sector-state staging has not been benchmarked against a representative streaming workload; visible native-window teardown, resize/close/reopen behavior, long-duration process-footprint stability, and warmed live-resource stability remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RuntimeSession.swift",
@@ -85,6 +85,9 @@
         "Tests/Unit/EngineRuntimeTests.swift",
         "Tests/Unit/EngineSubsystemRuntimeTests.swift",
         "Documentation/adr/0087-engine-subsystem-lifecycle.md",
+        "Documentation/adr/0096-native-host-session-shutdown.md",
+        "Sources/Platform/NativeHostLifecycle.swift",
+        "Tests/Rendering/NativeHostLifecycleTests.swift",
         "Package.swift"
       ],
       "maturityLevel": 1,
@@ -125,13 +128,16 @@
     {
       "id": "job_system",
       "area": "core",
-      "summary": "Core has an experimental asynchronous job executor with a hardware-capped worker budget, bounded pending queue, per-job QoS, same-system dependencies, cancellation, and queue-wait metrics. WorldSectorStream uses it for asynchronous sector loading.",
-      "limitations": "Cancellation is cooperative for running operations and shutdown waits for them to return. The executor is not owned by EngineRuntime, has no work-stealing or per-core placement, and its metrics do not report execution cost or resource pressure. This revision has not been tested at the owner's direction.",
+      "summary": "Core has an experimental asynchronous job executor with a hardware-capped worker budget, bounded pending queue, per-job QoS, same-system dependencies, cancellation, queue-wait metrics, and bounded drain diagnostics. EngineRuntime can own and gate it; WorldSectorStream can submit through that runtime.",
+      "limitations": "Cancellation is cooperative for running operations; timed drain reports unfinished work and does not release runtime resources. The executor has no work-stealing or per-core placement, and metrics do not report execution cost or resource pressure. Representative throughput and physical-host lifecycle evidence remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/EngineJobSystem.swift",
         "Sources/Core/WorldSectorStream.swift",
-        "Documentation/adr/0088-bounded-engine-job-system.md"
+        "Documentation/adr/0088-bounded-engine-job-system.md",
+        "Documentation/adr/0096-native-host-session-shutdown.md",
+        "Tests/Unit/EngineJobSystemTests.swift",
+        "Tests/Unit/WorldSectorStreamTests.swift"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
