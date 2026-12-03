@@ -27,6 +27,7 @@ public struct EngineConfiguration: Equatable, Sendable {
 
 public enum EngineRuntimeState: String, Equatable, Sendable {
     case created
+    case starting
     case running
     case stopped
 }
@@ -63,12 +64,24 @@ public final class EngineRuntime: @unchecked Sendable {
     public let configuration: EngineConfiguration
 
     private let lock = NSLock()
+    private let lifecycleLock = NSRecursiveLock()
+    private let subsystemRuntime: EngineSubsystemRuntime?
     private var runtimeState = EngineRuntimeState.created
     private var nextResourceIdentifier: UInt64 = 1
     private var resources: [UInt64: AnyObject] = [:]
 
     public init(configuration: EngineConfiguration) {
         self.configuration = configuration
+        subsystemRuntime = nil
+    }
+
+    /// Creates a session that owns a bounded dependency-ordered subsystem graph.
+    ///
+    /// Hooks run synchronously on the executor calling `start` or `shutdown`. A hook may retain
+    /// resources while the runtime is `.starting`, but must not call lifecycle methods recursively.
+    public init(configuration: EngineConfiguration, subsystems: [EngineSubsystem]) throws {
+        self.configuration = configuration
+        subsystemRuntime = subsystems.isEmpty ? nil : try EngineSubsystemRuntime(subsystems)
     }
 
     public var state: EngineRuntimeState {
@@ -80,12 +93,30 @@ public final class EngineRuntime: @unchecked Sendable {
     }
 
     public func start() throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
         try synchronized {
             guard runtimeState == .created else {
                 throw EngineRuntimeError.invalidState(operation: .start, currentState: runtimeState)
             }
-            runtimeState = .running
+            runtimeState = .starting
         }
+
+        do {
+            try subsystemRuntime?.start()
+        } catch {
+            let releasedResources = synchronized { () -> [AnyObject] in
+                runtimeState = .created
+                let values = Array(resources.values)
+                resources.removeAll(keepingCapacity: false)
+                return values
+            }
+            withExtendedLifetime(releasedResources) {}
+            throw error
+        }
+
+        synchronized { runtimeState = .running }
     }
 
     /// Advances a value-owned clock using this session's fixed-step policy.
@@ -117,7 +148,7 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Registers a resource that remains strongly owned until its handle or the runtime releases it.
     public func retainResource<Resource: AnyObject>(_ resource: Resource) throws -> EngineResourceHandle<Resource> {
         let identifier = try synchronized { () throws -> UInt64 in
-            guard runtimeState == .running else {
+            guard runtimeState == .starting || runtimeState == .running else {
                 throw EngineRuntimeError.invalidState(operation: .retainResource, currentState: runtimeState)
             }
             guard resources.count < configuration.maximumOwnedResources else {
@@ -137,9 +168,20 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Releases all registered resources. A runtime cannot be restarted after shutdown.
     @discardableResult
     public func shutdown() -> EngineRuntimeShutdownReport {
-        let releasedResources: [AnyObject] = synchronized {
-            guard runtimeState != .stopped else { return [] }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let shouldShutdown = synchronized { () -> Bool in
+            guard runtimeState != .stopped, runtimeState != .starting else { return false }
             runtimeState = .stopped
+            return true
+        }
+        guard shouldShutdown else {
+            return EngineRuntimeShutdownReport(releasedResourceCount: 0)
+        }
+
+        subsystemRuntime?.shutdown()
+        let releasedResources: [AnyObject] = synchronized {
             let values = Array(resources.values)
             resources.removeAll(keepingCapacity: false)
             return values

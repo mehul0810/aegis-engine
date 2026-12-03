@@ -23,8 +23,12 @@ reverse ordered, idempotent, and terminal.
 
 ## Consequences and limits
 
-The runtime is synchronous and must be used from one executor. Hooks own their internal thread
-rules and must clean up their own partial side effects if their start operation throws before
-returning. The contract is not yet wired into `EngineRuntime` or the native host; asynchronous
-resource draining, GPU completion waits, configuration loading, and byte-level memory accounting
-remain separate work.
+`EngineRuntime` now has a throwing initializer that owns the optional subsystem graph. Its
+`.starting` state lets hooks register bounded resources before the session becomes `.running`; a
+failed graph start rolls back started subsystems, releases startup-registered resources, and
+returns the session to `.created`. Shutdown marks the session stopped, runs subsystem hooks in
+reverse dependency order while registered resources are still alive, then releases those
+resources. The graph remains synchronous: lifecycle calls should use one executor, and hooks must
+not call runtime lifecycle methods recursively. Native-host integration, asynchronous resource
+draining, GPU completion waits, configuration loading, and byte-level memory accounting remain
+separate work.

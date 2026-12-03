@@ -71,8 +71,8 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "Core has an experimental EngineRuntime for fixed-step policy and bounded references plus a bounded synchronous subsystem graph with dependency ordering and partial-start rollback.",
-      "limitations": "Subsystem hooks run on the caller's executor and are not integrated into EngineRuntime or the native host. Byte-level resource accounting, asynchronous startup, GPU drain policy, and long-duration lifecycle acceptance remain open.",
+      "summary": "Core has an experimental EngineRuntime for fixed-step policy and bounded references. Its optional initializer owns a bounded synchronous subsystem graph with dependency ordering, startup rollback, and reverse-order shutdown.",
+      "limitations": "Subsystem hooks run synchronously on the executor calling EngineRuntime start or shutdown; callers must use one lifecycle executor. The graph is not wired into the native host. Byte-level resource accounting, asynchronous startup, GPU drain policy, and long-duration lifecycle acceptance remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RuntimeSession.swift",
@@ -122,14 +122,16 @@
     {
       "id": "job_system",
       "area": "core",
-      "summary": "No bounded asynchronous job system, dependency scheduler, cancellation, or queue instrumentation is implemented.",
-      "limitations": "Swift concurrency usage in isolated code is not a general engine jobs API.",
+      "summary": "Core has an experimental asynchronous job executor with a hardware-capped worker budget, bounded pending queue, per-job QoS, same-system dependencies, cancellation, and queue-wait metrics. WorldSectorStream uses it for asynchronous sector loading.",
+      "limitations": "Cancellation is cooperative for running operations and shutdown waits for them to return. The executor is not owned by EngineRuntime, has no work-stealing or per-core placement, and its metrics do not report execution cost or resource pressure. This revision has not been tested at the owner's direction.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
-        "Package.swift"
+        "Sources/Core/EngineJobSystem.swift",
+        "Sources/Core/WorldSectorStream.swift",
+        "Documentation/adr/0088-bounded-engine-job-system.md"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "engine_lifecycle",
         "resource_accounting_and_residency"

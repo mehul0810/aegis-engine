@@ -13,13 +13,16 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     private struct Job: Sendable {
         let request: Request
-        let task: Task<Void, Never>
+        let handle: EngineJobHandle<Payload>
+        let completion: Task<Void, Never>
         var obsolete = false
     }
 
     private var window: WorldSectorWindow<ID, Payload>
     private let maximumLoads: Int
     private let maximumResidentBytes: Int
+    private let jobSystem: EngineJobSystem
+    private let ownsJobSystem: Bool
     private let load: Load
     private var requested: [Request] = []
     private var jobs: [ID: Job] = [:]
@@ -27,19 +30,36 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private var failures: [ID: (request: Request, error: any Error)] = [:]
 
     public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
-                 maximumConcurrentLoads: Int, load: @escaping Load) {
+                 maximumConcurrentLoads: Int, jobSystem: EngineJobSystem? = nil,
+                 load: @escaping Load) {
         guard maximumConcurrentLoads > 0, maximumConcurrentLoads <= maximumSectors,
+              maximumSectors <= EngineJobSystemConfiguration.maximumPendingQueueLimit,
               let window = WorldSectorWindow<ID, Payload>(maximumSectors: maximumSectors,
                                                          maximumSectorBytes: maximumSectorBytes,
                                                          maximumResidentBytes: maximumResidentBytes) else { return nil }
+        let scheduler: EngineJobSystem
+        if let jobSystem {
+            scheduler = jobSystem
+        } else {
+            guard let configuration = EngineJobSystemConfiguration.recommended(
+                maximumConcurrentJobs: maximumConcurrentLoads, maximumQueuedJobs: maximumSectors
+            ) else { return nil }
+            scheduler = EngineJobSystem(configuration: configuration)
+        }
         self.window = window
         maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
+        self.jobSystem = scheduler
+        ownsJobSystem = jobSystem == nil
         self.load = load
     }
 
     deinit {
-        for job in jobs.values { job.task.cancel() }
+        for job in jobs.values { job.handle.cancel() }
+        if ownsJobSystem {
+            let jobSystem = jobSystem
+            Task { await jobSystem.shutdown() }
+        }
     }
 
     public var usage: Usage {
@@ -71,7 +91,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         }
         for (id, job) in jobs where !job.obsolete && wanted[id] != job.request {
             jobs[id]?.obsolete = true
-            job.task.cancel()
+            job.handle.cancel()
         }
         schedule()
     }
@@ -79,7 +99,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     /// For deterministic checks or shutdown. Call after the final update; this waits
     /// for remaining loader calls to return, including canceled work.
     public func waitForLoads() async {
-        while let task = jobs.values.first?.task {
+        while let task = jobs.values.first?.completion {
             await task.value
         }
     }
@@ -90,18 +110,22 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             guard !window.contains(request.id), jobs[request.id] == nil, failures[request.id] == nil else { continue }
             let remaining = maximumResidentBytes - window.residentBytes - reservedBytes
             guard request.residentBytes <= remaining else { return }
-            let task = Task.detached(priority: .utility) { [weak self, load] in
-                let result: Result<Payload, any Error>
-                do {
+            do {
+                let handle = try jobSystem.submit(qos: .utility) { [load] in
                     try Task.checkCancellation()
-                    result = .success(try await load(request))
-                } catch {
-                    result = .failure(error)
+                    return try await load(request)
                 }
-                await self?.finish(request, result: result)
+                let completion = Task.detached(priority: .utility) { [weak self] in
+                    let result: Result<Payload, any Error>
+                    do { result = .success(try await handle.value()) }
+                    catch { result = .failure(error) }
+                    if let self { await self.finish(request, result: result) }
+                }
+                jobs[request.id] = Job(request: request, handle: handle, completion: completion)
+                reservedBytes += request.residentBytes
+            } catch {
+                failures[request.id] = (request, error)
             }
-            jobs[request.id] = Job(request: request, task: task)
-            reservedBytes += request.residentBytes
         }
     }
 
