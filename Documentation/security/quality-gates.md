@@ -31,7 +31,7 @@ SwiftPM dependencies are pinned in `Package.resolved`. Verify the source and lic
 | --- | --- | --- | --- | --- |
 | `joltphysics` | `https://github.com/untoldengine/JoltPhysics.git` | `31563d34c249147beadee0eb61994dc3b65b57bf` | MIT | [LICENSE at pinned revision](https://github.com/untoldengine/JoltPhysics/blob/31563d34c249147beadee0eb61994dc3b65b57bf/LICENSE) |
 
-All `uses:` actions in `.github/workflows` must use full 40-character commit SHAs and appear in this inventory. The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36cf38b85af677262` (v4), disables persisted checkout credentials, and grants only `contents: read`. Workflow changes are checked by `Scripts/check-security-policy.py`.
+All `uses:` actions in `.github/workflows` must use full 40-character commit SHAs and appear in this inventory. The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36cf38b85af677262` (v4), disables persisted checkout credentials, and grants only `contents: read`. Workflow syntax has synthetic bypass regressions in `Scripts/test-security-policy.py`. `Scripts/check-security-policy.py` requires every action use to match a full SHA and inventory row, enforces read/none token permissions, requires checkout credentials disabled, and checks the module graph.
 
 | Action | Pinned revision | Privilege and credential policy |
 | --- | --- | --- |
