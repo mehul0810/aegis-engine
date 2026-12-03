@@ -1,4 +1,4 @@
-# ADR 0089: Add a bounded CPU scene-visibility reference index
+# ADR 0109: Add a bounded CPU scene-visibility reference index
 
 ## Status
 
@@ -50,21 +50,24 @@ production mesh visibility, depth occlusion, temporal stability, or GPU submissi
 
 ## Validation and revisit
 
-`swift test -j 2` and `swift build -c release -j 2` passed in the isolated feature checkout.
-`swift test -c release -j 2 --filter SceneSnapshotVisibilityIndexTests` reported:
+The original isolated checkout at `4200b10` passed `swift test -j 2` and
+`swift build -c release -j 2`. After replaying the change on current `main` at `2cdcd8c`,
+`swift test -c release -j 2 --filter SceneSnapshotVisibilityIndexTests` passed all four focused
+tests and reported:
 
 | Total items | Visible | Build | Scan p95 | Index p95 | Sphere tests | Estimated retained bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 128 | 235 µs | 5.42 µs | 4.46 µs | 128 | 73,632 |
-| 4,096 | 128 | 452 µs | 30.21 µs | 4.58 µs | 128 | 589,728 |
-| 16,384 | 128 | 1.93 ms | 115.38 µs | 4.67 µs | 128 | 2,359,200 |
+| 512 | 128 | 183 µs | 5.33 µs | 4.42 µs | 128 | 73,632 |
+| 4,096 | 128 | 514 µs | 29.29 µs | 4.54 µs | 128 | 589,728 |
+| 16,384 | 128 | 1.85 ms | 115.25 µs | 4.71 µs | 128 | 2,359,200 |
 
 These are local synthetic CPU timings, not tier targets. The 512-item query difference is within
 timing noise and build amortization is material. At 4,096 and 16,384 items the query savings
-would repay the measured one-time build after roughly 18 identical queries, if the active set
-and view-relative bounds could be reused. At 512 entries the small query-time difference is
-within measurement noise, and build amortization is not persuasive. Revisit after
-fixed-active-set versus world-size
-measurement in a consuming stream, stable LOD transition captures, and repeated p95 CPU/GPU,
-draw-count, and memory measurements on both hardware tiers. Do not enable a GPU path without
-that matched workload evidence.
+would repay the measured one-time build after about 21 identical queries at 4,096 entries and
+17 at 16,384 entries, if the active set and view-relative bounds could be reused. At 512 entries
+the small query-time difference is within measurement noise, and build amortization is not
+persuasive. The refreshed revision's full suite and release build are left to the existing
+GitHub workflow. Revisit after fixed-active-set versus world-size measurement in a consuming
+stream, stable LOD transition captures, and repeated p95 CPU/GPU, draw-count, and memory
+measurements on both hardware tiers. Do not enable a GPU path without that matched workload
+evidence.
