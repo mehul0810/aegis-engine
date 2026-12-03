@@ -135,11 +135,11 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
             // Running work observes cancellation after its gate is released.
         }
 
+        await system.shutdown()
         let metrics = system.metrics
         XCTAssertEqual(metrics.queuedJobCount, 0)
         XCTAssertEqual(metrics.runningJobCount, 0)
         XCTAssertEqual(metrics.cancelledCount, 2)
-        await system.shutdown()
     }
 
     func testShutdownCancelsQueuedAndCooperativeRunningJobs() async throws {

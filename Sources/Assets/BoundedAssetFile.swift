@@ -3,9 +3,13 @@ import Foundation
 
 /// Bounded input from a caller-selected regular file.
 enum BoundedAssetFile {
-    enum Rejection: Error { case invalidFile, tooLarge, unexpectedSize }
+    enum Rejection: Error, Equatable { case invalidFile, invalidLimit, tooLarge, unexpectedSize }
 
     static func read(_ url: URL, maximumBytes: Int, exactBytes: Int? = nil) throws -> Data {
+        guard maximumBytes >= 0, maximumBytes < Int.max,
+              exactBytes.map({ $0 >= 0 && $0 <= maximumBytes }) ?? true else {
+            throw Rejection.invalidLimit
+        }
         guard url.isFileURL, !url.path.utf8.contains(0) else { throw Rejection.invalidFile }
         let descriptor = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
         guard descriptor >= 0 else { throw Rejection.invalidFile }
@@ -17,8 +21,9 @@ enum BoundedAssetFile {
         if let exactBytes, metadata.st_size != exactBytes { throw Rejection.unexpectedSize }
         guard metadata.st_size <= maximumBytes else { throw Rejection.tooLarge }
         var data = Data()
-        while data.count <= maximumBytes {
-            let readSize = min(64 * 1024, maximumBytes + 1 - data.count)
+        let readLimit = maximumBytes + 1
+        while data.count < readLimit {
+            let readSize = min(64 * 1024, readLimit - data.count)
             guard let part = try handle.read(upToCount: readSize), !part.isEmpty else { break }
             data.append(part)
         }

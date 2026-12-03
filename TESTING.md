@@ -11,9 +11,9 @@ On Apple Silicon, use Xcode with Swift 6 and run:
     swift run -c release aegis-demo --window-smoke
     swift run -c release aegis-demo
 
-Unit tests cover core behavior; security tests exercise scene-pack validation. GitHub Actions runs the SwiftPM tests, release build, and timing-tool regressions. The Metal benchmark needs a real device; it is offscreen and does not establish frame pacing or visual correctness. In the native sample, test walking, vehicle entry and exit, goal feedback, replay, and focus loss.
+Unit tests cover core behavior; security tests exercise bounded asset and scene-pack validation. GitHub Actions requires the regular SwiftPM test suite and an AddressSanitizer run of `AegisCoreTests` and `AegisPhysicsTests` on its macOS runner, covering asset input paths and the Swift-to-C++ Jolt bridge. The Metal benchmark needs a real device; it is offscreen and does not establish frame pacing or visual correctness. In the native sample, test walking, vehicle entry and exit, goal feedback, replay, and focus loss.
 
-Rendering allocation arithmetic is covered without a GPU. The integration, fuzz, performance, and stress folders reserve test categories. They do not yet represent automated coverage.
+Rendering allocation arithmetic is covered without a GPU. The repository does not yet have a general fuzzing harness or sanitizer configurations for non-macOS runners; CI reports only the macOS AddressSanitizer coverage above. Sustained performance, native visual review, and interactive checks remain hardware/manual gates and are not established by hosted CI.
 
 The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` or `--fps 120` to test another request. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
