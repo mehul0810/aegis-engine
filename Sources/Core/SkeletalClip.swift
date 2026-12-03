@@ -1,6 +1,6 @@
 import simd
 
-/// Local joint transform tracks. Playback time and blending between clips belong to the caller.
+/// Local joint transform tracks. The caller chooses playback times and crossfade weights.
 public struct SkeletalClip: Sendable {
     public enum Wrap: Sendable {
         case clamp, loop
@@ -91,10 +91,6 @@ public struct SkeletalClip: Sendable {
         let right = keys[upper]
         if time == left.timeSeconds { return left.transform }
         let weight = Float((time - left.timeSeconds) / (right.timeSeconds - left.timeSeconds))
-        let rotation = simd_slerp(simd_quatf(vector: left.transform.rotationXYZW),
-                                  simd_quatf(vector: right.transform.rotationXYZW), weight)
-        let translation = left.transform.translation * (1 - weight) + right.transform.translation * weight
-        let scale = left.transform.scale * (1 - weight) + right.transform.scale * weight
-        return Skeleton.Transform(translation: translation, rotationXYZW: rotation.vector, scale: scale)
+        return left.transform.interpolated(to: right.transform, weight: weight)
     }
 }
