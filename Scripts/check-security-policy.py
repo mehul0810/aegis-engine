@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,303 +81,218 @@ def check_dependency_inventory() -> set[tuple[str, str, str]]:
     return locked
 
 
-def strip_yaml_comment(line: str) -> str:
-    single_quoted = False
-    double_quoted = False
-    escaped = False
-    index = 0
-    while index < len(line):
-        character = line[index]
-        if double_quoted:
-            if escaped:
-                escaped = False
-            elif character == chr(92):
-                escaped = True
-            elif character == chr(34):
-                double_quoted = False
-        elif single_quoted:
-            if character == "'":
-                if index + 1 < len(line) and line[index + 1] == "'":
-                    index += 1
-                else:
-                    single_quoted = False
-        elif character == chr(34):
-            double_quoted = True
-        elif character == "'":
-            single_quoted = True
-        elif character == "#" and (index == 0 or line[index - 1].isspace()):
-            return line[:index].rstrip()
-        index += 1
-    return line.rstrip()
-
-def workflow_yaml_lines(text: str) -> list[str]:
-    """Return workflow syntax lines while ignoring comments and block-scalar bodies."""
-    result = []
-    block_parent_indent = None
-    for raw in text.splitlines():
-        indent = len(raw) - len(raw.lstrip(" "))
-        if block_parent_indent is not None:
-            if not raw.strip() or indent > block_parent_indent:
-                continue
-            block_parent_indent = None
-
-        line = strip_yaml_comment(raw)
-        result.append(line)
-        if re.search(r":\s*[|>][0-9+-]*\s*$", line):
-            sequence_mapping = re.match(r"^ *-\s+[^:]+:", line)
-            block_parent_indent = indent + (2 if sequence_mapping else 0)
-    return result
+_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?: (.*))?")
+_CHECKOUT = re.compile(r"actions/checkout@([0-9a-f]{40})")
+_BLOCK_STYLE = {"|", "|-", ">", ">-"}
 
 
+class WorkflowPolicy:
+    """Recognize the deliberately restricted block layout documented for AEGIS CI.
 
-def yaml_mapping_key(line: str, key: str):
-    escaped = re.escape(key)
-    single_quoted = re.escape("'" + key + "'")
-    double_quoted = re.escape(chr(34) + key + chr(34))
-    return re.fullmatch(rf"([ ]*)(?:{escaped}|{single_quoted}|{double_quoted})[ \t]*:(.*)", line)
+    This is not a YAML parser. Unsupported structures fail rather than disappearing from
+    the check. Shell commands are separate, opaque data; a block body cannot define jobs
+    or steps. Canonical indentation is part of the format, not inferred from the input.
+    """
 
+    def __init__(self, text: str, label: str, inventory: str) -> None:
+        self.lines = text.split("\n")
+        self.label = label
+        self.inventory = inventory
+        self.index = 0
+        self.actions = 0
 
+    def rejection(self, message: str) -> None:
+        fail(f"{self.label}:{self.index + 1}: {message}")
 
-def reject_escaped_mapping_keys(lines: list[str], label: str) -> None:
-    quoted_key = re.compile(r"""(?P<key>"[^"]*"|'[^']*')[ \t]*:""")
-    for line_number, line in enumerate(lines, start=1):
-        if re.search(r"(?<![A-Za-z0-9_])<<[ \t]*:", line):
-            fail(f"{label} uses a YAML merge key at line {line_number}; this syntax is unsupported")
-        for match in quoted_key.finditer(line):
-            if chr(92) in match.group("key")[1:-1]:
-                fail(f"{label} uses an escaped YAML mapping key at line {line_number}; this syntax is unsupported")
+    def peek(self) -> str | None:
+        while self.index < len(self.lines):
+            line = self.lines[self.index]
+            if line.strip(" ") and not line.lstrip(" ").startswith("#"):
+                return line
+            self.index += 1
+        return None
 
+    def entry(self, line: str) -> tuple[str, str]:
+        match = _KEY.fullmatch(line)
+        if match is None:
+            self.rejection("expected a plain block mapping key with canonical spacing")
+        return match.group(1), (match.group(2) or "").rstrip(" ")
 
-def validate_permissions_mapping(
-    lines: list[str], index: int, parent_indent: int, label: str
-) -> tuple[dict[str, str], int]:
-    header = yaml_mapping_key(lines[index], "permissions")
-    if header is None or len(header.group(1)) != parent_indent:
-        fail(f"{label} has an unsupported permissions declaration at line {index + 1}")
-    if header.group(2).strip():
-        fail(f"{label} uses unsupported inline permissions syntax; use an explicit read/none mapping")
+    def consume(self, key: str, seen: set[str]) -> None:
+        if key in seen:
+            self.rejection(f"duplicate {key} key")
+        seen.add(key)
+        self.index += 1
 
-    values = {}
-    child_indent = None
-    cursor = index + 1
-    while cursor < len(lines):
-        candidate = lines[cursor]
-        if not candidate.strip():
-            cursor += 1
-            continue
-        indent = len(candidate) - len(candidate.lstrip(" "))
-        if indent <= parent_indent:
-            break
-        entry = re.fullmatch(r"([ ]+)([a-z0-9-]+)[ \t]*:[ \t]*([a-z-]+)[ \t]*", candidate)
-        if entry is None:
-            fail(f"{label} has unsupported permissions syntax at line {cursor + 1}")
-        if child_indent is None:
-            child_indent = len(entry.group(1))
-        if child_indent != len(entry.group(1)):
-            fail(f"{label} has inconsistent permissions indentation at line {cursor + 1}")
-        scope, value = entry.group(2), entry.group(3)
-        if scope not in KNOWN_PERMISSION_SCOPES:
-            fail(f"{label} uses an unknown GitHub permission scope: {scope}")
-        if value not in ("read", "none"):
-            fail(f"{label} grants {scope}: {value}; only explicit read or none permissions are allowed")
-        if scope in values:
-            fail(f"{label} repeats the {scope} permission")
-        values[scope] = value
-        cursor += 1
-
-    if not values:
-        fail(f"{label} has an empty permissions mapping")
-    return values, cursor
-
-
-def check_workflow_permissions(text: str, label: str) -> None:
-    lines = workflow_yaml_lines(text)
-    reject_escaped_mapping_keys(lines, label)
-    top_level_contents_read = False
-    for index, line in enumerate(lines):
-        key = yaml_mapping_key(line, "permissions")
-        if key is not None and len(key.group(1)) == 0:
-            values, _ = validate_permissions_mapping(lines, index, 0, label)
-            top_level_contents_read = values.get("contents") == "read"
-
-    jobs_header = next(
-        (
-            (index, yaml_mapping_key(line, "jobs"))
-            for index, line in enumerate(lines)
-            if yaml_mapping_key(line, "jobs") is not None
-            and len(yaml_mapping_key(line, "jobs").group(1)) == 0
-        ),
-        None,
-    )
-    if jobs_header is None or jobs_header[1].group(2).strip():
-        fail(f"{label} must use an explicit top-level jobs mapping")
-
-    jobs_index = jobs_header[0]
-    first_job = None
-    for index in range(jobs_index + 1, len(lines)):
-        line = lines[index]
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent == 0:
-            break
-        first_job = (index, indent)
-        break
-    if first_job is None:
-        fail(f"{label} has no job entries")
-    job_indent = first_job[1]
-    current_job = []
-    job_blocks = []
-    for index in range(first_job[0], len(lines)):
-        line = lines[index]
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if indent == 0:
-            if current_job:
-                job_blocks.append(current_job)
-            break
-        if indent < job_indent:
-            if current_job:
-                job_blocks.append(current_job)
-            break
-        if indent == job_indent:
-            if current_job:
-                job_blocks.append(current_job)
-            current_job = [index]
-        elif current_job:
-            current_job.append(index)
-        else:
-            fail(f"{label} has unsupported jobs indentation at line {index + 1}")
-    else:
-        if current_job:
-            job_blocks.append(current_job)
-
-    for block in job_blocks:
-        job_line = lines[block[0]]
-        job_key = re.fullmatch(r"[ ]*(?:[^:#'\"]+|'[^']+'|\"[^\"]+\")[ \t]*:(.*)", job_line)
-        if job_key is None or job_key.group(1).strip():
-            fail(f"{label} has unsupported job entry syntax at line {block[0] + 1}")
-        property_indent = min(
-            (
-                len(lines[index]) - len(lines[index].lstrip(" "))
-                for index in block[1:]
-                if lines[index].strip()
-            ),
-            default=None,
-        )
-        if property_indent is None:
-            continue
-        permissions_lines = [
-            index
-            for index in block[1:]
-            if yaml_mapping_key(lines[index], "permissions") is not None
-            and len(yaml_mapping_key(lines[index], "permissions").group(1)) == property_indent
-        ]
-        if len(permissions_lines) > 1:
-            fail(f"{label} repeats a job-level permissions declaration")
-        for index in permissions_lines:
-            validate_permissions_mapping(lines, index, property_indent, label)
-
-    if not top_level_contents_read:
-        fail(f"{label} must declare top-level contents: read")
-
-
-def check_checkout_credentials(lines: list[str], use_index: int, label: str) -> None:
-    use_line = lines[use_index]
-    use_indent = len(use_line) - len(use_line.lstrip(" "))
-    direct_item = re.match(r"^([ ]*)-[ ]+(.*)$", use_line)
-    if direct_item is not None and yaml_mapping_key(
-        direct_item.group(1) + direct_item.group(2), "uses"
-    ) is not None:
-        step_indent = len(direct_item.group(1))
-        step_start = use_index
-        property_indent = step_indent + 2
-    else:
-        step_start = None
-        step_indent = None
-        property_indent = use_indent
-        for prior in range(use_index - 1, -1, -1):
-            marker = re.match(r"^([ ]*)-[ ]+", lines[prior])
-            if marker is not None and len(marker.group(1)) < use_indent:
-                step_start = prior
-                step_indent = len(marker.group(1))
+    def mapping(self, indent: int, handler: Callable[[str, str], None]) -> set[str]:
+        seen: set[str] = set()
+        while (line := self.peek()) is not None:
+            spaces = len(line) - len(line.lstrip(" "))
+            if spaces < indent:
                 break
-        if step_start is None:
-            fail(f"{label} has an actions/checkout use outside a step")
+            if spaces != indent:
+                self.rejection(f"expected a mapping at indent {indent}")
+            key, value = self.entry(line[indent:])
+            self.consume(key, seen)
+            handler(key, value)
+        if not seen:
+            self.rejection("expected a nonempty mapping")
+        return seen
 
-    step_end = len(lines)
-    for cursor in range(use_index + 1, len(lines)):
-        candidate = lines[cursor]
-        if not candidate.strip():
-            continue
-        candidate_indent = len(candidate) - len(candidate.lstrip(" "))
-        if candidate_indent <= step_indent:
-            step_end = cursor
-            break
+    def block_header(self, key: str, value: str) -> None:
+        if value:
+            self.rejection(f"{key} must use a plain block form")
 
-    with_blocks = 0
-    safe_credentials = False
-    for cursor in range(step_start + 1, step_end):
-        with_key = yaml_mapping_key(lines[cursor], "with")
-        if with_key is None or len(with_key.group(1)) != property_indent or with_key.group(2).strip():
-            continue
-        with_blocks += 1
-        if with_blocks > 1:
-            fail(f"{label} actions/checkout step has duplicate with mappings")
-        option_indent = None
-        credentials = []
-        for option in range(cursor + 1, step_end):
-            candidate = lines[option]
-            if not candidate.strip():
-                continue
-            current_indent = len(candidate) - len(candidate.lstrip(" "))
-            if current_indent <= property_indent:
+    def scalar(self, key: str, value: str) -> None:
+        if (not value or value[0] in " \"'[]{}&*!|>?%@`#-:"
+                or ": " in value or value.endswith(":") or " #" in value or "\t" in value):
+            self.rejection(f"{key} must use a simple, single-line plain scalar")
+
+    def events(self, key: str, value: str) -> None:
+        if key not in {"push", "pull_request"}:
+            self.rejection(f"unsupported workflow event {key}")
+        self.block_header(key, value)
+
+    def permissions(self, indent: int) -> dict[str, str]:
+        values = {}
+
+        def permission(key: str, value: str) -> None:
+            if key not in KNOWN_PERMISSION_SCOPES or value not in {"read", "none"}:
+                self.rejection("permissions must be explicit read/none scopes")
+            values[key] = value
+
+        self.mapping(indent, permission)
+        return values
+
+    def shell(self, value: str) -> None:
+        if value not in _BLOCK_STYLE:
+            self.scalar("run", value)
+            return
+        start = self.index
+        saw_content = False
+        while self.index < len(self.lines):
+            line = self.lines[self.index]
+            if line.strip(" "):
+                indent = len(line) - len(line.lstrip(" "))
+                if indent < 10:
+                    break
+                if not saw_content and indent != 10:
+                    self.rejection("run block content must begin at indent 10")
+                saw_content = True
+            self.index += 1
+        if not saw_content:
+            fail(f"{self.label}:{start}: run block must contain a command")
+
+    def step(self, first: str) -> None:
+        seen: set[str] = set()
+
+        def prop(key: str, value: str) -> None:
+            if key == "run":
+                self.shell(value)
+            elif key == "name":
+                self.scalar(key, value)
+            elif key == "uses":
+                action, comment, tail = value.partition(" #")
+                if comment and not tail.strip():
+                    self.rejection("empty action pin comment")
+                pin = _CHECKOUT.fullmatch(action.rstrip(" "))
+                if pin is None:
+                    self.rejection("only a full-SHA actions/checkout step is supported")
+                if f"| `actions/checkout` | `{pin.group(1)}` |" not in self.inventory:
+                    self.rejection("the checkout SHA must be recorded in the action inventory")
+                self.actions += 1
+            elif key == "with":
+                self.block_header(key, value)
+
+                def option(option_key: str, option_value: str) -> None:
+                    if option_key != "persist-credentials" or option_value != "false":
+                        self.rejection("checkout must set exactly with.persist-credentials: false")
+
+                self.mapping(10, option)
+            else:
+                self.rejection(f"unsupported step property {key}")
+
+        key, value = self.entry(first)
+        self.consume(key, seen)
+        prop(key, value)
+        while (line := self.peek()) is not None:
+            indent = len(line) - len(line.lstrip(" "))
+            if indent <= 6:
                 break
-            if option_indent is None:
-                option_indent = current_indent
-            mapping = yaml_mapping_key(candidate, "persist-credentials")
-            if current_indent == option_indent and mapping is not None:
-                credentials.append(mapping.group(2).strip())
-        if credentials != ["false"]:
-            fail(f"{label} actions/checkout step must set with.persist-credentials: false exactly once")
-        safe_credentials = True
+            if indent != 8:
+                self.rejection("step properties must use indent 8")
+            key, value = self.entry(line[8:])
+            self.consume(key, seen)
+            prop(key, value)
+        if ("run" in seen) == ("uses" in seen) or ("with" in seen) != ("uses" in seen):
+            self.rejection("expected one run step or one checkout step with explicit credentials policy")
 
-    if with_blocks != 1 or not safe_credentials:
-        fail(f"{label} actions/checkout step must set with.persist-credentials: false")
+    def steps(self) -> None:
+        count = 0
+        while (line := self.peek()) is not None:
+            indent = len(line) - len(line.lstrip(" "))
+            if indent < 6:
+                break
+            if not line.startswith("      - "):
+                self.rejection("expected a step at indent 6")
+            self.step(line[8:])
+            count += 1
+        if not count:
+            self.rejection("a job must have at least one step")
+
+    def job(self, key: str, value: str) -> None:
+        self.block_header(key, value)
+
+        def prop(prop_key: str, prop_value: str) -> None:
+            if prop_key == "name":
+                self.scalar(prop_key, prop_value)
+            elif prop_key == "runs-on":
+                if re.fullmatch(r"macos-[0-9]+", prop_value) is None:
+                    self.rejection("runs-on must identify a versioned hosted macOS runner")
+            elif prop_key == "timeout-minutes":
+                if re.fullmatch(r"[1-9][0-9]{0,2}", prop_value) is None:
+                    self.rejection("timeout-minutes must be a positive decimal")
+            elif prop_key == "permissions":
+                self.block_header(prop_key, prop_value)
+                self.permissions(6)
+            elif prop_key == "steps":
+                self.block_header(prop_key, prop_value)
+                self.steps()
+            else:
+                self.rejection(f"unsupported job property {prop_key}")
+
+        if not {"runs-on", "steps"} <= self.mapping(4, prop):
+            self.rejection(f"job {key} must specify runs-on and steps")
+
+    def parse(self) -> int:
+        def top(key: str, value: str) -> None:
+            if key == "name":
+                self.scalar(key, value)
+            elif key == "on":
+                self.block_header(key, value)
+                self.mapping(2, self.events)
+            elif key == "permissions":
+                self.block_header(key, value)
+                if self.permissions(2).get("contents") != "read":
+                    self.rejection("top-level permissions must declare contents: read")
+            elif key == "jobs":
+                self.block_header(key, value)
+                self.mapping(2, self.job)
+            else:
+                self.rejection(f"unsupported workflow property {key}")
+
+        if not {"on", "permissions", "jobs"} <= self.mapping(0, top):
+            self.rejection("workflow must specify on, permissions, and jobs")
+        return self.actions
 
 
-
-
-def check_workflow_actions(text: str, label: str, inventory: str) -> int:
-    tick = chr(96)
-    lines = workflow_yaml_lines(text)
-    reject_escaped_mapping_keys(lines, label)
-    action_count = 0
-    for line_number, line in enumerate(lines, start=1):
-        list_item = re.match(r"^([ ]*)-[ ]+(.*)$", line)
-        if list_item is not None:
-            candidate = list_item.group(1) + list_item.group(2)
-        else:
-            candidate = line
-        key = yaml_mapping_key(candidate, "uses")
-        if key is None:
-            if re.search(r"(?:uses|'uses'|\"uses\")[ \t]*:", line):
-                fail(f"{label} has unsupported uses syntax at line {line_number}")
-            continue
-        reference = key.group(2).strip()
-        if len(reference) >= 2 and reference[0] == reference[-1] and reference[0] in ("'", chr(34)):
-            reference = reference[1:-1]
-        action, separator, revision = reference.rpartition("@")
-        if not separator or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
-            fail(f"{label} has a uses reference that is not pinned to a full commit SHA: {reference}")
-        row = f"| {tick}{action}{tick} | {tick}{revision}{tick} |"
-        if row not in inventory:
-            fail(f"{action}@{revision} is missing from the action inventory")
-        if action == "actions/checkout":
-            check_checkout_credentials(lines, line_number - 1, label)
-        action_count += 1
-    return action_count
+def validate_workflow(text: str, label: str, inventory: str) -> int:
+    # GitHub workflow files use LF and ASCII structural punctuation. Refuse unexpected
+    # control characters globally so the recognizer and provider agree on line boundaries.
+    if any((ord(char) < 32 and char != "\n") or ord(char) in (127, 133, 8232, 8233)
+           for char in text):
+        fail(f"{label}: use LF and spaces, without control characters")
+    return WorkflowPolicy(text, label, inventory).parse()
 
 
 def check_workflow_policy() -> None:
@@ -384,17 +300,14 @@ def check_workflow_policy() -> None:
     if not workflow_paths:
         fail("no GitHub Actions workflows found")
     inventory = INVENTORY.read_text(encoding="utf-8")
-    action_count = 0
-    for path in workflow_paths:
-        text = path.read_text(encoding="utf-8")
-        lines = workflow_yaml_lines(text)
-        if any(yaml_mapping_key(line, "pull_request_target") is not None for line in lines):
-            fail(f"{path.relative_to(ROOT)} uses pull_request_target")
-        check_workflow_permissions(text, str(path.relative_to(ROOT)))
-        action_count += check_workflow_actions(text, str(path.relative_to(ROOT)), inventory)
+    action_count = sum(
+        validate_workflow(path.read_bytes().decode("utf-8"), str(path.relative_to(ROOT)), inventory)
+        for path in workflow_paths
+    )
     if action_count == 0:
-        fail("no GitHub Actions actions were found to inventory")
-    print(f"Workflow policy: {len(workflow_paths)} workflow(s), {action_count} pinned action use(s), read-only permissions")
+        fail("no GitHub Actions checkout steps were found to inventory")
+    print(f"Workflow policy: {len(workflow_paths)} canonical workflow(s), "
+          f"{action_count} pinned checkout step(s), explicit read-only permissions")
 
 
 def check_module_boundaries(locked: set[tuple[str, str, str]]) -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic regressions for the security policy checker."""
+"""Synthetic transitions and scope checks for the repository policy recognizer."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -9,226 +9,118 @@ SPEC = importlib.util.spec_from_file_location("check_security_policy", MODULE_PA
 POLICY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(POLICY)
 
-
-def action_row(action, revision):
-    tick = chr(96)
-    return f"| {tick}{action}{tick} | {tick}{revision}{tick} |"
+REVISION = "a" * 40
+INVENTORY = f"| `actions/checkout` | `{REVISION}` |"
+WORKFLOW = f"""name: Verify
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Compile and test
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check source
+        uses: actions/checkout@{REVISION} # v4
+        with:
+          persist-credentials: false
+      - run: python3 Scripts/test.py
+      - name: Multiline test
+        run: >-
+          python3 Scripts/test.py
+          --format text
+"""
 
 
 def dependency_row(license_name="MIT", evidence="[LICENSE](https://example.test/LICENSE)"):
-    tick = chr(96)
     return (
-        f"| {tick}joltphysics{tick} | {tick}https://example.test/jolt.git{tick} "
-        f"| {tick}{'a' * 40}{tick} | {license_name} | {evidence} |"
+        "| `joltphysics` | `https://example.test/jolt.git` "
+        f"| `{REVISION}` | {license_name} | {evidence} |"
     )
 
 
 class SecurityPolicyTests(unittest.TestCase):
-    revision = "a" * 40
+    def validate(self, workflow=WORKFLOW, inventory=INVENTORY):
+        return POLICY.validate_workflow(workflow, "verify.yml", inventory)
 
-    def test_counts_named_step_and_direct_action_uses(self):
-        workflow = (
-            "name: verify\n"
-            "permissions:\n"
-            "  contents: read\n"
-            "jobs:\n"
-            "  verify:\n"
-            "    steps:\n"
-            "      - name: Checkout\n"
-            f"        uses: actions/checkout@{self.revision}\n"
-            "        with:\n"
-            "          persist-credentials: false\n"
-            f"      - uses: actions/checkout@{self.revision}\n"
-            "        with:\n"
-            "          persist-credentials: false\n"
+    def test_actual_checked_in_workflow_uses_supported_layout(self):
+        root = MODULE_PATH.parents[1]
+        inventory = (root / "Documentation/security/quality-gates.md").read_text(encoding="utf-8")
+        workflow = (root / ".github/workflows/verify.yml").read_bytes().decode("utf-8")
+        self.assertGreaterEqual(self.validate(workflow, inventory), 1)
+
+    def test_named_and_direct_checkout_steps_and_comments(self):
+        self.assertEqual(self.validate(), 1)
+        direct = WORKFLOW.replace("      - name: Check source\n        uses:", "      - uses:")
+        self.assertEqual(self.validate(direct), 1)
+        self.assertEqual(self.validate("# test comment\n" + WORKFLOW), 1)
+
+    def test_run_blocks_preserve_indented_body_as_shell_data(self):
+        literal = WORKFLOW.replace(
+            "        run: >-\n          python3 Scripts/test.py\n          --format text",
+            "        run: |\n          # shell comment\n          printf 'name: not a workflow field\\n'\n"
+            "            # indented block content",
         )
-        inventory = action_row("actions/checkout", self.revision)
-        self.assertEqual(POLICY.check_workflow_actions(workflow, "verify.yml", inventory), 2)
+        self.assertEqual(self.validate(literal), 1)
+        next_step = literal + "      - run: swift --version\n"
+        self.assertEqual(self.validate(next_step), 1)
 
-    def test_rejects_unpinned_named_step_action(self):
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            "    uses: actions/checkout@v4\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", "")
+    def test_explicit_read_only_job_permissions_supported(self):
+        workflow = WORKFLOW.replace("    steps:", "    permissions:\n      actions: read\n    steps:")
+        self.assertEqual(self.validate(workflow), 1)
 
-    def test_checkout_requires_nonpersistent_credentials(self):
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            f"    uses: actions/checkout@{self.revision}\n"
-            "    with:\n"
-            "      persist-credentials: true\n"
-        )
-        inventory = action_row("actions/checkout", self.revision)
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", inventory)
+    def test_pin_must_be_exact_and_documented(self):
+        with self.assertRaisesRegex(SystemExit, "full-SHA"):
+            self.validate(WORKFLOW.replace(REVISION, "v4"))
+        with self.assertRaisesRegex(SystemExit, "action inventory"):
+            self.validate(inventory="")
 
-    def test_checkout_credentials_must_be_unambiguous(self):
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            f"    uses: actions/checkout@{self.revision}\n"
-            "    with:\n"
-            "      persist-credentials: false\n"
-            "      persist-credentials: true\n"
-        )
-        inventory = action_row("actions/checkout", self.revision)
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", inventory)
+    def test_explicit_checkout_credential_setting_required(self):
+        for modified in [
+            WORKFLOW.replace("persist-credentials: false", "persist-credentials: true"),
+            WORKFLOW.replace("        with:\n          persist-credentials: false\n", ""),
+            WORKFLOW.replace("persist-credentials: false", "persist-credentials: false\n"
+                            "          persist-credentials: false"),
+        ]:
+            with self.subTest(workflow=modified), self.assertRaises(SystemExit):
+                self.validate(modified)
 
-    def test_checkout_credentials_must_be_inside_with_block(self):
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            f"    uses: actions/checkout@{self.revision}\n"
-            "    env:\n"
-            "      persist-credentials: false\n"
-        )
-        inventory = action_row("actions/checkout", self.revision)
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", inventory)
+    def test_rejects_layouts_outside_the_supported_contract(self):
+        cases = [
+            WORKFLOW.replace("on:\n  push:\n  pull_request:", "on: [push, pull_request]"),
+            WORKFLOW.replace("permissions:", "'permissions':", 1),
+            WORKFLOW.replace("  contents: read", "   contents: read"),
+            WORKFLOW.replace("    timeout-minutes: 15", "    timeout-minutes: 15\n    timeout-minutes: 15"),
+            WORKFLOW.replace("  push:", "  workflow_dispatch:"),
+            WORKFLOW.replace("    timeout-minutes: 15", "    strategy: {}"),
+            WORKFLOW.replace("  verify:\n", "  verify: &job\n"),
+            WORKFLOW.replace("      - run: python3 Scripts/test.py", "      - run: 'python3 Scripts/test.py'"),
+            WORKFLOW.replace("\n", "\r\n"),
+        ]
+        for workflow in cases:
+            with self.subTest(workflow=workflow), self.assertRaises(SystemExit):
+                self.validate(workflow)
 
-    def test_rejects_quoted_unpinned_uses_keys(self):
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            '    "uses": actions/checkout@v4\n'
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", "")
-
-        reusable = (
-            "jobs:\n"
-            "  verify:\n"
-            '    "uses": owner/repo/.github/workflows/verify.yml@main\n'
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(reusable, "verify.yml", "")
-
-    def test_rejects_escaped_uses_and_permissions_keys(self):
-        escaped_uses_key = '"us' + chr(92) + 'u0065s"'
-        workflow = (
-            "steps:\n"
-            "  - name: Checkout\n"
-            f"    {escaped_uses_key}: actions/checkout@v4\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", "")
-
-        escaped_permissions_key = '"permi' + chr(92) + 'u0073sions"'
-        workflow = (
-            "permissions:\n"
-            "  contents: read\n"
-            "jobs:\n"
-            "  verify:\n"
-            "    runs-on: macos-15\n"
-            f"    {escaped_permissions_key}:\n"
-            "      deployments: write\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_permissions(workflow, "verify.yml")
-
-        flow_mapping = "steps: [{ " + chr(34) + "us" + chr(92) + "u0065s" + chr(34) + ": actions/checkout@v4 }]\n"
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(flow_mapping, "verify.yml", "")
-
-    def test_quoted_hash_cannot_hide_flow_style_action_use(self):
-        workflow = (
-            "steps: [{ name: "
-            + chr(34) + "checkout #1" + chr(34)
-            + ", uses: actions/checkout@v4 }]\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", "")
-
-    def test_reusable_workflow_use_cannot_bypass_sha_check(self):
-        workflow = (
-            "jobs:\n"
-            "  verify:\n"
-            "    uses: owner/repo/.github/workflows/verify.yml@main\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_actions(workflow, "verify.yml", "")
-
-    def test_allows_explicit_read_only_top_level_and_job_permissions(self):
-        workflow = (
-            "permissions:\n"
-            "  contents: read\n"
-            "jobs:\n"
-            "  verify:\n"
-            "    permissions:\n"
-            "      actions: read\n"
-        )
-        POLICY.check_workflow_permissions(workflow, "verify.yml")
-
-    def test_alternate_job_indentation_and_quoted_permissions_are_checked(self):
-        workflow = (
-            '"permissions":\n'
-            '   contents: read\n'
-            "jobs:\n"
-            "    verify:\n"
-            "      runs-on: macos-15\n"
-            '      "permissions":\n'
-            "         actions: read\n"
-        )
-        POLICY.check_workflow_permissions(workflow, "verify.yml")
-
-        unsafe = workflow.replace("actions: read", "deployments: write")
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_permissions(unsafe, "verify.yml")
-
-    def test_rejects_write_scope_outside_original_allowlist(self):
-        workflow = (
-            "permissions:\n"
-            "  contents: read\n"
-            "jobs:\n"
-            "  deploy:\n"
-            "    permissions:\n"
-            "      deployments: write\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_permissions(workflow, "verify.yml")
-
-    def test_rejects_yaml_merge_keys(self):
-        workflow = (
-            "permissions:\n"
-            "  contents: read\n"
-            "jobs:\n"
-            "  template:\n"
-            "    permissions:\n"
-            "      contents: read\n"
-            "  build:\n"
-            "    <<: *template\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_permissions(workflow, "verify.yml")
-
-    def test_rejects_inline_permission_maps(self):
-        workflow = (
-            "permissions: { contents: read, deployments: write }\n"
-            "jobs:\n"
-            "  verify:\n"
-            "    steps: []\n"
-        )
-        with self.assertRaises(SystemExit):
-            POLICY.check_workflow_permissions(workflow, "verify.yml")
+    def test_permissions_must_match_read_only_policy(self):
+        for workflow in [
+            WORKFLOW.replace("contents: read", "contents: write"),
+            WORKFLOW.replace("    steps:", "    permissions:\n      packages: write\n    steps:"),
+        ]:
+            with self.subTest(workflow=workflow), self.assertRaises(SystemExit):
+                self.validate(workflow)
 
     def test_requires_nonempty_license_and_linked_evidence(self):
         location = "https://example.test/jolt.git"
-        with self.assertRaises(SystemExit):
-            POLICY.require_dependency_inventory_entry(
-                dependency_row(license_name="", evidence=""),
-                "joltphysics", location, self.revision, Path("inventory.md"),
-            )
-        with self.assertRaises(SystemExit):
-            POLICY.require_dependency_inventory_entry(
-                dependency_row(evidence=""), "joltphysics", location, self.revision, Path("inventory.md")
-            )
+        for malformed in (dependency_row(license_name="", evidence=""), dependency_row(evidence="")):
+            with self.assertRaises(SystemExit):
+                POLICY.require_dependency_inventory_entry(
+                    malformed, "joltphysics", location, REVISION, Path("inventory.md")
+                )
         POLICY.require_dependency_inventory_entry(
-            dependency_row(), "joltphysics", location, self.revision, Path("inventory.md")
+            dependency_row(), "joltphysics", location, REVISION, Path("inventory.md")
         )
 
 
