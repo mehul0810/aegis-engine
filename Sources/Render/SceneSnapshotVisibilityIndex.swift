@@ -192,8 +192,8 @@ struct SceneSnapshotVisibilityIndex: Sendable {
     }
 }
 
-/// Versioned CPU policy for selecting a coarser level from projected geometric
-/// error. It is intentionally separate from frame execution so callers can
+/// Versioned CPU policy for caller-supplied projected geometric-error estimates.
+/// It is intentionally separate from planner and frame execution so callers can
 /// validate transition behavior before carrying state into a renderer.
 struct SceneSnapshotLODSelectionPolicy: Sendable {
     static let currentVersion: UInt16 = 1

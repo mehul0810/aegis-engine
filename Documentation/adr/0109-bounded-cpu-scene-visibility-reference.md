@@ -22,13 +22,15 @@ open as visible. Invalid identities or an over-budget set make index creation fa
 can keep using the scan. Camera and shadow views query the same data independently; the helper
 does not infer occlusion or combine their result sets.
 
-Add an internal LOD policy version 1 that consumes the existing planner's projected-error
-estimates. `maximumProjectedErrorPixels` remains a hard ceiling, consistent with ADR 0073.
-The coarsest level may be entered only when its estimated error is at most 90% of the ceiling;
-an already selected coarse level is retained only while its error stays at or below the ceiling.
-The 10% entry margin provides transition hysteresis without exceeding the caller's quality
-budget. The helper does not change the current renderer's stateless selection until a future
-integration carries selection state with a stable per-instance or per-group identity.
+Add an internal LOD policy version 1 that accepts caller-supplied projected-error estimates; it
+is not wired into the current planner. `maximumProjectedErrorPixels` remains a hard ceiling,
+consistent with ADR 0073. Without a valid matching prior state, the policy chooses the coarsest
+level at or below that ceiling. With matching state, entering a coarser level requires its
+estimated error to be at or below the ceiling multiplied by `1 - hysteresisFraction` (10% by
+default); an already selected coarse level is retained only while its error stays at or below
+the ceiling. The entry margin provides transition hysteresis without exceeding the caller's
+quality budget. The helper does not change the current renderer's stateless selection until a
+future integration carries selection state with a stable per-instance or per-group identity.
 
 The hierarchy is not wired into frame planning and does not change public defaults. No GPU
 traversal or indirect draw path is added: the available measurements cover only the synthetic
@@ -55,18 +57,17 @@ The original isolated checkout at `4200b10` passed `swift test -j 2` and
 `swift test -c release -j 2 --filter SceneSnapshotVisibilityIndexTests` passed all four focused
 tests and reported:
 
-| Total items | Visible | Build | Scan p95 | Index p95 | Sphere tests | Estimated retained bytes |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 512 | 128 | 183 µs | 5.33 µs | 4.42 µs | 128 | 73,632 |
-| 4,096 | 128 | 514 µs | 29.29 µs | 4.54 µs | 128 | 589,728 |
-| 16,384 | 128 | 1.85 ms | 115.25 µs | 4.71 µs | 128 | 2,359,200 |
+| Total items | Visible | Build | Scan p95 | Index p95 | Node tests | Sphere tests | Estimated retained bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 128 | 575.583 µs | 5.417 µs | 4.500 µs | 35 | 128 | 73,632 |
+| 4,096 | 128 | 477.417 µs | 31.125 µs | 4.667 µs | 41 | 128 | 589,728 |
+| 16,384 | 128 | 2.071 ms | 116.417 µs | 5.125 µs | 45 | 128 | 2,359,200 |
 
-These are local synthetic CPU timings, not tier targets. The 512-item query difference is within
-timing noise and build amortization is material. At 4,096 and 16,384 items the query savings
-would repay the measured one-time build after about 21 identical queries at 4,096 entries and
-17 at 16,384 entries, if the active set and view-relative bounds could be reused. At 512 entries
-the small query-time difference is within measurement noise, and build amortization is not
-persuasive. The refreshed revision's full suite and release build are left to the existing
+These are local synthetic CPU timings, not tier targets. At 512 items the query difference is
+within timing noise, so the measured benefit does not support paying the build cost. At 4,096
+and 16,384 items the query savings would repay the measured one-time build after about 19
+identical queries at either size, if the active set and view-relative bounds could be reused.
+The refreshed revision's full suite and release build are left to the existing
 GitHub workflow. Revisit after fixed-active-set versus world-size measurement in a consuming
 stream, stable LOD transition captures, and repeated p95 CPU/GPU, draw-count, and memory
 measurements on both hardware tiers. Do not enable a GPU path without that matched workload
