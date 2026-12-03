@@ -48,8 +48,11 @@ behavior remain unresolved.
 Synthetic tests fill the world cap, verify constructor and clone admission
 failures, release a world and verify slot reuse, race concurrent admission
 attempts, and repeat create/step/read/destroy cycles while making concurrent
-calls on one world. The targeted `PhysicsWorldTests` run passed 23 tests. Full
-`swift test` and `swift build -c release` also passed. Metal-dependent rendering
-tests were skipped because no Metal device was available. These tests qualify
-the wrapper contract only; they do not exercise scratch-buffer exhaustion,
-hardware performance, game integration or vehicle behavior.
+calls on one world. On commit `624537e`,
+`swift test -j 2 --filter AegisPhysicsTests.PhysicsWorldTests` passed all 23
+physics tests. `swift test -j 2` passed 414 tests across rendering (202, with
+one opt-in foreground AppKit probe skipped), physics (23), and core (189), with
+zero failures. `swift build -c release -j 2` completed successfully in 123.09
+seconds. These tests qualify the wrapper contract only; they do not exercise
+scratch-buffer exhaustion, hardware performance, game integration or vehicle
+behavior.
