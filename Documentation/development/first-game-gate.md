@@ -9,6 +9,8 @@ AEGIS and the original game are separate from Sabarmati Drive. The short-term go
 | Gameplay slice | One original street corner, one interior and one short objective. Show continuous interior-to-street movement, collision and camera behavior, textured/PBR assets, convincing locomotion and vehicle handling, lighting transitions, pedestrians/traffic and the objective's start, success and replay. Validate visible gameplay on the actual app. |
 | Performance proof | With the same route and visibility settings, compare native 4K and 1440p internal-to-4K through MetalFX. Temporal mode requires real depth, motion vectors, jitter and reset handling; do not claim it until those exist. Inspect motion and reflections, record warmed and cold presentation intervals, GPU time, peak unified memory and thermal state. First test against a 1000/60 ms frame budget on an M1 Max with 32 GB unified memory and a display capable of 4K at 60 Hz. Other supported hardware has planned targets within 30–120 FPS, selected only after device and display validation. Define run duration, acceptable hitch policy and transition criteria before declaring any gate passed. |
 
+The [service counter pickup route](reference-route.md) defines the proposed gameplay beats and the first headless doorway checkpoint.
+
 ## Architecture and performance rules
 
 Keep platform, simulation, rendering, authored assets and game rules separate. Prefer one-way dependencies and data passed across explicit boundaries; add a subsystem only when the playable route requires it. Keep the reusable engine and its public-safe lab in one repository until a second consumer or independent versioning justifies a split. Keep private game content and development state separate.
