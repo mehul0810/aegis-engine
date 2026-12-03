@@ -1,4 +1,4 @@
-# ADR 0089: Physical Mac capture bundle
+# ADR 0094: Physical Mac capture bundle
 
 - Status: Proposed
 - Date: 2026-12-03
@@ -11,7 +11,7 @@ Offscreen timings, display capability snapshots, and short presentation interval
 
 Define a versioned, stdlib-validated bundle with three matched runs per hardware profile. Each run records source and binary identity, a hashed fixed-time route trace, the display and hardware report, per-frame CPU/GPU samples, presentation timestamps linked to rendered frame IDs, separate offscreen samples, resource and thermal samples, and paired internal/output PNG evidence.
 
-The initial protocol uses a 60-second warm-up and a 180-second measurement window. M1 Max native 4K/60 and base M1 reconstructed 4K/30 are reported separately. This is evidence collection policy only: the report always leaves performance targets unverified, and it defines no quality floor or hitch pass threshold. Repeated presentations, dropped rendered frames, equal output hashes, and hitches remain explicit observations for baseline review.
+The initial protocol uses a 60-second warm-up and a 180-second measurement window. The UTC route-start timestamps must establish non-overlapping windows in run order. M1 Max native 4K/60 and base M1 reconstructed 4K/30 are reported separately. This is evidence collection policy only: the report always leaves performance targets unverified, and it defines no quality floor or hitch pass threshold. Repeated presentations, dropped rendered frames, equal output hashes, and hitches remain explicit observations for baseline review.
 
 ## Alternatives considered
 

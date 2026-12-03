@@ -25,7 +25,11 @@
     "schemaVersion": { "const": 1 },
     "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
     "runIndex": { "type": "integer", "minimum": 1, "maximum": 3 },
-    "capturedAtUTC": { "type": "string", "format": "date-time" },
+    "capturedAtUTC": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC wall-clock time when the fixed-time route starts (including warm-up). Successive run starts on the same host must be at least 240 seconds apart."
+    },
     "hostProfile": { "enum": ["m1_max_32gb", "base_m1_8gb"] },
     "machine": {
       "type": "object",

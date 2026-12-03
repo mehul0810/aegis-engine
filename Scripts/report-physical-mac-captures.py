@@ -93,9 +93,21 @@ def _read_json(path: Path) -> dict[str, Any]:
                 depth -= 1
         value = json.loads(text, object_pairs_hook=_pairs_without_duplicates,
                            parse_constant=_reject_json_constant)
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, float) and not math.isfinite(item):
+                raise BundleError(f"{path.name} contains a number outside the finite range")
     except BundleError:
         raise
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as error:
+    except (UnicodeError, RecursionError, ValueError) as error:
         raise BundleError(f"{path.name} is not valid UTF-8 JSON: {error}") from error
     if not isinstance(value, dict):
         raise BundleError(f"{path.name} must contain a JSON object")
@@ -125,6 +137,17 @@ def _required_string(value: Any, label: str, maximum: int = 2048) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > maximum:
         raise BundleError(f"{label} must be a non-empty string of at most {maximum} characters")
     return value
+
+
+def _parse_route_start_utc(value: Any) -> datetime:
+    text = _required_string(value, "capturedAtUTC", 64)
+    utc_timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)"
+    if re.fullmatch(utc_timestamp, text) is None:
+        raise BundleError("capturedAtUTC must be an ISO-8601 UTC route-start timestamp")
+    try:
+        return datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError as error:
+        raise BundleError("capturedAtUTC must be an ISO-8601 UTC route-start timestamp") from error
 
 
 def _required_int(value: Any, label: str, minimum: int = 0) -> int:
@@ -416,13 +439,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     run_index = _required_int(manifest.get("runIndex"), "runIndex", 1)
     if run_index != RUN_NAMES.index(expected_name) + 1:
         raise BundleError(f"{expected_name} runIndex must be {RUN_NAMES.index(expected_name) + 1}")
-    captured_at = _required_string(manifest.get("capturedAtUTC"), "capturedAtUTC", 64)
-    try:
-        parsed_time = datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
-    except ValueError as error:
-        raise BundleError("capturedAtUTC must be an ISO-8601 UTC timestamp") from error
-    if parsed_time.utcoffset() is None or parsed_time.utcoffset().total_seconds() != 0:
-        raise BundleError("capturedAtUTC must use UTC")
+    captured_at = manifest.get("capturedAtUTC")
+    _parse_route_start_utc(captured_at)
 
     profile_name = _required_string(manifest.get("hostProfile"), "hostProfile", 64)
     profile = PROFILES.get(profile_name)
@@ -773,6 +791,7 @@ def build_report(bundle: Path) -> dict[str, Any]:
         raise BundleError("bundle path must be a directory")
     runs: list[dict[str, Any]] = []
     run_ids: set[str] = set()
+    previous_start: datetime | None = None
     for name in RUN_NAMES:
         run_root = root / name
         if not run_root.is_dir() or run_root.is_symlink():
@@ -781,6 +800,12 @@ def build_report(bundle: Path) -> dict[str, Any]:
         if run["runId"] in run_ids:
             raise BundleError("runId values must be unique")
         run_ids.add(run["runId"])
+        route_start = _parse_route_start_utc(run["capturedAtUTC"])
+        minimum_separation = WARMUP_SECONDS + MEASURED_SECONDS
+        if previous_start is not None and (route_start - previous_start).total_seconds() < minimum_separation:
+            raise BundleError(f"{name} route starts overlap or are out of order; "
+                              f"capturedAtUTC must be at least {minimum_separation} seconds after the previous run")
+        previous_start = route_start
         runs.append(run)
     first = runs[0]
     for run in runs[1:]:
@@ -794,7 +819,8 @@ def build_report(bundle: Path) -> dict[str, Any]:
         "evidenceStatus": "complete",
         "performanceTargets": {"status": "unverified", "reason": "This report defines evidence completeness; baseline quality floors and failure thresholds are not set."},
         "protocol": {"warmupSeconds": WARMUP_SECONDS, "measuredSeconds": MEASURED_SECONDS,
-                     "requiredRuns": 3, "routeAndBuildMustMatch": True},
+                     "requiredRuns": 3, "routeAndBuildMustMatch": True,
+                     "routeStartsMustNotOverlap": True},
         "target": first["target"],
         "source": first["source"],
         "route": first["route"],

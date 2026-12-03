@@ -4,7 +4,7 @@ Version 1 defines a bounded evidence bundle for separate, repeatable hardware ba
 
 ## Capture protocol
 
-Create one bundle per host profile. Each bundle contains `run-01`, `run-02`, and `run-03`. Use the same clean source revision, release binary, fixed-time input trace, scene settings, and display mode for all three runs. Warm up on that route for 60 seconds, then measure for 180 seconds. Those durations define the capture protocol only; they are not performance pass thresholds.
+Create one bundle per host profile. Each bundle contains `run-01`, `run-02`, and `run-03`. Use the same clean source revision, release binary, fixed-time input trace, scene settings, and display mode for all three runs. Warm up on that route for 60 seconds, then measure for 180 seconds. Set `capturedAtUTC` to the UTC wall-clock time when the fixed-time route begins, including warm-up. The runs must be in start-time order and each must begin at least 240 seconds after the previous run; this validates the declared windows without authenticating the producer or proving when a run occurred. Those durations define the capture protocol only; they are not performance pass thresholds.
 
 The two profiles remain separate:
 

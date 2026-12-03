@@ -115,7 +115,7 @@ def make_bundle(parent: Path, profile_name: str = "m1_max_32gb") -> Path:
             "schemaVersion": 1,
             "runId": f"synthetic-{profile_name}-{index}",
             "runIndex": index,
-            "capturedAtUTC": f"2026-12-03T10:0{index}:00Z",
+            "capturedAtUTC": f"2026-12-03T10:{4 * (index - 1):02d}:00Z",
             "hostProfile": profile_name,
             "machine": {"modelIdentifier": "Synthetic-Mac1,1"},
             "capture": {
@@ -182,6 +182,7 @@ class PhysicalMacReportTests(unittest.TestCase):
             report = reporter.build_report(make_bundle(Path(directory), "m1_max_32gb"))
         self.assertEqual(report["evidenceStatus"], "complete")
         self.assertEqual(report["performanceTargets"]["status"], "unverified")
+        self.assertTrue(report["protocol"]["routeStartsMustNotOverlap"])
         self.assertEqual(report["target"]["targetFPS"], 60)
         self.assertEqual(report["target"]["outputMode"], "native")
         run = report["runs"][0]
@@ -301,6 +302,31 @@ class PhysicalMacReportTests(unittest.TestCase):
             path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(reporter.BundleError, "share identical source evidence"):
                 reporter.build_report(bundle)
+
+    def test_same_time_overlapping_or_out_of_order_runs_are_rejected(self) -> None:
+        for stamp in ("2026-12-03T10:00:00+00:00", "2026-12-03T10:03:59.999999Z",
+                      "2026-12-03T09:59:59Z"):
+            with self.subTest(stamp=stamp), tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+                bundle = make_bundle(Path(directory))
+                run = bundle / "run-02/run.json"
+                manifest = json.loads(run.read_text(encoding="utf-8"))
+                manifest["capturedAtUTC"] = stamp
+                run.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaisesRegex(reporter.BundleError, "overlap or are out of order"):
+                    reporter.build_report(bundle)
+
+    def test_json_settings_with_invalid_unicode_has_a_controlled_rejection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            settings_path = bundle / "run-01/settings.json"
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            settings["qualityOptions"]["label"] = "\ud800"
+            settings_path.write_text(json.dumps(settings, ensure_ascii=True), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Capture bundle rejected: settings.json", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_runs_must_share_hardware_display_and_scene_settings(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
