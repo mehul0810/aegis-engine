@@ -24,6 +24,21 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
+    def test_reference_walk_replays_curb_threshold_and_return(self):
+        def replay():
+            result = subprocess.run([str(DEMO), "--reference-walk-check"], check=True,
+                                    capture_output=True, text=True, timeout=5)
+            return json.loads(result.stdout)
+
+        points = replay()
+        self.assertEqual(points, replay())
+        self.assertEqual([(p["name"], p["tick"]) for p in points],
+                         [("curb", 0), ("threshold", 101), ("counter", 141), ("curb-return", 237)])
+        for point, x in zip(points, [7, 10.08, 12.28, 7]):
+            self.assertFalse(point["driving"])
+            self.assertAlmostEqual(point["xMeters"], x, delta=0.05)
+            self.assertAlmostEqual(point["zMeters"], 7, delta=0.05)
+
     def test_sector_route_crossing_collision_and_reset(self):
         result = subprocess.run([str(DEMO), "--sector-route-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
