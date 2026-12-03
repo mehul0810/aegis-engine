@@ -840,11 +840,13 @@
     {
       "id": "environment_simulation",
       "area": "world",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The lab has fixed lighting and a small analytic environment model for rendering references.",
-      "limitations": "No shared day/night, weather, water, vegetation, wind, and environmental state exists across renderer, gameplay, physics, and audio.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness.",
+      "limitations": "The fixture has no live renderer, gameplay, water or audio consumer. Visual continuity, performance cost and hardware parity remain unverified.",
       "evidence": [
+        "Sources/Core/EnvironmentTransition.swift",
+        "Tests/Unit/EnvironmentTransitionTests.swift",
         "Sources/Render/StreetEnvironment.swift",
         "Documentation/architecture/runtime-plan.md"
       ],
