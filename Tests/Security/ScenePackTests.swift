@@ -17,6 +17,17 @@ final class ScenePackTests: XCTestCase {
         }
     }
 
+    func testRejectsEveryTruncatedPrefixOfAValidBoundedPack() throws {
+        let valid = try pack([:])
+        XCTAssertLessThanOrEqual(valid.count, StreetPack.maximumBytes)
+        XCTAssertNoThrow(try StreetPack.decode(valid))
+
+        for count in 0..<valid.count {
+            XCTAssertThrowsError(try StreetPack.decode(Data(valid.prefix(count))),
+                                 "Accepted truncated synthetic input at byte count \(count)")
+        }
+    }
+
     func testRejectsVersionAndInvalidGeometry() throws {
         let versioned = try pack(["version": 99])
         XCTAssertThrowsError(try StreetPack.decode(versioned)) {
