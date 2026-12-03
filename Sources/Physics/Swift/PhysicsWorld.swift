@@ -7,6 +7,11 @@ public struct PhysicsBody: Hashable, Sendable {
     fileprivate let generation: UInt64
 }
 
+public struct PhysicsCharacter: Hashable, Sendable {
+    fileprivate let world: UUID
+    fileprivate let generation: UInt64
+}
+
 public struct PhysicsTransform: Equatable, Sendable {
     public let position: SIMD3<Float>
     /// Quaternion components in x, y, z, w order.
@@ -27,21 +32,41 @@ public struct PhysicsOverlap: Sendable {
     public let normal: SIMD3<Float>
 }
 
+public enum PhysicsCharacterGroundState: Int32, Sendable {
+    case onGround = 0
+    case onSteepGround = 1
+    case notSupported = 2
+    case inAir = 3
+}
+
+public struct PhysicsCharacterState: Equatable, Sendable {
+    public let transform: PhysicsTransform
+    public let velocity: SIMD3<Float>
+    public let groundNormal: SIMD3<Float>
+    public let groundState: PhysicsCharacterGroundState
+}
+
 public enum PhysicsMotion: Sendable { case stationary, dynamic, kinematic, queryOnly }
 
 public enum PhysicsError: Error, Equatable {
-    case invalidInput, capacityReached, invalidBody, requiresDynamicBody, simulationFailed
+    case invalidInput, capacityReached, invalidBody, invalidCharacter, requiresDynamicBody
+    case charactersCannotBeCloned, simulationFailed
 }
 
 /// A caller-owned local frame. Each public operation is serialized per world.
 public final class PhysicsWorld: @unchecked Sendable {
     private struct Record { let native: UInt64; let motion: PhysicsMotion }
+    private struct CharacterRecord { let native: UInt64 }
+    public static let maximumCharacters = 16
     private let lock = NSLock()
     private let identity = UUID()
     private let native: OpaquePointer
     private let maximumBodies: Int
+    private let gravity: SIMD3<Float>
     private var nextGeneration: UInt64 = 0
+    private var nextCharacterGeneration: UInt64 = 0
     private var records: [UInt64: Record] = [:]
+    private var characterRecords: [UInt64: CharacterRecord] = [:]
     private var failed = false
 
     public init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0]) throws {
@@ -53,18 +78,22 @@ public final class PhysicsWorld: @unchecked Sendable {
         }
         native = world
         maximumBodies = maxBodies
+        self.gravity = gravity
     }
 
     deinit { aegis_physics_destroy(native) }
 
     public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
-                          motion: PhysicsMotion, mass: Float = 1) throws -> PhysicsBody {
+                          motion: PhysicsMotion, mass: Float = 1,
+                          rotation: SIMD4<Float> = [0, 0, 0, 1]) throws -> PhysicsBody {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard Self.valid(position, limit: 100_000), Self.valid(halfExtent, limit: 1_000),
               halfExtent.x >= 0.05, halfExtent.y >= 0.05, halfExtent.z >= 0.05,
-              mass.isFinite, (0.001...100_000).contains(mass) else { throw PhysicsError.invalidInput }
+              Self.valid(rotation), mass.isFinite, (0.001...100_000).contains(mass) else {
+            throw PhysicsError.invalidInput
+        }
         guard records.count < maximumBodies, nextGeneration < .max else { throw PhysicsError.capacityReached }
         let kind: Int32
         switch motion {
@@ -73,16 +102,19 @@ public final class PhysicsWorld: @unchecked Sendable {
         case .kinematic: kind = 2
         case .queryOnly: kind = 3
         }
-        let id = aegis_physics_add_box(native, Self.vector(position), Self.vector(halfExtent), kind, mass)
+        let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
+        let id = aegis_physics_add_box(native, Self.vector(position), Self.vector(halfExtent),
+                                       orientation, kind, mass)
         guard id != 0 else { throw PhysicsError.capacityReached }
         nextGeneration += 1
         records[nextGeneration] = Record(native: id, motion: motion)
         return PhysicsBody(world: identity, generation: nextGeneration)
     }
 
-    private init(native: OpaquePointer, maximumBodies: Int) {
+    private init(native: OpaquePointer, maximumBodies: Int, gravity: SIMD3<Float>) {
         self.native = native
         self.maximumBodies = maximumBodies
+        self.gravity = gravity
     }
 
     /// Creates an independent physics system including Jolt's contact and motion state.
@@ -91,6 +123,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
+        guard characterRecords.isEmpty else { throw PhysicsError.charactersCannotBeCloned }
         let keys = records.keys.sorted()
         let old = keys.map { records[$0]!.native }
         var new = [UInt64](repeating: 0, count: keys.count)
@@ -99,7 +132,7 @@ public final class PhysicsWorld: @unchecked Sendable {
                 aegis_physics_clone(native, oldPtr.baseAddress, newPtr.baseAddress, UInt32(keys.count))
             }
         }) else { throw PhysicsError.simulationFailed }
-        let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies)
+        let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity)
         var mapping: [PhysicsBody: PhysicsBody] = [:]
         for (index, key) in keys.enumerated() {
             clone.nextGeneration += 1
@@ -108,6 +141,79 @@ public final class PhysicsWorld: @unchecked Sendable {
                 PhysicsBody(world: clone.identity, generation: clone.nextGeneration)
         }
         return (clone, mapping)
+    }
+
+    /// Creates a bounded virtual capsule controller in a gravity-aligned world.
+    /// Position is the capsule's feet; each world supports at most 16 controllers.
+    public func createCapsuleCharacter(feet: SIMD3<Float>, radius: Float,
+                                       cylinderHalfHeight: Float, maxSlopeDegrees: Float = 45,
+                                       stepHeight: Float = 0.3) throws -> PhysicsCharacter {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard Self.valid(feet, limit: 100_000), radius.isFinite, (0.15...0.8).contains(radius),
+              cylinderHalfHeight.isFinite, (0.1...1.2).contains(cylinderHalfHeight),
+              maxSlopeDegrees.isFinite, (0...60).contains(maxSlopeDegrees),
+              stepHeight.isFinite, (0...0.8).contains(stepHeight),
+              abs(gravity.x) <= 1.0e-4, abs(gravity.z) <= 1.0e-4, gravity.y <= 1.0e-4 else {
+            throw PhysicsError.invalidInput
+        }
+        guard characterRecords.count < Self.maximumCharacters,
+              nextCharacterGeneration < .max else { throw PhysicsError.capacityReached }
+        let id = aegis_physics_add_capsule_character(native, Self.vector(feet), radius,
+            cylinderHalfHeight, maxSlopeDegrees, stepHeight)
+        guard id != 0 else { throw PhysicsError.capacityReached }
+        nextCharacterGeneration += 1
+        characterRecords[nextCharacterGeneration] = CharacterRecord(native: id)
+        return PhysicsCharacter(world: identity, generation: nextCharacterGeneration)
+    }
+
+    /// Advances the character through one bounded fixed step. Horizontal velocity is relative to
+    /// the supporting ground; its velocity is added while supported. Jump speed is a one-step
+    /// request and has an effect only on walkable ground.
+    public func moveCharacter(_ character: PhysicsCharacter, horizontalVelocity: SIMD3<Float>,
+                              headingRadians: Float, jumpSpeed: Float = 0,
+                              seconds: Float) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.valid(horizontalVelocity, limit: 100), abs(horizontalVelocity.y) <= 1.0e-4,
+              headingRadians.isFinite, abs(headingRadians) <= 100_000,
+              jumpSpeed.isFinite, (0...20).contains(jumpSpeed),
+              seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
+        let record = try find(character)
+        guard aegis_physics_move_character(native, record.native, Self.vector(horizontalVelocity),
+                                            headingRadians, jumpSpeed, seconds) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+    }
+
+    public func characterState(of character: PhysicsCharacter) throws -> PhysicsCharacterState {
+        lock.lock()
+        defer { lock.unlock() }
+        let record = try find(character)
+        var value = AegisPhysicsCharacterState()
+        guard aegis_physics_character_state(native, record.native, &value) != 0,
+              let ground = PhysicsCharacterGroundState(rawValue: value.ground_state) else {
+            throw PhysicsError.simulationFailed
+        }
+        return PhysicsCharacterState(
+            transform: PhysicsTransform(
+                position: [value.transform.position.x, value.transform.position.y, value.transform.position.z],
+                rotation: [value.transform.rotation.x, value.transform.rotation.y,
+                           value.transform.rotation.z, value.transform.rotation.w]),
+            velocity: [value.velocity.x, value.velocity.y, value.velocity.z],
+            groundNormal: [value.ground_normal.x, value.ground_normal.y, value.ground_normal.z],
+            groundState: ground)
+    }
+
+    public func removeCharacter(_ character: PhysicsCharacter) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let record = try find(character)
+        guard aegis_physics_remove_character(native, record.native) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        characterRecords.removeValue(forKey: character.generation)
     }
 
     public func moveKinematic(_ body: PhysicsBody, to position: SIMD3<Float>, seconds: Float) throws {
@@ -208,8 +314,19 @@ public final class PhysicsWorld: @unchecked Sendable {
         guard body.world == identity, let record = records[body.generation] else { throw PhysicsError.invalidBody }
         return record
     }
+    private func find(_ character: PhysicsCharacter) throws -> CharacterRecord {
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard character.world == identity,
+              let record = characterRecords[character.generation] else { throw PhysicsError.invalidCharacter }
+        return record
+    }
     private static func vector(_ value: SIMD3<Float>) -> AegisPhysicsVector {
         AegisPhysicsVector(x: value.x, y: value.y, z: value.z)
+    }
+    private static func valid(_ value: SIMD4<Float>) -> Bool {
+        guard value.x.isFinite, value.y.isFinite, value.z.isFinite, value.w.isFinite else { return false }
+        let lengthSquared = value.x * value.x + value.y * value.y + value.z * value.z + value.w * value.w
+        return (0.998...1.002).contains(lengthSquared)
     }
     private static func valid(_ value: SIMD3<Float>, limit: Float) -> Bool {
         value.x.isFinite && value.y.isFinite && value.z.isFinite &&

@@ -9,10 +9,13 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/StateRecorder.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
 #include "AegisPhysicsBridge.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
@@ -41,6 +44,7 @@ public:
     bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return a == 1 || uint8(b) == 1; }
 };
 struct Record { BodyID native; int motion; float mass; };
+struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; };
 struct AegisPhysicsWorld {
     Layers layers;
     PairFilter pairs;
@@ -50,16 +54,24 @@ struct AegisPhysicsWorld {
     PhysicsSystem system;
     std::mutex mutex;
     std::unordered_map<uint64_t, Record> bodies;
+    std::unordered_map<uint64_t, CharacterRecord> characters;
+    CharacterVsCharacterCollisionSimple characterCollisions;
     uint32_t maximum;
+    uint32_t maximumCharacters;
     AegisPhysicsVector gravity;
     bool failed = false;
 
-    AegisPhysicsWorld(uint32_t limit, AegisPhysicsVector g) : maximum(limit), gravity(g) {
+    AegisPhysicsWorld(uint32_t limit, uint32_t characterLimit, AegisPhysicsVector g)
+        : maximum(limit), maximumCharacters(characterLimit), gravity(g) {
         system.Init(limit, 0, 4096, 2048, layers, filter, pairs);
         system.SetGravity(Vec3(g.x, g.y, g.z));
         bodies.reserve(limit);
+        characters.reserve(characterLimit);
     }
     ~AegisPhysicsWorld() {
+        for (const auto &entry : characters)
+            characterCollisions.Remove(entry.second.native.GetPtr());
+        characters.clear();
         auto &interface = system.GetBodyInterface();
         for (const auto &entry : bodies) {
             interface.RemoveBody(entry.second.native);
@@ -70,6 +82,20 @@ struct AegisPhysicsWorld {
 static bool valid_vector(AegisPhysicsVector v, float limit) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)
         && std::abs(v.x) <= limit && std::abs(v.y) <= limit && std::abs(v.z) <= limit;
+}
+static bool valid_quaternion(AegisPhysicsQuaternion q) {
+    if (!std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) return false;
+    const double lengthSquared = double(q.x) * q.x + double(q.y) * q.y + double(q.z) * q.z + double(q.w) * q.w;
+    return lengthSquared >= 0.998 && lengthSquared <= 1.002;
+}
+static int32_t ground_state(CharacterBase::EGroundState state) {
+    switch (state) {
+        case CharacterBase::EGroundState::OnGround: return AEGIS_PHYSICS_CHARACTER_ON_GROUND;
+        case CharacterBase::EGroundState::OnSteepGround: return AEGIS_PHYSICS_CHARACTER_ON_STEEP_GROUND;
+        case CharacterBase::EGroundState::NotSupported: return AEGIS_PHYSICS_CHARACTER_NOT_SUPPORTED;
+        case CharacterBase::EGroundState::InAir: return AEGIS_PHYSICS_CHARACTER_IN_AIR;
+    }
+    return AEGIS_PHYSICS_CHARACTER_IN_AIR;
 }
 static bool register_jolt() {
     static std::once_flag registration;
@@ -85,15 +111,18 @@ static bool register_jolt() {
     return available;
 }
 static std::atomic<uint64_t> next_body{1};
+static std::atomic<uint64_t> next_character{1};
 AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gravity) {
     if (maximum < 1 || maximum > 256 || !valid_vector(gravity, 1000) || !register_jolt()) return nullptr;
-    return new AegisPhysicsWorld(maximum, gravity);
+    return new AegisPhysicsWorld(maximum, 16, gravity);
 }
 void aegis_physics_destroy(AegisPhysicsWorld *world) { delete world; }
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
-                               AegisPhysicsVector extent, int dynamic, float mass) {
+                               AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
+                               int dynamic, float mass) {
     if (!world || !valid_vector(p, 100000) || !valid_vector(extent, 1000)
         || extent.x < .05f || extent.y < .05f || extent.z < .05f
+        || !valid_quaternion(orientation)
         || (dynamic < 0 || dynamic > 3) || !std::isfinite(mass) || mass < .001f || mass > 100000) return 0;
     std::lock_guard guard(world->mutex);
     if (world->failed || world->bodies.size() >= world->maximum) return 0;
@@ -104,7 +133,8 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
     BoxShapeSettings shape(Vec3(extent.x, extent.y, extent.z));
     auto result = shape.Create();
     if (result.HasError()) return 0;
-    BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), Quat::sIdentity(),
+    const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
+    BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
         dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
     settings.mIsSensor = dynamic == 3;
     if (dynamic == 1) {
@@ -183,6 +213,119 @@ int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t value, Aegis
                             interface.GetRotation(it->second.native), seconds);
     return 1;
 }
+
+uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhysicsVector feet,
+                                             float radius, float cylinder_half_height,
+                                             float max_slope_degrees, float step_height) {
+    if (!world || !valid_vector(feet, 100000) || !std::isfinite(radius) || radius < 0.15f || radius > 0.8f
+        || !std::isfinite(cylinder_half_height) || cylinder_half_height < 0.1f || cylinder_half_height > 1.2f
+        || !std::isfinite(max_slope_degrees) || max_slope_degrees < 0.0f || max_slope_degrees > 60.0f
+        || !std::isfinite(step_height) || step_height < 0.0f || step_height > 0.8f
+        || std::abs(world->gravity.x) > 1.0e-4f || std::abs(world->gravity.z) > 1.0e-4f
+        || world->gravity.y > 1.0e-4f) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed || world->characters.size() >= world->maximumCharacters) return 0;
+    uint64_t token = next_character.load(std::memory_order_relaxed);
+    while (token != UINT64_MAX &&
+           !next_character.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
+    if (token == UINT64_MAX) return 0;
+
+    CapsuleShapeSettings capsule(cylinder_half_height, radius);
+    auto shapeResult = capsule.Create();
+    if (shapeResult.HasError()) return 0;
+    CharacterVirtualSettings settings;
+    settings.mShape = shapeResult.Get();
+    settings.mShapeOffset = Vec3(0, cylinder_half_height + radius, 0);
+    settings.mMaxSlopeAngle = DegreesToRadians(max_slope_degrees);
+    settings.mMaxCollisionIterations = 5;
+    settings.mMaxConstraintIterations = 12;
+    settings.mMaxNumHits = 128;
+    Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
+        RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
+    if (!character) return 0;
+    character->SetCharacterVsCharacterCollision(&world->characterCollisions);
+    world->characterCollisions.Add(character.GetPtr());
+    world->characters.emplace(token, CharacterRecord{character, step_height});
+    return token;
+}
+
+int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
+                                 AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                 float jump_speed, float seconds) {
+    if (!world || !valid_vector(horizontal_velocity, 100.0f)
+        || std::abs(horizontal_velocity.y) > 1.0e-4f || !std::isfinite(heading_radians)
+        || std::abs(heading_radians) > 100000.0f || !std::isfinite(jump_speed)
+        || jump_speed < 0.0f || jump_speed > 20.0f || !std::isfinite(seconds)
+        || seconds <= 0.0f || seconds > 0.05f) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->characters.find(value);
+    if (world->failed || it == world->characters.end()) return 0;
+    CharacterVirtual &character = *it->second.native;
+    const Vec3 currentVelocity = character.GetLinearVelocity();
+    const bool onWalkableGround = character.GetGroundState() == CharacterBase::EGroundState::OnGround;
+    if (onWalkableGround) character.UpdateGroundVelocity();
+    const Vec3 groundVelocity = character.GetGroundVelocity();
+    const bool movingAwayFromGround = (currentVelocity - groundVelocity).GetY() > 0.0f;
+    Vec3 velocity;
+    if (onWalkableGround && !movingAwayFromGround) {
+        velocity = groundVelocity + Vec3(horizontal_velocity.x, 0, horizontal_velocity.z);
+        if (jump_speed > 0.0f) velocity.SetY(velocity.GetY() + jump_speed);
+        velocity += Vec3(world->gravity.x, world->gravity.y, world->gravity.z) * seconds;
+    } else {
+        velocity = currentVelocity;
+        velocity.SetX(horizontal_velocity.x);
+        velocity.SetZ(horizontal_velocity.z);
+        velocity += Vec3(world->gravity.x, world->gravity.y, world->gravity.z) * seconds;
+    }
+    velocity.SetY(std::clamp(velocity.GetY(), -AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS,
+                             AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS));
+    if (!valid_vector({velocity.GetX(), velocity.GetY(), velocity.GetZ()}, 200.0f)) return 0;
+    character.SetLinearVelocity(velocity);
+    character.SetRotation(Quat::sRotation(Vec3::sAxisY(), heading_radians));
+
+    CharacterVirtual::ExtendedUpdateSettings update;
+    update.mStickToFloorStepDown = Vec3(0, -std::max(0.08f, it->second.stepHeight), 0);
+    update.mWalkStairsStepUp = Vec3(0, it->second.stepHeight, 0);
+    update.mWalkStairsStepDownExtra = Vec3(0, -it->second.stepHeight, 0);
+    auto broadPhase = world->system.GetDefaultBroadPhaseLayerFilter(1);
+    auto objectLayer = world->system.GetDefaultLayerFilter(1);
+    BodyFilter bodyFilter;
+    ShapeFilter shapeFilter;
+    character.ExtendedUpdate(seconds, Vec3(world->gravity.x, world->gravity.y, world->gravity.z),
+                             update, broadPhase, objectLayer, bodyFilter, shapeFilter, world->temporary);
+    return 1;
+}
+
+int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t value,
+                                  AegisPhysicsCharacterState *out) {
+    if (!world || !out) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->characters.find(value);
+    if (world->failed || it == world->characters.end()) return 0;
+    const CharacterVirtual &character = *it->second.native;
+    const RVec3 p = character.GetPosition();
+    const Quat q = character.GetRotation();
+    const Vec3 v = character.GetLinearVelocity();
+    const Vec3 n = character.GetGroundNormal();
+    const int32_t ground = ground_state(character.GetGroundState());
+    *out = {{{float(p.GetX()), float(p.GetY()), float(p.GetZ())},
+             {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}},
+            {v.GetX(), v.GetY(), v.GetZ()}, {n.GetX(), n.GetY(), n.GetZ()}, ground};
+    return valid_vector(out->transform.position, 100000.0f)
+        && valid_vector(out->velocity, 200.0f)
+        && valid_vector(out->ground_normal, 1.01f);
+}
+
+int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t value) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->characters.find(value);
+    if (world->failed || it == world->characters.end()) return 0;
+    world->characterCollisions.Remove(it->second.native.GetPtr());
+    world->characters.erase(it);
+    return 1;
+}
+
 class BoundedRecorder final : public StateRecorder {
 public:
     static constexpr size_t maximum = 8 * 1024 * 1024;
@@ -218,10 +361,12 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
         if (world->bodies.find(old_ids[i]) == world->bodies.end() || !seen.emplace(old_ids[i], true).second)
             return nullptr;
     }
+    if (!world->characters.empty()) return nullptr;
     BoundedRecorder recorder;
     world->system.SaveState(recorder);
     if (recorder.IsFailed()) return nullptr;
-    std::unique_ptr<AegisPhysicsWorld> copy(new AegisPhysicsWorld(world->maximum, world->gravity));
+    std::unique_ptr<AegisPhysicsWorld> copy(new AegisPhysicsWorld(world->maximum,
+                                                                  world->maximumCharacters, world->gravity));
     auto &destination = copy->system.GetBodyInterface();
     for (uint32_t i = 0; i < count; ++i) {
         auto &record = world->bodies.at(old_ids[i]);

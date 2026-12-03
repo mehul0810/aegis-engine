@@ -7,6 +7,7 @@ extern "C" {
 typedef struct AegisPhysicsWorld AegisPhysicsWorld;
 typedef struct { float x, y, z; } AegisPhysicsVector;
 typedef struct { float x, y, z, w; } AegisPhysicsQuaternion;
+#define AEGIS_PHYSICS_CHARACTER_MAX_VERTICAL_SPEED_MPS 200.0f
 typedef struct { AegisPhysicsVector position; AegisPhysicsQuaternion rotation; } AegisPhysicsTransform;
 AegisPhysicsWorld *aegis_physics_create(uint32_t max_bodies, AegisPhysicsVector gravity);
 void aegis_physics_destroy(AegisPhysicsWorld *world);
@@ -18,7 +19,29 @@ int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t body, Aegis
 int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector displacement, AegisPhysicsHit *out);
 int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector target, float seconds);
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector position,
-                               AegisPhysicsVector half_extent, int dynamic, float mass);
+                               AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
+                               int dynamic, float mass);
+typedef struct {
+    AegisPhysicsTransform transform;
+    AegisPhysicsVector velocity;
+    AegisPhysicsVector ground_normal;
+    int32_t ground_state;
+} AegisPhysicsCharacterState;
+enum {
+    AEGIS_PHYSICS_CHARACTER_ON_GROUND = 0,
+    AEGIS_PHYSICS_CHARACTER_ON_STEEP_GROUND = 1,
+    AEGIS_PHYSICS_CHARACTER_NOT_SUPPORTED = 2,
+    AEGIS_PHYSICS_CHARACTER_IN_AIR = 3
+};
+uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhysicsVector feet,
+                                             float radius, float half_height, float max_slope_degrees,
+                                             float step_height);
+int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t character,
+                                 AegisPhysicsVector horizontal_velocity, float heading_radians,
+                                 float jump_speed, float seconds);
+int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
+                                  AegisPhysicsCharacterState *out);
+int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t character);
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t body);
 int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse);
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsTransform *out);

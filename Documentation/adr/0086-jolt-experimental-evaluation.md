@@ -2,8 +2,10 @@
 
 ## Status
 
-Experimental. The implementation is a local candidate awaiting resource,
-lifecycle, controller and game-integration verification.
+Experimental. The local ARM64 implementation has a bounded virtual capsule
+controller with targeted regression coverage. Resource exhaustion, lifecycle,
+game animation integration, route behavior and production performance remain
+unverified.
 
 ## Context
 
@@ -26,6 +28,21 @@ linear casts and a bounded snapshot used to clone worlds with remapped handles.
 These APIs are experimental and are not a complete character or vehicle
 controller. The game remains responsible for its existing collisions.
 
+The bridge now also exposes Jolt `CharacterVirtual` through a Swift capsule
+controller. It accepts feet-based positions, bounded capsule dimensions, a
+world-Y gravity field, heading, horizontal velocity relative to the support
+surface and a one-step jump request. Supported motion carries the full ground
+velocity and gravity; jumps apply only on walkable ground. Each world supports
+at most 16 controllers; movement steps are limited to 50 ms, collision
+iterations and hit collection are capped, and ground states have stable
+engine-owned values. Box transforms accept bounded unit-quaternion orientation.
+Characters cannot be cloned; the body-only clone operation rejects worlds that
+contain one. Local tests on Apple Silicon cover standing on a floor, walking,
+turning, stepping, moving-platform velocity, steep-slope climb/jump rejection,
+jumping, landing after a long fall, invalid input, handle ownership, removal,
+capacity and the clone restriction. This is controller behavior evidence only,
+not integration with a rendered rig or a game route.
+
 ## Open issues and acceptance
 
 Jolt's fixed scratch allocator aborts the process on exhaustion. A 256-body
@@ -40,7 +57,7 @@ contract.
 A clone test preserved contacts for the tested topology, but world copying
 duplicates memory and needs performance measurement. Prove body topology,
 capacity, stale handles, copy isolation and failed-restore behavior. Integrate
-one playable character, car and movable object with real collision response,
-then measure the same route and active/sleeping body workloads on physical
-Apple Silicon. Wheel traction, suspension, full character control, large-world
-transitions and production validation are future work.
+the capsule controller with a game-owned rig and animation state, then measure
+the same route and active/sleeping body workloads on physical Apple Silicon.
+Wheel traction, suspension, large-world transitions, allocator exhaustion
+recovery and production validation remain future work.

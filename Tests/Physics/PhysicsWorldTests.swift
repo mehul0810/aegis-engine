@@ -2,6 +2,219 @@ import AegisPhysics
 import XCTest
 
 final class PhysicsWorldTests: XCTestCase {
+    func testCapsuleCharacterWalksJumpsAndReturnsToGround() throws {
+        let world = try PhysicsWorld(maxBodies: 4)
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
+        let character = try world.createCapsuleCharacter(feet: [0, 0.02, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55, stepHeight: 0.3)
+        for _ in 0..<120 {
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let grounded = try world.characterState(of: character)
+        XCTAssertEqual(grounded.groundState, .onGround)
+        XCTAssertEqual(grounded.transform.position.y, 0, accuracy: 0.04)
+        XCTAssertGreaterThan(grounded.groundNormal.y, 0.95)
+
+        for _ in 0..<12 {
+            try world.moveCharacter(character, horizontalVelocity: [1.5, 0, 0], headingRadians: .pi / 2,
+                                    seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let walking = try world.characterState(of: character)
+        XCTAssertGreaterThan(walking.transform.position.x, grounded.transform.position.x + 0.1)
+        XCTAssertEqual(walking.groundState, .onGround)
+        XCTAssertGreaterThan(walking.transform.rotation.y, 0.5)
+
+        try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: .pi / 2,
+                                jumpSpeed: 4, seconds: 1 / 60)
+        try world.step(seconds: 1 / 60)
+        let airborne = try world.characterState(of: character)
+        XCTAssertGreaterThan(airborne.transform.position.y, walking.transform.position.y + 0.03)
+        XCTAssertEqual(airborne.groundState, .inAir)
+
+        for _ in 0..<120 {
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: .pi / 2, seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        XCTAssertEqual(try world.characterState(of: character).groundState, .onGround)
+    }
+
+    func testCapsuleCharacterClimbsWithinConfiguredStepHeight() throws {
+        let world = try PhysicsWorld(maxBodies: 4)
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [8, 0.5, 3], motion: .stationary)
+        _ = try world.createBox(position: [1.1, 0.1, 0], halfExtent: [0.5, 0.1, 1], motion: .stationary)
+        let character = try world.createCapsuleCharacter(feet: [0, 0.02, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55, stepHeight: 0.3)
+        for _ in 0..<90 {
+            try world.moveCharacter(character, horizontalVelocity: [1, 0, 0], headingRadians: .pi / 2,
+                                    seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let state = try world.characterState(of: character)
+        XCTAssertGreaterThan(state.transform.position.x, 1.2)
+        XCTAssertEqual(state.transform.position.y, 0.2, accuracy: 0.05)
+        XCTAssertEqual(state.groundState, .onGround)
+    }
+
+    func testCapsuleCharacterInheritsHorizontalVelocityFromMovingPlatform() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        let platform = try world.createBox(position: [0, -0.25, 0], halfExtent: [3, 0.25, 3],
+                                           motion: .kinematic)
+        let character = try world.createCapsuleCharacter(feet: [0, 0.02, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55)
+        for frame in 0..<90 {
+            let nextX = Float(frame + 1) / 60
+            try world.moveKinematic(platform, to: [nextX, -0.25, 0], seconds: 1 / 60)
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let carried = try world.characterState(of: character)
+        XCTAssertGreaterThan(carried.transform.position.x, 1.0)
+        XCTAssertEqual(carried.groundState, .onGround)
+        XCTAssertEqual(carried.transform.position.y, 0, accuracy: 0.05)
+    }
+
+    func testCapsuleCharacterRefreshesChangingPlatformVelocity() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        let platform = try world.createBox(position: [0, -0.25, 0], halfExtent: [3, 0.25, 3],
+                                           motion: .kinematic)
+        let character = try world.createCapsuleCharacter(feet: [0, 0.02, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55)
+        let seconds: Float = 1 / 60
+        for _ in 0..<30 {
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: seconds)
+            try world.step(seconds: seconds)
+        }
+        XCTAssertEqual(try world.characterState(of: character).groundState, .onGround)
+
+        for frame in 0..<30 {
+            let x = Float(frame + 1) / 60
+            try world.moveKinematic(platform, to: [x, -0.25, 0], seconds: seconds)
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: seconds)
+            try world.step(seconds: seconds)
+        }
+        let moving = try world.characterState(of: character)
+
+        try world.moveKinematic(platform, to: [0.5, -0.25, 0], seconds: seconds)
+        try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: seconds)
+        try world.step(seconds: seconds)
+        let stopped = try world.characterState(of: character)
+        XCTAssertEqual(stopped.transform.position.x, moving.transform.position.x, accuracy: 0.005)
+
+        try world.moveKinematic(platform, to: [0.5 - seconds, -0.25, 0], seconds: seconds)
+        try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: seconds)
+        try world.step(seconds: seconds)
+        let reversed = try world.characterState(of: character)
+        XCTAssertLessThan(reversed.transform.position.x, stopped.transform.position.x - 0.005)
+
+        let startY = try world.characterState(of: character).transform.position.y
+        for frame in 0..<30 {
+            let y = -0.25 + Float(frame + 1) / 60
+            try world.moveKinematic(platform, to: [0.5 - seconds, y, 0], seconds: seconds)
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: seconds)
+            try world.step(seconds: seconds)
+        }
+        let lifted = try world.characterState(of: character)
+        XCTAssertGreaterThan(lifted.transform.position.y, startY + 0.3)
+        XCTAssertEqual(lifted.groundState, .onGround)
+    }
+
+    func testCapsuleCharacterDoesNotJumpFromSteepGround() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        let angle = Float(55.0 * .pi / 180.0)
+        _ = try world.createBox(position: [0, 0, 0], halfExtent: [5, 0.2, 5], motion: .stationary,
+                                rotation: [0, 0, sin(angle / 2), cos(angle / 2)])
+        let character = try world.createCapsuleCharacter(feet: [0, 0.2, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55, maxSlopeDegrees: 45)
+        for _ in 0..<4 {
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let beforeJump = try world.characterState(of: character)
+        XCTAssertEqual(beforeJump.groundState, .onSteepGround)
+        try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0,
+                                jumpSpeed: 4, seconds: 1 / 60)
+        try world.step(seconds: 1 / 60)
+        let afterJumpRequest = try world.characterState(of: character)
+        XCTAssertLessThan(afterJumpRequest.velocity.y, 1)
+
+        for _ in 0..<30 {
+            try world.moveCharacter(character, horizontalVelocity: [2, 0, 0], headingRadians: .pi / 2,
+                                    seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+        let afterUphillAttempt = try world.characterState(of: character)
+        XCTAssertLessThanOrEqual(afterUphillAttempt.transform.position.x,
+                                  beforeJump.transform.position.x + 0.1)
+        XCTAssertNotEqual(afterUphillAttempt.groundState, .onGround)
+    }
+
+    func testCapsuleCharacterLandsAfterLongFall() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
+        let character = try world.createCapsuleCharacter(feet: [0, 5_000, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55)
+        var state = try world.characterState(of: character)
+        for _ in 0..<1_000 where state.groundState != .onGround {
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0, seconds: 0.05)
+            try world.step(seconds: 0.05)
+            state = try world.characterState(of: character)
+        }
+        XCTAssertEqual(state.groundState, .onGround)
+        XCTAssertEqual(state.transform.position.y, 0, accuracy: 0.05)
+    }
+
+    func testCharacterBoundsOwnershipRemovalAndCloneContract() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        XCTAssertThrowsError(try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5],
+                                                 motion: .stationary, rotation: [0, 0, 0, 0])) { error in
+            XCTAssertEqual(error as? PhysicsError, .invalidInput)
+        }
+        let character = try world.createCapsuleCharacter(feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55)
+        let otherWorld = try PhysicsWorld(maxBodies: 2)
+        XCTAssertThrowsError(try otherWorld.characterState(of: character)) { error in
+            XCTAssertEqual(error as? PhysicsError, .invalidCharacter)
+        }
+        XCTAssertThrowsError(try world.clone()) { error in
+            XCTAssertEqual(error as? PhysicsError, .charactersCannotBeCloned)
+        }
+        XCTAssertThrowsError(try world.moveCharacter(character, horizontalVelocity: [0, 1, 0],
+                                                      headingRadians: 0, seconds: 1 / 60))
+        XCTAssertThrowsError(try world.createCapsuleCharacter(feet: .zero, radius: .nan,
+                                                              cylinderHalfHeight: 0.55))
+        for _ in 1..<PhysicsWorld.maximumCharacters {
+            _ = try world.createCapsuleCharacter(feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55)
+        }
+        XCTAssertThrowsError(try world.createCapsuleCharacter(feet: .zero, radius: 0.35,
+                                                              cylinderHalfHeight: 0.55)) { error in
+            XCTAssertEqual(error as? PhysicsError, .capacityReached)
+        }
+        try world.removeCharacter(character)
+        XCTAssertThrowsError(try world.characterState(of: character)) { error in
+            XCTAssertEqual(error as? PhysicsError, .invalidCharacter)
+        }
+    }
+
+    func testCharacterRejectsUnsupportedGravityAndStepHeight() throws {
+        let sidewaysGravity = try PhysicsWorld(maxBodies: 1, gravity: [1, -9.81, 0])
+        XCTAssertThrowsError(try sidewaysGravity.createCapsuleCharacter(
+            feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55))
+        let upwardGravity = try PhysicsWorld(maxBodies: 1, gravity: [0, 9.81, 0])
+        XCTAssertThrowsError(try upwardGravity.createCapsuleCharacter(
+            feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55))
+        let world = try PhysicsWorld(maxBodies: 1)
+        XCTAssertThrowsError(try world.createCapsuleCharacter(
+            feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55, stepHeight: 0.81))
+        let foreignWorld = try PhysicsWorld(maxBodies: 1)
+        let foreignCharacter = try foreignWorld.createCapsuleCharacter(
+            feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55)
+        XCTAssertThrowsError(try world.moveCharacter(foreignCharacter, horizontalVelocity: .zero,
+                                                      headingRadians: 0, seconds: 1 / 60)) { error in
+            XCTAssertEqual(error as? PhysicsError, .invalidCharacter)
+        }
+    }
+
     func testBoxFallsRestsAndMovesWithImpulse() throws {
         let world = try PhysicsWorld(maxBodies: 4)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [5, 0.5, 5], motion: .stationary)

@@ -529,8 +529,8 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "Experimental planar character and vehicle steps coexist with a bounded Jolt box-world API for dynamic bodies, kinematic motion, casts, overlap queries, and cloning.",
-      "limitations": "The Jolt bridge is not production validated. Its fixed 16 MiB scratch allocator aborts on exhaustion, world teardown must be synchronized, and process-global factory coexistence is unresolved. Vehicle traction, character control, recovery after dense-contact step errors, and game-route performance remain open.",
+      "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries.",
+      "limitations": "The Jolt bridge is not production validated. Its fixed 16 MiB scratch allocator aborts on exhaustion, world teardown must be synchronized, and process-global factory coexistence is unresolved. Virtual controllers are limited to 16 per world, world-Y gravity, and non-clonable characters. Vehicle traction, dense-contact recovery, game animation integration, and route performance remain open.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
         "Documentation/architecture/runtime-plan.md",
