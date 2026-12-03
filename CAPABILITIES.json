@@ -687,7 +687,7 @@
         "Benchmarks/GPU/DirectionalProbeSampling.swift",
         "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
         "Scripts/test-ibl-hdr-importance.py",
-        "Documentation/adr/0089-held-out-hdr-specular-gate.md",
+        "Documentation/adr/0091-held-out-hdr-specular-gate.md",
         "Scripts/test-ibl-hdr-heldout.py",
         "Scripts/render-ibl-hdr-heldout-reference.py",
         "Documentation/development/heldout-hdr-specular-reference.svg",
@@ -1019,7 +1019,7 @@
         "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
         "Scripts/test-ibl-hdr-importance.py",
         "Documentation/adr/0072-arbitrary-hdr-specular-mis-reference.md",
-        "Documentation/adr/0089-held-out-hdr-specular-gate.md",
+        "Documentation/adr/0091-held-out-hdr-specular-gate.md",
         "Scripts/test-ibl-hdr-heldout.py",
         "Documentation/development/heldout-hdr-specular-reference.svg"
       ]

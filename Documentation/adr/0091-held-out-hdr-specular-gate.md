@@ -1,4 +1,4 @@
-# ADR 0089: held-out arbitrary-HDR specular gate
+# ADR 0091: held-out arbitrary-HDR specular gate
 
 **Status:** frozen numerical gate for issue #7; benchmark-only. No runtime lighting path is adopted.
 
