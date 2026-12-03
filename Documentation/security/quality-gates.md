@@ -1,0 +1,49 @@
+# Input and CI security inventory
+
+This file records the current bounded data formats and the repository checks that enforce them. Limits are local input and resource budgets; they do not set an engine-wide world-coordinate or map-area maximum. Format behavior is fail-closed: malformed, unsupported, over-budget, or invalid values return typed errors. These checks use deterministic synthetic fixtures and do not reproduce vulnerabilities.
+
+## Input boundaries
+
+| Boundary | Supported limit | Rejection and evidence |
+| --- | --- | --- |
+| Data-only scene document | 4 MiB encoded JSON; nesting depth 8; 100,000 structural items; 16 views; 4,096 instances; 16 MiB logical payload | Reject malformed JSON, unsupported versions, invalid values, or any exceeded budget. It carries no paths, scripts, or URLs. [SceneDocument.swift](../../Sources/Core/SceneDocument.swift) |
+| StreetPack lab fixture | 32 KiB; 64 buildings; 8 interiors; 256 m footprint; coordinates within ±1,024 m | Rejects malformed or invalid geometry. These are lab-format limits, not general world limits. [StreetPack.swift](../../Sources/Assets/StreetPack.swift), [ScenePackTests.swift](../../Tests/Security/ScenePackTests.swift) |
+| Static mesh pack | JSON up to 768 KiB; binary up to 16 MiB; at most 4,096 vertices, 12,288 indices, 16 materials, and 64 submeshes; texture dimensions at most 1,024 × 1,024 (legacy JSON textures at most 256 × 256) | Rejects unsupported versions, invalid references, invalid partitions, malformed or over-budget data. [StaticMeshPack.swift](../../Sources/Assets/StaticMeshPack.swift), [StaticMeshBinaryPack.swift](../../Sources/Assets/StaticMeshBinaryPack.swift), [SceneMesh.swift](../../Sources/Core/SceneMesh.swift) |
+| Skinned mesh pack | 2 MiB; 256 joints; 4,096 keyframes; 100,000 JSON tokens in the lab preset | Caller-supplied limits are checked when constructed; malformed skeleton, binding, or clip data is rejected. [SkinnedMeshPack.swift](../../Sources/Assets/SkinnedMeshPack.swift) |
+| Static glTF/GLB compiler | 24 MiB input; 16 MiB buffer; 4 MiB decoded base-color bytes; 8 MiB decoded material-image bytes | Supports a static, embedded subset and rejects unsupported or invalid input. It does not decompress buffers. [GLTFStaticMeshCompiler.swift](../../Sources/Assets/GLTFStaticMeshCompiler.swift) |
+| Scene mesh asset catalog | Default 128 unique meshes, 64 MiB aggregate source bytes, 128 MiB aggregate logical bytes; hard limits 1,024 meshes and 1 GiB for each aggregate budget | Checks source budget before reading the next pack and checks logical bytes before admitting decoded content. Logical bytes do not include allocator overhead or GPU residency. [SceneMeshAssetCatalog.swift](../../Sources/Assets/SceneMeshAssetCatalog.swift) |
+| Raw RGBA8 raster | Each dimension is 1–1,024; file size must equal width × height × 4 bytes | Reads a regular file without following symlinks and rejects any wrong length. [RawRGBA8Raster.swift](../../Sources/Assets/RawRGBA8Raster.swift), [BoundedAssetFile.swift](../../Sources/Assets/BoundedAssetFile.swift) |
+| Radiance RGBE environment | 2 MiB input file | Rejects malformed or unsupported headers, dimensions, scanlines, and over-budget files. [RadianceEnvironmentImage.swift](../../Sources/Assets/RadianceEnvironmentImage.swift) |
+| Metal shaders | The compile gate enumerates every checked-in `Shaders/**/*.metal` source and compiles it with the Xcode Metal toolchain | The gate checks engine shader source compilation; it does not accept arbitrary user shader packages. [compile-metal-shaders.py](../../Scripts/compile-metal-shaders.py) |
+| Configuration | There is no general user-supplied engine configuration file format in this revision. Public budget/configuration values use validated typed initializers; the scene document above is the supported versioned JSON scene input. | Invalid numeric or count values are rejected by constructors. This is not a blanket bound for game-owned configuration. See tests under [Tests/Security](../../Tests/Security/). |
+
+The parsers and budget constructors are covered by `swift test`. The added prefix corpus checks every proper truncation of a small synthetic StreetPack. Exact memory behavior outside declared budgets is not inferred from logical byte counters.
+
+## Contributor security policy
+
+Use public-safe synthetic fixtures or original content in security regressions. Do not commit credentials, private game content, or third-party assets without verified rights. Pin SwiftPM dependencies to reviewed exact revisions and record license evidence for each lockfile entry. Pin GitHub Actions by full commit SHA, keep workflow permissions read-only, and disable persisted checkout credentials. Report suspected vulnerabilities through the private route in [SECURITY.md](../../SECURITY.md); do not publish exploit details or test systems without authorization.
+
+## Dependencies, licenses, and actions
+
+SwiftPM dependencies are pinned in `Package.resolved`. Verify the source and license for each exact pin when changing this inventory. The current dependency's upstream `Package.swift` builds its Jolt source as a C++17 target; the pinned upstream license is MIT.
+
+| SwiftPM identity | Location | Revision | License | License evidence |
+| --- | --- | --- | --- | --- |
+| `joltphysics` | `https://github.com/untoldengine/JoltPhysics.git` | `31563d34c249147beadee0eb61994dc3b65b57bf` | MIT | [LICENSE at pinned revision](https://github.com/untoldengine/JoltPhysics/blob/31563d34c249147beadee0eb61994dc3b65b57bf/LICENSE) |
+
+All `uses:` actions in `.github/workflows` must use full 40-character commit SHAs and appear in this inventory. The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36cf38b85af677262` (v4), disables persisted checkout credentials, and grants only `contents: read`. Workflow changes are checked by `Scripts/check-security-policy.py`.
+
+| Action | Pinned revision | Privilege and credential policy |
+| --- | --- | --- |
+| `actions/checkout` | `11d5960a326750d5838078e36cf38b85af677262` | Workflow `contents: read`; `persist-credentials: false` |
+
+## Required and hardware qualification checks
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| Swift tests, malformed-input and budget regressions | Required in CI | `swift test`; includes bounded JSON/binary fixtures and physics input checks. |
+| AddressSanitizer across the full test suite | Required in CI on `macos-15` | Separate `swift test --sanitize=address --jobs 2` job, including the C++ physics bridge. If the runner/toolchain cannot provide AddressSanitizer, that job fails with the toolchain diagnostic; it is not skipped or counted as sanitizer coverage. |
+| Release build, Metal source compilation, offscreen reference checks, and clean-room consumer | Required in CI | Listed in `.github/workflows/verify.yml`. Offscreen results are not physical-device or interactive-window proof. |
+| Native interactive sample and physical Apple Silicon performance qualification | Hardware/manual qualification | Needed for visible behavior and hardware performance claims; hosted CI success alone does not satisfy it. |
+
+AddressSanitizer adds CI time and is intended to catch memory errors exercised by the deterministic test suite. This change does not add a fuzzer or claim exhaustive input coverage.

@@ -28,6 +28,8 @@ jobs:
               raise SystemExit("CHANGELOG.md must contain a heading for VERSION")
           PYTHON
       - run: python3 Scripts/test-capabilities.py
+      - name: Verify dependency, action, and module-boundary policy
+        run: python3 Scripts/check-security-policy.py
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: python3 Scripts/test-analyze-frame-intervals.py
       - run: swift test
@@ -54,3 +56,15 @@ jobs:
       - name: Check image probe reference and sampling inputs
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --ibl-image-sampling-report > /dev/null
+
+  address-sanitizer:
+    name: Address Sanitizer (Swift and C++ interop)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - name: Run the full test suite with Address Sanitizer
+        run: swift test --sanitize=address --jobs 2
