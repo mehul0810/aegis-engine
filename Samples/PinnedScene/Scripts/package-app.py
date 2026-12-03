@@ -17,9 +17,11 @@ RESOURCE_BUNDLES = (
 )
 
 
-def package_app(output):
+def package_app(output, jobs=None):
     package = Path(__file__).resolve().parents[1]
     build = ("swift", "build", "-c", "release", "-debug-info-format", "none", "--force-resolved-versions")
+    if jobs is not None:
+        build += ("--jobs", str(jobs))
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Output already exists: {output}")
     if not output.parent.is_dir():
@@ -66,11 +68,14 @@ def package_app(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_directory", type=Path, help="new directory for PinnedScene.app")
+    parser.add_argument("--jobs", type=int, help="maximum parallel Swift build jobs")
     args = parser.parse_args()
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
     if sys.platform != "darwin":
         parser.exit(1, "Packaging requires macOS.\n")
     try:
-        app = package_app(args.output_directory.absolute())
+        app = package_app(args.output_directory.absolute(), args.jobs)
     except (OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Packaging failed: {exc}\n")
     print(app)

@@ -36,6 +36,15 @@ struct StreamedSectorReport: Encodable {
     let budgetBytes: Int
     let peakLogicalMeshBytes: Int
     let goalPackChangedPixels: Int?
+    let firstCellChangedPixels: Int?
+    let firstCellSHA: String?
+    let firstCellControlSHA: String?
+    let goalCellSHA: String?
+    let goalCellControlSHA: String?
+    let firstCellUnrelatedSHA: String?
+    let goalCellUnrelatedSHA: String?
+    let firstCellIsolatedSHA: String?
+    let goalCellIsolatedSHA: String?
     let updateCPU: [String: Timing]
     let loadSettlementWall: Timing?
     let phases: [Phase]
@@ -69,9 +78,18 @@ struct StreamedSectorMeasurements {
     }
 
     func report(device: String, width: Int, height: Int, cycles: Int, budgetBytes: Int,
-                goalPackChangedPixels: Int?) -> StreamedSectorReport {
+                goalPackChangedPixels: Int?, firstCellChangedPixels: Int? = nil,
+                firstCellSHA: String? = nil, firstCellControlSHA: String? = nil,
+                goalCellSHA: String? = nil, goalCellControlSHA: String? = nil,
+                firstCellUnrelatedSHA: String? = nil, goalCellUnrelatedSHA: String? = nil,
+                firstCellIsolatedSHA: String? = nil, goalCellIsolatedSHA: String? = nil) -> StreamedSectorReport {
         .init(device: device, width: width, height: height, cycles: cycles, budgetBytes: budgetBytes,
               peakLogicalMeshBytes: peakLogicalMeshBytes, goalPackChangedPixels: goalPackChangedPixels,
+              firstCellChangedPixels: firstCellChangedPixels,
+              firstCellSHA: firstCellSHA, firstCellControlSHA: firstCellControlSHA,
+              goalCellSHA: goalCellSHA, goalCellControlSHA: goalCellControlSHA,
+              firstCellUnrelatedSHA: firstCellUnrelatedSHA, goalCellUnrelatedSHA: goalCellUnrelatedSHA,
+              firstCellIsolatedSHA: firstCellIsolatedSHA, goalCellIsolatedSHA: goalCellIsolatedSHA,
               updateCPU: updates.compactMapValues(StreamedSectorReport.Timing.init),
               loadSettlementWall: .init(loadSettlements), phases: phases, resetRestoresPixels: true)
     }

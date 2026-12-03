@@ -230,6 +230,17 @@ struct SceneSnapshotCameraFrustum {
             let tolerance = magnitude * Double(Float.ulpOfOne) * 8
             return signedDistance + supportRadius >= -tolerance
         }
+
+        func intersectsAABB(center: SIMD3<Double>, halfExtent: SIMD3<Double>) -> Bool {
+            let signedDistance = simd_dot(normal, center) + distance
+            let supportRadius = simd_dot(simd_abs(normal), halfExtent)
+            guard signedDistance.isFinite, supportRadius.isFinite,
+                  halfExtent.x.isFinite, halfExtent.y.isFinite, halfExtent.z.isFinite,
+                  halfExtent.x >= 0, halfExtent.y >= 0, halfExtent.z >= 0 else { return true }
+            let magnitude = max(1, max(abs(signedDistance), max(abs(distance), supportRadius)))
+            let tolerance = magnitude * Double(Float.ulpOfOne) * 8
+            return signedDistance + supportRadius >= -tolerance
+        }
     }
 
     private let left: Plane
@@ -267,6 +278,20 @@ struct SceneSnapshotCameraFrustum {
             && top.intersectsSphere(center: center, radius: radiusMeters)
             && near.intersectsSphere(center: center, radius: radiusMeters)
             && far.intersectsSphere(center: center, radius: radiusMeters)
+    }
+
+    /// Conservative hierarchy-node test for an axis-aligned box in the same
+    /// view-relative coordinates as the reference sphere scan.
+    func intersectsAABB(center: SIMD3<Double>, halfExtent: SIMD3<Double>) -> Bool {
+        guard center.x.isFinite, center.y.isFinite, center.z.isFinite,
+              halfExtent.x.isFinite, halfExtent.y.isFinite, halfExtent.z.isFinite,
+              halfExtent.x >= 0, halfExtent.y >= 0, halfExtent.z >= 0 else { return true }
+        return left.intersectsAABB(center: center, halfExtent: halfExtent)
+            && right.intersectsAABB(center: center, halfExtent: halfExtent)
+            && bottom.intersectsAABB(center: center, halfExtent: halfExtent)
+            && top.intersectsAABB(center: center, halfExtent: halfExtent)
+            && near.intersectsAABB(center: center, halfExtent: halfExtent)
+            && far.intersectsAABB(center: center, halfExtent: halfExtent)
     }
 }
 

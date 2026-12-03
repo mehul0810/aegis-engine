@@ -2,6 +2,7 @@ import AegisAssets
 import AegisCore
 import AegisMetal
 import AegisPlatform
+import CryptoKit
 import Dispatch
 import Foundation
 import Metal
@@ -31,6 +32,7 @@ final class SectorRoute {
     private var resetPending = false
     private let sectorBytes: Int
     private let mappedGoalSector: Bool
+    private let twoCellStorefront: Bool
     private var installedMeshes: Set<SceneMeshResourceTable.Handle>?
     private var installedRevision = 0
     private var lastInstalledRevision = 0
@@ -42,10 +44,11 @@ final class SectorRoute {
         let complete: Bool
     }
 
-    init(bootMesh: SceneMesh? = nil, mappedGoalSector: Bool = false,
+    init(bootMesh: SceneMesh? = nil, mappedGoalSector: Bool = false, twoCellStorefront: Bool = false,
          asyncLoad: AsyncSectorRouteLoads.Stream.Load? = nil) throws {
         let floor = try bootMesh ?? Self.sharedFloor()
         self.mappedGoalSector = mappedGoalSector
+        self.twoCellStorefront = twoCellStorefront
         sectorBytes = mappedGoalSector ? Self.mappedSectorReservationBytes
             : (bootMesh == nil ? Self.handleBytes : Self.tileReservationBytes)
         if bootMesh != nil { installedMeshes = [Self.tile] }
@@ -100,7 +103,8 @@ final class SectorRoute {
         Bundle.module.url(forResource: "sector-\(sector)", withExtension: "mesh.json", subdirectory: "SectorFixtures")
     }
 
-    static func asyncRoute(streamedGeometry: Bool = false, mappedGoalPack: URL? = nil) throws -> SectorRoute {
+    static func asyncRoute(streamedGeometry: Bool = false, mappedGoalPack: URL? = nil,
+                           twoCellStorefront: Bool = false) throws -> SectorRoute {
         let tile = Self.tile
         var sectorFiles = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
         if let mappedGoalPack {
@@ -111,11 +115,13 @@ final class SectorRoute {
                 throw RenderError.badCommand("Invalid goal sector pack: \(error)")
             }
             sectorFiles[2] = mappedGoalPack
+            if twoCellStorefront { sectorFiles[1] = mappedGoalPack }
         }
         let files = sectorFiles
         let bootMesh = streamedGeometry ? try loadPack(sector: 0, url: files[0],
                                                        reservedBytes: Self.tileReservationBytes) : nil
-        let route = try SectorRoute(bootMesh: bootMesh, mappedGoalSector: mappedGoalPack != nil) { request in
+        let route = try SectorRoute(bootMesh: bootMesh, mappedGoalSector: mappedGoalPack != nil,
+                                    twoCellStorefront: twoCellStorefront) { request in
             guard streamedGeometry else { return SectorRouteMesh(handle: tile) }
             guard files.indices.contains(request.id) else { throw SectorAssetError.missingPack(request.id) }
             let mesh = try Self.loadPack(sector: request.id, url: files[request.id], reservedBytes: request.residentBytes)
@@ -164,7 +170,8 @@ final class SectorRoute {
             guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8) else {
                 throw RenderError.resources
             }
-            let fixtureOffset: SIMD3<Float> = mappedGoalSector && request.id == 2 ? [4, 0, -2] : .zero
+            let fixtureOffset: SIMD3<Float> = mappedGoalSector && (request.id == 2 || (twoCellStorefront && request.id == 1))
+                ? [4, 0, -2] : .zero
             guard let placement = BoxSceneSnapshot.MeshPlacement(translation: offset - local + fixtureOffset,
                                                                  resource: handle) else { throw RenderError.resources }
             return placement
@@ -270,14 +277,17 @@ final class SectorRoute {
         return candidate
     }
 
-    static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil) async throws -> Data {
+    static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil,
+                               twoCellStorefront: Bool = false) async throws -> Data {
+        guard !twoCellStorefront || (measure && mappedGoalPack != nil) else { throw RenderError.resources }
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
             throw RenderError.badCommand("The sector loader accepted a mesh above its declared reservation")
         } catch SectorAssetError.reservationExceeded(0) {
             // Expected: the same valid pack loads under the route's normal budget.
         }
-        let route = try asyncRoute(streamedGeometry: true, mappedGoalPack: mappedGoalPack)
+        let route = try asyncRoute(streamedGeometry: true, mappedGoalPack: mappedGoalPack,
+                                   twoCellStorefront: twoCellStorefront)
         let scene = try route.scene()
         guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
               let device = MTLCreateSystemDefaultDevice(),
@@ -381,13 +391,70 @@ final class SectorRoute {
         let cycles = measure ? 8 : 1
         var goal = route.checkpoint
         var goalPackChangedPixels: Int?
+        var firstCellChangedPixels: Int?
+        var firstCellSHA: String?
+        var firstCellControlSHA: String?
+        var goalCellSHA: String?
+        var goalCellControlSHA: String?
+        var firstCellUnrelatedSHA: String?
+        var goalCellUnrelatedSHA: String?
+        var firstCellIsolatedSHA: String?
+        var goalCellIsolatedSHA: String?
+        func digest(_ bytes: Data) -> String {
+            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+        func changedPixels(_ a: Data, _ b: Data) -> Int {
+            stride(from: 0, to: a.count, by: 4).reduce(0) { count, pixel in
+                count + (a[pixel..<(pixel + 4)].elementsEqual(b[pixel..<(pixel + 4)]) ? 0 : 1)
+            }
+        }
         for _ in 0..<cycles {
             for _ in 0..<80 { advance(right) }
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not reach its three-mesh window")
             }
-            _ = try capture("middle")
+            let middlePixels = try capture("middle")
+            if twoCellStorefront {
+                let snapshot = session.snapshot
+                guard let placements = snapshot.meshPlacements,
+                      let control = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                          meshPlacements: placements.filter { $0.resource != streamedHandle(for: 1) })
+                else { throw RenderError.resources }
+                let without = try capture(snapshot: control)
+                let changed = stride(from: 0, to: middlePixels.count, by: 4).reduce(0) { count, pixel in
+                    count + (middlePixels[pixel..<(pixel + 4)].elementsEqual(without[pixel..<(pixel + 4)]) ? 0 : 1)
+                }
+                guard changed > 100, firstCellChangedPixels == nil || firstCellChangedPixels == changed else {
+                    throw RenderError.badCommand("First cell storefront did not contribute repeatable visible pixels")
+                }
+                firstCellChangedPixels = changed
+                let imageSHA = digest(middlePixels), controlSHA = digest(without)
+                guard firstCellSHA == nil || (firstCellSHA == imageSHA && firstCellControlSHA == controlSHA) else {
+                    throw RenderError.badCommand("First cell images changed between identical cycles")
+                }
+                firstCellSHA = imageSHA
+                firstCellControlSHA = controlSHA
+                guard let unrelated = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                    meshPlacements: placements.filter {
+                        $0.resource != streamedHandle(for: 1) && $0.resource != streamedHandle(for: 2)
+                    }) else { throw RenderError.resources }
+                let unrelatedPixels = try capture(snapshot: unrelated)
+                let unrelatedSHA = digest(unrelatedPixels)
+                guard firstCellUnrelatedSHA == nil || firstCellUnrelatedSHA == unrelatedSHA else {
+                    throw RenderError.badCommand("First cell unrelated view changed between identical cycles")
+                }
+                firstCellUnrelatedSHA = unrelatedSHA
+                guard let isolated = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                    meshPlacements: placements.filter { $0.resource != streamedHandle(for: 2) })
+                else { throw RenderError.resources }
+                let isolatedPixels = try capture(snapshot: isolated), isolatedSHA = digest(isolatedPixels)
+                guard changedPixels(isolatedPixels, unrelatedPixels) > 100,
+                      firstCellIsolatedSHA == nil || firstCellIsolatedSHA == isolatedSHA else {
+                    throw RenderError.badCommand("First cell isolated placement not visible or repeatable")
+                }
+                firstCellIsolatedSHA = isolatedSHA
+            }
             for _ in 0..<90 { advance(right) }
             try await settle(around: 2)
             advance(.init(elapsedSeconds: 0, action: true))
@@ -398,6 +465,16 @@ final class SectorRoute {
             }
             let goalSnapshot = session.snapshot
             let atGoal = try capture("goal")
+            if twoCellStorefront {
+                for _ in 0..<55 { advance(right) }
+                guard abs(route.checkpoint.distanceMeters - collisionLimit) < 0.001, route.checkpoint.complete else {
+                    throw RenderError.badCommand("End wall collision did not hold the completed objective")
+                }
+                for _ in 0..<35 { advance(left) }
+                guard abs(route.checkpoint.distanceMeters - 18) < 0.001, route.checkpoint.complete else {
+                    throw RenderError.badCommand("Objective changed during collision and return")
+                }
+            }
             if mappedGoalPack != nil {
                 let snapshot = goalSnapshot
                 let goalHandle = streamedHandle(for: 2)
@@ -415,6 +492,33 @@ final class SectorRoute {
                     throw RenderError.badCommand("Goal sector pack did not contribute repeatable visible pixels")
                 }
                 goalPackChangedPixels = changed
+                if twoCellStorefront {
+                    let imageSHA = digest(atGoal), controlSHA = digest(withoutPack)
+                    guard goalCellSHA == nil || (goalCellSHA == imageSHA && goalCellControlSHA == controlSHA) else {
+                        throw RenderError.badCommand("Goal cell images changed between identical cycles")
+                    }
+                    goalCellSHA = imageSHA
+                    goalCellControlSHA = controlSHA
+                    guard let unrelated = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                        meshPlacements: placements.filter {
+                            $0.resource != streamedHandle(for: 1) && $0.resource != streamedHandle(for: 2)
+                        }) else { throw RenderError.resources }
+                    let unrelatedPixels = try capture(snapshot: unrelated)
+                    let unrelatedSHA = digest(unrelatedPixels)
+                    guard goalCellUnrelatedSHA == nil || goalCellUnrelatedSHA == unrelatedSHA else {
+                        throw RenderError.badCommand("Goal cell unrelated view changed between identical cycles")
+                    }
+                    goalCellUnrelatedSHA = unrelatedSHA
+                    guard let isolated = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
+                        meshPlacements: placements.filter { $0.resource != streamedHandle(for: 1) })
+                    else { throw RenderError.resources }
+                    let isolatedPixels = try capture(snapshot: isolated), isolatedSHA = digest(isolatedPixels)
+                    guard changedPixels(isolatedPixels, unrelatedPixels) > 100,
+                          goalCellIsolatedSHA == nil || goalCellIsolatedSHA == isolatedSHA else {
+                        throw RenderError.badCommand("Goal cell isolated placement not visible or repeatable")
+                    }
+                    goalCellIsolatedSHA = isolatedSHA
+                }
             }
             for _ in 0..<90 { advance(left) }
             try await settle(around: 1)
@@ -437,7 +541,14 @@ final class SectorRoute {
             }
             return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height,
                                                           cycles: cycles, budgetBytes: route.meshBudgetBytes,
-                                                          goalPackChangedPixels: goalPackChangedPixels))
+                                                          goalPackChangedPixels: goalPackChangedPixels,
+                                                          firstCellChangedPixels: firstCellChangedPixels,
+                                                          firstCellSHA: firstCellSHA, firstCellControlSHA: firstCellControlSHA,
+                                                          goalCellSHA: goalCellSHA, goalCellControlSHA: goalCellControlSHA,
+                                                          firstCellUnrelatedSHA: firstCellUnrelatedSHA,
+                                                          goalCellUnrelatedSHA: goalCellUnrelatedSHA,
+                                                          firstCellIsolatedSHA: firstCellIsolatedSHA,
+                                                          goalCellIsolatedSHA: goalCellIsolatedSHA))
         }
         return try encoder.encode([goal, route.checkpoint])
     }
