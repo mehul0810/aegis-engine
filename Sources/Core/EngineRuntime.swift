@@ -235,17 +235,22 @@ public final class EngineRuntime: @unchecked Sendable {
     @discardableResult
     public func shutdown() -> EngineRuntimeShutdownReport {
         stopAdmission()
-        lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
+        let releasedResources: [AnyObject] = {
+            lifecycleLock.lock()
+            defer { lifecycleLock.unlock() }
 
-        guard synchronized({ runtimeState != .stopped && runtimeState != .starting }) else {
-            return EngineRuntimeShutdownReport(releasedResourceCount: 0)
-        }
-        guard (ownedJobSystem?.metrics.runningJobCount ?? 0) == 0 else {
-            return EngineRuntimeShutdownReport(releasedResourceCount: 0)
-        }
-
-        return releaseAfterDrain()
+            guard synchronized({ runtimeState == .stopping }),
+                  ownedJobSystem?.isRetired ?? true else { return [] }
+            subsystemRuntime?.shutdown()
+            return synchronized {
+                let values = Array(resources.values)
+                resources.removeAll(keepingCapacity: false)
+                runtimeState = .stopped
+                return values
+            }
+        }()
+        // Resource deinitializers may call runtime APIs. Drop owners outside lifecycleLock.
+        return EngineRuntimeShutdownReport(releasedResourceCount: releasedResources.count)
     }
 
     /// Stops all new work and waits up to `timeout` seconds for jobs to retire. This async method
@@ -265,31 +270,17 @@ public final class EngineRuntime: @unchecked Sendable {
     /// host closes frame admission first, waits for GPU retirement, then drains jobs and shuts down.
     public func stopAdmission() {
         lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
         sessionGateLock.lock()
         let shouldClose = synchronized { () -> Bool in
-            guard runtimeState != .stopped, runtimeState != .stopping, runtimeState != .starting else {
-                return false
-            }
+            guard runtimeState != .stopped, runtimeState != .starting else { return false }
             runtimeState = .stopping
             return true
         }
         sessionGateLock.unlock()
-        guard shouldClose else { return }
-        ownedJobSystem?.stopAdmission()
-    }
-
-    private func releaseAfterDrain() -> EngineRuntimeShutdownReport {
-        subsystemRuntime?.shutdown()
-        let releasedResources: [AnyObject] = synchronized {
-            let values = Array(resources.values)
-            resources.removeAll(keepingCapacity: false)
-            runtimeState = .stopped
-            return values
-        }
-        let report = EngineRuntimeShutdownReport(releasedResourceCount: releasedResources.count)
-        withExtendedLifetime(releasedResources) {}
-        return report
+        lifecycleLock.unlock()
+        // The state gates submissions now. Cancel only after unlocking the lifecycle;
+        // concurrent stop calls can safely help close the scheduler's idempotent gate.
+        if shouldClose { ownedJobSystem?.stopAdmission() }
     }
 
     fileprivate func resource(for identifier: UInt64) -> AnyObject? {

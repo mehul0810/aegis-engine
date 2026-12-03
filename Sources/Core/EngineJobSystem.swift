@@ -141,7 +141,6 @@ public final class EngineJobSystem: @unchecked Sendable {
     private var queue: [Job] = []
     private var running: [UInt64: Task<Void, Never>] = [:]
     private var isShutDown = false
-    private var completionNotificationRegistered = false
     private var completionNotificationRegistrationCount = 0
     private var submittedCount: UInt64 = 0
     private var succeededCount: UInt64 = 0
@@ -260,24 +259,31 @@ public final class EngineJobSystem: @unchecked Sendable {
     /// Closes admission, cancels queued work immediately, and requests cancellation of active jobs.
     /// A running operation must cooperate; it continues to own captured resources until return.
     public func stopAdmission() {
-        let groupToNotify = synchronized { () -> DispatchGroup? in
+        let cancellation = synchronized { () -> (queued: [Job], active: [Task<Void, Never>])? in
             guard !isShutDown else { return nil }
             isShutDown = true
             let queued = queue
             queue.removeAll(keepingCapacity: false)
-            for job in queued {
-                job.resolve(.failure(CancellationError()))
-                increment(&cancelledCount)
-            }
-            for task in running.values { task.cancel() }
-            guard !completionNotificationRegistered else { return nil }
-            completionNotificationRegistered = true
+            for _ in queued { increment(&cancelledCount) }
+            // Include cancellation delivery in the drain boundary even if jobs retire concurrently.
+            runningCompletionGroup.enter()
             completionNotificationRegistrationCount += 1
-            return runningCompletionGroup
+            return (queued, Array(running.values))
         }
-        groupToNotify?.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
+        guard let cancellation else { return }
+        runningCompletionGroup.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
             signal.complete()
         }
+        defer { runningCompletionGroup.leave() }
+        // Task.cancel can synchronously execute the caller's cancellation handler.
+        for task in cancellation.active { task.cancel() }
+        for job in cancellation.queued { job.resolve(.failure(CancellationError())) }
+    }
+
+    // A closed scheduler cannot add more work to the group. Poll the group itself rather
+    // than the metrics: the last job is removed before its retirement bookkeeping ends.
+    var isRetired: Bool {
+        synchronized { isShutDown && runningCompletionGroup.wait(timeout: .now()) == .success }
     }
 
     /// Closes admission, cancels queued work, and waits a bounded interval for all admitted work
@@ -304,31 +310,32 @@ public final class EngineJobSystem: @unchecked Sendable {
     }
 
     deinit {
-        let tasks: [Task<Void, Never>] = synchronized {
-            isShutDown = true
-            let queued = queue
-            queue.removeAll(keepingCapacity: false)
-            for job in queued {
-                job.resolve(.failure(CancellationError()))
-                increment(&cancelledCount)
-            }
-            let tasks = Array(running.values)
-            for task in tasks { task.cancel() }
-            return tasks
-        }
-        withExtendedLifetime(tasks) {}
+        stopAdmission()
     }
 
     private func cancel(identifier: UInt64) {
-        synchronized {
+        let target = synchronized { () -> (Job?, Task<Void, Never>?) in
+            // Once shutdown takes its snapshot it owns all remaining cancellation.
+            guard !isShutDown else { return (nil, nil) }
             if let index = queue.firstIndex(where: { $0.identifier == identifier }) {
                 let job = queue.remove(at: index)
-                job.resolve(.failure(CancellationError()))
                 increment(&cancelledCount)
-                scheduleLocked()
-            } else {
-                running[identifier]?.cancel()
+                // A concurrent shutdown must wait for this detached queue entry to resolve.
+                runningCompletionGroup.enter()
+                return (job, nil)
             }
+            guard let task = running[identifier] else { return (nil, nil) }
+            runningCompletionGroup.enter()
+            return (nil, task)
+        }
+        if let job = target.0 {
+            defer { runningCompletionGroup.leave() }
+            job.resolve(.failure(CancellationError()))
+            synchronized { scheduleLocked() }
+        }
+        if let task = target.1 {
+            defer { runningCompletionGroup.leave() }
+            task.cancel()
         }
     }
 

@@ -40,7 +40,11 @@ Subsystem hooks remain synchronous. The host calls them on the main actor after 
 returns. Hooks must not recursively call runtime lifecycle operations, and code running on the job
 executor must not wait for shutdown of that same executor. The runtime session gate is non-reentrant:
 sector validation, generic-key hashing, job cancellation and scheduling, and destruction of displaced
-payloads happen outside it. Only prepared state assignments are serialized against stop-admission.
+payloads happen outside it. Only prepared state assignments are serialized against stop-admission. The scheduler snapshots
+pending and running work under its lock, then requests cancellation outside scheduler and
+lifecycle locks because Swift can run caller cancellation handlers synchronously. Drain accounts
+for cancellation delivery as well as running jobs; the synchronous release path checks the same
+retirement boundary rather than inferring it from diagnostic counters.
 
 ## Consequences and limits
 

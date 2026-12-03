@@ -142,6 +142,36 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(metrics.cancelledCount, 2)
     }
 
+    func testHandleCancellationCanReadExecutorMetrics() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "job installed its cancellation handler")
+        let returned = expectation(description: "handle cancellation returned")
+        let observedMetrics = LockedFlag()
+        let handle = try system.submit {
+            await withTaskCancellationHandler {
+                started.fulfill()
+                await gate.pause()
+            } onCancel: {
+                if system.metrics.runningJobCount == 1 { observedMetrics.set() }
+            }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        Task.detached {
+            handle.cancel()
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 3)
+        XCTAssertTrue(observedMetrics.value)
+        await gate.release()
+        guard observedMetrics.value else { return }
+        let result = await system.drain(timeout: 2)
+        XCTAssertEqual(result, .drained)
+        XCTAssertEqual(system.metrics.cancelledCount, 1)
+    }
+
     func testShutdownCancelsQueuedAndCooperativeRunningJobs() async throws {
         let system = EngineJobSystem(configuration: try XCTUnwrap(
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2,
