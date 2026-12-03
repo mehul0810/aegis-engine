@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Metal
 import simd
 
 private enum HDRImportanceError: Error, CustomStringConvertible {
@@ -266,6 +268,55 @@ private let hdrMaterials = [
     ProbeMaterial(label: "brushed metal", metallic: 1, roughness: 0.55),
 ]
 
+private enum HDRGGXProposal: String {
+    case ndfMIS = "ndf-mis"
+    case visibleNormalMIS = "visible-normal-mis"
+}
+
+private let heldOutHDRSampleCounts = [32, 64, 128, 256, 512, 1_024]
+private let heldOutHDRRoughnesses: [Double] = [0.08, 0.12, 0.20, 0.35]
+
+private func makeHeldOutHDRProbes() throws -> [SyntheticHDRProbe] {
+    let width = 64
+    let height = 32
+    var sunSlit = [SIMD3<Double>]()
+    var gallery = [SIMD3<Double>]()
+    sunSlit.reserveCapacity(width * height)
+    gallery.reserveCapacity(width * height)
+    for y in 0..<height {
+        let t = Double(y) / Double(height - 1)
+        for x in 0..<width {
+            var city = SIMD3<Double>(0.018, 0.024, 0.055) * (1 - t)
+                + SIMD3<Double>(0.065, 0.048, 0.032) * t
+            if (12...16).contains(x) && (13...19).contains(y) { city = [1.5, 0.55, 0.18] }
+            if (45...46).contains(x) && (5...6).contains(y) { city = [32, 24, 12] }
+            if x == 7 && (4...5).contains(y) { city = [8, 20, 32] }
+            sunSlit.append(city)
+
+            var indoor = y < 16 ? SIMD3<Double>(0.025, 0.03, 0.05) : [0.04, 0.03, 0.025]
+            if (8...11).contains(x) && (7...14).contains(y) { indoor = [24, 14, 8] }
+            if (42...44).contains(x) && (18...23).contains(y) { indoor = [3, 16, 28] }
+            if (54...57).contains(x) && (5...8).contains(y) { indoor = [30, 4, 1] }
+            gallery.append(indoor)
+        }
+    }
+    return try [
+        SyntheticHDRProbe(name: "heldout-sun-slit", width: width, height: height, pixels: sunSlit),
+        SyntheticHDRProbe(name: "heldout-gallery-panels", width: width, height: height, pixels: gallery),
+    ]
+}
+
+private func heldOutHDRViews() -> [HeldView] {
+    let nv = [0.22, 0.38, 0.58, 0.78, 0.94, 0.47]
+    let azimuth = [-1.15, -0.55, 0.05, 0.55, 1.15, 2.10]
+    return nv.indices.map { index in
+        HeldView(
+            name: "heldout-view-\(index)", nv: nv[index], sign: -1, azimuth: azimuth[index],
+            normal: index == nv.count - 1 ? SIMD3<Double>(0.31, 0.22, 0.925) : [0, 0, 1]
+        )
+    }
+}
+
 private func makeCityDuskProbe() throws -> SyntheticHDRProbe {
     let width = 64
     let height = 32
@@ -401,6 +452,44 @@ private func sampleGGXHalfVector(roughness: Double, index: Int, count: Int) -> S
     return [radius * cos(phi), radius * sin(phi), nh]
 }
 
+private func sampleShiftedGGXHalfVector(
+    roughness: Double, index: Int, sequenceSeed: UInt64
+) -> SIMD3<Double> {
+    let alpha = roughness * roughness
+    let alphaSquared = alpha * alpha
+    let u = shiftedRadicalUnit(index, base: 2, sequenceSeed: sequenceSeed, stream: 31)
+    let phi = 2 * Double.pi * shiftedRadicalUnit(index, base: 3, sequenceSeed: sequenceSeed, stream: 37)
+    let nh = sqrt((1 - u) / (1 + (alphaSquared - 1) * u))
+    let radius = sqrt(max(0, 1 - nh * nh))
+    return [radius * cos(phi), radius * sin(phi), nh]
+}
+
+/// Heitz isotropic GGX visible-normal sampling in the local surface frame.
+private func sampleVisibleGGXHalfVector(
+    roughness: Double, index: Int, count: Int, view: SIMD3<Double>, sequenceSeed: UInt64
+) -> SIMD3<Double> {
+    let alpha = roughness * roughness
+    let stretchedView = simd_normalize(SIMD3<Double>(alpha * view.x, alpha * view.y, view.z))
+    let tangentCross = simd_cross(SIMD3<Double>(0, 0, 1), stretchedView)
+    let tangent = simd_length_squared(tangentCross) > 1e-24
+        ? simd_normalize(tangentCross)
+        : SIMD3<Double>(1, 0, 0)
+    let bitangent = simd_cross(stretchedView, tangent)
+    let u = shiftedRadicalUnit(index, base: 2, sequenceSeed: sequenceSeed, stream: 31)
+    let v = shiftedRadicalUnit(index, base: 3, sequenceSeed: sequenceSeed, stream: 37)
+    let radius = sqrt(u)
+    let phi = 2 * Double.pi * v
+    let diskX = radius * cos(phi)
+    var diskY = radius * sin(phi)
+    let blend = 0.5 * (1 + stretchedView.z)
+    diskY = (1 - blend) * sqrt(max(0, 1 - diskX * diskX)) + blend * diskY
+    let normalZ = sqrt(max(0, 1 - diskX * diskX - diskY * diskY))
+    let visibleNormal = tangent * diskX + bitangent * diskY + stretchedView * normalZ
+    return simd_normalize(SIMD3<Double>(alpha * visibleNormal.x,
+                                        alpha * visibleNormal.y,
+                                        max(0, visibleNormal.z)))
+}
+
 private func ggxDistribution(nh: Double, alphaSquared: Double) -> Double {
     let base = nh * nh * (alphaSquared - 1) + 1
     return alphaSquared / (Double.pi * base * base)
@@ -456,7 +545,8 @@ private func arbitraryHDRMISContribution(
     material: ProbeMaterial,
     view: HeldView,
     localLight: SIMD3<Double>,
-    environmentPDF: Double? = nil
+    environmentPDF: Double? = nil,
+    proposal: HDRGGXProposal = .ndfMIS
 ) -> SIMD3<Double> {
     guard localLight.z > 0 else { return .zero }
     let v = view.vector
@@ -472,7 +562,8 @@ private func arbitraryHDRMISContribution(
     let alpha = material.roughness * material.roughness
     let alphaSquared = alpha * alpha
     let distribution = ggxDistribution(nh: nh, alphaSquared: alphaSquared)
-    let pdfGGX = distribution * nh / (4 * vh)
+    let gv = nv + sqrt(alphaSquared + (1 - alphaSquared) * nv * nv)
+    let pdfGGX = proposal == .ndfMIS ? distribution * nh / (4 * vh) : distribution / (2 * gv)
     let worldLight = view.basis.worldDirection(localLight)
     let pdfEnvironment = environmentPDF ?? sampler.pdf(worldLight)
     let denominator = pdfGGX + pdfEnvironment
@@ -480,7 +571,6 @@ private func arbitraryHDRMISContribution(
 
     let nl = localLight.z
     let gl = nl + sqrt(alphaSquared + (1 - alphaSquared) * nl * nl)
-    let gv = nv + sqrt(alphaSquared + (1 - alphaSquared) * nv * nv)
     let geometry = 4 * nl * nv / (gl * gv)
     let f0 = SIMD3<Double>(repeating: 0.04) * (1 - material.metallic) + probeBase * material.metallic
     let fresnel = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - vh, 5)
@@ -494,14 +584,29 @@ private func arbitraryHDRMIS(
     material: ProbeMaterial,
     view: HeldView,
     count: Int,
-    sequenceSeed: UInt64
+    sequenceSeed: UInt64,
+    proposal: HDRGGXProposal = .ndfMIS,
+    shiftGGXSamples: Bool = false
 ) -> SIMD3<Double> {
     var result = SIMD3<Double>.zero
     for index in 0..<count {
-        let halfVector = sampleGGXHalfVector(roughness: material.roughness, index: index, count: count)
+        let halfVector: SIMD3<Double>
+        if proposal == .ndfMIS && shiftGGXSamples {
+            halfVector = sampleShiftedGGXHalfVector(
+                roughness: material.roughness, index: index, sequenceSeed: sequenceSeed
+            )
+        } else if proposal == .ndfMIS {
+            halfVector = sampleGGXHalfVector(roughness: material.roughness, index: index, count: count)
+        } else {
+            halfVector = sampleVisibleGGXHalfVector(
+                roughness: material.roughness, index: index, count: count,
+                view: view.vector, sequenceSeed: sequenceSeed
+            )
+        }
         let reflected = 2 * simd_dot(view.vector, halfVector) * halfVector - view.vector
         result += arbitraryHDRMISContribution(
-            probe: probe, sampler: sampler, material: material, view: view, localLight: reflected
+            probe: probe, sampler: sampler, material: material, view: view, localLight: reflected,
+            proposal: proposal
         )
 
         let environmentSample = sampler.sample(
@@ -512,7 +617,7 @@ private func arbitraryHDRMIS(
         let localLight = view.basis.localDirection(environmentSample.direction)
         result += arbitraryHDRMISContribution(
             probe: probe, sampler: sampler, material: material, view: view, localLight: localLight,
-            environmentPDF: environmentSample.pdf
+            environmentPDF: environmentSample.pdf, proposal: proposal
         )
     }
     return result / Double(count)
@@ -532,6 +637,580 @@ private func aliasPDFConsistencyError(_ sampler: HDRImportanceSampler) -> Double
         let reloadedPDF = sampler.pdf(sample.direction)
         return abs(sample.pdf - reloadedPDF) / max(1e-12, abs(sample.pdf))
     }.max() ?? 0
+}
+
+private func heldOutOracleConverged(_ coarse: SIMD3<Double>, _ fine: SIMD3<Double>) -> Bool {
+    (0..<3).allSatisfy { abs(coarse[$0] - fine[$0]) <= max(0.005, 0.01 * abs(fine[$0])) }
+}
+
+private struct HDRHeldOutFixtureDigest: Encodable {
+    let name: String
+    let width: Int
+    let height: Int
+    let sha256LittleEndianFloat64RGB: String
+}
+
+private func heldOutFixtureDigest(_ probe: SyntheticHDRProbe) -> HDRHeldOutFixtureDigest {
+    var bytes = Data()
+    func append(_ value: UInt64) {
+        var encoded = value.littleEndian
+        withUnsafeBytes(of: &encoded) { bytes.append(contentsOf: $0) }
+    }
+    append(UInt64(probe.width))
+    append(UInt64(probe.height))
+    for pixel in probe.pixels {
+        append(pixel.x.bitPattern)
+        append(pixel.y.bitPattern)
+        append(pixel.z.bitPattern)
+    }
+    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    return HDRHeldOutFixtureDigest(name: probe.name, width: probe.width, height: probe.height,
+                                   sha256LittleEndianFloat64RGB: digest)
+}
+
+private struct HDRHeldOutCandidateOutcome: Encodable {
+    let radiance: SIMD3<Double>
+    let maximumAbsoluteError: Double
+    let maximumRelativeError: Double
+    let passed: Bool
+
+    init(value: SIMD3<Double>, reference: SIMD3<Double>) {
+        radiance = value
+        maximumAbsoluteError = (0..<3).map { abs(value[$0] - reference[$0]) }.max() ?? 0
+        maximumRelativeError = (0..<3).map {
+            abs(value[$0] - reference[$0]) / max(1e-5, abs(reference[$0]))
+        }.max() ?? 0
+        passed = (0..<3).allSatisfy {
+            abs(value[$0] - reference[$0]) <= max(0.01, 0.03 * abs(reference[$0]))
+        }
+    }
+}
+
+private struct HDRHeldOutSequenceMeasurement: Encodable {
+    let samplesPerProposal: Int
+    let firstSequence: HDRHeldOutCandidateOutcome
+    let passingSequences: Int
+    let sequenceCount: Int
+    let sequenceOutcomes: [HDRHeldOutCandidateOutcome]
+}
+
+private struct HDRHeldOutCaseMeasurement: Encodable {
+    let fixture: String
+    let view: String
+    let nDotV: Double
+    let normal: SIMD3<Double>
+    let viewDirection: SIMD3<Double>
+    let roughness: Double
+    let metallic: Double
+    let coarseOracle: SIMD3<Double>
+    let fineOracle: SIMD3<Double>
+    let reference: SIMD3<Double>
+    let coarseFineAgreement: Bool
+    let fineReferenceAgreement: Bool
+    let referenceConverged: Bool
+    let referenceSamples: Int
+    let candidates: [String: [HDRHeldOutSequenceMeasurement]]
+}
+
+private struct HDRHeldOutCountSummary: Encodable {
+    let proposal: String
+    let samplesPerProposal: Int
+    let cases: Int
+    let firstSequenceMisses: Int
+    let sequenceVariantsPerCase: Int
+    let sequenceVariantMisses: Int
+    let firstSequenceMeanMaximumAbsoluteError: Double
+    let firstSequenceMaximumAbsoluteError: Double
+    let firstSequenceMaximumRelativeError: Double
+}
+
+private struct HDRHeldOutManifest: Encodable {
+    let schemaVersion: Int
+    let scope: String
+    let oracle: String
+    let samplingMethod: String
+    let tolerance: String
+    let metalProfileMethod: String
+    let sampleCountsPerProposal: [Int]
+    let sequenceShiftsPerCase: Int
+    let fixtureDigests: [HDRHeldOutFixtureDigest]
+    let fixtures: [String]
+    let fixtureDimensions: [Int]
+    let caseCount: Int
+    let aliasTableBytes: Int
+    let aliasPDFConsistencyError: Double
+    let oracleMilliseconds: Double
+    let candidateMilliseconds: [String: [String: Double]]
+    let metalProfile: HDRMetalProfileReport
+    let summaries: [HDRHeldOutCountSummary]
+    let measurements: [HDRHeldOutCaseMeasurement]
+}
+
+private struct HDRGPUCase {
+    let view: SIMD4<Float>
+    let tangent: SIMD4<Float>
+    let bitangent: SIMD4<Float>
+    let normal: SIMD4<Float>
+    let material: SIMD4<Float>
+}
+
+private struct HDRMetalProfile: Encodable {
+    let fixture: String
+    let proposal: String
+    let samplesPerProposal: Int
+    let outputWidth: Int
+    let outputHeight: Int
+    let timingSamples: Int
+    let medianGPUTimeMilliseconds: Double
+    let minimumGPUTimeMilliseconds: Double
+    let maximumGPUTimeMilliseconds: Double
+    let maximumAbsoluteOutputError: Double
+    let maximumRelativeOutputError: Double
+}
+
+private struct HDRMetalProfileReport: Encodable {
+    let status: String
+    let deviceName: String?
+    let unavailableReason: String?
+    let profiles: [HDRMetalProfile]
+}
+
+private let heldOutHDRMetalKernel = #"""
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct HDRGPUCase {
+        float4 view;
+        float4 tangent;
+        float4 bitangent;
+        float4 normal;
+        float4 material;
+    };
+    struct HDRGPUParams { uint width; uint height; uint caseCount; uint sampleCount; uint visibleNormal; };
+
+    static float3 environmentLookup(texture2d<half, access::read> environment, float3 direction) {
+        float3 d = normalize(direction);
+        float u = atan2(d.z, d.x) / (2.0f * M_PI_F) + 0.5f;
+        u -= floor(u);
+        float v = acos(clamp(d.y, -1.0f, 1.0f)) / M_PI_F;
+        float2 position = float2(u * float(environment.get_width()) - 0.5f,
+                                 v * float(environment.get_height()) - 0.5f);
+        int2 origin = int2(floor(position));
+        float2 fraction = position - floor(position);
+        uint width = environment.get_width();
+        uint height = environment.get_height();
+        int x0 = ((origin.x % int(width)) + int(width)) % int(width);
+        int x1 = (x0 + 1) % int(width);
+        int y0 = clamp(origin.y, 0, int(height) - 1);
+        int y1 = clamp(origin.y + 1, 0, int(height) - 1);
+        float3 c00 = float3(environment.read(uint2(x0, y0)).rgb);
+        float3 c10 = float3(environment.read(uint2(x1, y0)).rgb);
+        float3 c01 = float3(environment.read(uint2(x0, y1)).rgb);
+        float3 c11 = float3(environment.read(uint2(x1, y1)).rgb);
+        return mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
+    }
+
+    static float3 evaluateSample(float4 sample, HDRGPUCase query,
+                                 texture2d<half, access::read> environment,
+                                 constant HDRGPUParams &params) {
+        float3 light = sample.xyz;
+        float nl = light.z;
+        if (nl <= 0.0f) return float3(0.0f);
+        float3 view = query.view.xyz;
+        float3 halfSum = view + light;
+        float halfLength = length(halfSum);
+        if (halfLength <= 1e-12f) return float3(0.0f);
+        float3 h = halfSum / halfLength;
+        float nh = max(0.0f, h.z);
+        float vh = max(0.0f, dot(view, h));
+        if (nh <= 0.0f || vh <= 0.0f) return float3(0.0f);
+
+        float roughness = query.material.x;
+        float alpha = roughness * roughness;
+        float alphaSquared = alpha * alpha;
+        float dBase = nh * nh * (alphaSquared - 1.0f) + 1.0f;
+        float distribution = alphaSquared / (M_PI_F * dBase * dBase);
+        float nv = query.view.z;
+        float gv = nv + sqrt(alphaSquared + (1.0f - alphaSquared) * nv * nv);
+        float pdfGGX = params.visibleNormal != 0 ? distribution / (2.0f * gv)
+                                                   : distribution * nh / (4.0f * vh);
+        float pdfEnvironment = sample.w;
+        float denominator = pdfGGX + pdfEnvironment;
+        if (!isfinite(denominator) || denominator <= 0.0f) return float3(0.0f);
+
+        float gl = nl + sqrt(alphaSquared + (1.0f - alphaSquared) * nl * nl);
+        float geometry = 4.0f * nl * nv / (gl * gv);
+        float3 f0 = query.material.yzw;
+        float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - vh, 5.0f);
+        float3 worldLight = query.tangent.xyz * light.x + query.bitangent.xyz * light.y
+                          + query.normal.xyz * light.z;
+        float3 radiance = environmentLookup(environment, worldLight);
+        float3 integrand = radiance * fresnel * (distribution * geometry / (4.0f * nv));
+        return integrand / denominator;
+    }
+
+    kernel void evaluateHeldOutHDR(texture2d<half, access::read> environment [[texture(0)]],
+                                   device const float4 *samples [[buffer(0)]],
+                                   device const HDRGPUCase *queries [[buffer(1)]],
+                                   device float4 *output [[buffer(2)]],
+                                   constant HDRGPUParams &params [[buffer(3)]],
+                                   uint2 id [[thread_position_in_grid]]) {
+        if (id.x >= params.width || id.y >= params.height) return;
+        uint caseIndex = id.x % params.caseCount;
+        HDRGPUCase query = queries[caseIndex];
+        uint sampleBase = caseIndex * params.sampleCount * 2;
+        float3 sum = float3(0.0f);
+        for (uint index = 0; index < params.sampleCount; ++index) {
+            sum += evaluateSample(samples[sampleBase + index], query, environment, params);
+            sum += evaluateSample(samples[sampleBase + params.sampleCount + index], query, environment, params);
+        }
+        output[id.y * params.width + id.x] = float4(sum / float(params.sampleCount), 1.0f);
+    }
+    """#
+
+private func metalFloat4(_ value: SIMD3<Double>) -> SIMD4<Float> {
+    [Float(value.x), Float(value.y), Float(value.z), 0]
+}
+
+private func heldOutMetalSamples(
+    probe: SyntheticHDRProbe, sampler: HDRImportanceSampler, material: ProbeMaterial,
+    view: HeldView, count: Int, sequenceSeed: UInt64, proposal: HDRGGXProposal
+) -> [SIMD4<Float>] {
+    var records = [SIMD4<Float>]()
+    records.reserveCapacity(count * 2)
+    for index in 0..<count {
+        let halfVector = proposal == .ndfMIS
+            ? sampleShiftedGGXHalfVector(roughness: material.roughness, index: index,
+                                         sequenceSeed: sequenceSeed)
+            : sampleVisibleGGXHalfVector(roughness: material.roughness, index: index, count: count,
+                                         view: view.vector, sequenceSeed: sequenceSeed)
+        let localLight = 2 * simd_dot(view.vector, halfVector) * halfVector - view.vector
+        let worldLight = view.basis.worldDirection(localLight)
+        let pdfEnvironment = sampler.pdf(worldLight)
+        records.append(SIMD4<Float>(Float(localLight.x), Float(localLight.y), Float(localLight.z),
+                                    Float(pdfEnvironment)))
+    }
+    for index in 0..<count {
+        let sample = sampler.sample(
+            column: shiftedRadicalUnit(index, base: 5, sequenceSeed: sequenceSeed, stream: 13),
+            longitude: shiftedRadicalUnit(index, base: 7, sequenceSeed: sequenceSeed, stream: 17),
+            cosine: shiftedRadicalUnit(index, base: 11, sequenceSeed: sequenceSeed, stream: 23)
+        )
+        let localLight = view.basis.localDirection(sample.direction)
+        records.append(SIMD4<Float>(Float(localLight.x), Float(localLight.y), Float(localLight.z), Float(sample.pdf)))
+    }
+    return records
+}
+
+private func profileHeldOutCandidateOnMetal(
+    probes: [SyntheticHDRProbe], samplers: [HDRImportanceSampler], views: [HeldView],
+    materials: [ProbeMaterial]
+) throws -> HDRMetalProfileReport {
+    guard let device = MTLCreateSystemDefaultDevice() else {
+        return HDRMetalProfileReport(status: "unavailable", deviceName: nil,
+                                     unavailableReason: "MTLCreateSystemDefaultDevice returned nil in this execution context",
+                                     profiles: [])
+    }
+    guard let queue = device.makeCommandQueue() else {
+        throw HDRImportanceError.failed("Metal command queue unavailable")
+    }
+    let library: any MTLLibrary
+    do {
+        library = try device.makeLibrary(source: heldOutHDRMetalKernel, options: nil)
+    } catch {
+        throw HDRImportanceError.failed("Metal held-out shader compilation failed: \(error)")
+    }
+    guard let function = library.makeFunction(name: "evaluateHeldOutHDR") else {
+        throw HDRImportanceError.failed("Metal held-out function unavailable")
+    }
+    let pipeline: any MTLComputePipelineState
+    do {
+        pipeline = try device.makeComputePipelineState(function: function)
+    } catch {
+        throw HDRImportanceError.failed("Metal held-out pipeline creation failed: \(error)")
+    }
+
+    let outputWidth = 320
+    let outputHeight = 180
+    let outputCount = outputWidth * outputHeight
+    let queryCount = views.count * materials.count
+    let outputBytes = outputCount * MemoryLayout<SIMD4<Float>>.stride
+    let queryBytes = queryCount * MemoryLayout<HDRGPUCase>.stride
+    let maximumSampleBytes = queryCount * 512 * 2 * MemoryLayout<SIMD4<Float>>.stride
+    let maximumBufferBytes = max(outputBytes, queryBytes, maximumSampleBytes)
+    let metalByteBudget = outputBytes + queryBytes + maximumSampleBytes
+        + probes.reduce(0) { $0 + $1.rgba16FloatBytes }
+    guard device.recommendedMaxWorkingSetSize == 0
+            || UInt64(metalByteBudget) <= device.recommendedMaxWorkingSetSize / 8,
+          UInt64(maximumBufferBytes) <= device.maxBufferLength else {
+        throw HDRImportanceError.failed("held-out Metal profile allocation budget")
+    }
+    guard let output = device.makeBuffer(length: outputBytes,
+                                         options: .storageModeShared) else {
+        throw HDRImportanceError.failed("held-out Metal output allocation")
+    }
+
+    func makeEnvironmentTexture(_ probe: SyntheticHDRProbe) throws -> any MTLTexture {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: probe.width, height: probe.height, mipmapped: false
+        )
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw HDRImportanceError.failed("held-out environment texture allocation")
+        }
+        var pixels = [UInt16]()
+        pixels.reserveCapacity(probe.texelCount * 4)
+        for color in probe.pixels {
+            pixels.append(Float16(color.x).bitPattern)
+            pixels.append(Float16(color.y).bitPattern)
+            pixels.append(Float16(color.z).bitPattern)
+            pixels.append(Float16(1).bitPattern)
+        }
+        pixels.withUnsafeBytes { raw in
+            if let baseAddress = raw.baseAddress {
+                texture.replace(region: MTLRegionMake2D(0, 0, probe.width, probe.height), mipmapLevel: 0,
+                                withBytes: baseAddress, bytesPerRow: probe.width * 8)
+            }
+        }
+        return texture
+    }
+
+    func execute(texture: any MTLTexture, records: any MTLBuffer, queries: any MTLBuffer,
+                 count: Int, proposal: HDRGGXProposal) throws -> (Double, [SIMD4<Float>]) {
+        let params = [UInt32(outputWidth), UInt32(outputHeight), UInt32(views.count * materials.count),
+                      UInt32(count), proposal == .visibleNormalMIS ? UInt32(1) : UInt32(0)]
+        guard let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else {
+            throw HDRImportanceError.failed("held-out Metal command creation")
+        }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(texture, index: 0)
+        encoder.setBuffer(records, offset: 0, index: 0)
+        encoder.setBuffer(queries, offset: 0, index: 1)
+        encoder.setBuffer(output, offset: 0, index: 2)
+        encoder.setBytes(params, length: MemoryLayout<UInt32>.stride * params.count, index: 3)
+        encoder.dispatchThreads(MTLSize(width: outputWidth, height: outputHeight, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { throw HDRImportanceError.failed("held-out Metal command failed") }
+        let values = output.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        return ((command.gpuEndTime - command.gpuStartTime) * 1_000,
+                (0..<(views.count * materials.count)).map { values[$0] })
+    }
+
+    var profiles = [HDRMetalProfile]()
+    for (probeIndex, probe) in probes.enumerated() {
+        let texture = try makeEnvironmentTexture(probe)
+        let sampler = samplers[probeIndex]
+        var queries = [HDRGPUCase]()
+        queries.reserveCapacity(queryCount)
+        var seeds = [UInt64]()
+        for (viewIndex, view) in views.enumerated() {
+            for (materialIndex, material) in materials.enumerated() {
+                queries.append(HDRGPUCase(
+                    view: metalFloat4(view.vector), tangent: metalFloat4(view.basis.tangent),
+                    bitangent: metalFloat4(view.basis.bitangent), normal: metalFloat4(view.normal),
+                    material: [Float(material.roughness), Float(probeBase.x), Float(probeBase.y), Float(probeBase.z)]
+                ))
+                seeds.append(UInt64(probeIndex * 10_000 + viewIndex * 100 + materialIndex * 10))
+            }
+        }
+        guard let queryBuffer = queries.withUnsafeBytes({ raw in
+            raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
+        }) else { throw HDRImportanceError.failed("held-out Metal query buffer") }
+
+        for proposal in [HDRGGXProposal.ndfMIS, .visibleNormalMIS] {
+            for count in [64, 512] {
+                var allRecords = [SIMD4<Float>]()
+                allRecords.reserveCapacity(queries.count * count * 2)
+                for (viewIndex, view) in views.enumerated() {
+                    for (materialIndex, material) in materials.enumerated() {
+                        allRecords += heldOutMetalSamples(
+                            probe: probe, sampler: sampler, material: material, view: view, count: count,
+                            sequenceSeed: seeds[viewIndex * materials.count + materialIndex], proposal: proposal
+                        )
+                    }
+                }
+                guard let records = allRecords.withUnsafeBytes({ raw in
+                    raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
+                }) else { throw HDRImportanceError.failed("held-out Metal proposal buffer") }
+
+                _ = try execute(texture: texture, records: records, queries: queryBuffer, count: count, proposal: proposal)
+                var elapsed = [Double]()
+                var gpuValues = [SIMD4<Float>]()
+                for _ in 0..<7 {
+                    let result = try execute(texture: texture, records: records, queries: queryBuffer,
+                                             count: count, proposal: proposal)
+                    elapsed.append(result.0)
+                    gpuValues = result.1
+                }
+                let ordered = elapsed.sorted()
+                var maxAbsolute = 0.0
+                var maxRelative = 0.0
+                for caseIndex in 0..<queries.count {
+                    let viewIndex = caseIndex / materials.count
+                    let materialIndex = caseIndex % materials.count
+                    let view = views[viewIndex]
+                    let material = materials[materialIndex]
+                    let cpu = arbitraryHDRMIS(
+                        probe: probe, sampler: sampler, material: material, view: view, count: count,
+                        sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true
+                    )
+                    let gpu = gpuValues[caseIndex]
+                    for channel in 0..<3 {
+                        let error = abs(Double(gpu[channel]) - cpu[channel])
+                        maxAbsolute = max(maxAbsolute, error)
+                        maxRelative = max(maxRelative, error / max(1e-5, abs(cpu[channel])))
+                    }
+                }
+                profiles.append(HDRMetalProfile(
+                    fixture: probe.name, proposal: proposal.rawValue, samplesPerProposal: count,
+                    outputWidth: outputWidth, outputHeight: outputHeight,
+                    timingSamples: elapsed.count,
+                    medianGPUTimeMilliseconds: ordered[ordered.count / 2],
+                    minimumGPUTimeMilliseconds: ordered.first ?? 0,
+                    maximumGPUTimeMilliseconds: ordered.last ?? 0,
+                    maximumAbsoluteOutputError: maxAbsolute, maximumRelativeOutputError: maxRelative
+                ))
+            }
+        }
+    }
+    return HDRMetalProfileReport(status: "completed", deviceName: device.name,
+                                 unavailableReason: nil, profiles: profiles)
+}
+
+func runHeldOutHDRSpecularReport() throws {
+    let probes = try makeHeldOutHDRProbes()
+    let views = heldOutHDRViews()
+    let materials = heldOutHDRRoughnesses.enumerated().map { index, roughness in
+        ProbeMaterial(label: "heldout-smooth-metal-\(index)", metallic: 1, roughness: roughness)
+    }
+    let samplers = try probes.map { try HDRImportanceSampler(probe: $0) }
+    let pdfConsistencyError = samplers.map(aliasPDFConsistencyError).max() ?? 0
+    guard pdfConsistencyError <= 1e-5 else {
+        throw HDRImportanceError.failed("held-out alias sample/PDF mismatch \(pdfConsistencyError)")
+    }
+
+    let oracleStart = ProcessInfo.processInfo.systemUptime
+    var oracleResults = [String: (coarse: SIMD3<Double>, fine: SIMD3<Double>, refined: SIMD3<Double>)]()
+    for (probe, view, material) in probes.flatMap({ probe in
+        views.flatMap { view in materials.map { (probe, view, $0) } }
+    }) {
+        let key = "\(probe.name)/\(view.name)/\(material.label)"
+        let coarse = arbitraryHDRSpecularOracle(
+            probe: probe, material: material, view: view, polarCount: 512, azimuthCount: 1_024
+        )
+        let fine = arbitraryHDRSpecularOracle(
+            probe: probe, material: material, view: view, polarCount: 1_024, azimuthCount: 2_048
+        )
+        let refined = arbitraryHDRSpecularOracle(
+            probe: probe, material: material, view: view, polarCount: 2_048, azimuthCount: 4_096
+        )
+        oracleResults[key] = (coarse, fine, refined)
+    }
+    let oracleMilliseconds = (ProcessInfo.processInfo.systemUptime - oracleStart) * 1_000
+
+    var measurements = [HDRHeldOutCaseMeasurement]()
+    var candidateMilliseconds = [String: [String: Double]]()
+    for (probeIndex, probe) in probes.enumerated() {
+        let sampler = samplers[probeIndex]
+        for (viewIndex, view) in views.enumerated() {
+            for (materialIndex, material) in materials.enumerated() {
+                let key = "\(probe.name)/\(view.name)/\(material.label)"
+                guard let oracle = oracleResults[key] else { throw HDRImportanceError.failed("held-out oracle result missing") }
+                let coarseFineAgreement = heldOutOracleConverged(oracle.coarse, oracle.fine)
+                let fineReferenceAgreement = heldOutOracleConverged(oracle.fine, oracle.refined)
+                var methodMeasurements = [String: [HDRHeldOutSequenceMeasurement]]()
+                for proposal in [HDRGGXProposal.ndfMIS, .visibleNormalMIS] {
+                    var counts = [HDRHeldOutSequenceMeasurement]()
+                    for count in heldOutHDRSampleCounts {
+                        let sequenceCount = 8
+                        var outcomes = [HDRHeldOutCandidateOutcome]()
+                        outcomes.reserveCapacity(sequenceCount)
+                        for sequence in 0..<sequenceCount {
+                            let start = ProcessInfo.processInfo.systemUptime
+                            let seed = UInt64(probeIndex * 10_000 + viewIndex * 100 + materialIndex * 10)
+                                &+ UInt64(sequence) &* 100_003
+                            let value = arbitraryHDRMIS(
+                                probe: probe, sampler: sampler, material: material, view: view,
+                                count: count, sequenceSeed: seed, proposal: proposal, shiftGGXSamples: true
+                            )
+                            candidateMilliseconds[proposal.rawValue, default: [:]][String(count), default: 0]
+                                += (ProcessInfo.processInfo.systemUptime - start) * 1_000
+                            let outcome = HDRHeldOutCandidateOutcome(value: value, reference: oracle.refined)
+                            outcomes.append(outcome)
+                        }
+                        guard outcomes.count == sequenceCount else { throw HDRImportanceError.failed("held-out sequence missing") }
+                        counts.append(HDRHeldOutSequenceMeasurement(
+                            samplesPerProposal: count, firstSequence: outcomes[0],
+                            passingSequences: outcomes.filter(\.passed).count, sequenceCount: outcomes.count,
+                            sequenceOutcomes: outcomes
+                        ))
+                    }
+                    methodMeasurements[proposal.rawValue] = counts
+                }
+                measurements.append(HDRHeldOutCaseMeasurement(
+                    fixture: probe.name, view: view.name, nDotV: view.nv, normal: view.normal,
+                    viewDirection: view.worldVector, roughness: material.roughness, metallic: material.metallic,
+                    coarseOracle: oracle.coarse, fineOracle: oracle.fine, reference: oracle.refined,
+                    coarseFineAgreement: coarseFineAgreement, fineReferenceAgreement: fineReferenceAgreement,
+                    referenceConverged: fineReferenceAgreement,
+                    referenceSamples: 2_048 * 4_096,
+                    candidates: methodMeasurements
+                ))
+            }
+        }
+    }
+
+    let summaries = [HDRGGXProposal.ndfMIS, .visibleNormalMIS].flatMap { proposal in
+        heldOutHDRSampleCounts.map { count in
+            let caseSequences = measurements.compactMap { $0.candidates[proposal.rawValue] }
+                .compactMap { $0.first(where: { $0.samplesPerProposal == count }) }
+            let first = caseSequences.map(\.firstSequence)
+            let missesAcrossSequences = caseSequences.reduce(0) { $0 + $1.sequenceCount - $1.passingSequences }
+            return HDRHeldOutCountSummary(
+                proposal: proposal.rawValue, samplesPerProposal: count, cases: first.count,
+                firstSequenceMisses: first.filter { !$0.passed }.count,
+                sequenceVariantsPerCase: caseSequences.first?.sequenceCount ?? 0,
+                sequenceVariantMisses: missesAcrossSequences,
+                firstSequenceMeanMaximumAbsoluteError: first.map(\.maximumAbsoluteError).reduce(0, +) / Double(max(1, first.count)),
+                firstSequenceMaximumAbsoluteError: first.map(\.maximumAbsoluteError).max() ?? 0,
+                firstSequenceMaximumRelativeError: first.map(\.maximumRelativeError).max() ?? 0
+            )
+        }
+    }
+
+    guard measurements.count == probes.count * views.count * materials.count else {
+        throw HDRImportanceError.failed("held-out case coverage")
+    }
+    let metalProfile = try profileHeldOutCandidateOnMetal(
+        probes: probes, samplers: samplers, views: views, materials: materials
+    )
+    let manifest = HDRHeldOutManifest(
+        schemaVersion: 1,
+        scope: "frozen synthetic held-out gate; CPU oracle and candidate comparison, plus an optional compute-only Metal profile; not a runtime IBL result",
+        oracle: "double-precision outgoing-hemisphere GGX Cook-Torrance midpoint quadrature; separable Smith visibility; bilinear lat-long radiance; 512x1024, 1024x2048, 2048x4096 polar/azimuth tiers",
+        samplingMethod: "balanced MIS between NDF-GGX or Heitz isotropic GGX visible normals and the same Walker alias environment proposal; both GGX proposal sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11",
+        tolerance: "per channel abs(error) <= max(0.01 linear radiance, 3% of reference); oracle convergence max(0.005, 1% of finer value)",
+        metalProfileMethod: "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs",
+        sampleCountsPerProposal: heldOutHDRSampleCounts, sequenceShiftsPerCase: 8,
+        fixtureDigests: probes.map(heldOutFixtureDigest), fixtures: probes.map(\.name),
+        fixtureDimensions: [probes[0].width, probes[0].height], caseCount: measurements.count,
+        aliasTableBytes: samplers.reduce(0) { $0 + $1.logicalTableBytes },
+        aliasPDFConsistencyError: pdfConsistencyError, oracleMilliseconds: oracleMilliseconds,
+        candidateMilliseconds: candidateMilliseconds, metalProfile: metalProfile,
+        summaries: summaries, measurements: measurements
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    let data = try encoder.encode(manifest)
+    guard let output = String(data: data, encoding: .utf8) else {
+        throw HDRImportanceError.failed("held-out manifest encoding")
+    }
+    print(output)
 }
 
 func runArbitraryHDRImportanceReport() throws {

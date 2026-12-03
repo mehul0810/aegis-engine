@@ -232,6 +232,32 @@ result. Visible gameplay and production adaptation quality remain open.
 
 `swift run -c release aegis-benchmark --ibl-hdr-importance-report` evaluates a CPU-only Walker alias environment proposal against an independent outgoing-hemisphere integral. Three synthetic 64×32 maps cover a city dusk, bright gallery panels, and a uniform calibration control across 96 map/view/material cases. Eight deterministic Cranley–Patterson shifts per case passed the 0.02 linear / 5% per-channel quality gate at 1,024 samples per proposal (0/768 misses). At 512 samples, three of 768 shifted sequences miss; at 256, seven miss; at 64, 63 miss. The maps and alias tables use 49,152 and 98,304 logical bytes respectively. This is offline CPU quality evidence only: it has no GPU implementation, authored HDR input, or runtime timing, and 1,024 samples per proposal is not a runtime budget. See [ADR 0072](Documentation/adr/0072-arbitrary-hdr-specular-mis-reference.md).
 
+### Held-out arbitrary-HDR smooth-metal gate
+
+Run `python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"` to validate the frozen two-map synthetic fixture set, its SHA-256 fingerprints, all 48 map/view/roughness cases, the independently converged Double hemisphere references (recomputed from the serialized oracle tiers), and candidate errors recomputed from every serialized shifted radiance. The quality tolerance is `abs(error) <= max(0.01 linear, 3% of reference)` per channel. The final `2048×4096` quadrature tier converged against the preceding tier on all 48 cases. Both samplers use matched shifted GGX coordinates and the same environment-alias proposal.
+
+Miss counts aggregate all eight deterministic sequence shifts (384 candidate results per row). The error statistics below are for the first deterministic shift in each case (48 results per row).
+
+| Candidate | Samples per proposal | Shifted misses / 384 | First-shift mean max-channel absolute error | First-shift maximum absolute error | First-shift maximum relative error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NDF-GGX MIS | 512 | 23 | 0.00899 | 0.20507 | 16.10% |
+| Visible-normal GGX MIS | 512 | 15 | 0.00599 | 0.16294 | 19.72% |
+| NDF-GGX MIS | 1,024 | 15 | 0.00430 | 0.04837 | 15.81% |
+| Visible-normal GGX MIS | 1,024 | 9 | 0.00389 | 0.03843 | 8.19% |
+
+Both methods still miss the numerical gate at 1,024 samples per proposal, so no runtime method is selected. The per-channel error threshold is stricter than the older 96-case reference. On this host the oracle ran in 25.14 seconds; aggregate candidate evaluation over 48 cases and eight shifts took 153.01 ms for NDF and 176.19 ms for visible-normal MIS at 1,024 samples per proposal. Those are CPU benchmark totals, not frame timings.
+
+The optional physical Metal probe ran on an Apple M1 Max using 320×180 outputs, one warmup and seven timed dispatches. Each output evaluates two proposals over 64 or 512 precomputed samples per proposal. Times below are median GPU milliseconds with the measured min–max range:
+
+| Synthetic map | Samples per proposal | NDF-GGX MIS | Visible-normal MIS |
+| --- | ---: | ---: | ---: |
+| Sun slit | 64 | 0.907 (0.725–1.803) | 0.561 (0.545–0.563) |
+| Sun slit | 512 | 4.284 (4.281–5.889) | 4.284 (4.279–4.439) |
+| Gallery panels | 64 | 0.541 (0.539–0.554) | 0.540 (0.539–0.554) |
+| Gallery panels | 512 | 4.251 (4.242–4.796) | 4.247 (4.238–4.370) |
+
+GPU output matched the Double CPU candidate within `6.39e-5` maximum absolute error and `0.030%` maximum relative error across the profile set. This is a compute-evaluation measurement only: directions and environment PDFs are generated on the CPU and uploaded; timings exclude GPU proposal generation, alias construction and PDF calculation, upload, render-graph/scene work, temporal processing, and display. Among the seven timed samples, the 512-sample NDF sun-slit run had a 5.89 ms maximum, while the visible-normal run reached 4.44 ms. These single-run timings remain preliminary and are not a full IBL cost or frame-budget result. No authored HDR input, reference scene transitions, or native renderer lighting was tested. [Held-out synthetic maps and per-case errors](Documentation/development/heldout-hdr-specular-reference.svg). See [ADR 0089](Documentation/adr/0089-held-out-hdr-specular-gate.md).
+
 ### Static-mesh runtime format
 
 Run `swift run -c release aegis-benchmark --static-mesh-format-check` to compare runtime decoding of the same V5 mesh through JSON and Binary Runtime Container V2. The deterministic matched fixture has 1,024 vertices, 1,922 triangles, one 128×128 sRGB base-color map, and one 128×128 linear metallic–roughness map. Each invocation performs 8 warmups and 80 serial decodes per format with alternating order; the report checks decoded `SceneMesh` equality and prints package bytes plus CPU p50/p95. One release run on an Apple ARM64 Mac with macOS 27.0.1 and Swift 6.4 reported JSON size 314,647 bytes versus 191,992 binary bytes (39.0% smaller), with JSON decode p50/p95 of 5.760/5.947 ms and binary V2 decode p50/p95 of 0.521/0.538 ms. The same run decoded a 4,255,208-byte V2 pack containing one 1,024×1,024 RGBA8 base-color map at p50/p95 of 10.824/11.019 ms after 8 warmups and across 80 serial samples. These are single-run synthetic CPU measurements, not a production asset latency baseline. The measurements exclude glTF import, GPU upload, mip generation, physical texture residency, rendering, and authored production assets, and they do not prove whole-game performance.

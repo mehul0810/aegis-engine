@@ -675,8 +675,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and a CPU arbitrary-HDR alias MIS reference against numerical controls. PlanarReflectionView supplies an experimental mirrored projection and clip plane for local geometry.",
-      "limitations": "The lower-budget image estimator misses a smooth-metal case. The arbitrary-HDR CPU reference has no GPU runtime result; analytic MIS has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.",
+      "summary": "Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and arbitrary-HDR alias MIS estimators against numerical controls. A frozen held-out smooth-metal gate compares NDF-GGX with view-aware visible-normal GGX MIS against an independent Double hemisphere oracle. PlanarReflectionView supplies an experimental mirrored projection and clip plane for local geometry.",
+      "limitations": "The lower-budget image estimator misses a smooth-metal case. Both arbitrary-HDR MIS candidates miss the frozen 48-case synthetic gate at 1,024 samples per proposal. The optional M1 Max Metal profile measures only BRDF evaluation with CPU-precomputed directions/PDFs, not GPU proposal generation or a full renderer workload. The analytic MIS path has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/adr/0018-prefiltered-probe-evaluation.md",
@@ -687,6 +687,10 @@
         "Benchmarks/GPU/DirectionalProbeSampling.swift",
         "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
         "Scripts/test-ibl-hdr-importance.py",
+        "Documentation/adr/0089-held-out-hdr-specular-gate.md",
+        "Scripts/test-ibl-hdr-heldout.py",
+        "Scripts/render-ibl-hdr-heldout-reference.py",
+        "Documentation/development/heldout-hdr-specular-reference.svg",
         "Sources/Core/PlanarReflectionView.swift",
         "Tests/Unit/PlanarReflectionViewTests.swift",
         "Documentation/adr/0078-planar-reflection-view.md"
@@ -1003,18 +1007,21 @@
         "diffuse_image_based_lighting",
         "specular_image_lighting_and_reflections"
       ],
-      "nextGate": "Resolve a held-out environment-lighting reference failure with an independent numerical oracle before selecting an integrated specular IBL method; validate visual output and matched GPU cost. Preservation-branch evidence and remaining work: Reduce the arbitrary-HDR candidate toward a plausible per-pixel budget or evaluate a view-aware prefilter against the same oracle; then measure a GPU candidate in the combined scene and inspect the native sample before considering runtime integration.",
-      "technicalDebt": "Current lighting and material paths are opt-in lab references. Specular IBL, representative automatic exposure and production color validation remain open. Preservation-branch evidence and remaining work: The CPU arbitrary-HDR alias MIS reference passes its synthetic quality gate at 1,024 samples per proposal but has no measured runtime budget. No arbitrary-HDR GPU shader, authored panorama test, specular probe residency, probe blending, or calibrated exposure/tone/color path is integrated.",
+      "nextGate": "Find a specular candidate that passes the frozen 48-case arbitrary-HDR smooth-metal oracle at a plausible per-pixel budget, then implement GPU proposal generation, compare matched full-path GPU costs in a representative combined scene, produce reference images, and inspect the native sample before considering renderer integration.",
+      "technicalDebt": "Current lighting and material paths are opt-in lab references. The frozen issue #7 oracle converges on 48 synthetic cases, but NDF-GGX and visible-normal MIS retain 15/384 and 9/384 shifted misses at 1,024 samples per proposal. The optional M1 Max Metal profile evaluates CPU-precomputed samples only; it is not a GPU proposal or runtime implementation. Authored panorama validation, specular probe residency/blending, representative automatic exposure, and calibrated production color remain open.",
       "securityRisks": "Bound probe dimensions, mip chains, sample counts, and GPU allocation before upload or dispatch.",
-      "performanceBottlenecks": "No combined representative scene captures for shader cost, bandwidth, overdraw, temporal stability, or residency. Preservation-branch evidence and remaining work: The 16,384-sample-per-proposal CPU estimator has no GPU cost measurement; no combined representative scene captures shader cost, bandwidth, overdraw, temporal stability, or residency.",
-      "hardwareValidationGaps": "Synthetic offscreen readbacks do not prove a moving authored environment on the native display. Preservation-branch evidence and remaining work: The arbitrary-HDR experiment is CPU-only and synthetic. It does not prove GPU output, a moving authored environment on the native display, or Apple Silicon frame headroom.",
+      "performanceBottlenecks": "No combined representative scene captures for shader cost, bandwidth, overdraw, temporal stability, or residency. The 320x180 M1 Max probe measures only BRDF and bilinear environment lookup over precomputed samples; its seven-run 512-sample medians were 4.25–4.28 ms and excluded proposal generation, upload, scene work, and temporal processing.",
+      "hardwareValidationGaps": "The synthetic Metal profile does not prove a moving authored environment on the native display, 4K frame headroom, or visual transitions with diffuse, local light, shadows and exposure. Authored HDR input and production-scene acceptance remain untested.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
         "Documentation/architecture/render-roadmap.md",
         "PERFORMANCE.md",
         "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
         "Scripts/test-ibl-hdr-importance.py",
-        "Documentation/adr/0072-arbitrary-hdr-specular-mis-reference.md"
+        "Documentation/adr/0072-arbitrary-hdr-specular-mis-reference.md",
+        "Documentation/adr/0089-held-out-hdr-specular-gate.md",
+        "Scripts/test-ibl-hdr-heldout.py",
+        "Documentation/development/heldout-hdr-specular-reference.svg"
       ]
     },
     {

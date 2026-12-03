@@ -36,6 +36,8 @@ jobs:
         run: python3 Scripts/compile-metal-shaders.py
       - name: Check arbitrary-HDR specular sampling against the independent oracle
         run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - name: Check held-out HDR specular cases and candidate errors
+        run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Compare generic scene LOD submission on Metal
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-lod-report
