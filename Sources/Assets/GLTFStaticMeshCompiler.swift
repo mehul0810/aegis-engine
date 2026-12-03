@@ -547,17 +547,18 @@ public enum GLTFStaticMeshCompiler {
         var decodedBaseColorBytes = 0
         var decodedMaterialDataBytes = 0
         let materials = try raw.map { item in
-            let material = try object(item, allowed: ["pbrMetallicRoughness", "normalTexture"],
+            guard let fields = item as? [String: Any] else { throw GLTFStaticMeshCompilerError.unsupported }
+            let base = try baseColorParametersV1(fields)
+            guard base.alpha == .opaque else { throw StaticMaterialAlphaError.maskPackUnavailable }
+            let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "alphaMode", "alphaCutoff"],
                                       required: ["pbrMetallicRoughness"])
             let pbr = try object(material["pbrMetallicRoughness"],
                                  allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture",
                                            "metallicRoughnessTexture"],
                                  required: [])
-            let colorValues = try pbr["baseColorFactor"].map { try numberVector($0, count: 4) } ?? [1, 1, 1, 1]
             let metallicValue = try pbr["metallicFactor"].map(number) ?? 1
             let roughnessValue = try pbr["roughnessFactor"].map(number) ?? 1
-            guard colorValues.allSatisfy({ (0...1).contains($0) }), colorValues[3] == 1,
-                  (0...1).contains(metallicValue), (0...1).contains(roughnessValue) else {
+            guard (0...1).contains(metallicValue), (0...1).contains(roughnessValue) else {
                 throw GLTFStaticMeshCompilerError.unsupported
             }
             let minFilter = (pbr["metallicRoughnessTexture"] != nil || material["normalTexture"] != nil) ? 9987 : 9729
@@ -658,12 +659,26 @@ public enum GLTFStaticMeshCompiler {
             } else {
                 normalMap = nil
             }
-            return Material(color: [Float(colorValues[0]), Float(colorValues[1]), Float(colorValues[2])],
+            return Material(color: base.color,
                             metallic: Float(metallicValue), roughness: Float(roughnessValue),
                             baseColor: baseColor, metallicRoughnessMap: metallicRoughnessMap,
                             normalMap: normalMap)
         }
         return (materials, usedTextures)
+    }
+
+    static func baseColorParametersV1(_ material: [String: Any]) throws -> (color: SIMD3<Float>, alpha: StaticMaterialAlphaV1) {
+        let pbr = try material["pbrMetallicRoughness"].map {
+            guard let object = $0 as? [String: Any] else { throw GLTFStaticMeshCompilerError.malformed }
+            return object
+        }
+        let values = try pbr?["baseColorFactor"].map { try numberVector($0, count: 4) } ?? [1, 1, 1, 1]
+        let alpha = try StaticMaterialAlphaV1(mode: material["alphaMode"].map(stringValue),
+                                              cutoff: material["alphaCutoff"].map(number), factor: values[3])
+        guard values.prefix(3).allSatisfy({ (0...1).contains($0) }) else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
+        return ([Float(values[0]), Float(values[1]), Float(values[2])], alpha)
     }
 
     private struct Texture {
