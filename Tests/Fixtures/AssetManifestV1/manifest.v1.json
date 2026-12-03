@@ -1,0 +1,49 @@
+{
+  "assets": [
+    {
+      "id": "street.corner.synthetic.v1",
+      "provenance": {
+        "creator": "AEGIS project fixture",
+        "description": "Original synthetic street-corner surface fixture authored for offline asset-manifest regression; contains no third-party content.",
+        "origin": "original"
+      },
+      "source": "street-corner.gltf",
+      "sourceSha256": "cb7ef42d6e96d598465c0c04c701641d952de5dde57f51527a702385a5dfc15f"
+    }
+  ],
+  "conventions": {
+    "baseColor": "sRGB",
+    "coordinateSystem": "right-handed-y-up-z-forward",
+    "distanceUnit": "meter",
+    "frontFace": "counter-clockwise",
+    "metallicRoughness": "linear",
+    "normalMap": "linear"
+  },
+  "features": {
+    "rejected": [
+      "external-resources",
+      "multiple-scenes-or-meshes",
+      "non-identity-node-transforms",
+      "skins-and-animation",
+      "non-triangle-or-unindexed-primitives",
+      "transparency",
+      "unknown-extensions",
+      "unsupported-texture-formats"
+    ],
+    "supported": [
+      "gltf-2.0-json",
+      "one-scene",
+      "one-identity-node",
+      "one-static-mesh",
+      "indexed-triangle-primitives",
+      "embedded-buffer",
+      "opaque-metallic-roughness-factors",
+      "embedded-base-color-png-jpeg",
+      "embedded-metallic-roughness-png",
+      "embedded-normal-png-with-authored-tangents"
+    ]
+  },
+  "outputFormat": "aegis-static-mesh-json-v5",
+  "profile": "aegis-static-gltf-v1",
+  "schemaVersion": 1
+}

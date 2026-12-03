@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Exercise the versioned offline asset manifest through the Swift compiler CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+MANIFEST = REPOSITORY / "Tests/Fixtures/AssetManifestV1/manifest.v1.json"
+SOURCE = MANIFEST.parent / "street-corner.gltf"
+COMPILER_SCRIPT = REPOSITORY / "Scripts/compile-asset-manifest.py"
+
+
+def run_compiler(manifest: Path, output: Path, executable: Path,
+                 timeout: float = 30) -> tuple[subprocess.CompletedProcess, float]:
+    started = time.perf_counter()
+    result = subprocess.run(
+        [sys.executable, str(COMPILER_SCRIPT), str(manifest), str(output), "--compiler", str(executable)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
+    return result, (time.perf_counter() - started) * 1000
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(message)
+
+
+def load_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def copy_fixture(destination: Path) -> tuple[Path, Path]:
+    destination.mkdir()
+    copied_manifest = destination / MANIFEST.name
+    copied_source = destination / SOURCE.name
+    shutil.copyfile(MANIFEST, copied_manifest)
+    shutil.copyfile(SOURCE, copied_source)
+    return copied_manifest, copied_source
+
+
+def load_build_tool():
+    spec = importlib.util.spec_from_file_location("asset_manifest_build_tool", COMPILER_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise SystemExit("could not load the asset manifest publication helper")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: test-asset-manifest.py /path/to/aegis-benchmark")
+    executable = Path(sys.argv[1]).resolve()
+    if not executable.is_file():
+        raise SystemExit(f"compiler executable not found: {executable}")
+
+    with tempfile.TemporaryDirectory(prefix="aegis-asset-manifest-") as temporary:
+        root = Path(temporary)
+        outputs = [root / "first-build", root / "second-build"]
+        elapsed_ms = []
+        for output in outputs:
+            result, elapsed = run_compiler(MANIFEST, output, executable)
+            elapsed_ms.append(elapsed)
+            if result.returncode != 0:
+                raise SystemExit(f"valid manifest failed:\n{result.stdout}{result.stderr}")
+
+        first_files = sorted(path.name for path in outputs[0].iterdir())
+        second_files = sorted(path.name for path in outputs[1].iterdir())
+        require(first_files == second_files == [
+            "compiled-manifest.v1.json", "street.corner.synthetic.v1.mesh.json"
+        ], "clean compiles emitted an unexpected file set")
+        for filename in first_files:
+            require((outputs[0] / filename).read_bytes() == (outputs[1] / filename).read_bytes(),
+                    f"clean compiles differed byte-for-byte in {filename}")
+
+        source_bytes = SOURCE.read_bytes()
+        pack_path = outputs[0] / "street.corner.synthetic.v1.mesh.json"
+        pack_bytes = pack_path.read_bytes()
+        lock = load_json(outputs[0] / "compiled-manifest.v1.json")
+        pack = load_json(pack_path)
+        entry = lock["assets"][0]
+        require(lock["schemaVersion"] == 1 and lock["profile"] == "aegis-static-gltf-v1",
+                "compiled manifest lost its versioned profile")
+        require(lock["sourceManifestSha256"] == hashlib.sha256(MANIFEST.read_bytes()).hexdigest(),
+                "compiled manifest source hash did not match the input manifest")
+        compiler_hash = hashlib.sha256()
+        with executable.open("rb") as compiler_stream:
+            for chunk in iter(lambda: compiler_stream.read(1024 * 1024), b""):
+                compiler_hash.update(chunk)
+        require(lock["compiler"]["sha256"] == compiler_hash.hexdigest()
+                and set(lock["compiler"]["host"]) == {"system", "release", "machine"},
+                "compiled manifest did not identify its compiler and host environment")
+        require(entry["sourceSha256"] == hashlib.sha256(source_bytes).hexdigest(),
+                "source content hash did not match the fixture bytes")
+        require(entry["packSha256"] == hashlib.sha256(pack_bytes).hexdigest()
+                and entry["packBytes"] == len(pack_bytes), "compiled pack hash or byte count was incorrect")
+        require(entry["provenance"]["origin"] == "original", "fixture provenance was not preserved")
+        require(pack.get("version") == 5 and len(pack.get("vertices", [])) == 8
+                and len(pack.get("indices", [])) == 12 and len(pack.get("materials", [])) == 2
+                and len(pack.get("submeshes", [])) == 2,
+                "compiled V5 pack did not contain the expected two-surface street-corner fixture")
+
+        unsupported_root = root / "unsupported-input"
+        unsupported_manifest, unsupported_source = copy_fixture(unsupported_root)
+        unsupported_document = load_json(unsupported_source)
+        unsupported_document["buffers"][0]["uri"] = "../external.bin"
+        unsupported_source.write_text(json.dumps(unsupported_document, sort_keys=True, separators=(",", ":")) + "\n",
+                                      encoding="utf-8")
+        unsupported_manifest_document = load_json(unsupported_manifest)
+        unsupported_manifest_document["assets"][0]["sourceSha256"] = hashlib.sha256(
+            unsupported_source.read_bytes()).hexdigest()
+        unsupported_manifest.write_text(json.dumps(unsupported_manifest_document, sort_keys=True, indent=2) + "\n",
+                                        encoding="utf-8")
+        unsupported_output = root / "unsupported-output"
+        result, _ = run_compiler(unsupported_manifest, unsupported_output, executable)
+        require(result.returncode != 0 and "street.corner.synthetic.v1" in result.stderr
+                and "street-corner.gltf" in result.stderr and not unsupported_output.exists(),
+                "unsupported external-resource input did not fail cleanly with source context")
+
+        stale_root = root / "stale-source-hash"
+        stale_manifest, stale_source = copy_fixture(stale_root)
+        stale_source.write_bytes(stale_source.read_bytes() + b" ")
+        stale_output = root / "stale-output"
+        result, _ = run_compiler(stale_manifest, stale_output, executable)
+        require(result.returncode != 0 and "SHA-256 mismatch" in result.stderr and not stale_output.exists(),
+                "manifest source hash mismatch was not rejected before compilation")
+
+        path_root = root / "dot-segment-path"
+        path_manifest, _ = copy_fixture(path_root)
+        path_document = load_json(path_manifest)
+        path_document["assets"][0]["source"] = "./street-corner.gltf"
+        path_manifest.write_text(json.dumps(path_document, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        path_output = root / "dot-segment-output"
+        result, _ = run_compiler(path_manifest, path_output, executable)
+        require(result.returncode != 0 and "dot segments" in result.stderr and not path_output.exists(),
+                "manifest dot-segment source path was not rejected before compilation")
+
+        fifo_root = root / "fifo-source"
+        fifo_manifest, fifo_source = copy_fixture(fifo_root)
+        fifo_source.unlink()
+        os.mkfifo(fifo_source)
+        fifo_output = root / "fifo-output"
+        result, _ = run_compiler(fifo_manifest, fifo_output, executable, timeout=5)
+        require(result.returncode != 0 and "regular file" in result.stderr and not fifo_output.exists(),
+                "named-pipe source was not rejected promptly as a non-regular file")
+
+        deep_manifest = root / "deeply-nested.json"
+        deep_manifest.write_text("[" * 1500 + "0" + "]" * 1500, encoding="utf-8")
+        deep_output = root / "deep-output"
+        result, _ = run_compiler(deep_manifest, deep_output, executable, timeout=5)
+        require(result.returncode != 0 and "Traceback" not in result.stderr and not deep_output.exists(),
+                "deeply nested JSON did not fail cleanly without a traceback")
+
+        surrogate_root = root / "invalid-unicode"
+        surrogate_manifest, _ = copy_fixture(surrogate_root)
+        surrogate_document = load_json(surrogate_manifest)
+        surrogate_document["assets"][0]["provenance"]["creator"] = "\ud800"
+        surrogate_manifest.write_text(json.dumps(surrogate_document, sort_keys=True, indent=2) + "\n",
+                                       encoding="utf-8")
+        surrogate_output = root / "surrogate-output"
+        result, _ = run_compiler(surrogate_manifest, surrogate_output, executable, timeout=5)
+        require(result.returncode != 0 and "valid Unicode" in result.stderr
+                and "Traceback" not in result.stderr and not surrogate_output.exists(),
+                "lone-surrogate manifest string did not fail cleanly")
+
+        existing_output = root / "existing-output"
+        existing_output.mkdir()
+        marker = existing_output / "keep.txt"
+        marker.write_text("preserve", encoding="utf-8")
+        result, _ = run_compiler(MANIFEST, existing_output, executable)
+        require(result.returncode != 0 and marker.read_text(encoding="utf-8") == "preserve",
+                "compiler overwrote an existing output directory")
+
+        build_tool = load_build_tool()
+        raced_stage = root / "raced-stage"
+        raced_stage.mkdir()
+        staged_file = raced_stage / "compiled-manifest.v1.json"
+        staged_file.write_text("complete", encoding="utf-8")
+        raced_output = root / "raced-output"
+        require(not build_tool.os.path.lexists(raced_output), "race fixture destination was not initially absent")
+        raced_output.mkdir()  # Simulate another writer creating an empty target after preflight.
+        try:
+            build_tool.publish_staging_directory(raced_stage, raced_output)
+        except build_tool.ManifestError as error:
+            require("refusing to replace" in str(error), "race rejection did not explain the no-replace result")
+        else:
+            raise SystemExit("atomic publication replaced a destination created after preflight")
+        require(raced_output.is_dir() and not list(raced_output.iterdir()) and staged_file.read_text() == "complete",
+                "race rejection changed the existing output or lost the staged compilation")
+
+    print(
+        "Asset manifest v1: clean builds matched byte-for-byte; source, manifest, pack, and compiler identity verified; "
+        f"pack={entry['packBytes']} bytes; end-to-end invocation times={elapsed_ms[0]:.3f} ms and "
+        f"{elapsed_ms[1]:.3f} ms; unsupported external resource, stale hash, FIFO, malformed Unicode/depth, "
+        "destination race, and overwrite rejection passed. "
+        "No GPU upload measurement was performed."
+    )
+
+
+if __name__ == "__main__":
+    main()

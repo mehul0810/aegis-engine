@@ -1,7 +1,108 @@
 import AegisPhysics
+import Foundation
 import XCTest
 
+private final class PhysicsWorldAdmissionResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var worlds: [PhysicsWorld] = []
+    private var capacityFailures = 0
+    private var unexpectedFailures = 0
+
+    func attemptCreation() {
+        do {
+            let world = try PhysicsWorld(maxBodies: 1)
+            lock.lock()
+            worlds.append(world)
+            lock.unlock()
+        } catch let error as PhysicsError {
+            lock.lock()
+            if error == .capacityReached {
+                capacityFailures += 1
+            } else {
+                unexpectedFailures += 1
+            }
+            lock.unlock()
+        } catch {
+            lock.lock()
+            unexpectedFailures += 1
+            lock.unlock()
+        }
+    }
+
+    func counts() -> (worlds: Int, capacityFailures: Int, unexpectedFailures: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (worlds.count, capacityFailures, unexpectedFailures)
+    }
+
+    func releaseAll() {
+        lock.lock()
+        worlds.removeAll()
+        lock.unlock()
+    }
+}
+
 final class PhysicsWorldTests: XCTestCase {
+    func testWorldAdmissionIsBoundedAndReopensAfterRelease() throws {
+        XCTAssertEqual(PhysicsWorld.maximumActiveWorlds, 8)
+        XCTAssertEqual(PhysicsWorld.scratchAllocatorCapacityBytesPerWorld, 16 * 1024 * 1024)
+
+        var worlds: [PhysicsWorld] = []
+        for _ in 0..<PhysicsWorld.maximumActiveWorlds {
+            worlds.append(try PhysicsWorld(maxBodies: 1))
+        }
+        XCTAssertThrowsError(try PhysicsWorld(maxBodies: 1)) { error in
+            XCTAssertEqual(error as? PhysicsError, .capacityReached)
+        }
+        XCTAssertThrowsError(try worlds[0].clone()) { error in
+            XCTAssertEqual(error as? PhysicsError, .capacityReached)
+        }
+
+        worlds.removeFirst()
+        let replacement = try PhysicsWorld(maxBodies: 1)
+        worlds.removeAll()
+        withExtendedLifetime(replacement) {}
+    }
+
+    func testConcurrentWorldAdmissionRejectsExcessWorlds() throws {
+        let attempts = PhysicsWorld.maximumActiveWorlds * 2
+        let results = PhysicsWorldAdmissionResults()
+
+        DispatchQueue.concurrentPerform(iterations: attempts) { _ in
+            results.attemptCreation()
+        }
+
+        let counts = results.counts()
+        XCTAssertEqual(counts.worlds, PhysicsWorld.maximumActiveWorlds)
+        XCTAssertEqual(counts.capacityFailures, attempts - PhysicsWorld.maximumActiveWorlds)
+        XCTAssertEqual(counts.unexpectedFailures, 0)
+        results.releaseAll()
+
+        let replacement = try PhysicsWorld(maxBodies: 1)
+        withExtendedLifetime(replacement) {}
+    }
+
+    func testRepeatedWorldCreationAndSynchronizedCalls() throws {
+        for _ in 0..<24 {
+            let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+            let body = try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5], motion: .dynamic)
+
+            DispatchQueue.concurrentPerform(iterations: 4) { _ in
+                for _ in 0..<20 {
+                    do {
+                        try world.step(seconds: 1 / 60)
+                        _ = try world.transform(of: body)
+                    } catch {
+                        XCTFail("Serialized world operation failed: \(error)")
+                    }
+                }
+            }
+
+            let position = try world.transform(of: body).position
+            XCTAssertTrue(position.x.isFinite && position.y.isFinite && position.z.isFinite)
+        }
+    }
+
     func testCapsuleCharacterWalksJumpsAndReturnsToGround() throws {
         let world = try PhysicsWorld(maxBodies: 4)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
