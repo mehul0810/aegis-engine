@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Compile a bounded AEGIS v1 asset manifest with the existing Swift importer."""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_SOURCE_BYTES = 24 * 1024 * 1024
+MAX_TOTAL_SOURCE_BYTES = 64 * 1024 * 1024
+MAX_ASSETS = 32
+MAX_TOTAL_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_PACK_BYTES = 768 * 1024
+MAX_COMPILER_BYTES = 512 * 1024 * 1024
+
+PROFILE = "aegis-static-gltf-v1"
+OUTPUT_FORMAT = "aegis-static-mesh-json-v5"
+CONVENTIONS = {
+    "distanceUnit": "meter",
+    "coordinateSystem": "right-handed-y-up-z-forward",
+    "frontFace": "counter-clockwise",
+    "baseColor": "sRGB",
+    "metallicRoughness": "linear",
+    "normalMap": "linear",
+}
+SUPPORTED_FEATURES = [
+    "gltf-2.0-json",
+    "one-scene",
+    "one-identity-node",
+    "one-static-mesh",
+    "indexed-triangle-primitives",
+    "embedded-buffer",
+    "opaque-metallic-roughness-factors",
+    "embedded-base-color-png-jpeg",
+    "embedded-metallic-roughness-png",
+    "embedded-normal-png-with-authored-tangents",
+]
+REJECTED_FEATURES = [
+    "external-resources",
+    "multiple-scenes-or-meshes",
+    "non-identity-node-transforms",
+    "skins-and-animation",
+    "non-triangle-or-unindexed-primitives",
+    "transparency",
+    "unknown-extensions",
+    "unsupported-texture-formats",
+]
+
+
+class ManifestError(Exception):
+    pass
+
+
+def object_without_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ManifestError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def reject_non_json_constant(value):
+    raise ManifestError(f"invalid JSON number {value!r}")
+
+
+def read_regular_file(path: Path, limit: int, label: str) -> bytes:
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ManifestError(f"{label}: cannot open regular file without following a symlink: {error}") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ManifestError(f"{label}: input must be a regular file")
+        if metadata.st_size <= 0 or metadata.st_size > limit:
+            raise ManifestError(f"{label}: file size must be between 1 and {limit} bytes")
+        chunks = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(descriptor, min(64 * 1024, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ManifestError(f"{label}: file exceeds the {limit}-byte limit")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def require_object(value, label: str) -> dict:
+    if not isinstance(value, dict):
+        raise ManifestError(f"{label}: expected an object")
+    return value
+
+
+def require_exact_keys(value: dict, required: set[str], optional: set[str], label: str) -> None:
+    missing = required - value.keys()
+    extra = value.keys() - required - optional
+    if missing:
+        raise ManifestError(f"{label}: missing field(s): {', '.join(sorted(missing))}")
+    if extra:
+        raise ManifestError(f"{label}: unsupported field(s): {', '.join(sorted(extra))}")
+
+
+def parse_manifest(raw: bytes, path: Path) -> dict:
+    try:
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=object_without_duplicate_keys,
+            parse_constant=reject_non_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ManifestError, RecursionError) as error:
+        raise ManifestError(f"manifest {path}: invalid UTF-8 JSON: {error}") from error
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise ManifestError(f"manifest {path}: strings must contain valid Unicode scalar values") from error
+        elif isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    manifest = require_object(document, "manifest")
+    require_exact_keys(
+        manifest,
+        {"schemaVersion", "profile", "conventions", "features", "outputFormat", "assets"},
+        set(),
+        "manifest",
+    )
+    if type(manifest["schemaVersion"]) is not int or manifest["schemaVersion"] != 1:
+        raise ManifestError("manifest.schemaVersion: only version 1 is supported")
+    if manifest["profile"] != PROFILE:
+        raise ManifestError(f"manifest.profile: expected {PROFILE!r}")
+    if manifest["outputFormat"] != OUTPUT_FORMAT:
+        raise ManifestError(f"manifest.outputFormat: only {OUTPUT_FORMAT!r} is supported")
+    if manifest["conventions"] != CONVENTIONS:
+        raise ManifestError("manifest.conventions: values must match the v1 unit, coordinate, and color contract")
+    features = require_object(manifest["features"], "manifest.features")
+    require_exact_keys(features, {"supported", "rejected"}, set(), "manifest.features")
+    if features["supported"] != SUPPORTED_FEATURES or features["rejected"] != REJECTED_FEATURES:
+        raise ManifestError("manifest.features: lists must match the compiler's explicit v1 supported/rejected profile")
+    assets = manifest["assets"]
+    if not isinstance(assets, list) or not 1 <= len(assets) <= MAX_ASSETS:
+        raise ManifestError(f"manifest.assets: expected 1 to {MAX_ASSETS} entries")
+
+    seen_ids = set()
+    seen_sources = set()
+    for index, raw_asset in enumerate(assets):
+        label = f"manifest.assets[{index}]"
+        asset = require_object(raw_asset, label)
+        require_exact_keys(asset, {"id", "source", "sourceSha256", "provenance"}, set(), label)
+        asset_id = asset["id"]
+        if not isinstance(asset_id, str) or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", asset_id) is None:
+            raise ManifestError(f"{label}.id: expected a stable lowercase ID of 1 to 64 safe characters")
+        if asset_id in seen_ids:
+            raise ManifestError(f"{label}.id: duplicate stable ID {asset_id!r}")
+        seen_ids.add(asset_id)
+
+        source = asset["source"]
+        if not isinstance(source, str) or "\\" in source or "\x00" in source:
+            raise ManifestError(f"{label}.source: expected a repository-relative POSIX path")
+        source_parts = source.split("/")
+        if source.startswith("/") or any(part in ("", ".", "..") for part in source_parts):
+            raise ManifestError(f"{label}.source: absolute paths and dot segments are not allowed")
+        relative = PurePosixPath(*source_parts)
+        if relative.suffix != ".gltf":
+            raise ManifestError(f"{label}.source: v1 accepts only .gltf source files")
+        if source in seen_sources:
+            raise ManifestError(f"{label}.source: source path is already assigned to another asset")
+        seen_sources.add(source)
+
+        digest = asset["sourceSha256"]
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ManifestError(f"{label}.sourceSha256: expected 64 lowercase hexadecimal characters")
+
+        provenance = require_object(asset["provenance"], f"{label}.provenance")
+        require_exact_keys(provenance, {"origin", "creator", "description"}, {"license"},
+                           f"{label}.provenance")
+        origin = provenance["origin"]
+        if not isinstance(origin, str) or origin not in ("original", "third_party"):
+            raise ManifestError(f"{label}.provenance.origin: expected 'original' or 'third_party'")
+        for field in ("creator", "description"):
+            if not isinstance(provenance[field], str) or not provenance[field].strip():
+                raise ManifestError(f"{label}.provenance.{field}: expected a non-empty string")
+        if origin == "third_party" and (
+            not isinstance(provenance.get("license"), str) or not provenance["license"].strip()
+        ):
+            raise ManifestError(f"{label}.provenance.license: required for third-party content")
+        if "license" in provenance and (
+            not isinstance(provenance["license"], str) or not provenance["license"].strip()
+        ):
+            raise ManifestError(f"{label}.provenance.license: expected a non-empty string")
+    return manifest
+
+
+def safe_source_path(root: Path, source: str, label: str) -> Path:
+    candidate = root.joinpath(*PurePosixPath(source).parts)
+    cursor = root
+    for part in PurePosixPath(source).parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ManifestError(f"{label}: source path contains a symlink")
+    return candidate
+
+
+def write_new_file(path: Path, data: bytes) -> None:
+    with path.open("xb") as stream:
+        stream.write(data)
+
+
+def canonical_json(document: dict) -> bytes:
+    return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def hash_regular_file(path: Path, limit: int, label: str) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ManifestError(f"{label}: cannot open file for hashing: {error}") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0 or metadata.st_size > limit:
+            raise ManifestError(f"{label}: expected a regular file between 1 and {limit} bytes")
+        digest = hashlib.sha256()
+        total = 0
+        while total <= limit:
+            chunk = os.read(descriptor, min(1024 * 1024, limit + 1 - total))
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ManifestError(f"{label}: file exceeds the {limit}-byte limit")
+        return digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+
+def publish_staging_directory(staging: Path, destination: Path) -> None:
+    if sys.platform != "darwin":
+        raise ManifestError("atomic no-replace publication currently requires macOS renameatx_np")
+    try:
+        renameatx_np = ctypes.CDLL(None, use_errno=True).renameatx_np
+    except AttributeError as error:
+        raise ManifestError("atomic no-replace publication requires renameatx_np") from error
+    renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameatx_np.restype = ctypes.c_int
+    directory_fd = os.open(destination.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                           | getattr(os, "O_CLOEXEC", 0))
+    try:
+        # RENAME_EXCL (0x00000004) is defined by macOS sys/stdio.h.
+        result = renameatx_np(directory_fd, os.fsencode(staging.name), directory_fd,
+                              os.fsencode(destination.name), 0x00000004)
+        if result != 0:
+            code = ctypes.get_errno()
+            if code == errno.EEXIST:
+                raise ManifestError(f"output directory appeared during compilation; refusing to replace it: {destination}")
+            raise OSError(code, os.strerror(code), str(destination))
+    finally:
+        os.close(directory_fd)
+
+
+def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path) -> None:
+    manifest_bytes = read_regular_file(manifest_path, MAX_MANIFEST_BYTES, "manifest")
+    manifest = parse_manifest(manifest_bytes, manifest_path)
+    manifest_root = manifest_path.parent.resolve()
+    assets = sorted(manifest["assets"], key=lambda item: item["id"])
+
+    output = Path(os.path.abspath(output_path))
+    if os.path.lexists(output):
+        raise ManifestError(f"output directory already exists; refusing to overwrite: {output}")
+    compiler = Path(os.path.realpath(compiler_path))
+    if not compiler.is_file() or not os.access(compiler, os.X_OK):
+        raise ManifestError(f"compiler is not an executable file: {compiler}")
+    compiler_hash = hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable")
+
+    inputs = []
+    total_source_bytes = 0
+    for asset in assets:
+        label = f"asset {asset['id']!r} source {asset['source']!r}"
+        source_path = safe_source_path(manifest_root, asset["source"], label)
+        source_bytes = read_regular_file(source_path, MAX_SOURCE_BYTES, label)
+        total_source_bytes += len(source_bytes)
+        if total_source_bytes > MAX_TOTAL_SOURCE_BYTES:
+            raise ManifestError(f"asset {asset['id']!r}: manifest exceeds the {MAX_TOTAL_SOURCE_BYTES}-byte aggregate source limit")
+        actual_hash = hashlib.sha256(source_bytes).hexdigest()
+        if actual_hash != asset["sourceSha256"]:
+            raise ManifestError(
+                f"{label}: SHA-256 mismatch; manifest has {asset['sourceSha256']}, source has {actual_hash}"
+            )
+        inputs.append((asset, source_bytes))
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.stage-", dir=output.parent))
+    try:
+        compiled_assets = []
+        total_output_bytes = 0
+        for index, (asset, source_bytes) in enumerate(inputs):
+            source_snapshot = staging / f".source-{index}.gltf"
+            pack_name = f"{asset['id']}.mesh.json"
+            pack_path = staging / pack_name
+            write_new_file(source_snapshot, source_bytes)
+            started = time.perf_counter()
+            try:
+                result = subprocess.run(
+                    [str(compiler), "--compile-static-gltf", str(source_snapshot), str(pack_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ManifestError(
+                    f"asset {asset['id']!r} source {asset['source']!r}: compiler exceeded 120 seconds"
+                ) from error
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            source_snapshot.unlink(missing_ok=True)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip()
+                suffix = f": {detail}" if detail else ""
+                raise ManifestError(
+                    f"asset {asset['id']!r} source {asset['source']!r}: compiler rejected input "
+                    f"(exit {result.returncode}){suffix}"
+                )
+            pack_bytes = read_regular_file(pack_path, MAX_PACK_BYTES, f"compiled pack for {asset['id']!r}")
+            total_output_bytes += len(pack_bytes)
+            if total_output_bytes > MAX_TOTAL_OUTPUT_BYTES:
+                raise ManifestError(f"manifest exceeds the {MAX_TOTAL_OUTPUT_BYTES}-byte aggregate output limit")
+            pack_hash = hashlib.sha256(pack_bytes).hexdigest()
+            compiled_assets.append({
+                "id": asset["id"],
+                "source": asset["source"],
+                "sourceSha256": asset["sourceSha256"],
+                "provenance": asset["provenance"],
+                "pack": pack_name,
+                "packSha256": pack_hash,
+                "packBytes": len(pack_bytes),
+            })
+            if result.stdout.strip():
+                print(result.stdout.strip())
+            print(f"Asset {asset['id']}: compiler invocation {elapsed_ms:.3f} ms; pack SHA-256 {pack_hash}")
+
+        if hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable") != compiler_hash:
+            raise ManifestError("compiler executable changed during compilation; refusing an unidentifiable build")
+        lock = {
+            "schemaVersion": 1,
+            "profile": PROFILE,
+            "sourceManifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "compiler": {
+                "sha256": compiler_hash,
+                "host": {
+                    "system": platform.system(),
+                    "release": platform.release(),
+                    "machine": platform.machine(),
+                },
+            },
+            "conventions": manifest["conventions"],
+            "features": manifest["features"],
+            "outputFormat": OUTPUT_FORMAT,
+            "assets": compiled_assets,
+        }
+        write_new_file(staging / "compiled-manifest.v1.json", canonical_json(lock))
+        if os.path.lexists(output):
+            raise ManifestError(f"output directory appeared during compilation; refusing to replace it: {output}")
+        publish_staging_directory(staging, output)
+        staging = None
+        print(f"Compiled manifest v1: {len(compiled_assets)} asset(s), {total_source_bytes} source bytes, "
+              f"{total_output_bytes} pack bytes; source manifest SHA-256 {lock['sourceManifestSha256']}.")
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="version 1 JSON manifest")
+    parser.add_argument("output_directory", type=Path, help="new directory for packs and compiled-manifest.v1.json")
+    parser.add_argument("--compiler", required=True, type=Path,
+                        help="path to the existing aegis-benchmark executable")
+    args = parser.parse_args()
+    try:
+        compile_manifest(args.manifest, args.output_directory, args.compiler)
+    except (ManifestError, OSError) as error:
+        print(f"asset manifest error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
