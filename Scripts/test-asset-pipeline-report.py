@@ -130,7 +130,12 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test-asset-pipeline-report.py /path/to/aegis-benchmark")
     with tempfile.TemporaryDirectory() as temporary:
-        check(str(Path(sys.argv[1]).resolve()), Path(temporary))
+        try:
+            check(str(Path(sys.argv[1]).resolve()), Path(temporary))
+        except subprocess.CalledProcessError as error:
+            sys.stderr.write(error.stdout)
+            sys.stderr.write(error.stderr)
+            raise
 
 
 if __name__ == "__main__":

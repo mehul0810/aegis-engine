@@ -23,3 +23,13 @@ For the opt-in Blender-to-Metal two-cell test, follow the
 [two-cell storefront benchmark](Documentation/development/two-cell-storefront.md).
 It uses temporary files and background runs only. It is separate from SwiftPM
 unit tests and the window smoke test.
+
+## Offline asset regressions
+
+After the release build, run the same synthetic asset-report fixture as baseline CI on a Mac with Metal access.
+
+    bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
+
+To include the headless rig regressions, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. Blender 5.3.0 and its bundled Python 3.13.13 with OpenUSD 26.08 were exercised locally.
+
+The runner prints versions and elapsed time for each requested fixture. It reports a skip for each omitted tool path and exits with a failure if the benchmark or any requested fixture fails.
