@@ -48,7 +48,7 @@ behavior remain unresolved.
 Synthetic tests fill the world cap, verify constructor and clone admission
 failures, release a world and verify slot reuse, race concurrent admission
 attempts, and repeat create/step/read/destroy cycles while making concurrent
-calls on one world. The targeted `PhysicsWorldTests` run passed 22 tests. Full
+calls on one world. The targeted `PhysicsWorldTests` run passed 23 tests. Full
 `swift test` and `swift build -c release` also passed. Metal-dependent rendering
 tests were skipped because no Metal device was available. These tests qualify
 the wrapper contract only; they do not exercise scratch-buffer exhaustion,
