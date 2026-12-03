@@ -802,7 +802,7 @@ fragment float4 street_fragment_material_mapped_shadow_environment(Varying in [[
 static float4 shade_frontage(Varying in, constant Camera &camera, constant InstancedMaterialPalette &palette,
                              constant float4 &settings, texture2d<float> baseColor, texture2d<float> dataMap,
                              bool hdr, float sunVisibility, float3 upper, float3 lower, bool environment) {
-    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(4));
     float2 uv = in.world.zy * settings.z;
     float3 base = baseColor.sample(tileSampler, uv).rgb;
     float4 data = dataMap.sample(tileSampler, uv);
@@ -817,7 +817,7 @@ static float4 shade_frontage(Varying in, constant Camera &camera, constant Insta
 static float4 shade_frontage_probe(Varying in, constant Camera &camera, constant InstancedMaterialPalette &palette,
                                    constant float4 &settings, texture2d<float> baseColor, texture2d<float> dataMap,
                                    bool hdr, float sunVisibility, constant float4 *coefficients) {
-    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear);
+    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(4));
     float2 uv = in.world.zy * settings.z;
     float3 base = baseColor.sample(tileSampler, uv).rgb;
     float4 data = dataMap.sample(tileSampler, uv);
