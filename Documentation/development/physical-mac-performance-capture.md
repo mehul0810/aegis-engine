@@ -1,0 +1,68 @@
+# Physical Mac performance capture contract
+
+Version 1 defines a bounded evidence bundle for separate, repeatable hardware baselines. The report script checks that three warmed captures use the same source build and deterministic route, then reports offscreen, newly rendered, and actually presented evidence independently.
+
+## Capture protocol
+
+Create one bundle per host profile. Each bundle contains `run-01`, `run-02`, and `run-03`. Use the same clean source revision, release binary, fixed-time input trace, scene settings, and display mode for all three runs. Warm up on that route for 60 seconds, then measure for 180 seconds. Those durations define the capture protocol only; they are not performance pass thresholds.
+
+The two profiles remain separate:
+
+| Host profile | Requested target | Required output | Required render mode |
+| --- | --- | --- | --- |
+| `m1_max_32gb` | 60 FPS | 3840×2160 | Native 3840×2160 internal pixels |
+| `base_m1_8gb` | 30 FPS | 3840×2160 | Reconstructed from a smaller, recorded internal size |
+
+Each host report must show the expected M1 GPU and unified memory, a display mode at least 3840×2160, and an active refresh rate that supports the target. `NativeHardwareReport` also records the display's advertised maximum separately from the active mode refresh.
+
+## Bundle files
+
+Each run contains:
+
+| File | Contents |
+| --- | --- |
+| `run.json` | Schema v1 run identity, target mode and capture-window display ID, source commit, build ID, executable SHA-256, toolchain, scene/settings fingerprint, route-trace path/hash, capture-window boundaries, presentation callback ledger, and representative pixel artifact paths. |
+| `settings.json` | Canonical compact JSON of the scene and rendering settings. It records the content version, render mode, target cadence and dimensions, explicit quality options, and reconstruction settings. Its path and SHA-256 appear in `run.json`. |
+| `hardware-report.json` | JSON from `aegis-demo --hardware-report`, captured on the physical host. Its display record includes a Core Graphics display ID that must match the capture window's screen ID in `run.json`. |
+| `route.json` | Fixed-time input events for one 240-second route, including warm-up and measurement. The three run files must hash identically. |
+| `rendered-frames.csv` | One row per newly rendered frame, with its timestamp, CPU and GPU time, internal/output dimensions, and decoded internal/output pixel SHA-256. Frame IDs start at 1 and are contiguous. |
+| `presentations.csv` | One row per actual presented drawable, with a unique presentation ID, rendered frame ID, and monotonic timestamp. Re-presented frame IDs are reported. |
+| `offscreen.csv` | Separate offscreen CPU/GPU timing samples with their own elapsed clock. These never count as presented or newly rendered frames. |
+| `resource-samples.csv` | Elapsed time, process physical footprint, Metal allocation, and a known thermal state (`nominal`, `fair`, `serious`, or `critical`). Samples must cover the measured window's start and finish with no gap over two seconds. |
+| `pixels/internal.png`, `pixels/output.png` | Full, non-interlaced 8-bit RGBA PNG captures from the same identified rendered frame. The reporter decodes and validates chunks, dimensions, checksums, and pixels. |
+
+The manifest shape is documented in [physical-mac-capture.schema.json](physical-mac-capture.schema.json). CSV column names and bounds are enforced by the report script. Bundle paths must remain relative, regular files; symlinks, missing fields, unknown frame references, mismatched route/build evidence, missing resources, and inconsistent pixel hashes are rejected.
+
+All interactive event timestamps use the same host monotonic clock measured from route start. The manifest records the measurement window as route seconds 60–240; frame, presentation, and resource samples must stay inside that window and cover its beginning and end. `captureEvidence` records accepted submissions, received and missing callbacks, invalid timestamps/pairs, pause boundaries, exclusions, interval count, rendered frame count, and offscreen sample count. The reporter reconciles each counter with its corresponding CSV and rejects missing callbacks, invalid samples, excluded submissions, pause boundaries, and counter/stream disagreement.
+
+The workload fingerprint is the stable scene ID plus SHA-256 of the included canonical settings JSON. The report requires non-empty `contentVersion`, `renderMode`, target cadence and dimensions, at least one explicit `qualityOptions` entry, and `reconstructionSettings` (`null` for native output, or a non-empty object with a method for reconstructed output). It recomputes the settings hash and requires the three runs to match it, the model identifier, macOS version, GPU, memory, display ID, display mode and refresh, source build, route trace, and target configuration.
+
+`cpu_ms` measures host wall time from the start of per-frame render work through command-buffer commit; it excludes GPU completion waits and presentation. `gpu_ms` measures the submitted Metal command buffer's GPU start-to-end duration. Offscreen timings use the same definitions but remain a separate data lane. Pixel digests cover decoded RGBA8 channel bytes in top-to-bottom row order, with no row padding, color transform, or alpha premultiplication; they do not hash PNG encoding, compression, or metadata.
+
+## Run and report
+
+On the physical Mac, first build the release sample with at most two Swift compiler jobs. The following command gathers a point-in-time hardware snapshot and does not open a window:
+
+```sh
+swift build -c release --jobs 2
+.build/release/aegis-demo --hardware-report > /path/to/run-01/hardware-report.json
+```
+
+The current CLI report describes `NSScreen.main`. The capture window must use that same display and record its Core Graphics display ID in `run.json`; if the route window uses another display, its producer must pass that window's `screen` to `NativeHardwareReport`. The reporter rejects mismatched IDs, so a main-screen snapshot cannot silently qualify evidence from a secondary display.
+
+Use the same built binary for all three runs. Capture the route and frame/resource streams using the instrumented producer for the route under study. The existing interactive sample can request a presentation-interval file with `--record-presentation PATH`, but that text file and its console summary alone do not satisfy this contract.
+
+After collecting all three runs, generate a machine-readable report at a new path:
+
+```sh
+python3 Scripts/report-physical-mac-captures.py /path/to/m1-max-bundle \
+  --output /path/to/m1-max-report.json
+```
+
+Repeat separately for `base_m1_8gb`. The script returns exit code 2 when required evidence is absent or inconsistent, and it refuses to overwrite an existing report. It reports p50/p95/p99 and maximum CPU, GPU, offscreen, and presentation intervals. It also reports memory high-water, sampled thermal states, repeated presented frame IDs, unpresented rendered frames, repeated output pixels, and diagnostic counts above the target frame budget. Hitch counts are diagnostic only; this contract sets no quality-floor or failure threshold.
+
+Every generated report sets `performanceTargets.status` to `unverified`. Complete metadata does not mean 4K/60 or 4K/30 passed. Establish quality floors and failure thresholds from the physical baselines before enabling any opt-in adaptation.
+
+## Current producer gap
+
+The v1 schema and validator are ready for synthetic evidence. The native sample currently exports a point-in-time hardware report and presentation intervals/resource summaries, but it does not export fixed-time route replay, per-frame CPU/GPU samples, rendered-frame IDs, callback counts scoped to a common measurement window, or paired internal/output PNGs. Until those producers are integrated with a representative route, no physical bundle can pass this report gate. This work has not captured or qualified either target machine.

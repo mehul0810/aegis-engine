@@ -37,9 +37,15 @@ final class NativeHardwareReportTests: XCTestCase {
     func testQualityDeviceUsesQueriedCeilingAndCallerBudgetWhenAvailable() async throws {
         try await MainActor.run {
             let report = NativeHardwareReport()
-            guard let gpu = report.gpu, let displayFPS = report.display?.advertisedMaximumFPS,
+            guard let gpu = report.gpu, let display = report.display,
+                  let displayFPS = display.advertisedMaximumFPS, let modeRefresh = display.modeRefreshHz,
+                  let displayID = display.displayID,
                   report.thermalState != "unknown", gpu.recommendedWorkingSetBytes > 0
             else { throw XCTSkip("Metal display capability snapshot unavailable") }
+            XCTAssertGreaterThan(displayID, 0)
+            XCTAssertGreaterThan(display.modeWidthPixels ?? 0, 0)
+            XCTAssertGreaterThan(display.modeHeightPixels ?? 0, 0)
+            XCTAssertGreaterThan(modeRefresh, 0)
             let policy = try XCTUnwrap(report.qualityDevice(physicalBudgetBytes: 128, gpuBudgetBytes: .max))
             XCTAssertEqual(policy.advertisedMaximumFPS, displayFPS)
             XCTAssertEqual(policy.physicalBudgetBytes, 128)
