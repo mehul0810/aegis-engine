@@ -31,6 +31,8 @@ Edit `Sources/PinnedScene/Fixtures/scene.json` to change the camera or the place
 bundled assets, then rebuild. The source accepts only its two named asset slots. Use the engine's
 validation and mesh resource APIs directly when building a game with its own data contract.
 
+See the [headless checkpoint smoke](CHECKPOINT.md) to save an approach and resume it in a fresh process.
+
 ## Local macOS app
 
 ```sh

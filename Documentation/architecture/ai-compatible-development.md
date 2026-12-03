@@ -20,6 +20,8 @@ An AEGIS game defines its total world extent, coordinate conventions, partitioni
 
 The bundled `StreetPack` is a lab-only scene format, currently limited to a 32 KiB input, 64 buildings, 8 interiors, a 256 m footprint, and ±1,024 m coordinates. It encodes the existing street lab assumptions and is not a general world or streaming API. The 0.25 km² first-game slice and 64+ km² long-term charter goals are game milestones, not engine limits.
 
+The [starter public API inventory](../development/starter-sdk-boundary.md) maps the pinned examples to their engine products, game-owned formats and open SDK contracts.
+
 ## Current onboarding sequence
 
 1. Read `CAPABILITIES.json`; open the linked source and tests before relying on a feature.
