@@ -42,7 +42,16 @@ struct SceneError: Error, CustomStringConvertible {
 }
 
 private func fixture(_ name: String, extension ext: String) throws -> URL {
-    guard let url = Bundle.module.url(forResource: name, withExtension: ext, subdirectory: "Fixtures") else {
+    let resources: Bundle
+    if Bundle.main.bundleURL.pathExtension == "app" {
+        // Native SwiftPM accessors can look beside Contents instead of inside Resources.
+        guard let url = Bundle.main.url(forResource: "PinnedScene_PinnedScene", withExtension: "bundle"),
+              let packaged = Bundle(url: url) else { throw SceneError("Missing packaged scene bundle") }
+        resources = packaged
+    } else {
+        resources = .module
+    }
+    guard let url = resources.url(forResource: name, withExtension: ext, subdirectory: "Fixtures") else {
         throw SceneError("Missing bundled fixture \(name).\(ext)")
     }
     return url
@@ -55,16 +64,20 @@ private func vector(_ values: [Float], named name: String) throws -> SIMD3<Float
     return SIMD3(values[0], values[1], values[2])
 }
 
-private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, Inspection) {
-    let handle = try FileHandle(forReadingFrom: fixture("scene", extension: "json"))
-    defer { try? handle.close() }
-    let limit = 8 * 1024
+private func readBounded(_ handle: FileHandle, limit: Int, name: String) throws -> Data {
     var data = Data()
     while data.count <= limit,
           let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
         data.append(chunk)
     }
-    guard !data.isEmpty, data.count <= limit else { throw SceneError("Scene fixture must be 1 to 8192 bytes") }
+    guard !data.isEmpty, data.count <= limit else { throw SceneError("\(name) must be 1 to \(limit) bytes") }
+    return data
+}
+
+private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, Inspection) {
+    let handle = try FileHandle(forReadingFrom: fixture("scene", extension: "json"))
+    defer { try? handle.close() }
+    let data = try readBounded(handle, limit: 8 * 1024, name: "Scene fixture")
     let source = try JSONDecoder().decode(SceneFile.self, from: data)
     guard source.version == 1 else { throw SceneError("Unsupported scene version \(source.version)") }
     guard (1...SceneMeshResourceTable.maximumEntries).contains(source.resources.count),
@@ -108,31 +121,40 @@ private final class PanelChallenge {
         var completed = false
     }
 
-    private let initial: BoxSceneSnapshot
-    private(set) var state = State()
+    static let markerOffset: Float = 2
+    static let movementRange: ClosedRange<Float> = -3...3
 
-    init(initial: BoxSceneSnapshot) {
+    static func canActivate(at offset: Float) -> Bool {
+        abs(offset - markerOffset) <= 0.2
+    }
+
+    private let initial: BoxSceneSnapshot
+    private(set) var state: State
+
+    init(initial: BoxSceneSnapshot, state: State = State()) {
+        self.state = state
         self.initial = initial
     }
 
     private func snapshot(for state: State) -> BoxSceneSnapshot? {
         let shift = SIMD3<Float>(state.offset, 0, 0)
         let color: SIMD3<Float> = state.completed ? [0.05, 0.9, 0.12] : [0.9, 0.48, 0.05]
-        guard let marker = BoxSceneSnapshot.Box(center: initial.eye + [2, -0.7, -4],
+        guard let marker = BoxSceneSnapshot.Box(center: initial.eye + [Self.markerOffset, -0.7, -4],
                                                 size: [0.45, 0.45, 0.45], linearColor: color) else { return nil }
         return BoxSceneSnapshot(eye: initial.eye + shift, target: initial.target + shift,
                                 boxes: [marker], meshPlacements: initial.meshPlacements)
     }
 
     func scene(table: SceneMeshResourceTable) throws -> NativeStreetScene {
-        guard let start = snapshot(for: State()),
+        guard let start = snapshot(for: state),
               let scene = NativeStreetScene(meshTable: table, snapshot: start, update: { [self] _, input in
                   var next = state
                   if input.reset {
                       next = State()
                   } else if !next.completed {
-                      next.offset = min(3, max(-3, next.offset + input.horizontal * Float(input.elapsedSeconds) * 3))
-                      if input.action, abs(next.offset - 2) <= 0.2 {
+                      let moved = next.offset + input.horizontal * Float(input.elapsedSeconds) * 3
+                      next.offset = min(Self.movementRange.upperBound, max(Self.movementRange.lowerBound, moved))
+                      if input.action, Self.canActivate(at: next.offset) {
                           next.completed = true
                       }
                   }
@@ -143,6 +165,45 @@ private final class PanelChallenge {
         return scene
     }
 
+}
+
+// The consumer persists only its own state. Meshes and snapshots are rebuilt from its scene.
+private struct PanelCheckpoint: Codable {
+    let version: Int
+    let state: PanelChallenge.State
+
+    @MainActor
+    static func read() throws -> PanelCheckpoint {
+        let data = try readBounded(.standardInput, limit: 1024, name: "Panel checkpoint")
+        guard !data.contains(0), String(data: data, encoding: .utf8) != nil else {
+            throw SceneError("Panel checkpoint must be UTF-8 JSON")
+        }
+        struct Header: Decodable { let version: Int }
+        let decoder = JSONDecoder()
+        let version = try decoder.decode(Header.self, from: data).version
+        guard version == 1 else { throw SceneError("Unsupported panel checkpoint version \(version)") }
+        let checkpoint = try decoder.decode(Self.self, from: data)
+        let state = checkpoint.state
+        guard PanelChallenge.movementRange.contains(state.offset),
+              !state.completed || PanelChallenge.canActivate(at: state.offset) else {
+            throw SceneError("Invalid panel checkpoint state")
+        }
+        return checkpoint
+    }
+}
+
+@MainActor
+private func approachPanel(_ session: NativeStreetSceneSession) {
+    for _ in 0..<40 {
+        session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
+    }
+}
+
+private struct ResumeReport: Encodable {
+    let restored: PanelChallenge.State
+    let restoredCameraOffset: Float
+    let afterAction: PanelChallenge.State
+    let snapshotChanged: Bool
 }
 
 private struct PlayReport: Encodable {
@@ -165,9 +226,7 @@ private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture
     let earlyAction = game.state
     let initialPixels = try capture?.render(session.snapshot)
     let initialCoverage = try initialPixels.flatMap { try capture?.firstMeshCoverage(session.snapshot, reference: $0) }
-    for _ in 0..<40 {
-        session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
-    }
+    approachPanel(session)
     let reached = game.state
     let reachedSnapshot = session.snapshot
     let reachedPixels = try capture?.render(session.snapshot)
@@ -196,14 +255,29 @@ private func printJSON(_ value: some Encodable) throws {
 do {
     let args = Array(CommandLine.arguments.dropFirst())
     guard args.isEmpty || args == ["--inspect"] || args == ["--play-check"] || args == ["--play-render-check"]
-            || args == ["--window-smoke"] else {
-        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--window-smoke]")
+            || args == ["--checkpoint"] || args == ["--resume-check"] || args == ["--window-smoke"] else {
+        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke]")
     }
     let (table, snapshot, inspection) = try loadScene()
     let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
                               playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
     if args == ["--inspect"] {
         try printJSON(inspection)
+    } else if args == ["--checkpoint"] {
+        let game = PanelChallenge(initial: snapshot)
+        let session = NativeStreetSceneSession(scene: try game.scene(table: table))
+        approachPanel(session)
+        try printJSON(PanelCheckpoint(version: 1, state: game.state))
+    } else if args == ["--resume-check"] {
+        let checkpoint = try PanelCheckpoint.read()
+        let game = PanelChallenge(initial: snapshot, state: checkpoint.state)
+        let session = NativeStreetSceneSession(scene: try game.scene(table: table))
+        let restored = game.state
+        let before = session.snapshot
+        session.advance(.init(elapsedSeconds: 0, action: true))
+        try printJSON(ResumeReport(restored: restored, restoredCameraOffset: before.eye.x - snapshot.eye.x,
+                                   afterAction: game.state,
+                                   snapshotChanged: before != session.snapshot))
     } else if args == ["--play-check"] || args == ["--play-render-check"] {
         let game = PanelChallenge(initial: snapshot)
         let capture = args == ["--play-render-check"] ? try PlayCapture(table: table, layout: layout) : nil

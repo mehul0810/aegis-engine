@@ -19,6 +19,11 @@ The window smoke check needs an unlocked macOS desktop session. It opens a backg
 
 To smoke-test the optional recorder without foregrounding a window, use `swift run -c release aegis-demo --window-smoke --record-presentation intervals.txt` with a new output path, then run the interval analyzer on that file. Check the summary for presented drawable dimensions and any incomplete or mixed-resolution capture. This short background capture tests the recording path only; it is not an interactive pacing baseline.
 
+For the opt-in Blender-to-Metal two-cell test, follow the
+[two-cell storefront benchmark](Documentation/development/two-cell-storefront.md).
+It uses temporary files and background runs only. It is separate from SwiftPM
+unit tests and the window smoke test.
+
 ## Offline asset regressions
 
 After the release build, run the same synthetic asset-report fixture as baseline CI on a Mac with Metal access.

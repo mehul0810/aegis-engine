@@ -20,6 +20,25 @@ public struct Skeleton: Sendable {
             self.scale = scale
         }
 
+        /// Both keyframe sampling and pose transitions interpolate in local joint space.
+        /// The caller supplies a finite weight in 0...1.
+        func interpolated(to other: Transform, weight: Float) -> Transform? {
+            let rotation = simd_slerp(simd_quatf(vector: rotationXYZW),
+                                      simd_quatf(vector: other.rotationXYZW), weight)
+            let t = translation * (1 - weight) + other.translation * weight
+            let s = scale * (1 - weight) + other.scale * weight
+            if let value = Transform(translation: t, rotationXYZW: rotation.vector, scale: s) { return value }
+
+            // Separately rounded products can lose a positive subnormal scale or overflow a
+            // finite translation. Retry the convex sum before rounding to Float in those cases.
+            func linear(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> SIMD3<Float> {
+                let t = Double(weight)
+                return SIMD3<Float>(SIMD3<Double>(a) * (1 - t) + SIMD3<Double>(b) * t)
+            }
+            return Transform(translation: linear(translation, other.translation), rotationXYZW: rotation.vector,
+                             scale: linear(scale, other.scale))
+        }
+
         /// Column vectors, right-handed rotation, local translation in metres, T * R * S.
         fileprivate var matrix: simd_float4x4 {
             let rotation = simd_float3x3(simd_quatf(vector: rotationXYZW))
@@ -90,9 +109,35 @@ public struct Skeleton: Sendable {
         return Pose(skeletonID: id, locals: localTransforms)
     }
 
+    /// Crossfades joint-local transforms between two poses on this ordered rig.
+    /// Supply a finite weight in 0...1. The endpoints return the exact input poses.
+    public func blendedPose(from source: Pose, to destination: Pose, weight: Float) -> Pose? {
+        guard (0...1).contains(weight), accepts(source), accepts(destination) else { return nil }
+        if weight == 0 { return source }
+        if weight == 1 { return destination }
+
+        var locals = [Transform]()
+        locals.reserveCapacity(joints.count)
+        for index in joints.indices {
+            let a = source.locals[index]
+            let b = destination.locals[index]
+            if a == b {
+                locals.append(a)
+            } else {
+                guard let local = a.interpolated(to: b, weight: weight) else { return nil }
+                locals.append(local)
+            }
+        }
+        return Pose(skeletonID: id, locals: locals)
+    }
+
+    private func accepts(_ pose: Pose) -> Bool {
+        pose.skeletonID == id && pose.locals.count == joints.count
+    }
+
     /// Matrices in skeleton space. A pose belongs to its game-assigned skeleton identity.
     public func globalMatrices(for pose: Pose) -> [simd_float4x4]? {
-        guard pose.skeletonID == id, pose.locals.count == joints.count else { return nil }
+        guard accepts(pose) else { return nil }
         return Self.globals(joints: joints, locals: pose.locals)
     }
 

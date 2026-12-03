@@ -31,6 +31,8 @@ Edit `Sources/PinnedScene/Fixtures/scene.json` to change the camera or the place
 bundled assets, then rebuild. The source accepts only its two named asset slots. Use the engine's
 validation and mesh resource APIs directly when building a game with its own data contract.
 
+See the [headless checkpoint smoke](CHECKPOINT.md) to save an approach and resume it in a fresh process.
+
 ## Local macOS app
 
 ```sh
@@ -44,8 +46,70 @@ The first command requires a new output directory with an existing parent. It bu
 `Package.resolved`, copies the executable and three SwiftPM resource bundles, and verifies
 a local ad hoc signature before writing the app. See [Apple's bundle layout](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle).
 
-This path uses the macOS SwiftPM resource accessor to locate app resources. It has been verified
-with Apple Swift 6.4 on macOS 27.0.1. A relocated bundle passed the objective readback with the
+The packaged sample reads its scene bundle from the app's Resources directory. Running the
+standalone SwiftPM executable uses its generated resource accessor. On an earlier build with
+Apple Swift 6.4 on macOS 27.0.1, a relocated bundle passed the objective readback with the
 original build directory out of the way. In the same session, both packaged and standalone
 background probes completed GPU work but received only zero presentation timestamps. Packaged
 visible presentation, older build toolchains, and older macOS versions still need verification. Developer ID signing, notarization, distribution, and production art remain open.
+
+### Headless relocation check
+
+From this sample directory, choose a new output directory with an existing parent:
+
+```sh
+python3 Scripts/check-relocated-app.py "/tmp/pinned scene relocation"
+```
+
+The fixture builds a disposable copy of the locked consumer with two Swift jobs, moves the signed
+app into the output directory, and deletes the temporary source and build products. It verifies
+the relocated signature and runs the existing `--inspect`, `--play-check`, and invalid-argument
+checks from an empty working directory with a clean environment. It leaves the app available for
+testing the same binary on another Mac.
+
+| macOS | Packaged headless evidence |
+| --- | --- |
+| 14 | Declared in the package and app plist. The tested arm64 executable records a 14.0 minimum. Runtime untested. |
+| 15 (arm64) | Hosted relocation recipe below. Packaged runtime unverified. |
+| 27.0.1 (arm64) | Local release build with Xcode 27.0 and Apple Swift 6.4. Relocated signature, scene inspection, deterministic objective/reset, and argument handling passed. |
+
+To check the floor, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
+executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
+against its packaged executable from an unrelated directory. Window presentation and Metal
+readbacks have their own checks.
+
+### Proposed hosted verification
+
+After checkout in the existing `macos-15` job, the following step exercises the Apple Silicon
+runner and leaves the relocated app in runner-local storage. The step selects the image's
+Xcode 26.3 for its process. GitHub retired the hosted macOS 14 image on November 2, 2026.
+[Runner labels](https://github.com/actions/runner-images#available-images) ·
+[macOS 15 arm64 toolchains](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md#xcode) ·
+[Retirement notice](https://blog.github.com/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/)
+
+```yaml
+      - name: Verify the relocated arm64 PinnedScene app
+        run: |
+          set -eu
+          sw_vers
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          xcrun swift --version
+          xcrun --sdk macosx --show-sdk-version
+          out="$(mktemp -d "$RUNNER_TEMP/pinned-scene.XXXXXXXX")/relocated app"
+          python3 Samples/PinnedScene/Scripts/check-relocated-app.py "$out"
+          app="$out/PinnedScene.app"
+          bin="$app/Contents/MacOS/PinnedScene"
+          test "$(lipo -archs "$bin")" = arm64
+          xcrun vtool -show-build "$bin" > "$out/build-version.txt"
+          cat "$out/build-version.txt"
+          test "$(awk '$1 == "platform" {print $2}' "$out/build-version.txt")" = MACOS
+          test "$(awk '$1 == "minos" {print $2}' "$out/build-version.txt")" = 14.0
+          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" = 14.0
+          codesign --verify --strict --verbose=2 "$app"
+          codesign -dv --verbose=3 "$app" 2> "$out/signature.txt"
+          grep -Fx 'Signature=adhoc' "$out/signature.txt"
+          shasum -a 256 "$bin"
+```

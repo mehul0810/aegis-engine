@@ -27,6 +27,10 @@ do {
         exit(EXIT_SUCCESS)
     }
     let routeArguments = Array(CommandLine.arguments.dropFirst())
+    if routeArguments == ["--reference-walk-check"] {
+        print(String(decoding: try referenceWalkCheck(), as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--temporal-residency-report"] {
         print(String(decoding: try await runTemporalResidencyReport(), as: UTF8.self))
         exit(EXIT_SUCCESS)
@@ -68,14 +72,19 @@ do {
     }
     if routeArguments.first == "--streamed-sector-route-report" {
         let goalPack: URL?
+        var twoCellStorefront = false
         if routeArguments.count == 1 {
             goalPack = nil
         } else if routeArguments.count == 3, routeArguments[1] == "--goal-pack", !routeArguments[2].hasPrefix("-") {
             goalPack = URL(fileURLWithPath: routeArguments[2])
+        } else if routeArguments.count == 3, routeArguments[1] == "--two-cell-storefront", !routeArguments[2].hasPrefix("-") {
+            goalPack = URL(fileURLWithPath: routeArguments[2])
+            twoCellStorefront = true
         } else {
             throw DemoArgumentsError.usage
         }
-        print(String(decoding: try await SectorRoute.verifyStreamed(measure: true, mappedGoalPack: goalPack), as: UTF8.self))
+        print(String(decoding: try await SectorRoute.verifyStreamed(measure: true, mappedGoalPack: goalPack,
+                                                                    twoCellStorefront: twoCellStorefront), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--async-sector-route-check"] {
@@ -367,7 +376,7 @@ do {
                             colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --snapshot-lab | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

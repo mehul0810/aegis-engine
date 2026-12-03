@@ -1,0 +1,101 @@
+import XCTest
+import simd
+import AegisCore
+
+final class SceneLocalLightTests: XCTestCase {
+    private func world(_ x: Double = 0, _ y: Double = 0, _ z: Double = 0) -> WorldPosition {
+        WorldPosition(meters: [x, y, z])!
+    }
+
+    private func view(_ id: UInt64, origin: WorldPosition, mask: UInt64 = .max,
+                      maximumOffset: Double = 100) -> SceneRenderView {
+        let camera = SceneCameraPose(position: origin, orientation: .identity)
+        let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
+                                                    aspectRatio: 1, nearPlaneMeters: 0.1,
+                                                    farPlaneMeters: 100)!
+        return SceneRenderView(identifier: SceneRenderIdentifier(rawValue: id)!,
+                               previousCameraPose: camera, currentCameraPose: camera,
+                               projection: projection, worldOrigin: origin,
+                               maximumAxisOffsetMeters: maximumOffset, visibilityMask: mask)!
+    }
+
+    private func light(_ id: UInt64, position: WorldPosition = WorldPosition(meters: .zero)!,
+                       mask: UInt64 = .max, cone: SceneSpotCone? = nil) -> SceneLocalLight {
+        SceneLocalLight(identifier: SceneRenderIdentifier(rawValue: id)!, position: position,
+                        linearColor: [1, 0.5, 0.25], intensity: 4, rangeMeters: 2,
+                        visibilityMask: mask, spotCone: cone)!
+    }
+
+    func testViewMasksOrderOriginAndBudgetRejection() throws {
+        let origin = world(1_000_000_000_000)
+        let first = light(8, position: world(1_000_000_000_002), mask: 1)
+        let second = light(3, position: world(1_000_000_000_003), mask: 1)
+        let other = light(5, position: world(1_000_000_000_004), mask: 2)
+        let set = try XCTUnwrap(SceneLocalLightSet([first, other, second]))
+        let a = try XCTUnwrap(set.selected(in: view(1, origin: origin, mask: 1), maximumLights: 2))
+        XCTAssertEqual(a.map(\.light.identifier.rawValue), [3, 8])
+        XCTAssertEqual(a.map(\.localPosition), [[3, 0, 0], [2, 0, 0]])
+        let b = try XCTUnwrap(set.selected(in: view(2, origin: origin, mask: 2), maximumLights: 1))
+        XCTAssertEqual(b.map(\.light.identifier.rawValue), [5])
+        XCTAssertNil(set.selected(in: view(1, origin: origin, mask: 1), maximumLights: 1))
+        XCTAssertNil(set.selected(in: view(1, origin: origin), maximumLights: 33))
+        XCTAssertNil(set.selected(in: view(1, origin: origin), maximumLights: -1))
+        XCTAssertEqual(try XCTUnwrap(set.selected(in: view(1, origin: origin, mask: 0), maximumLights: 0)).count, 0)
+        let shifted = try XCTUnwrap(set.selected(in: view(1, origin: world(1_000_000_000_001), mask: 1), maximumLights: 2))
+        XCTAssertEqual(shifted[1].localPosition, [1, 0, 0])
+        XCTAssertEqual(try XCTUnwrap(a[1].radiance(at: [3, 0, 0])),
+                       try XCTUnwrap(shifted[1].radiance(at: [2, 0, 0])))
+        XCTAssertNil(set.selected(in: view(1, origin: origin, mask: 1, maximumOffset: 1), maximumLights: 2))
+        XCTAssertNotNil(set.selected(in: view(1, origin: origin, mask: 0, maximumOffset: 1), maximumLights: 0))
+    }
+
+    func testPointFalloffAndSpotCutoff() throws {
+        let point = try XCTUnwrap(SceneLocalLightSet([light(1)])?.selected(in: view(1, origin: world()), maximumLights: 1)?.first)
+        XCTAssertEqual(try XCTUnwrap(point.radiance(at: .zero)), [4, 2, 1])
+        let atOne = try XCTUnwrap(point.radiance(at: [1, 0, 0]))
+        XCTAssertEqual(atOne.x, 1.125, accuracy: 0.00001)
+        XCTAssertEqual(atOne.y, 0.5625, accuracy: 0.00001)
+        XCTAssertEqual(try XCTUnwrap(point.radiance(at: [2, 0, 0])), .zero)
+        XCTAssertEqual(try XCTUnwrap(point.radiance(at: [3, 0, 0])), .zero)
+        XCTAssertNil(point.radiance(at: [.nan, 0, 0]))
+        let cone = try XCTUnwrap(SceneSpotCone(direction: [0, 0, 8], innerCosine: 1, outerCosine: 0.5))
+        let spot = try XCTUnwrap(SceneLocalLightSet([light(2, cone: cone)])?.selected(in: view(1, origin: world()), maximumLights: 1)?.first)
+        XCTAssertEqual(try XCTUnwrap(spot.radiance(at: .zero)).x, 4, accuracy: 0.00001)
+        XCTAssertEqual(try XCTUnwrap(spot.radiance(at: [0, 0, 1])).x, 1.125, accuracy: 0.00001)
+        XCTAssertEqual(try XCTUnwrap(spot.radiance(at: [1, 0, 0])).x, 0, accuracy: 0.00001)
+        // An off-midpoint witness distinguishes cubic smoothstep from a linear ramp.
+        let oneQuarter = SIMD3<Float>(sqrt(39.0) / 8, 0, 0.625)
+        XCTAssertEqual(try XCTUnwrap(spot.radiance(at: oneQuarter)).x, 1.125 * 0.15625, accuracy: 0.00001)
+        let halfway = SIMD3<Float>(sqrt(7.0) / 4, 0, 0.75)
+        XCTAssertEqual(try XCTUnwrap(spot.radiance(at: halfway)).x, 0.5625, accuracy: 0.00001)
+    }
+
+    func testFullViewBudgetAccepts32AndRejects33WithoutTruncation() throws {
+        let camera = view(1, origin: world())
+        let lights = (1...32).map { light(UInt64($0)) }
+        let fullSet = try XCTUnwrap(SceneLocalLightSet(lights.reversed()))
+        let selected = try XCTUnwrap(fullSet.selected(in: camera, maximumLights: 32))
+        XCTAssertEqual(selected.map(\.light.identifier.rawValue), (1...32).map(UInt64.init))
+        let overflowing = try XCTUnwrap(SceneLocalLightSet(lights + [light(33)]))
+        XCTAssertNil(overflowing.selected(in: camera, maximumLights: 32))
+        XCTAssertEqual(SceneLocalLightSet([])?.selected(in: camera, maximumLights: 0), [])
+    }
+
+    func testInvalidValuesAndLightSetBounds() throws {
+        let id = try XCTUnwrap(SceneRenderIdentifier(rawValue: 1))
+        XCTAssertNil(SceneRenderIdentifier(rawValue: 0))
+        XCTAssertNil(SceneSpotCone(direction: .zero, innerCosine: 1, outerCosine: 0))
+        XCTAssertNil(SceneSpotCone(direction: [0, .infinity, 0], innerCosine: 1, outerCosine: 0))
+        XCTAssertNil(SceneSpotCone(direction: [0, 0, 1], innerCosine: 0.5, outerCosine: 0.5))
+        XCTAssertNil(SceneSpotCone(direction: [0, 0, 1], innerCosine: 1, outerCosine: -0.1))
+        XCTAssertNil(SceneLocalLight(identifier: id, position: world(), linearColor: [1, .nan, 0], intensity: 1, rangeMeters: 1))
+        XCTAssertNil(SceneLocalLight(identifier: id, position: world(), linearColor: [1, 1, 1], intensity: -1, rangeMeters: 1))
+        XCTAssertNil(SceneLocalLight(identifier: id, position: world(), linearColor: [1, 1, 1], intensity: 65, rangeMeters: 1))
+        XCTAssertNil(SceneLocalLight(identifier: id, position: world(), linearColor: [1, 1, 1], intensity: 1, rangeMeters: 0))
+        XCTAssertNil(SceneLocalLight(identifier: id, position: world(), linearColor: [1, 1, 1], intensity: 1, rangeMeters: 4097))
+        XCTAssertNotNil(SceneLocalLight(identifier: id, position: world(), linearColor: [0, 1, 0], intensity: 64, rangeMeters: 4096))
+        XCTAssertNil(SceneLocalLightSet([light(1), light(1)]))
+        XCTAssertNotNil(SceneLocalLightSet((1...256).map { light(UInt64($0)) }))
+        XCTAssertNil(SceneLocalLightSet((1...257).map { light(UInt64($0)) }))
+    }
+}

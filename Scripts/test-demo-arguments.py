@@ -24,6 +24,21 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
+    def test_reference_walk_replays_curb_threshold_and_return(self):
+        def replay():
+            result = subprocess.run([str(DEMO), "--reference-walk-check"], check=True,
+                                    capture_output=True, text=True, timeout=5)
+            return json.loads(result.stdout)
+
+        points = replay()
+        self.assertEqual(points, replay())
+        self.assertEqual([(p["name"], p["tick"]) for p in points],
+                         [("curb", 0), ("threshold", 101), ("counter", 141), ("curb-return", 237)])
+        for point, x in zip(points, [7, 10.08, 12.28, 7]):
+            self.assertFalse(point["driving"])
+            self.assertAlmostEqual(point["xMeters"], x, delta=0.05)
+            self.assertAlmostEqual(point["zMeters"], 7, delta=0.05)
+
     def test_sector_route_crossing_collision_and_reset(self):
         result = subprocess.run([str(DEMO), "--sector-route-check"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -86,6 +101,35 @@ class DemoArgumentsTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Invalid goal sector pack", result.stderr)
+
+    def test_two_cell_storefront_rejects_invalid_pack_before_metal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pack = Path(directory) / "invalid.mesh"
+            pack.write_bytes(b"not a mesh")
+            result = subprocess.run([str(DEMO), "--streamed-sector-route-report", "--two-cell-storefront", str(pack)],
+                                    capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid goal sector pack", result.stderr)
+
+    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device and sibling aegis-benchmark")
+    def test_two_cell_storefront_is_visible_and_resets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "storefront.gltf"
+            pack = Path(directory) / "storefront.mesh"
+            subprocess.run([sys.executable, str(Path(__file__).with_name("generate-storefront-fixture.py")), str(source)],
+                           check=True, timeout=10)
+            subprocess.run([str(DEMO.with_name("aegis-benchmark")), "--compile-static-gltf", str(source),
+                            str(pack), "--binary"], check=True, capture_output=True, timeout=20)
+            result = subprocess.run([str(DEMO), "--streamed-sector-route-report", "--two-cell-storefront", str(pack)],
+                                    check=True, capture_output=True, text=True, timeout=60)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["cycles"], 8)
+        self.assertTrue(report["resetRestoresPixels"])
+        self.assertGreater(report["firstCellChangedPixels"], 100)
+        self.assertGreater(report["goalPackChangedPixels"], 100)
+        self.assertNotEqual(report["firstCellSHA"], report["firstCellControlSHA"])
+        self.assertNotEqual(report["goalCellSHA"], report["goalCellControlSHA"])
+        self.assertLessEqual(report["peakLogicalMeshBytes"], report["budgetBytes"])
 
     @unittest.skipUnless(WITH_METAL, "requires a physical Metal device and sibling aegis-benchmark")
     def test_streamed_sector_loads_and_evicts_compiled_storefront(self):

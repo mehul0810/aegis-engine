@@ -43,7 +43,7 @@
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "summary": "A pinned standalone scene sample and an independent clean-room fixture exercise separate game-owned scene and asset paths.",
+      "summary": "The pinned standalone scene sample exercises a game-owned interaction and version-1 checkpoint across headless processes. A separate clean-room fixture exercises the street simulation and a candidate scene and asset path.",
       "limitations": "The pinned sample includes headless checks and locally signed packaging; the candidate fixture submits a synthetic frame when Metal is available. Neither is a stable game SDK, distribution workflow, or independent-agent production trial.",
       "evidence": [
         "Package.swift",
@@ -51,6 +51,7 @@
         "Samples/PinnedScene/Package.swift",
         "Samples/PinnedScene/Scripts/package-app.py",
         "Samples/PinnedScene/Sources/PinnedScene/main.swift",
+        "Documentation/development/starter-sdk-boundary.md",
         "Documentation/architecture/ai-compatible-development.md",
         "Examples/CleanRoomGame/Package.swift",
         "Examples/CleanRoomGame/README.md",
@@ -515,7 +516,7 @@
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling.",
+      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling.",
       "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Offline Blender and OpenUSD tools compile documented subsets of one linear rig and timeline. General DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
@@ -840,11 +841,13 @@
     {
       "id": "environment_simulation",
       "area": "world",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The lab has fixed lighting and a small analytic environment model for rendering references.",
-      "limitations": "No shared day/night, weather, water, vegetation, wind, and environmental state exists across renderer, gameplay, physics, and audio.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness.",
+      "limitations": "The fixture has no live renderer, gameplay, water or audio consumer. Visual continuity, performance cost and hardware parity remain unverified.",
       "evidence": [
+        "Sources/Core/EnvironmentTransition.swift",
+        "Tests/Unit/EnvironmentTransitionTests.swift",
         "Sources/Render/StreetEnvironment.swift",
         "Documentation/architecture/runtime-plan.md"
       ],
