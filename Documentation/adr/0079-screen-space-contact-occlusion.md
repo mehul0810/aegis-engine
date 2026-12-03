@@ -1,4 +1,4 @@
-# Derive contact visibility from opaque depth
+# ADR 0079: Derive contact visibility from opaque depth
 
 ## Context
 

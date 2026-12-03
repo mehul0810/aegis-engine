@@ -1,4 +1,4 @@
-# 0056 — Add an opt-in PBR Neutral resolve with manual exposure
+# ADR 0056: Add an opt-in PBR Neutral resolve with manual exposure
 
 ## Decision
 

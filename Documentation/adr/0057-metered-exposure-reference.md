@@ -1,4 +1,4 @@
-# 0057 — Meter HDR luminance and adapt in stops
+# ADR 0057: Meter HDR luminance and adapt in stops
 
 ## Decision
 

@@ -1,4 +1,6 @@
-# ADR 0089: Add a versioned offline asset manifest
+# ADR 0098: Add a versioned offline asset manifest
+
+Previously numbered 0089. [Record before renumbering](https://github.com/mehul0810/aegis-engine/blob/5ff0bcb3dd9cd96111b6eb93a24837da600dc633/Documentation/adr/0089-versioned-offline-asset-manifest.md).
 
 ## Status
 

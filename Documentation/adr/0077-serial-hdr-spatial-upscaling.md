@@ -1,4 +1,4 @@
-# Compare spatial reconstruction before the SDR resolve
+# ADR 0077: Compare spatial reconstruction before the SDR resolve
 
 ## Context
 

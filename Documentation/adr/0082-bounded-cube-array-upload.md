@@ -1,4 +1,4 @@
-# 0082. Bounded Metal cube-array upload
+# ADR 0082: Bounded Metal cube-array upload
 
 ## Decision
 

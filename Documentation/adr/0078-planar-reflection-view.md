@@ -1,4 +1,4 @@
-# Reflect a scene view across a caller-owned plane
+# ADR 0078: Reflect a scene view across a caller-owned plane
 
 ## Context
 

@@ -1,4 +1,4 @@
-# Compile a bounded UsdSkel subset offline
+# ADR 0084: Compile a bounded UsdSkel subset offline
 
 Games need an interchange step for authored skeletons while the runtime already
 accepts a bounded rig pack. The compiler reads an explicitly selected Mesh,

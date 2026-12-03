@@ -1,4 +1,4 @@
-# Solve two-segment reach in local space
+# ADR 0080: Solve two-segment reach in local space
 
 The existing skeleton and skinning paths evaluate authored poses. A consumer fitting a wrist or ankle to its surroundings needs a way to adjust a joint chain within its anatomical reach. The renderer and asset importer need no dependency on the consumer's contact rules.
 

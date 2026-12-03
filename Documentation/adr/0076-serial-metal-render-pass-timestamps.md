@@ -1,4 +1,4 @@
-# Measure render stages on a single serial Metal command
+# ADR 0076: Measure render stages on a single serial Metal command
 
 ## Context
 

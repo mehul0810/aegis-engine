@@ -1,4 +1,4 @@
-# 0054 — Reuse registered mesh material pipelines
+# ADR 0054: Reuse registered mesh material pipelines
 
 ## Decision
 
