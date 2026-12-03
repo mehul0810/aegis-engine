@@ -30,6 +30,7 @@ jobs:
       - run: python3 Scripts/test-capabilities.py
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: python3 Scripts/test-analyze-frame-intervals.py
+      - run: python3 Scripts/test-report-physical-mac-captures.py
       - run: swift test
       - run: swift build -c release
       - name: Compile Metal shader sources

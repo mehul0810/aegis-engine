@@ -35,18 +35,23 @@ public struct NativeHardwareReport: Encodable, Sendable {
     }
 
     public struct Display: Encodable, Sendable {
+        public let displayID: UInt32?
         public let advertisedMaximumFPS: Int?
         public let modeWidthPixels: Int?
         public let modeHeightPixels: Int?
+        public let modeRefreshHz: Double?
 
         @MainActor
         fileprivate init(_ screen: NSScreen) {
             let refresh = screen.maximumFramesPerSecond
             advertisedMaximumFPS = refresh > 0 ? refresh : nil
             let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            displayID = id?.uint32Value
             let mode = id.flatMap { CGDisplayCopyDisplayMode($0.uint32Value) }
             modeWidthPixels = mode?.pixelWidth
             modeHeightPixels = mode?.pixelHeight
+            let activeRefresh = mode?.refreshRate ?? 0
+            modeRefreshHz = activeRefresh.isFinite && activeRefresh > 0 ? activeRefresh : nil
         }
     }
 

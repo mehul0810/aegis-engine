@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mehul0810/aegis-engine/blob/main/Documentation/development/physical-mac-capture.schema.json",
+  "title": "AEGIS physical Mac capture run manifest",
+  "description": "Version 1 metadata for one warmed capture. The reporter validates the referenced evidence files and all cross-file constraints.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "runId",
+    "runIndex",
+    "capturedAtUTC",
+    "hostProfile",
+    "machine",
+    "capture",
+    "captureWindow",
+    "captureEvidence",
+    "workload",
+    "source",
+    "route",
+    "hardwareReportPath",
+    "pixelEvidence"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "runId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "runIndex": { "type": "integer", "minimum": 1, "maximum": 3 },
+    "capturedAtUTC": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC wall-clock time when the fixed-time route starts (including warm-up). Successive run starts on the same host must be at least 240 seconds apart."
+    },
+    "hostProfile": { "enum": ["m1_max_32gb", "base_m1_8gb"] },
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["modelIdentifier"],
+      "properties": {
+        "modelIdentifier": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "warmupSeconds", "measuredSeconds", "targetFPS", "outputMode",
+        "internalWidth", "internalHeight", "outputWidth", "outputHeight", "reconstructionMethod",
+        "displayID"
+      ],
+      "properties": {
+        "warmupSeconds": { "const": 60 },
+        "measuredSeconds": { "const": 180 },
+        "targetFPS": { "enum": [30, 60] },
+        "outputMode": { "enum": ["native", "reconstructed"] },
+        "internalWidth": { "type": "integer", "minimum": 1 },
+        "internalHeight": { "type": "integer", "minimum": 1 },
+        "outputWidth": { "const": 3840 },
+        "outputHeight": { "const": 2160 },
+        "reconstructionMethod": { "type": ["string", "null"], "maxLength": 128 },
+        "displayID": { "type": "integer", "minimum": 1, "maximum": 4294967295,
+          "description": "CGDirectDisplayID for the actual capture window's screen; must match hardware-report.json." }
+      }
+    },
+    "captureWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clock", "startSeconds", "endSeconds"],
+      "properties": {
+        "clock": { "const": "host-monotonic-seconds-from-route-start" },
+        "startSeconds": { "const": 60 },
+        "endSeconds": { "const": 240 }
+      }
+    },
+    "captureEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "acceptedSubmissions", "callbacksReceived", "callbacksMissing", "invalidTimestamps",
+        "invalidPairs", "segmentBreaks", "excludedSubmissions", "presentationIntervals",
+        "renderedFrames", "offscreenSamples"
+      ],
+      "properties": {
+        "acceptedSubmissions": { "type": "integer", "minimum": 1 },
+        "callbacksReceived": { "type": "integer", "minimum": 0 },
+        "callbacksMissing": { "type": "integer", "minimum": 0 },
+        "invalidTimestamps": { "type": "integer", "minimum": 0 },
+        "invalidPairs": { "type": "integer", "minimum": 0 },
+        "segmentBreaks": { "type": "integer", "minimum": 0 },
+        "excludedSubmissions": { "type": "integer", "minimum": 0 },
+        "presentationIntervals": { "type": "integer", "minimum": 1 },
+        "renderedFrames": { "type": "integer", "minimum": 1 },
+        "offscreenSamples": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sceneId", "settingsPath", "settingsSha256"],
+      "properties": {
+        "sceneId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "settingsPath": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "settingsSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commit", "buildId", "binarySha256", "dirtyTree", "toolchain"],
+      "properties": {
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "buildId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "binarySha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "dirtyTree": { "const": false },
+        "toolchain": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["routeId", "tracePath", "sha256"],
+      "properties": {
+        "routeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tracePath": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "hardwareReportPath": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "pixelEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frameId", "internalPNG", "outputPNG"],
+      "properties": {
+        "frameId": { "type": "integer", "minimum": 1 },
+        "internalPNG": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "outputPNG": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "hostProfile": { "const": "m1_max_32gb" } }, "required": ["hostProfile"] },
+      "then": { "properties": { "capture": { "properties": { "targetFPS": { "const": 60 }, "outputMode": { "const": "native" } } } } }
+    },
+    {
+      "if": { "properties": { "hostProfile": { "const": "base_m1_8gb" } }, "required": ["hostProfile"] },
+      "then": { "properties": { "capture": { "properties": { "targetFPS": { "const": 30 }, "outputMode": { "const": "reconstructed" } } } } }
+    }
+  ]
+}
