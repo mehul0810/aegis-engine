@@ -373,7 +373,7 @@
         "Tests/Unit/WorldSectorWindowTests.swift",
         "Sources/Core/WorldSectorGeneration.swift",
         "Tests/Unit/WorldSectorGenerationTests.swift",
-        "Documentation/adr/0089-versioned-sector-generations.md",
+        "Documentation/adr/0093-versioned-sector-generations.md",
         "Sources/Core/WorldSectorStream.swift",
         "Tests/Unit/WorldSectorStreamTests.swift",
         "Documentation/adr/0053-asynchronous-sector-loading.md",

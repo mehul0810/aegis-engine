@@ -198,6 +198,28 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(WorldSectorLocalBounds(minimum: [0, 0, 0], maximum: [0, 1, 1]))
     }
 
+    func testManifestRejectsCollapsedAbsoluteBoundsWithoutCappingWorldExtent() throws {
+        let edge = Double(1 << 53)
+        let narrow = try XCTUnwrap(WorldSectorLocalBounds(minimum: .zero, maximum: [1, 1, 1]))
+        for axis in 0..<3 {
+            var meters = SIMD3<Double>.zero
+            meters[axis] = edge
+            let origin = try XCTUnwrap(WorldPosition(meters: meters))
+            XCTAssertThrowsError(try WorldSectorManifest(sectorID: 1, generationID: 1, origin: origin,
+                                                         localBounds: narrow, residentBytes: 64)) {
+                XCTAssertEqual($0 as? WorldSectorManifest.Rejection, .unrepresentableWorldBounds)
+            }
+
+            var maximum = narrow.maximum
+            maximum[axis] = 2
+            let representable = try XCTUnwrap(WorldSectorLocalBounds(minimum: .zero, maximum: maximum))
+            let manifest = try WorldSectorManifest(sectorID: 1, generationID: 1, origin: origin,
+                                                   localBounds: representable, residentBytes: 64)
+            let upper = try XCTUnwrap(origin.offset(by: maximum))
+            XCTAssertTrue(manifest.contains(upper))
+        }
+    }
+
     func testGenerationRejectsComponentsFromDifferentSectorRevisions() throws {
         let current = try FixtureFactory.manifest(index: 1, count: 3, generationID: 12)
         let stale = try FixtureFactory.manifest(index: 1, count: 3, generationID: 11)
@@ -268,6 +290,13 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
                                                 destinationReady: false), .retainVisibleGeneration)
         XCTAssertEqual(first.transitionDecision(to: replacement, intent: .generationReplacement,
                                                 destinationReady: true), .replaceGeneration)
+        let otherSectorNewGeneration = try FixtureFactory.manifest(index: 4, count: 5, generationID: 2)
+        for ready in [false, true] {
+            XCTAssertEqual(first.transitionDecision(to: otherSectorNewGeneration, intent: .generationReplacement,
+                                                    destinationReady: ready), .invalidReplacement)
+            XCTAssertEqual(first.transitionDecision(to: first, intent: .generationReplacement,
+                                                    destinationReady: ready), .invalidReplacement)
+        }
     }
 
     func testForwardAndReversePlaybackKeepsSeamsAndRebasesContinuousAtDifferentWorldSizes() throws {

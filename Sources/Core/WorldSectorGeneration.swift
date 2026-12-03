@@ -79,8 +79,12 @@ public struct WorldSectorManifest: Equatable, Sendable {
               seams.allSatisfy({ $0.neighborSectorID != sectorID }) else {
             throw Rejection.invalidSeams
         }
-        guard origin.offset(by: localBounds.minimum) != nil,
-              origin.offset(by: localBounds.maximum) != nil else {
+        // Finite endpoints may still round to the same absolute coordinate.
+        guard let lower = origin.offset(by: localBounds.minimum),
+              let upper = origin.offset(by: localBounds.maximum),
+              lower.meters.x < upper.meters.x,
+              lower.meters.y < upper.meters.y,
+              lower.meters.z < upper.meters.z else {
             throw Rejection.unrepresentableWorldBounds
         }
 
@@ -132,6 +136,9 @@ public struct WorldSectorManifest: Equatable, Sendable {
         case .teleport:
             return destinationReady ? .activateTeleport : .retainVisibleGeneration
         case .generationReplacement:
+            guard sectorID == destination.sectorID, generationID != destination.generationID else {
+                return .invalidReplacement
+            }
             return destinationReady ? .replaceGeneration : .retainVisibleGeneration
         }
     }
@@ -148,6 +155,7 @@ public enum WorldSectorTransitionDecision: Equatable, Sendable {
     case advanceAcrossSeam
     case holdAtSeam
     case invalidSeam
+    case invalidReplacement
     case applyReset
     case activateTeleport
     case replaceGeneration

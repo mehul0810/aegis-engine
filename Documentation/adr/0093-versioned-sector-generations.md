@@ -1,4 +1,4 @@
-# ADR 0089: Versioned sector generations and seam transitions
+# ADR 0093: Versioned sector generations and seam transitions
 
 ## Status
 
@@ -44,7 +44,8 @@ Reciprocal seam metadata supports connectivity checks. The caller supplies expli
 intent: seam crossing, reset, teleport, or generation replacement. An unavailable adjacent
 destination holds movement at the seam. An unavailable reset, teleport, or replacement retains the
 currently visible generation until the destination is ready. A ready destination advances across
-the seam or applies the requested relocation/replacement. Consumers still own the actual player,
+the seam or applies the requested relocation/replacement. Replacement requires a different
+content generation of the same sector; consumers request teleport separately. Consumers still own the actual player,
 camera, renderer, collision, and navigation state changes.
 
 ## Alternatives
