@@ -71,8 +71,8 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "Core has a RuntimeSession for a single owned resource and an experimental EngineRuntime that validates lifecycle transitions, fixed-step policy and bounded object references.",
-      "limitations": "These separate contracts do not provide dependency-ordered systems, partial-start rollback, byte-level resource accounting, GPU drain policy, or long-duration lifecycle acceptance.",
+      "summary": "Core has an experimental EngineRuntime for fixed-step policy and bounded references plus a bounded synchronous subsystem graph with dependency ordering and partial-start rollback.",
+      "limitations": "Subsystem hooks run on the caller's executor and are not integrated into EngineRuntime or the native host. Byte-level resource accounting, asynchronous startup, GPU drain policy, and long-duration lifecycle acceptance remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RuntimeSession.swift",
@@ -80,8 +80,11 @@
         "Tests/Rendering/NativeStreetLifecycleTests.swift",
         "Tests/Rendering/NativeFrameSubmissionsTests.swift",
         "Sources/Core/EngineRuntime.swift",
+        "Sources/Core/EngineSubsystemRuntime.swift",
         "Sources/Core/Simulation.swift",
         "Tests/Unit/EngineRuntimeTests.swift",
+        "Tests/Unit/EngineSubsystemRuntimeTests.swift",
+        "Documentation/adr/0087-engine-subsystem-lifecycle.md",
         "Package.swift"
       ],
       "maturityLevel": 1,
@@ -526,17 +529,21 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "Experimental planar character velocity and longitudinal vehicle steps are available. A production rigid-body physics integration remains planned.",
-      "limitations": "The planar steps require game-owned contacts and steering. They do not simulate wheel traction, dynamic rigid bodies, collision impulses or continuous collision detection.",
+      "summary": "Experimental planar character and vehicle steps coexist with a bounded Jolt box-world API for dynamic bodies, kinematic motion, casts, overlap queries, and cloning.",
+      "limitations": "The Jolt bridge is not production validated. Its fixed 16 MiB scratch allocator aborts on exhaustion, world teardown must be synchronized, and process-global factory coexistence is unresolved. Vehicle traction, character control, recovery after dense-contact step errors, and game-route performance remain open.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/PlanarVelocity.swift",
         "Sources/Core/PlanarVehicleMotion.swift",
-        "Documentation/adr/0085-planar-motion-steps.md"
+        "Documentation/adr/0085-planar-motion-steps.md",
+        "Sources/Physics/Swift/PhysicsWorld.swift",
+        "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
+        "Tests/Physics/PhysicsWorldTests.swift",
+        "Documentation/adr/0086-jolt-experimental-evaluation.md"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "core_math",
         "job_system"
