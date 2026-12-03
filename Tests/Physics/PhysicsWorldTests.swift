@@ -196,6 +196,20 @@ final class PhysicsWorldTests: XCTestCase {
         }
     }
 
+    func testCharacterStateRemainsReadablePastInitialPositionBoundary() throws {
+        let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        let positive = try world.createCapsuleCharacter(feet: [100_000, 0, 0], radius: 0.35,
+                                                        cylinderHalfHeight: 0.55)
+        let negative = try world.createCapsuleCharacter(feet: [-100_000, 0, 0], radius: 0.35,
+                                                        cylinderHalfHeight: 0.55)
+
+        try world.moveCharacter(positive, horizontalVelocity: [1, 0, 0], headingRadians: 0, seconds: 0.05)
+        try world.moveCharacter(negative, horizontalVelocity: [-1, 0, 0], headingRadians: 0, seconds: 0.05)
+
+        XCTAssertGreaterThan(try world.characterState(of: positive).transform.position.x, 100_000)
+        XCTAssertLessThan(try world.characterState(of: negative).transform.position.x, -100_000)
+    }
+
     func testCharacterRejectsUnsupportedGravityAndStepHeight() throws {
         let sidewaysGravity = try PhysicsWorld(maxBodies: 1, gravity: [1, -9.81, 0])
         XCTAssertThrowsError(try sidewaysGravity.createCapsuleCharacter(

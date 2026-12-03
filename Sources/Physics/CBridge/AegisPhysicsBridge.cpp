@@ -311,7 +311,12 @@ int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t value,
     *out = {{{float(p.GetX()), float(p.GetY()), float(p.GetZ())},
              {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}},
             {v.GetX(), v.GetY(), v.GetZ()}, {n.GetX(), n.GetY(), n.GetZ()}, ground};
-    return valid_vector(out->transform.position, 100000.0f)
+    // The creation bound protects the initial local frame, but a live character can
+    // move beyond it. Keep the resulting position readable while rejecting values
+    // that cannot be represented by the public Float-based transform.
+    return std::isfinite(out->transform.position.x)
+        && std::isfinite(out->transform.position.y)
+        && std::isfinite(out->transform.position.z)
         && valid_vector(out->velocity, 200.0f)
         && valid_vector(out->ground_normal, 1.01f);
 }
