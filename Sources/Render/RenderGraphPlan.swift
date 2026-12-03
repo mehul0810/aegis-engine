@@ -32,13 +32,16 @@ struct RenderGraphResourceDescriptor: Equatable, Sendable {
     let allocationByteCount: Int?
     let textureDescriptor: RenderGraphTextureDescriptor?
     let initiallyAvailable: Bool
+    /// True when texture metadata describes caller-owned storage rather than a graph allocation.
+    let isExternalTexture: Bool
 
     init(identifier: String, allocationByteCount: Int?, textureDescriptor: RenderGraphTextureDescriptor? = nil,
-         initiallyAvailable: Bool = false) {
+         initiallyAvailable: Bool = false, isExternalTexture: Bool = false) {
         self.identifier = identifier
         self.allocationByteCount = allocationByteCount
         self.textureDescriptor = textureDescriptor
         self.initiallyAvailable = initiallyAvailable
+        self.isExternalTexture = isExternalTexture
     }
 }
 
@@ -94,13 +97,22 @@ struct RenderGraphPlan: Equatable, Sendable {
             }
             let byteCount: Int?
             if let textureDescriptor = resource.textureDescriptor {
-                guard resource.allocationByteCount == nil, !resource.initiallyAvailable,
-                      textureDescriptor.logicalByteCount != nil else {
+                guard resource.allocationByteCount == nil, textureDescriptor.logicalByteCount != nil else {
                     throw RenderGraphError.invalidTextureDescriptor(resource.identifier)
                 }
-                byteCount = textureDescriptor.logicalByteCount
-                textureDescriptors[resource.identifier] = textureDescriptor
+                if resource.isExternalTexture {
+                    byteCount = nil
+                } else {
+                    guard !resource.initiallyAvailable else {
+                        throw RenderGraphError.invalidTextureDescriptor(resource.identifier)
+                    }
+                    byteCount = textureDescriptor.logicalByteCount
+                    textureDescriptors[resource.identifier] = textureDescriptor
+                }
             } else {
+                guard !resource.isExternalTexture else {
+                    throw RenderGraphError.invalidTextureDescriptor(resource.identifier)
+                }
                 byteCount = resource.allocationByteCount
             }
             if let byteCount {
@@ -223,7 +235,7 @@ struct RenderGraphPlan: Equatable, Sendable {
     }
 
     private static func isValidIdentifier(_ identifier: String) -> Bool {
-        !identifier.isEmpty && identifier.utf8.count <= maximumIdentifierBytes
+        !identifier.isEmpty && identifier.utf8.prefix(maximumIdentifierBytes + 1).count <= maximumIdentifierBytes
     }
 }
 
