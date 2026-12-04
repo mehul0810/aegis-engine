@@ -67,6 +67,7 @@ jobs:
       - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-static-gltf-compiler.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-asset-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - run: python3 Scripts/test-blender-static-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Run asset pipeline report regressions
         run: bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"

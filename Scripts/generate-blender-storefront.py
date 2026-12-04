@@ -31,6 +31,8 @@ def create(name, geometry, out):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.unit_settings.system = "METRIC"
+    scene.unit_settings.length_unit = "METERS"
+    scene.unit_settings.scale_length = 1.0
     vertices, faces, ids = [], [], []
     for low, high, material_index in geometry:
         box(vertices, faces, ids, low, high, material_index)
@@ -39,6 +41,26 @@ def create(name, geometry, out):
     if mesh.validate() or not mesh.polygons:
         raise ValueError("Invalid fixture geometry")
     mesh.update()
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    for polygon in mesh.polygons:
+        normal = polygon.normal
+        if abs(normal.x) >= abs(normal.y) and abs(normal.x) >= abs(normal.z):
+            axes = (1, 2)
+        elif abs(normal.y) >= abs(normal.z):
+            axes = (0, 2)
+        else:
+            axes = (0, 1)
+        coordinates = [mesh.vertices[mesh.loops[loop_index].vertex_index].co
+                       for loop_index in polygon.loop_indices]
+        low = [min(coordinate[axis] for coordinate in coordinates) for axis in axes]
+        high = [max(coordinate[axis] for coordinate in coordinates) for axis in axes]
+        if any(high[index] - low[index] <= 1e-8 for index in range(2)):
+            raise ValueError("Fixture face cannot produce a non-degenerate UV mapping")
+        for loop_index, coordinate in zip(polygon.loop_indices, coordinates, strict=True):
+            uv_layer.data[loop_index].uv = tuple(
+                (coordinate[axis] - low[index]) / (high[index] - low[index])
+                for index, axis in enumerate(axes)
+            )
     for material_name, color in (("Brick", (.32,.13,.065,1)), ("Trim", (.04,.13,.11,1)),
                                  ("Window", (.03,.07,.10,1))):
         mat = bpy.data.materials.new(material_name)
@@ -82,12 +104,24 @@ def export(name, source, out):
     if (magic, version, total, json_type) != (b"glTF", 2, len(raw), b"JSON"):
         raise ValueError("Unexpected GLB header")
     doc = json.loads(raw[20:20 + json_len])
+    if doc.get("asset", {}).get("version") != "2.0":
+        raise ValueError("Expected glTF 2.0 JSON")
     offset = 20 + json_len
     bin_len, bin_type = struct.unpack_from("<I4s", raw, offset)
     if bin_type != b"BIN\0" or offset + 8 + bin_len != len(raw) or len(doc.get("buffers", [])) != 1:
         raise ValueError("Expected exactly one GLB buffer and no additional chunks")
     binary = raw[offset + 8:offset + 8 + doc["buffers"][0]["byteLength"]]
     doc["buffers"][0]["uri"] = "data:application/octet-stream;base64," + base64.b64encode(binary).decode()
+    if (len(doc.get("scenes", [])) != 1 or len(doc.get("nodes", [])) != 1
+            or len(doc.get("meshes", [])) != 1
+            or not doc["buffers"][0]["uri"].startswith("data:application/octet-stream;base64,")):
+        raise ValueError("Expected one static mesh in a self-contained glTF 2.0 JSON export")
+    if any("TEXCOORD_0" not in primitive.get("attributes", {})
+           for primitive in doc["meshes"][0].get("primitives", [])):
+        raise ValueError("Expected UV set 0 on every exported primitive")
+    if any("COLOR_0" in primitive.get("attributes", {})
+           for primitive in doc["meshes"][0].get("primitives", [])):
+        raise ValueError("Vertex colors are not supported by the current static mesh compiler")
     # The AEGIS lab compiler accepts a deliberately smaller glTF subset. Only
     # discard explicitly known, non-rendering exporter labels and bounds.
     for item in (*doc["nodes"], *doc["scenes"], *doc["meshes"], *doc["materials"]):

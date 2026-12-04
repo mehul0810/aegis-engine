@@ -33,6 +33,42 @@ def run(args, env):
     return result.stdout
 
 
+def cook_manifest(source, first, repeat, compiler, env):
+    manifest = json.loads((REPO / "Tests/Fixtures/AssetManifestV1/manifest.v1.json").read_text())
+    asset = manifest["assets"][0]
+    asset["id"] = "storefront.blender.synthetic.v1"
+    asset["source"] = "storefront.gltf"
+    asset["sourceSha256"] = sha(source / "storefront.gltf")
+    asset["provenance"]["description"] = (
+        "Original synthetic metric storefront exported by the Blender fixture generator "
+        "as self-contained glTF 2.0 JSON for the bounded AEGIS static mesh profile."
+    )
+    manifest_path = source / "blender-static-manifest.v1.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    for destination in (first, repeat):
+        run([sys.executable, REPO / "Scripts/compile-asset-manifest.py", manifest_path, destination,
+             "--compiler", compiler], env)
+    names = sorted(path.name for path in first.iterdir())
+    if names != sorted(path.name for path in repeat.iterdir()):
+        raise ValueError("Blender manifest clean compiles published different files")
+    if any((first / name).read_bytes() != (repeat / name).read_bytes() for name in names):
+        raise ValueError("Blender manifest clean compiles did not match byte-for-byte")
+    lock = json.loads((first / "compiled-manifest.v1.json").read_text())
+    if len(lock["assets"]) != 1:
+        raise ValueError("Blender manifest did not emit one stable asset identity")
+    record = lock["assets"][0]
+    pack = first / f"{asset['id']}.mesh.json"
+    if (lock["sourceManifestSha256"] != sha(manifest_path)
+            or lock["compiler"]["sha256"] != sha(compiler)
+            or record["id"] != asset["id"] or record["source"] != asset["source"]
+            or record["sourceSha256"] != asset["sourceSha256"]
+            or record["pack"] != pack.name or record["packSha256"] != sha(pack)
+            or record["packBytes"] != pack.stat().st_size):
+        raise ValueError("Blender manifest identity does not match its manifest, source, compiler, and pack")
+    return {"assetId": record["id"], "sourceSha256": record["sourceSha256"],
+            "packSha256": record["packSha256"], "packBytes": record["packBytes"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blender", type=Path, required=True)
@@ -135,6 +171,8 @@ def main():
             raise ValueError("Changed source did not change compiled storefront")
         if changed["assets"]["prop"] != first_receipt["assets"]["prop"]:
             raise ValueError("Unrelated prop was changed")
+        manifest_receipt = cook_manifest(source_a, output / "manifest-first", output / "manifest-repeat",
+                                         compiler, env)
         missing = output / "missing-source"
         missing.mkdir()
         shutil.copyfile(source_b / "storefront.gltf", missing / "storefront.gltf")
@@ -167,6 +205,7 @@ def main():
             "worldCheckerSha256": sha(REPO / "Scripts/check-blender-storefront-world.py"),
             "compilerSha256": compiler_hash,
             "worldSha256": world_hash,
+            "manifestBridge": manifest_receipt,
             "sourceA": {name: sha(source_a / name) for name in ("storefront.blend", "storefront.gltf", "prop.blend", "prop.gltf")},
             "sourceB": {name: sha(source_b / name) for name in ("storefront.blend", "storefront.gltf", "prop.blend", "prop.gltf")},
         }
@@ -175,6 +214,8 @@ def main():
                           "reused": changed["reused"], "missingDependency": "rejected",
                           "lastGood": "unchanged", "linkedInstancesUpdated": 2,
                           "linkedWorldHashUnchanged": True, "tamperedCache": "rejected",
+                          "manifestAssetId": manifest_receipt["assetId"],
+                          "manifestPackBytes": manifest_receipt["packBytes"],
                           "output": str(output)}, sort_keys=True))
 
 
