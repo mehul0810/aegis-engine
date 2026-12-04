@@ -9,6 +9,38 @@ public enum SceneDocumentError: Error, Equatable {
     case invalidScene
 }
 
+/// A source-located issue reported by the bounded scene decoder.
+public struct SceneDocumentDecodeIssue: Error, Equatable, Sendable {
+    public let code: String
+    public let message: String
+    public let sourceField: String
+    public let viewIdentifiers: [UInt64]?
+    public let viewIndex: Int?
+    public let viewIdentifier: UInt64?
+    public let instanceIndex: Int?
+    public let instanceIdentifier: UInt64?
+    public let meshIdentifier: UInt64?
+
+    fileprivate let legacyError: SceneDocumentError
+
+    fileprivate init(code: String, message: String, sourceField: String,
+                     viewIdentifiers: [UInt64]? = nil, viewIndex: Int? = nil,
+                     viewIdentifier: UInt64? = nil, instanceIndex: Int? = nil,
+                     instanceIdentifier: UInt64? = nil, meshIdentifier: UInt64? = nil,
+                     legacyError: SceneDocumentError) {
+        self.code = code
+        self.message = message
+        self.sourceField = sourceField
+        self.viewIdentifiers = viewIdentifiers
+        self.viewIndex = viewIndex
+        self.viewIdentifier = viewIdentifier
+        self.instanceIndex = instanceIndex
+        self.instanceIdentifier = instanceIdentifier
+        self.meshIdentifier = meshIdentifier
+        self.legacyError = legacyError
+    }
+}
+
 /// A versioned, data-only static scene source that resolves into the renderer-neutral Core contract.
 ///
 /// The document owns no mesh data or assets. Mesh identifiers remain game-owned and must be resolved
@@ -34,38 +66,190 @@ public struct SceneDocument: Equatable, Sendable {
 
     /// Decodes one UTF-8 JSON scene document after enforcing its input budget.
     public static func decode(_ data: Data) throws -> SceneDocument {
-        guard data.count <= maximumEncodedBytes else { throw SceneDocumentError.tooLarge }
-        try preflightJSONStructure(data)
+        switch decodeWithDiagnostics(data) {
+        case let .success(document):
+            return document
+        case let .failure(issue):
+            throw issue.legacyError
+        }
+    }
+
+    /// Decodes through the same bounded path as `decode(_:)`, returning stable source fields for authoring tools.
+    public static func decodeWithDiagnostics(_ data: Data) -> Result<SceneDocument, SceneDocumentDecodeIssue> {
+        do {
+            return .success(try decodeValidated(data))
+        } catch let failure as DiagnosticFailure {
+            return .failure(failure.issue)
+        } catch let error as SceneDocumentError {
+            return .failure(issue(for: error, sourceField: "$document"))
+        } catch {
+            return .failure(issue(for: .malformed, sourceField: "$document"))
+        }
+    }
+
+    private struct DiagnosticFailure: Error {
+        let issue: SceneDocumentDecodeIssue
+    }
+
+    private static func decodeValidated(_ data: Data) throws -> SceneDocument {
+        guard data.count <= maximumEncodedBytes else {
+            throw DiagnosticFailure(issue: issue(for: .tooLarge, sourceField: "$scene"))
+        }
+        do {
+            try preflightJSONStructure(data)
+        } catch let error as SceneDocumentError {
+            throw DiagnosticFailure(issue: issue(for: error, sourceField: "$document"))
+        }
 
         let source: SourceFile
         do {
             source = try JSONDecoder().decode(SourceFile.self, from: data)
+        } catch let failure as DiagnosticFailure {
+            throw failure
+        } catch let error as DecodingError {
+            let field = sourceField(for: decodingPath(error))
+            throw DiagnosticFailure(issue: SceneDocumentDecodeIssue(
+                code: "scene.malformed",
+                message: "The scene JSON value at \(field) is missing or has an invalid type.",
+                sourceField: field,
+                legacyError: .malformed
+            ))
         } catch let error as SceneDocumentError {
-            throw error
+            throw DiagnosticFailure(issue: issue(for: error, sourceField: "$document"))
         } catch {
-            throw SceneDocumentError.malformed
+            throw DiagnosticFailure(issue: issue(for: .malformed, sourceField: "$document"))
         }
         guard source.schemaVersion == schemaVersion else {
-            throw SceneDocumentError.unsupportedVersion(source.schemaVersion)
-        }
-        guard (1...maximumViewCount).contains(source.views.count),
-              source.instances.count <= maximumInstanceCount else {
-            throw SceneDocumentError.invalidScene
+            throw DiagnosticFailure(issue: issue(for: .unsupportedVersion(source.schemaVersion),
+                                                 sourceField: "schemaVersion"))
         }
 
-        let views = try source.views.map(makeView)
-        let instances = try source.instances.map(makeInstance)
+        let views = try source.views.enumerated().map { index, record in
+            try makeView(record, index: index)
+        }
+        let instances = try source.instances.enumerated().map { index, record in
+            try makeInstance(record, index: index, sourceViews: source.views)
+        }
+
+        var viewIdentifiers = Set<UInt64>()
+        for (index, view) in views.enumerated() where !viewIdentifiers.insert(view.identifier.rawValue).inserted {
+            let record = source.views[index]
+            throw invalidView(record, index: index, field: "identifier",
+                              code: "scene.duplicate_view_identifier",
+                              message: "View identifier \(view.identifier.rawValue) is duplicated.")
+        }
+        var instanceIdentifiers = Set<UInt64>()
+        for (index, instance) in instances.enumerated()
+            where !instanceIdentifiers.insert(instance.identifier.rawValue).inserted {
+            let record = source.instances[index]
+            throw invalidInstance(record, index: index, sourceViews: source.views,
+                                  field: "identifier", code: "scene.duplicate_instance_identifier",
+                                  message: "Instance identifier \(instance.identifier.rawValue) is duplicated.")
+        }
+
         let document = SceneDocument(views: views, instances: instances)
-        guard let snapshot = document.makeSnapshot(frameIdentifier: 0),
-              snapshot.views.allSatisfy({ view in
-                  snapshot.instances.allSatisfy { instance in
-                      !instance.isVisible(in: view)
-                          || instance.localPosition(in: view, at: 0) != nil
-                  }
-              }) else {
-            throw SceneDocumentError.invalidScene
+        for (viewIndex, view) in views.enumerated() {
+            for (instanceIndex, instance) in instances.enumerated() where instance.isVisible(in: view) {
+                guard instance.localPosition(in: view, at: 0) != nil else {
+                    let record = source.instances[instanceIndex]
+                    let selectedViews = views.filter(instance.isVisible(in:)).map { $0.identifier.rawValue }
+                    throw DiagnosticFailure(issue: SceneDocumentDecodeIssue(
+                        code: "scene.local_offset_exceeded",
+                        message: "Visible instance \(instance.identifier.rawValue) is outside view \(view.identifier.rawValue)'s configured local-axis offset budget.",
+                        sourceField: "instances[\(instanceIndex)].positionMeters",
+                        viewIdentifiers: selectedViews,
+                        viewIndex: viewIndex,
+                        viewIdentifier: view.identifier.rawValue,
+                        instanceIndex: instanceIndex,
+                        instanceIdentifier: instance.identifier.rawValue,
+                        meshIdentifier: record.meshIdentifier,
+                        legacyError: .invalidScene
+                    ))
+                }
+            }
+        }
+        guard document.makeSnapshot(frameIdentifier: 0) != nil else {
+            throw DiagnosticFailure(issue: issue(for: .invalidScene, sourceField: "$document"))
         }
         return document
+    }
+
+    private static func issue(for error: SceneDocumentError,
+                              sourceField: String) -> SceneDocumentDecodeIssue {
+        switch error {
+        case .tooLarge:
+            return SceneDocumentDecodeIssue(code: "scene.too_large",
+                                             message: "The scene file exceeds the 4 MiB input limit.",
+                                             sourceField: sourceField, legacyError: error)
+        case .malformed:
+            return SceneDocumentDecodeIssue(code: "scene.malformed",
+                                             message: "The scene is not valid bounded UTF-8 JSON.",
+                                             sourceField: sourceField, legacyError: error)
+        case let .unsupportedVersion(version):
+            return SceneDocumentDecodeIssue(code: "scene.unsupported_version",
+                                             message: "Scene schema version \(version) is not supported; expected version 1.",
+                                             sourceField: sourceField, legacyError: error)
+        case .invalidScene:
+            return SceneDocumentDecodeIssue(code: "scene.invalid_structure",
+                                             message: "The scene exceeds a structural, count, or snapshot constraint.",
+                                             sourceField: sourceField, legacyError: error)
+        }
+    }
+
+    private static func decodingPath(_ error: DecodingError) -> [any CodingKey] {
+        switch error {
+        case let .keyNotFound(key, context):
+            return context.codingPath + [key]
+        case let .typeMismatch(_, context),
+             let .valueNotFound(_, context), let .dataCorrupted(context):
+            return context.codingPath
+        @unknown default:
+            return []
+        }
+    }
+
+    private static func sourceField(for path: [any CodingKey]) -> String {
+        var result = ""
+        for key in path {
+            if let index = key.intValue {
+                result += "[\(index)]"
+            } else {
+                result += result.isEmpty ? key.stringValue : ".\(key.stringValue)"
+            }
+        }
+        return result.isEmpty ? "$document" : result
+    }
+
+    private static func invalidView(_ record: ViewRecord, index: Int, field: String,
+                                    code: String = "scene.invalid_view",
+                                    message: String) -> DiagnosticFailure {
+        DiagnosticFailure(issue: SceneDocumentDecodeIssue(
+            code: code,
+            message: message,
+            sourceField: "views[\(index)].\(field)",
+            viewIdentifiers: [record.identifier],
+            viewIndex: index,
+            viewIdentifier: record.identifier,
+            legacyError: .invalidScene
+        ))
+    }
+
+    private static func invalidInstance(_ record: InstanceRecord, index: Int,
+                                        sourceViews: [ViewRecord], field: String,
+                                        code: String = "scene.invalid_instance",
+                                        message: String) -> DiagnosticFailure {
+        let visibleViews = sourceViews.filter { $0.visibilityMask & record.visibilityMask != 0 }
+            .map(\.identifier)
+        return DiagnosticFailure(issue: SceneDocumentDecodeIssue(
+            code: code,
+            message: message,
+            sourceField: "instances[\(index)].\(field)",
+            viewIdentifiers: visibleViews,
+            instanceIndex: index,
+            instanceIdentifier: record.identifier,
+            meshIdentifier: record.meshIdentifier,
+            legacyError: .invalidScene
+        ))
     }
 
     private enum JSONContainer {
@@ -204,30 +388,87 @@ public struct SceneDocument: Equatable, Sendable {
                                    budget: budget)
     }
 
-    private static func makeView(_ record: ViewRecord) throws -> SceneRenderView {
-        guard let identifier = SceneRenderIdentifier(rawValue: record.identifier),
-              let cameraPosition = worldPosition(record.camera.positionMeters.values),
-              let cameraOrientation = orientation(record.camera.orientationXYZW.values),
-              let origin = worldPosition(record.worldOriginMeters.values),
-              let projection = ScenePerspectiveProjection(
-                verticalFieldOfViewRadians: record.projection.verticalFieldOfViewRadians,
-                aspectRatio: record.projection.aspectRatio,
-                nearPlaneMeters: record.projection.nearPlaneMeters,
-                farPlaneMeters: record.projection.farPlaneMeters
-              ) else {
-            throw SceneDocumentError.invalidScene
+    private static func makeView(_ record: ViewRecord, index: Int) throws -> SceneRenderView {
+        guard let identifier = SceneRenderIdentifier(rawValue: record.identifier) else {
+            throw invalidView(record, index: index, field: "identifier",
+                              message: "View identifiers must be greater than zero.")
+        }
+        guard let cameraPosition = worldPosition(record.camera.positionMeters.values) else {
+            throw invalidView(record, index: index, field: "camera.positionMeters",
+                              message: "The camera position must be a finite world position.")
+        }
+        guard let cameraOrientation = orientation(record.camera.orientationXYZW.values) else {
+            throw invalidView(record, index: index, field: "camera.orientationXYZW",
+                              message: "The camera orientation must be a finite nonzero quaternion.")
+        }
+        guard let origin = worldPosition(record.worldOriginMeters.values) else {
+            throw invalidView(record, index: index, field: "worldOriginMeters",
+                              message: "The view origin must be a finite world position.")
+        }
+        let offsetLimit = record.maximumAxisOffsetMeters
+        guard offsetLimit.isFinite, offsetLimit > 0,
+              offsetLimit <= Double(Float.greatestFiniteMagnitude) else {
+            throw invalidView(record, index: index, field: "maximumAxisOffsetMeters",
+                              message: "The maximum local-axis offset must be finite, positive, and representable as Float.")
+        }
+        guard cameraPosition.relative(to: origin, maximumAxisOffsetMeters: offsetLimit) != nil else {
+            throw invalidView(record, index: index, field: "camera.positionMeters",
+                              code: "scene.view_camera_out_of_range",
+                              message: "The camera position exceeds the view's configured local-axis offset budget.")
+        }
+
+        let projectionRecord = record.projection
+        guard projectionRecord.verticalFieldOfViewRadians.isFinite,
+              projectionRecord.verticalFieldOfViewRadians > 0,
+              projectionRecord.verticalFieldOfViewRadians < Float.pi else {
+            throw invalidView(record, index: index,
+                              field: "projection.verticalFieldOfViewRadians",
+                              message: "The vertical field of view must be finite and between zero and pi radians.")
+        }
+        guard projectionRecord.aspectRatio.isFinite, projectionRecord.aspectRatio > 0 else {
+            throw invalidView(record, index: index, field: "projection.aspectRatio",
+                              message: "The projection aspect ratio must be finite and positive.")
+        }
+        guard projectionRecord.nearPlaneMeters.isFinite, projectionRecord.nearPlaneMeters > 0 else {
+            throw invalidView(record, index: index, field: "projection.nearPlaneMeters",
+                              message: "The projection near plane must be finite and positive.")
+        }
+        guard projectionRecord.farPlaneMeters.isFinite,
+              projectionRecord.farPlaneMeters > projectionRecord.nearPlaneMeters else {
+            throw invalidView(record, index: index, field: "projection.farPlaneMeters",
+                              message: "The projection far plane must be finite and greater than its near plane.")
+        }
+        guard let projection = ScenePerspectiveProjection(
+            verticalFieldOfViewRadians: projectionRecord.verticalFieldOfViewRadians,
+            aspectRatio: projectionRecord.aspectRatio,
+            nearPlaneMeters: projectionRecord.nearPlaneMeters,
+            farPlaneMeters: projectionRecord.farPlaneMeters
+        ) else {
+            throw invalidView(record, index: index, field: "projection",
+                              message: "The projection settings are invalid.")
         }
         let camera = SceneCameraPose(position: cameraPosition, orientation: cameraOrientation)
         let light: SceneRenderDirectionalLight?
         if let recordLight = record.directionalLight {
             guard let direction = vector3(recordLight.directionTowardLight.values),
-                  let color = vector3(recordLight.linearColor.values),
-                  let decoded = SceneRenderDirectionalLight(directionTowardLight: direction,
-                                                           linearColor: color,
-                                                           intensity: recordLight.intensity) else {
-                throw SceneDocumentError.invalidScene
+                  SceneRenderDirectionalLight(directionTowardLight: direction,
+                                              linearColor: SIMD3(repeating: 1), intensity: 1) != nil else {
+                throw invalidView(record, index: index, field: "directionalLight.directionTowardLight",
+                                  message: "The directional light direction must be finite and nonzero.")
             }
-            light = decoded
+            guard let color = vector3(recordLight.linearColor.values),
+                  SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                              linearColor: color, intensity: 1) != nil else {
+                throw invalidView(record, index: index, field: "directionalLight.linearColor",
+                                  message: "Directional light color channels must be finite values from zero to one.")
+            }
+            guard SceneRenderDirectionalLight(directionTowardLight: direction, linearColor: color,
+                                              intensity: recordLight.intensity) != nil else {
+                throw invalidView(record, index: index, field: "directionalLight.intensity",
+                                  message: "Directional light intensity must be finite and from zero to 64.")
+            }
+            light = SceneRenderDirectionalLight(directionTowardLight: direction, linearColor: color,
+                                                intensity: recordLight.intensity)
         } else {
             light = nil
         }
@@ -236,23 +477,41 @@ public struct SceneDocument: Equatable, Sendable {
                                          currentCameraPose: camera,
                                          projection: projection,
                                          worldOrigin: origin,
-                                         maximumAxisOffsetMeters: record.maximumAxisOffsetMeters,
+                                         maximumAxisOffsetMeters: offsetLimit,
                                          visibilityMask: record.visibilityMask,
                                          directionalLight: light) else {
-            throw SceneDocumentError.invalidScene
+            throw invalidView(record, index: index, field: "views",
+                              message: "The view cannot be represented by the scene snapshot contract.")
         }
         return view
     }
 
-    private static func makeInstance(_ record: InstanceRecord) throws -> SceneRenderInstance {
-        guard let identifier = SceneRenderIdentifier(rawValue: record.identifier),
-              let entityIdentifier = SceneRenderIdentifier(rawValue: record.entityIdentifier),
-              let meshIdentifier = SceneRenderIdentifier(rawValue: record.meshIdentifier),
-              let position = worldPosition(record.positionMeters.values),
-              let orientation = orientation(record.orientationXYZW.values),
-              let scale = vector3(record.scale.values),
+    private static func makeInstance(_ record: InstanceRecord, index: Int,
+                                     sourceViews: [ViewRecord]) throws -> SceneRenderInstance {
+        guard let identifier = SceneRenderIdentifier(rawValue: record.identifier) else {
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "identifier", message: "Instance identifiers must be greater than zero.")
+        }
+        guard let entityIdentifier = SceneRenderIdentifier(rawValue: record.entityIdentifier) else {
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "entityIdentifier", message: "Entity identifiers must be greater than zero.")
+        }
+        guard let meshIdentifier = SceneRenderIdentifier(rawValue: record.meshIdentifier) else {
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "meshIdentifier", message: "Mesh identifiers must be greater than zero.")
+        }
+        guard let position = worldPosition(record.positionMeters.values) else {
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "positionMeters", message: "Instance positions must be finite world positions.")
+        }
+        guard let orientation = orientation(record.orientationXYZW.values) else {
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "orientationXYZW", message: "Instance orientations must be finite nonzero quaternions.")
+        }
+        guard let scale = vector3(record.scale.values),
               let pose = SceneRenderPose(position: position, orientation: orientation, scale: scale) else {
-            throw SceneDocumentError.invalidScene
+            throw invalidInstance(record, index: index, sourceViews: sourceViews,
+                                  field: "scale", message: "Instance scale components must be finite and within the supported bounds.")
         }
         return SceneRenderInstance(identifier: identifier,
                                    entityIdentifier: entityIdentifier,
@@ -387,7 +646,8 @@ public struct SceneDocument: Equatable, Sendable {
         var container = try decoder.unkeyedContainer()
         if let count = container.count {
             guard (minimumCount...maximumCount).contains(count) else {
-                throw SceneDocumentError.invalidScene
+                throw DiagnosticFailure(issue: issue(for: .invalidScene,
+                                                     sourceField: sourceField(for: container.codingPath)))
             }
         }
 
@@ -396,11 +656,15 @@ public struct SceneDocument: Equatable, Sendable {
             values.reserveCapacity(count)
         }
         while !container.isAtEnd {
-            guard values.count < maximumCount else { throw SceneDocumentError.invalidScene }
+            guard values.count < maximumCount else {
+                throw DiagnosticFailure(issue: issue(for: .invalidScene,
+                                                     sourceField: sourceField(for: container.codingPath)))
+            }
             values.append(try container.decode(Element.self))
         }
         guard (minimumCount...maximumCount).contains(values.count) else {
-            throw SceneDocumentError.invalidScene
+            throw DiagnosticFailure(issue: issue(for: .invalidScene,
+                                                 sourceField: sourceField(for: container.codingPath)))
         }
         return values
     }

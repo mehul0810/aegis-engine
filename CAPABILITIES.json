@@ -785,7 +785,6 @@
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",
-        "Documentation/development/repository-and-stack.md",
         "Documentation/development/scene-document.md",
         "Documentation/adr/0066-versioned-data-only-scene-source.md",
         "Documentation/adr/0067-game-owned-scene-mesh-resolution.md",
@@ -793,6 +792,8 @@
         "Tests/Unit/SceneDocumentTests.swift",
         "Sources/Assets/SceneMeshAssetCatalog.swift",
         "Tests/Security/SceneMeshAssetCatalogTests.swift",
+        "Tools/SceneDocumentCLI/main.swift",
+        "Scripts/test-scene-authoring-cli.py",
         "Examples/SceneDocumentConsumer/main.swift",
         "Examples/SceneDocumentConsumer/scene-v1.json",
         "Examples/SceneDocumentConsumer/mesh-9.json",

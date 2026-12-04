@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Exercise the headless scene authoring command through its public CLI."""
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENE_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "scene-v1.json"
+MESH_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "mesh-9.json"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit(message)
+
+
+def run(command: Path, *arguments: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(command), *(str(argument) for argument in arguments)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def write_json(path: Path, value: object) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: python3 Scripts/test-scene-authoring-cli.py <aegis-scene-executable>")
+    command = Path(sys.argv[1]).resolve()
+    require(command.is_file(), f"Scene authoring executable does not exist: {command}")
+
+    base = json.loads(SCENE_FIXTURE.read_text(encoding="utf-8"))
+    first_view = copy.deepcopy(base["views"][0])
+    second_view = copy.deepcopy(first_view)
+    second_view["identifier"] = 2
+    first_instance = copy.deepcopy(base["instances"][0])
+    first_instance["identifier"] = 3
+    first_instance["entityIdentifier"] = 7
+    second_instance = copy.deepcopy(first_instance)
+    second_instance["identifier"] = 4
+    second_instance["entityIdentifier"] = 8
+    second_instance["meshIdentifier"] = 12
+    fixture = {
+        "schemaVersion": 1,
+        "views": [first_view, second_view],
+        "instances": [first_instance, second_instance],
+    }
+
+    with tempfile.TemporaryDirectory(prefix="aegis-scene-authoring-", dir="/private/tmp") as temporary:
+        directory = Path(temporary)
+        scene_path = directory / "scene.json"
+        manifest_path = directory / "assets.json"
+        mesh_9 = directory / "mesh-9.json"
+        mesh_12 = directory / "mesh-12.json"
+        write_json(scene_path, fixture)
+        mesh_contents = MESH_FIXTURE.read_bytes()
+        mesh_9.write_bytes(mesh_contents)
+        mesh_12.write_bytes(mesh_contents)
+        manifest = {
+            "schemaVersion": 1,
+            "assets": [
+                {"meshIdentifier": 9, "path": "mesh-9.json"},
+                {"meshIdentifier": 12, "path": "mesh-12.json"},
+            ],
+        }
+        write_json(manifest_path, manifest)
+
+        inspected = run(command, "inspect", scene_path)
+        require(inspected.returncode == 0, f"Human inspect failed: {inspected.stderr.strip()}")
+        require("2 views" in inspected.stdout and "2 instances" in inspected.stdout,
+                f"Human inspect omitted the arbitrary scene counts: {inspected.stdout.strip()}")
+        require("mesh=9" in inspected.stdout and "mesh=12" in inspected.stdout,
+                f"Human inspect omitted distinct mesh references: {inspected.stdout.strip()}")
+
+        invalid_view_fixture = copy.deepcopy(fixture)
+        invalid_view_fixture["views"][1]["projection"]["farPlaneMeters"] = \
+            invalid_view_fixture["views"][1]["projection"]["nearPlaneMeters"]
+        write_json(scene_path, invalid_view_fixture)
+        invalid_view = run(command, "inspect", scene_path, "--format", "json")
+        require(invalid_view.returncode == 1, "An invalid view did not return a nonzero status.")
+        invalid_view_report = json.loads(invalid_view.stdout)
+        view_diagnostic = invalid_view_report["diagnostics"][0]
+        require(view_diagnostic["code"] == "scene.invalid_view"
+                and view_diagnostic["sourceField"] == "views[1].projection.farPlaneMeters"
+                and view_diagnostic["viewIndex"] == 1
+                and view_diagnostic["viewIdentifier"] == 2,
+                f"Invalid-view diagnostic lost its record or field: {view_diagnostic}")
+
+        malformed_field_fixture = copy.deepcopy(fixture)
+        del malformed_field_fixture["instances"][1]["scale"]
+        write_json(scene_path, malformed_field_fixture)
+        malformed_field = run(command, "inspect", scene_path, "--format", "json")
+        require(malformed_field.returncode == 1, "A missing scene field did not return a nonzero status.")
+        malformed_field_diagnostic = json.loads(malformed_field.stdout)["diagnostics"][0]
+        require(malformed_field_diagnostic["code"] == "scene.malformed"
+                and malformed_field_diagnostic["sourceField"] == "instances[1].scale",
+                f"Missing-field diagnostic did not name the missing field: {malformed_field_diagnostic}")
+
+        invalid_instance_fixture = copy.deepcopy(fixture)
+        invalid_instance_fixture["instances"][1]["scale"][0] = 0
+        write_json(scene_path, invalid_instance_fixture)
+        invalid_instance = run(command, "inspect", scene_path, "--format", "json")
+        require(invalid_instance.returncode == 1, "An invalid instance did not return a nonzero status.")
+        invalid_instance_diagnostic = json.loads(invalid_instance.stdout)["diagnostics"][0]
+        require(invalid_instance_diagnostic["code"] == "scene.invalid_instance"
+                and invalid_instance_diagnostic["sourceField"] == "instances[1].scale"
+                and invalid_instance_diagnostic["instanceIndex"] == 1
+                and invalid_instance_diagnostic["instanceIdentifier"] == 4,
+                f"Invalid-instance diagnostic lost its record or field: {invalid_instance_diagnostic}")
+
+        out_of_range_fixture = copy.deepcopy(fixture)
+        out_of_range_fixture["instances"][0]["positionMeters"][0] += 101
+        write_json(scene_path, out_of_range_fixture)
+        out_of_range = run(command, "inspect", scene_path, "--format", "json")
+        require(out_of_range.returncode == 1,
+                "An instance outside a selected view's local offset budget succeeded.")
+        out_of_range_diagnostic = json.loads(out_of_range.stdout)["diagnostics"][0]
+        require(out_of_range_diagnostic["code"] == "scene.local_offset_exceeded"
+                and out_of_range_diagnostic["sourceField"] == "instances[0].positionMeters"
+                and out_of_range_diagnostic["viewIndex"] == 0
+                and out_of_range_diagnostic["viewIdentifier"] == 1
+                and out_of_range_diagnostic["instanceIndex"] == 0,
+                f"Local-offset diagnostic lost its view or instance context: {out_of_range_diagnostic}")
+
+        write_json(scene_path, fixture)
+        machine_inspect = run(command, "inspect", scene_path, "--format", "json")
+        require(machine_inspect.returncode == 0, "JSON inspect did not succeed.")
+        inspect_report = json.loads(machine_inspect.stdout)
+        require(inspect_report["status"] == "inspected"
+                and inspect_report["viewCount"] == 2
+                and inspect_report["instanceCount"] == 2
+                and [view["identifier"] for view in inspect_report["views"]] == [1, 2]
+                and [instance["meshIdentifier"] for instance in inspect_report["instances"]] == [9, 12],
+                f"JSON inspect did not preserve view and instance IDs: {inspect_report}")
+
+        valid = run(command, "validate", scene_path, "--assets", manifest_path, "--format", "json")
+        require(valid.returncode == 0, f"Valid multi-view scene failed: {valid.stderr.strip()}")
+        valid_report = json.loads(valid.stdout)
+        require(valid_report["schemaVersion"] == 1 and valid_report["status"] == "valid"
+                and valid_report["viewCount"] == 2 and valid_report["instanceCount"] == 2
+                and [asset["identifier"] for asset in valid_report["assets"]] == [9, 12]
+                and valid_report["sourceByteCount"] > 0
+                and valid_report["logicalByteCount"] > 0
+                and valid_report["diagnostics"] == [],
+                f"Valid multi-view scene returned an unexpected report: {valid_report}")
+
+        invalid_fixture = copy.deepcopy(fixture)
+        invalid_fixture["instances"][1]["meshIdentifier"] = 99
+        write_json(scene_path, invalid_fixture)
+        invalid = run(command, "validate", scene_path, "--assets", manifest_path, "--format", "json")
+        require(invalid.returncode == 1, "A missing mesh reference did not return a nonzero status.")
+        invalid_report = json.loads(invalid.stdout)
+        diagnostics = invalid_report["diagnostics"]
+        require(invalid_report["status"] == "invalid" and len(diagnostics) == 1,
+                f"Missing reference did not return one stable diagnostic: {invalid_report}")
+        diagnostic = diagnostics[0]
+        require(diagnostic["code"] == "asset.missing_reference"
+                and diagnostic["sourceField"] == "instances[1].meshIdentifier"
+                and diagnostic["instanceIndex"] == 1
+                and diagnostic["instanceIdentifier"] == 4
+                and diagnostic["assetIdentifier"] == 99
+                and diagnostic["viewIdentifiers"] == [1, 2]
+                and "mesh asset 99" in diagnostic["message"],
+                f"Missing-reference diagnostic was not exact: {diagnostic}")
+
+        human_invalid = run(command, "validate", scene_path, "--assets", manifest_path)
+        require(human_invalid.returncode == 1,
+                "Human validation did not return a nonzero status for a missing mesh reference.")
+        for detail in (
+            f"scene: {invalid_report['scene']}",
+            "views: [1, 2]",
+            "instance: index 1, identifier 4",
+            "asset: 99",
+            "sourceField: instances[1].meshIdentifier",
+        ):
+            require(detail in human_invalid.stdout,
+                    f"Human diagnostic omitted {detail!r}: {human_invalid.stdout.strip()}")
+
+        unsafe_manifest = copy.deepcopy(manifest)
+        unsafe_manifest["assets"][0]["path"] = "../mesh-9.json"
+        write_json(manifest_path, unsafe_manifest)
+        traversal = run(command, "validate", scene_path, "--assets", manifest_path, "--format", "json")
+        require(traversal.returncode == 1, "Parent traversal did not return a nonzero status.")
+        traversal_report = json.loads(traversal.stdout)
+        traversal_diagnostics = traversal_report["diagnostics"]
+        require(len(traversal_diagnostics) == 1
+                and traversal_diagnostics[0]["code"] == "manifest.invalid_asset_path"
+                and traversal_diagnostics[0]["sourceField"] == "assets[0].path",
+                f"Parent traversal did not receive an exact manifest diagnostic: {traversal_report}")
+
+        with tempfile.TemporaryDirectory(prefix="aegis-scene-authoring-outside-", dir="/private/tmp") as outside:
+            outside_directory = Path(outside)
+            (outside_directory / "mesh-9.json").write_bytes(mesh_contents)
+            (directory / "linked-assets").symlink_to(outside_directory, target_is_directory=True)
+            symlink_manifest = copy.deepcopy(manifest)
+            symlink_manifest["assets"][0]["path"] = "linked-assets/mesh-9.json"
+            write_json(manifest_path, symlink_manifest)
+            symlink_escape = run(command, "validate", scene_path, "--assets", manifest_path, "--format", "json")
+            require(symlink_escape.returncode == 1,
+                    "An asset symlink escaping the manifest directory did not return a nonzero status.")
+            symlink_report = json.loads(symlink_escape.stdout)
+            symlink_diagnostics = symlink_report["diagnostics"]
+            require(len(symlink_diagnostics) == 1
+                    and symlink_diagnostics[0]["code"] == "manifest.asset_path_escapes_root"
+                    and symlink_diagnostics[0]["sourceField"] == "assets[0].path",
+                    f"Symlink escape did not receive an exact manifest diagnostic: {symlink_report}")
+
+    print("Headless scene authoring CLI passed: multi-view/multi-mesh inspection, source-located scene and asset diagnostics, human/JSON output, and symlink-safe manifest containment.")
+
+
+if __name__ == "__main__":
+    main()
