@@ -251,6 +251,30 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertNotEqual(afterUphillAttempt.groundState, .onGround)
     }
 
+    func testCapsuleCharacterWalksWalkableSlopeAndReportsGroundNormal() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        let angle = Float(20.0 * .pi / 180.0)
+        _ = try world.createBox(position: .zero, halfExtent: [2, 0.2, 2], motion: .stationary,
+                                rotation: [0, 0, sin(angle / 2), cos(angle / 2)])
+
+        let startX: Float = -1.25
+        let startY = tan(angle) * startX + 0.2 / cos(angle) + 0.02
+        let character = try world.createCapsuleCharacter(feet: [startX, startY, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55, maxSlopeDegrees: 45)
+        for _ in 0..<120 {
+            try world.moveCharacter(character, horizontalVelocity: [1, 0, 0], headingRadians: .pi / 2,
+                                    seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+        }
+
+        let state = try world.characterState(of: character)
+        XCTAssertGreaterThan(state.transform.position.x, startX + 1.4)
+        XCTAssertGreaterThan(state.transform.position.y, startY + 0.35)
+        XCTAssertEqual(state.groundState, .onGround)
+        XCTAssertEqual(state.groundNormal.x, -sin(angle), accuracy: 0.12)
+        XCTAssertEqual(state.groundNormal.y, cos(angle), accuracy: 0.12)
+    }
+
     func testCapsuleCharacterLandsAfterLongFall() throws {
         let world = try PhysicsWorld(maxBodies: 2)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)

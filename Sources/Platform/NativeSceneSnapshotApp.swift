@@ -276,7 +276,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                     let jobs = retiringLifecycle.runtime.jobMetrics
                     let driverFrames = retiringDriver?.submissionMetrics ?? frames
                     print("Generic scene shutdown waiting for GPU retirement: \(frames.pendingCount) frames pending; "
-                          + "frames submitted/retired/rejected \(driverFrames.submittedCount)/\(driverFrames.retiredCount)/\(driverFrames.rejectedCount); "
+                          + "frames submitted/retired/failed-commit/rejected \(driverFrames.submittedCount)/"
+                          + "\(driverFrames.retiredCount)/\(driverFrames.failedCommitCount)/\(driverFrames.rejectedCount); "
                           + "jobs running/queued \(jobs?.runningJobCount ?? 0)/\(jobs?.queuedJobCount ?? 0).")
                 case let .waitingForJobs(runningJobCount, metrics):
                     print("Generic scene shutdown waiting for \(runningJobCount) job(s); "
@@ -284,7 +285,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                           + "Resources remain retained.")
                 case let .stopped(releasedResourceCount, frames, jobs):
                     print("Generic scene shutdown retired frames \(frames.submittedCount)/\(frames.retiredCount) "
-                          + "(peak \(frames.peakPendingCount), rejected \(frames.rejectedCount)); "
+                          + "(peak \(frames.peakPendingCount), failed commit \(frames.failedCommitCount), "
+                          + "rejected \(frames.rejectedCount)); "
                           + "jobs submitted/succeeded/failed/cancelled/rejected "
                           + "\(jobs?.submittedCount ?? 0)/\(jobs?.succeededCount ?? 0)/\(jobs?.failedCount ?? 0)/"
                           + "\(jobs?.cancelledCount ?? 0)/\(jobs?.rejectedCount ?? 0); "
@@ -393,11 +395,6 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
         do {
             let frame = try renderer.beginFrame()
             sceneFrame = frame
-            func trackRetirement() -> Bool {
-                guard submissions.submit(ticket) else { return false }
-                submitted = true
-                return true
-            }
             let pass = targets.makeRenderPassDescriptor(clearColor: MTLClearColorMake(0.035, 0.055, 0.085, 1))
             _ = try renderer.encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
                                     renderTargets: targets, pass: pass, frame: frame)
@@ -409,13 +406,8 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
                           destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
             }
             try frame.present(drawable)
-            guard trackRetirement() else { return }
-            do {
-                try frame.submit()
-            } catch {
-                submitted = false
-                throw error
-            }
+            guard try submissions.submit(ticket, committing: { try frame.submit() }) else { return }
+            submitted = true
             // Register after submission. This frame rejects completion handlers while it is
             // unsubmitted, and an already-completed command invokes a later registration at once.
             try frame.addCompletedHandler { [weak self, submissions, ticket] status, error in
