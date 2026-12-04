@@ -1,0 +1,14 @@
+{
+  "originHash" : "35daf5442ddc4f3f4d0c6c39478a15f2769415606d759e52f5456d2c47d349e6",
+  "pins" : [
+    {
+      "identity" : "joltphysics",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/untoldengine/JoltPhysics.git",
+      "state" : {
+        "revision" : "31563d34c249147beadee0eb61994dc3b65b57bf"
+      }
+    }
+  ],
+  "version" : 3
+}

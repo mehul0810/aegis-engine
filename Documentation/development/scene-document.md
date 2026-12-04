@@ -25,3 +25,5 @@ An earlier 2026-11-30 `python3 Scripts/run-clean-room-candidate.py --disable-swi
 Version 1 is static. It sets previous and current camera and instance poses to the same value, which supports initial scene loading but not animation, streaming, scene editing, hierarchy, physics, or material authoring. Source and logical payload budgets do not measure physical memory or peak decoder usage. Asset residency, asynchronous streaming, GPU allocation limits, and rendered visual quality remain separate gates.
 
 Run the candidate consumer through `python3 Scripts/run-clean-room-candidate.py`. That check builds a disposable external SwiftPM package against the current checkout and loads the bundled example into a `RenderSceneSnapshot`. It is an integration smoke, not a stable SDK, a production game template, an independent-agent trial, or a graphics-quality result.
+
+For author-facing validation of arbitrary game-owned scene and mesh files, use the headless [`aegis-scene` preflight](scene-preflight.md). It reuses the bounded decoder and asset catalog without requiring a GPU.
