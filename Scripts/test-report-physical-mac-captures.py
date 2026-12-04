@@ -203,7 +203,7 @@ def make_profile(report: dict[str, object], evidence_scope: str = "synthetic") -
             "renderGPUms": {key: run["timingMs"]["renderGPU"][key] for key in ("p95", "p99", "max")},  # type: ignore[index]
             "presentationIntervalMs": {key: run["timingMs"]["presentationInterval"][key]
                                        for key in ("p95", "p99", "max")},  # type: ignore[index]
-            "minimumObservedPresentationFPS": run["observedSampledPresentationFPS"],  # type: ignore[index]
+            "minimumObservedPresentationFPS": run["observedDistinctPresentedFrameFPS"],  # type: ignore[index]
             "hitches": {"overTargetBudget": run["hitches"]["overTargetBudget"],
                         "overOneAndHalfTargetBudget": run["hitches"]["overOneAndHalfTargetBudget"]},  # type: ignore[index]
             "memoryBytes": {"processPhysicalFootprint": run["memoryHighWaterBytes"]["processPhysicalFootprint"],
@@ -250,6 +250,48 @@ def add_visual_reviews(bundle: Path, report: dict[str, object], profile: dict[st
         (bundle / run_name / "visual-review.json").write_text(json.dumps(review), encoding="utf-8")
 
 
+def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> None:
+    """Write bounded regular callback samples and independently paced rendered frame IDs."""
+    if callback_fps < rendered_fps or callback_fps % rendered_fps != 0:
+        raise ValueError("callback_fps must be an integer multiple of rendered_fps")
+    manifest_path = run_root / "run.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    capture = manifest["capture"]
+    with (run_root / "rendered-frames.csv").open(encoding="utf-8", newline="") as handle:
+        original = list(csv.DictReader(handle))
+    first = original[0]
+    measured_seconds = reporter.MEASURED_SECONDS
+    window_start = reporter.WARMUP_SECONDS
+    rendered_count = rendered_fps * measured_seconds + 1
+    callback_count = callback_fps * measured_seconds + 1
+
+    with (run_root / "rendered-frames.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(reporter.CSV_HEADERS["rendered-frames.csv"])
+        for offset in range(rendered_count):
+            frame_id = offset + 1
+            writer.writerow([
+                frame_id, f"{window_start + offset / rendered_fps:.9f}", 3.6, 4.6,
+                capture["internalWidth"], capture["internalHeight"],
+                capture["outputWidth"], capture["outputHeight"],
+                first["internal_pixel_sha256"], first["output_pixel_sha256"],
+            ])
+
+    with (run_root / "presentations.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(reporter.CSV_HEADERS["presentations.csv"])
+        for offset in range(callback_count):
+            frame_id = min((offset * rendered_fps) // callback_fps + 1, rendered_count)
+            writer.writerow([offset + 1, frame_id, f"{window_start + offset / callback_fps:.9f}"])
+
+    evidence = manifest["captureEvidence"]
+    evidence["acceptedSubmissions"] = callback_count
+    evidence["callbacksReceived"] = callback_count
+    evidence["presentationIntervals"] = callback_count - 1
+    evidence["renderedFrames"] = rendered_count
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
 class PhysicalMacReportTests(unittest.TestCase):
     def test_native_m1_max_report_keeps_three_measurement_lanes_separate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -263,6 +305,8 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(run["samples"]["offscreen"], 2)
         self.assertEqual(run["samples"]["rendered"], 3)
         self.assertEqual(run["samples"]["presented"], 3)
+        self.assertEqual(run["cadenceMeasurementSeconds"], 180)
+        self.assertAlmostEqual(run["observedDistinctPresentedFrameFPS"], 3 / 180)
         self.assertEqual(run["memoryHighWaterBytes"]["processPhysicalFootprint"], 1_200_000_000)
         self.assertEqual(run["memoryHighWaterBytes"]["metalAllocation"], 980_000_000)
         self.assertEqual(run["memoryHighWaterBytes"]["metalAllocation"], 980_000_000)
@@ -292,6 +336,54 @@ class PhysicalMacReportTests(unittest.TestCase):
             self.assertEqual(run["evidenceValidity"], "valid")
             self.assertEqual(run["verdict"], "pass")
             self.assertTrue(all(check["measured"] == check["threshold"] for check in run["checks"]))
+
+    def test_physical_profile_success_path_is_covered_with_synthetic_fixture_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root, "base_m1_8gb")
+            for run_name in reporter.RUN_NAMES:
+                write_run_cadence(bundle / run_name, callback_fps=30, rendered_fps=30)
+            report = reporter.build_report(bundle)
+            profile = make_profile(report, evidence_scope="physical")
+            profile["budgets"]["minimumObservedPresentationFPS"] = 30.0  # type: ignore[index]
+            refresh_profile_digest(profile)
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "synthetic-physical-profile.json"
+            write_profile(profile_path, profile)
+            result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evaluation = json.loads(result.stdout)["qualification"]
+        self.assertEqual(evaluation["status"], "qualified")
+        self.assertTrue(all(run["verdict"] == "pass" for run in evaluation["runs"]))
+
+    def test_qualification_gates_distinct_presented_frame_ids_not_callback_rate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root, "base_m1_8gb")
+            for run_name in reporter.RUN_NAMES:
+                write_run_cadence(bundle / run_name, callback_fps=30, rendered_fps=30)
+            write_run_cadence(bundle / "run-02", callback_fps=60, rendered_fps=10)
+            report = reporter.build_report(bundle)
+            slow_run = report["runs"][1]
+            self.assertGreater(slow_run["observedSampledPresentationFPS"], 59.9)
+            self.assertLess(slow_run["observedDistinctPresentedFrameFPS"], 11)
+            profile = make_profile(report, evidence_scope="physical")
+            profile["budgets"]["minimumObservedPresentationFPS"] = 30.0  # type: ignore[index]
+            refresh_profile_digest(profile)
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "synthetic-physical-profile.json"
+            write_profile(profile_path, profile)
+            result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        evaluation = json.loads(result.stdout)["qualification"]
+        self.assertEqual(evaluation["status"], "failed")
+        run = evaluation["runs"][1]
+        cadence_check = next(check for check in run["checks"]
+                             if check["metric"] == "observedDistinctPresentedFrameFPS")
+        self.assertEqual(cadence_check["threshold"], 30.0)
+        self.assertEqual(cadence_check["verdict"], "fail")
 
     def test_deliberately_slow_qualifying_format_run_fails_the_frozen_tail_budget(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -378,15 +470,59 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(evaluation["runs"][1]["evidenceValidity"], "invalid")
         self.assertIn("visual-review.json is invalid", evaluation["runs"][1]["reasons"][0])
 
+    def test_capture_timestamp_near_datetime_max_is_invalid_evidence_not_a_crash(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            report = reporter.build_report(bundle)
+            profile = make_profile(report)
+            add_visual_reviews(bundle, report, profile)
+            profile = reporter._validate_profile(profile)
+            report_with_late_capture = dict(report)
+            report_with_late_capture["runs"] = list(report["runs"])
+            late_run = dict(report["runs"][0])
+            late_run["capturedAtUTC"] = "9999-12-31T23:59:00Z"
+            report_with_late_capture["runs"][0] = late_run
+            evaluation = reporter._evaluate_profile(report_with_late_capture, bundle, profile)
+        self.assertEqual(evaluation["status"], "invalid_evidence")
+        self.assertEqual(evaluation["runs"][0]["evidenceValidity"], "invalid")
+        self.assertIn("too late to represent completion", evaluation["runs"][0]["reasons"][0])
+
     def test_missing_thermal_stream_has_a_distinct_non_pass_exit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
-            bundle = make_bundle(Path(directory))
+            root = Path(directory)
+            bundle = make_bundle(root)
+            report = reporter.build_report(bundle)
+            profile = make_profile(report)
+            profile_path = root / "synthetic-profile.json"
+            write_profile(profile_path, profile)
             (bundle / "run-02/resource-samples.csv").unlink()
-            result = subprocess.run([sys.executable, str(TOOL), str(bundle)], capture_output=True,
-                                    text=True, check=False)
-        self.assertEqual(result.returncode, 3)
-        self.assertIn("Capture bundle incomplete", result.stderr)
-        self.assertIn("resource-samples.csv is missing", result.stderr)
+            diagnostic = subprocess.run([sys.executable, str(TOOL), str(bundle)], capture_output=True,
+                                         text=True, check=False)
+            qualification = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
+                                           capture_output=True, text=True, check=False)
+        self.assertEqual(diagnostic.returncode, 2)
+        self.assertIn("Capture bundle incomplete", diagnostic.stderr)
+        self.assertIn("resource-samples.csv is missing", diagnostic.stderr)
+        self.assertEqual(qualification.returncode, 3)
+        self.assertIn("Capture bundle incomplete", qualification.stderr)
+
+    def test_missing_bundle_preserves_diagnostic_exit_code_and_profile_missing_status(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            profile = make_profile(reporter.build_report(bundle))
+            profile_path = root / "synthetic-profile.json"
+            write_profile(profile_path, profile)
+            missing_bundle = root / "missing-bundle"
+            diagnostic = subprocess.run([sys.executable, str(TOOL), str(missing_bundle)], capture_output=True,
+                                        text=True, check=False)
+            qualification = subprocess.run([sys.executable, str(TOOL), str(missing_bundle), "--profile",
+                                            str(profile_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(diagnostic.returncode, 2)
+        self.assertIn("Capture bundle incomplete", diagnostic.stderr)
+        self.assertEqual(qualification.returncode, 3)
+        self.assertIn("Capture bundle incomplete", qualification.stderr)
 
     def test_mixed_mode_run_is_rejected_as_invalid_bundle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -417,6 +553,27 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(malformed.returncode, 2)
         self.assertEqual(json.loads(malformed.stdout)["qualification"]["status"], "invalid_profile")
         self.assertIn("profileSha256", json.loads(malformed.stdout)["qualification"]["reason"])
+
+    def test_unhashable_profile_values_are_invalid_profiles_without_tracebacks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            report = reporter.build_report(bundle)
+            for field, invalid_value in (("evidenceScope", []), ("maximumThermalState", {})):
+                with self.subTest(field=field):
+                    profile = make_profile(report)
+                    if field == "evidenceScope":
+                        profile[field] = invalid_value
+                    else:
+                        profile["budgets"]["maximumThermalState"] = invalid_value  # type: ignore[index]
+                    refresh_profile_digest(profile)
+                    profile_path = root / f"invalid-{field}.json"
+                    write_profile(profile_path, profile)
+                    result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile",
+                                             str(profile_path)], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["qualification"]["status"], "invalid_profile")
 
     def test_diagnostic_mode_remains_unverified_without_a_profile(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:

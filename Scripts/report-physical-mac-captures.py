@@ -683,6 +683,10 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if any(not math.isfinite(value) or value <= 0 for value in presentation_intervals_ms):
         raise BundleError("presentation intervals must be finite and positive")
     repeated_frame_presentations = sum(left == right for left, right in zip(presented_frame_ids, presented_frame_ids[1:]))
+    distinct_presented_frame_count = len(set(presented_frame_ids))
+    cadence_measurement_seconds = window_end - window_start
+    if cadence_measurement_seconds <= 0:
+        raise BundleError("capture window duration must be positive")
     presented_frame_set = set(presented_frame_ids)
     unpresented_rendered_frames = len(set(rendered) - presented_frame_set)
     decreasing_frame_transitions = sum(right < left for left, right in zip(presented_frame_ids, presented_frame_ids[1:]))
@@ -779,6 +783,9 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
                     "presented": len(presented_rows), "presentationIntervals": len(presentation_intervals_ms),
                     "resource": len(resource_rows)},
         "repeatedFramePresentations": repeated_frame_presentations,
+        "distinctPresentedFrameCount": distinct_presented_frame_count,
+        "cadenceMeasurementSeconds": cadence_measurement_seconds,
+        "observedDistinctPresentedFrameFPS": distinct_presented_frame_count / cadence_measurement_seconds,
         "unpresentedRenderedFrames": unpresented_rendered_frames,
         "consecutiveIdenticalOutputPixels": repeated_output_hashes,
         "timingMs": {"renderCPU": _distribution(cpu_ms), "renderGPU": _distribution(gpu_ms),
@@ -818,7 +825,8 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _require_keys(profile, expected_keys, "qualification profile")
     if type(profile.get("schemaVersion")) is not int or profile["schemaVersion"] != QUALIFICATION_SCHEMA_VERSION:
         raise BundleError(f"qualification profile schemaVersion must be {QUALIFICATION_SCHEMA_VERSION}")
-    if profile.get("evidenceScope") not in {"physical", "synthetic"}:
+    evidence_scope = _required_string(profile.get("evidenceScope"), "evidenceScope", 16)
+    if evidence_scope not in {"physical", "synthetic"}:
         raise BundleError("qualification profile evidenceScope must be physical or synthetic")
     profile_id = _required_string(profile.get("profileId"), "profileId", 64)
     if profile_id not in PROFILES:
@@ -917,7 +925,9 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _require_keys(memory, {"processPhysicalFootprint", "metalAllocation"}, "budgets.memoryBytes")
     _required_int(memory.get("processPhysicalFootprint"), "budgets.memoryBytes.processPhysicalFootprint", 1)
     _required_int(memory.get("metalAllocation"), "budgets.memoryBytes.metalAllocation", 1)
-    if budgets.get("maximumThermalState") not in THERMAL_STATES:
+    maximum_thermal_state = _required_string(budgets.get("maximumThermalState"),
+                                             "budgets.maximumThermalState", 16)
+    if maximum_thermal_state not in THERMAL_STATES:
         raise BundleError("budgets.maximumThermalState must be a known thermal state")
     visual_review = _required_object(profile.get("visualReview"), "profile visualReview")
     _require_keys(visual_review, {"criteriaId"}, "profile visualReview")
@@ -995,8 +1005,12 @@ def _read_visual_review(run_root: Path, run: dict[str, Any], profile: dict[str, 
             raise BundleError("visual review decision must be pass or fail")
         _required_string(review.get("reviewer"), "visual review.reviewer", 128)
         reviewed_at = _parse_route_start_utc(review.get("reviewedAtUTC"), "visual review.reviewedAtUTC")
-        run_finished_at = _parse_route_start_utc(run["capturedAtUTC"], "capturedAtUTC")
-        if reviewed_at < run_finished_at + timedelta(seconds=WARMUP_SECONDS + MEASURED_SECONDS):
+        run_started_at = _parse_route_start_utc(run["capturedAtUTC"], "capturedAtUTC")
+        try:
+            run_finished_at = run_started_at + timedelta(seconds=WARMUP_SECONDS + MEASURED_SECONDS)
+        except OverflowError as error:
+            raise BundleError("capturedAtUTC is too late to represent completion of the capture run") from error
+        if reviewed_at < run_finished_at:
             raise BundleError("visual review must occur after the capture run completes")
     except (BundleError, KeyError, TypeError) as error:
         return "invalid", f"visual-review.json is invalid: {error}"
@@ -1054,11 +1068,11 @@ def _evaluate_run(run_root: Path, run: dict[str, Any], profile: dict[str, Any],
             checks.append(_comparison(f"timingMs.{report_name}.{percentile}", measured_distribution[percentile],
                                       thresholds[percentile], unit))
 
-    sampled_fps = run.get("observedSampledPresentationFPS")
-    if sampled_fps is None:
-        missing.append("observed sampled presentation cadence")
+    distinct_frame_fps = run.get("observedDistinctPresentedFrameFPS")
+    if distinct_frame_fps is None:
+        missing.append("distinct presented rendered-frame cadence")
     else:
-        checks.append(_comparison("observedSampledPresentationFPS", sampled_fps,
+        checks.append(_comparison("observedDistinctPresentedFrameFPS", distinct_frame_fps,
                                   profile["budgets"]["minimumObservedPresentationFPS"], "frames/second",
                                   operator=">="))
 
@@ -1158,6 +1172,8 @@ def _invalid_profile_qualification(error: BundleError) -> dict[str, Any]:
 def build_report(bundle: Path) -> dict[str, Any]:
     try:
         root = bundle.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise MissingEvidenceError(f"bundle directory does not exist: {error}") from error
     except OSError as error:
         raise BundleError(f"bundle directory does not exist: {error}") from error
     if not root.is_dir():
@@ -1245,7 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except MissingEvidenceError as error:
         print(f"Capture bundle incomplete: {error}", file=sys.stderr)
-        return 3
+        return 3 if args.profile is not None else 2
     except (BundleError, OSError) as error:
         print(f"Capture bundle rejected: {error}", file=sys.stderr)
         return 2
