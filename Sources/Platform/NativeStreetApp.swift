@@ -9,7 +9,8 @@ private final class StreetView: MTKView {
     private var down: Set<UInt16> = []
     private var interaction = false
     private var wantsReset = false
-    private var wantsManualMeshPreview = false
+    private var manualMeshPreviewRequestTimes: [CFTimeInterval] = []
+    private var droppedManualMeshPreviewRequests = false
     private var manualMeshPreviewEnabled = false
     override var acceptsFirstResponder: Bool { true }
 
@@ -19,7 +20,13 @@ private final class StreetView: MTKView {
         case 14: if !event.isARepeat { interaction = true }
         case 15: if !event.isARepeat { wantsReset = true }
         case 96 where manualMeshPreviewEnabled:
-            if !event.isARepeat { wantsManualMeshPreview = true }
+            if !event.isARepeat {
+                if manualMeshPreviewRequestTimes.count < ManualMeshPreviewReceiptTracker.maximumPendingRequests {
+                    manualMeshPreviewRequestTimes.append(CACurrentMediaTime())
+                } else {
+                    droppedManualMeshPreviewRequests = true
+                }
+            }
         case 96: super.keyDown(with: event)
         case 53: window?.close()
         default: super.keyDown(with: event)
@@ -39,23 +46,26 @@ private final class StreetView: MTKView {
         down.removeAll(keepingCapacity: true)
         interaction = false
         wantsReset = false
-        wantsManualMeshPreview = false
+        manualMeshPreviewRequestTimes.removeAll(keepingCapacity: true)
+        droppedManualMeshPreviewRequests = false
     }
 
     func enableManualMeshPreview() { manualMeshPreviewEnabled = true }
 
-    func takeInput() -> (Controls, Bool, Bool) {
+    func takeInput() -> (Controls, Bool, [CFTimeInterval], Bool) {
         let throttle = (down.contains(13) || down.contains(126) ? 1 : 0)
             - (down.contains(1) || down.contains(125) ? 1 : 0)
         let steer = (down.contains(2) || down.contains(124) ? 1 : 0)
             - (down.contains(0) || down.contains(123) ? 1 : 0)
         let input = Controls(throttle: Float(throttle), steer: Float(steer), interact: interaction)
         let reset = wantsReset
-        let manualMeshPreview = wantsManualMeshPreview
+        let manualMeshPreviewRequestTimes = self.manualMeshPreviewRequestTimes
+        let droppedManualMeshPreviewRequests = self.droppedManualMeshPreviewRequests
         interaction = false
         wantsReset = false
-        wantsManualMeshPreview = false
-        return (input, reset, manualMeshPreview)
+        self.manualMeshPreviewRequestTimes.removeAll(keepingCapacity: true)
+        self.droppedManualMeshPreviewRequests = false
+        return (input, reset, manualMeshPreviewRequestTimes, droppedManualMeshPreviewRequests)
     }
 }
 
@@ -85,10 +95,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     private var submissionClock = CameraSubmissionClock()
     private var lastDriving: Bool?
     private var lastStatus: StreetCameraStatus?
-    private var pendingManualMeshPreview = false
-    private var manualMeshPreviewRequestedAt: CFTimeInterval?
-    private var pendingManualPreviewPresentation: (handle: UInt16, requestedAt: CFTimeInterval,
-                                                   stageAndUploadMilliseconds: Double)?
+    private var manualPreviewReceipts = ManualMeshPreviewReceiptTracker()
     var cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
@@ -133,11 +140,16 @@ private final class Driver: NSObject, MTKViewDelegate {
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
-        let (input, restart, manualMeshPreview) = view.takeInput()
-        pendingManualMeshPreview = pendingManualMeshPreview || manualMeshPreview
-        if manualMeshPreview, manualMeshPreviewRequestedAt == nil,
-           pendingManualPreviewPresentation == nil {
-            manualMeshPreviewRequestedAt = CACurrentMediaTime()
+        let (input, restart, manualPreviewRequestTimes, droppedManualPreviewRequests) = view.takeInput()
+        for requestedAt in manualPreviewRequestTimes {
+            if let request = manualPreviewReceipts.enqueueRequest(at: requestedAt) {
+                print("Manual asset preview request #\(request.id.rawValue) received from F5.")
+            } else {
+                print("Manual asset preview request was not queued because the bounded receipt queue is full.")
+            }
+        }
+        if droppedManualPreviewRequests {
+            print("One or more F5 preview requests were dropped because the bounded input queue was full.")
         }
         if restart {
             passEncoder.resetExposure()
@@ -193,31 +205,32 @@ private final class Driver: NSObject, MTKViewDelegate {
             probe?.record(.noSlot)
             return
         }
-        if pendingManualMeshPreview {
+        if let request = manualPreviewReceipts.nextRequest {
             let result = meshStream?.previewStagedMeshes() ?? .disabled
             switch result {
             case .waitingForRetirement:
                 break
             case .disabled:
-                pendingManualMeshPreview = false
-                manualMeshPreviewRequestedAt = nil
-                print("Manual asset preview is not enabled for this scene.")
+                _ = manualPreviewReceipts.finishRequest(request.id)
+                print("Manual asset preview request #\(request.id.rawValue) is not enabled for this scene.")
             case .unchanged:
-                pendingManualMeshPreview = false
-                manualMeshPreviewRequestedAt = nil
-                print("Manual asset preview found no changed mesh; the current scene remains active.")
+                _ = manualPreviewReceipts.finishRequest(request.id)
+                print("Manual asset preview request #\(request.id.rawValue) found no changed mesh; the current scene remains active.")
             case let .adopted(handle, logicalBytes, maximumLogicalBytes, stageAndUploadMilliseconds):
-                pendingManualMeshPreview = false
-                let requestedAt = manualMeshPreviewRequestedAt ?? CACurrentMediaTime()
-                manualMeshPreviewRequestedAt = nil
-                pendingManualPreviewPresentation = (handle.rawValue, requestedAt, stageAndUploadMilliseconds)
-                print("Manual asset preview adopted handle \(handle.rawValue) at a frame boundary; "
-                      + "stage/upload \(stageAndUploadMilliseconds) ms; logical mesh bytes "
+                let tracked = manualPreviewReceipts.adopt(request.id, handle: handle.rawValue,
+                    stagedAt: CACurrentMediaTime(), stageAndUploadMilliseconds: stageAndUploadMilliseconds)
+                print("Manual asset preview request #\(request.id.rawValue) adopted handle \(handle.rawValue) "
+                      + "at a frame boundary; stage/upload \(stageAndUploadMilliseconds) ms; logical mesh bytes "
                       + "\(logicalBytes)/\(maximumLogicalBytes).")
+                if tracked {
+                    print("Manual asset preview request #\(request.id.rawValue) is awaiting a positive first-presentation timestamp.")
+                } else {
+                    print("Manual asset preview request #\(request.id.rawValue) was adopted, but its presentation receipt "
+                          + "could not be retained within the timing limits.")
+                }
             case let .rejected(reason):
-                pendingManualMeshPreview = false
-                manualMeshPreviewRequestedAt = nil
-                print("Manual asset preview rejected: \(reason). The last good scene remains active.")
+                _ = manualPreviewReceipts.finishRequest(request.id)
+                print("Manual asset preview request #\(request.id.rawValue) rejected: \(reason). The last good scene remains active.")
             }
         }
         var submitted = false
@@ -279,27 +292,75 @@ private final class Driver: NSObject, MTKViewDelegate {
                 Task { @MainActor [weak trackedProbe] in trackedProbe?.record(event) }
             }
         }
+        var previewPresentationAttempts: [ManualMeshPreviewReceiptTracker.PresentationAttempt] = []
         if outcome == .scene {
             let path: PresentationIntervals.RenderPath = passEncoder.usesTemporalReference
                 ? .temporal(paired: passEncoder.usedTemporalPreviousFrame) : .currentOnly
             inspectDrawable?(drawable, path)
+            let prepared = manualPreviewReceipts.preparePresentationAttempts()
+            previewPresentationAttempts = prepared.attempts
+            for result in prepared.results { recordManualPreviewResult(result) }
+            observeManualPreviewAttempts(previewPresentationAttempts, drawable: drawable)
             command.present(drawable)
         }
+        let commitStartedAt = CACurrentMediaTime()
         command.commit()
         committed = true
         if outcome == .scene {
             rendered = true
             probe?.record(.submitted)
-            submissionClock.commit(at: CACurrentMediaTime())
-            if let preview = pendingManualPreviewPresentation {
-                let requestMilliseconds = max(0, CACurrentMediaTime() - preview.requestedAt) * 1_000
-                print("Manual asset preview handle \(preview.handle) first frame committed "
-                      + "\(requestMilliseconds) ms after F5 (stage/upload \(preview.stageAndUploadMilliseconds) ms; "
-                      + "actual display visibility is not measured).")
-                pendingManualPreviewPresentation = nil
-            }
+            let committedAt = CACurrentMediaTime()
+            submissionClock.commit(at: committedAt)
+            manualPreviewReceipts.commandCommitted(previewPresentationAttempts, at: committedAt,
+                                                  earliestPresentationBound: commitStartedAt)
         } else {
             probe?.record(.workOnlySubmitted)
+        }
+    }
+
+    private func observeManualPreviewAttempts(
+        _ attempts: [ManualMeshPreviewReceiptTracker.PresentationAttempt],
+        drawable: CAMetalDrawable
+    ) {
+        guard !attempts.isEmpty else { return }
+        for attempt in attempts {
+            drawable.addPresentedHandler { [weak self] presentedDrawable in
+                let timestamp = presentedDrawable.presentedTime
+                Task { @MainActor [weak self] in
+                    self?.recordManualPreviewPresentation(attempt, timestamp: timestamp)
+                }
+            }
+        }
+    }
+
+    private func recordManualPreviewPresentation(
+        _ attempt: ManualMeshPreviewReceiptTracker.PresentationAttempt, timestamp: Double
+    ) {
+        if timestamp == 0 {
+            print("Manual asset preview request #\(attempt.requestID.rawValue) drawable was not presented or was dropped; "
+                  + "the request remains eligible for a later drawable.")
+        }
+        recordManualPreviewResult(manualPreviewReceipts.recordPresentation(for: attempt, at: timestamp))
+    }
+
+    private func recordManualPreviewResult(_ result: ManualMeshPreviewReceiptTracker.PresentationResult) {
+        switch result {
+        case let .presented(receipt):
+            print("Manual asset preview receipt #\(receipt.requestID.rawValue) handle \(receipt.handle): "
+                  + "request-to-stage \(receipt.requestToStageMilliseconds) ms; "
+                  + "stage/upload \(receipt.stageAndUploadMilliseconds) ms; "
+                      + "request-to-scene-command-commit \(receipt.requestToSceneCommandCommitMilliseconds) ms; "
+                  + "request-to-first-presentation \(receipt.requestToFirstPresentationMilliseconds) ms "
+                      + "(\(receipt.sceneCommandCommitToPresentationMilliseconds) ms after that command commit).")
+        case let .presentationTimingUnavailable(requestID, handle):
+            print("Manual asset preview request #\(requestID.rawValue) handle \(handle) could not "
+                  + "establish a reliable first-presentation timestamp from the tracked drawable callbacks.")
+        case let .observationGap(requestID, handle):
+            print("Manual asset preview request #\(requestID.rawValue) handle \(handle) was adopted, "
+                  + "but the bounded drawable-observation limit was reached before its first presentation "
+                  + "could be confirmed. No first-presentation timing is reported.")
+        case .ignored:
+            break
         }
     }
 }

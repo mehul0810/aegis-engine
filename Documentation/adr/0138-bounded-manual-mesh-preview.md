@@ -53,16 +53,42 @@ The engine bounds the synchronous upload overlap with a caller-declared logical-
 16 MiB maximum preview cap. This accounting excludes driver metadata, pipeline state, render
 targets, process memory, and physical Metal residency. The native main-thread staging/upload may
 stall one draw, so authors should keep the staged packs small. The sample reports a rejection reason,
-stage/upload time, time to first frame commit after F5, and logical mesh bytes. These timings stop at
-command submission and do not claim cook-to-visible latency.
+stage/upload duration, logical mesh bytes, and a per-request receipt through the first positive
+drawable presentation timestamp. Request-to-stage, stage/upload duration, request-to-scene-command
+commit, and request-to-presentation are distinct phases; presentation is not a person-visible
+measurement.
+
+The native host keeps a bounded receipt per accepted request and mesh revision. It records the F5
+request time, stage completion and stage/upload duration, the commit time for the drawable that had
+the earliest usable presentation timestamp, and that actual timestamp. The host time is read from
+Metal's `presentedTime`; zero means the drawable was not presented or its frame was dropped. A zero
+time resolves that attempt and leaves the request eligible for a later drawable. Positive timestamps
+are compared by presentation time, not callback delivery order. Before emitting a receipt, every
+still-pending tracked drawable with a command commit time at or before the candidate presentation
+time must resolve. More precisely, it uses a conservative lower bound sampled immediately before
+`command.commit()`; any pending drawable whose lower bound is at or before the candidate timestamp
+may still have appeared first. The host keeps observing until it gets a positive candidate, then
+waits for any earlier-capable pending callback before finalizing. This uses the shared host-time
+basis from Metal `presentedTime` and `CACurrentMediaTime`; later commits cannot be earlier
+presentations. An invalid or inconsistent timestamp on an earlier drawable, or exhaustion of the observation budget before that drawable is
+resolved, suppresses first-presentation timing. No-draw frames do not advance the receipt. Four
+queued requests, eight unpresented revisions and eight total pending or buffered drawable
+observations are the maximum retained state. A missing callback remains pending until a later scene
+drawable exhausts that bounded state; the host does not expire it and guess. See Apple's
+[`MTLDrawable.presentedTime`](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime),
+[`addPresentedHandler(_:)`](https://developer.apple.com/documentation/metal/mtldrawable/addpresentedhandler%28_%3A%29),
+and [`CACurrentMediaTime()`](https://developer.apple.com/documentation/quartzcore/cacurrentmediatime%28%29)
+documentation. A rejected or unchanged request does not replace an earlier accepted receipt.
 
 The preview remains experimental and sample-oriented. It does not add a general editor, watcher,
-manifest runtime, asynchronous asset streamer, or production readiness claim.
+manifest runtime, asynchronous asset streamer, or production readiness claim. The receipt starts
+at F5, excludes any cook work completed before that request, and measures drawable presentation,
+not the appearance of pixels to a person. Manual visible confirmation remains separate.
 
 ## Validation
 
-Tested engine revision: `73fcbdeb0341b463a362feda14920c793dd1fc5e`, based on latest confirmed
-`main` `6b4be6ead3d964ce927ea454dbb670afadc1a8ab`.
+The original preview path was based on engine commit `73fcbdeb0341b463a362feda14920c793dd1fc5e`
+and `main` commit `6b4be6ead3d964ce927ea454dbb670afadc1a8ab`:
 
 - `swift test` passed: 260 tests, zero failures. The manual-preview Metal integration case waited
   for an old draw to retire, updated both placements for one handle, preserved the unrelated prop
@@ -79,6 +105,16 @@ Tested engine revision: `73fcbdeb0341b463a362feda14920c793dd1fc5e`, based on lat
 - `swift run -c release aegis-benchmark 320 200 20` passed on Apple M1 Max. It measured the generic
   direct-SDR offscreen route (GPU median 0.11 ms, p95 0.12 ms; CPU submission plus GPU wait median
   0.37 ms, p95 0.42 ms). This workload does not measure preview staging or visible cadence.
+
+The receipt refinement was validated in the `e256fff0187540989b40b6624724d2a058e27b02` worktree
+with the receipt changes applied:
+
+- The full `swift test` suite passed 260 tests; the focused receipt tracker suite passed 10 tests,
+  and `NativeStreetMeshStreamTests` passed 3 tests.
+- `swift build -c release` passed. Capability and ADR checks passed 39 and 8 tests, respectively.
+- The existing pinned sample executable passed the three manual-preview preflight cases and
+  `Scripts/check.py`. Its exact engine pin is still `73fcbde`, so these sample checks cover the
+  preflight and game-state paths, not the new receipt tracker.
 
 No native foreground window was opened. Visible F5 behavior, physical Metal residency and
 cook-to-visible latency remain unverified. The upload-allocation failure rollback path was reviewed
