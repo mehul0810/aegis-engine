@@ -148,6 +148,35 @@ final class NativeHostLifecycleTests: XCTestCase {
         XCTAssertEqual(repeated, stopped)
     }
 
+    func testFailedFrameCommitRetiresTicketBeforeHostReleasesResources() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let resource = try runtime.retainResource(MarkerResource())
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+
+        XCTAssertThrowsError(try lifecycle.submissions.submit(frame, committing: {
+            throw StartupFailure.injected("frame-commit")
+        })) { error in
+            XCTAssertEqual(error as? StartupFailure, .injected("frame-commit"))
+        }
+
+        let stopped = await lifecycle.shutdown(timeout: 1)
+        guard case let .stopped(releasedResourceCount, frames, jobs) = stopped else {
+            XCTFail("a rejected command commit left host shutdown waiting for a callback that cannot run")
+            return
+        }
+        XCTAssertEqual(releasedResourceCount, 1)
+        XCTAssertNil(resource.resource)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(frames.pendingCount, 0)
+        XCTAssertEqual(frames.submittedCount, 0)
+        XCTAssertEqual(frames.retiredCount, 0)
+        XCTAssertEqual(frames.failedCommitCount, 1)
+        XCTAssertEqual(frames.rejectedCount, 0)
+        XCTAssertEqual(jobs?.runningJobCount, 0)
+    }
+
     func testRepeatedHostRestartAndLateFrameCompletionRemainSessionScoped() async throws {
         let configuration = try XCTUnwrap(EngineJobSystemConfiguration(
             maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))

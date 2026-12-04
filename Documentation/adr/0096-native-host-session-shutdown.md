@@ -29,6 +29,10 @@ and only then releases registered references. Each wait is bounded. The host bac
 interval to 30 seconds while retaining the view, runtime, and renderer owner. A late frame ticket
 belongs to its originating tracker and cannot free a new session's slot.
 
+The frame tracker holds a reservation through the command's commit attempt so shutdown cannot
+release the renderer during that hand-off. A rejected commit retires the ticket as failed without
+waiting for a Metal completion callback that will never run.
+
 The generic snapshot host starts its renderer through the subsystem graph. A runtime-bound
 `WorldSectorStream` submits its loads through the runtime, so cancellation and drain apply to those
 loads too. A representative graph starts sector jobs, physics, then renderer; after frames and jobs
@@ -50,11 +54,11 @@ retirement boundary rather than inferring it from diagnostic counters.
 
 Synthetic tests cover startup rollback at each graph stage, rejection after admission closes, a
 timed-out non-cooperative job and delayed completion callback, resource retention through frame and
-job retirement, reverse teardown, repeated timed waits with one retirement observer, target
-generation replacement while frames are outstanding, late frame completion isolation, stale sector
-load rejection, and repeated session restarts with stable frame, job, and registered-resource
-counters. These checks do not establish long-duration process-footprint stability or a visible Metal
-window's resize, close, and reopen behavior on physical Apple Silicon. Non-cooperative jobs and
-unretired GPU work can keep a session alive indefinitely; early release would violate ownership.
-Copy-on-write staging of sector state is bounded by the configured resident set, but its cost under a
-representative streaming workload has not been measured.
+job retirement, a rejected frame commit, reverse teardown, repeated timed waits with one retirement
+observer, target generation replacement while frames are outstanding, late frame completion
+isolation, stale sector load rejection, and repeated session restarts with stable frame, job, and
+registered-resource counters. These checks do not establish long-duration process-footprint
+stability or a visible Metal window's resize, close, and reopen behavior on physical Apple Silicon.
+Non-cooperative jobs and unretired GPU work can keep a session alive indefinitely; early release
+would violate ownership. Copy-on-write staging of sector state is bounded by the configured resident
+set, but its cost under a representative streaming workload has not been measured.

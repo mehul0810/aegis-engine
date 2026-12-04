@@ -6,12 +6,14 @@ struct NativeFrameSubmissionMetrics: Equatable, Sendable {
     let pendingCount: Int
     let submittedCount: UInt64
     let retiredCount: UInt64
+    let failedCommitCount: UInt64
     let rejectedCount: UInt64
     let peakPendingCount: Int
 }
 
-/// Three reusable admission slots owned by one native driver. Stop cancels reservations
-/// and rejects new submissions. Already committed work releases its slot on Metal completion.
+/// Three reusable admission slots owned by one native driver. Stop cancels reservations and
+/// rejects new work; commit-in-progress and committed work remain counted until failure or GPU
+/// completion.
 final class NativeFrameSubmissions: @unchecked Sendable {
     // A ticket keeps this identity alive without retaining the driver or its resources.
     fileprivate final class Owner: Equatable, Sendable {
@@ -25,7 +27,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     }
 
     private enum Slot {
-        case free, reserved(UInt64), submitted(UInt64)
+        case free, reserved(UInt64), committing(UInt64), submitted(UInt64)
     }
 
     // Metal can complete on a different thread. Every mutable field is protected by this lock.
@@ -39,6 +41,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private var closed = false
     private var submittedCount: UInt64 = 0
     private var retiredCount: UInt64 = 0
+    private var failedCommitCount: UInt64 = 0
     private var rejectedCount: UInt64 = 0
     private var peakPendingCount = 0
     private var completionObserverRegistered = false
@@ -78,11 +81,67 @@ final class NativeFrameSubmissions: @unchecked Sendable {
             slots[ticket.slot] = .submitted(ticket.serial)
             increment(&submittedCount)
             let pending = slots.reduce(into: 0) { count, slot in
+                if case .committing = slot { count += 1 }
                 if case .submitted = slot { count += 1 }
             }
             peakPendingCount = max(peakPendingCount, pending)
             return true
         }
+    }
+
+    /// Promotes a reservation before committing so shutdown cannot release owners between
+    /// admission and GPU submission. The commit runs outside the tracker lock. If it fails, retire
+    /// the ticket here; there will be no Metal completion callback to release it.
+    func submit(_ ticket: Ticket, committing operation: () throws -> Void) throws -> Bool {
+        guard beginCommit(ticket) else { return false }
+        do {
+            try operation()
+        } catch {
+            failCommit(ticket)
+            throw error
+        }
+        return finishCommit(ticket)
+    }
+
+    private func beginCommit(_ ticket: Ticket) -> Bool {
+        guard ticket.owner === owner else {
+            lock.withLock { increment(&rejectedCount) }
+            return false
+        }
+        return lock.withLock {
+            guard !closed, case .reserved(ticket.serial) = slots[ticket.slot] else {
+                increment(&rejectedCount)
+                return false
+            }
+            completionGroup.enter()
+            slots[ticket.slot] = .committing(ticket.serial)
+            let pending = slots.reduce(into: 0) { count, slot in
+                if case .committing = slot { count += 1 }
+                if case .submitted = slot { count += 1 }
+            }
+            peakPendingCount = max(peakPendingCount, pending)
+            return true
+        }
+    }
+
+    private func finishCommit(_ ticket: Ticket) -> Bool {
+        lock.withLock {
+            guard case .committing(ticket.serial) = slots[ticket.slot] else { return false }
+            slots[ticket.slot] = .submitted(ticket.serial)
+            increment(&submittedCount)
+            return true
+        }
+    }
+
+    private func failCommit(_ ticket: Ticket) {
+        guard ticket.owner === owner else { return }
+        let retired = lock.withLock { () -> Bool in
+            guard case .committing(ticket.serial) = slots[ticket.slot] else { return false }
+            slots[ticket.slot] = .free
+            increment(&failedCommitCount)
+            return true
+        }
+        if retired { completionGroup.leave() }
     }
 
     func complete(_ ticket: Ticket) {
@@ -96,7 +155,8 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         if retired { completionGroup.leave() }
     }
 
-    /// Cancels pending reservations. Committed work retains its accounting until completion.
+    /// Cancels pending reservations. Commit-in-progress and committed work retains its accounting
+    /// until the commit fails or Metal completes the command.
     func close() {
         let groupToNotify = lock.withLock { () -> DispatchGroup? in
             guard !closed else { return nil }
@@ -132,12 +192,14 @@ final class NativeFrameSubmissions: @unchecked Sendable {
                 switch slot {
                 case .free: break
                 case .reserved: reserved += 1
+                case .committing: pending += 1
                 case .submitted: pending += 1
             }
             }
             return NativeFrameSubmissionMetrics(isClosed: closed, reservedCount: reserved,
                                                 pendingCount: pending, submittedCount: submittedCount,
-                                                retiredCount: retiredCount, rejectedCount: rejectedCount,
+                                                retiredCount: retiredCount, failedCommitCount: failedCommitCount,
+                                                rejectedCount: rejectedCount,
                                                 peakPendingCount: peakPendingCount)
         }
     }
