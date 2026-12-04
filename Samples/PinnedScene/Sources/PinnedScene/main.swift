@@ -4,6 +4,7 @@ import AegisMetal
 import AegisPlatform
 import Darwin
 import Foundation
+import PinnedSceneGame
 
 private struct SceneFile: Decodable {
     enum Asset: String, Decodable {
@@ -116,30 +117,23 @@ private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, In
 // This sample owns its objective and its presentation state.
 @MainActor
 private final class PanelChallenge {
-    struct State: Codable, Equatable {
-        var offset: Float = 0
-        var completed = false
-    }
-
-    static let markerOffset: Float = 2
-    static let movementRange: ClosedRange<Float> = -3...3
-
-    static func canActivate(at offset: Float) -> Bool {
-        abs(offset - markerOffset) <= 0.2
-    }
+    typealias State = PanelChallengeState
 
     private let initial: BoxSceneSnapshot
+    private let onStateChange: @MainActor (PanelChallengeState) -> Void
     private(set) var state: State
 
-    init(initial: BoxSceneSnapshot, state: State = State()) {
+    init(initial: BoxSceneSnapshot, state: State = State(),
+         onStateChange: @escaping @MainActor (PanelChallengeState) -> Void = { _ in }) {
         self.state = state
         self.initial = initial
+        self.onStateChange = onStateChange
     }
 
     private func snapshot(for state: State) -> BoxSceneSnapshot? {
         let shift = SIMD3<Float>(state.offset, 0, 0)
         let color: SIMD3<Float> = state.completed ? [0.05, 0.9, 0.12] : [0.9, 0.48, 0.05]
-        guard let marker = BoxSceneSnapshot.Box(center: initial.eye + [Self.markerOffset, -0.7, -4],
+        guard let marker = BoxSceneSnapshot.Box(center: initial.eye + [PanelChallengeState.markerOffset, -0.7, -4],
                                                 size: [0.45, 0.45, 0.45], linearColor: color) else { return nil }
         return BoxSceneSnapshot(eye: initial.eye + shift, target: initial.target + shift,
                                 boxes: [marker], meshPlacements: initial.meshPlacements)
@@ -148,18 +142,11 @@ private final class PanelChallenge {
     func scene(table: SceneMeshResourceTable) throws -> NativeStreetScene {
         guard let start = snapshot(for: state),
               let scene = NativeStreetScene(meshTable: table, snapshot: start, update: { [self] _, input in
-                  var next = state
-                  if input.reset {
-                      next = State()
-                  } else if !next.completed {
-                      let moved = next.offset + input.horizontal * Float(input.elapsedSeconds) * 3
-                      next.offset = min(Self.movementRange.upperBound, max(Self.movementRange.lowerBound, moved))
-                      if input.action, Self.canActivate(at: next.offset) {
-                          next.completed = true
-                      }
-                  }
+                  let next = state.advancing(elapsedSeconds: input.elapsedSeconds, horizontal: input.horizontal,
+                                             action: input.action, reset: input.reset)
                   guard state != next, let candidate = snapshot(for: next) else { return nil }
                   state = next
+                  onStateChange(next)
                   return candidate
               }) else { throw SceneError("Could not start the panel challenge") }
         return scene
@@ -184,8 +171,8 @@ private struct PanelCheckpoint: Codable {
         guard version == 1 else { throw SceneError("Unsupported panel checkpoint version \(version)") }
         let checkpoint = try decoder.decode(Self.self, from: data)
         let state = checkpoint.state
-        guard PanelChallenge.movementRange.contains(state.offset),
-              !state.completed || PanelChallenge.canActivate(at: state.offset) else {
+        guard PanelChallengeState.movementRange.contains(state.offset),
+              !state.completed || PanelChallengeState.canActivate(at: state.offset) else {
             throw SceneError("Invalid panel checkpoint state")
         }
         return checkpoint
@@ -217,6 +204,10 @@ private struct PlayReport: Encodable {
     let resetRestoresPixels: Bool?
     let firstMeshInitialChangedPixels: Int?
     let firstMeshReachedChangedPixels: Int?
+    let initialOverlay: PanelChallengeOverlayContent
+    let nearbyOverlay: PanelChallengeOverlayContent
+    let completedOverlay: PanelChallengeOverlayContent
+    let resetOverlay: PanelChallengeOverlayContent
 }
 
 @MainActor
@@ -224,18 +215,22 @@ private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture
     let session = NativeStreetSceneSession(scene: scene)
     session.advance(.init(elapsedSeconds: 0, action: true))
     let earlyAction = game.state
+    let initialOverlay = game.state.overlayContent
     let initialPixels = try capture?.render(session.snapshot)
     let initialCoverage = try initialPixels.flatMap { try capture?.firstMeshCoverage(session.snapshot, reference: $0) }
     approachPanel(session)
     let reached = game.state
+    let nearbyOverlay = game.state.overlayContent
     let reachedSnapshot = session.snapshot
     let reachedPixels = try capture?.render(session.snapshot)
     let reachedCoverage = try reachedPixels.flatMap { try capture?.firstMeshCoverage(session.snapshot, reference: $0) }
     session.advance(.init(elapsedSeconds: 0, action: true))
     let completed = game.state
+    let completedOverlay = game.state.overlayContent
     let completedChangesSnapshot = reachedSnapshot != session.snapshot
     let completedPixels = try capture?.render(session.snapshot)
     session.advance(.init(elapsedSeconds: 0, reset: true))
+    let resetOverlay = game.state.overlayContent
     let resetPixels = try capture?.render(session.snapshot)
     return PlayReport(earlyAction: earlyAction, reached: reached, completed: completed,
                       reset: game.state, completedChangesSnapshot: completedChangesSnapshot,
@@ -243,7 +238,9 @@ private func playCheck(_ game: PanelChallenge, scene: NativeStreetScene, capture
                       completionChangesPixels: completedPixels.map { $0 != reachedPixels },
                       resetRestoresPixels: resetPixels.map { $0 == initialPixels },
                       firstMeshInitialChangedPixels: initialCoverage,
-                      firstMeshReachedChangedPixels: reachedCoverage)
+                      firstMeshReachedChangedPixels: reachedCoverage,
+                      initialOverlay: initialOverlay, nearbyOverlay: nearbyOverlay,
+                      completedOverlay: completedOverlay, resetOverlay: resetOverlay)
 }
 
 private func printJSON(_ value: some Encodable) throws {
@@ -255,14 +252,17 @@ private func printJSON(_ value: some Encodable) throws {
 do {
     let args = Array(CommandLine.arguments.dropFirst())
     guard args.isEmpty || args == ["--inspect"] || args == ["--play-check"] || args == ["--play-render-check"]
-            || args == ["--checkpoint"] || args == ["--resume-check"] || args == ["--window-smoke"] else {
-        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke]")
+            || args == ["--checkpoint"] || args == ["--resume-check"] || args == ["--window-smoke"]
+            || args == ["--overlay-layout-check"] else {
+        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke|--overlay-layout-check]")
     }
     let (table, snapshot, inspection) = try loadScene()
     let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
                               playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
     if args == ["--inspect"] {
         try printJSON(inspection)
+    } else if args == ["--overlay-layout-check"] {
+        try printJSON(objectiveOverlayLayoutCheck())
     } else if args == ["--checkpoint"] {
         let game = PanelChallenge(initial: snapshot)
         let session = NativeStreetSceneSession(scene: try game.scene(table: table))
@@ -287,11 +287,16 @@ do {
         }
         try printJSON(report)
     } else {
-        let scene = try PanelChallenge(initial: snapshot).scene(table: table)
         if args == ["--window-smoke"] {
+            let scene = try PanelChallenge(initial: snapshot).scene(table: table)
             let count = try NativeStreetApp.probeWindow(layout: layout, title: "Pinned AEGIS Scene", explicitScene: scene)
             print("Pinned scene presented \(count) drawables.")
         } else {
+            let overlay = ObjectiveOverlayController(windowTitle: "Pinned AEGIS Scene", initial: PanelChallengeState())
+            overlay.start()
+            defer { overlay.stop() }
+            let game = PanelChallenge(initial: snapshot, onStateChange: overlay.update)
+            let scene = try game.scene(table: table)
             NativeStreetApp.run(layout: layout, title: "Pinned AEGIS Scene", explicitScene: scene)
         }
     }
