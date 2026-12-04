@@ -332,9 +332,12 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The native window and headless tests use the same startup and resource ownership.
     @discardableResult
-    func startSession(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+    func startSession(
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        runtimeFactory: () throws -> EngineRuntime = { EngineRuntime(configuration: .nativeLab) }
+    ) throws -> StreetRenderer {
         let coordinator = try session.start {
-            let runtime = EngineRuntime(configuration: .nativeLab)
+            let runtime = try runtimeFactory()
             do {
                 try runtime.start()
             } catch {

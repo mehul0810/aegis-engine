@@ -7,6 +7,57 @@ import Metal
 import XCTest
 
 private final class NativeStreetStartupDelegateSentinel: NSObject, NSApplicationDelegate {}
+private enum StartupResourceReservationError: Error { case runtimeMissing }
+
+private final class StartupResourceReservation: @unchecked Sendable {
+    final class Resource {}
+
+    private let lock = NSLock()
+    private var runtime: EngineRuntime?
+    private var handles: [EngineResourceHandle<Resource>] = []
+    private var stopCallCountStorage = 0
+
+    var stopCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopCallCountStorage
+    }
+
+    var releasedResourceCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return handles.filter { $0.resource == nil }.count
+    }
+
+    func install(runtime: EngineRuntime) {
+        lock.lock()
+        self.runtime = runtime
+        lock.unlock()
+    }
+
+    func fillRegistry() throws {
+        lock.lock()
+        let runtime = self.runtime
+        lock.unlock()
+        guard let runtime else { throw StartupResourceReservationError.runtimeMissing }
+
+        var reservations: [EngineResourceHandle<Resource>] = []
+        for _ in 0..<runtime.configuration.maximumOwnedResources {
+            reservations.append(try runtime.retainResource(Resource()))
+        }
+
+        lock.lock()
+        handles.append(contentsOf: reservations)
+        lock.unlock()
+    }
+
+    func recordStop() {
+        lock.lock()
+        stopCallCountStorage += 1
+        lock.unlock()
+    }
+}
+
 private typealias LegacyNativeStreetRun = @MainActor (
     StreetLayout, String, NativeStreetPresentation?, SceneMesh?, ScenePointLight?, URL?,
     NativeStreetFrameRate, CameraOccluders, StreetCameraContinuityOptions?, StreetInstancedMaterials?,
@@ -82,32 +133,33 @@ final class NativeStreetLifecycleTests: XCTestCase {
         }
     }
 
-    func testResourceRegistrationFailureIsTypedAndReleasesOwnedResourcesOnce() throws {
-        final class MarkerResource {}
+    @MainActor
+    func testHostRollsBackResourceRegistrationFailureOnceAndCanRetry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let reservation = StartupResourceReservation()
+        let subsystem = EngineSubsystem(identifier: "reservation",
+                                        start: { try reservation.fillRegistry() },
+                                        stop: { reservation.recordStop() })
+        let failingRuntime = try EngineRuntime(configuration: .nativeLab, subsystems: [subsystem])
+        reservation.install(runtime: failingRuntime)
+        let host = Application(layout: .testStreet, title: "Registration rollback fixture",
+                               presentation: nil, decoration: nil, pointLight: nil)
 
-        let configuration = try XCTUnwrap(EngineConfiguration(maximumOwnedResources: 1))
-        let runtime = EngineRuntime(configuration: configuration)
-        try runtime.start()
-        let existingHandle = try runtime.retainResource(MarkerResource())
-
-        let failure: NativeHostStartupFailure
-        do {
-            _ = try retainNativeHostResource(MarkerResource(), in: runtime)
-            XCTFail("full host resource registry accepted another owner")
-            return
-        } catch {
-            guard let typedFailure = error as? NativeHostStartupFailure else {
-                XCTFail("expected a typed resource registration failure")
-                return
-            }
-            failure = typedFailure
+        XCTAssertThrowsError(try host.startSession(device: device, runtimeFactory: { failingRuntime })) { error in
+            let failure = error as? NativeHostStartupFailure
+            XCTAssertEqual(failure?.stage, .resourceRegistration)
+            XCTAssertEqual(failure?.underlyingError as? EngineRuntimeError,
+                           .ownedResourceLimitReached(limit: EngineConfiguration.nativeLab.maximumOwnedResources))
         }
+        XCTAssertEqual(reservation.stopCallCount, 1)
+        XCTAssertEqual(reservation.releasedResourceCount, EngineConfiguration.nativeLab.maximumOwnedResources)
+        XCTAssertEqual(failingRuntime.state, .stopped)
+        XCTAssertEqual(failingRuntime.ownedResourceCount, 0)
 
-        XCTAssertEqual(failure.stage, .resourceRegistration)
-        XCTAssertEqual(failure.underlyingError as? EngineRuntimeError,
-                       .ownedResourceLimitReached(limit: 1))
-        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 1)
-        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
-        XCTAssertNil(existingHandle.resource)
+        host.stopSession()
+        XCTAssertEqual(reservation.stopCallCount, 1)
+        _ = try host.startSession(device: device)
+        host.stopSession()
+        XCTAssertEqual(reservation.stopCallCount, 1)
     }
 }
