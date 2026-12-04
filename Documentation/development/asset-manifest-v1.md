@@ -67,20 +67,54 @@ only after all packs and the deterministic compiled manifest have been written.
 On macOS, publication uses `renameatx_np` with `RENAME_EXCL` so a destination
 created concurrently is never replaced.
 
-## Fixture and remaining scope
+## Blender static export fixture
 
-`Tests/Fixtures/AssetManifestV1` contains original synthetic street-corner
-geometry with two material ranges and no third-party content. The CI regression
-compiles it twice into separate clean output directories, compares every output
-byte, verifies source and pack hashes and byte counts, and checks that an
-external-resource input fails without publishing partial output. It also
-checks source FIFO rejection, malformed nesting and Unicode, stale hashes,
-overwrite protection, and a destination-creation collision at publication.
+`Tests/Fixtures/BlenderStaticV1` contains one original synthetic storefront
+exported from `Scripts/generate-blender-storefront.py`. The Blender authoring
+file is not compiler input: the existing exporter writes a GLB intermediate,
+then converts its one embedded binary buffer into a self-contained glTF 2.0
+JSON `.gltf` file. Manifest v1 accepts this `.gltf` input and rejects external
+resources; it does not read `.blend` or `.glb` files directly.
 
-This slice does not compile Blender files, GLB, interiors, rigs, or separate
-game content; generate LODs or mip chains; deduplicate materials across assets;
-or measure GPU upload and resident memory on hardware. Binary pack output,
-broader fixtures, pinned-consumer loading, and representative package and upload
-measurements remain future qualification work. A synthetic pack's size and
-compiler invocation time are regression evidence only, not production asset or
-hardware performance measurements.
+The generator sets Blender to metric units with a one-meter scene scale, authors
+UV set 0 for each face, and exports with `export_yup=True`. The checked-in export
+therefore has right-handed Y-up, +Z-forward coordinates. The compiler preserves
+its tested 6 × 3 × 0.62 meter bounds, UVs in [0, 1], three opaque metallic-
+roughness material base-color factors, and three material submeshes in the V5
+pack. `COLOR_0` vertex colors are not supported and fail with a source-specific
+compiler diagnostic. The fixture has no texture maps, so it does not test image
+decoding, mip generation, upload, or cross-asset material sharing.
+
+CI runs `Scripts/test-blender-static-manifest.py` against the checked-in export.
+It builds two clean manifest outputs, compares the pack and identity files byte
+for byte, checks the source, manifest, compiler and pack hashes, verifies the
+meter/axis, UV and material results, and confirms that `COLOR_0` is rejected
+without publishing an output directory. This check uses no Blender runtime.
+
+To exercise the current Blender exporter through the manifest compiler on a
+host with Blender installed, build the benchmark first and use a new output
+directory:
+
+```sh
+scratch=$(mktemp -d /tmp/aegis-blender-static.XXXXXX)
+python3 Scripts/test-storefront-asset-cook.py \
+  --blender /path/to/Blender \
+  --benchmark .build/release/aegis-benchmark \
+  --output "$scratch/cook"
+```
+
+The opt-in run records Blender and generator identity, exports the generated
+storefront through embedded glTF JSON, compiles that output twice through the
+manifest tool under one stable asset ID, and compares the generated pack and
+compiled manifest bytes. It also retains the existing linked-source and
+incremental-cook checks. This proves the bounded synthetic path only; it is not
+a general artist export workflow or a pinned-game consumer qualification.
+
+`Tests/Fixtures/AssetManifestV1` continues to cover the original synthetic
+street corner with two material ranges. No interior, rig, LOD or mip generation,
+compression, cross-asset material sharing, pinned-consumer loading, or physical
+upload and resident-memory measurement is established here. Binary pack
+qualification, broader content and representative package and upload
+measurements remain future work. Synthetic pack size and compiler invocation
+time are regression evidence only, not production asset or hardware performance
+measurements.

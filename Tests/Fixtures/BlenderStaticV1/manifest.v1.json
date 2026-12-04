@@ -1,0 +1,49 @@
+{
+  "assets": [
+    {
+      "id": "storefront.blender.synthetic.v1",
+      "provenance": {
+        "creator": "AEGIS project fixture",
+        "description": "Original synthetic metric storefront from Scripts/generate-blender-storefront.py, exported as self-contained glTF 2.0 JSON for the bounded AEGIS static mesh profile.",
+        "origin": "original"
+      },
+      "source": "storefront.gltf",
+      "sourceSha256": "f90ff80bc705f490ee751814dda5662941adecebe3de3dfdd3697c932519c1bd"
+    }
+  ],
+  "conventions": {
+    "baseColor": "sRGB",
+    "coordinateSystem": "right-handed-y-up-z-forward",
+    "distanceUnit": "meter",
+    "frontFace": "counter-clockwise",
+    "metallicRoughness": "linear",
+    "normalMap": "linear"
+  },
+  "features": {
+    "rejected": [
+      "external-resources",
+      "multiple-scenes-or-meshes",
+      "non-identity-node-transforms",
+      "skins-and-animation",
+      "non-triangle-or-unindexed-primitives",
+      "transparency",
+      "unknown-extensions",
+      "unsupported-texture-formats"
+    ],
+    "supported": [
+      "gltf-2.0-json",
+      "one-scene",
+      "one-identity-node",
+      "one-static-mesh",
+      "indexed-triangle-primitives",
+      "embedded-buffer",
+      "opaque-metallic-roughness-factors",
+      "embedded-base-color-png-jpeg",
+      "embedded-metallic-roughness-png",
+      "embedded-normal-png-with-authored-tangents"
+    ]
+  },
+  "outputFormat": "aegis-static-mesh-json-v5",
+  "profile": "aegis-static-gltf-v1",
+  "schemaVersion": 1
+}
