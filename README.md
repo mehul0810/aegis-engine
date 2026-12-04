@@ -101,20 +101,16 @@ The headless benchmark exercises the same simulation and render path, checks tha
 
 ## Code boundaries
 
-- **AegisCore**: platform-independent game state and input types (no rendering or window APIs), fixed-step update, basic collisions, frame statistics.
-- **AegisAssets**: versioned data-only street layout and bounded static-mesh packs, with geometry/material validation and an offline compiler for a narrow static glTF subset.
-- **AegisMetal**: GPU resources, basic instanced rendering and camera transformation; runtime compiles only the bundled project shader.
-- **AegisPlatform**: reusable AppKit entry point for native street-lab clients. Its interface is provisional.
-- **AegisDemo / AegisBenchmark**: separate native interactive and repeatable offscreen clients. No publisher, account, network service, or third-party dependency.
+See the generated [repository ownership map](Documentation/development/repository-ownership.md) for current SwiftPM targets, their source/resource paths, consumer entry points, supported asset and shader workflows, and empty placeholders. The map is checked against `Package.swift` in CI; the [capability registry](CAPABILITIES.json) describes evidence and maturity limits.
 
 Gameplay, authored content, and mission rules should move out of the lab domain as the original game's target takes shape. Do not grow the example scene into engine APIs accidentally.
 
 
 ## Repository layout
 
-`Sources/` contains engine code, `Shaders/` owns canonical shaders, and `Samples/NativeWindow/` and `Benchmarks/GPU/` house the current executable entry points. `Tools/`, other named subsystem folders, `Vendor/`, `Scripts/` and `Configuration/` reserve space for future work. A tracked empty folder does not imply an implemented subsystem.
+The layout follows its owners rather than directory names: some code lives in AegisCore, some workflows live under `Scripts/`, and some tracked directories are still empty placeholders. The generated ownership map shows the distinction and links placeholders to relevant roadmap work.
 
-SwiftPM is the primary build. For CMake-based tooling, `cmake -S . -B .build/cmake` and `cmake --build .build/cmake` delegate to SwiftPM. Build the `aegis-test` target to run its tests through CMake.
+SwiftPM is the primary build and owns target, source, resource, and dependency declarations. CMake only wraps SwiftPM: `cmake -S . -B .build/cmake` followed by `cmake --build .build/cmake` delegates to `swift build -c release`; build the `aegis-test` target to delegate to `swift test`.
 
 See [architecture](ARCHITECTURE.md), [testing](TESTING.md), [performance](PERFORMANCE.md), [security](SECURITY.md), [roadmap](ROADMAP.md), and [contributing](CONTRIBUTING.md). A project license has not yet been selected.
 
