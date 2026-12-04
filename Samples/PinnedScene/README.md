@@ -6,9 +6,11 @@ are bundled V5 material fixtures. The versioned JSON file describes the camera a
 
 ```sh
 swift package resolve
+swift test
 swift build -c release
 swift run -c release PinnedScene --inspect
 swift run -c release PinnedScene --play-check
+swift run -c release PinnedScene --overlay-layout-check
 swift run -c release PinnedScene --play-render-check
 python3 Scripts/check.py "$(swift build -c release --show-bin-path)/PinnedScene"
 swift run -c release PinnedScene --window-smoke
@@ -16,12 +18,23 @@ swift run -c release PinnedScene --window-smoke
 
 `--inspect` validates bundled scene and asset data and prints JSON without requesting a Metal device
 or window. `--window-smoke` asks for three presentation callbacks from a background window and
-requires a native macOS graphics session. Run without arguments for the panel challenge. Use D
-or the right arrow to move toward the amber marker, press E near it to turn it green, and press R
-to restart. A or the left arrow moves in the other direction.
+requires a native macOS graphics session. Run without arguments for the panel challenge and its
+game-owned objective overlay. The overlay reports **In progress**, **Ready to interact**, and
+**Complete** in text, and gives a nearby interaction prompt and reset instruction. The beacon also
+changes color, but the objective and accessibility labels come from game state.
 
-`--play-check` drives the same game update with a fixed input sequence without creating a window
-or requesting a GPU. It reports early action rejection, movement, objective completion and reset.
+The current sample bindings are A or ← to move left, D or → to move right, E to interact when
+nearby, and R to reset. These are the actual `NativeStreetApp` key bindings used by the sample's
+horizontal objective input. The overlay stays anchored to the upper-left while the window resizes,
+does not take keyboard focus, and exposes a native accessibility group with a complete status and
+control label. This is an example owned by the pinned game, not a reusable UI engine.
+
+`swift test` checks the game-owned objective reducer through its start, proximity, interaction,
+completion and reset transitions. `--play-check` drives the same game update with a fixed input
+sequence without creating a window or requesting a GPU. It reports the overlay status and controls
+at each transition.
+`--overlay-layout-check` creates only in-memory AppKit views and checks the panel's placement at
+three content widths, text contrast and accessibility metadata without making a window visible.
 `--play-render-check` adds 256 × 256 offscreen Metal readbacks. It requires a visible pixel change
 when the objective completes and byte-identical pixels after reset. It also
 reports pixel changes at the start and objective approach against same-pose
@@ -83,6 +96,10 @@ inspection.
 | 14 | Declared in the package and app plist. The tested arm64 executable records a 14.0 minimum. Runtime untested. |
 | 15 (arm64) | Hosted relocation recipe below. Packaged runtime unverified. |
 | 27.0.1 (arm64) | Local release build with Xcode 27.0 and Apple Swift 6.4. Relocated signature, scene inspection, deterministic objective/reset, and argument handling passed. |
+
+For a manual keyboard-only native-window pass, exercise the displayed left/right, interact and
+reset keys; compare the status text with the beacon; and resize the window to confirm wrapping and
+contrast. The headless layout check does not replace that pass.
 
 To check the floor, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
 executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
