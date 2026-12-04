@@ -1,7 +1,6 @@
-import AegisCore
 import Foundation
 
-// Internal, one-time preparation for the bounded mapped-decoration path.
+// Internal, bounded CPU reduction for generic scene-snapshot material textures.
 // Area weights retain all texels for odd dimensions; color is averaged in linear light.
 enum MaterialMipChain {
     enum Encoding { case linear, sRGB }
@@ -12,16 +11,16 @@ enum MaterialMipChain {
     }
 
     static func make(width: Int, height: Int, rgba: [UInt8], encoding: Encoding) -> [Level]? {
-        guard (1...SceneMesh.BaseColor.maximumDimension).contains(width),
-              (1...SceneMesh.BaseColor.maximumDimension).contains(height),
+        guard let dimensions = SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: width, height: height),
               rgba.count == width * height * 4 else { return nil }
         let decode: [Double] = (0...255).map { byte in
             let value = Double(byte) / 255
             return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
         }
         var levels = [Level(width: width, height: height, rgba: rgba)]
-        while let source = levels.last, source.width > 1 || source.height > 1 {
-            let w = max(1, source.width / 2), h = max(1, source.height / 2)
+        for nextDimensions in dimensions.dropFirst() {
+            let source = levels[levels.count - 1]
+            let w = nextDimensions.width, h = nextDimensions.height
             var output = [UInt8](repeating: 0, count: w * h * 4)
             for y in 0..<h {
                 let top = y * source.height, bottom = (y + 1) * source.height

@@ -442,6 +442,201 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertEqual(plan.instances.map(\.scale.w), [-1, 1])
     }
 
+    func testLogicalResourceAccountingChargesTheVersionedMipChainForEachMaterialVariant() throws {
+        let dimension = 128
+        let colorBytes = [UInt8](repeating: 128, count: dimension * dimension * 4)
+        let mapBytes = [UInt8](repeating: 160, count: dimension * dimension * 4)
+        let baseColor = try XCTUnwrap(SceneMesh.BaseColor(width: dimension, height: dimension, rgba: colorBytes))
+        let mappedData = try XCTUnwrap(SceneMesh.LinearTexture(width: dimension, height: dimension, rgba: mapBytes))
+        let albedoOnly = makeTexturedQuad(baseColor: baseColor)
+        let scalarTextured = makeTexturedQuad(baseColor: baseColor, scalarFactors: true)
+        let mapped = makeTexturedQuad(baseColor: baseColor, metallicRoughnessMap: mappedData)
+        let normalMapped = makeTexturedQuad(baseColor: baseColor, normalMap: mappedData)
+        let textureBytes = try XCTUnwrap(SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+            width: dimension, height: dimension
+        ))
+        let geometryAndFrames = 3 * MemoryLayout<SceneSnapshotInstanceUniform>.stride
+            + 4 * 48 + 6 * MemoryLayout<UInt16>.stride
+        let singleMapBytes = geometryAndFrames + textureBytes
+        let mappedBytes = singleMapBytes + textureBytes + 4
+        let normalMappedBytes = mappedBytes + 4 * MemoryLayout<SIMD4<Float>>.stride
+        let singleMapBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: singleMapBytes,
+            maximumTextures: 1, maximumDrawCalls: 1
+        ))
+        let mappedBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: mappedBytes,
+            maximumTextures: 3, maximumDrawCalls: 1
+        ))
+        let normalMappedBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: normalMappedBytes,
+            maximumTextures: 3, maximumDrawCalls: 1
+        ))
+
+        XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+            [SceneRenderMesh(identifier: identifier(71), mesh: albedoOnly)], budget: singleMapBudget
+        ), singleMapBytes)
+        XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+            [SceneRenderMesh(identifier: identifier(72), mesh: scalarTextured)], budget: singleMapBudget
+        ), singleMapBytes)
+        XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+            [SceneRenderMesh(identifier: identifier(73), mesh: mapped)], budget: mappedBudget
+        ), mappedBytes)
+        XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+            [SceneRenderMesh(identifier: identifier(74), mesh: normalMapped)], budget: normalMappedBudget
+        ), normalMappedBytes)
+        let oneByteShort = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: singleMapBytes - 1,
+            maximumTextures: 1, maximumDrawCalls: 1
+        ))
+        XCTAssertThrowsError(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+            [SceneRenderMesh(identifier: identifier(71), mesh: albedoOnly)], budget: oneByteShort
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError,
+                           .resourceBudgetExceeded(required: singleMapBytes,
+                                                   limit: oneByteShort.maximumResourceBytes))
+        }
+    }
+
+    func testAlbedoOnlyAndMappedMaterialsUseTheSameMipPolicyAndBudgetedChain() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for material mip-policy readback.")
+        }
+
+        let dimension = 128
+        var checker = [UInt8]()
+        checker.reserveCapacity(dimension * dimension * 4)
+        var averageColor = [UInt8]()
+        averageColor.reserveCapacity(dimension * dimension * 4)
+        var metallicRoughness = [UInt8]()
+        metallicRoughness.reserveCapacity(dimension * dimension * 4)
+        var normalMap = [UInt8]()
+        normalMap.reserveCapacity(dimension * dimension * 4)
+        for y in 0..<dimension {
+            for x in 0..<dimension {
+                let color = (x + y).isMultiple(of: 2) ? UInt8(255) : UInt8(0)
+                checker.append(contentsOf: [color, color, color, 255])
+                // sRGB 188 is the rounded encoding of the checker's 50% linear mip average.
+                averageColor.append(contentsOf: [188, 188, 188, 255])
+                // Keep the mapped scalar path neutral so its shaded albedo is directly comparable.
+                metallicRoughness.append(contentsOf: [255, 204, 0, 255])
+                // A valid, consistent tangent-space normal exercises the normal-map pipeline too.
+                normalMap.append(contentsOf: [140, 128, 254, 255])
+            }
+        }
+        let checkerTexture = try XCTUnwrap(SceneMesh.BaseColor(width: dimension, height: dimension, rgba: checker))
+        let averageTexture = try XCTUnwrap(SceneMesh.BaseColor(width: dimension, height: dimension,
+                                                              rgba: averageColor))
+        let metallicRoughnessTexture = try XCTUnwrap(SceneMesh.LinearTexture(width: dimension, height: dimension,
+                                                                            rgba: metallicRoughness))
+        let normalTexture = try XCTUnwrap(SceneMesh.LinearTexture(width: dimension, height: dimension,
+                                                                  rgba: normalMap))
+
+        let variants: [(name: String, checker: SceneMesh, average: SceneMesh,
+                        mapped: Bool, normalMapped: Bool)] = [
+            ("albedo-only", makeTexturedQuad(baseColor: checkerTexture),
+             makeTexturedQuad(baseColor: averageTexture), false, false),
+            ("scalar-textured", makeTexturedQuad(baseColor: checkerTexture, scalarFactors: true),
+             makeTexturedQuad(baseColor: averageTexture, scalarFactors: true), false, false),
+            ("metallic-roughness mapped", makeTexturedQuad(baseColor: checkerTexture,
+                                                             metallicRoughnessMap: metallicRoughnessTexture),
+             makeTexturedQuad(baseColor: averageTexture, metallicRoughnessMap: metallicRoughnessTexture), true, false),
+            ("normal mapped", makeTexturedQuad(baseColor: checkerTexture, normalMap: normalTexture),
+             makeTexturedQuad(baseColor: averageTexture, normalMap: normalTexture), true, true)
+        ]
+        let textureBytes = try XCTUnwrap(SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+            width: dimension, height: dimension
+        ))
+        let geometryAndFrames = 3 * MemoryLayout<SceneSnapshotInstanceUniform>.stride
+            + 4 * 48 + 6 * MemoryLayout<UInt16>.stride
+        let albedoBudgetBytes = geometryAndFrames + textureBytes
+        let mappedBudgetBytes = albedoBudgetBytes + textureBytes + 4 // one mapped chain plus one 1×1 fallback
+        let normalMappedBudgetBytes = mappedBudgetBytes + 4 * MemoryLayout<SIMD4<Float>>.stride
+        let albedoBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: albedoBudgetBytes,
+            maximumTextures: 1, maximumDrawCalls: 1
+        ))
+        let mappedBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: mappedBudgetBytes,
+            maximumTextures: 3, maximumDrawCalls: 1
+        ))
+        let normalMappedBudget = try XCTUnwrap(SceneSnapshotRendererBudget(
+            maximumMeshes: 1, maximumInstances: 1, maximumResourceBytes: normalMappedBudgetBytes,
+            maximumTextures: 3, maximumDrawCalls: 1
+        ))
+
+        var sampledImages: [String: (far: [UInt8], close: [UInt8])] = [:]
+        for (index, variant) in variants.enumerated() {
+            let meshIdentifier = identifier(UInt64(71 + index))
+            let budget = variant.normalMapped ? normalMappedBudget : (variant.mapped ? mappedBudget : albedoBudget)
+            let checkerRenderer = try SceneSnapshotRenderer(
+                device: device, color: .bgra8Unorm_srgb,
+                meshes: [SceneRenderMesh(identifier: meshIdentifier, mesh: variant.checker)], budget: budget
+            )
+            let averageRenderer = try SceneSnapshotRenderer(
+                device: device, color: .bgra8Unorm_srgb,
+                meshes: [SceneRenderMesh(identifier: meshIdentifier, mesh: variant.average)], budget: budget
+            )
+            XCTAssertEqual(checkerRenderer.logicalResourceByteCount, budget.maximumResourceBytes, variant.name)
+            XCTAssertEqual(averageRenderer.logicalResourceByteCount, budget.maximumResourceBytes, variant.name)
+            if !variant.mapped {
+                XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+                    [SceneRenderMesh(identifier: meshIdentifier, mesh: variant.checker)], budget: budget
+                ), albedoBudgetBytes, variant.name)
+            } else {
+                let expectedBytes = variant.normalMapped ? normalMappedBudgetBytes : mappedBudgetBytes
+                XCTAssertEqual(try SceneSnapshotRenderer.admittedLogicalResourceBytes(
+                    [SceneRenderMesh(identifier: meshIdentifier, mesh: variant.checker)], budget: budget
+                ), expectedBytes, variant.name)
+            }
+
+            func snapshot(cameraZ: Double) -> RenderSceneSnapshot {
+                makeSnapshot(
+                    views: [makeView(1, cameraZ: cameraZ)],
+                    instances: [makeInstance(20, mesh: meshIdentifier.rawValue, x: 0, mask: 1, z: -5)]
+                )
+            }
+            let farSnapshot = snapshot(cameraZ: 0)
+            let closeSnapshot = snapshot(cameraZ: -4.0)
+            let far = try render(checkerRenderer, snapshot: farSnapshot, view: identifier(1), layerMask: 1,
+                                 device: device, size: dimension)
+            let close = try render(checkerRenderer, snapshot: closeSnapshot, view: identifier(1), layerMask: 1,
+                                   device: device, size: dimension)
+            let repeatFar = try render(checkerRenderer, snapshot: farSnapshot, view: identifier(1), layerMask: 1,
+                                       device: device, size: dimension)
+            let averageFar = try render(averageRenderer, snapshot: farSnapshot, view: identifier(1), layerMask: 1,
+                                        device: device, size: dimension)
+            let averageClose = try render(averageRenderer, snapshot: closeSnapshot, view: identifier(1), layerMask: 1,
+                                          device: device, size: dimension)
+            let repeatAverageFar = try render(averageRenderer, snapshot: farSnapshot, view: identifier(1), layerMask: 1,
+                                              device: device, size: dimension)
+
+            XCTAssertEqual(far.pixels, repeatFar.pixels, "\(variant.name): the far → close → far path must repeat.")
+            XCTAssertEqual(averageFar.pixels, repeatAverageFar.pixels,
+                           "\(variant.name): the average-color control must repeat.")
+            XCTAssertEqual(far.statistics.drawCalls, 1, variant.name)
+            XCTAssertEqual(close.statistics.drawCalls, 1, variant.name)
+            let farError = centralMeanAbsoluteRGBDifference(far.pixels, averageFar.pixels,
+                                                            size: dimension, regionSize: 32)
+            let closeDetail = centralMeanAbsoluteRGBDifference(close.pixels, averageClose.pixels,
+                                                               size: dimension, regionSize: 32)
+            XCTAssertLessThanOrEqual(farError, 2,
+                                     "\(variant.name): distant checker should match its known linear-light average.")
+            XCTAssertGreaterThan(closeDetail, 8,
+                                 "\(variant.name): close view should retain checker detail versus the average control.")
+            sampledImages[variant.name] = (far.pixels, close.pixels)
+        }
+
+        let scalar = try XCTUnwrap(sampledImages["scalar-textured"])
+        let mapped = try XCTUnwrap(sampledImages["metallic-roughness mapped"])
+        XCTAssertLessThanOrEqual(centralMeanAbsoluteRGBDifference(scalar.far, mapped.far,
+                                                                   size: dimension, regionSize: 32), 1,
+                                 "A neutral metallic-roughness map must preserve scalar albedo sampling.")
+        XCTAssertLessThanOrEqual(centralMeanAbsoluteRGBDifference(scalar.close, mapped.close,
+                                                                   size: dimension, regionSize: 32), 1,
+                                 "A neutral metallic-roughness map must preserve close-up albedo fidelity.")
+    }
+
     func testMetalPathRendersTheSelectedViewAndLayerWhenDeviceIsAvailable() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for snapshot image validation.")
@@ -765,6 +960,45 @@ final class SceneSnapshotRendererTests: XCTestCase {
         return count
     }
 
+    private func makeTexturedQuad(baseColor: SceneMesh.BaseColor,
+                                  metallicRoughnessMap: SceneMesh.LinearTexture? = nil,
+                                  normalMap: SceneMesh.LinearTexture? = nil,
+                                  scalarFactors: Bool = false) -> SceneMesh {
+        let normal = SIMD3<Float>(0, 0, 1)
+        let tangent: SIMD4<Float>? = normalMap == nil ? nil : [1, 0, 0, 1]
+        let vertices = [
+            SceneMesh.Vertex(position: [-1, -1, 0], normal: normal, uv: [0, 0], tangent: tangent),
+            SceneMesh.Vertex(position: [1, -1, 0], normal: normal, uv: [1, 0], tangent: tangent),
+            SceneMesh.Vertex(position: [1, 1, 0], normal: normal, uv: [1, 1], tangent: tangent),
+            SceneMesh.Vertex(position: [-1, 1, 0], normal: normal, uv: [0, 1], tangent: tangent)
+        ]
+        let factors: SceneMesh.MetallicRoughness? = metallicRoughnessMap == nil && normalMap == nil && !scalarFactors
+            ? nil : SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)
+        let material = SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1, 1, 1],
+                                          baseColor: baseColor, metallicRoughness: factors,
+                                          metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap)!
+        let submesh = SceneMesh.Submesh(indexRange: 0..<6, material: material.handle)!
+        return SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
+                         materials: [material], submeshes: [submesh])!
+    }
+
+    private func centralMeanAbsoluteRGBDifference(_ lhs: [UInt8], _ rhs: [UInt8],
+                                                 size: Int, regionSize: Int) -> Double {
+        let start = (size - regionSize) / 2
+        var total = 0.0
+        var count = 0
+        for y in start..<(start + regionSize) {
+            for x in start..<(start + regionSize) {
+                let offset = (y * size + x) * 4
+                for channel in 0..<3 {
+                    total += abs(Double(lhs[offset + channel]) - Double(rhs[offset + channel]))
+                    count += 1
+                }
+            }
+        }
+        return total / Double(count)
+    }
+
     private func makeQuad(color: SIMD3<Float>) -> SceneMesh {
         let normal = SIMD3<Float>(0, 0, 1)
         let vertices = [
@@ -845,6 +1079,7 @@ final class SceneSnapshotRendererTests: XCTestCase {
 
     private func makeView(_ id: UInt64, mask: UInt64 = .max,
                           cameraX: Double = 0,
+                          cameraZ: Double = 0,
                           maximumAxisOffsetMeters: Double = 10_000,
                           orientation: SceneRenderOrientation = .identity,
                           directionalLight: SceneRenderDirectionalLight? = nil,
@@ -852,7 +1087,7 @@ final class SceneSnapshotRendererTests: XCTestCase {
                           aspectRatio: Float = 1,
                           nearPlaneMeters: Float = 0.1) -> SceneRenderView {
         let origin = WorldPosition(meters: .zero)!
-        let cameraPosition = WorldPosition(meters: [cameraX, 0, 0])!
+        let cameraPosition = WorldPosition(meters: [cameraX, 0, cameraZ])!
         let camera = SceneCameraPose(position: cameraPosition, orientation: orientation)
         let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: verticalFieldOfViewRadians,
                                                    aspectRatio: aspectRatio, nearPlaneMeters: nearPlaneMeters,

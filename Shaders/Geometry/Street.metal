@@ -296,6 +296,19 @@ fragment float4 street_fragment_textured_hdr(Varying in [[stage_in]], constant C
     return shade_street(in, camera, true, baseColor.sample(uvSampler, in.uv).rgb, 1.0f);
 }
 
+// Generic scene snapshots bind their versioned material-texture sampler so the
+// albedo-only path uses the same mip filtering policy as mapped materials.
+fragment float4 street_snapshot_fragment_textured(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
+    return shade_street(in, camera, false, baseColor.sample(materialSampler, in.uv).rgb, 1.0f);
+}
+fragment float4 street_snapshot_fragment_textured_hdr(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
+    return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f);
+}
+
 // Experimental opaque direct-light metallic–roughness reference. Base color is
 // linear at this point (the sRGB texture format decodes it on sampling).
 static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness) {
@@ -384,6 +397,13 @@ fragment float4 street_fragment_material_textured(Varying in [[stage_in]], const
                                                   texture2d<float> baseColor [[texture(0)]]) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     return shade_material(in, camera, factors, baseColor.sample(uvSampler, in.uv).rgb);
+}
+
+fragment float4 street_snapshot_fragment_material_textured(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        sampler materialSampler [[sampler(0)]]) {
+    return shade_material(in, camera, factors, baseColor.sample(materialSampler, in.uv).rgb);
 }
 
 // Fixed, bounded palette for instanced street surfaces; alpha carries an internal
@@ -614,9 +634,8 @@ fragment float4 street_fragment_instanced_material_hdr(Varying in [[stage_in]], 
 // These maps are linear data: roughness in green, metallic in blue, tangent normal in RGB.
 static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 &factors,
                            texture2d<float> baseColor, texture2d<float> metallicRoughness,
-                           texture2d<float> normalMap, float sunVisibility,
+                           texture2d<float> normalMap, sampler uvSampler, float sunVisibility,
                            float3 upper, float3 lower, bool hasEnvironment) {
-    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float4 data = metallicRoughness.sample(uvSampler, in.uv);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
     float n2 = dot(in.normal, in.normal);
@@ -645,7 +664,17 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
                                                 texture2d<float> baseColor [[texture(0)]],
                                                 texture2d<float> metallicRoughness [[texture(1)]],
                                                 texture2d<float> normalMap [[texture(2)]]) {
-    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, uvSampler, 1.0f,
+                        float3(0), float3(0), false);
+}
+
+fragment float4 street_snapshot_fragment_material_mapped(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        sampler materialSampler [[sampler(0)]]) {
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, materialSampler, 1.0f,
                         float3(0), float3(0), false);
 }
 
@@ -728,7 +757,8 @@ fragment float4 street_fragment_material_mapped_shadow(Varying in [[stage_in]], 
         constant float4 &factors [[buffer(1)]], constant DirectionalShadow &shadow [[buffer(2)]],
         texture2d<float> baseColor [[texture(0)]], texture2d<float> metallicRoughness [[texture(1)]],
         texture2d<float> normalMap [[texture(2)]], depth2d<float> map [[texture(3)]]) {
-    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap,
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, uvSampler,
                         shadow_visibility(in.world, shadow, map), float3(0), float3(0), false);
 }
 
@@ -770,7 +800,8 @@ fragment float4 street_fragment_material_mapped_environment(Varying in [[stage_i
         constant float4 &factors [[buffer(1)]], constant Environment &environment [[buffer(3)]],
         texture2d<float> baseColor [[texture(0)]], texture2d<float> metallicRoughness [[texture(1)]],
         texture2d<float> normalMap [[texture(2)]]) {
-    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, uvSampler, 1.0f,
                         environment.upper.rgb, environment.lower.rgb, true);
 }
 fragment float4 street_fragment_material_shadow_environment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -792,7 +823,8 @@ fragment float4 street_fragment_material_mapped_shadow_environment(Varying in [[
         constant Environment &environment [[buffer(3)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
         depth2d<float> map [[texture(3)]]) {
-    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap,
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, uvSampler,
                         shadow_visibility(in.world, shadow, map), environment.upper.rgb, environment.lower.rgb, true);
 }
 
