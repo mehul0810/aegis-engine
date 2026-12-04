@@ -68,6 +68,7 @@ public final class SceneSnapshotRenderer {
     private let meshBoundingRadii: [SceneRenderIdentifier: Double]
     private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
     private let depthState: any MTLDepthStencilState
+    private let materialTextureSampler: (any MTLSamplerState)?
     private let frameBuffers: [any MTLBuffer]
     private let frameSlotPool: SceneSnapshotFrameSlotPool
     fileprivate let frameIdentity = SceneSnapshotRendererIdentity()
@@ -110,14 +111,7 @@ public final class SceneSnapshotRenderer {
             let required = Self.textureObjectCount(meshInputs) ?? Int.max
             throw SceneSnapshotRendererError.tooManyTextures(actual: required, limit: budget.maximumTextures)
         }
-        guard let plannedBytes = Self.logicalResourceBytes(meshInputs, budget: budget) else {
-            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: Int.max,
-                                                                    limit: budget.maximumResourceBytes)
-        }
-        guard plannedBytes <= budget.maximumResourceBytes else {
-            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
-                                                                    limit: budget.maximumResourceBytes)
-        }
+        let plannedBytes = try Self.admittedLogicalResourceBytes(meshInputs, budget: budget)
         let frameBufferBytes = budget.maximumInstances * MemoryLayout<SceneSnapshotInstanceUniform>.stride
         guard frameBufferBytes <= device.maxBufferLength else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
@@ -138,6 +132,23 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.resourceAllocation
         }
         self.depthState = depthState
+        let needsMaterialTextureSampler = meshInputs.contains { mesh in
+            mesh.mesh.materials.contains { material in
+                material.baseColor != nil || material.metallicRoughnessMap != nil || material.normalMap != nil
+            }
+        }
+        let materialTextureSampler: (any MTLSamplerState)?
+        if needsMaterialTextureSampler {
+            guard let sampler = device.makeSamplerState(
+                descriptor: SceneSnapshotMaterialTexturePolicyV1.samplerDescriptor()
+            ) else {
+                throw SceneSnapshotRendererError.resourceAllocation
+            }
+            materialTextureSampler = sampler
+        } else {
+            materialTextureSampler = nil
+        }
+        self.materialTextureSampler = materialTextureSampler
 
         let library: (any MTLLibrary)?
         if meshInputs.isEmpty {
@@ -252,7 +263,8 @@ public final class SceneSnapshotRenderer {
                 if let image = material.baseColor {
                     baseTexture = try Self.uploadTexture(device: device, width: image.width, height: image.height,
                                                          rgba: image.rgba, format: .rgba8Unorm_srgb,
-                                                         mipmapped: mapped,
+                                                         mipmapped: SceneSnapshotMaterialTexturePolicyV1
+                                                            .usesMipChain(width: image.width, height: image.height),
                                                          label: "Scene / base color \(meshInput.identifier.rawValue)")
                 } else {
                     baseTexture = mapped ? whiteBase : nil
@@ -261,7 +273,9 @@ public final class SceneSnapshotRenderer {
                 if let image = material.metallicRoughnessMap {
                     metallicRoughnessTexture = try Self.uploadTexture(
                         device: device, width: image.width, height: image.height, rgba: image.rgba,
-                        format: .rgba8Unorm, mipmapped: true,
+                        format: .rgba8Unorm,
+                        mipmapped: SceneSnapshotMaterialTexturePolicyV1
+                            .usesMipChain(width: image.width, height: image.height),
                         label: "Scene / metallic roughness \(meshInput.identifier.rawValue)")
                 } else {
                     metallicRoughnessTexture = mapped ? whiteMetallicRoughness : nil
@@ -270,7 +284,9 @@ public final class SceneSnapshotRenderer {
                 if let image = material.normalMap {
                     normalTexture = try Self.uploadTexture(
                         device: device, width: image.width, height: image.height, rgba: image.rgba,
-                        format: .rgba8Unorm, mipmapped: true,
+                        format: .rgba8Unorm,
+                        mipmapped: SceneSnapshotMaterialTexturePolicyV1
+                            .usesMipChain(width: image.width, height: image.height),
                         label: "Scene / normal map \(meshInput.identifier.rawValue)")
                 } else {
                     normalTexture = mapped ? flatNormal : nil
@@ -401,6 +417,9 @@ public final class SceneSnapshotRenderer {
         }
         encoder.label = "AEGIS generic scene snapshot"
         encoder.setDepthStencilState(depthState)
+        if let materialTextureSampler {
+            encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
+        }
         for (group, mesh) in preparedGroups {
             encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
@@ -504,13 +523,14 @@ public final class SceneSnapshotRenderer {
         case .legacy:
             fragmentName = color == .rgba16Float ? "street_fragment_hdr" : "street_fragment"
         case .legacyTextured:
-            fragmentName = color == .rgba16Float ? "street_fragment_textured_hdr" : "street_fragment_textured"
+            fragmentName = color == .rgba16Float
+                ? "street_snapshot_fragment_textured_hdr" : "street_snapshot_fragment_textured"
         case .metallicRoughness:
             fragmentName = "street_fragment_material"
         case .metallicRoughnessTextured:
-            fragmentName = "street_fragment_material_textured"
+            fragmentName = "street_snapshot_fragment_material_textured"
         case .mapped:
-            fragmentName = "street_fragment_material_mapped"
+            fragmentName = "street_snapshot_fragment_material_mapped"
         }
         guard let vertex = library.makeFunction(name: vertexName),
               let fragment = library.makeFunction(name: fragmentName) else {
@@ -578,8 +598,21 @@ public final class SceneSnapshotRenderer {
         return texture
     }
 
+    static func admittedLogicalResourceBytes(_ meshes: [SceneRenderMesh],
+                                             budget: SceneSnapshotRendererBudget) throws -> Int {
+        guard let plannedBytes = logicalResourceBytes(meshes, budget: budget) else {
+            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: Int.max,
+                                                                    limit: budget.maximumResourceBytes)
+        }
+        guard plannedBytes <= budget.maximumResourceBytes else {
+            throw SceneSnapshotRendererError.resourceBudgetExceeded(required: plannedBytes,
+                                                                    limit: budget.maximumResourceBytes)
+        }
+        return plannedBytes
+    }
+
     private static func logicalResourceBytes(_ meshes: [SceneRenderMesh],
-                                             budget: SceneSnapshotRendererBudget) -> Int? {
+                                              budget: SceneSnapshotRendererBudget) -> Int? {
         func multiply(_ count: Int, _ stride: Int) -> Int? {
             let result = count.multipliedReportingOverflow(by: stride)
             return result.overflow ? nil : result.partialValue
@@ -588,19 +621,6 @@ public final class SceneSnapshotRenderer {
             let result = lhs.addingReportingOverflow(rhs)
             return result.overflow ? nil : result.partialValue
         }
-        func textureBytes(width: Int, height: Int, mipmapped: Bool) -> Int? {
-            var w = width, h = height, bytes = 0
-            repeat {
-                guard let pixels = multiply(w, h), let level = multiply(pixels, 4),
-                      let next = add(bytes, level) else { return nil }
-                bytes = next
-                if !mipmapped || (w == 1 && h == 1) { break }
-                w = max(1, w / 2)
-                h = max(1, h / 2)
-            } while true
-            return bytes
-        }
-
         let frameBytes: Int
         if meshes.isEmpty {
             frameBytes = 0
@@ -631,21 +651,27 @@ public final class SceneSnapshotRenderer {
             for material in mesh.materials {
                 let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
                 if let image = material.baseColor {
-                    guard let bytes = textureBytes(width: image.width, height: image.height, mipmapped: mapped),
+                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+                        width: image.width, height: image.height
+                    ),
                           let next = add(total, bytes) else { return nil }
                     total = next
                 } else if mapped {
                     fallbackBase = true
                 }
                 if let image = material.metallicRoughnessMap {
-                    guard let bytes = textureBytes(width: image.width, height: image.height, mipmapped: true),
+                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+                        width: image.width, height: image.height
+                    ),
                           let next = add(total, bytes) else { return nil }
                     total = next
                 } else if mapped {
                     fallbackMetallicRoughness = true
                 }
                 if let image = material.normalMap {
-                    guard let bytes = textureBytes(width: image.width, height: image.height, mipmapped: true),
+                    guard let bytes = SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(
+                        width: image.width, height: image.height
+                    ),
                           let next = add(total, bytes) else { return nil }
                     total = next
                 } else if mapped {

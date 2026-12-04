@@ -76,7 +76,7 @@ class SnapshotLibraryTests(unittest.TestCase):
     def test_manifest_mismatch(self):
         manifest = self.copy / MANIFEST
         original = json.loads(manifest.read_bytes())
-        for key, value in [("shaderABI", 2), ("schemaVersion", 2), ("metalTarget", "other"),
+        for key, value in [("shaderABI", 3), ("schemaVersion", 2), ("metalTarget", "other"),
                            ("sourceSHA256", "0" * 64), ("requiredFunctions", {})]:
             with self.subTest(field=key):
                 manifest.write_text(json.dumps({**original, key: value}, sort_keys=True, indent=2) + "\n")
