@@ -1,6 +1,7 @@
 import AegisCore
 @testable import AegisPlatform
 @testable import AegisMetal
+import Dispatch
 import Metal
 import simd
 import XCTest
@@ -9,6 +10,14 @@ private final class WeakTargetSetReference {
     weak var value: SceneSnapshotRenderTargetSet?
 
     init(_ value: SceneSnapshotRenderTargetSet?) {
+        self.value = value
+    }
+}
+
+private final class WeakSceneSnapshotFrameReference {
+    weak var value: SceneSnapshotFrame?
+
+    init(_ value: SceneSnapshotFrame?) {
         self.value = value
     }
 }
@@ -429,6 +438,175 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertNil(pool.acquire())
     }
 
+    func testFrameRetirementWaitsForCleanupBeforeUnblockingWaiters() {
+        let barrier = SceneSnapshotFrameRetirementBarrier()
+        let cleanupStarted = DispatchSemaphore(value: 0)
+        let allowCleanupToFinish = DispatchSemaphore(value: 0)
+        let waiterFinished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            barrier.finish(after: {
+                cleanupStarted.signal()
+                _ = allowCleanupToFinish.wait(timeout: .now() + 2)
+            })
+        }
+        XCTAssertEqual(cleanupStarted.wait(timeout: .now() + 2), .success)
+
+        DispatchQueue.global().async {
+            barrier.waitUntilRetired()
+            waiterFinished.signal()
+        }
+        XCTAssertEqual(waiterFinished.wait(timeout: .now() + 0.05), .timedOut)
+
+        allowCleanupToFinish.signal()
+        XCTAssertEqual(waiterFinished.wait(timeout: .now() + 2), .success)
+    }
+
+    func testFrameAbandonmentAndSubmittedMultiViewRetirement() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for generic frame lifetime validation.")
+        }
+        guard let event = device.makeSharedEvent() else {
+            throw XCTSkip("Metal shared events are unavailable for deterministic frame retirement validation.")
+        }
+        defer { event.signaledValue = 1 }
+        let meshID = identifier(70)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))]
+        )
+        let snapshot = makeSnapshot(
+            views: [makeView(1), makeView(2)],
+            instances: [makeInstance(71, mesh: meshID.rawValue, x: 0, mask: .max)]
+        )
+        guard let abandonedColor = makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64),
+              let abandonedDepth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: 64),
+              let firstColor = makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64),
+              let firstDepth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: 64),
+              let secondColor = makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64),
+              let secondDepth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: 64),
+              let blockedColor = makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64),
+              let blockedDepth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: 64) else {
+            throw XCTSkip("Metal could not allocate the small frame-lifetime targets.")
+        }
+        for _ in 0..<5 {
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                    pass: makePass(color: abandonedColor, depth: abandonedDepth), frame: frame)
+            frame.abandon()
+            frame.abandon()
+            XCTAssertEqual(frame.status, .notEnqueued)
+            XCTAssertThrowsError(try frame.submit()) { error in
+                XCTAssertEqual(error as? SceneSnapshotRendererError, .frameTerminated)
+            }
+            let probeFrame = try renderer.beginFrame()
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                    pass: makePass(color: abandonedColor, depth: abandonedDepth), frame: probeFrame)
+            probeFrame.abandon()
+        }
+
+        do {
+            var droppedFrame: SceneSnapshotFrame? = try renderer.beginFrame()
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                    pass: makePass(color: abandonedColor, depth: abandonedDepth),
+                                    frame: try XCTUnwrap(droppedFrame))
+            droppedFrame = nil
+        }
+        let teardownProbeFrame = try renderer.beginFrame()
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                pass: makePass(color: abandonedColor, depth: abandonedDepth),
+                                frame: teardownProbeFrame)
+        teardownProbeFrame.abandon()
+
+        var submittedFrames: [SceneSnapshotFrame] = []
+        for (index, views) in [[identifier(1), identifier(2)], [identifier(1)]].enumerated() {
+            let frame = try renderer.beginFrame()
+            try frame.wait(for: event, value: 1)
+            for view in views {
+                let targetColor = index == 0 && view == identifier(2) ? secondColor : firstColor
+                let targetDepth = index == 0 && view == identifier(2) ? secondDepth : firstDepth
+                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: view,
+                                        pass: makePass(color: targetColor, depth: targetDepth), frame: frame)
+            }
+            try frame.submit()
+            XCTAssertThrowsError(try frame.submit()) { error in
+                XCTAssertEqual(error as? SceneSnapshotRendererError, .frameTerminated)
+            }
+            frame.abandon()
+            frame.abandon()
+            submittedFrames.append(frame)
+        }
+
+        let blockedFrame = try renderer.beginFrame()
+        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                 pass: makePass(color: blockedColor, depth: blockedDepth),
+                                                 frame: blockedFrame)) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .frameResourcesBusy)
+        }
+        blockedFrame.abandon()
+
+        event.signaledValue = 1
+        for frame in submittedFrames {
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
+        }
+
+        let recovered = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: .max,
+                                   device: device, size: 64)
+        XCTAssertGreaterThan(countDominant(recovered.pixels, size: 64, channel: 2, leftHalf: false), 20)
+    }
+
+    func testUnsubmittedFrameRejectsCapturingCompletionHandlerAndReleasesOnDrop() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for frame callback lifetime validation.")
+        }
+        let meshID = identifier(81)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.05, 0.04]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                   instances: [makeInstance(82, mesh: meshID.rawValue, x: 0, mask: .max)])
+        guard let color = makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64),
+              let depth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: 64) else {
+            throw XCTSkip("Metal could not allocate the small callback-lifetime targets.")
+        }
+
+        for _ in 0..<SceneSnapshotRenderer.framesInFlight {
+            var frame: SceneSnapshotFrame? = try renderer.beginFrame()
+            let weakFrame = WeakSceneSnapshotFrameReference(frame)
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                    pass: makePass(color: color, depth: depth),
+                                    frame: try XCTUnwrap(frame))
+
+            var handler: ((MTLCommandBufferStatus, (any Error)?) -> Void)?
+            do {
+                let capturedFrame = try XCTUnwrap(frame)
+                handler = { [capturedFrame] _, _ in _ = capturedFrame.status }
+            }
+            XCTAssertThrowsError(try XCTUnwrap(frame).addCompletedHandler(try XCTUnwrap(handler))) { error in
+                XCTAssertEqual(error as? SceneSnapshotRendererError, .frameTerminated)
+            }
+            handler = nil
+            frame = nil
+            XCTAssertNil(weakFrame.value, "A rejected callback must not keep an unsubmitted frame alive.")
+        }
+
+        let recovered = try renderer.beginFrame()
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                pass: makePass(color: color, depth: depth), frame: recovered)
+        recovered.abandon()
+
+        let submitted = try renderer.beginFrame()
+        try submitted.submit()
+        let completed = expectation(description: "submitted frame completion callback")
+        try submitted.addCompletedHandler { status, error in
+            XCTAssertEqual(status, .completed, error?.localizedDescription ?? "")
+            completed.fulfill()
+        }
+        wait(for: [completed], timeout: 5)
+    }
+
     func testNegativeScaleParityPreservesNormalMapTangentHandedness() throws {
         let snapshot = makeSnapshot(views: [makeView(1, mask: 1)], instances: [
             makeInstance(10, mesh: 9, x: 0, mask: 1, scale: [-1, 1, 1]),
@@ -653,14 +831,6 @@ final class SceneSnapshotRendererTests: XCTestCase {
                         makeInstance(21, mesh: greenID.rawValue, x: 1.5, mask: 2)]
         )
 
-        let unretainedDescriptor = MTLCommandBufferDescriptor()
-        unretainedDescriptor.retainedReferences = false
-        let unretainedCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer(descriptor: unretainedDescriptor))
-        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                                 pass: MTLRenderPassDescriptor(), command: unretainedCommand)) { error in
-            XCTAssertEqual(error as? SceneSnapshotRendererError, .incompatibleCommandBuffer)
-        }
-
         let redFrame = try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: 1,
                                   device: device, size: 128)
         XCTAssertEqual(redFrame.statistics.submittedInstances, 1)
@@ -684,13 +854,14 @@ final class SceneSnapshotRendererTests: XCTestCase {
 
         if let otherDevice = MTLCopyAllDevices().first(where: { $0.registryID != device.registryID }),
            let foreignColor = makeTarget(device: otherDevice, format: .bgra8Unorm_srgb, size: 128),
-           let foreignDepth = makeTarget(device: otherDevice, format: StreetRenderer.depthFormat, size: 128),
-           let foreignCommand = renderer.queue.makeCommandBuffer() {
+           let foreignDepth = makeTarget(device: otherDevice, format: StreetRenderer.depthFormat, size: 128) {
             let foreignPass = makePass(color: foreignColor, depth: foreignDepth)
+            let foreignFrame = try renderer.beginFrame()
             XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
-                                                     layerMask: 1, pass: foreignPass, command: foreignCommand)) { error in
+                                                     layerMask: 1, pass: foreignPass, frame: foreignFrame)) { error in
                 XCTAssertEqual(error as? SceneSnapshotRendererError, .invalidRenderTarget)
             }
+            foreignFrame.abandon()
         }
     }
 
@@ -782,7 +953,7 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertEqual(budgetedFrame.statistics.submittedTriangles, fullMesh.indices.count / 3)
     }
 
-    func testGraphTargetGenerationRendersResizesAndStaysAliveUntilCommandCompletion() throws {
+    func testGraphTargetGenerationRendersResizesAndFollowsFrameLifetime() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for graph target image validation.")
         }
@@ -834,36 +1005,35 @@ final class SceneSnapshotRendererTests: XCTestCase {
         var color: (any MTLTexture)? = targets!.colorTexture
         let rowBytes = 128 * 4
         let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 128, options: .storageModeShared))
-        var command: (any MTLCommandBuffer)? = renderer.queue.makeCommandBuffer()
-        XCTAssertNotNil(command)
         var callerPass: MTLRenderPassDescriptor? = targets!.makeRenderPassDescriptor(
             clearColor: MTLClearColorMake(0, 0, 1, 1)
         )
-        let mismatchedCommand = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+        let mismatchedFrame = try renderer.beginFrame()
         XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
                                                  renderTargets: targets!,
                                                  pass: resized.makeRenderPassDescriptor(),
-                                                 command: mismatchedCommand)) { error in
+                                                 frame: mismatchedFrame)) { error in
             XCTAssertEqual(error as? SceneSnapshotRendererError, .incompatibleRenderTargetSet)
         }
+        mismatchedFrame.abandon()
+        let frame = try renderer.beginFrame()
         let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                             renderTargets: targets!, pass: callerPass!, command: command!)
+                                             renderTargets: targets!, pass: callerPass!, frame: frame)
         XCTAssertEqual(statistics.submittedInstances, 1)
         XCTAssertEqual(statistics.drawCalls, 1)
-        var blit: (any MTLBlitCommandEncoder)? = try XCTUnwrap(command!.makeBlitCommandEncoder())
-        blit!.copy(from: color!, sourceSlice: 0, sourceLevel: 0,
-                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: 128, height: 128, depth: 1),
-                  to: readback, destinationOffset: 0,
-                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 128)
-        blit!.endEncoding()
-        blit = nil
+        try frame.withBlitCommandEncoder { blit in
+            blit.copy(from: color!, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: 128, height: 128, depth: 1),
+                      to: readback, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 128)
+        }
 
         targets = nil
-        XCTAssertNotNil(weakTargets.value, "The command completion handler must retain the graph generation.")
-        command!.commit()
-        command!.waitUntilCompleted()
-        XCTAssertEqual(command!.status, .completed, command!.error?.localizedDescription ?? "")
+        XCTAssertNotNil(weakTargets.value, "The submitted frame must retain the graph generation.")
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
         let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
         let pixels = Array(UnsafeBufferPointer(start: bytes, count: rowBytes * 128))
         XCTAssertGreaterThan(countDominant(pixels, size: 128, channel: 2, leftHalf: true), 100)
@@ -871,7 +1041,6 @@ final class SceneSnapshotRendererTests: XCTestCase {
         let untouchedCorner = (4 * 128 + 4) * 4
         XCTAssertGreaterThan(pixels[untouchedCorner], 240, "The caller's blue clear color must be preserved.")
         XCTAssertLessThan(pixels[untouchedCorner + 2], 10)
-        command = nil
         XCTAssertNil(weakTargets.value)
         XCTAssertEqual(residencyBudget.reservedByteCount,
                        originalAllocationByteCount + resized.allocatedByteCount,
@@ -910,6 +1079,79 @@ final class SceneSnapshotRendererTests: XCTestCase {
                        "The retained Metal heap keeps the target reservation alive.")
         detachedHeap = nil
         XCTAssertEqual(detachedBudget.reservedByteCount, 0)
+
+        let abandonedBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        var abandonedTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: abandonedBudget
+        )
+        let weakAbandonedTargets = WeakTargetSetReference(abandonedTargets)
+        let abandonedBytes = try XCTUnwrap(abandonedTargets).allocatedByteCount
+        let abandonedFrame = try renderer.beginFrame()
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                renderTargets: try XCTUnwrap(abandonedTargets), frame: abandonedFrame)
+        abandonedTargets = nil
+        XCTAssertEqual(abandonedBudget.reservedByteCount, abandonedBytes)
+        abandonedFrame.abandon()
+        abandonedFrame.abandon()
+        XCTAssertEqual(abandonedFrame.status, .notEnqueued)
+        XCTAssertNil(weakAbandonedTargets.value)
+        XCTAssertEqual(abandonedBudget.reservedByteCount, 0,
+                       "Abandoning an unsubmitted frame releases its graph generation promptly.")
+        XCTAssertThrowsError(try abandonedFrame.submit()) { error in
+            XCTAssertEqual(error as? SceneSnapshotRendererError, .frameTerminated)
+        }
+    }
+
+    func testFailedGraphTargetEncodesReleaseFrameRetentionBeforeRetry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for graph target retention validation.")
+        }
+        let meshID = identifier(90)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.9, 0.05, 0.04]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                   instances: [makeInstance(91, mesh: meshID.rawValue, x: 0, mask: .max)])
+        let residencyBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        let frame = try renderer.beginFrame()
+
+        for _ in 0..<SceneSnapshotRenderer.framesInFlight {
+            var targets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+                device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+                residencyBudget: residencyBudget
+            )
+            let weakTargets = WeakTargetSetReference(targets)
+            XCTAssertGreaterThan(residencyBudget.reservedByteCount, 0)
+            XCTAssertThrowsError(try renderer.encode(
+                snapshot: snapshot, viewIdentifier: identifier(99),
+                renderTargets: try XCTUnwrap(targets), frame: frame
+            )) { error in
+                XCTAssertEqual(error as? SceneSnapshotRendererError, .invalidView)
+            }
+            targets = nil
+            XCTAssertNil(weakTargets.value, "A failed encode must not keep a new graph generation in the frame.")
+            XCTAssertEqual(residencyBudget.reservedByteCount, 0)
+        }
+
+        var validTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        let weakValidTargets = WeakTargetSetReference(validTargets)
+        let validAllocationBytes = try XCTUnwrap(validTargets).allocatedByteCount
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                renderTargets: try XCTUnwrap(validTargets), frame: frame)
+        validTargets = nil
+        XCTAssertNotNil(weakValidTargets.value, "A successful encode must retain its target generation.")
+        XCTAssertEqual(residencyBudget.reservedByteCount, validAllocationBytes)
+        frame.abandon()
+        XCTAssertNil(weakValidTargets.value, "Abandoning the retried frame releases its graph generation.")
+        XCTAssertEqual(residencyBudget.reservedByteCount, 0)
     }
 
     private func render(_ renderer: SceneSnapshotRenderer, snapshot: RenderSceneSnapshot,
@@ -919,26 +1161,24 @@ final class SceneSnapshotRendererTests: XCTestCase {
         let rowBytes = size * 4
         guard let color = makeTarget(device: device, format: .bgra8Unorm_srgb, size: size),
               let depth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: size),
-              let readback = device.makeBuffer(length: rowBytes * size, options: .storageModeShared),
-              let command = renderer.queue.makeCommandBuffer() else {
+              let readback = device.makeBuffer(length: rowBytes * size, options: .storageModeShared) else {
             throw XCTSkip("Metal could not allocate the bounded snapshot readback target.")
         }
         let pass = makePass(color: color, depth: depth)
+        let frame = try renderer.beginFrame()
         let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: view,
-                                             layerMask: layerMask, pass: pass, command: command,
+                                             layerMask: layerMask, pass: pass, frame: frame,
                                              maximumProjectedErrorPixels: maximumProjectedErrorPixels)
-        guard let blit = command.makeBlitCommandEncoder() else {
-            throw XCTSkip("Metal could not create the bounded snapshot readback encoder.")
+        try frame.withBlitCommandEncoder { blit in
+            blit.copy(from: color, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: size, height: size, depth: 1),
+                      to: readback, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size)
         }
-        blit.copy(from: color, sourceSlice: 0, sourceLevel: 0,
-                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: size, height: size, depth: 1),
-                  to: readback, destinationOffset: 0,
-                  destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size)
-        blit.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
         let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
         return (Array(UnsafeBufferPointer(start: bytes, count: rowBytes * size)), statistics)
     }

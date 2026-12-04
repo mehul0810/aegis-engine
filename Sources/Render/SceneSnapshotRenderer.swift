@@ -25,8 +25,9 @@ private struct SnapshotMaterialPipelineKey: Hashable {
 /// A bounded opaque Metal renderer that consumes game-owned scene snapshots.
 /// One call renders one selected view to its caller-owned target.
 /// Meshes and their material textures are resolved and retained by this renderer.
-/// Calls to `encode` belong on one render thread. Each command must retain Metal
-/// references and must be committed after encoding so its transform slot can return.
+/// Calls to `encode` belong on one render thread. Create a frame for each command
+/// buffer, then submit or abandon it when encoding is finished. Submitted frames
+/// retain their transform slots until Metal completes the command buffer.
 public final class SceneSnapshotRenderer {
     public let device: any MTLDevice
     public let queue: any MTLCommandQueue
@@ -35,7 +36,7 @@ public final class SceneSnapshotRenderer {
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
 
-    private static let framesInFlight = 3
+    static let framesInFlight = 3
     private static let whitePixel: [UInt8] = [255, 255, 255, 255]
     private static let flatNormalPixel: [UInt8] = [128, 128, 255, 255]
 
@@ -70,6 +71,7 @@ public final class SceneSnapshotRenderer {
     private let materialTextureSampler: (any MTLSamplerState)?
     private let frameBuffers: [any MTLBuffer]
     private let frameSlotPool: SceneSnapshotFrameSlotPool
+    fileprivate let frameIdentity = SceneSnapshotRendererIdentity()
 
     /// Builds immutable mesh resources and optional game-authored levels. Every LOD level
     /// must refer to a mesh in `meshes`, so all levels count against the same renderer budgets.
@@ -330,6 +332,18 @@ public final class SceneSnapshotRenderer {
         frameSlotPool = SceneSnapshotFrameSlotPool(count: frameBuffers.count)
     }
 
+    /// Begins a generic scene frame and its private command buffer. The frame owns
+    /// submission: use its scoped encoder methods for additional work, then call
+    /// `submit()` or `abandon()` before the frame is released.
+    public func beginFrame() throws -> SceneSnapshotFrame {
+        guard let command = queue.makeCommandBuffer(), command.retainedReferences else {
+            throw SceneSnapshotRendererError.resourceAllocation
+        }
+        return SceneSnapshotFrame(command: command, renderer: self,
+                                  slotPool: frameSlotPool, maximumSlots: frameBuffers.count,
+                                  maximumRetainedObjects: Self.framesInFlight)
+    }
+
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
     /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
@@ -338,16 +352,14 @@ public final class SceneSnapshotRenderer {
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer,
+                       frame: SceneSnapshotFrame,
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
+        let command = try frame.beginEncoding(for: self)
+        defer { frame.endEncoding() }
         guard snapshot.instances.count <= budget.maximumInstances else {
             throw SceneSnapshotRendererError.tooManyInstances(actual: snapshot.instances.count,
                                                               limit: budget.maximumInstances)
-        }
-        guard command.commandQueue === queue, command.status == .notEnqueued,
-              command.retainedReferences else {
-            throw SceneSnapshotRendererError.incompatibleCommandBuffer
         }
         guard RenderTargetCompatibility.hasCompatibleRenderTargets(pass, colorFormat: colorPixelFormat,
                                                                    depthFormat: RenderTargetCompatibility.depthFormat),
@@ -385,8 +397,10 @@ public final class SceneSnapshotRenderer {
         var frameBuffer: (any MTLBuffer)?
         var acquiredFrameSlot: Int?
         if !plan.instances.isEmpty {
-            guard let slot = frameSlotPool.acquire(), frameBuffers.indices.contains(slot) else {
-                throw SceneSnapshotRendererError.frameResourcesBusy
+            let slot = try frame.acquireSlot(for: self)
+            guard frameBuffers.indices.contains(slot) else {
+                frame.cancelAcquiredSlot(slot)
+                throw SceneSnapshotRendererError.resourceAllocation
             }
             acquiredFrameSlot = slot
             frameBuffer = frameBuffers[slot]
@@ -398,7 +412,7 @@ public final class SceneSnapshotRenderer {
         }
 
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
-            if let acquiredFrameSlot { frameSlotPool.release(acquiredFrameSlot) }
+            if let acquiredFrameSlot { frame.cancelAcquiredSlot(acquiredFrameSlot) }
             throw SceneSnapshotRendererError.resourceAllocation
         }
         encoder.label = "AEGIS generic scene snapshot"
@@ -444,10 +458,6 @@ public final class SceneSnapshotRenderer {
             }
         }
         encoder.endEncoding()
-        if let acquiredFrameSlot {
-            let slotPool = frameSlotPool
-            command.addCompletedHandler { _ in slotPool.release(acquiredFrameSlot) }
-        }
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
@@ -463,12 +473,12 @@ public final class SceneSnapshotRenderer {
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
-                       command: any MTLCommandBuffer,
+                       frame: SceneSnapshotFrame,
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
         try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
                    renderTargets: renderTargets,
-                   pass: renderTargets.makeRenderPassDescriptor(), command: command,
+                   pass: renderTargets.makeRenderPassDescriptor(), frame: frame,
                    maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     }
@@ -479,9 +489,10 @@ public final class SceneSnapshotRenderer {
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
                        pass: MTLRenderPassDescriptor,
-                       command: any MTLCommandBuffer,
+                       frame: SceneSnapshotFrame,
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
+        _ = try frame.commandBuffer(for: self)
         guard renderTargets.device.registryID == device.registryID,
               renderTargets.colorPixelFormat == colorPixelFormat,
               pass.colorAttachments[0].texture === renderTargets.colorTexture,
@@ -490,13 +501,17 @@ public final class SceneSnapshotRenderer {
               pass.depthAttachment.level == 0, pass.depthAttachment.slice == 0 else {
             throw SceneSnapshotRendererError.incompatibleRenderTargetSet
         }
-        let statistics = try encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
-                                    layerMask: layerMask,
-                                    pass: pass, command: command,
-                                    maximumProjectedErrorPixels: maximumProjectedErrorPixels,
-                                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
-        renderTargets.retainUntilCompleted(by: command)
-        return statistics
+        let retainedForFrame = try frame.retainUntilCompleted(renderTargets)
+        do {
+            return try encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                              layerMask: layerMask,
+                              pass: pass, frame: frame,
+                              maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                              cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
+        } catch {
+            if retainedForFrame { frame.releaseBeforeSubmission(renderTargets) }
+            throw error
+        }
     }
 
     private static func makePipeline(device: any MTLDevice, library: any MTLLibrary,
@@ -701,4 +716,443 @@ public struct SceneSnapshotRenderStatistics: Equatable, Sendable {
     public let submittedInstances: Int
     public let drawCalls: Int
     package let submittedTriangles: Int
+}
+
+/// Owns the submit-or-abandon lifetime of one private command buffer.
+/// Encode every view that belongs to this command through the same frame. `submit()`
+/// commits the command buffer; `abandon()` releases transform slots immediately and
+/// makes further encoding or submission through this frame invalid. The command buffer
+/// is never exposed, so work cannot be submitted around the frame's lifetime checks.
+fileprivate final class SceneSnapshotRendererIdentity {}
+
+public final class SceneSnapshotFrame {
+    fileprivate weak var renderer: SceneSnapshotRenderer?
+    private let rendererIdentity: SceneSnapshotRendererIdentity
+    private let resources: SceneSnapshotFrameResources
+
+    fileprivate init(command: any MTLCommandBuffer, renderer: SceneSnapshotRenderer,
+                     slotPool: SceneSnapshotFrameSlotPool, maximumSlots: Int,
+                     maximumRetainedObjects: Int) {
+        self.renderer = renderer
+        rendererIdentity = renderer.frameIdentity
+        resources = SceneSnapshotFrameResources(command: command, slotPool: slotPool,
+                                                maximumSlots: maximumSlots,
+                                                maximumRetainedObjects: maximumRetainedObjects)
+        let resources = self.resources
+        command.addCompletedHandler { completed in
+            resources.complete(status: completed.status, error: completed.error,
+                               gpuStartTime: completed.gpuStartTime, gpuEndTime: completed.gpuEndTime)
+        }
+    }
+
+    /// The current Metal submission status, or `.notEnqueued` after abandonment.
+    public var status: MTLCommandBufferStatus { resources.commandStatus }
+
+    /// The Metal error from a completed submission, if one occurred.
+    public var error: (any Error)? { resources.commandError }
+
+    /// GPU start timestamp reported by Metal, or zero until available.
+    public var gpuStartTime: CFTimeInterval { resources.commandGPUStartTime }
+
+    /// GPU end timestamp reported by Metal, or zero until available.
+    public var gpuEndTime: CFTimeInterval { resources.commandGPUEndTime }
+
+    /// Commits the private command buffer after all render and custom encoder work is complete.
+    /// Calling this after abandonment, completion, or an earlier submission throws.
+    public func submit() throws {
+        try resources.submit()
+    }
+
+    /// Abandons an unsubmitted frame and returns its transform slots immediately.
+    /// Repeated abandonment is safe. Submitted work keeps its slots and target generations
+    /// until completion. No command buffer is exposed to submit after abandonment.
+    public func abandon() {
+        resources.abandon()
+    }
+
+    /// Encodes custom blit work in a scoped encoder that is ended before this method returns.
+    public func withBlitCommandEncoder<Result>(
+        _ encode: (any MTLBlitCommandEncoder) throws -> Result
+    ) throws -> Result {
+        let command = try resources.beginCommandEncoding()
+        defer { resources.endEncoding() }
+        guard let encoder = command.makeBlitCommandEncoder() else {
+            throw SceneSnapshotRendererError.resourceAllocation
+        }
+        defer { encoder.endEncoding() }
+        return try encode(encoder)
+    }
+
+    /// Encodes custom render work in a scoped encoder that is ended before this method returns.
+    public func withRenderCommandEncoder<Result>(
+        descriptor: MTLRenderPassDescriptor,
+        _ encode: (any MTLRenderCommandEncoder) throws -> Result
+    ) throws -> Result {
+        let command = try resources.beginCommandEncoding()
+        defer { resources.endEncoding() }
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: descriptor) else {
+            throw SceneSnapshotRendererError.resourceAllocation
+        }
+        defer { encoder.endEncoding() }
+        return try encode(encoder)
+    }
+
+    /// Encodes custom compute work in a scoped encoder that is ended before this method returns.
+    public func withComputeCommandEncoder<Result>(
+        descriptor: MTLComputePassDescriptor? = nil,
+        _ encode: (any MTLComputeCommandEncoder) throws -> Result
+    ) throws -> Result {
+        let command = try resources.beginCommandEncoding()
+        defer { resources.endEncoding() }
+        let encoder: (any MTLComputeCommandEncoder)?
+        if let descriptor {
+            encoder = command.makeComputeCommandEncoder(descriptor: descriptor)
+        } else {
+            encoder = command.makeComputeCommandEncoder()
+        }
+        guard let encoder else { throw SceneSnapshotRendererError.resourceAllocation }
+        defer { encoder.endEncoding() }
+        return try encode(encoder)
+    }
+
+    /// Adds an event wait before the frame's encoded work.
+    public func wait(for event: any MTLEvent, value: UInt64) throws {
+        try withCommandEncoding { $0.encodeWaitForEvent(event, value: value) }
+    }
+
+    /// Presents a drawable after the frame's render and blit encoders.
+    public func present(_ drawable: any MTLDrawable) throws {
+        try withCommandEncoding { $0.present(drawable) }
+    }
+
+    /// Registers a callback for a submitted frame. Registration before `submit()` is rejected,
+    /// so an unsubmitted frame cannot retain a callback that captures the frame itself.
+    public func addCompletedHandler(
+        _ handler: @escaping (MTLCommandBufferStatus, (any Error)?) -> Void
+    ) throws {
+        try resources.addCompletedHandler(handler)
+    }
+
+    /// Waits for Metal completion and renderer-owned resource retirement.
+    /// Abandoned or not-yet-submitted frames throw.
+    public func waitUntilCompleted() throws {
+        try resources.waitUntilCompleted()
+    }
+
+    fileprivate func commandBuffer(for renderer: SceneSnapshotRenderer) throws -> any MTLCommandBuffer {
+        guard self.renderer === renderer, rendererIdentity === renderer.frameIdentity else {
+            throw SceneSnapshotRendererError.incompatibleFrame
+        }
+        return try resources.commandBufferForEncoding()
+    }
+
+    fileprivate func beginEncoding(for renderer: SceneSnapshotRenderer) throws -> any MTLCommandBuffer {
+        guard self.renderer === renderer, rendererIdentity === renderer.frameIdentity else {
+            throw SceneSnapshotRendererError.incompatibleFrame
+        }
+        return try resources.beginFrameEncoding()
+    }
+
+    fileprivate func acquireSlot(for renderer: SceneSnapshotRenderer) throws -> Int {
+        guard self.renderer === renderer, rendererIdentity === renderer.frameIdentity else {
+            throw SceneSnapshotRendererError.incompatibleFrame
+        }
+        return try resources.acquireSlot()
+    }
+
+    fileprivate func cancelAcquiredSlot(_ slot: Int) {
+        resources.cancelSlot(slot)
+    }
+
+    fileprivate func endEncoding() {
+        resources.endEncoding()
+    }
+
+    fileprivate func retainUntilCompleted(_ object: AnyObject) throws -> Bool {
+        try resources.retainUntilCompleted(object)
+    }
+
+    fileprivate func releaseBeforeSubmission(_ object: AnyObject) {
+        resources.releaseBeforeSubmission(object)
+    }
+
+    private func withCommandEncoding<Result>(
+        _ encode: (any MTLCommandBuffer) throws -> Result
+    ) throws -> Result {
+        let command = try resources.beginCommandEncoding()
+        defer { resources.endEncoding() }
+        return try encode(command)
+    }
+
+    deinit {
+        resources.abandon()
+    }
+}
+
+private final class SceneSnapshotFrameResources: @unchecked Sendable {
+    private enum State {
+        case encoding
+        case submitted
+        case retiring
+        case abandoned
+        case completed
+    }
+
+    private let lock = NSLock()
+    private let retirementBarrier = SceneSnapshotFrameRetirementBarrier()
+    private let slotPool: SceneSnapshotFrameSlotPool
+    private let maximumRetainedObjects: Int
+    private var command: (any MTLCommandBuffer)?
+    private var state: State = .encoding
+    private var isEncoding = false
+    private var slots: [Int] = []
+    private var retainedObjects: [ObjectIdentifier: AnyObject] = [:]
+    private var completionHandlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
+    private var terminalStatus: MTLCommandBufferStatus?
+    private var terminalError: (any Error)?
+    private var terminalGPUStartTime: CFTimeInterval = 0
+    private var terminalGPUEndTime: CFTimeInterval = 0
+
+    init(command: any MTLCommandBuffer, slotPool: SceneSnapshotFrameSlotPool,
+         maximumSlots: Int, maximumRetainedObjects: Int) {
+        self.command = command
+        self.slotPool = slotPool
+        self.maximumRetainedObjects = maximumRetainedObjects
+        slots.reserveCapacity(maximumSlots)
+        retainedObjects.reserveCapacity(maximumRetainedObjects)
+    }
+
+    var commandStatus: MTLCommandBufferStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        return command?.status ?? terminalStatus ?? .notEnqueued
+    }
+
+    var commandError: (any Error)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return command?.error ?? terminalError
+    }
+
+    var commandGPUStartTime: CFTimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return command?.gpuStartTime ?? terminalGPUStartTime
+    }
+
+    var commandGPUEndTime: CFTimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return command?.gpuEndTime ?? terminalGPUEndTime
+    }
+
+    func commandBufferForEncoding() throws -> any MTLCommandBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .encoding = state, !isEncoding, let command, command.status == .notEnqueued,
+              command.retainedReferences else { throw SceneSnapshotRendererError.frameTerminated }
+        return command
+    }
+
+    func beginFrameEncoding() throws -> any MTLCommandBuffer {
+        try beginCommandEncoding()
+    }
+
+    func beginCommandEncoding() throws -> any MTLCommandBuffer {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .encoding = state, !isEncoding,
+              let command, command.status == .notEnqueued, command.retainedReferences else {
+            throw SceneSnapshotRendererError.frameTerminated
+        }
+        isEncoding = true
+        return command
+    }
+
+    func submit() throws {
+        lock.lock()
+        guard case .encoding = state, !isEncoding,
+              let command, command.status == .notEnqueued, command.retainedReferences else {
+            lock.unlock()
+            throw SceneSnapshotRendererError.frameTerminated
+        }
+        state = .submitted
+        lock.unlock()
+        command.commit()
+    }
+
+    func waitUntilCompleted() throws {
+        lock.lock()
+        let currentState = state
+        let command = self.command
+        lock.unlock()
+        switch currentState {
+        case .completed:
+            return
+        case .submitted:
+            guard let command else { throw SceneSnapshotRendererError.frameTerminated }
+            command.waitUntilCompleted()
+            retirementBarrier.waitUntilRetired()
+        case .retiring:
+            retirementBarrier.waitUntilRetired()
+        case .encoding, .abandoned:
+            throw SceneSnapshotRendererError.frameTerminated
+        }
+    }
+
+    func addCompletedHandler(_ handler: @escaping (MTLCommandBufferStatus, (any Error)?) -> Void) throws {
+        lock.lock()
+        var immediateResult: (MTLCommandBufferStatus, (any Error)?)?
+        switch state {
+        case .submitted, .retiring:
+            completionHandlers.append(handler)
+        case .completed:
+            immediateResult = (terminalStatus ?? .completed, terminalError)
+        case .encoding, .abandoned:
+            lock.unlock()
+            throw SceneSnapshotRendererError.frameTerminated
+        }
+        lock.unlock()
+        if let immediateResult { handler(immediateResult.0, immediateResult.1) }
+    }
+
+    func retainUntilCompleted(_ object: AnyObject) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .encoding = state else { throw SceneSnapshotRendererError.frameTerminated }
+        let identifier = ObjectIdentifier(object)
+        if retainedObjects[identifier] != nil { return false }
+        guard retainedObjects.count < maximumRetainedObjects else {
+            throw SceneSnapshotRendererError.frameResourcesBusy
+        }
+        retainedObjects[identifier] = object
+        return true
+    }
+
+    func releaseBeforeSubmission(_ object: AnyObject) {
+        lock.lock()
+        guard case .encoding = state else {
+            lock.unlock()
+            return
+        }
+        let released = retainedObjects.removeValue(forKey: ObjectIdentifier(object))
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    func acquireSlot() throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .encoding = state, isEncoding else {
+            throw SceneSnapshotRendererError.frameTerminated
+        }
+        guard let slot = slotPool.acquire() else {
+            throw SceneSnapshotRendererError.frameResourcesBusy
+        }
+        slots.append(slot)
+        return slot
+    }
+
+    func cancelSlot(_ slot: Int) {
+        lock.lock()
+        let index = slots.firstIndex(of: slot)
+        if let index { slots.remove(at: index) }
+        lock.unlock()
+        if index != nil { slotPool.release(slot) }
+    }
+
+    func endEncoding() {
+        lock.lock()
+        isEncoding = false
+        let slotsToRelease = takeSlotsIfTerminated()
+        lock.unlock()
+        slotsToRelease.forEach(slotPool.release)
+    }
+
+    func abandon() {
+        var discardedCommand: (any MTLCommandBuffer)?
+        var discardedObjects: [AnyObject] = []
+        var discardedHandlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
+        lock.lock()
+        guard case .encoding = state else {
+            lock.unlock()
+            return
+        }
+        state = .abandoned
+        let slotsToRelease = takeSlotsIfTerminated()
+        discardedCommand = command
+        command = nil
+        discardedObjects = Array(retainedObjects.values)
+        retainedObjects.removeAll(keepingCapacity: true)
+        discardedHandlers = completionHandlers
+        completionHandlers.removeAll(keepingCapacity: true)
+        terminalStatus = .notEnqueued
+        lock.unlock()
+        slotsToRelease.forEach(slotPool.release)
+        withExtendedLifetime((discardedCommand, discardedObjects, discardedHandlers)) {}
+    }
+
+    func complete(status: MTLCommandBufferStatus, error: (any Error)?,
+                  gpuStartTime: CFTimeInterval, gpuEndTime: CFTimeInterval) {
+        var completedObjects: [AnyObject] = []
+        var handlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
+        lock.lock()
+        guard case .submitted = state else {
+            lock.unlock()
+            return
+        }
+        state = .retiring
+        terminalStatus = status
+        terminalError = error
+        terminalGPUStartTime = gpuStartTime
+        terminalGPUEndTime = gpuEndTime
+        let slotsToRelease = takeSlotsIfTerminated()
+        completedObjects = Array(retainedObjects.values)
+        retainedObjects.removeAll(keepingCapacity: false)
+        command = nil
+        lock.unlock()
+
+        retirementBarrier.finish(after: {
+            slotsToRelease.forEach(slotPool.release)
+            completedObjects.removeAll(keepingCapacity: false)
+            lock.lock()
+            state = .completed
+            handlers = completionHandlers
+            completionHandlers.removeAll(keepingCapacity: false)
+            lock.unlock()
+        })
+
+        handlers.forEach { $0(status, error) }
+    }
+
+    private func takeSlotsIfTerminated() -> [Int] {
+        guard !isEncoding else { return [] }
+        switch state {
+        case .encoding, .submitted:
+            return []
+        case .abandoned, .retiring, .completed:
+            let result = Array(slots)
+            slots.removeAll(keepingCapacity: true)
+            return result
+        }
+    }
+}
+
+final class SceneSnapshotFrameRetirementBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isRetired = false
+
+    func finish(after cleanup: () -> Void) {
+        cleanup()
+        condition.lock()
+        isRetired = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitUntilRetired() {
+        condition.lock()
+        while !isRetired { condition.wait() }
+        condition.unlock()
+    }
 }

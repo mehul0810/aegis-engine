@@ -640,36 +640,36 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
                     maximumProjectedErrorPixels: Float? = nil,
                     cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotSample {
     let start = ProcessInfo.processInfo.systemUptime
-    guard let command = renderer.queue.makeCommandBuffer() else { throw SceneSnapshotReferenceError.resource }
+    let frame = try renderer.beginFrame()
     let encodeStart = ProcessInfo.processInfo.systemUptime
     let red = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                  pass: passes[0], command: command,
+                                  pass: passes[0], frame: frame,
                                   maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                                   cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     let green = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
-                                    pass: passes[1], command: command,
+                                    pass: passes[1], frame: frame,
                                     maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                                     cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
-        guard let blit = command.makeBlitCommandEncoder() else { throw SceneSnapshotReferenceError.resource }
         let rowBytes = width * 4
-        for index in 0..<2 {
-            blit.copy(from: colors[index], sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: width, height: height, depth: 1),
-                      to: readback, destinationOffset: index * rowBytes * height,
-                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+        try frame.withBlitCommandEncoder { blit in
+            for index in 0..<2 {
+                blit.copy(from: colors[index], sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: readback, destinationOffset: index * rowBytes * height,
+                          destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+            }
         }
-        blit.endEncoding()
     }
-    command.commit()
-    command.waitUntilCompleted()
+    try frame.submit()
+    try frame.waitUntilCompleted()
     let finished = ProcessInfo.processInfo.systemUptime
-    guard command.status == .completed,
-          command.gpuStartTime.isFinite, command.gpuEndTime.isFinite,
-          command.gpuStartTime > 0, command.gpuEndTime > command.gpuStartTime else {
-        throw SceneSnapshotReferenceError.command(command.error?.localizedDescription ?? "command did not complete")
+    guard frame.status == .completed,
+          frame.gpuStartTime.isFinite, frame.gpuEndTime.isFinite,
+          frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime else {
+        throw SceneSnapshotReferenceError.command(frame.error?.localizedDescription ?? "command did not complete")
     }
     var pixels: [UInt8]?
     if capturePixels {
@@ -679,7 +679,7 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
     return SceneSnapshotSample(commandAndEncodeMilliseconds: (encoded - start) * 1000,
                                encodeMilliseconds: (encoded - encodeStart) * 1000,
                                wallMilliseconds: (finished - start) * 1000,
-                               gpuMilliseconds: (command.gpuEndTime - command.gpuStartTime) * 1000,
+                               gpuMilliseconds: (frame.gpuEndTime - frame.gpuStartTime) * 1000,
                                redStatistics: red, greenStatistics: green, pixels: pixels)
 }
 
@@ -688,32 +688,32 @@ private func submitGraph(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapsho
                          readback: any MTLBuffer, capturePixels: Bool,
                          width: Int, height: Int) throws -> SceneSnapshotSample {
     let start = ProcessInfo.processInfo.systemUptime
-    guard let command = renderer.queue.makeCommandBuffer() else { throw SceneSnapshotReferenceError.resource }
+    let frame = try renderer.beginFrame()
     let encodeStart = ProcessInfo.processInfo.systemUptime
     let red = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                  renderTargets: targets[0], pass: passes[0], command: command)
+                                  renderTargets: targets[0], pass: passes[0], frame: frame)
     let green = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
-                                    renderTargets: targets[1], pass: passes[1], command: command)
+                                    renderTargets: targets[1], pass: passes[1], frame: frame)
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
-        guard let blit = command.makeBlitCommandEncoder() else { throw SceneSnapshotReferenceError.resource }
         let rowBytes = width * 4
-        for index in 0..<2 {
-            blit.copy(from: targets[index].colorTexture, sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: width, height: height, depth: 1),
-                      to: readback, destinationOffset: index * rowBytes * height,
-                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+        try frame.withBlitCommandEncoder { blit in
+            for index in 0..<2 {
+                blit.copy(from: targets[index].colorTexture, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: readback, destinationOffset: index * rowBytes * height,
+                          destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * height)
+            }
         }
-        blit.endEncoding()
     }
-    command.commit()
-    command.waitUntilCompleted()
+    try frame.submit()
+    try frame.waitUntilCompleted()
     let finished = ProcessInfo.processInfo.systemUptime
-    guard command.status == .completed,
-          command.gpuStartTime.isFinite, command.gpuEndTime.isFinite,
-          command.gpuStartTime > 0, command.gpuEndTime > command.gpuStartTime else {
-        throw SceneSnapshotReferenceError.command(command.error?.localizedDescription ?? "command did not complete")
+    guard frame.status == .completed,
+          frame.gpuStartTime.isFinite, frame.gpuEndTime.isFinite,
+          frame.gpuStartTime > 0, frame.gpuEndTime > frame.gpuStartTime else {
+        throw SceneSnapshotReferenceError.command(frame.error?.localizedDescription ?? "command did not complete")
     }
     var pixels: [UInt8]?
     if capturePixels {
@@ -723,7 +723,7 @@ private func submitGraph(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapsho
     return SceneSnapshotSample(commandAndEncodeMilliseconds: (encoded - start) * 1000,
                                encodeMilliseconds: (encoded - encodeStart) * 1000,
                                wallMilliseconds: (finished - start) * 1000,
-                               gpuMilliseconds: (command.gpuEndTime - command.gpuStartTime) * 1000,
+                               gpuMilliseconds: (frame.gpuEndTime - frame.gpuStartTime) * 1000,
                                redStatistics: red, greenStatistics: green, pixels: pixels)
 }
 
