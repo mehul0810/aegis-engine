@@ -44,6 +44,40 @@ Edit `Sources/PinnedScene/Fixtures/scene.json` to change the camera or the place
 bundled assets, then rebuild. The source accepts only its two named asset slots. Use the engine's
 validation and mesh resource APIs directly when building a game with its own data contract.
 
+### Manual recook preview
+
+The sample has an opt-in manual preview path for local asset edits. It has no file watcher. Copy
+`scene.json`, `left.mesh.json`, and `right.mesh.json` into a staging directory, cook or edit one mesh
+pack there, then start the sample with that directory:
+
+```sh
+swift run -c release PinnedScene --manual-preview-dir /absolute/path/to/staged-assets
+```
+
+Press **F5** to validate and preview the staged table. The scene must keep its resource IDs, camera,
+and placements; one registered mesh may change per swap. The left mesh is placed twice, so one
+recooked pack updates both copies while the right mesh and panel challenge state remain in place.
+The host waits for the current mesh command to retire, stages the complete bounded table, checks the
+logical old-table plus candidate-mesh overlap budget, and adopts at the next frame boundary. A
+failed preflight, budget check, or upload keeps the last good scene and prints the rejection reason.
+The host reports stage/upload time, F5-to-first-frame-commit time, and logical mesh bytes. Those
+timings stop at command submission, and the byte count is not physical GPU or process residency;
+the sample does not report cook-to-visible latency.
+
+To validate the staged files without opening a window or requesting a Metal device, run:
+
+```sh
+swift run -c release PinnedScene --manual-preview-preflight /absolute/path/to/staged-assets
+```
+
+The command reports changed and unchanged mesh IDs, placement count, and the logical overlap cap.
+The regression script exercises a valid single-mesh recook, scene and multi-mesh rejection, malformed
+packs, and symlink rejection:
+
+```sh
+python3 Scripts/test-manual-preview-preflight.py "$(swift build -c release --show-bin-path)/PinnedScene"
+```
+
 See the [headless checkpoint smoke](CHECKPOINT.md) to save an approach and resume it in a fresh process.
 
 ## Local macOS app

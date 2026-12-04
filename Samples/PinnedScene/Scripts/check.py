@@ -52,7 +52,7 @@ def main():
     executable = Path(sys.argv[1]).resolve(strict=True)
     good = subprocess.run([str(executable), "--inspect"], check=True, capture_output=True, text=True, timeout=5)
     report = json.loads(good.stdout)
-    expected = {"schemaVersion": 1, "registeredMeshes": 2, "placedMeshes": 2, "logicalMeshBytes": 584}
+    expected = {"schemaVersion": 1, "registeredMeshes": 2, "placedMeshes": 3, "logicalMeshBytes": 584}
     if report != expected:
         raise SystemExit(f"Unexpected bundled scene report: {report}")
     play = subprocess.run([str(executable), "--play-check"], check=True, capture_output=True, text=True, timeout=5)

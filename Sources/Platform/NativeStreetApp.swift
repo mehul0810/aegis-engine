@@ -9,6 +9,8 @@ private final class StreetView: MTKView {
     private var down: Set<UInt16> = []
     private var interaction = false
     private var wantsReset = false
+    private var wantsManualMeshPreview = false
+    private var manualMeshPreviewEnabled = false
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
@@ -16,6 +18,9 @@ private final class StreetView: MTKView {
         case 0, 1, 2, 13, 123...126: down.insert(event.keyCode)
         case 14: if !event.isARepeat { interaction = true }
         case 15: if !event.isARepeat { wantsReset = true }
+        case 96 where manualMeshPreviewEnabled:
+            if !event.isARepeat { wantsManualMeshPreview = true }
+        case 96: super.keyDown(with: event)
         case 53: window?.close()
         default: super.keyDown(with: event)
         }
@@ -34,18 +39,23 @@ private final class StreetView: MTKView {
         down.removeAll(keepingCapacity: true)
         interaction = false
         wantsReset = false
+        wantsManualMeshPreview = false
     }
 
-    func takeInput() -> (Controls, Bool) {
+    func enableManualMeshPreview() { manualMeshPreviewEnabled = true }
+
+    func takeInput() -> (Controls, Bool, Bool) {
         let throttle = (down.contains(13) || down.contains(126) ? 1 : 0)
             - (down.contains(1) || down.contains(125) ? 1 : 0)
         let steer = (down.contains(2) || down.contains(124) ? 1 : 0)
             - (down.contains(0) || down.contains(123) ? 1 : 0)
         let input = Controls(throttle: Float(throttle), steer: Float(steer), interact: interaction)
         let reset = wantsReset
+        let manualMeshPreview = wantsManualMeshPreview
         interaction = false
         wantsReset = false
-        return (input, reset)
+        wantsManualMeshPreview = false
+        return (input, reset, manualMeshPreview)
     }
 }
 
@@ -75,6 +85,10 @@ private final class Driver: NSObject, MTKViewDelegate {
     private var submissionClock = CameraSubmissionClock()
     private var lastDriving: Bool?
     private var lastStatus: StreetCameraStatus?
+    private var pendingManualMeshPreview = false
+    private var manualMeshPreviewRequestedAt: CFTimeInterval?
+    private var pendingManualPreviewPresentation: (handle: UInt16, requestedAt: CFTimeInterval,
+                                                   stageAndUploadMilliseconds: Double)?
     var cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     var cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
 
@@ -88,9 +102,11 @@ private final class Driver: NSObject, MTKViewDelegate {
         self.title = title
         self.presentation = presentation
         explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
-        if let explicitScene, let streaming = explicitScene.meshStreaming {
+        if let explicitScene,
+           explicitScene.meshStreaming != nil || explicitScene.manualMeshPreview != nil {
             meshStream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: explicitScene.meshTable,
-                                                    streaming: streaming)
+                                                    streaming: explicitScene.meshStreaming,
+                                                    manualPreview: explicitScene.manualMeshPreview)
         } else {
             meshStream = nil
         }
@@ -117,7 +133,12 @@ private final class Driver: NSObject, MTKViewDelegate {
         let now = CACurrentMediaTime()
         let dt = now - lastFrame
         lastFrame = now
-        let (input, restart) = view.takeInput()
+        let (input, restart, manualMeshPreview) = view.takeInput()
+        pendingManualMeshPreview = pendingManualMeshPreview || manualMeshPreview
+        if manualMeshPreview, manualMeshPreviewRequestedAt == nil,
+           pendingManualPreviewPresentation == nil {
+            manualMeshPreviewRequestedAt = CACurrentMediaTime()
+        }
         if restart {
             passEncoder.resetExposure()
             passEncoder.resetTemporalHistory()
@@ -171,6 +192,33 @@ private final class Driver: NSObject, MTKViewDelegate {
         guard meshStream?.canSubmit() ?? true, let ticket = submissions.reserve() else {
             probe?.record(.noSlot)
             return
+        }
+        if pendingManualMeshPreview {
+            let result = meshStream?.previewStagedMeshes() ?? .disabled
+            switch result {
+            case .waitingForRetirement:
+                break
+            case .disabled:
+                pendingManualMeshPreview = false
+                manualMeshPreviewRequestedAt = nil
+                print("Manual asset preview is not enabled for this scene.")
+            case .unchanged:
+                pendingManualMeshPreview = false
+                manualMeshPreviewRequestedAt = nil
+                print("Manual asset preview found no changed mesh; the current scene remains active.")
+            case let .adopted(handle, logicalBytes, maximumLogicalBytes, stageAndUploadMilliseconds):
+                pendingManualMeshPreview = false
+                let requestedAt = manualMeshPreviewRequestedAt ?? CACurrentMediaTime()
+                manualMeshPreviewRequestedAt = nil
+                pendingManualPreviewPresentation = (handle.rawValue, requestedAt, stageAndUploadMilliseconds)
+                print("Manual asset preview adopted handle \(handle.rawValue) at a frame boundary; "
+                      + "stage/upload \(stageAndUploadMilliseconds) ms; logical mesh bytes "
+                      + "\(logicalBytes)/\(maximumLogicalBytes).")
+            case let .rejected(reason):
+                pendingManualMeshPreview = false
+                manualMeshPreviewRequestedAt = nil
+                print("Manual asset preview rejected: \(reason). The last good scene remains active.")
+            }
         }
         var submitted = false
         defer { if !submitted { submissions.abandon(ticket) } }
@@ -243,6 +291,13 @@ private final class Driver: NSObject, MTKViewDelegate {
             rendered = true
             probe?.record(.submitted)
             submissionClock.commit(at: CACurrentMediaTime())
+            if let preview = pendingManualPreviewPresentation {
+                let requestMilliseconds = max(0, CACurrentMediaTime() - preview.requestedAt) * 1_000
+                print("Manual asset preview handle \(preview.handle) first frame committed "
+                      + "\(requestMilliseconds) ms after F5 (stage/upload \(preview.stageAndUploadMilliseconds) ms; "
+                      + "actual display visibility is not measured).")
+                pendingManualPreviewPresentation = nil
+            }
         } else {
             probe?.record(.workOnlySubmitted)
         }
@@ -320,7 +375,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Shared by the real native launch and offscreen host integration checks.
     func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
         let meshTable = explicitScene.map { scene in
-            scene.meshStreaming == nil ? scene.meshTable : scene.meshTable.enablingOffscreenReplacement()
+            scene.meshStreaming == nil && scene.manualMeshPreview == nil
+                ? scene.meshTable : scene.meshTable.enablingOffscreenReplacement()
         }
         return try StreetRenderer(device: device, color: colorPath.sceneFormat, layout: layout, decoration: decoration,
                            pointLight: pointLight, cameraOccluders: cameraOccluders,
@@ -386,6 +442,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let renderer = try startSession(device: startupDevice)
             guard let coordinator = session.resource else { return }
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
+            if explicitScene?.manualMeshPreview != nil { scene.enableManualMeshPreview() }
             scene.colorPixelFormat = .bgra8Unorm_srgb
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky

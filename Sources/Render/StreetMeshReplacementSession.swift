@@ -48,6 +48,13 @@ package final class StreetMeshReplacementSession {
         return activeCommand == nil
     }
 
+    /// A replacement must wait for both the current submission and any older retained
+    /// generation to retire before staging more resources.
+    package func canReplaceMesh() -> Bool {
+        collectFinishedCommands()
+        return activeCommand == nil && retired == nil
+    }
+
     /// Claim a retaining, encoded command immediately before its owner commits it.
     package func trackSubmission(_ command: any MTLCommandBuffer) throws {
         try validateCommand(command)

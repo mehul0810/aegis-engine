@@ -24,6 +24,22 @@ public struct NativeStreetSceneInput: Equatable, Sendable {
 public struct NativeStreetScene: Sendable {
     public typealias Update = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> BoxSceneSnapshot?
 
+    /// Opt-in manual preview for one recooked registered mesh. The native host invokes `stage`
+    /// only after the current mesh command retires, validates the complete candidate table, and
+    /// adopts one changed handle at the next frame boundary. `maximumLogicalMeshBytesInUse`
+    /// bounds the old table plus the candidate mesh during upload; it is a logical estimate,
+    /// not a physical Metal or process-memory measurement.
+    public struct ManualMeshPreview: Sendable {
+        public let maximumLogicalMeshBytesInUse: Int
+        let stage: @MainActor @Sendable () throws -> SceneMeshResourceTable
+
+        public init(maximumLogicalMeshBytesInUse: Int,
+                    stage: @escaping @MainActor @Sendable () throws -> SceneMeshResourceTable) {
+            self.maximumLogicalMeshBytesInUse = maximumLogicalMeshBytesInUse
+            self.stage = stage
+        }
+    }
+
     package struct MeshStreaming: Sendable {
         package enum Change: Sendable {
             case add(SceneMeshResourceTable.Entry)
@@ -55,6 +71,7 @@ public struct NativeStreetScene: Sendable {
     public let meshTable: SceneMeshResourceTable
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
+    package let manualMeshPreview: ManualMeshPreview?
     package private(set) var meshStreaming: MeshStreaming?
     package private(set) var temporalReferenceEnabled = false
 
@@ -69,12 +86,19 @@ public struct NativeStreetScene: Sendable {
     fileprivate let skinnedUpdate: SkinnedUpdate?
     private let handles: Set<SceneMeshResourceTable.Handle>
 
-    public init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot, update: Update? = nil) {
+    public init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot,
+                 manualMeshPreview: ManualMeshPreview? = nil, update: Update? = nil) {
         let handles = Set(meshTable.entries.map(\.handle))
-        guard Self.valid(snapshot, handles: handles) else { return nil }
+        let maximumPreviewBytes = 2 * SceneMeshResourceTable.maximumLogicalBytes
+        guard Self.valid(snapshot, handles: handles),
+              manualMeshPreview.map({
+                  $0.maximumLogicalMeshBytesInUse >= meshTable.estimatedLogicalBytes
+                      && $0.maximumLogicalMeshBytesInUse <= maximumPreviewBytes
+              }) ?? true else { return nil }
         self.meshTable = meshTable
         self.snapshot = snapshot
         self.update = update
+        self.manualMeshPreview = manualMeshPreview
         skin = nil
         initialPose = nil
         skinnedUpdate = nil
@@ -100,6 +124,7 @@ public struct NativeStreetScene: Sendable {
               skin.binding.palette(for: initialFrame.pose) != nil else { return nil }
         self.meshTable = meshTable
         snapshot = initialFrame.snapshot
+        manualMeshPreview = nil
         self.skin = skin
         initialPose = initialFrame.pose
         skinnedUpdate = update

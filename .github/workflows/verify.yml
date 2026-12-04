@@ -44,6 +44,12 @@ jobs:
       - run: swift test
       - run: python3 Scripts/run-parser-corpus.py
       - run: swift build -c release
+      - name: Build the pinned scene against its exact engine revision
+        run: swift build -c release --force-resolved-versions --package-path Samples/PinnedScene
+      - name: Check bounded manual preview input and recovery preflight
+        run: >-
+          python3 Samples/PinnedScene/Scripts/test-manual-preview-preflight.py
+          "$(swift build -c release --force-resolved-versions --package-path Samples/PinnedScene --show-bin-path)/PinnedScene"
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources

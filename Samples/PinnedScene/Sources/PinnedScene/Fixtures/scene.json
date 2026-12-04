@@ -8,6 +8,7 @@
   ],
   "placements": [
     {"id": 5, "translation": [-2, 0, 0], "uniformScale": 1, "headingRadians": 0},
+    {"id": 5, "translation": [0, 0, -4], "uniformScale": 0.75, "headingRadians": -0.18},
     {"id": 9, "translation": [2, 0, 0], "uniformScale": 0.9, "headingRadians": 0.2}
   ]
 }

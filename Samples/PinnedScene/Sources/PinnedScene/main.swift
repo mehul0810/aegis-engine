@@ -6,17 +6,17 @@ import Darwin
 import Foundation
 import PinnedSceneGame
 
-private struct SceneFile: Decodable {
-    enum Asset: String, Decodable {
+private struct SceneFile: Decodable, Sendable {
+    enum Asset: String, Decodable, Sendable {
         case left, right
     }
 
-    struct Resource: Decodable {
+    struct Resource: Decodable, Equatable, Sendable {
         let id: UInt16
         let asset: Asset
     }
 
-    struct Placement: Decodable {
+    struct Placement: Decodable, Equatable, Sendable {
         let id: UInt16
         let translation: [Float]
         let uniformScale: Float
@@ -28,6 +28,22 @@ private struct SceneFile: Decodable {
     let target: [Float]
     let resources: [Resource]
     let placements: [Placement]
+}
+
+private struct LoadedScene {
+    let source: SceneFile
+    let table: SceneMeshResourceTable
+    let snapshot: BoxSceneSnapshot
+    let inspection: Inspection
+}
+
+private struct ManualPreviewPreflightReport: Encodable {
+    let changedHandles: [UInt16]
+    let unchangedHandles: [UInt16]
+    let placedMeshes: Int
+    let stagedLogicalBytes: Int
+    let overlapLogicalBytes: Int
+    let maximumLogicalBytes: Int
 }
 
 private struct Inspection: Encodable {
@@ -75,10 +91,45 @@ private func readBounded(_ handle: FileHandle, limit: Int, name: String) throws 
     return data
 }
 
-private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, Inspection) {
-    let handle = try FileHandle(forReadingFrom: fixture("scene", extension: "json"))
-    defer { try? handle.close() }
-    let data = try readBounded(handle, limit: 8 * 1024, name: "Scene fixture")
+private func readBoundedFile(_ url: URL, limit: Int, name: String) throws -> Data {
+    guard url.isFileURL, !url.path.utf8.contains(0) else { throw SceneError("\(name) must be a local file") }
+    let descriptor = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+    guard descriptor >= 0 else {
+        let openError = errno
+        if openError == ELOOP { throw SceneError("\(name) must be a regular file, not a symlink or special file") }
+        throw SceneError("\(name) could not be opened: \(String(cString: strerror(openError)))")
+    }
+    var metadata = stat()
+    guard fstat(descriptor, &metadata) == 0,
+          metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+        _ = close(descriptor)
+        throw SceneError("\(name) must be a regular file, not a symlink or special file")
+    }
+    if metadata.st_size > limit {
+        _ = close(descriptor)
+        throw SceneError("\(name) exceeds the \(limit)-byte limit")
+    }
+    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    return try readBounded(handle, limit: limit, name: name)
+}
+
+private func validatePreviewDirectory(_ url: URL) throws {
+    guard url.isFileURL, !url.path.utf8.contains(0) else { throw SceneError("Preview directory must be a local directory") }
+    var metadata = stat()
+    let result = url.path.withCString { lstat($0, &metadata) }
+    guard result == 0, metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+        throw SceneError("Preview path must name an existing directory, not a symlink or file")
+    }
+}
+
+private func sourceURL(_ name: String, extension ext: String, directory: URL?) throws -> URL {
+    if let directory { return directory.appendingPathComponent("\(name).\(ext)", isDirectory: false) }
+    return try fixture(name, extension: ext)
+}
+
+private func loadScene(from directory: URL? = nil) throws -> LoadedScene {
+    let sceneURL = try sourceURL("scene", extension: "json", directory: directory)
+    let data = try readBoundedFile(sceneURL, limit: 8 * 1024, name: "Scene fixture")
     let source = try JSONDecoder().decode(SceneFile.self, from: data)
     guard source.version == 1 else { throw SceneError("Unsupported scene version \(source.version)") }
     guard (1...SceneMeshResourceTable.maximumEntries).contains(source.resources.count),
@@ -86,8 +137,10 @@ private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, In
         throw SceneError("Scene exceeds the registered mesh or placement limit")
     }
     let entries = try source.resources.map { resource in
-        let url = try fixture(resource.asset.rawValue, extension: "mesh.json")
-        return SceneMeshResourceTable.Entry(handle: .init(rawValue: resource.id), mesh: try StaticMeshPack.read(from: url))
+        let url = try sourceURL(resource.asset.rawValue, extension: "mesh.json", directory: directory)
+        let meshData = try readBoundedFile(url, limit: StaticMeshPack.maximumBytes,
+                                           name: "Mesh fixture \(resource.asset.rawValue).mesh.json")
+        return SceneMeshResourceTable.Entry(handle: .init(rawValue: resource.id), mesh: try StaticMeshPack.decode(meshData))
     }
     guard let table = SceneMeshResourceTable(entries) else {
         throw SceneError("Mesh IDs must be unique and the table must fit the engine upload budget")
@@ -110,8 +163,53 @@ private func loadScene() throws -> (SceneMeshResourceTable, BoxSceneSnapshot, In
     guard NativeStreetScene(meshTable: table, snapshot: snapshot) != nil else {
         throw SceneError("A placement references an unregistered mesh ID")
     }
-    return (table, snapshot, Inspection(schemaVersion: source.version, registeredMeshes: entries.count,
-                                        placedMeshes: placements.count, logicalMeshBytes: table.estimatedLogicalBytes))
+    return LoadedScene(source: source, table: table, snapshot: snapshot,
+                       inspection: Inspection(schemaVersion: source.version, registeredMeshes: entries.count,
+                                              placedMeshes: placements.count,
+                                              logicalMeshBytes: table.estimatedLogicalBytes))
+}
+
+private func validatePreviewCandidate(from directory: URL, expectedResources: [SceneFile.Resource],
+                                      expectedSnapshot: BoxSceneSnapshot) throws -> LoadedScene {
+    let staged = try loadScene(from: directory)
+    guard staged.source.resources == expectedResources, staged.snapshot == expectedSnapshot else {
+        throw SceneError("Staged preview must keep resource IDs, camera, and placements unchanged")
+    }
+    return staged
+}
+
+private func previewPreflight(from directory: URL, current: LoadedScene) throws -> ManualPreviewPreflightReport {
+    let staged = try validatePreviewCandidate(from: directory, expectedResources: current.source.resources,
+                                              expectedSnapshot: current.snapshot)
+    let originalEntries = Dictionary(uniqueKeysWithValues: current.table.entries.map { ($0.handle, $0.mesh) })
+    let stagedEntries = Dictionary(uniqueKeysWithValues: staged.table.entries.map { ($0.handle, $0.mesh) })
+    guard Set(originalEntries.keys) == Set(stagedEntries.keys) else {
+        throw SceneError("Staged preview must keep the registered mesh IDs unchanged")
+    }
+    let changed = staged.table.entries.filter { originalEntries[$0.handle] != $0.mesh }
+    guard changed.count <= 1 else {
+        throw SceneError("A manual preview may change only one registered mesh per frame-boundary swap")
+    }
+    let maximumBytes = 2 * SceneMeshResourceTable.maximumLogicalBytes
+    let replacementBytes: Int
+    if let first = changed.first {
+        guard let single = SceneMeshResourceTable([.init(handle: first.handle, mesh: first.mesh)]) else {
+            throw SceneError("Staged mesh exceeds the registered mesh table budget")
+        }
+        replacementBytes = single.estimatedLogicalBytes
+    } else {
+        replacementBytes = 0
+    }
+    let overlapBytes = current.table.estimatedLogicalBytes + replacementBytes
+    guard overlapBytes <= maximumBytes else {
+        throw SceneError("The old table and staged mesh exceed the \(maximumBytes)-byte logical overlap budget")
+    }
+    let changedHandles = changed.map { $0.handle.rawValue }.sorted()
+    let unchangedHandles = staged.table.entries.map { $0.handle.rawValue }.filter { !changedHandles.contains($0) }.sorted()
+    return ManualPreviewPreflightReport(changedHandles: changedHandles, unchangedHandles: unchangedHandles,
+                                         placedMeshes: staged.inspection.placedMeshes,
+                                         stagedLogicalBytes: staged.table.estimatedLogicalBytes,
+                                         overlapLogicalBytes: overlapBytes, maximumLogicalBytes: maximumBytes)
 }
 
 // This sample owns its objective and its presentation state.
@@ -139,9 +237,11 @@ private final class PanelChallenge {
                                 boxes: [marker], meshPlacements: initial.meshPlacements)
     }
 
-    func scene(table: SceneMeshResourceTable) throws -> NativeStreetScene {
+    func scene(table: SceneMeshResourceTable,
+               manualMeshPreview: NativeStreetScene.ManualMeshPreview? = nil) throws -> NativeStreetScene {
         guard let start = snapshot(for: state),
-              let scene = NativeStreetScene(meshTable: table, snapshot: start, update: { [self] _, input in
+              let scene = NativeStreetScene(meshTable: table, snapshot: start,
+                                            manualMeshPreview: manualMeshPreview, update: { [self] _, input in
                   let next = state.advancing(elapsedSeconds: input.elapsedSeconds, horizontal: input.horizontal,
                                              action: input.action, reset: input.reset)
                   guard state != next, let candidate = snapshot(for: next) else { return nil }
@@ -250,16 +350,43 @@ private func printJSON(_ value: some Encodable) throws {
 }
 
 do {
-    let args = Array(CommandLine.arguments.dropFirst())
+    let rawArgs = Array(CommandLine.arguments.dropFirst())
+    var manualPreviewDirectory: URL?
+    var preflightPreviewDirectory: URL?
+    let args: [String]
+    if rawArgs.first == "--manual-preview-dir" {
+        guard rawArgs.count == 2 else {
+            throw SceneError("Usage: PinnedScene --manual-preview-dir <directory>")
+        }
+        let directory = URL(fileURLWithPath: rawArgs[1], isDirectory: true)
+        try validatePreviewDirectory(directory)
+        manualPreviewDirectory = directory
+        args = []
+    } else if rawArgs.first == "--manual-preview-preflight" {
+        guard rawArgs.count == 2 else {
+            throw SceneError("Usage: PinnedScene --manual-preview-preflight <directory>")
+        }
+        let directory = URL(fileURLWithPath: rawArgs[1], isDirectory: true)
+        try validatePreviewDirectory(directory)
+        preflightPreviewDirectory = directory
+        args = []
+    } else {
+        args = rawArgs
+    }
     guard args.isEmpty || args == ["--inspect"] || args == ["--play-check"] || args == ["--play-render-check"]
             || args == ["--checkpoint"] || args == ["--resume-check"] || args == ["--window-smoke"]
             || args == ["--overlay-layout-check"] else {
-        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke|--overlay-layout-check]")
+        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke|--overlay-layout-check] | --manual-preview-dir <directory> | --manual-preview-preflight <directory>")
     }
-    let (table, snapshot, inspection) = try loadScene()
+    let loaded = try loadScene()
+    let table = loaded.table
+    let snapshot = loaded.snapshot
+    let inspection = loaded.inspection
     let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
                               playerStart: [0, 7], carStart: [0, 0], goal: [0, -20])
-    if args == ["--inspect"] {
+    if let preflightPreviewDirectory {
+        try printJSON(previewPreflight(from: preflightPreviewDirectory, current: loaded))
+    } else if args == ["--inspect"] {
         try printJSON(inspection)
     } else if args == ["--overlay-layout-check"] {
         try printJSON(objectiveOverlayLayoutCheck())
@@ -296,7 +423,21 @@ do {
             overlay.start()
             defer { overlay.stop() }
             let game = PanelChallenge(initial: snapshot, onStateChange: overlay.update)
-            let scene = try game.scene(table: table)
+            let preview: NativeStreetScene.ManualMeshPreview?
+            if let manualPreviewDirectory {
+                let expectedResources = loaded.source.resources
+                let expectedSnapshot = snapshot
+                preview = NativeStreetScene.ManualMeshPreview(
+                    maximumLogicalMeshBytesInUse: 2 * SceneMeshResourceTable.maximumLogicalBytes
+                ) {
+                    try validatePreviewCandidate(from: manualPreviewDirectory,
+                                                 expectedResources: expectedResources,
+                                                 expectedSnapshot: expectedSnapshot).table
+                }
+            } else {
+                preview = nil
+            }
+            let scene = try game.scene(table: table, manualMeshPreview: preview)
             NativeStreetApp.run(layout: layout, title: "Pinned AEGIS Scene", explicitScene: scene)
         }
     }
