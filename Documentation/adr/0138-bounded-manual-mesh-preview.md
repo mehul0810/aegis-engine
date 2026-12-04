@@ -106,12 +106,15 @@ and `main` commit `6b4be6ead3d964ce927ea454dbb670afadc1a8ab`:
   direct-SDR offscreen route (GPU median 0.11 ms, p95 0.12 ms; CPU submission plus GPU wait median
   0.37 ms, p95 0.42 ms). This workload does not measure preview staging or visible cadence.
 
-The receipt refinement was validated in the `e256fff0187540989b40b6624724d2a058e27b02` worktree
-with the receipt changes applied:
+The receipt refinement was committed as `e97b781` and validated on combined head
+`caa6c13f108fee403524918979bf44d7e38b2eef` after merging `main` commit
+`44afa3e999ed058be9e387b502b299c0a64cabaa`:
 
-- The full `swift test` suite passed 260 tests; the focused receipt tracker suite passed 10 tests,
-  and `NativeStreetMeshStreamTests` passed 3 tests.
-- `swift build -c release` passed. Capability and ADR checks passed 39 and 8 tests, respectively.
+- The full `swift test --jobs 2` suite passed 260 tests on the combined head. The focused receipt
+  tracker suite passed 10 tests and `NativeStreetMeshStreamTests` passed 3 tests before the main
+  refresh; both suites are included in the 260-test combined run.
+- `swift build -c release --jobs 2` passed on the combined head. Capability and ADR checks passed 39
+  and 8 tests after the documentation update.
 - The existing pinned sample executable passed the three manual-preview preflight cases and
   `Scripts/check.py`. Its exact engine pin is still `73fcbde`, so these sample checks cover the
   preflight and game-state paths, not the new receipt tracker.
