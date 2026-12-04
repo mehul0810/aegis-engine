@@ -275,6 +275,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let staticFrustumCulling: Bool
     private let cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)?
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
+    private let startupDevice: (any MTLDevice)?
+    private var didAttemptStartup = false
+    private(set) var startupFailure: NativeHostStartupFailure?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
@@ -289,7 +292,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
          colorPath: NativeStreetColorPath = .directSDR,
          explicitScene: NativeStreetScene? = nil,
          cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
-         cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
+         cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
+         startupDevice: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) {
         self.probe = probe
         self.frameRate = frameRate
         self.colorPath = colorPath
@@ -304,6 +308,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.staticFrustumCulling = staticFrustumCulling
         self.cameraDiagnosticCaptured = cameraDiagnosticCaptured
         self.cameraStatusChanged = cameraStatusChanged
+        self.startupDevice = startupDevice
         self.intervalsURL = intervalsURL
         self.layout = layout
         self.decoration = decoration
@@ -327,16 +332,34 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The native window and headless tests use the same startup and resource ownership.
     @discardableResult
-    func startSession(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+    func startSession(
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        runtimeFactory: () throws -> EngineRuntime = { EngineRuntime(configuration: .nativeLab) }
+    ) throws -> StreetRenderer {
         let coordinator = try session.start {
-            let runtime = EngineRuntime(configuration: .nativeLab)
-            try runtime.start()
+            let runtime = try runtimeFactory()
             do {
-                let renderer = try makeRenderer(device: device)
-                let handle = try runtime.retainResource(renderer)
-                let coordinator = try Driver(renderer: renderer, rendererHandle: handle, runtime: runtime,
+                try runtime.start()
+            } catch {
+                _ = runtime.shutdown()
+                throw NativeHostStartupFailure(stage: .subsystemStartup, underlyingError: error)
+            }
+            do {
+                let renderer: StreetRenderer
+                do {
+                    renderer = try makeRenderer(device: device)
+                } catch {
+                    throw NativeHostStartupFailure(stage: .rendererCreation, underlyingError: error)
+                }
+                let handle = try retainNativeHostResource(renderer, in: runtime)
+                let coordinator: Driver
+                do {
+                    coordinator = try Driver(renderer: renderer, rendererHandle: handle, runtime: runtime,
                                              layout: layout, title: title, presentation: presentation,
                                              colorPath: colorPath, explicitScene: explicitScene)
+                } catch {
+                    throw NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
+                }
                 coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
                 coordinator.cameraStatusChanged = cameraStatusChanged
                 coordinator.probe = probe
@@ -348,14 +371,19 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         guard let renderer = coordinator.renderer else {
             stopSession()
-            throw EngineRuntimeError.invalidState(operation: .retainResource, currentState: .stopped)
+            throw NativeHostStartupFailure(
+                stage: .resourceRegistration,
+                underlyingError: EngineRuntimeError.invalidState(operation: .retainResource, currentState: .stopped)
+            )
         }
         return renderer
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !didAttemptStartup else { return }
+        didAttemptStartup = true
         do {
-            let renderer = try startSession()
+            let renderer = try startSession(device: startupDevice)
             guard let coordinator = session.resource else { return }
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             scene.colorPixelFormat = .bgra8Unorm_srgb
@@ -392,12 +420,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             stopSession()
             if let probe {
-                probe.finish(.failure(error))
+                probe.finish(.failure((error as? NativeHostStartupFailure)?.underlyingError ?? error))
                 return
             }
-            let alert = NSAlert(error: error)
-            alert.runModal()
-            NSApp.terminate(nil)
+            startupFailure = error as? NativeHostStartupFailure
+                ?? NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
         }
     }
 
@@ -482,9 +509,12 @@ enum PresentationRateReport {
 }
 
 /// Native AppKit host for the current street lab. Call on the main thread; this owns the app loop.
+/// Startup errors return after session cleanup. The owning app chooses how to present or recover.
 /// This is the first consumer seam, not a stable or general-purpose engine SDK.
 @MainActor
 public enum NativeStreetApp {
+    /// Compatibility entry point for existing callers that do not consume typed startup failures.
+    /// New consumers should use `runReportingStartupFailure` to choose their own recovery path.
     public static func run(layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
                            decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
                            intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty,
@@ -500,6 +530,37 @@ public enum NativeStreetApp {
                            explicitScene: NativeStreetScene? = nil,
                            cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                            cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) {
+        _ = runReportingStartupFailure(
+            layout: layout, title: title, presentation: presentation, decoration: decoration,
+            pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
+            cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+            instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+            directionalShadow: directionalShadow, environment: environment, diffuseProbe: diffuseProbe,
+            staticFrustumCulling: staticFrustumCulling, colorPath: colorPath,
+            explicitScene: explicitScene, cameraDiagnosticCaptured: cameraDiagnosticCaptured,
+            cameraStatusChanged: cameraStatusChanged
+        )
+    }
+
+    @discardableResult
+    public static func runReportingStartupFailure(
+        layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
+        decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+        intervalsURL: URL? = nil, frameRate: NativeStreetFrameRate = .thirty,
+        cameraOccluders: CameraOccluders = .empty,
+        cameraContinuity: StreetCameraContinuityOptions? = nil,
+        instancedMaterials: StreetInstancedMaterials? = nil,
+        frontageMaterial: StreetFrontageMaterial? = nil,
+        directionalShadow: StreetDirectionalShadow? = nil,
+        environment: StreetEnvironment? = nil,
+        diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+        staticFrustumCulling: Bool = false,
+        colorPath: NativeStreetColorPath = .directSDR,
+        explicitScene: NativeStreetScene? = nil,
+        cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
+        cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
                                    pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
@@ -509,13 +570,19 @@ public enum NativeStreetApp {
                                    diffuseProbe: diffuseProbe, staticFrustumCulling: staticFrustumCulling,
                                    colorPath: colorPath, explicitScene: explicitScene,
                                    cameraDiagnosticCaptured: cameraDiagnosticCaptured,
-                                   cameraStatusChanged: cameraStatusChanged)
-        app.setActivationPolicy(.regular)
-        app.delegate = delegate
+                                   cameraStatusChanged: cameraStatusChanged, startupDevice: device)
+        let appState = NativeApplicationStateScope(application: app, delegate: delegate,
+                                                    activationPolicy: .regular)
+        defer { appState.restore() }
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        if let failure = delegate.startupFailure {
+            delegate.stopSession()
+            return failure
+        }
         withExtendedLifetime(delegate) { app.run() }
         delegate.reportSaveIntervals()
         delegate.stopSession()
-        if app.delegate === delegate { app.delegate = nil }
+        return nil
     }
 }
 
@@ -590,12 +657,13 @@ extension NativeStreetApp {
                                    colorPath: colorPath, explicitScene: explicitScene,
                                    cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged)
-        app.setActivationPolicy(.accessory)
-        app.delegate = delegate
+        let appState = NativeApplicationStateScope(application: app, delegate: delegate,
+                                                    activationPolicy: .accessory)
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             probe.finish(.failure(NativeStreetWindowProbeError.presentationTimedOut))
         }
-        withExtendedLifetime(delegate) { app.run() }
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        if probe.result == nil { withExtendedLifetime(delegate) { app.run() } }
         let result = probe.result ?? .failure(NativeStreetWindowProbeError.presentationTimedOut)
         if case .failure = result {
             print(probe.diagnostics.report)
@@ -603,7 +671,7 @@ extension NativeStreetApp {
         }
         defer {
             delegate.stopSession()
-            if app.delegate === delegate { app.delegate = nil }
+            appState.restore()
         }
         try delegate.saveIntervals()
         return try result.get()

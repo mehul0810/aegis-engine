@@ -56,9 +56,14 @@ do {
                                                         explicitScene: scene)
             print("\(mode) lab presented \(count) Metal drawables.")
         } else {
-            NativeStreetApp.run(layout: TemporalLab.layout, title: title, intervalsURL: options.intervalsURL,
-                                frameRate: options.frameRate, frontageMaterial: material,
-                                colorPath: .linearHDRToSDR, explicitScene: scene)
+            if let failure = NativeStreetApp.runReportingStartupFailure(
+                layout: TemporalLab.layout, title: title, intervalsURL: options.intervalsURL,
+                frameRate: options.frameRate, frontageMaterial: material,
+                colorPath: .linearHDRToSDR, explicitScene: scene
+            ) {
+                presentNativeHostStartupFailure(failure)
+                exit(EXIT_FAILURE)
+            }
         }
         exit(EXIT_SUCCESS)
     }
@@ -108,7 +113,12 @@ do {
             let count = try NativeStreetApp.probeWindow(layout: SectorRoute.layout, title: title, explicitScene: scene)
             print("\(label) presented \(count) Metal drawables.")
         } else {
-            NativeStreetApp.run(layout: SectorRoute.layout, title: title, explicitScene: scene)
+            if let failure = NativeStreetApp.runReportingStartupFailure(
+                layout: SectorRoute.layout, title: title, explicitScene: scene
+            ) {
+                presentNativeHostStartupFailure(failure)
+                exit(EXIT_FAILURE)
+            }
         }
         exit(EXIT_SUCCESS)
     }
@@ -140,7 +150,12 @@ do {
             let count = try NativeStreetApp.probeWindow(layout: RigLab.layout, title: "AEGIS · Rig Lab", explicitScene: scene)
             print("Rig lab presented \(count) Metal drawables.")
         } else {
-            NativeStreetApp.run(layout: RigLab.layout, title: "AEGIS · Rig Lab", explicitScene: scene)
+            if let failure = NativeStreetApp.runReportingStartupFailure(
+                layout: RigLab.layout, title: "AEGIS · Rig Lab", explicitScene: scene
+            ) {
+                presentNativeHostStartupFailure(failure)
+                exit(EXIT_FAILURE)
+            }
         }
         exit(EXIT_SUCCESS)
     }
@@ -369,11 +384,17 @@ do {
                                                     colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
         print("Native AppKit window presented \(count) Metal drawables.")
     } else {
-        NativeStreetApp.run(layout: layout, title: "AEGIS Engine Lab", decoration: decoration, intervalsURL: intervalsURL, frameRate: frameRate,
-                            cameraContinuity: camera, instancedMaterials: surfaces, frontageMaterial: frontage,
-                            directionalShadow: shadow, environment: environment, diffuseProbe: diffuseProbe,
-                            staticFrustumCulling: frustumCulling,
-                            colorPath: colorPath, explicitScene: explicitScene, cameraStatusChanged: report)
+        if let failure = NativeStreetApp.runReportingStartupFailure(
+            layout: layout, title: "AEGIS Engine Lab", decoration: decoration,
+            intervalsURL: intervalsURL, frameRate: frameRate, cameraContinuity: camera,
+            instancedMaterials: surfaces, frontageMaterial: frontage,
+            directionalShadow: shadow, environment: environment, diffuseProbe: diffuseProbe,
+            staticFrustumCulling: frustumCulling, colorPath: colorPath,
+            explicitScene: explicitScene, cameraStatusChanged: report
+        ) {
+            presentNativeHostStartupFailure(failure)
+            throw failure
+        }
     }
 } catch DemoArgumentsError.usage {
     FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
