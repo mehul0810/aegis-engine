@@ -30,6 +30,39 @@ final class SceneMeshAssetCatalogTests: XCTestCase {
         XCTAssertEqual(catalog.logicalByteCount, catalog.assets.reduce(0) { $0 + $1.mesh.logicalByteCount })
     }
 
+    func testLoadsEachReferencedMeshOnceThroughBoundedDataResolver() throws {
+        let document = try sceneDocument(meshIdentifiers: [10, 9, 10])
+        let data = meshPack()
+        var resolved: [UInt64] = []
+        var requestedLimits: [Int] = []
+
+        let catalog = try SceneMeshAssetCatalog.load(for: document, resolveData: { identifier, maximumBytes in
+            resolved.append(identifier.rawValue)
+            requestedLimits.append(maximumBytes)
+            return data
+        })
+
+        XCTAssertEqual(resolved, [9, 10])
+        XCTAssertEqual(requestedLimits, [StaticMeshPack.maximumInputBytes, StaticMeshPack.maximumInputBytes])
+        XCTAssertEqual(catalog.assets.map { $0.identifier.rawValue }, [9, 10])
+        XCTAssertEqual(catalog.sourceByteCount, data.count * 2)
+    }
+
+    func testBoundedDataResolverReportsAggregateSourceBudgetFailure() throws {
+        let document = try sceneDocument(meshIdentifiers: [9])
+        let budget = try XCTUnwrap(SceneMeshAssetCatalogBudget(maximumUniqueMeshes: 1,
+                                                              maximumAggregateSourceBytes: 64))
+
+        XCTAssertThrowsError(try SceneMeshAssetCatalog.load(for: document, budget: budget,
+                                                             resolveData: { _, maximumBytes in
+            XCTAssertEqual(maximumBytes, 64)
+            throw SceneMeshAssetCatalogDataReadError.tooLarge(actualBytes: 80)
+        })) {
+            XCTAssertEqual($0 as? SceneMeshAssetCatalogError,
+                           .sourceBudgetExceeded(required: 80, limit: 64))
+        }
+    }
+
     func testRejectsTooManyUniqueMeshesBeforeCallingGameResolver() throws {
         let document = try sceneDocument(meshIdentifiers: [9, 10])
         let budget = try XCTUnwrap(SceneMeshAssetCatalogBudget(maximumUniqueMeshes: 1,
@@ -56,6 +89,17 @@ final class SceneMeshAssetCatalogTests: XCTestCase {
         try Data("invalid mesh pack".utf8).write(to: corrupt)
         XCTAssertThrowsError(try SceneMeshAssetCatalog.load(for: document, resolveURL: { _ in corrupt })) {
             XCTAssertEqual($0 as? SceneMeshAssetCatalogError, .invalidPack(9, .malformed))
+        }
+    }
+
+    func testPropagatesGameResolverErrors() throws {
+        enum ResolverError: Error { case expected }
+        let document = try sceneDocument(meshIdentifiers: [9])
+
+        XCTAssertThrowsError(try SceneMeshAssetCatalog.load(for: document, resolveURL: { _ in
+            throw ResolverError.expected
+        })) {
+            XCTAssertTrue($0 is ResolverError)
         }
     }
 

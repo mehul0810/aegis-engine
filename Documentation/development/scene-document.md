@@ -1,6 +1,6 @@
 # Data-only scene documents
 
-`AegisCore` provides an experimental version 1 JSON source format for static scenes. [`SceneDocument.decode(_:)`](../../Sources/Core/SceneDocument.swift) validates the input and converts it into the existing renderer-neutral `RenderSceneSnapshot` contract. A consuming game can use the mesh IDs in each instance to resolve its own asset catalog.
+`AegisCore` provides an experimental version 1 JSON source format for static scenes. [`SceneDocument.decode(_:)`](../../Sources/Core/SceneDocument.swift) validates the input and converts it into the existing renderer-neutral `RenderSceneSnapshot` contract. `SceneDocument.decodeWithDiagnostics(_:)` uses that same bounded path and also reports stable source fields and scene/view/instance context for authoring tools. A consuming game can use the mesh IDs in each instance to resolve its own asset catalog.
 
 The schema is demonstrated by [`scene-v1.json`](../../Examples/SceneDocumentConsumer/scene-v1.json). Its root has three fields:
 
@@ -19,6 +19,35 @@ The decoder accepts UTF-8 JSON, including a UTF-8 byte-order mark, and rejects r
 `AegisAssets.SceneMeshAssetCatalog` loads only the unique mesh identifiers referenced by a document. The game supplies a closure that maps each opaque ID to a local `URL`; the scene file contains no paths. The catalog opens the final file entry without following a symlink, checks the opened descriptor as a regular file, limits each pack through `StaticMeshPack`, applies the remaining aggregate source-byte budget before materializing each pack, and returns assets in identifier order. It also reports the sum of each retained mesh's current-architecture logical element strides and decoded texture pixel bytes, excluding unused array capacity, allocator overhead, temporary decode storage, and GPU resources. This is not a cross-platform serialized-size metric. The standard catalog budget caps that logical payload at 128 MiB; the configurable hard limit is 1 GiB. The logical budget is checked after decoding each individually bounded pack, so a rejected pack can briefly occupy memory during decoding. Missing, unreadable, malformed, oversized, or over-budget inputs fail before the catalog is returned. The game's resolver remains responsible for any desired path containment or ancestor-directory symlink policy.
 
 The [candidate consumer](../../Examples/SceneDocumentConsumer/main.swift) maps its bundled mesh ID to a URL in game code, loads the pack, adapts it to AegisMetal's `SceneRenderMesh` input type, and submits the loaded snapshot through `SceneSnapshotRenderer`. On a Metal-capable host it copies the same-frame result into a shared buffer and checks that geometry pixels were written. The integration report includes command completion, submission and draw counts, output checksum, and render-target allocation. It uses a tiny triangle fixture and does not judge graphics quality. The same executable runs a game-owned segment lifecycle fixture: on each segment entry it decodes a bundled `SceneDocument` template and loads its referenced mesh with `SceneMeshAssetCatalog`, then retains or releases the decoded record as the active window changes. It visits eight checkpoints over a virtual billion-segment, 128 m grid; each snapshot has at most three adjacent instances and uses the selected view origin. Per-sector source bytes are capped at 64 KiB and logical scene-plus-mesh payload at 1 MiB, with aggregate active-window limits of 192 KiB source and 3 MiB logical payload. A candidate run loaded and released 12 records and reported peaks of 3,336 source bytes and 2,394 logical payload bytes. This is synchronous bundled-fixture evidence; it does not define a sector archive, asynchronous streaming, a residency manager, physical memory use, collision/navigation continuity, or continuous traversal. Add `--require-metal` to `Scripts/run-clean-room-candidate.py` when local GPU frame completion is required; the default CI smoke can still report an unavailable Metal device without failing scene or world-policy checks.
+
+## Headless authoring preflight
+
+The root SwiftPM package provides `aegis-scene`, a CPU-only command that depends on `AegisCore` and `AegisAssets` and does not create a renderer or GPU device. Build and run it from an AEGIS checkout:
+
+```sh
+swift build -c release
+.build/release/aegis-scene inspect ./Scenes/scene-v1.json
+.build/release/aegis-scene validate ./Scenes/scene-v1.json --assets ./Scenes/assets-v1.json
+.build/release/aegis-scene validate ./Scenes/scene-v1.json --assets ./Scenes/assets-v1.json --format json
+```
+
+`inspect` decodes the scene through the same bounded `SceneDocument.decodeWithDiagnostics(_:)` path and reports view identifiers, instance/entity/mesh identifiers, and the views selected by each instance's visibility mask. `validate` also loads each unique referenced mesh through `SceneMeshAssetCatalog` and its standard catalog budgets.
+
+The validation manifest is a separate, game-owned file with schema version 1:
+
+```json
+{
+  "schemaVersion": 1,
+  "assets": [
+    {"meshIdentifier": 9, "path": "Meshes/9.json"},
+    {"meshIdentifier": 12, "path": "Meshes/12.json"}
+  ]
+}
+```
+
+Each mesh identifier must be unique and nonzero. Paths are non-empty relative paths interpreted from the manifest's directory; dot segments, absolute paths, backslashes, and symlink components are rejected. The command opens the manifest directory once and resolves each asset component relative to that pinned directory descriptor, so changing an ancestor symlink cannot redirect a later asset open outside the selected directory. The scene document remains data-only and never supplies paths. Runtime games can keep their own resolver closure and policy; this manifest format is only the local preflight command's input.
+
+Human output is the default. Both output formats include stable diagnostic codes and a `sourceField` path such as `instances[1].meshIdentifier`; scene diagnostics identify affected view and instance records when known, and asset diagnostics include the selected manifest field and referenced scene record. JSON output follows a versioned report schema. `inspect` exits 0 for a decoded scene. `validate` exits 0 when the scene and referenced asset packs load, 1 for invalid input, and 2 for command usage errors. Run `python3 Scripts/test-scene-authoring-cli.py .build/release/aegis-scene` for a synthetic two-view, two-mesh caller-path regression, including invalid view/instance fields, missing assets, and unsafe manifest paths.
 
 An earlier 2026-11-30 `python3 Scripts/run-clean-room-candidate.py --disable-swiftpm-sandbox --require-metal` run completed on an Apple M1 Max. The candidate read back a 320×180 frame with one submitted instance, one draw call, 1,485 geometry pixels, 507,904 allocated target bytes, and checksum `0bd9dbb6b9d56cf5`. The current checkout's CPU-capable candidate run passed the route, asset load, and synthetic world checks, but its process reported no Metal device, so its GPU frame was skipped. The earlier image result proves the experimental JSON-to-pack-to-Metal path for that fixture on one device; it does not establish a material workflow or rendered quality.
 

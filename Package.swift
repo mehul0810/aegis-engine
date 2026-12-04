@@ -11,7 +11,8 @@ let package = Package(
         .library(name: "AegisAssets", targets: ["AegisAssets"]),
         .library(name: "AegisPlatform", targets: ["AegisPlatform"]),
         .executable(name: "aegis-demo", targets: ["AegisDemo"]),
-        .executable(name: "aegis-benchmark", targets: ["AegisBenchmark"])
+        .executable(name: "aegis-benchmark", targets: ["AegisBenchmark"]),
+        .executable(name: "aegis-scene", targets: ["AegisSceneCLI"])
     ],
     dependencies: [
         .package(url: "https://github.com/untoldengine/JoltPhysics.git",
@@ -31,7 +32,7 @@ let package = Package(
         // A root-relative target keeps the canonical shaders outside the engine source tree.
         // Explicit source and resource paths prevent other subsystems entering this module.
         .target(name: "AegisMetal", dependencies: ["AegisCore"], path: ".",
-                exclude: ["Benchmarks", "Documentation", "Examples", "Samples", "Scripts", "Tests", "Sources/Core", "Sources/Assets",
+                exclude: ["Benchmarks", "Documentation", "Examples", "Samples", "Scripts", "Tools", "Tests", "Sources/Core", "Sources/Assets",
                           "Sources/Platform", "Sources/Physics", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CAPABILITIES.json", "CONTRIBUTING.md", "GEMINI.md", "PERFORMANCE.md", "README.md",
                           "ROADMAP.md", "SECURITY.md", "TESTING.md"],
@@ -41,6 +42,8 @@ let package = Package(
                           path: "Samples/NativeWindow", resources: [.copy("SectorFixtures")]),
         .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
                           path: "Benchmarks/GPU"),
+        .executableTarget(name: "AegisSceneCLI", dependencies: ["AegisCore", "AegisAssets"],
+                          path: "Tools/SceneDocumentCLI"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
                     path: "Tests", exclude: ["Rendering", "Fixtures"], sources: ["Unit", "Security"]),
         .testTarget(name: "AegisRenderTests", dependencies: ["AegisAssets", "AegisMetal", "AegisPlatform"],

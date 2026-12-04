@@ -1,0 +1,807 @@
+import AegisAssets
+import AegisCore
+import Darwin
+import Foundation
+
+private enum SceneCommand: String {
+    case inspect
+    case validate
+}
+
+private enum OutputFormat: String {
+    case human
+    case json
+}
+
+private struct Invocation {
+    let command: SceneCommand
+    let sceneURL: URL
+    let manifestURL: URL?
+    let outputFormat: OutputFormat
+}
+
+private struct SceneViewSummary: Encodable {
+    let index: Int
+    let identifier: UInt64
+}
+
+private struct SceneInstanceSummary: Encodable {
+    let index: Int
+    let identifier: UInt64
+    let entityIdentifier: UInt64
+    let meshIdentifier: UInt64
+    let viewIdentifiers: [UInt64]
+}
+
+private struct SceneAssetSummary: Encodable {
+    let identifier: UInt64
+    let path: String
+}
+
+private struct SceneDiagnostic: Encodable {
+    let code: String
+    let message: String
+    let scene: String
+    let viewIdentifiers: [UInt64]?
+    let viewIndex: Int?
+    let viewIdentifier: UInt64?
+    let instanceIndex: Int?
+    let instanceIdentifier: UInt64?
+    let assetIdentifier: UInt64?
+    let assetPath: String?
+    let sourceField: String
+
+    init(code: String, message: String, scene: String, sourceField: String,
+         viewIdentifiers: [UInt64]? = nil, viewIndex: Int? = nil, viewIdentifier: UInt64? = nil,
+         instanceIndex: Int? = nil,
+         instanceIdentifier: UInt64? = nil, assetIdentifier: UInt64? = nil,
+         assetPath: String? = nil) {
+        self.code = code
+        self.message = message
+        self.scene = scene
+        self.viewIdentifiers = viewIdentifiers
+        self.viewIndex = viewIndex
+        self.viewIdentifier = viewIdentifier
+        self.instanceIndex = instanceIndex
+        self.instanceIdentifier = instanceIdentifier
+        self.assetIdentifier = assetIdentifier
+        self.assetPath = assetPath
+        self.sourceField = sourceField
+    }
+}
+
+private struct SceneCommandReport: Encodable {
+    let schemaVersion: Int
+    let command: String
+    let status: String
+    let scene: String
+    let viewCount: Int?
+    let instanceCount: Int?
+    let views: [SceneViewSummary]?
+    let instances: [SceneInstanceSummary]?
+    let assets: [SceneAssetSummary]?
+    let sourceByteCount: Int?
+    let logicalByteCount: Int?
+    let diagnostics: [SceneDiagnostic]
+
+    init(command: SceneCommand, status: String, scene: URL,
+         views: [SceneViewSummary]? = nil, instances: [SceneInstanceSummary]? = nil,
+         assets: [SceneAssetSummary]? = nil, sourceByteCount: Int? = nil,
+         logicalByteCount: Int? = nil, diagnostics: [SceneDiagnostic] = []) {
+        self.schemaVersion = 1
+        self.command = command.rawValue
+        self.status = status
+        self.scene = scene.path
+        self.viewCount = views?.count
+        self.instanceCount = instances?.count
+        self.views = views
+        self.instances = instances
+        self.assets = assets
+        self.sourceByteCount = sourceByteCount
+        self.logicalByteCount = logicalByteCount
+        self.diagnostics = diagnostics
+    }
+}
+
+private struct AssetManifestEntry: Decodable {
+    let meshIdentifier: UInt64
+    let path: String
+}
+
+private struct AssetManifest: Decodable {
+    static let maximumEntries = SceneMeshAssetCatalogBudget.maximumUniqueMeshCount
+
+    let schemaVersion: Int
+    let assets: [AssetManifestEntry]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case assets
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        var encodedAssets = try container.nestedUnkeyedContainer(forKey: .assets)
+        if let count = encodedAssets.count, count > Self.maximumEntries {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: encodedAssets.codingPath,
+                debugDescription: "The asset manifest exceeds its entry limit."
+            ))
+        }
+        var decodedAssets: [AssetManifestEntry] = []
+        decodedAssets.reserveCapacity(min(encodedAssets.count ?? 0, Self.maximumEntries))
+        while !encodedAssets.isAtEnd {
+            guard decodedAssets.count < Self.maximumEntries else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: encodedAssets.codingPath,
+                    debugDescription: "The asset manifest exceeds its entry limit."
+                ))
+            }
+            decodedAssets.append(try encodedAssets.decode(AssetManifestEntry.self))
+        }
+        assets = decodedAssets
+    }
+}
+
+private struct ResolvedAssetMapping {
+    let index: Int
+    let entry: AssetManifestEntry
+    let url: URL
+}
+
+private enum BoundedFileReadError: Error {
+    case invalidFile
+    case tooLarge(actualBytes: Int)
+    case readFailed
+}
+
+private enum AssetPathOpenError: Error {
+    case escapesRoot
+    case missing
+    case invalidFile
+    case readFailed
+}
+
+private final class DirectoryHandle {
+    let url: URL
+    private let descriptor: Int32
+
+    init(url: URL) throws {
+        guard url.isFileURL, !url.path.utf8.contains(0) else {
+            throw BoundedFileReadError.invalidFile
+        }
+        let opened = url.path.withCString { path in
+            Darwin.open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY)
+        }
+        guard opened >= 0 else { throw BoundedFileReadError.readFailed }
+        var metadata = stat()
+        guard Darwin.fstat(opened, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+            _ = Darwin.close(opened)
+            throw BoundedFileReadError.invalidFile
+        }
+        self.url = url.standardizedFileURL
+        self.descriptor = opened
+    }
+
+    deinit {
+        _ = Darwin.close(descriptor)
+    }
+
+    func openInputFile(named name: String) throws -> Int32 {
+        guard !name.isEmpty, !name.utf8.contains(0), !name.contains("/") else {
+            throw BoundedFileReadError.invalidFile
+        }
+        let opened = name.withCString { path in
+            Darwin.openat(descriptor, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        }
+        guard opened >= 0 else { throw BoundedFileReadError.readFailed }
+        return opened
+    }
+
+    func openAssetFile(relativePath: String) throws -> Int32 {
+        guard isSafeManifestPath(relativePath) else { throw AssetPathOpenError.escapesRoot }
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard let last = components.last else { throw AssetPathOpenError.escapesRoot }
+        var currentDirectory = Darwin.dup(descriptor)
+        guard currentDirectory >= 0 else { throw AssetPathOpenError.readFailed }
+        defer { _ = Darwin.close(currentDirectory) }
+
+        for component in components.dropLast() {
+            let next = String(component).withCString { path in
+                Darwin.openat(currentDirectory, path,
+                              O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+            }
+            guard next >= 0 else {
+                let errorCode = errno
+                if errorCode == ELOOP || isSymbolicLink(String(component), in: currentDirectory) {
+                    throw AssetPathOpenError.escapesRoot
+                }
+                if errorCode == ENOENT { throw AssetPathOpenError.missing }
+                throw AssetPathOpenError.readFailed
+            }
+            _ = Darwin.close(currentDirectory)
+            currentDirectory = next
+        }
+
+        let opened = String(last).withCString { path in
+            Darwin.openat(currentDirectory, path,
+                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        }
+        guard opened >= 0 else {
+            let errorCode = errno
+            if errorCode == ELOOP || isSymbolicLink(String(last), in: currentDirectory) {
+                throw AssetPathOpenError.escapesRoot
+            }
+            if errorCode == ENOENT { throw AssetPathOpenError.missing }
+            throw AssetPathOpenError.readFailed
+        }
+        var metadata = stat()
+        guard Darwin.fstat(opened, &metadata) == 0,
+              (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            _ = Darwin.close(opened)
+            throw AssetPathOpenError.invalidFile
+        }
+        return opened
+    }
+
+    private func isSymbolicLink(_ name: String, in directoryDescriptor: Int32) -> Bool {
+        var metadata = stat()
+        let result = name.withCString { path in
+            Darwin.fstatat(directoryDescriptor, path, &metadata, AT_SYMLINK_NOFOLLOW)
+        }
+        return result == 0 && (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+    }
+}
+
+private enum CLIUsageError: Error, CustomStringConvertible {
+    case invalid(String)
+
+    var description: String {
+        switch self {
+        case let .invalid(message): message
+        }
+    }
+}
+
+private let usage = """
+Usage:
+  aegis-scene inspect <scene.json> [--format human|json]
+  aegis-scene validate <scene.json> --assets <manifest.json> [--format human|json]
+
+The manifest format is version 1: {"schemaVersion":1,"assets":[{"meshIdentifier":9,"path":"Meshes/9.json"}]}.
+Manifest asset paths are relative to the manifest and may not escape its directory.
+"""
+
+private func parseInvocation(_ arguments: [String]) throws -> Invocation {
+    guard arguments.count >= 2,
+          let command = SceneCommand(rawValue: arguments[0]) else {
+        throw CLIUsageError.invalid(usage)
+    }
+
+    let sceneURL = URL(fileURLWithPath: arguments[1]).standardizedFileURL
+    var manifestURL: URL?
+    var outputFormat = OutputFormat.human
+    var sawFormat = false
+    var index = 2
+    while index < arguments.count {
+        switch arguments[index] {
+        case "--assets":
+            guard manifestURL == nil, index + 1 < arguments.count else {
+                throw CLIUsageError.invalid("--assets requires one manifest path and may be used once.\n\(usage)")
+            }
+            manifestURL = URL(fileURLWithPath: arguments[index + 1]).standardizedFileURL
+            index += 2
+        case "--format":
+            guard !sawFormat, index + 1 < arguments.count,
+                  let parsedFormat = OutputFormat(rawValue: arguments[index + 1]) else {
+                throw CLIUsageError.invalid("--format must be human or json and may be used once.\n\(usage)")
+            }
+            outputFormat = parsedFormat
+            sawFormat = true
+            index += 2
+        default:
+            throw CLIUsageError.invalid("Unexpected argument: \(arguments[index])\n\(usage)")
+        }
+    }
+
+    if command == .validate, manifestURL == nil {
+        throw CLIUsageError.invalid("validate requires --assets <manifest.json>.\n\(usage)")
+    }
+    if command == .inspect, manifestURL != nil {
+        throw CLIUsageError.invalid("inspect does not accept --assets. Use validate to load assets.\n\(usage)")
+    }
+    return Invocation(command: command, sceneURL: sceneURL,
+                      manifestURL: manifestURL, outputFormat: outputFormat)
+}
+
+private func readBoundedFile(at url: URL, maximumBytes: Int) throws -> Data {
+    guard url.isFileURL, maximumBytes >= 0, maximumBytes < Int.max,
+          !url.path.utf8.contains(0) else {
+        throw BoundedFileReadError.invalidFile
+    }
+    let descriptor = url.path.withCString { path in
+        Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+    }
+    guard descriptor >= 0 else { throw BoundedFileReadError.readFailed }
+    return try readBoundedFile(descriptor: descriptor, maximumBytes: maximumBytes)
+}
+
+private func readBoundedFile(named name: String, in directory: DirectoryHandle,
+                             maximumBytes: Int) throws -> Data {
+    guard maximumBytes >= 0, maximumBytes < Int.max else { throw BoundedFileReadError.invalidFile }
+    let descriptor = try directory.openInputFile(named: name)
+    return try readBoundedFile(descriptor: descriptor, maximumBytes: maximumBytes)
+}
+
+private func readBoundedFile(descriptor: Int32, maximumBytes: Int) throws -> Data {
+    let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    defer { try? handle.close() }
+
+    var metadata = stat()
+    guard Darwin.fstat(descriptor, &metadata) == 0,
+          (metadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+        throw BoundedFileReadError.invalidFile
+    }
+    guard let size = Int(exactly: metadata.st_size), size >= 0 else {
+        throw BoundedFileReadError.invalidFile
+    }
+    guard size <= maximumBytes else { throw BoundedFileReadError.tooLarge(actualBytes: size) }
+
+    var data = Data()
+    let readLimit = maximumBytes + 1
+    while data.count < readLimit {
+        let requested = min(64 * 1_024, readLimit - data.count)
+        let chunk: Data?
+        do {
+            chunk = try handle.read(upToCount: requested)
+        } catch {
+            throw BoundedFileReadError.readFailed
+        }
+        guard let chunk, !chunk.isEmpty else { break }
+        data.append(chunk)
+    }
+    guard data.count <= maximumBytes else {
+        throw BoundedFileReadError.tooLarge(actualBytes: data.count)
+    }
+    return data
+}
+
+private func readAssetData(relativePath: String, in directory: DirectoryHandle,
+                           maximumBytes: Int) throws -> Data {
+    let descriptor = try directory.openAssetFile(relativePath: relativePath)
+    do {
+        return try readBoundedFile(descriptor: descriptor, maximumBytes: maximumBytes)
+    } catch let error as BoundedFileReadError {
+        if case let .tooLarge(actualBytes) = error {
+            throw SceneMeshAssetCatalogDataReadError.tooLarge(actualBytes: actualBytes)
+        }
+        throw error
+    }
+}
+
+private func sceneSummaries(_ document: SceneDocument) -> ([SceneViewSummary], [SceneInstanceSummary]) {
+    let views = document.views.enumerated().map {
+        SceneViewSummary(index: $0.offset, identifier: $0.element.identifier.rawValue)
+    }
+    let instances = document.instances.enumerated().map { index, instance in
+        SceneInstanceSummary(
+            index: index,
+            identifier: instance.identifier.rawValue,
+            entityIdentifier: instance.entityIdentifier.rawValue,
+            meshIdentifier: instance.meshIdentifier.rawValue,
+            viewIdentifiers: document.views.filter(instance.isVisible(in:)).map { $0.identifier.rawValue }
+        )
+    }
+    return (views, instances)
+}
+
+private func decodeSceneDiagnostic(_ issue: SceneDocumentDecodeIssue, scene: URL) -> SceneDiagnostic {
+    SceneDiagnostic(code: issue.code, message: issue.message, scene: scene.path,
+                    sourceField: issue.sourceField,
+                    viewIdentifiers: issue.viewIdentifiers,
+                    viewIndex: issue.viewIndex,
+                    viewIdentifier: issue.viewIdentifier,
+                    instanceIndex: issue.instanceIndex,
+                    instanceIdentifier: issue.instanceIdentifier,
+                    assetIdentifier: issue.meshIdentifier)
+}
+
+private func fileReadDiagnostic(_ error: BoundedFileReadError, label: String, scene: URL,
+                        sourceField: String, maximumBytes: Int) -> SceneDiagnostic {
+    switch error {
+    case .tooLarge:
+        return SceneDiagnostic(code: "\(label).too_large",
+                               message: "The \(label) file exceeds its \(maximumBytes)-byte input limit.",
+                               scene: scene.path, sourceField: sourceField)
+    case .invalidFile:
+        return SceneDiagnostic(code: "\(label).invalid_file",
+                               message: "The \(label) input must be a regular local file.",
+                               scene: scene.path, sourceField: sourceField)
+    case .readFailed:
+        return SceneDiagnostic(code: "\(label).read_failed",
+                               message: "The \(label) file could not be read.",
+                               scene: scene.path, sourceField: sourceField)
+    }
+}
+
+private func decoderSourceField(_ error: Error) -> String {
+    let path: [any CodingKey]
+    switch error {
+    case let DecodingError.keyNotFound(key, context):
+        path = context.codingPath + [key]
+    case let DecodingError.typeMismatch(_, context),
+         let DecodingError.valueNotFound(_, context),
+         let DecodingError.dataCorrupted(context):
+        path = context.codingPath
+    default:
+        return "$manifest"
+    }
+
+    var result = ""
+    for key in path {
+        if let index = key.intValue {
+            result += "[\(index)]"
+        } else {
+            result += result.isEmpty ? key.stringValue : ".\(key.stringValue)"
+        }
+    }
+    return result.isEmpty ? "$manifest" : result
+}
+
+private func isSafeManifestPath(_ path: String) -> Bool {
+    guard !path.isEmpty, !path.utf8.contains(0), !path.hasPrefix("/"), !path.contains("\\") else {
+        return false
+    }
+    let components = path.split(separator: "/", omittingEmptySubsequences: false)
+    return components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+}
+
+private func manifestDiagnostic(_ error: Error, scene: URL) -> SceneDiagnostic {
+    if let readError = error as? BoundedFileReadError {
+        return fileReadDiagnostic(readError, label: "manifest", scene: scene,
+                                  sourceField: "$manifest", maximumBytes: 64 * 1_024)
+    }
+    return SceneDiagnostic(code: "manifest.malformed",
+                           message: "The asset manifest must be valid version 1 JSON with a bounded assets array.",
+                           scene: scene.path, sourceField: decoderSourceField(error))
+}
+
+private func manifestMappings(_ manifest: AssetManifest, directory: DirectoryHandle,
+                              scene: URL) -> (mappings: [UInt64: ResolvedAssetMapping], diagnostic: SceneDiagnostic?) {
+    guard manifest.schemaVersion == 1 else {
+        return ([:], SceneDiagnostic(code: "manifest.unsupported_version",
+                                     message: "Asset manifest schema version \(manifest.schemaVersion) is not supported; expected version 1.",
+                                     scene: scene.path, sourceField: "schemaVersion"))
+    }
+    var mappings: [UInt64: ResolvedAssetMapping] = [:]
+    mappings.reserveCapacity(manifest.assets.count)
+    for (index, entry) in manifest.assets.enumerated() {
+        let field = "assets[\(index)].meshIdentifier"
+        guard entry.meshIdentifier > 0 else {
+            return ([:], SceneDiagnostic(code: "manifest.invalid_mesh_identifier",
+                                         message: "Asset mesh identifiers must be greater than zero.",
+                                         scene: scene.path, sourceField: field,
+                                         assetIdentifier: entry.meshIdentifier))
+        }
+        guard isSafeManifestPath(entry.path) else {
+            return ([:], SceneDiagnostic(code: "manifest.invalid_asset_path",
+                                         message: "Asset paths must be non-empty relative paths without dot segments or backslashes.",
+                                         scene: scene.path, sourceField: "assets[\(index)].path",
+                                         assetIdentifier: entry.meshIdentifier, assetPath: entry.path))
+        }
+        guard mappings[entry.meshIdentifier] == nil else {
+            return ([:], SceneDiagnostic(code: "manifest.duplicate_mesh_identifier",
+                                         message: "The asset manifest maps mesh identifier \(entry.meshIdentifier) more than once.",
+                                         scene: scene.path, sourceField: field,
+                                         assetIdentifier: entry.meshIdentifier, assetPath: entry.path))
+        }
+        do {
+            let descriptor = try directory.openAssetFile(relativePath: entry.path)
+            _ = Darwin.close(descriptor)
+        } catch AssetPathOpenError.escapesRoot {
+            return ([:], SceneDiagnostic(code: "manifest.asset_path_escapes_root",
+                                         message: "Asset paths may not traverse symlinks or escape the asset manifest directory.",
+                                         scene: scene.path, sourceField: "assets[\(index)].path",
+                                         assetIdentifier: entry.meshIdentifier, assetPath: entry.path))
+        } catch AssetPathOpenError.missing {
+            // Missing referenced files receive a scene instance diagnostic during catalog loading.
+        } catch {
+            // File type, permissions, and read errors are reported by the bounded catalog loader.
+        }
+        let url = directory.url.appendingPathComponent(entry.path, isDirectory: false).standardizedFileURL
+        mappings[entry.meshIdentifier] = ResolvedAssetMapping(index: index, entry: entry, url: url)
+    }
+    return (mappings, nil)
+}
+
+private func missingAssetDiagnostics(document: SceneDocument, mappings: [UInt64: ResolvedAssetMapping],
+                             scene: URL) -> [SceneDiagnostic] {
+    document.instances.enumerated().compactMap { index, instance in
+        let meshIdentifier = instance.meshIdentifier.rawValue
+        guard mappings[meshIdentifier] == nil else { return nil }
+        let visibleViews = document.views.filter(instance.isVisible(in:)).map { $0.identifier.rawValue }
+        let viewText = visibleViews.isEmpty ? "no view" : "view identifiers \(visibleViews)"
+        return SceneDiagnostic(
+            code: "asset.missing_reference",
+            message: "Scene instance \(instance.identifier.rawValue) references mesh asset \(meshIdentifier), which has no entry in the selected asset manifest (visible in \(viewText)).",
+            scene: scene.path,
+            sourceField: "instances[\(index)].meshIdentifier",
+            viewIdentifiers: visibleViews,
+            instanceIndex: index,
+            instanceIdentifier: instance.identifier.rawValue,
+            assetIdentifier: meshIdentifier
+        )
+    }
+}
+
+private func catalogDiagnostic(_ error: SceneMeshAssetCatalogError, document: SceneDocument,
+                       mappings: [UInt64: ResolvedAssetMapping], scene: URL) -> SceneDiagnostic {
+    switch error {
+    case let .tooManyMeshes(actual, limit):
+        return SceneDiagnostic(code: "asset.too_many_meshes",
+                               message: "The scene references \(actual) unique meshes; the catalog limit is \(limit).",
+                               scene: scene.path, sourceField: "instances[].meshIdentifier")
+    case let .missingAsset(identifier):
+        if let (index, instance) = document.instances.enumerated().first(where: {
+            $0.element.meshIdentifier.rawValue == identifier
+        }) {
+            let views = document.views.filter(instance.isVisible(in:)).map { $0.identifier.rawValue }
+            return SceneDiagnostic(code: "asset.missing_reference",
+                                   message: "Scene instance \(instance.identifier.rawValue) references mesh asset \(identifier), which has no entry in the selected asset manifest.",
+                                   scene: scene.path, sourceField: "instances[\(index)].meshIdentifier",
+                                   viewIdentifiers: views, instanceIndex: index,
+                                   instanceIdentifier: instance.identifier.rawValue,
+                                   assetIdentifier: identifier)
+        }
+        return SceneDiagnostic(code: "asset.missing_reference",
+                               message: "Mesh asset \(identifier) is not available in the selected asset manifest.",
+                               scene: scene.path, sourceField: "instances[].meshIdentifier",
+                               assetIdentifier: identifier)
+    case let .sourceBudgetExceeded(required, limit):
+        return SceneDiagnostic(code: "asset.source_budget_exceeded",
+                               message: "Referenced mesh assets require \(required) source bytes; the catalog limit is \(limit).",
+                               scene: scene.path, sourceField: "assets")
+    case let .logicalByteBudgetExceeded(required, limit):
+        return SceneDiagnostic(code: "asset.logical_budget_exceeded",
+                               message: "Referenced mesh assets require \(required) logical bytes; the catalog limit is \(limit).",
+                               scene: scene.path, sourceField: "assets")
+    case let .sourceReadFailed(identifier):
+        let mapping = mappings[identifier]
+        return assetDiagnostic(code: "asset.read_failed",
+                               message: "Mesh asset \(identifier) could not be read as a regular bounded file.",
+                               identifier: identifier, mapping: mapping, document: document, scene: scene)
+    case let .invalidPack(identifier, packError):
+        let code: String
+        let message: String
+        switch packError {
+        case .tooLarge:
+            code = "asset.pack_too_large"
+            message = "Mesh asset \(identifier) exceeds its supported pack size or format budget."
+        case .malformed:
+            code = "asset.pack_malformed"
+            message = "Mesh asset \(identifier) is not a valid supported mesh pack."
+        case let .unsupportedVersion(version):
+            code = "asset.pack_unsupported_version"
+            message = "Mesh asset \(identifier) uses unsupported pack version \(version)."
+        case .invalidMesh:
+            code = "asset.pack_invalid_mesh"
+            message = "Mesh asset \(identifier) contains invalid mesh data."
+        }
+        return assetDiagnostic(code: code, message: message, identifier: identifier,
+                               mapping: mappings[identifier], document: document, scene: scene)
+    }
+}
+
+private func assetDiagnostic(code: String, message: String, identifier: UInt64,
+                     mapping: ResolvedAssetMapping?, document: SceneDocument,
+                     scene: URL) -> SceneDiagnostic {
+    if let (index, instance) = document.instances.enumerated().first(where: {
+        $0.element.meshIdentifier.rawValue == identifier
+    }) {
+        let views = document.views.filter(instance.isVisible(in:)).map { $0.identifier.rawValue }
+        return SceneDiagnostic(code: code, message: message, scene: scene.path,
+                               sourceField: mapping.map { "assets[\($0.index)].path" } ?? "instances[\(index)].meshIdentifier",
+                               viewIdentifiers: views, instanceIndex: index,
+                               instanceIdentifier: instance.identifier.rawValue,
+                               assetIdentifier: identifier, assetPath: mapping?.url.path)
+    }
+    return SceneDiagnostic(code: code, message: message, scene: scene.path,
+                           sourceField: mapping.map { "assets[\($0.index)].path" } ?? "assets",
+                           assetIdentifier: identifier, assetPath: mapping?.url.path)
+}
+
+private func report(for invocation: Invocation) -> SceneCommandReport {
+    let scene = invocation.sceneURL
+    let sceneData: Data
+    do {
+        sceneData = try readBoundedFile(at: scene, maximumBytes: SceneDocument.maximumEncodedBytes)
+    } catch let error as BoundedFileReadError {
+        let diagnostic = fileReadDiagnostic(error, label: "scene", scene: scene,
+                                            sourceField: "$scene",
+                                            maximumBytes: SceneDocument.maximumEncodedBytes)
+        return SceneCommandReport(command: invocation.command, status: "invalid",
+                                  scene: scene, diagnostics: [diagnostic])
+    } catch {
+        let diagnostic = SceneDiagnostic(code: "scene.read_failed",
+                                         message: "The scene file could not be read.",
+                                         scene: scene.path, sourceField: "$scene")
+        return SceneCommandReport(command: invocation.command, status: "invalid",
+                                  scene: scene, diagnostics: [diagnostic])
+    }
+
+    let document: SceneDocument
+    switch SceneDocument.decodeWithDiagnostics(sceneData) {
+    case let .success(decoded):
+        document = decoded
+    case let .failure(issue):
+        return SceneCommandReport(command: invocation.command, status: "invalid",
+                                  scene: scene, diagnostics: [decodeSceneDiagnostic(issue, scene: scene)])
+    }
+
+    let (views, instances) = sceneSummaries(document)
+    guard invocation.command == .validate, let manifestURL = invocation.manifestURL else {
+        return SceneCommandReport(command: .inspect, status: "inspected", scene: scene,
+                                  views: views, instances: instances)
+    }
+
+    let manifestDirectory: DirectoryHandle
+    do {
+        manifestDirectory = try DirectoryHandle(url: manifestURL.deletingLastPathComponent())
+    } catch let error as BoundedFileReadError {
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [manifestDiagnostic(error, scene: scene)])
+    } catch {
+        let diagnostic = SceneDiagnostic(code: "manifest.read_failed",
+                                         message: "The asset manifest directory could not be opened.",
+                                         scene: scene.path, sourceField: "$manifest")
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [diagnostic])
+    }
+
+    let manifestData: Data
+    do {
+        manifestData = try readBoundedFile(named: manifestURL.lastPathComponent,
+                                           in: manifestDirectory, maximumBytes: 64 * 1_024)
+    } catch let error as BoundedFileReadError {
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [manifestDiagnostic(error, scene: scene)])
+    } catch {
+        let diagnostic = SceneDiagnostic(code: "manifest.read_failed",
+                                         message: "The asset manifest could not be read.",
+                                         scene: scene.path, sourceField: "$manifest")
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [diagnostic])
+    }
+
+    let manifest: AssetManifest
+    do {
+        manifest = try JSONDecoder().decode(AssetManifest.self, from: manifestData)
+    } catch {
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [manifestDiagnostic(error, scene: scene)])
+    }
+    let resolved = manifestMappings(manifest, directory: manifestDirectory, scene: scene)
+    if let diagnostic = resolved.diagnostic {
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances, diagnostics: [diagnostic])
+    }
+    let mappings = resolved.mappings
+    let missing = missingAssetDiagnostics(document: document, mappings: mappings, scene: scene)
+    guard missing.isEmpty else {
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances, diagnostics: missing)
+    }
+
+    do {
+        let catalog = try SceneMeshAssetCatalog.load(for: document, resolveData: { identifier, maximumBytes in
+            guard let mapping = mappings[identifier.rawValue] else { return nil }
+            return try readAssetData(relativePath: mapping.entry.path,
+                                     in: manifestDirectory,
+                                     maximumBytes: maximumBytes)
+        })
+        let assets = catalog.assets.map { asset in
+            SceneAssetSummary(identifier: asset.identifier.rawValue,
+                              path: mappings[asset.identifier.rawValue]?.url.path ?? "")
+        }
+        return SceneCommandReport(command: .validate, status: "valid", scene: scene,
+                                  views: views, instances: instances, assets: assets,
+                                  sourceByteCount: catalog.sourceByteCount,
+                                  logicalByteCount: catalog.logicalByteCount)
+    } catch let error as SceneMeshAssetCatalogError {
+        let diagnostic = catalogDiagnostic(error, document: document,
+                                           mappings: mappings, scene: scene)
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [diagnostic])
+    } catch {
+        let diagnostic = SceneDiagnostic(code: "asset.validation_failed",
+                                         message: "The referenced mesh assets could not be validated.",
+                                         scene: scene.path, sourceField: "assets")
+        return SceneCommandReport(command: .validate, status: "invalid", scene: scene,
+                                  views: views, instances: instances,
+                                  diagnostics: [diagnostic])
+    }
+}
+
+private func humanOutput(_ report: SceneCommandReport) -> String {
+    if !report.diagnostics.isEmpty {
+        return report.diagnostics.map { diagnostic in
+            var context = ["scene: \(diagnostic.scene)"]
+            if let viewIdentifiers = diagnostic.viewIdentifiers {
+                context.append("views: \(viewIdentifiers)")
+            }
+            if let viewIndex = diagnostic.viewIndex {
+                let identifier = diagnostic.viewIdentifier.map(String.init) ?? "unknown"
+                context.append("view: index \(viewIndex), identifier \(identifier)")
+            }
+            if let instanceIndex = diagnostic.instanceIndex {
+                let identifier = diagnostic.instanceIdentifier.map(String.init) ?? "unknown"
+                context.append("instance: index \(instanceIndex), identifier \(identifier)")
+            }
+            if let assetIdentifier = diagnostic.assetIdentifier {
+                context.append("asset: \(assetIdentifier)")
+            }
+            if let assetPath = diagnostic.assetPath {
+                context.append("asset path: \(assetPath)")
+            }
+            return "ERROR [\(diagnostic.code)] \(diagnostic.message)\n  " +
+                context.joined(separator: "; ") +
+                "\n  sourceField: \(diagnostic.sourceField)"
+        }.joined(separator: "\n")
+    }
+    if report.status == "valid" {
+        let assetCount = report.assets?.count ?? 0
+        return "Scene \(report.scene) is valid: \(report.viewCount ?? 0) views, " +
+            "\(report.instanceCount ?? 0) instances, \(assetCount) mesh assets " +
+            "(\(report.sourceByteCount ?? 0) source bytes, \(report.logicalByteCount ?? 0) logical bytes)."
+    }
+    var lines = ["Scene \(report.scene): \(report.viewCount ?? 0) views, \(report.instanceCount ?? 0) instances."]
+    for view in report.views ?? [] {
+        lines.append("  views[\(view.index)] identifier=\(view.identifier)")
+    }
+    for instance in report.instances ?? [] {
+        lines.append("  instances[\(instance.index)] identifier=\(instance.identifier) " +
+                     "entity=\(instance.entityIdentifier) mesh=\(instance.meshIdentifier) " +
+                     "visibleViews=\(instance.viewIdentifiers)")
+    }
+    return lines.joined(separator: "\n")
+}
+
+private func emit(_ report: SceneCommandReport, format: OutputFormat) -> Never {
+    switch format {
+    case .human:
+        print(humanOutput(report))
+    case .json:
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(report)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([0x0A]))
+        } catch {
+            FileHandle.standardError.write(Data("Could not encode the command report.\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+    exit(report.status == "invalid" ? EXIT_FAILURE : EXIT_SUCCESS)
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments == ["--help"] || arguments == ["help"] {
+    print(usage)
+    exit(EXIT_SUCCESS)
+}
+do {
+    let invocation = try parseInvocation(arguments)
+    emit(report(for: invocation), format: invocation.outputFormat)
+} catch {
+    FileHandle.standardError.write(Data("\(error)\n".utf8))
+    exit(2)
+}

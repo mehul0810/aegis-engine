@@ -10,6 +10,7 @@
     "AegisPlatform": "AppKit host, native input collection, presentation, and lifecycle integration.",
     "AegisDemo": "Interactive native engineering sample; procedural fixtures are not production game content.",
     "AegisBenchmark": "Offscreen Metal experiments, asset compiler commands, and engineering measurements.",
+    "AegisSceneCLI": "Headless scene inspection and game-owned mesh-manifest validation command.",
     "AegisCoreTests": "Unit and security tests for Core and Assets.",
     "AegisRenderTests": "Rendering, Metal, and Platform tests."
   },
@@ -60,6 +61,15 @@
       "command": "python3 Scripts/compile-asset-manifest.py MANIFEST.json NEW_OUTPUT_DIR --compiler .build/release/aegis-benchmark",
       "docs": "Documentation/development/asset-manifest-v1.md",
       "scope": "Offline manifest workflow for a bounded static glTF subset; it is not a general importer, asset editor, or production asset pipeline."
+    },
+    {
+      "topic": "Scene authoring preflight",
+      "status": "Implemented",
+      "entry": "Tools/SceneDocumentCLI/main.swift",
+      "command": "swift run aegis-scene validate SCENE.json --assets ASSETS.json",
+      "tests": "Scripts/test-scene-authoring-cli.py",
+      "docs": "Documentation/development/scene-document.md",
+      "scope": "CPU-only inspection and game-owned mesh-manifest validation using the bounded scene decoder and asset catalog budgets; this is not a production editor or runtime reload path."
     },
     {
       "topic": "Metal shader compilation",
