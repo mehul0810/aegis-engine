@@ -17,21 +17,28 @@ public typealias NativeSceneSnapshotProvider = @MainActor (
 public enum NativeSceneSnapshotApp {
     /// Compatibility entry point for existing callers that do not consume startup failures.
     /// New consumers should use `runReportingStartupFailure` to choose their own recovery path.
+    /// The validated configuration applies to this session and defaults to `.nativeLab`.
     public static func run(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
-                           title: String, snapshotProvider: @escaping NativeSceneSnapshotProvider) {
+                           title: String, configuration: EngineConfiguration = .nativeLab,
+                           snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         _ = runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier,
-                                       title: title, snapshotProvider: snapshotProvider)
+                                       title: title, configuration: configuration,
+                                       snapshotProvider: snapshotProvider)
     }
 
+    /// Starts the host with the supplied session policy before renderer and window setup.
+    /// Invalid configuration values must be rejected when constructing `EngineConfiguration`.
     @discardableResult
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
-        title: String, device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        title: String, configuration: EngineConfiguration = .nativeLab,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
-                                           title: title, device: device, snapshotProvider: snapshotProvider)
+                                           title: title, configuration: configuration,
+                                           device: device, snapshotProvider: snapshotProvider)
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }
@@ -42,6 +49,24 @@ public enum NativeSceneSnapshotApp {
         withExtendedLifetime(delegate) { app.run() }
         delegate.shutdown()
         return nil
+    }
+}
+
+/// Builds the generic native host's session runtime before AppKit creates its window. Kept
+/// independent of renderer construction so session policy can be verified without a window.
+func makeNativeSnapshotRuntime(configuration: EngineConfiguration,
+                               rendererSubsystem: EngineSubsystem) throws -> EngineRuntime {
+    guard let jobConfiguration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                                                               maximumQueuedJobs: 8) else {
+        throw NativeHostStartupFailure(stage: .configuration,
+                                       underlyingError: SnapshotHostError.invalidJobConfiguration)
+    }
+    do {
+        return try EngineRuntime(configuration: configuration,
+                                 subsystems: [rendererSubsystem],
+                                 jobSystemConfiguration: jobConfiguration)
+    } catch {
+        throw NativeHostStartupFailure(stage: .configuration, underlyingError: error)
     }
 }
 
@@ -106,6 +131,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let meshes: [SceneRenderMesh]
     private let viewIdentifier: SceneRenderIdentifier
     private let title: String
+    private let configuration: EngineConfiguration
     private let device: (any MTLDevice)?
     private let snapshotProvider: NativeSceneSnapshotProvider
     private var lifecycle: NativeHostLifecycle?
@@ -120,11 +146,13 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private var shouldTerminateAfterWindowClose = false
 
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
+         configuration: EngineConfiguration = .nativeLab,
          device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         self.meshes = meshes
         self.viewIdentifier = viewIdentifier
         self.title = title
+        self.configuration = configuration
         self.device = device
         self.snapshotProvider = snapshotProvider
     }
@@ -133,24 +161,14 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         guard !didAttemptStartup else { return }
         didAttemptStartup = true
         do {
-            guard let jobConfiguration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
-                                                                       maximumQueuedJobs: 8) else {
-                throw NativeHostStartupFailure(stage: .configuration,
-                                               underlyingError: SnapshotHostError.invalidJobConfiguration)
-            }
             let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device)
-            let runtime: EngineRuntime
-            do {
-                runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [
-                    EngineSubsystem(identifier: "snapshot-renderer", start: {
-                        try rendererOwner.start()
-                    }, stop: {
-                        rendererOwner.stop()
-                    })
-                ], jobSystemConfiguration: jobConfiguration)
-            } catch {
-                throw NativeHostStartupFailure(stage: .configuration, underlyingError: error)
-            }
+            let rendererSubsystem = EngineSubsystem(identifier: "snapshot-renderer", start: {
+                try rendererOwner.start()
+            }, stop: {
+                rendererOwner.stop()
+            })
+            let runtime = try makeNativeSnapshotRuntime(configuration: configuration,
+                                                        rendererSubsystem: rendererSubsystem)
             let lifecycle = NativeHostLifecycle(runtime: runtime)
             self.lifecycle = lifecycle
             do {

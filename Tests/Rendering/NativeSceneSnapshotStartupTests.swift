@@ -22,9 +22,17 @@ final class NativeSceneSnapshotStartupTests: XCTestCase {
             app.setActivationPolicy(previousActivationPolicy)
         }
 
+        let fixedStepClock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: 0.125,
+            maximumElapsedPerAdvance: 0.75,
+            maximumStepsPerAdvance: 2
+        ))
+        let configuration = try XCTUnwrap(EngineConfiguration(fixedStepClock: fixedStepClock,
+                                                               maximumOwnedResources: 1))
         let viewIdentifier = SceneRenderIdentifier(rawValue: 1)!
         let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
-            meshes: [], viewIdentifier: viewIdentifier, title: "Startup failure fixture", device: nil,
+            meshes: [], viewIdentifier: viewIdentifier, title: "Startup failure fixture",
+            configuration: configuration, device: nil,
             snapshotProvider: { _, _, _ in nil }
         )
 
