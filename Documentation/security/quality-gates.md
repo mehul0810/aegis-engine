@@ -19,6 +19,10 @@ This file records the current bounded data formats and the repository checks tha
 
 The parsers and budget constructors are covered by `swift test`. The added prefix corpus checks every proper truncation of a small synthetic StreetPack. Exact memory behavior outside declared budgets is not inferred from logical byte counters.
 
+The bounded parser runner at [run-parser-corpus.py](../../Scripts/run-parser-corpus.py) executes repository-owned synthetic suites for SceneDocument JSON schema v1, lab-only StreetPack JSON v1-v2, StaticMeshPack JSON v1-v5, StaticMeshBinaryPack v1-v2, and SkinnedMeshPack JSON v1. It applies one 300-second wall-clock budget and reports the selected parser editions, format and test pass/fail totals, and explicit skipped entries. It uses the existing defensive fixtures; caller-facing prefix regressions reject every proper truncation of a valid SceneDocument and static-mesh JSON sample. No external corpus or target is needed.
+
+The glTF/GLB 2.0 static importer remains covered by the full Swift and asset-compiler checks; its rendering-linked suite is listed as skipped by this parser-only report. Unversioned Radiance RGBE and raw RGBA8 inputs also retain their focused tests in swift test and are listed as out of scope for this versioned-pack corpus. Exact memory behavior outside declared budgets is not inferred from logical byte counters.
+
 ## Contributor security policy
 
 Use public-safe synthetic fixtures or original content in security regressions. Do not commit credentials, private game content, or third-party assets without verified rights. Pin SwiftPM dependencies to reviewed exact revisions and record license evidence for each lockfile entry. Pin GitHub Actions by full commit SHA, keep workflow permissions read-only, and disable persisted checkout credentials. Report suspected vulnerabilities through the private route in [SECURITY.md](../../SECURITY.md); do not publish exploit details or test systems without authorization.
@@ -48,6 +52,7 @@ The current workflow uses only `actions/checkout` at `11d5960a326750d5838078e36c
 
 | Gate | Status | Evidence |
 | --- | --- | --- |
+| Bounded versioned parser corpus | Required in CI | Scripts/run-parser-corpus.py; reports the versioned scene and asset suites, aggregate pass/fail totals, and skipped formats within a fixed 300-second budget. |
 | Swift tests, malformed-input and budget regressions | Required in CI | `swift test`; includes bounded JSON/binary fixtures and physics input checks. |
 | AddressSanitizer for Core, asset, and physics test targets | Required in CI on `macos-15` | Separate `swift test --sanitize=address --jobs 2 --filter 'AegisCoreTests|AegisPhysicsTests'` job; this covers `Tests/Security` and the C++ physics bridge. The hosted paravirtual Metal renderer tests stay in normal CI and are not counted as sanitizer coverage. If the runner/toolchain cannot provide AddressSanitizer, the selected sanitizer job fails with the toolchain diagnostic; it is not skipped. |
 | Release build, Metal source compilation, offscreen reference checks, and clean-room consumer | Required in CI | Listed in `.github/workflows/verify.yml`. Offscreen results are not physical-device or interactive-window proof. |
