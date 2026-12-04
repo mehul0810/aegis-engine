@@ -9,15 +9,18 @@ let package = Package(
                  revision: "20936ba96da5ccc5ba1ea88fd12b5bd8b42d1194")
     ],
     targets: [
+        .target(name: "PinnedSceneGame"),
         .executableTarget(
             name: "PinnedScene",
             dependencies: [
+                "PinnedSceneGame",
                 .product(name: "AegisAssets", package: "aegis-engine"),
                 .product(name: "AegisCore", package: "aegis-engine"),
                 .product(name: "AegisMetal", package: "aegis-engine"),
                 .product(name: "AegisPlatform", package: "aegis-engine")
             ],
             resources: [.copy("Fixtures")]
-        )
+        ),
+        .testTarget(name: "PinnedSceneGameTests", dependencies: ["PinnedSceneGame"])
     ]
 )

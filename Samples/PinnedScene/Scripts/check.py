@@ -64,11 +64,33 @@ def main():
             or not route["completed"]["completed"] or not route["completedChangesSnapshot"]
             or route["completed"]["offset"] != route["reached"]["offset"]):
         raise SystemExit(f"Movement or completion failed: {route}")
+    expected_controls = ["A / ←  Move left", "D / →  Move right", "E  Interact", "R  Reset"]
+    overlays = [route["initialOverlay"], route["nearbyOverlay"], route["completedOverlay"], route["resetOverlay"]]
+    expected_status = ["In progress", "Ready to interact", "✓ Complete", "In progress"]
+    for overlay, status in zip(overlays, expected_status):
+        if overlay["status"] != status or overlay["controls"] != expected_controls:
+            raise SystemExit(f"Objective overlay state or current controls are incorrect: {overlay}")
+        if status not in overlay["accessibilityLabel"]:
+            raise SystemExit(f"Objective status is missing from its accessible label: {overlay}")
+    if ("Marker nearby" not in overlays[1]["detail"]
+            or "Objective complete" not in overlays[2]["detail"]
+            or "Press R" not in overlays[2]["detail"]):
+        raise SystemExit(f"Objective overlay does not explain interaction, completion and reset: {overlays}")
+    layout = json.loads(subprocess.run([str(executable), "--overlay-layout-check"], check=True,
+                                      capture_output=True, text=True, timeout=5).stdout)
+    if (layout["accessibilityElement"] is not True or layout["accessibilityGroup"] is not True
+            or layout["accessibilityChildren"] != 7
+            or not layout["accessibilityLabel"] or layout["minimumTextContrastRatio"] < 4.5
+            or len(layout["frames"]) != 3):
+        raise SystemExit(f"Objective overlay semantics, contrast or resize constraints failed: {layout}")
+    for frame in layout["frames"]:
+        if frame["leftMargin"] < 17.9 or frame["topMargin"] < 17.9 or frame["rightMargin"] < 17.9:
+            raise SystemExit(f"Objective overlay escaped its host margins during resize: {layout}")
     check_checkpoint(executable, route)
     bad = subprocess.run([str(executable), "--unknown"], capture_output=True, text=True, timeout=5)
     if bad.returncode == 0 or "Usage: PinnedScene" not in bad.stderr:
         raise SystemExit("Unknown argument did not fail with usage")
-    print("Pinned scene inspection, playable objective, reset, cross-process checkpoint and argument checks passed.")
+    print("Pinned scene inspection, objective state and accessible overlay, resize constraints, checkpoint and argument checks passed.")
 
 
 if __name__ == "__main__":
