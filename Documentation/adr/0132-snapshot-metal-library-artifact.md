@@ -13,7 +13,7 @@ The proposed package uses two fixed resources.
 | File | Contract |
 | --- | --- |
 | `SceneSnapshot.metallib` | One library built from the pinned source. The output limit is 8 MiB. The builder reports its SHA-256 for independent pinning. |
-| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records shader ABI 1, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. |
+| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records shader ABI 2, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. |
 
 The build pins the entire shader source conservatively. Review every source-digest change. Bump the shader ABI for incompatible changes to entry points, buffer indices, layout/stride, resource types or stage interfaces. Review host-only changes under the same rule, including the camera and instance records in `SceneSnapshotSubmissionPlan.swift` and encoded bindings in `SceneSnapshotRenderer.swift`. A symbol/stage check cannot establish buffer-layout compatibility.
 
@@ -27,8 +27,8 @@ Run these checks from the checkout root on a Mac with the Metal toolchain instal
 work=$(mktemp -d)
 python3 Scripts/test-snapshot-metallib.py
 python3 Scripts/snapshot-metallib.py build "$work/library"
-# The pin below identifies the observed Xcode build in the table.
-pin=63d74ac37f4b663a6a008d1c0fc5b32398f367ae6795ee9cb012fc22dd75c56b
+# ABI 2 pin from the 2026-12-04 Apple M1 Max reproduction below.
+pin=f41a3995a8fd8241d98111f059bafb5c19725fc56be6c9e1ef0635612927e8f3
 python3 Scripts/snapshot-metallib.py verify "$work/library" --expected-sha256 "$pin"
 xcrun --sdk macosx swiftc -j 2 -target arm64-apple-macos14.0 \
   -module-cache-path "$work/swift-cache" Scripts/probe-snapshot-metallib.swift -o "$work/probe"
@@ -42,9 +42,17 @@ The offline verifier requires Python only and uses fixed filenames. The optional
 | --- | --- |
 | Build host | arm64 macOS 27.0.1 (26A434), Xcode 27.0 (27A266a), macOS SDK 27.0 (26A425), Apple metal 32023.921 |
 | Tool availability | `xcrun --sdk macosx metal` compiled and linked directly. Lookup for a separate `metallib` executable failed. |
-| Rebuild tolerance | Zero byte differences for both files across two relocated builds with fresh caches. Library size 837,976 bytes. The pin above identifies this toolchain result. |
+| Rebuild tolerance | Zero byte differences for both files across two relocated builds with fresh caches. Library size 837,976 bytes. The earlier ABI 1 library pin was `63d74ac37f4b663a6a008d1c0fc5b32398f367ae6795ee9cb012fc22dd75c56b`. |
 | Device access | The sandbox reported no Metal device. With host device access, Apple M1 Max opened the library and resolved all nine required functions with matching stages. |
 | Negative controls | The CLI suite rejects missing, oversized and malformed resources, incompatible manifest fields, a changed library with a rewritten digest, and unreviewed shader source. Missing tools leave no partial output. |
+
+The 2026-12-03 table records the earlier ABI 1 build. The sampler-bearing scene-snapshot entry points selected after issue #58 require ABI 2; the historical ABI 1 digest is not a valid pin for the current builder.
+
+| 2026-12-04 ABI 2 reproduction | Result |
+| --- | --- |
+| Build host | arm64 macOS 27.0.1 (26A434), Xcode 27.0 (27A266a), macOS SDK 27.0 (26A425), Apple metal 32023.921 (metalfe-32023.921.6). |
+| Artifact | Schema 1, shader ABI 2, 878,760 bytes, library SHA-256 `f41a3995a8fd8241d98111f059bafb5c19725fc56be6c9e1ef0635612927e8f3`; source SHA-256 `d17857f935441a2e5c1015d58d41ddd83b9571de50e1f355fc61f1c123839d5a`. |
+| Rebuild and device probe | The six CLI checks passed with identical bytes across relocated builds. The optional probe loaded all nine selected functions on Apple M1 Max. |
 
 ## Next acceptance gate
 

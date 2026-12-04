@@ -1,7 +1,33 @@
 @testable import AegisMetal
+import Metal
 import XCTest
 
 final class MaterialMipChainTests: XCTestCase {
+    func testVersionOneSceneSnapshotMipPolicySharesChainAccountingAndSamplerSettings() throws {
+        XCTAssertEqual(SceneSnapshotMaterialTexturePolicyV1.version, 1)
+        XCTAssertFalse(SceneSnapshotMaterialTexturePolicyV1.usesMipChain(width: 1, height: 1))
+        XCTAssertTrue(SceneSnapshotMaterialTexturePolicyV1.usesMipChain(width: 3, height: 1))
+
+        let dimensions = try XCTUnwrap(
+            SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: 3, height: 1)
+        )
+        XCTAssertEqual(dimensions.map { [$0.width, $0.height] }, [[3, 1], [1, 1]])
+        XCTAssertEqual(SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(width: 3, height: 1), 16)
+        XCTAssertEqual(SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(width: 1, height: 1), 4)
+        XCTAssertNil(SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: 0, height: 1))
+        XCTAssertNil(SceneSnapshotMaterialTexturePolicyV1.mipDimensions(width: Int.max, height: 1))
+        XCTAssertEqual(SceneSnapshotMaterialTexturePolicyV1.logicalRGBA8ByteCount(width: 1_024, height: 1_024),
+                       5_592_404)
+
+        let sampler = SceneSnapshotMaterialTexturePolicyV1.samplerDescriptor()
+        XCTAssertTrue(sampler.normalizedCoordinates)
+        XCTAssertEqual(sampler.sAddressMode, .clampToEdge)
+        XCTAssertEqual(sampler.tAddressMode, .clampToEdge)
+        XCTAssertEqual(sampler.minFilter, .linear)
+        XCTAssertEqual(sampler.magFilter, .linear)
+        XCTAssertEqual(sampler.mipFilter, .linear)
+    }
+
     func testColorAveragesInLinearLightAndAlphaStaysLinear() throws {
         let pixels: [UInt8] = [0, 0, 0, 0, 255, 255, 255, 255,
                                0, 0, 0, 0, 255, 255, 255, 255]
