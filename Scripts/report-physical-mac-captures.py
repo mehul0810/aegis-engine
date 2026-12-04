@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import io
 import json
@@ -18,6 +18,7 @@ from typing import Any
 import zlib
 
 SCHEMA_VERSION = 1
+QUALIFICATION_SCHEMA_VERSION = 1
 RUN_NAMES = ("run-01", "run-02", "run-03")
 WARMUP_SECONDS = 60
 MEASURED_SECONDS = 180
@@ -26,9 +27,11 @@ MAX_CSV_BYTES = 16 * 1_048_576
 MAX_CSV_ROWS = 100_000
 MAX_JSON_NESTING_DEPTH = 64
 MAX_DECODED_PNG_BYTES = 64 * 1_048_576
+MAX_REPORT_BYTES = 1_048_576
 SHA256 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 COMMIT = re.compile(r"^[0-9a-f]{40}$", re.ASCII)
 THERMAL_STATES = {"nominal", "fair", "serious", "critical"}
+THERMAL_RANK = {state: index for index, state in enumerate(("nominal", "fair", "serious", "critical"))}
 CSV_HEADERS = {
     "rendered-frames.csv": ["frame_id", "elapsed_seconds", "cpu_ms", "gpu_ms", "internal_width", "internal_height",
                             "output_width", "output_height", "internal_pixel_sha256", "output_pixel_sha256"],
@@ -45,6 +48,10 @@ PROFILES = {
 
 
 class BundleError(ValueError):
+    pass
+
+
+class MissingEvidenceError(BundleError):
     pass
 
 
@@ -139,15 +146,15 @@ def _required_string(value: Any, label: str, maximum: int = 2048) -> str:
     return value
 
 
-def _parse_route_start_utc(value: Any) -> datetime:
-    text = _required_string(value, "capturedAtUTC", 64)
+def _parse_route_start_utc(value: Any, label: str = "capturedAtUTC") -> datetime:
+    text = _required_string(value, label, 64)
     utc_timestamp = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)"
     if re.fullmatch(utc_timestamp, text) is None:
-        raise BundleError("capturedAtUTC must be an ISO-8601 UTC route-start timestamp")
+        raise BundleError(f"{label} must be an ISO-8601 UTC timestamp")
     try:
         return datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
     except ValueError as error:
-        raise BundleError("capturedAtUTC must be an ISO-8601 UTC route-start timestamp") from error
+        raise BundleError(f"{label} must be an ISO-8601 UTC timestamp") from error
 
 
 def _required_int(value: Any, label: str, minimum: int = 0) -> int:
@@ -177,6 +184,10 @@ def _safe_file(root: Path, relative: Any, label: str, maximum_bytes: int) -> Pat
     try:
         resolved = candidate.resolve(strict=True)
         resolved.relative_to(root.resolve(strict=True))
+    except FileNotFoundError as error:
+        if candidate.is_symlink():
+            raise BundleError(f"{label} must not use a dangling symlink") from error
+        raise MissingEvidenceError(f"{label} is missing") from error
     except (OSError, ValueError) as error:
         raise BundleError(f"{label} is missing or escapes the bundle") from error
     current = root
@@ -235,7 +246,7 @@ def _read_csv(root: Path, name: str) -> list[dict[str, str]]:
     except csv.Error as error:
         raise BundleError(f"{name} has malformed CSV: {error}") from error
     if not rows:
-        raise BundleError(f"{name} contains no samples")
+        raise MissingEvidenceError(f"{name} contains no samples")
     return rows
 
 
@@ -498,7 +509,9 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         raise BundleError("captureEvidence.acceptedSubmissions must be greater than zero")
     if evidence_counts["callbacksReceived"] + evidence_counts["callbacksMissing"] != evidence_counts["acceptedSubmissions"]:
         raise BundleError("capture callback counts must reconcile with accepted submissions")
-    for key in ("callbacksMissing", "invalidTimestamps", "invalidPairs", "segmentBreaks", "excludedSubmissions"):
+    if evidence_counts["callbacksMissing"] != 0:
+        raise MissingEvidenceError("captureEvidence.callbacksMissing must be zero for complete presentation evidence")
+    for key in ("invalidTimestamps", "invalidPairs", "segmentBreaks", "excludedSubmissions"):
         if evidence_counts[key] != 0:
             raise BundleError(f"captureEvidence.{key} must be zero for a complete evidence bundle")
 
@@ -633,7 +646,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if len(rendered) != evidence_counts["renderedFrames"]:
         raise BundleError("captureEvidence.renderedFrames does not match rendered-frames.csv")
     if rendered_times[0] > window_start + 1 or rendered_times[-1] < window_end - 1:
-        raise BundleError("rendered frame stream does not cover the measured capture window")
+        raise MissingEvidenceError("rendered frame stream does not cover the measured capture window")
 
     presented_rows = _read_csv(run_root, "presentations.csv")
     presentation_times: list[float] = []
@@ -659,14 +672,14 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if presentation_ids != list(range(1, len(presentation_ids) + 1)):
         raise BundleError("presentation IDs must be contiguous from 1")
     if len(presentation_times) < 2:
-        raise BundleError("at least two actual presentation timestamps are required")
+        raise MissingEvidenceError("at least two actual presentation timestamps are required")
     if len(presented_rows) != evidence_counts["callbacksReceived"]:
         raise BundleError("captureEvidence.callbacksReceived does not match presentations.csv")
     presentation_intervals_ms = [(right - left) * 1000 for left, right in zip(presentation_times, presentation_times[1:])]
     if len(presentation_intervals_ms) != evidence_counts["presentationIntervals"]:
         raise BundleError("captureEvidence.presentationIntervals does not match presentations.csv")
     if presentation_times[0] > window_start + 1 or presentation_times[-1] < window_end - 1:
-        raise BundleError("presentation timestamps do not cover the measured capture duration")
+        raise MissingEvidenceError("presentation timestamps do not cover the measured capture duration")
     if any(not math.isfinite(value) or value <= 0 for value in presentation_intervals_ms):
         raise BundleError("presentation intervals must be finite and positive")
     repeated_frame_presentations = sum(left == right for left, right in zip(presented_frame_ids, presented_frame_ids[1:]))
@@ -710,9 +723,9 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if any(right <= left for left, right in zip(resource_times, resource_times[1:])):
         raise BundleError("resource sample times must increase strictly")
     if any(right - left > 2 for left, right in zip(resource_times, resource_times[1:])):
-        raise BundleError("resource sample gaps must not exceed two seconds")
+        raise MissingEvidenceError("resource sample gaps must not exceed two seconds")
     if resource_times[0] > window_start + 1 or resource_times[-1] < window_end - 1:
-        raise BundleError("resource samples must cover the measured capture from start through finish")
+        raise MissingEvidenceError("resource samples must cover the measured capture from start through finish")
 
     pixel_evidence = _required_object(manifest.get("pixelEvidence"), "pixelEvidence")
     _require_keys(pixel_evidence, {"frameId", "internalPNG", "outputPNG"}, "pixelEvidence")
@@ -782,6 +795,366 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     }
 
 
+def _canonical_json_bytes(value: Any) -> bytes:
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except (TypeError, UnicodeError, ValueError) as error:
+        raise BundleError(f"value cannot be serialized as canonical UTF-8 JSON: {error}") from error
+
+
+def _profile_timing_budget(value: Any, label: str) -> dict[str, float]:
+    budget = _required_object(value, label)
+    _require_keys(budget, {"p95", "p99", "max"}, label)
+    result = {key: _required_number(budget.get(key), f"{label}.{key}") for key in ("p95", "p99", "max")}
+    if not result["p95"] <= result["p99"] <= result["max"]:
+        raise BundleError(f"{label} budgets must satisfy p95 <= p99 <= max")
+    return result
+
+
+def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    expected_keys = {"schemaVersion", "evidenceScope", "profileId", "profileVersion", "acceptedBy",
+                     "acceptedAtUTC", "frozenAtUTC", "baseline", "target", "budgets", "visualReview",
+                     "profileSha256"}
+    _require_keys(profile, expected_keys, "qualification profile")
+    if type(profile.get("schemaVersion")) is not int or profile["schemaVersion"] != QUALIFICATION_SCHEMA_VERSION:
+        raise BundleError(f"qualification profile schemaVersion must be {QUALIFICATION_SCHEMA_VERSION}")
+    if profile.get("evidenceScope") not in {"physical", "synthetic"}:
+        raise BundleError("qualification profile evidenceScope must be physical or synthetic")
+    profile_id = _required_string(profile.get("profileId"), "profileId", 64)
+    if profile_id not in PROFILES:
+        raise BundleError("profileId must identify a supported host profile")
+    profile_version = _required_int(profile.get("profileVersion"), "profileVersion", 1)
+    if profile_version > 2_147_483_647:
+        raise BundleError("profileVersion exceeds the supported integer range")
+    _required_string(profile.get("acceptedBy"), "acceptedBy", 128)
+    accepted_at = _parse_route_start_utc(profile.get("acceptedAtUTC"), "acceptedAtUTC")
+    frozen_at = _parse_route_start_utc(profile.get("frozenAtUTC"), "frozenAtUTC")
+    if accepted_at > frozen_at:
+        raise BundleError("acceptedAtUTC must be at or before frozenAtUTC")
+
+    baseline = _required_object(profile.get("baseline"), "baseline")
+    _require_keys(baseline, {"reportSha256", "description", "observedThroughUTC"}, "profile baseline")
+    _validate_sha(baseline.get("reportSha256"), "baseline.reportSha256")
+    _required_string(baseline.get("description"), "baseline.description", 512)
+    observed_through = _parse_route_start_utc(baseline.get("observedThroughUTC"), "baseline.observedThroughUTC")
+    if observed_through > accepted_at:
+        raise BundleError("baseline.observedThroughUTC must be at or before acceptedAtUTC")
+
+    target = _required_object(profile.get("target"), "profile target")
+    _require_keys(target, {"hostProfile", "source", "route", "workload", "renderTarget", "protocol"},
+                  "profile target")
+    if target.get("hostProfile") != profile_id:
+        raise BundleError("profile target.hostProfile must match profileId")
+    source = _required_object(target.get("source"), "profile target.source")
+    _require_keys(source, {"commit", "buildId", "binarySha256", "toolchain"}, "profile target.source")
+    commit = _required_string(source.get("commit"), "target.source.commit", 40)
+    if not COMMIT.fullmatch(commit):
+        raise BundleError("target.source.commit must be a full lowercase 40-character Git commit")
+    _required_string(source.get("buildId"), "target.source.buildId", 256)
+    _validate_sha(source.get("binarySha256"), "target.source.binarySha256")
+    _required_string(source.get("toolchain"), "target.source.toolchain", 256)
+    route = _required_object(target.get("route"), "profile target.route")
+    _require_keys(route, {"routeId", "sha256"}, "profile target.route")
+    _required_string(route.get("routeId"), "target.route.routeId", 128)
+    _validate_sha(route.get("sha256"), "target.route.sha256")
+    workload = _required_object(target.get("workload"), "profile target.workload")
+    _require_keys(workload, {"sceneId", "settingsSha256"}, "profile target.workload")
+    _required_string(workload.get("sceneId"), "target.workload.sceneId", 128)
+    _validate_sha(workload.get("settingsSha256"), "target.workload.settingsSha256")
+
+    render_target = _required_object(target.get("renderTarget"), "profile target.renderTarget")
+    _require_keys(render_target, {"outputMode", "targetFPS", "internalPixels", "outputPixels",
+                                  "reconstructionMethod"}, "profile target.renderTarget")
+    profile_facts = PROFILES[profile_id]
+    fps = _required_int(render_target.get("targetFPS"), "target.renderTarget.targetFPS", 1)
+    if fps != profile_facts["target_fps"]:
+        raise BundleError(f"{profile_id} profile target must use {profile_facts['target_fps']} FPS")
+    output_mode = render_target.get("outputMode")
+    if output_mode != profile_facts["output_mode"]:
+        raise BundleError(f"{profile_id} profile target must use {profile_facts['output_mode']} output")
+    internal = _required_object(render_target.get("internalPixels"), "target.renderTarget.internalPixels")
+    _require_keys(internal, {"width", "height"}, "target.renderTarget.internalPixels")
+    internal_size = (_required_int(internal.get("width"), "target.renderTarget.internalPixels.width", 1),
+                     _required_int(internal.get("height"), "target.renderTarget.internalPixels.height", 1))
+    output = _required_object(render_target.get("outputPixels"), "target.renderTarget.outputPixels")
+    _require_keys(output, {"width", "height"}, "target.renderTarget.outputPixels")
+    output_size = (_required_int(output.get("width"), "target.renderTarget.outputPixels.width", 1),
+                   _required_int(output.get("height"), "target.renderTarget.outputPixels.height", 1))
+    if output_size != (3840, 2160):
+        raise BundleError("profile outputPixels must be 3840x2160")
+    reconstruction_method = render_target.get("reconstructionMethod")
+    if output_mode == "native":
+        if internal_size != output_size or reconstruction_method is not None:
+            raise BundleError("native profile target must render 3840x2160 internally with no reconstruction")
+    else:
+        _required_string(reconstruction_method, "target.renderTarget.reconstructionMethod", 128)
+        if internal_size[0] >= output_size[0] or internal_size[1] >= output_size[1]:
+            raise BundleError("reconstructed profile target must use a smaller internal resolution")
+    protocol = _required_object(target.get("protocol"), "profile target.protocol")
+    _require_keys(protocol, {"warmupSeconds", "measuredSeconds", "requiredRuns", "routeAndBuildMustMatch",
+                            "routeStartsMustNotOverlap"}, "profile target.protocol")
+    if (_required_int(protocol.get("warmupSeconds"), "target.protocol.warmupSeconds", 1) != WARMUP_SECONDS
+            or _required_int(protocol.get("measuredSeconds"), "target.protocol.measuredSeconds", 1) != MEASURED_SECONDS
+            or _required_int(protocol.get("requiredRuns"), "target.protocol.requiredRuns", 1) != len(RUN_NAMES)
+            or protocol.get("routeAndBuildMustMatch") is not True
+            or protocol.get("routeStartsMustNotOverlap") is not True):
+        raise BundleError("profile protocol must match the existing 60-second warmup, 180-second measurement, and three runs")
+
+    budgets = _required_object(profile.get("budgets"), "profile budgets")
+    _require_keys(budgets, {"renderCPUms", "renderGPUms", "presentationIntervalMs", "minimumObservedPresentationFPS",
+                            "hitches", "memoryBytes", "maximumThermalState"}, "profile budgets")
+    for key in ("renderCPUms", "renderGPUms", "presentationIntervalMs"):
+        _profile_timing_budget(budgets.get(key), f"budgets.{key}")
+    minimum_fps = _required_number(budgets.get("minimumObservedPresentationFPS"),
+                                   "budgets.minimumObservedPresentationFPS")
+    if profile["evidenceScope"] == "physical" and minimum_fps != fps:
+        raise BundleError("physical profile minimumObservedPresentationFPS must equal its existing targetFPS")
+    hitches = _required_object(budgets.get("hitches"), "budgets.hitches")
+    _require_keys(hitches, {"overTargetBudget", "overOneAndHalfTargetBudget"}, "budgets.hitches")
+    _required_int(hitches.get("overTargetBudget"), "budgets.hitches.overTargetBudget")
+    _required_int(hitches.get("overOneAndHalfTargetBudget"), "budgets.hitches.overOneAndHalfTargetBudget")
+    memory = _required_object(budgets.get("memoryBytes"), "budgets.memoryBytes")
+    _require_keys(memory, {"processPhysicalFootprint", "metalAllocation"}, "budgets.memoryBytes")
+    _required_int(memory.get("processPhysicalFootprint"), "budgets.memoryBytes.processPhysicalFootprint", 1)
+    _required_int(memory.get("metalAllocation"), "budgets.memoryBytes.metalAllocation", 1)
+    if budgets.get("maximumThermalState") not in THERMAL_STATES:
+        raise BundleError("budgets.maximumThermalState must be a known thermal state")
+    visual_review = _required_object(profile.get("visualReview"), "profile visualReview")
+    _require_keys(visual_review, {"criteriaId"}, "profile visualReview")
+    _required_string(visual_review.get("criteriaId"), "visualReview.criteriaId", 128)
+
+    supplied_digest = _validate_sha(profile.get("profileSha256"), "profileSha256")
+    digest_payload = dict(profile)
+    del digest_payload["profileSha256"]
+    expected_digest = hashlib.sha256(_canonical_json_bytes(digest_payload)).hexdigest()
+    if supplied_digest != expected_digest:
+        raise BundleError("profileSha256 does not match the canonical frozen profile contents")
+    return profile
+
+
+def _read_profile(path: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise BundleError("qualification profile must not be a symlink")
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
+            raise BundleError("qualification profile must be a regular file")
+        if resolved.stat().st_size > MAX_JSON_BYTES:
+            raise BundleError("qualification profile exceeds 1 MiB")
+    except FileNotFoundError as error:
+        raise MissingEvidenceError("qualification profile is missing") from error
+    except OSError as error:
+        raise BundleError(f"cannot inspect qualification profile: {error}") from error
+    return _validate_profile(_read_json(resolved))
+
+
+def _profile_mismatches(report: dict[str, Any], profile: dict[str, Any]) -> list[str]:
+    target = profile["target"]
+    mismatches: list[str] = []
+    if report.get("hostProfile") != target["hostProfile"]:
+        mismatches.append("hostProfile does not match the frozen profile")
+    for key in ("commit", "buildId", "binarySha256", "toolchain"):
+        if report.get("source", {}).get(key) != target["source"][key]:
+            mismatches.append(f"source.{key} does not match the frozen profile")
+    for report_name, profile_name in (("route", "route"), ("workload", "workload"), ("target", "renderTarget"),
+                                      ("protocol", "protocol")):
+        if report.get(report_name) != target[profile_name]:
+            mismatches.append(f"{report_name} does not match the frozen profile")
+    return mismatches
+
+
+def _read_visual_review(run_root: Path, run: dict[str, Any], profile: dict[str, Any]) -> tuple[str, str | None]:
+    try:
+        path = _safe_file(run_root, "visual-review.json", "visual-review.json", MAX_JSON_BYTES)
+        review = _read_json(path)
+    except MissingEvidenceError:
+        return "missing", "visual-review.json is required by the frozen profile"
+    except BundleError as error:
+        return "invalid", f"visual-review.json is invalid: {error}"
+
+    try:
+        _require_keys(review, {"schemaVersion", "profileId", "profileVersion", "profileSha256", "runId",
+                              "outputPixelSha256", "criteriaId", "decision", "reviewer", "reviewedAtUTC"},
+                      "visual review")
+        if type(review.get("schemaVersion")) is not int or review["schemaVersion"] != QUALIFICATION_SCHEMA_VERSION:
+            raise BundleError("visual review schemaVersion must be 1")
+        if review.get("profileId") != profile["profileId"] or review.get("profileVersion") != profile["profileVersion"]:
+            raise BundleError("visual review profile identity does not match the frozen profile")
+        if type(review.get("profileVersion")) is not int or review["profileVersion"] < 1:
+            raise BundleError("visual review profileVersion must be a positive integer")
+        if review.get("profileSha256") != profile["profileSha256"]:
+            raise BundleError("visual review profile digest does not match the frozen profile")
+        if review.get("runId") != run["runId"]:
+            raise BundleError("visual review runId does not match the capture")
+        pixel_digest = _validate_sha(review.get("outputPixelSha256"), "visual review.outputPixelSha256")
+        if pixel_digest != run["pixelEvidence"]["output"]["pixelSha256"]:
+            raise BundleError("visual review pixel digest does not match the captured output frame")
+        if review.get("criteriaId") != profile["visualReview"]["criteriaId"]:
+            raise BundleError("visual review criteriaId does not match the frozen profile")
+        if review.get("decision") not in {"pass", "fail"}:
+            raise BundleError("visual review decision must be pass or fail")
+        _required_string(review.get("reviewer"), "visual review.reviewer", 128)
+        reviewed_at = _parse_route_start_utc(review.get("reviewedAtUTC"), "visual review.reviewedAtUTC")
+        run_finished_at = _parse_route_start_utc(run["capturedAtUTC"], "capturedAtUTC")
+        if reviewed_at < run_finished_at + timedelta(seconds=WARMUP_SECONDS + MEASURED_SECONDS):
+            raise BundleError("visual review must occur after the capture run completes")
+    except (BundleError, KeyError, TypeError) as error:
+        return "invalid", f"visual-review.json is invalid: {error}"
+    return review["decision"], None
+
+
+def _comparison(metric: str, measured: float | int | str, threshold: float | int | str, unit: str,
+                *, operator: str = "<=", thermal: bool = False) -> dict[str, Any]:
+    if thermal:
+        passed = THERMAL_RANK[measured] <= THERMAL_RANK[threshold]
+    elif operator == "<=":
+        passed = measured <= threshold
+    elif operator == ">=":
+        passed = measured >= threshold
+    else:
+        raise BundleError(f"unsupported comparison operator: {operator}")
+    return {"metric": metric, "measured": measured, "threshold": threshold, "unit": unit,
+            "operator": operator, "verdict": "pass" if passed else "fail"}
+
+
+def _evaluate_run(run_root: Path, run: dict[str, Any], profile: dict[str, Any],
+                  profile_mismatches: list[str]) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+    missing: list[str] = []
+    reasons = list(profile_mismatches)
+    try:
+        captured_at = _parse_route_start_utc(run.get("capturedAtUTC"), "capturedAtUTC")
+        frozen_at = _parse_route_start_utc(profile["frozenAtUTC"], "frozenAtUTC")
+        if captured_at <= frozen_at:
+            reasons.append("capture began before the profile was frozen")
+    except BundleError as error:
+        reasons.append(f"capture/profile timestamps are invalid: {error}")
+
+    if reasons:
+        return {"runId": run.get("runId"), "runIndex": run.get("runIndex"), "tier": profile["profileId"],
+                "evidenceValidity": "invalid", "verdict": "invalid_evidence", "checks": [],
+                "missingEvidence": [], "reasons": reasons}
+
+    timing = run.get("timingMs")
+    budget_map = (("renderCPUms", "renderCPU", "ms"), ("renderGPUms", "renderGPU", "ms"),
+                  ("presentationIntervalMs", "presentationInterval", "ms"))
+    if not isinstance(timing, dict):
+        missing.append("timing samples")
+        timing = {}
+    for budget_name, report_name, unit in budget_map:
+        measured_distribution = timing.get(report_name)
+        thresholds = profile["budgets"][budget_name]
+        if not isinstance(measured_distribution, dict):
+            missing.append(f"{report_name} samples")
+            continue
+        for percentile in ("p95", "p99", "max"):
+            if percentile not in measured_distribution:
+                missing.append(f"{report_name}.{percentile}")
+                continue
+            checks.append(_comparison(f"timingMs.{report_name}.{percentile}", measured_distribution[percentile],
+                                      thresholds[percentile], unit))
+
+    sampled_fps = run.get("observedSampledPresentationFPS")
+    if sampled_fps is None:
+        missing.append("observed sampled presentation cadence")
+    else:
+        checks.append(_comparison("observedSampledPresentationFPS", sampled_fps,
+                                  profile["budgets"]["minimumObservedPresentationFPS"], "frames/second",
+                                  operator=">="))
+
+    hitches = run.get("hitches")
+    hitch_budget = profile["budgets"]["hitches"]
+    if not isinstance(hitches, dict):
+        missing.append("hitch counts")
+    else:
+        for key in ("overTargetBudget", "overOneAndHalfTargetBudget"):
+            if key not in hitches:
+                missing.append(f"hitches.{key}")
+                continue
+            checks.append(_comparison(f"hitches.{key}", hitches[key], hitch_budget[key], "intervals"))
+
+    memory = run.get("memoryHighWaterBytes")
+    memory_budget = profile["budgets"]["memoryBytes"]
+    if not isinstance(memory, dict):
+        missing.append("memory high-water samples")
+    else:
+        for key in ("processPhysicalFootprint", "metalAllocation"):
+            if key not in memory:
+                missing.append(f"memoryHighWaterBytes.{key}")
+                continue
+            checks.append(_comparison(f"memoryHighWaterBytes.{key}", memory[key], memory_budget[key], "bytes"))
+
+    thermal = run.get("thermal")
+    if not isinstance(thermal, dict) or thermal.get("highest") not in THERMAL_STATES:
+        missing.append("thermal samples")
+    else:
+        checks.append(_comparison("thermal.highest", thermal["highest"], profile["budgets"]["maximumThermalState"],
+                                  "thermal-state", thermal=True))
+
+    review_decision, review_error = _read_visual_review(run_root, run, profile)
+    if review_error is not None and review_decision == "missing":
+        missing.append(review_error)
+        checks.append({"metric": "visualReview.decision", "measured": None, "threshold": "pass",
+                       "unit": "review-decision", "operator": "==", "verdict": "missing"})
+    elif review_error is not None:
+        reasons.append(review_error)
+        checks.append({"metric": "visualReview.decision", "measured": None, "threshold": "pass",
+                       "unit": "review-decision", "operator": "==", "verdict": "invalid"})
+    else:
+        checks.append({"metric": "visualReview.decision", "measured": review_decision, "threshold": "pass",
+                       "unit": "review-decision", "operator": "==",
+                       "verdict": "pass" if review_decision == "pass" else "fail"})
+
+    failed = any(check["verdict"] == "fail" for check in checks)
+    if reasons:
+        validity, verdict = "invalid", "invalid_evidence"
+    elif missing:
+        validity, verdict = "missing", "missing_evidence"
+    elif failed:
+        validity, verdict = "valid", "failed"
+    else:
+        validity, verdict = "valid", "pass"
+    return {"runId": run.get("runId"), "runIndex": run.get("runIndex"), "tier": profile["profileId"],
+            "evidenceValidity": validity, "verdict": verdict, "checks": checks,
+            "missingEvidence": missing, "reasons": reasons}
+
+
+def _diagnostic_qualification() -> dict[str, Any]:
+    return {"schemaVersion": QUALIFICATION_SCHEMA_VERSION, "status": "diagnostic_only",
+            "reason": "No frozen qualification profile was supplied; performance targets remain unverified."}
+
+
+def _evaluate_profile(report: dict[str, Any], bundle: Path, profile: dict[str, Any]) -> dict[str, Any]:
+    mismatches = _profile_mismatches(report, profile)
+    results = [_evaluate_run(bundle / RUN_NAMES[index], run, profile, mismatches)
+               for index, run in enumerate(report["runs"])]
+    if any(result["evidenceValidity"] == "invalid" for result in results):
+        status = "invalid_evidence"
+    elif any(result["evidenceValidity"] == "missing" for result in results):
+        status = "missing_evidence"
+    elif any(result["verdict"] == "failed" for result in results):
+        status = "failed"
+    elif profile["evidenceScope"] == "synthetic":
+        status = "synthetic_only"
+    else:
+        status = "qualified"
+    return {"schemaVersion": QUALIFICATION_SCHEMA_VERSION, "status": status,
+            "tier": profile["profileId"], "profile": {"id": profile["profileId"],
+            "version": profile["profileVersion"], "sha256": profile["profileSha256"],
+            "frozenAtUTC": profile["frozenAtUTC"], "acceptedBy": profile["acceptedBy"],
+            "baselineReportSha256": profile["baseline"]["reportSha256"]}, "runs": results}
+
+
+def _missing_profile_qualification() -> dict[str, Any]:
+    return {"schemaVersion": QUALIFICATION_SCHEMA_VERSION, "status": "missing_evidence",
+            "reason": "The explicitly requested frozen qualification profile is missing.", "runs": []}
+
+
+def _invalid_profile_qualification(error: BundleError) -> dict[str, Any]:
+    return {"schemaVersion": QUALIFICATION_SCHEMA_VERSION, "status": "invalid_profile",
+            "reason": str(error), "runs": []}
+
+
 def build_report(bundle: Path) -> dict[str, Any]:
     try:
         root = bundle.resolve(strict=True)
@@ -795,6 +1168,8 @@ def build_report(bundle: Path) -> dict[str, Any]:
     for name in RUN_NAMES:
         run_root = root / name
         if not run_root.is_dir() or run_root.is_symlink():
+            if not run_root.exists() and not run_root.is_symlink():
+                raise MissingEvidenceError(f"bundle is missing required directory {name}")
             raise BundleError(f"bundle must contain regular directory {name}")
         run = _validate_run(run_root, name)
         if run["runId"] in run_ids:
@@ -821,6 +1196,7 @@ def build_report(bundle: Path) -> dict[str, Any]:
         "protocol": {"warmupSeconds": WARMUP_SECONDS, "measuredSeconds": MEASURED_SECONDS,
                      "requiredRuns": 3, "routeAndBuildMustMatch": True,
                      "routeStartsMustNotOverlap": True},
+        "hostProfile": first["hostProfile"],
         "target": first["target"],
         "source": first["source"],
         "route": first["route"],
@@ -833,18 +1209,46 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, help="directory containing run-01, run-02, and run-03")
     parser.add_argument("--output", type=Path, help="optional JSON report path; the file must not already exist")
+    parser.add_argument("--profile", type=Path,
+                        help="optional versioned frozen qualification profile; without it, emit diagnostic-only evidence")
     args = parser.parse_args(argv)
     try:
         report = build_report(args.bundle)
+        if args.profile is None:
+            report["qualification"] = _diagnostic_qualification()
+        else:
+            report["performanceTargets"]["reason"] = (
+                "The schema v1 status remains unverified for compatibility; see qualification.status for the profile verdict."
+            )
+            try:
+                profile = _read_profile(args.profile)
+            except MissingEvidenceError:
+                report["qualification"] = _missing_profile_qualification()
+            except BundleError as error:
+                report["qualification"] = _invalid_profile_qualification(error)
+            else:
+                report["qualification"] = _evaluate_profile(report, args.bundle, profile)
         encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
+        if len(encoded.encode("utf-8")) > MAX_REPORT_BYTES:
+            raise BundleError(f"report exceeds {MAX_REPORT_BYTES} bytes")
         if args.output:
             with args.output.open("x", encoding="utf-8") as handle:
                 handle.write(encoded)
         print(encoded, end="")
+        status = report["qualification"]["status"]
+        if status in {"qualified", "diagnostic_only"}:
+            return 0
+        if status in {"missing_evidence", "synthetic_only"}:
+            return 3
+        if status == "failed":
+            return 4
+        return 2
+    except MissingEvidenceError as error:
+        print(f"Capture bundle incomplete: {error}", file=sys.stderr)
+        return 3
     except (BundleError, OSError) as error:
         print(f"Capture bundle rejected: {error}", file=sys.stderr)
         return 2
-    return 0
 
 
 if __name__ == "__main__":
