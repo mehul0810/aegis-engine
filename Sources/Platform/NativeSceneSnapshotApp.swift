@@ -366,46 +366,49 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
 
         guard width > 0, height > 0,
               let snapshot = snapshotProvider(Float(width) / Float(height), frameIdentifier,
-                                              CACurrentMediaTime() - startTime),
-              let command = renderer.queue.makeCommandBuffer() else {
+                                              CACurrentMediaTime() - startTime) else {
             return
         }
         frameIdentifier &+= 1
-        func trackRetirement() -> Bool {
-            guard submissions.submit(ticket) else { return false }
-            submitted = true
-            command.addCompletedHandler { [weak self, submissions, ticket] completed in
-                submissions.complete(ticket)
-                guard completed.status == .error else { return }
-                let message = completed.error?.localizedDescription ?? "Metal command buffer failed without details."
-                Task { @MainActor [weak self] in self?.reportFrameFailure(message) }
-            }
-            return true
-        }
 
+        var sceneFrame: SceneSnapshotFrame?
         do {
+            let frame = try renderer.beginFrame()
+            sceneFrame = frame
+            func trackRetirement() -> Bool {
+                guard submissions.submit(ticket) else { return false }
+                submitted = true
+                return true
+            }
             let pass = targets.makeRenderPassDescriptor(clearColor: MTLClearColorMake(0.035, 0.055, 0.085, 1))
             _ = try renderer.encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
-                                    renderTargets: targets, pass: pass, command: command)
-            guard let blit = command.makeBlitCommandEncoder() else {
-                reportFrameFailure("Metal could not create a blit encoder for the drawable.")
-                guard trackRetirement() else { return }
-                command.commit()
-                return
+                                    renderTargets: targets, pass: pass, frame: frame)
+            try frame.withBlitCommandEncoder { blit in
+                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: drawable.texture, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
             }
-            blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: width, height: height, depth: 1),
-                      to: drawable.texture, destinationSlice: 0, destinationLevel: 0,
-                      destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.endEncoding()
-            command.present(drawable)
+            try frame.present(drawable)
             guard trackRetirement() else { return }
-            command.commit()
+            do {
+                try frame.submit()
+            } catch {
+                submitted = false
+                throw error
+            }
+            // Register after submission. This frame rejects completion handlers while it is
+            // unsubmitted, and an already-completed command invokes a later registration at once.
+            try frame.addCompletedHandler { [weak self, submissions, ticket] status, error in
+                submissions.complete(ticket)
+                guard status == .error else { return }
+                let message = error?.localizedDescription ?? "Metal command buffer failed without details."
+                Task { @MainActor [weak self] in self?.reportFrameFailure(message) }
+            }
         } catch {
+            sceneFrame?.abandon()
             reportFrameFailure("Scene encode was rejected: \(error)")
-            guard trackRetirement() else { return }
-            command.commit()
         }
     }
 

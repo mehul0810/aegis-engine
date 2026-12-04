@@ -111,6 +111,8 @@ public enum SceneSnapshotRendererError: Error, Equatable {
     case invalidRenderTarget
     case incompatibleRenderTargetSet
     case incompatibleCommandBuffer
+    case incompatibleFrame
+    case frameTerminated
     case frameResourcesBusy
     case resourceBudgetExceeded(required: Int, limit: Int)
     case resourceAllocation

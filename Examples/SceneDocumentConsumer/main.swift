@@ -62,7 +62,6 @@ private struct LoadedSyntheticSector {
 
 private enum SceneConsumerError: Error, CustomStringConvertible {
     case budget
-    case commandBuffer
     case commandFailed(String)
     case invalidSyntheticWorld
     case noVisibleGeometry
@@ -71,7 +70,6 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .budget: "The bounded consumer render budget is invalid."
-        case .commandBuffer: "Metal could not create the consumer command buffer."
         case let .commandFailed(message): "The consumer Metal command did not complete: \(message)"
         case .invalidSyntheticWorld: "The bounded synthetic world consumer could not build a valid active snapshot."
         case .noVisibleGeometry: "The consumer frame completed without visible geometry pixels."
@@ -384,22 +382,22 @@ enum SceneDocumentConsumer {
         guard let readback = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
             throw SceneConsumerError.readback
         }
-        guard let command = renderer.queue.makeCommandBuffer() else { throw SceneConsumerError.commandBuffer }
+        let frame = try renderer.beginFrame()
         let statistics = try renderer.encode(snapshot: snapshot,
                                              viewIdentifier: snapshot.views[0].identifier,
                                              renderTargets: targets,
-                                             command: command)
-        guard let blit = command.makeBlitCommandEncoder() else { throw SceneConsumerError.readback }
-        blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
-                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: width, height: height, depth: 1),
-                  to: readback, destinationOffset: 0,
-                  destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: byteCount)
-        blit.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        guard command.status == .completed else {
-            throw SceneConsumerError.commandFailed(command.error?.localizedDescription ?? "unknown Metal error")
+                                             frame: frame)
+        try frame.withBlitCommandEncoder { blit in
+            blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: width, height: height, depth: 1),
+                      to: readback, destinationOffset: 0,
+                      destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: byteCount)
+        }
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        guard frame.status == .completed else {
+            throw SceneConsumerError.commandFailed(frame.error?.localizedDescription ?? "unknown Metal error")
         }
 
         let pixels = readback.contents().bindMemory(to: UInt8.self, capacity: byteCount)

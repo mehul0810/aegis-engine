@@ -13,7 +13,7 @@ public enum SceneSnapshotRenderTargetError: Error, Equatable, Sendable {
 
 /// One immutable, graph-owned scene output generation.
 /// The shared residency budget remains charged while the set or either exposed texture is retained.
-/// Successful renderer encodes retain this set through command completion.
+/// The frame that encodes this set retains it until submission completes or the frame is abandoned.
 public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     public static let defaultAllocationBudgetBytes = 128 * 1_024 * 1_024
 
@@ -146,10 +146,6 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
         pass.depthAttachment.storeAction = .dontCare
         pass.depthAttachment.clearDepth = 1
         return pass
-    }
-
-    func retainUntilCompleted(by command: any MTLCommandBuffer) {
-        command.addCompletedHandler { [self] _ in withExtendedLifetime(self.allocation) {} }
     }
 
     private static func graphFormat(for format: MTLPixelFormat) -> RenderGraphTextureFormat? {
