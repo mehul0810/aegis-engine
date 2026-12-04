@@ -807,7 +807,8 @@ public final class SceneSnapshotFrame {
         try resources.addCompletedHandler(handler)
     }
 
-    /// Waits for a submitted frame to finish. Abandoned or not-yet-submitted frames throw.
+    /// Waits for Metal completion and renderer-owned resource retirement.
+    /// Abandoned or not-yet-submitted frames throw.
     public func waitUntilCompleted() throws {
         try resources.waitUntilCompleted()
     }
@@ -866,11 +867,13 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
     private enum State {
         case encoding
         case submitted
+        case retiring
         case abandoned
         case completed
     }
 
     private let lock = NSLock()
+    private let retirementBarrier = SceneSnapshotFrameRetirementBarrier()
     private let slotPool: SceneSnapshotFrameSlotPool
     private let maximumRetainedObjects: Int
     private var command: (any MTLCommandBuffer)?
@@ -963,6 +966,9 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         case .submitted:
             guard let command else { throw SceneSnapshotRendererError.frameTerminated }
             command.waitUntilCompleted()
+            retirementBarrier.waitUntilRetired()
+        case .retiring:
+            retirementBarrier.waitUntilRetired()
         case .encoding, .abandoned:
             throw SceneSnapshotRendererError.frameTerminated
         }
@@ -972,7 +978,7 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         lock.lock()
         var immediateResult: (MTLCommandBufferStatus, (any Error)?)?
         switch state {
-        case .submitted:
+        case .submitted, .retiring:
             completionHandlers.append(handler)
         case .completed:
             immediateResult = (terminalStatus ?? .completed, terminalError)
@@ -1062,29 +1068,35 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
 
     func complete(status: MTLCommandBufferStatus, error: (any Error)?,
                   gpuStartTime: CFTimeInterval, gpuEndTime: CFTimeInterval) {
-        var completedCommand: (any MTLCommandBuffer)?
         var completedObjects: [AnyObject] = []
+        var handlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
         lock.lock()
-        guard case .completed = state else {
-            state = .completed
-            terminalStatus = status
-            terminalError = error
-            terminalGPUStartTime = gpuStartTime
-            terminalGPUEndTime = gpuEndTime
-            let slotsToRelease = takeSlotsIfTerminated()
-            let handlers = completionHandlers
-            completionHandlers.removeAll(keepingCapacity: false)
-            completedObjects = Array(retainedObjects.values)
-            retainedObjects.removeAll(keepingCapacity: false)
-            completedCommand = command
-            command = nil
+        guard case .submitted = state else {
             lock.unlock()
-            slotsToRelease.forEach(slotPool.release)
-            handlers.forEach { $0(status, error) }
-            withExtendedLifetime((completedCommand, completedObjects)) {}
             return
         }
+        state = .retiring
+        terminalStatus = status
+        terminalError = error
+        terminalGPUStartTime = gpuStartTime
+        terminalGPUEndTime = gpuEndTime
+        let slotsToRelease = takeSlotsIfTerminated()
+        completedObjects = Array(retainedObjects.values)
+        retainedObjects.removeAll(keepingCapacity: false)
+        command = nil
         lock.unlock()
+
+        retirementBarrier.finish(after: {
+            slotsToRelease.forEach(slotPool.release)
+            completedObjects.removeAll(keepingCapacity: false)
+            lock.lock()
+            state = .completed
+            handlers = completionHandlers
+            completionHandlers.removeAll(keepingCapacity: false)
+            lock.unlock()
+        })
+
+        handlers.forEach { $0(status, error) }
     }
 
     private func takeSlotsIfTerminated() -> [Int] {
@@ -1092,10 +1104,29 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         switch state {
         case .encoding, .submitted:
             return []
-        case .abandoned, .completed:
+        case .abandoned, .retiring, .completed:
             let result = Array(slots)
             slots.removeAll(keepingCapacity: true)
             return result
         }
+    }
+}
+
+final class SceneSnapshotFrameRetirementBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var isRetired = false
+
+    func finish(after cleanup: () -> Void) {
+        cleanup()
+        condition.lock()
+        isRetired = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitUntilRetired() {
+        condition.lock()
+        while !isRetired { condition.wait() }
+        condition.unlock()
     }
 }

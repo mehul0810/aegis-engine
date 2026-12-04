@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for issue #52 (2026-12-04).
+Proposed for issue #52 (2026-12-04). The public source break requires owner approval before merge.
 
 ## Context
 
@@ -43,6 +43,9 @@ Callers migrate to `beginFrame()` and `SceneSnapshotFrame`. The scoped frame sur
 blit, render and compute encoders, event waits, drawable presentation, completion callbacks and
 synchronous waiting; it does not expose arbitrary `MTLCommandBuffer` operations. Add any missing
 operation as a scoped frame method rather than returning the raw command.
+
+Because this changes a public API, owner approval is required before the proposal is merged. Keep the
+pull request in draft until that decision and Metal-backed acceptance evidence are available.
 
 The renderer remains single-render-thread owned; this decision does not add parallel encoding.
 Metal tests gate command retirement with a shared event, verify that submitted multi-view slots stay

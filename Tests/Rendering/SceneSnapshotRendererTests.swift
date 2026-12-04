@@ -1,6 +1,7 @@
 import AegisCore
 @testable import AegisPlatform
 @testable import AegisMetal
+import Dispatch
 import Metal
 import simd
 import XCTest
@@ -435,6 +436,30 @@ final class SceneSnapshotRendererTests: XCTestCase {
         pool.release(third)
         XCTAssertEqual(Set([pool.acquire(), pool.acquire(), pool.acquire()].compactMap { $0 }), [0, 1, 2])
         XCTAssertNil(pool.acquire())
+    }
+
+    func testFrameRetirementWaitsForCleanupBeforeUnblockingWaiters() {
+        let barrier = SceneSnapshotFrameRetirementBarrier()
+        let cleanupStarted = DispatchSemaphore(value: 0)
+        let allowCleanupToFinish = DispatchSemaphore(value: 0)
+        let waiterFinished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            barrier.finish(after: {
+                cleanupStarted.signal()
+                _ = allowCleanupToFinish.wait(timeout: .now() + 2)
+            })
+        }
+        XCTAssertEqual(cleanupStarted.wait(timeout: .now() + 2), .success)
+
+        DispatchQueue.global().async {
+            barrier.waitUntilRetired()
+            waiterFinished.signal()
+        }
+        XCTAssertEqual(waiterFinished.wait(timeout: .now() + 0.05), .timedOut)
+
+        allowCleanupToFinish.signal()
+        XCTAssertEqual(waiterFinished.wait(timeout: .now() + 2), .success)
     }
 
     func testFrameAbandonmentAndSubmittedMultiViewRetirement() throws {
