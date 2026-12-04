@@ -72,9 +72,11 @@ has a 900-second deadline, each signing or signature-verification phase has a 12
 and each relocated signature or headless smoke phase has a 60-second deadline. Override these with
 `--build-timeout`, `--sign-timeout`, and, for the relocation checker, `--relocation-timeout` (all
 values are seconds). On timeout, the scripts stop the phase's child process group and report its
-name, command, working directory, and deadline. A failure before the app is moved removes only the
-new empty output directory; a smoke failure after the move keeps the relocated app at the reported
-path for inspection.
+name, command, working directory, and deadline. If the relocation check is interrupted while the
+consumer is packaging, it forwards Ctrl+C to the packager and waits for phase cleanup before
+removing temporary staging. A failure before the app is moved removes only the new empty output
+directory; a smoke failure after the move keeps the relocated app at the reported path for
+inspection.
 
 | macOS | Packaged headless evidence |
 | --- | --- |

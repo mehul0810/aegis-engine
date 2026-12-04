@@ -137,6 +137,111 @@ class PinnedScenePackagingTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid_file.read_text(encoding="utf-8")), 0)
 
+    def test_outer_relocation_interrupt_waits_for_build_tree_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            existing_app = root / "existing-relocation" / "PinnedScene.app"
+            existing_marker = existing_app / "Contents" / "Info.plist"
+            existing_marker.parent.mkdir(parents=True)
+            existing_content = b"pre-existing valid app"
+            existing_marker.write_bytes(existing_content)
+
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            marker_dir = root / "fake-build"
+            marker_dir.mkdir()
+            swift = fake_bin / "swift"
+            child_code = (
+                "import os,pathlib,sys,time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+                "time.sleep(30)"
+            )
+            swift.write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib, subprocess, sys, time\n"
+                "root = pathlib.Path(os.environ['ISSUE62_FAKE_BUILD_MARKERS'])\n"
+                f"child = {child_code!r}\n"
+                "subprocess.Popen([sys.executable, '-c', child, str(root / 'grandchild.pid')])\n"
+                "(root / 'build.pid').write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            swift.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}{os.pathsep}/usr/bin:/bin"
+            env["ISSUE62_FAKE_BUILD_MARKERS"] = str(marker_dir)
+            output = root / "new-relocation"
+            checker = PACKAGING_SCRIPTS / "check-relocated-app.py"
+            outer = subprocess.Popen(
+                [sys.executable, checker, output],
+                cwd=root,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+
+            def stop_test_processes():
+                for pid_path in (marker_dir / "build.pid", marker_dir / "grandchild.pid"):
+                    if pid_path.exists():
+                        try:
+                            os.kill(int(pid_path.read_text(encoding="utf-8")), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                if outer.poll() is None:
+                    try:
+                        os.kill(outer.pid, signal.SIGINT)
+                        outer.wait(timeout=2.0)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        try:
+                            os.killpg(outer.pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                        outer.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 5.0
+            try:
+                build_pid_path = marker_dir / "build.pid"
+                grandchild_pid_path = marker_dir / "grandchild.pid"
+                while (
+                    not (build_pid_path.exists() and grandchild_pid_path.exists())
+                    and outer.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                if not (build_pid_path.exists() and grandchild_pid_path.exists()):
+                    _, stderr = outer.communicate(timeout=1.0)
+                    self.fail(f"fake build did not reach its stalled phase: {stderr}")
+
+                child_pid = int(build_pid_path.read_text(encoding="utf-8"))
+                grandchild_pid = int(grandchild_pid_path.read_text(encoding="utf-8"))
+                os.kill(outer.pid, signal.SIGINT)
+                try:
+                    _, stderr = outer.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    self.fail("outer checker did not wait for packager cleanup")
+
+                self.assertNotEqual(outer.returncode, 0)
+                self.assertIn("forwarding SIGINT to the consumer packager", stderr)
+                self.assertIn("Interrupted release build", stderr)
+                self.assertIn("stopped child process group", stderr)
+                self.assertFalse(output.exists())
+                self.assertEqual(existing_marker.read_bytes(), existing_content)
+                self.assertEqual(list(root.glob(".pinned-build-*")), [])
+                for pid in (child_pid, grandchild_pid):
+                    process_deadline = time.monotonic() + 2.0
+                    while time.monotonic() < process_deadline:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail(f"process {pid} survived outer relocation interruption")
+            finally:
+                stop_test_processes()
+
     def test_existing_packaging_destination_is_preserved_without_starting_a_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "existing-app"
@@ -166,7 +271,7 @@ class PinnedScenePackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "new-relocation"
             failure = subprocess.CalledProcessError(1, ["mock-packager"])
-            with patch.object(RELOCATOR.subprocess, "run", side_effect=failure):
+            with patch.object(RELOCATOR, "_run_packager", side_effect=failure):
                 with self.assertRaises(subprocess.CalledProcessError):
                     RELOCATOR.check_relocation(output)
 
@@ -177,13 +282,13 @@ class PinnedScenePackagingTests(unittest.TestCase):
             output = Path(temporary) / "new-relocation"
             marker_content = b"signed app available for inspection"
 
-            def make_packaged_app(command, *, cwd, check):
+            def make_packaged_app(command, *, cwd):
                 original = Path(command[-1])
                 marker = original / "PinnedScene.app" / "Contents" / "Info.plist"
                 marker.parent.mkdir(parents=True)
                 marker.write_bytes(marker_content)
 
-            with patch.object(RELOCATOR.subprocess, "run", side_effect=make_packaged_app):
+            with patch.object(RELOCATOR, "_run_packager", side_effect=make_packaged_app):
                 with patch.object(RELOCATOR, "run_phase", side_effect=PhaseError("mock smoke failure")):
                     with self.assertRaisesRegex(PhaseError, "relocated app retained at"):
                         RELOCATOR.check_relocation(output)

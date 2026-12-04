@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import signal
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,51 @@ from phase_runner import (
     run_phase,
     timeout_argument,
 )
+
+
+def _wait_for_packager_cleanup(process):
+    while True:
+        try:
+            return process.wait()
+        except KeyboardInterrupt:
+            # A second Ctrl-C must not remove staging while the packager is
+            # still stopping and reaping its independently grouped phase.
+            continue
+
+
+def _run_packager(command, cwd):
+    process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
+    try:
+        returncode = process.wait()
+    except KeyboardInterrupt:
+        print(
+            "Relocation interrupted; forwarding SIGINT to the consumer packager "
+            "and waiting for its active phase cleanup.",
+            file=sys.stderr,
+            flush=True,
+        )
+        if process.poll() is None:
+            try:
+                process.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                print(
+                    f"Could not forward SIGINT to the packager ({exc}); "
+                    "waiting for its phase deadline and cleanup.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        returncode = _wait_for_packager_cleanup(process)
+        print(
+            f"Consumer packager exited with status {returncode}; "
+            "its active phase cleanup is complete.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def check_relocation(
@@ -50,7 +96,7 @@ def check_relocation(
             shutil.copy2(sample / "Scripts" / packager.name, packager)
             shutil.copy2(sample / "Scripts" / "phase_runner.py", scripts / "phase_runner.py")
             original = Path(work) / "original"
-            subprocess.run(
+            _run_packager(
                 [
                     sys.executable,
                     packager,
@@ -63,7 +109,6 @@ def check_relocation(
                     original,
                 ],
                 cwd=package,
-                check=True,
             )
             (original / app.name).rename(app)
     except BaseException:
