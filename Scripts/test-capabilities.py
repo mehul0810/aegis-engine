@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
 import tempfile
@@ -18,6 +19,207 @@ validator = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(validator)
 
 
+def canonical_digest(value: dict) -> str:
+    payload = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def synthetic_qualification(capability_id: str, workload_kind: str = "runtime") -> dict:
+    engine_revision = "1" * 40
+    consumer_revision = "2" * 40
+    workload_id = "synthetic_workload"
+    workload_version = "1.0"
+    gates = ["frame_budget", "quality_floor"]
+    budget = {
+        "id": "synthetic_budget_v1",
+        "frozen": True,
+        "frozenAtUTC": "2026-12-01T00:00:00Z",
+        "gates": [
+            {"id": "frame_budget", "criterion": "P95 frame time stays within budget.",
+             "comparison": "lte", "threshold": 16.7, "unit": "ms"},
+            {"id": "quality_floor", "criterion": "Image quality score stays above the floor.",
+             "comparison": "gte", "threshold": 0.9, "unit": "score"},
+        ],
+    }
+    budget["sha256"] = canonical_digest(budget)
+    record = {
+        "schemaVersion": 1,
+        "capabilityId": capability_id,
+        "supportedScope": "Synthetic test scope only.",
+        "engineRevision": engine_revision,
+        "consumer": {"id": "synthetic_consumer", "revision": consumer_revision},
+        "workload": {
+            "id": workload_id,
+            "version": workload_version,
+            "revision": consumer_revision,
+            "kind": workload_kind,
+        },
+        "acceptanceBudgets": budget,
+        "evidence": [
+            {
+                "id": "synthetic_engine_build",
+                "role": "engine_build",
+                "kind": "private_summary",
+                "summary": "Synthetic engine build evidence.",
+                "sha256": "a" * 64,
+                "revision": engine_revision,
+            },
+            {
+                "id": "synthetic_consumer_build",
+                "role": "consumer_build",
+                "kind": "private_summary",
+                "summary": "Synthetic independent consumer evidence.",
+                "sha256": "b" * 64,
+                "revision": consumer_revision,
+            },
+            {
+                "id": "synthetic_workload_evidence",
+                "role": "workload",
+                "kind": "private_summary",
+                "summary": "Synthetic workload evidence.",
+                "sha256": "c" * 64,
+                "revision": consumer_revision,
+                "workloadId": workload_id,
+                "workloadVersion": workload_version,
+            },
+        ],
+        "failureRecoveryChecks": [
+            {
+                "id": "synthetic_recovery",
+                "failure": "A synthetic test condition is introduced.",
+                "recovery": "The synthetic workload returns to its baseline.",
+                "result": "passed",
+            }
+        ],
+        "review": {
+            "decision": "approved",
+            "reviewer": "synthetic-reviewer",
+            "reviewedAtUTC": "2026-12-04T00:00:00Z",
+        },
+        "exclusions": [],
+    }
+    if workload_kind == "runtime":
+        report = {
+            "schemaVersion": 1,
+            "macOSVersion": "15.0.0",
+            "activeLogicalCPUCount": 8,
+            "physicalMemoryBytes": 16 * 1024**3,
+            "thermalState": "nominal",
+            "gpu": {
+                "name": "Synthetic GPU",
+                "maximumBufferBytes": 1_073_741_824,
+                "recommendedWorkingSetBytes": 4_294_967_296,
+                "unifiedMemory": True,
+                "supportedFamilies": ["apple8"],
+                "supportsRayTracingAPI": False,
+                "supportsMetalFXSpatial": True,
+                "supportsMetalFXTemporal": True,
+            },
+            "display": {
+                "displayID": 1,
+                "advertisedMaximumFPS": 60,
+                "modeWidthPixels": 3840,
+                "modeHeightPixels": 2160,
+                "modeRefreshHz": 60.0,
+            },
+        }
+        report_sha256 = canonical_digest(report)
+        record["requiredTiers"] = ["synthetic_tier_a"]
+        record["tierResults"] = [
+            {
+                "tier": "synthetic_tier_a",
+                "testedHardware": "Synthetic physical host",
+                "outputMode": "native",
+                "capturedAtUTC": "2026-12-02T00:00:00Z",
+                "runEvidenceSha256": "e" * 64,
+                "result": "passed",
+                "hardwareReport": {
+                    "sha256": report_sha256,
+                    "report": report,
+                },
+                "gateResults": [{"id": gate, "status": "passed"} for gate in gates],
+                "measurements": [
+                    {"id": "frame_budget", "value": 12.5, "unit": "ms"},
+                    {"id": "quality_floor", "value": 0.95, "unit": "score"},
+                ],
+            }
+        ]
+        record["tierResults"][0]["resultSha256"] = canonical_digest(
+            {key: value for key, value in record["tierResults"][0].items() if key != "resultSha256"}
+        )
+        record["evidence"].append(
+            {
+                "id": "synthetic_hardware_report",
+                "role": "hardware_report",
+                "kind": "private_summary",
+                "summary": "Synthetic NativeHardwareReport schema v1.",
+                "sha256": report_sha256,
+                "tier": "synthetic_tier_a",
+            }
+        )
+        record["evidence"].append(
+            {
+                "id": "synthetic_runtime_run",
+                "role": "runtime_run",
+                "kind": "private_summary",
+                "summary": "Synthetic physical capture report for the declared synthetic tier and workload.",
+                "sha256": "e" * 64,
+                "tier": "synthetic_tier_a",
+                "capturedAtUTC": "2026-12-02T00:00:00Z",
+                "engineRevision": engine_revision,
+                "consumerRevision": consumer_revision,
+                "workloadId": workload_id,
+                "workloadVersion": workload_version,
+                "outputMode": "native",
+                "resultSha256": record["tierResults"][0]["resultSha256"],
+            }
+        )
+    else:
+        record["offlineRun"] = {
+            "physicalHost": {
+                "modelIdentifier": "SyntheticMac1,1",
+                "macOSVersion": "15.0.0",
+                "architecture": "arm64",
+                "activeLogicalCPUCount": 8,
+                "physicalMemoryBytes": 16 * 1024**3,
+            },
+            "startedAtUTC": "2026-12-02T00:00:00Z",
+            "completedAtUTC": "2026-12-02T00:00:42Z",
+            "elapsedSeconds": 42.0,
+            "peakMemoryBytes": 64 * 1024**2,
+            "memoryInapplicableReason": None,
+            "result": "passed",
+            "runEvidenceSha256": "d" * 64,
+            "resultSha256": "0" * 64,
+            "gateResults": [{"id": gate, "status": "passed"} for gate in gates],
+            "measurements": [
+                {"id": "frame_budget", "value": 12.5, "unit": "ms"},
+                {"id": "quality_floor", "value": 0.95, "unit": "score"},
+            ],
+        }
+        record["offlineRun"]["resultSha256"] = canonical_digest(
+            {key: value for key, value in record["offlineRun"].items() if key != "resultSha256"}
+        )
+        record["evidence"].append(
+            {
+                "id": "synthetic_offline_run",
+                "role": "offline_run",
+                "kind": "private_summary",
+                "summary": "Synthetic offline tool run on a physical host.",
+                "sha256": record["offlineRun"]["runEvidenceSha256"],
+                "resultSha256": record["offlineRun"]["resultSha256"],
+                "engineRevision": engine_revision,
+                "consumerRevision": consumer_revision,
+                "workloadId": workload_id,
+                "workloadVersion": workload_version,
+                "startedAtUTC": record["offlineRun"]["startedAtUTC"],
+                "completedAtUTC": record["offlineRun"]["completedAtUTC"],
+            }
+        )
+    return record
+
+
 class CapabilityRegistryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -28,6 +230,281 @@ class CapabilityRegistryTests(unittest.TestCase):
 
     def test_repository_registry_and_evidence_are_valid(self) -> None:
         self.assertEqual(validator.validate_document(self.document), [])
+
+    def test_existing_capabilities_remain_at_levels_zero_through_two(self) -> None:
+        self.assertTrue(all(entry["maturityLevel"] in {0, 1, 2}
+                            for entry in self.document["capabilities"]))
+        self.assertTrue(all("qualification" not in entry for entry in self.document["capabilities"]))
+
+    def test_levels_zero_through_two_ignore_an_additive_qualification_field(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        candidate["capabilities"][0]["qualification"] = {"unsupported": "ignored below Level 3"}
+        self.assertEqual(validator.validate_document(candidate), validator.validate_document(self.document))
+
+    def _level_three_candidate(self, workload_kind: str = "runtime") -> tuple[dict, dict]:
+        candidate = copy.deepcopy(self.document)
+        capability_id = ("synthetic_offline_qualification" if workload_kind == "offline_tool"
+                         else "synthetic_level_three_qualification")
+        capability = {
+            "id": capability_id,
+            "area": "tests",
+            "summary": "Synthetic capability fixture used only to validate qualification records.",
+            "limitations": "This in-memory fixture is not evidence about repository capabilities.",
+            "evidence": ["Scripts/test-capabilities.py"],
+            "maturityLevel": 3,
+            "maturity": "production_validated",
+            "dependencies": [],
+            "qualification": synthetic_qualification(capability_id, workload_kind),
+        }
+        candidate["capabilities"].append(capability)
+        return candidate, capability["qualification"]
+
+    def test_two_field_level_three_promotion_is_rejected(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        capability = next(item for item in candidate["capabilities"]
+                          if item["id"] == "hardware_adaptive_quality")
+        capability["maturityLevel"] = 3
+        capability["maturity"] = "production_validated"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("capabilities.hardware_adaptive_quality.qualification" in error
+                            for error in errors))
+
+    def test_complete_synthetic_level_three_qualification_is_accepted(self) -> None:
+        candidate, _ = self._level_three_candidate()
+        self.assertEqual(validator.validate_document(candidate), [])
+
+    def test_level_three_rejects_an_unsupported_qualification_version(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["schemaVersion"] = 2
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("qualification.schemaVersion: expected qualification schema version 1" in error
+                            for error in errors))
+
+    def test_frozen_budget_thresholds_are_digest_bound(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["acceptanceBudgets"]["gates"][0]["threshold"] = 17.0
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("canonical frozen budget record" in error for error in errors))
+
+    def test_measured_results_must_meet_the_frozen_threshold(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["tierResults"][0]["measurements"][0]["value"] = 20.0
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("misses its frozen threshold" in error for error in errors))
+
+    def test_hardware_report_digest_binds_its_canonical_snapshot(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        report = qualification["tierResults"][0]["hardwareReport"]["report"]
+        report["gpu"]["name"] = "Different synthetic GPU"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("does not match the canonical NativeHardwareReport" in error
+                            for error in errors))
+
+    def test_optional_native_display_fields_may_be_omitted(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        hardware = qualification["tierResults"][0]["hardwareReport"]
+        hardware["report"]["display"] = {"modeWidthPixels": 3840}
+        hardware["sha256"] = canonical_digest(hardware["report"])
+        evidence = next(item for item in qualification["evidence"] if item["role"] == "hardware_report")
+        evidence["sha256"] = hardware["sha256"]
+        tier = qualification["tierResults"][0]
+        tier["resultSha256"] = canonical_digest({key: value for key, value in tier.items()
+                                                  if key != "resultSha256"})
+        run_evidence = next(item for item in qualification["evidence"] if item["role"] == "runtime_run")
+        run_evidence["resultSha256"] = tier["resultSha256"]
+        self.assertEqual(validator.validate_document(candidate), [])
+
+    def test_level_four_behavior_is_unchanged_by_the_level_three_policy(self) -> None:
+        candidate = copy.deepcopy(self.document)
+        capability = next(item for item in candidate["capabilities"]
+                          if item["id"] == "hardware_adaptive_quality")
+        capability["maturityLevel"] = 4
+        capability["maturity"] = "release_ready"
+        self.assertEqual(validator.validate_document(candidate), [])
+
+    def test_level_three_requires_explicit_evidence(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["evidence"] = []
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("qualification.evidence" in error for error in errors))
+
+    def test_level_three_rejects_mismatched_consumer_revision_and_workload(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["workload"]["revision"] = "9" * 40
+        workload_evidence = next(item for item in qualification["evidence"] if item["role"] == "workload")
+        workload_evidence["workloadVersion"] = "2.0"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("workload.revision" in error for error in errors))
+        self.assertTrue(any("workloadVersion" in error for error in errors))
+
+    def test_level_three_rejects_a_skipped_required_tier(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["requiredTiers"].append("synthetic_tier_b")
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("missing required tier results synthetic_tier_b" in error for error in errors))
+
+    def test_runtime_tier_requires_a_capture_evidence_reference(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["evidence"] = [item for item in qualification["evidence"]
+                                     if item["role"] != "runtime_run"]
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("expected one runtime_run evidence record per claimed runtime tier" in error
+                            for error in errors))
+
+    def test_runtime_capture_evidence_must_match_tier_and_workload(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        run_evidence = next(item for item in qualification["evidence"] if item["role"] == "runtime_run")
+        run_evidence["outputMode"] = "reconstructed"
+        run_evidence["workloadVersion"] = "2.0"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("runtime run outputMode does not match tier" in error for error in errors))
+        self.assertTrue(any("workloadVersion: does not match qualification.workload.version" in error
+                            for error in errors))
+
+    def test_budget_must_be_frozen_before_capture_and_review(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        budget = qualification["acceptanceBudgets"]
+        budget["frozenAtUTC"] = "2026-12-05T00:00:00Z"
+        budget["sha256"] = canonical_digest({key: value for key, value in budget.items() if key != "sha256"})
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("capture must be at or after the frozen budget time" in error for error in errors))
+        self.assertTrue(any("must be at or before the reviewer decision" in error for error in errors))
+
+    def test_level_three_rejects_a_recorded_failed_gate(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["tierResults"][0]["gateResults"][0]["status"] = "failed"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("required gate frame_budget failed" in error for error in errors))
+
+    def test_level_three_requires_hardware_report_v1_for_runtime_tiers(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["tierResults"][0]["hardwareReport"]["report"]["schemaVersion"] = 2
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("NativeHardwareReport schema version 1" in error for error in errors))
+
+    def test_malformed_qualification_enums_return_diagnostics(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["evidence"][0]["role"] = []
+        qualification["tierResults"][0]["hardwareReport"]["report"]["thermalState"] = []
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("evidence[0].role" in error for error in errors))
+        self.assertTrue(any("thermalState" in error for error in errors))
+
+    def test_level_three_offline_tools_require_physical_host_time_and_memory(self) -> None:
+        candidate, qualification = self._level_three_candidate("offline_tool")
+        self.assertEqual(validator.validate_document(candidate), [])
+        qualification["offlineRun"]["peakMemoryBytes"] = None
+        qualification["offlineRun"]["memoryInapplicableReason"] = ""
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("memoryInapplicableReason" in error for error in errors))
+
+    def test_offline_run_digest_binds_host_and_measurement_details(self) -> None:
+        candidate, qualification = self._level_three_candidate("offline_tool")
+        qualification["offlineRun"]["physicalHost"]["modelIdentifier"] = "DifferentSyntheticHost"
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("does not match the canonical offline run" in error for error in errors))
+
+    def test_offline_run_evidence_digest_identifies_the_underlying_artifact(self) -> None:
+        candidate, qualification = self._level_three_candidate("offline_tool")
+        evidence = next(item for item in qualification["evidence"] if item["role"] == "offline_run")
+        evidence["sha256"] = "f" * 64
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("offline_run evidence digest does not match the underlying run artifact" in error
+                            for error in errors))
+
+    def test_offline_tool_cannot_mix_runtime_capture_evidence(self) -> None:
+        candidate, qualification = self._level_three_candidate("offline_tool")
+        qualification["evidence"].append({
+            "id": "synthetic_wrong_runtime_evidence",
+            "role": "runtime_run",
+            "kind": "private_summary",
+            "summary": "Synthetic runtime evidence incorrectly attached to an offline tool.",
+            "sha256": "f" * 64,
+            "tier": "synthetic_tier_a",
+            "capturedAtUTC": "2026-12-02T00:00:00Z",
+            "engineRevision": "1" * 40,
+            "consumerRevision": "2" * 40,
+            "workloadId": "synthetic_workload",
+            "workloadVersion": "1.0",
+            "outputMode": "native",
+            "resultSha256": "e" * 64,
+        })
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("offline-tool qualification may not include runtime_run evidence" in error
+                            for error in errors))
+
+    def test_offline_public_evidence_hashes_the_run_artifact_not_its_summary(self) -> None:
+        candidate, qualification = self._level_three_candidate("offline_tool")
+        artifact = b"Synthetic offline tool log; not the public summary.\\n"
+        with tempfile.TemporaryDirectory(prefix=".qualification-offline-", dir=ROOT) as directory:
+            path = Path(directory) / "offline-run.log"
+            path.write_bytes(artifact)
+            run = qualification["offlineRun"]
+            run["runEvidenceSha256"] = hashlib.sha256(artifact).hexdigest()
+            run["resultSha256"] = canonical_digest(
+                {key: value for key, value in run.items() if key != "resultSha256"}
+            )
+            evidence = next(item for item in qualification["evidence"] if item["role"] == "offline_run")
+            evidence["kind"] = "public_file"
+            evidence["path"] = path.relative_to(ROOT).as_posix()
+            evidence["summary"] = "Synthetic public-safe offline run log."
+            evidence["sha256"] = run["runEvidenceSha256"]
+            evidence["resultSha256"] = run["resultSha256"]
+            self.assertEqual(validator.validate_document(candidate), [])
+
+    def test_public_qualification_evidence_paths_are_bounded_and_hashed(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        qualification["evidence"].append({
+            "id": "synthetic_public_reference",
+            "role": "additional",
+            "kind": "public_file",
+            "summary": "Synthetic public repository evidence.",
+            "sha256": hashlib.sha256(b"Synthetic public evidence.\n").hexdigest(),
+            "path": "../private-evidence.json",
+        })
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("canonical and repository-relative" in error for error in errors))
+
+    def test_public_qualification_evidence_file_digest_is_checked(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        evidence_path = ROOT / "AGENTS.md"
+        evidence = {
+            "id": "synthetic_public_reference",
+            "role": "additional",
+            "kind": "public_file",
+            "summary": "Synthetic record references a public repository instruction file.",
+            "sha256": hashlib.sha256(evidence_path.read_bytes()).hexdigest(),
+            "path": "AGENTS.md",
+        }
+        qualification["evidence"].append(evidence)
+        self.assertEqual(validator.validate_document(candidate), [])
+        evidence["sha256"] = "0" * 64
+        errors = validator.validate_document(candidate)
+        self.assertTrue(any("SHA-256 does not match the file" in error for error in errors))
+
+    def test_public_qualification_evidence_file_size_is_bounded(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        with tempfile.TemporaryDirectory(prefix=".qualification-evidence-", dir=ROOT) as directory:
+            path = Path(directory) / "oversized.bin"
+            path.write_bytes(b"x" * (validator.MAX_QUALIFICATION_EVIDENCE_FILE_BYTES + 1))
+            qualification["evidence"].append({
+                "id": "synthetic_oversized_reference",
+                "role": "additional",
+                "kind": "public_file",
+                "summary": "Synthetic oversized public evidence.",
+                "sha256": "a" * 64,
+                "path": path.relative_to(ROOT).as_posix(),
+            })
+            errors = validator.validate_document(candidate)
+        self.assertTrue(any("public evidence exceeds 1048576 bytes" in error for error in errors))
+
+    def test_registry_loader_rejects_duplicate_json_keys(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
+            path = Path(directory) / "duplicate-key.json"
+            path.write_text('{"schemaVersion":2,"schemaVersion":2}', encoding="utf-8")
+            document, error = validator.load_registry(path)
+        self.assertIsNone(document)
+        self.assertIn("duplicate JSON key: schemaVersion", error)
 
     def test_world_extent_is_game_defined_and_lab_bounds_stay_local(self) -> None:
         world = self.document["worldExtent"]

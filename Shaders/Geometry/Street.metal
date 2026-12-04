@@ -12,6 +12,7 @@ struct Camera {
     float4 lightRegion;
     float4 directionalLightDirection;
     float4 directionalLightColorIntensity;
+    float4 textureFootprintScale;
 };
 
 static bool hasConfiguredDirectionalLight(constant Camera &camera) {
@@ -831,13 +832,43 @@ fragment float4 street_fragment_material_mapped_shadow_environment(Varying in [[
 // The selected shell is a separate bounded draw. Sample before the face branch
 // so implicit derivatives remain defined at primitive edges. The full texture
 // is an isolated tile, including its mip chain; no atlas neighbor can bleed in.
+static float4 sample_at_texture_footprint(texture2d<float> texture, sampler textureSampler, float2 uv,
+                                          constant Camera &camera) {
+    float2 scale = camera.textureFootprintScale.xy;
+    if (all(scale == float2(1.0f))) return texture.sample(textureSampler, uv);
+    return texture.sample(textureSampler, uv,
+                          gradient2d(dfdx(uv) * scale.x, dfdy(uv) * scale.y));
+}
+
+// Package-local benchmark probe. It uses the same sampler helper and Camera
+// uniform as the frontage path, but writes the sampled texel directly so a
+// known-frequency signal can validate the actual fragment sampling footprint.
+struct TextureFootprintProbeVertex { float4 position; float2 uv; float2 padding; };
+struct TextureFootprintProbeVarying { float4 position [[position]]; float2 uv; };
+
+vertex TextureFootprintProbeVarying street_texture_footprint_probe_vertex(
+    uint vid [[vertex_id]], const device TextureFootprintProbeVertex *vertices [[buffer(0)]]) {
+    TextureFootprintProbeVarying out;
+    out.position = vertices[vid].position;
+    out.uv = vertices[vid].uv;
+    return out;
+}
+
+fragment float4 street_texture_footprint_probe_fragment(
+    TextureFootprintProbeVarying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+    texture2d<float> texture [[texture(0)]]) {
+    constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear,
+                                  max_anisotropy(4));
+    return sample_at_texture_footprint(texture, tileSampler, in.uv, camera);
+}
+
 static float4 shade_frontage(Varying in, constant Camera &camera, constant InstancedMaterialPalette &palette,
                              constant float4 &settings, texture2d<float> baseColor, texture2d<float> dataMap,
                              bool hdr, float sunVisibility, float3 upper, float3 lower, bool environment) {
     constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(4));
     float2 uv = in.world.zy * settings.z;
-    float3 base = baseColor.sample(tileSampler, uv).rgb;
-    float4 data = dataMap.sample(tileSampler, uv);
+    float3 base = sample_at_texture_footprint(baseColor, tileSampler, uv, camera).rgb;
+    float4 data = sample_at_texture_footprint(dataMap, tileSampler, uv, camera);
     if (in.normal.x * settings.w < -0.5f) {
         in.color.rgb = float3(1);
         return shade_material_normal(in, camera, float2(settings.x * data.b, settings.y * data.g),
@@ -851,8 +882,8 @@ static float4 shade_frontage_probe(Varying in, constant Camera &camera, constant
                                    bool hdr, float sunVisibility, constant float4 *coefficients) {
     constexpr sampler tileSampler(coord::normalized, address::repeat, filter::linear, mip_filter::linear, max_anisotropy(4));
     float2 uv = in.world.zy * settings.z;
-    float3 base = baseColor.sample(tileSampler, uv).rgb;
-    float4 data = dataMap.sample(tileSampler, uv);
+    float3 base = sample_at_texture_footprint(baseColor, tileSampler, uv, camera).rgb;
+    float4 data = sample_at_texture_footprint(dataMap, tileSampler, uv, camera);
     if (in.normal.x * settings.w < -0.5f) {
         in.color.rgb = float3(1);
         return shade_material_probe(in, camera, float2(settings.x * data.b, settings.y * data.g),
