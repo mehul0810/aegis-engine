@@ -11,19 +11,37 @@ public typealias NativeSceneSnapshotProvider = @MainActor (
 ) -> RenderSceneSnapshot?
 
 /// Native host for a game-owned generic scene snapshot. This is an experimental integration seam,
-/// not a stable engine SDK. Scene rules and asset ownership remain with the caller.
+/// not a stable engine SDK. Scene rules and asset ownership remain with the caller. Startup errors
+/// return after cleanup; the owning app chooses how to present or recover from them.
 @MainActor
 public enum NativeSceneSnapshotApp {
+    /// Compatibility entry point for existing callers that do not consume startup failures.
+    /// New consumers should use `runReportingStartupFailure` to choose their own recovery path.
     public static func run(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
                            title: String, snapshotProvider: @escaping NativeSceneSnapshotProvider) {
+        _ = runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier,
+                                       title: title, snapshotProvider: snapshotProvider)
+    }
+
+    @discardableResult
+    public static func runReportingStartupFailure(
+        meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
+        title: String, device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        snapshotProvider: @escaping NativeSceneSnapshotProvider
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
-                                           title: title, snapshotProvider: snapshotProvider)
-        app.setActivationPolicy(.regular)
-        app.delegate = delegate
+                                           title: title, device: device, snapshotProvider: snapshotProvider)
+        let appState = NativeApplicationStateScope(application: app, delegate: delegate,
+                                                    activationPolicy: .regular)
+        defer { appState.restore() }
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        if let failure = delegate.startupFailure {
+            return failure
+        }
         withExtendedLifetime(delegate) { app.run() }
         delegate.shutdown()
-        app.delegate = nil
+        return nil
     }
 }
 
@@ -84,10 +102,11 @@ struct SnapshotTargetResizeTiming {
 }
 
 @MainActor
-private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let meshes: [SceneRenderMesh]
     private let viewIdentifier: SceneRenderIdentifier
     private let title: String
+    private let device: (any MTLDevice)?
     private let snapshotProvider: NativeSceneSnapshotProvider
     private var lifecycle: NativeHostLifecycle?
     private var view: MTKView?
@@ -95,36 +114,55 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
     private var driver: SnapshotDriver?
     private var isShuttingDown = false
     private var shutdownComplete = false
+    private var didAttemptStartup = false
+    private(set) var startupFailure: NativeHostStartupFailure?
     private var shouldReplyToTerminate = false
     private var shouldTerminateAfterWindowClose = false
 
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
+         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         self.meshes = meshes
         self.viewIdentifier = viewIdentifier
         self.title = title
+        self.device = device
         self.snapshotProvider = snapshotProvider
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !didAttemptStartup else { return }
+        didAttemptStartup = true
         do {
             guard let jobConfiguration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
                                                                        maximumQueuedJobs: 8) else {
-                throw SnapshotHostError.invalidJobConfiguration
+                throw NativeHostStartupFailure(stage: .configuration,
+                                               underlyingError: SnapshotHostError.invalidJobConfiguration)
             }
-            let rendererOwner = SnapshotRendererOwner(meshes: meshes)
-            let runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [
-                EngineSubsystem(identifier: "snapshot-renderer", start: {
-                    try rendererOwner.start()
-                }, stop: {
-                    rendererOwner.stop()
-                })
-            ], jobSystemConfiguration: jobConfiguration)
+            let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device)
+            let runtime: EngineRuntime
+            do {
+                runtime = try EngineRuntime(configuration: .nativeLab, subsystems: [
+                    EngineSubsystem(identifier: "snapshot-renderer", start: {
+                        try rendererOwner.start()
+                    }, stop: {
+                        rendererOwner.stop()
+                    })
+                ], jobSystemConfiguration: jobConfiguration)
+            } catch {
+                throw NativeHostStartupFailure(stage: .configuration, underlyingError: error)
+            }
             let lifecycle = NativeHostLifecycle(runtime: runtime)
             self.lifecycle = lifecycle
-            try lifecycle.start()
-            guard let renderer = rendererOwner.renderer else { throw SnapshotHostError.rendererNotStarted }
-            let rendererHandle = try lifecycle.runtime.retainResource(renderer)
+            do {
+                try lifecycle.start()
+            } catch {
+                throw NativeHostStartupFailure(stage: .subsystemStartup, underlyingError: error)
+            }
+            guard let renderer = rendererOwner.renderer else {
+                throw NativeHostStartupFailure(stage: .rendererCreation,
+                                               underlyingError: SnapshotHostError.rendererNotStarted)
+            }
+            let rendererHandle = try retainNativeHostResource(renderer, in: lifecycle.runtime)
             let sceneView = MTKView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800),
                                     device: renderer.device)
             sceneView.colorPixelFormat = .bgra8Unorm_srgb
@@ -151,10 +189,30 @@ private final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWind
             NSApp.activate(ignoringOtherApps: true)
             print("Generic scene host: requested 60 FPS; graph color/depth targets resize to the drawable.")
         } catch {
-            let alert = NSAlert(error: error)
-            alert.runModal()
-            NSApp.terminate(nil)
+            failStartup(error)
         }
+    }
+
+    /// Startup has not submitted frames or jobs, so cleanup is synchronous before returning the
+    /// typed error to the application that owns the entry point.
+    private func failStartup(_ error: any Error) {
+        startupFailure = error as? NativeHostStartupFailure
+            ?? NativeHostStartupFailure(stage: .hostSetup, underlyingError: error)
+        guard !isShuttingDown else { return }
+        isShuttingDown = true
+        let retiringLifecycle = lifecycle
+        retiringLifecycle?.stopAdmission()
+        view?.delegate = nil
+        view?.isPaused = true
+        window?.delegate = nil
+        window?.orderOut(nil)
+        window?.close()
+        driver = nil
+        view = nil
+        window = nil
+        lifecycle = nil
+        _ = retiringLifecycle?.runtime.shutdown()
+        shutdownComplete = true
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -242,9 +300,13 @@ private enum SnapshotHostError: Error {
 private final class SnapshotRendererOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let meshes: [SceneRenderMesh]
+    private let device: (any MTLDevice)?
     private var storedRenderer: SceneSnapshotRenderer?
 
-    init(meshes: [SceneRenderMesh]) { self.meshes = meshes }
+    init(meshes: [SceneRenderMesh], device: (any MTLDevice)?) {
+        self.meshes = meshes
+        self.device = device
+    }
 
     var renderer: SceneSnapshotRenderer? {
         lock.lock()
@@ -253,7 +315,7 @@ private final class SnapshotRendererOwner: @unchecked Sendable {
     }
 
     func start() throws {
-        let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes)
         lock.lock()
         storedRenderer = renderer
         lock.unlock()

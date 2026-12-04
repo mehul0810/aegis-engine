@@ -19,9 +19,14 @@ enum SnapshotLabScene {
 
     static func run() throws {
         let meshes = try makeMeshes()
-        NativeSceneSnapshotApp.run(meshes: meshes, viewIdentifier: viewID,
-                                   title: "AEGIS Generic Scene Lab · Synthetic Content",
-                                   snapshotProvider: makeSnapshot)
+        if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
+            meshes: meshes, viewIdentifier: viewID,
+            title: "AEGIS Generic Scene Lab · Synthetic Content",
+            snapshotProvider: makeSnapshot
+        ) {
+            presentNativeHostStartupFailure(failure)
+            throw failure
+        }
     }
 
     private static func makeSnapshot(aspectRatio: Float, frameIdentifier: UInt64,
