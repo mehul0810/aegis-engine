@@ -61,6 +61,26 @@ manifest runtime, asynchronous asset streamer, or production readiness claim.
 
 ## Validation
 
-Pending final issue #55 validation. Record the exact tested revision, headless preflight results,
-native frame-boundary/resource-retirement evidence, and any unverified visible behavior here before
-merge.
+Tested engine revision: `73fcbdeb0341b463a362feda14920c793dd1fc5e`, based on latest confirmed
+`main` `6b4be6ead3d964ce927ea454dbb670afadc1a8ab`.
+
+- `swift test` passed: 260 tests, zero failures. The manual-preview Metal integration case waited
+  for an old draw to retire, updated both placements for one handle, preserved the unrelated prop
+  pixels and game snapshot, and rejected staged errors, identity changes, multiple changes and
+  overlap-budget overflow.
+- `swift build -c release` passed.
+- The standalone `Samples/PinnedScene` Release build passed with its exact package pin resolving to
+  this revision. Its seven game-state tests passed. `Scripts/check.py` and all three
+  `test-manual-preview-preflight.py` cases passed against the pinned executable.
+- Headless `--play-check`, `--overlay-layout-check` and `--play-render-check` passed. The objective
+  completion changed pixels, reset restored them, and the layout check reported a 14.79:1 minimum
+  text contrast ratio.
+- `python3 Scripts/test-capabilities.py` passed 39 checks.
+- `swift run -c release aegis-benchmark 320 200 20` passed on Apple M1 Max. It measured the generic
+  direct-SDR offscreen route (GPU median 0.11 ms, p95 0.12 ms; CPU submission plus GPU wait median
+  0.37 ms, p95 0.42 ms). This workload does not measure preview staging or visible cadence.
+
+No native foreground window was opened. Visible F5 behavior, physical Metal residency and
+cook-to-visible latency remain unverified. The upload-allocation failure rollback path was reviewed
+in source but was not fault-injected. The #61 manual keyboard and resize checks remain open and were
+not treated as passed.
