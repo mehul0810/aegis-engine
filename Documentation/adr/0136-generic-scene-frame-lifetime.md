@@ -1,8 +1,9 @@
-# ADR 0135: Submit-or-abandon lifetime for generic scene frames
+# ADR 0136: Submit-or-abandon lifetime for generic scene frames
 
 ## Status
 
-Proposed for issue #52 (2026-12-04). The public source break requires owner approval before merge.
+Accepted for issue #52 (2026-12-04). The owner delegated the renderer API choice and selected
+renderer-owned frame submission. This records the API decision; merge and release remain separate.
 
 ## Context
 
@@ -35,17 +36,33 @@ User completion callbacks can be registered only after submission. Rejecting cal
 unsubmitted frame prevents a closure that captures its frame from creating a cycle that would stop
 frame teardown from abandoning the command.
 
+## Caller migration
+
+This replaces the public `encode(..., command:)` overloads. The change is source-breaking by design:
+the old caller-owned command buffer could be submitted after its frame was abandoned, or submitted
+directly after its token was dropped. Either case bypasses the lifetime state and permits resource
+reuse while Metal work remains in flight.
+
+Replace caller-owned command creation, encode and commit with a renderer-owned frame:
+
+```swift
+let frame = try renderer.beginFrame()
+let statistics = try renderer.encode(snapshot: snapshot,
+                                     viewIdentifier: viewIdentifier,
+                                     layerMask: layerMask,
+                                     pass: pass,
+                                     frame: frame)
+try frame.submit()
+try frame.waitUntilCompleted() // optional when the caller needs synchronous readback
+```
+
+Pass the same frame to every view that belongs to one submitted command. Use
+`withRenderCommandEncoder`, `withBlitCommandEncoder`, or `withComputeCommandEncoder` for additional
+work, and use the frame's event-wait, drawable-presentation, and completion-handler methods when
+needed. The scoped surface does not expose arbitrary `MTLCommandBuffer` operations; add any missing
+operation as a frame method rather than returning the raw command.
+
 ## Costs and follow-up
-
-This replaces the public `encode(..., command:)` overloads. The change is source-breaking: preserving
-that path would let callers submit the raw command after an abandon, bypassing the lifetime contract.
-Callers migrate to `beginFrame()` and `SceneSnapshotFrame`. The scoped frame surface supports
-blit, render and compute encoders, event waits, drawable presentation, completion callbacks and
-synchronous waiting; it does not expose arbitrary `MTLCommandBuffer` operations. Add any missing
-operation as a scoped frame method rather than returning the raw command.
-
-Because this changes a public API, owner approval is required before the proposal is merged. Keep the
-pull request in draft until that decision and Metal-backed acceptance evidence are available.
 
 The renderer remains single-render-thread owned; this decision does not add parallel encoding.
 Metal tests gate command retirement with a shared event, verify that submitted multi-view slots stay
