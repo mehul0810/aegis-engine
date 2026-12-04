@@ -5,7 +5,7 @@ import Metal
 import MetalFX
 import simd
 
-private struct MixedFXCapture {
+struct MixedFXCapture {
     let color: [SIMD4<Float16>]
     let engineMotion: [SIMD4<Float>]
     let scalerMotion: [SIMD2<Float16>]
@@ -131,11 +131,17 @@ private final class MixedFXHarness {
         compute.dispatchThreads(.init(width: width, height: height, depth: 1),
                                 threadsPerThreadgroup: .init(width: 8, height: 8, depth: 1))
         compute.endEncoding()
+        // Capture the motion and reactive inputs before MetalFX consumes them so
+        // the CPU bridge check observes the exact values submitted to the scaler.
+        guard let inputCopy = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+        copyTexture(probe.texture, to: readbacks[1], stride: width * 16, using: inputCopy)
+        copyTexture(motion, to: readbacks[2], stride: width * 4, using: inputCopy)
+        copyTexture(reactive, to: readbacks[3], stride: Self.reactiveStride, using: inputCopy)
+        inputCopy.endEncoding()
         encodeScaler(scaler, to: output, shift: shift, reset: !frame.hasPreviousFrame, command: command)
         guard let copy = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-        let textures = [color, probe.texture, motion, reactive, output]
-        let strides = [width * 8, width * 16, width * 4, Self.reactiveStride, width * 16]
-        for index in textures.indices { copyTexture(textures[index], to: readbacks[index], stride: strides[index], using: copy) }
+        copyTexture(color, to: readbacks[0], stride: width * 8, using: copy)
+        copyTexture(output, to: readbacks[4], stride: width * 16, using: copy)
         copy.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -184,8 +190,266 @@ private func mixedFXRGB(_ value: SIMD4<Float16>) -> SIMD3<Float> {
     SIMD3(Float(value.x), Float(value.y), Float(value.z))
 }
 
+private func mixedFXReferenceFootprintVerdict(matchedControl: MixedFXReferenceVerdict,
+                                               wrongScaleControl: MixedFXReferenceVerdict,
+                                               actualWrongScaleError: MixedFXImageError,
+                                               tolerance: Float) -> MixedFXReferenceVerdict {
+    let actualMismatchWasMeasured = actualWrongScaleError.count > 0
+        && actualWrongScaleError.rms.isFinite && actualWrongScaleError.peak.isFinite
+    let actualWrongScaleChangedOutput = actualMismatchWasMeasured
+        && actualWrongScaleError.rms > tolerance
+    return MixedFXReferenceVerdict(
+        footprintMatched: matchedControl.usable && !wrongScaleControl.usable && actualWrongScaleChangedOutput,
+        convergenceRMS: [0], convergenceTolerance: tolerance)
+}
+
+private func verifyDroppedFootprintScaleFailsClosed() throws {
+    let tolerance: Float = 0.001
+    let matched = MixedFXReferenceVerdict(footprintMatched: true, convergenceRMS: [0],
+                                          convergenceTolerance: tolerance)
+    let wrongScale = MixedFXReferenceVerdict(footprintMatched: false, convergenceRMS: [0],
+                                             convergenceTolerance: tolerance)
+    var droppedScaleError = MixedFXImageError()
+    droppedScaleError.add(.zero)
+    let droppedScaleVerdict = mixedFXReferenceFootprintVerdict(matchedControl: matched,
+                                                               wrongScaleControl: wrongScale,
+                                                               actualWrongScaleError: droppedScaleError,
+                                                               tolerance: tolerance)
+    let missingMeasurementVerdict = mixedFXReferenceFootprintVerdict(matchedControl: matched,
+                                                                     wrongScaleControl: wrongScale,
+                                                                     actualWrongScaleError: MixedFXImageError(),
+                                                                     tolerance: tolerance)
+    guard !droppedScaleVerdict.usable, !missingMeasurementVerdict.usable else {
+        throw RenderError.badCommand("Dropped or missing actual reference scale control did not fail closed")
+    }
+}
+
+private struct MixedFXReferencePathFootprintControl {
+    let error: MixedFXImageError
+    let sampleCount: Int
+    let logicalTransientBytes: Int
+    let generationMilliseconds: Double
+}
+
+@available(macOS 14.4, *)
+private func measureReferencePathFootprint(device: any MTLDevice, layout: StreetLayout,
+                                           material: StreetFrontageMaterial,
+                                           table: SceneMeshResourceTable,
+                                           snapshot: BoxSceneSnapshot,
+                                           revealed: [Int]) throws -> MixedFXReferencePathFootprintControl {
+    let started = ProcessInfo.processInfo.systemUptime
+    // Increase only the control material's repetition rate so this tiny render
+    // crosses a known mip boundary through encodeBoxRasterReference itself.
+    guard let controlMaterial = StreetFrontageMaterial(
+        buildingIndex: material.buildingIndex, baseColor: material.baseColor,
+        metallicRoughnessMap: material.metallicRoughnessMap, factors: material.factors,
+        metersPerTile: 1.0, tile: material.tile) else { throw RenderError.resources }
+    let renderer = try StreetRenderer(device: device, color: ToneMapPass.sceneFormat, layout: layout,
+                                      frontageMaterial: controlMaterial, meshTable: table)
+    let width = 256, height = 144, sourceWidth = MixedFXHarness.width * 2
+    let pixels = Array(Set(revealed.map { index in
+        let x = (index % sourceWidth) * width / sourceWidth
+        let y = (index / sourceWidth) * height / (MixedFXHarness.height * 2)
+        return y * width + x
+    })).sorted()
+    guard pixels.count > 100 else { throw RenderError.badCommand("Actual reference-path footprint control lost its reveal mask") }
+    let oracle = try MixedFXImageReference(renderer: renderer, width: width, height: height,
+                                            inputWidth: width / 2, inputHeight: height / 2,
+                                            pixels: pixels)
+    var matched = try oracle.mean(scene: snapshot, grid: 1)
+    var mismatched = try oracle.mean(scene: snapshot, grid: 1, textureFootprintScale: .one)
+    let error = oracle.difference(matched, mismatched, selected: Array(pixels.indices))
+    matched.removeAll(keepingCapacity: false)
+    mismatched.removeAll(keepingCapacity: false)
+    guard error.count == pixels.count else {
+        throw RenderError.badCommand("Actual reference-path footprint control returned incomplete samples")
+    }
+    return MixedFXReferencePathFootprintControl(
+        error: error, sampleCount: error.count, logicalTransientBytes: oracle.logicalTransientBytes,
+        generationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1000)
+}
+
+@available(macOS 14.4, *)
+private final class MixedFXEvidence {
+    private static let maximumBytes = 96 * 1024 * 1024
+    private let directory: URL
+    private var writtenBytes = 0
+    private var fixtures = [[String: Any]]()
+
+    init(directory: URL) throws {
+        guard (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            throw RenderError.badCommand("MetalFX evidence directory must already exist")
+        }
+        let stems = ["front", "oblique"]
+        let suffixes = ["input.rgba16f", "reset.rgba16f", "temporal.rgba16f", "input.ppm",
+                        "current-only.ppm", "reset.ppm", "temporal.ppm", "reference-sparse.ppm", "samples.csv"]
+        let names = stems.flatMap { stem in suffixes.map { "\(stem)-\($0)" } } + ["manifest.json"]
+        guard names.allSatisfy({ !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }) else {
+            throw RenderError.badCommand("MetalFX evidence directory already contains a reserved output name")
+        }
+        self.directory = directory
+    }
+
+    private func write(_ data: Data, name: String) throws {
+        guard data.count <= Self.maximumBytes - writtenBytes else {
+            throw RenderError.badCommand("MetalFX evidence exceeded its 96 MiB output budget")
+        }
+        try data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+        writtenBytes += data.count
+    }
+
+    private func rawHalf(_ pixels: [SIMD4<Float16>]) -> Data {
+        pixels.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return Data() }
+            return Data(bytes: UnsafeRawPointer(base), count: buffer.count * MemoryLayout<SIMD4<Float16>>.stride)
+        }
+    }
+
+    private func ppm(width: Int, height: Int, pixel: (Int) -> SIMD3<Float>) -> Data {
+        var data = Data("P6\n\(width) \(height)\n255\n".utf8)
+        data.reserveCapacity(data.count + width * height * 3)
+        for index in 0..<(width * height) {
+            let color = pixel(index)
+            data.append(Self.sRGB(color.x))
+            data.append(Self.sRGB(color.y))
+            data.append(Self.sRGB(color.z))
+        }
+        return data
+    }
+
+    private static func sRGB(_ linear: Float) -> UInt8 {
+        let finite = linear.isFinite ? max(0, linear) : 0
+        let mapped = finite / (1 + finite)
+        let value = mapped <= 0.0031308 ? 12.92 * mapped : 1.055 * pow(mapped, 1 / 2.4) - 0.055
+        return UInt8((max(0, min(1, value)) * 255).rounded())
+    }
+
+    func writeCapture(oblique: Bool, frame: MixedFXCapture, reference: [SIMD3<Float>],
+                      revealed: [Int], selected: [Int], shift: SIMD2<Float>, referenceUsable: Bool,
+                      referenceGenerationMS: Double, referenceError: Float, coarseError: Float,
+                      intermediateError: Float, referencePeak: Float,
+                      referencePathWrongScaleRMS: Float, referencePathWrongScalePeak: Float,
+                      referencePathSampleCount: Int, referencePathLogicalBytes: Int,
+                      referencePathGenerationMS: Double) throws {
+        let stem = oblique ? "oblique" : "front"
+        let inputWidth = MixedFXHarness.width, inputHeight = MixedFXHarness.height
+        let width = inputWidth * 2, height = inputHeight * 2
+        try write(rawHalf(frame.color), name: "\(stem)-input.rgba16f")
+        try write(rawHalf(frame.resetControl), name: "\(stem)-reset.rgba16f")
+        try write(rawHalf(frame.reconstructed), name: "\(stem)-temporal.rgba16f")
+        try write(ppm(width: inputWidth, height: inputHeight) { mixedFXRGB(frame.color[$0]) },
+                  name: "\(stem)-input.ppm")
+        try write(ppm(width: width, height: height) {
+            mixedFXBilinear(frame.color, width: inputWidth, height: inputHeight, outputPixel: $0, shift: shift)
+        }, name: "\(stem)-current-only.ppm")
+        try write(ppm(width: width, height: height) { mixedFXRGB(frame.resetControl[$0]) },
+                  name: "\(stem)-reset.ppm")
+        try write(ppm(width: width, height: height) { mixedFXRGB(frame.reconstructed[$0]) },
+                  name: "\(stem)-temporal.ppm")
+        var sparse = Data("P6\n\(width) \(height)\n255\n".utf8)
+        let headerCount = sparse.count
+        sparse.append(Data(repeating: 0, count: width * height * 3))
+        var csv = "output_x,output_y,reference_r,reference_g,reference_b,current_only_r,current_only_g,current_only_b,reset_r,reset_g,reset_b,temporal_r,temporal_g,temporal_b\n"
+        for index in selected {
+            guard revealed.indices.contains(index), reference.indices.contains(index) else {
+                throw RenderError.badCommand("MetalFX evidence sample index escaped the frozen mask")
+            }
+            let outputPixel = revealed[index]
+            let referenceColor = reference[index]
+            let currentColor = mixedFXBilinear(frame.color, width: inputWidth, height: inputHeight,
+                                               outputPixel: outputPixel, shift: shift)
+            let resetColor = mixedFXRGB(frame.resetControl[outputPixel])
+            let temporalColor = mixedFXRGB(frame.reconstructed[outputPixel])
+            let red = outputPixel % width, green = outputPixel / width
+            let offset = headerCount + (green * width + red) * 3
+            sparse[offset] = Self.sRGB(referenceColor.x)
+            sparse[offset + 1] = Self.sRGB(referenceColor.y)
+            sparse[offset + 2] = Self.sRGB(referenceColor.z)
+            csv += String(format: "%d,%d,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g,%.7g\n",
+                          red, green, referenceColor.x, referenceColor.y, referenceColor.z,
+                          currentColor.x, currentColor.y, currentColor.z,
+                          resetColor.x, resetColor.y, resetColor.z,
+                          temporalColor.x, temporalColor.y, temporalColor.z)
+        }
+        try write(sparse, name: "\(stem)-reference-sparse.ppm")
+        try write(Data(csv.utf8), name: "\(stem)-samples.csv")
+        fixtures.append([
+            "name": oblique ? "oblique-asymmetric" : "front-checker",
+            "frameIndex": 5, "shiftPixels": [shift.x, shift.y],
+            "inputDimensions": [inputWidth, inputHeight], "outputDimensions": [width, height],
+            "maskPixelCount": selected.count,
+            "maskFingerprintFNV1a": mixedFXMaskFingerprint(selected.map { revealed[$0] }),
+            "referenceUsableAtRecoveryPlus2": referenceUsable,
+            "referenceGenerationMilliseconds": referenceGenerationMS,
+            "convergenceRMS": ["4to8": coarseError, "8to16": intermediateError, "16to32": referenceError],
+            "convergencePeak16to32": referencePeak,
+            "actualReferencePathWrongScaleRMS": referencePathWrongScaleRMS,
+            "actualReferencePathWrongScalePeak": referencePathWrongScalePeak,
+            "actualReferencePathControlSamples": referencePathSampleCount,
+            "actualReferencePathControlLogicalBytes": referencePathLogicalBytes,
+            "actualReferencePathControlGenerationMilliseconds": referencePathGenerationMS,
+            "actualReferencePathControlMetersPerTile": 1.0,
+            "actualReferencePathControlOutputDimensions": [256, 144],
+            "outputs": ["\(stem)-input.rgba16f", "\(stem)-reset.rgba16f", "\(stem)-temporal.rgba16f",
+                        "\(stem)-input.ppm", "\(stem)-current-only.ppm", "\(stem)-reset.ppm",
+                        "\(stem)-temporal.ppm", "\(stem)-reference-sparse.ppm", "\(stem)-samples.csv"]
+        ])
+    }
+
+    func updateReferenceVerdict(oblique: Bool, usable: Bool) {
+        let name = oblique ? "oblique-asymmetric" : "front-checker"
+        guard let index = fixtures.lastIndex(where: { ($0["name"] as? String) == name }) else { return }
+        fixtures[index]["referenceUsableOverall"] = usable
+    }
+
+    func finish(buildRevision: String, device: String, temporalSupported: Bool,
+                spatialSupported: Bool, qualityAccepted: Bool?) throws {
+        let manifest: [String: Any] = [
+            "schemaVersion": 1, "buildRevision": buildRevision,
+            "device": device, "physicalMemoryBytes": ProcessInfo.processInfo.physicalMemory,
+            "metalFXTemporalAvailable": temporalSupported, "metalFXSpatialAvailable": spatialSupported,
+            "hardwareTiers": [
+                ["tier": "M1 Max 32 GB", "testedHere": device.localizedCaseInsensitiveContains("M1 Max")],
+                ["tier": "base M1 8 GB", "testedHere": false, "featureAvailability": "not measured in this run"]
+            ],
+            "qualityAccepted": qualityAccepted as Any? ?? NSNull(),
+            "sampling": ["outputResolution": [1280, 720], "inputResolution": [640, 360],
+                         "referenceGrids": [4, 8, 16, 32], "jitter": "centered Cartesian stratification",
+                         "textureFootprintScale": [2, 2], "frozenTolerance": "max(0.001, 0.1 * current-only RGB RMS)",
+                         "maximumRevealPixels": 32768, "maximumReadbackBytes": 7372800,
+                         "maximumReferenceRenders": 1378,
+                         "maximumReferencePixelSamples": 45154304,
+                         "maximumOracleLogicalBytesPerFixture": 32 * 1024 * 1024],
+            "fixtureInputs": [
+                "8 serial frames; actor z=-0.68 for frames 0–2 then z=0.68 for 3–6; frame 7 camera cut",
+                "front material is 64×64 4-pixel checker; oblique material is 64×64 asymmetric checker",
+                "camera base eye=(2,2.2,pan+viewpoint), target=(9,2.2,pan); oblique viewpoint=-1.5",
+                "pattern generation: Benchmarks/GPU/MixedTemporalReference.swift mixedFixture(oblique:)",
+                "jitter sequence: Benchmarks/GPU/MixedMetalFXReference.swift mixedShifts"
+            ],
+            "fixtures": fixtures, "evidenceBytes": writtenBytes, "evidenceBudgetBytes": Self.maximumBytes,
+            "imageEncoding": "PPM previews use Reinhard then sRGB; reference-sparse images color only the frozen reference samples",
+            "rawEncoding": "native little-endian RGBA16Float bytes"
+        ]
+        let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+        try write(data, name: "manifest.json")
+        print("Saved \(writtenBytes) bytes of bounded MetalFX inputs, images, samples and manifest to \(directory.path).")
+    }
+}
+
 private func mixedFXActor(_ value: SIMD4<Float16>) -> Bool {
     Float(value.x) > Float(value.y) * 2 + 0.05
+}
+
+private func mixedFXMaskFingerprint(_ pixels: [Int]) -> String {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for pixel in pixels {
+        for shift in stride(from: 0, through: 24, by: 8) {
+            hash ^= UInt64((pixel >> shift) & 0xff)
+            hash &*= 0x100000001b3
+        }
+    }
+    return String(format: "%016llx", hash)
 }
 
 @available(macOS 14.4, *)
@@ -199,27 +463,62 @@ private func checkMixedFXMotion(_ frame: MixedFXCapture, delta: SIMD2<Float>) th
         let expected = SIMD2(Float16(velocity.x), Float16(velocity.y))
         let mask = frame.reactive[pixel / width * MixedFXHarness.reactiveStride + pixel % width]
         guard vector == expected, mask == (source.z == 1 && source.w == 1 ? 0 : 255) else {
-            throw RenderError.badCommand("Mixed MetalFX input bridge disagreed with CPU reference")
+            throw RenderError.badCommand("Mixed MetalFX input bridge disagreed at pixel \(pixel): source \(source), delta \(delta), GPU vector \(vector), expected \(expected), mask \(mask)")
         }
         if mask == 0 { paired += 1 }
     }
     return paired
 }
 
-func runMixedMetalFXReference(compareImageQuality: Bool = false) throws {
+func runMixedMetalFXReference(compareImageQuality: Bool = false, evidenceDirectory: URL? = nil) throws {
     guard #available(macOS 14.4, *), let device = MTLCreateSystemDefaultDevice() else { throw RenderError.unavailable }
-    let front = try runMixedMetalFXTrial(device: device, oblique: false, compareImageQuality: compareImageQuality)
+    let build = ProcessInfo.processInfo.environment["AEGIS_BUILD_REVISION"] ?? "not supplied"
+    let temporalSupported = MTLFXTemporalScalerDescriptor.supportsDevice(device)
+    let spatialSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
+    print("Build revision: \(build). Metal device: \(device.name). MetalFX temporal: \(temporalSupported ? "available" : "unavailable"); spatial: \(spatialSupported ? "available" : "unavailable").")
+    guard temporalSupported else { throw RenderError.badCommand("Current Metal device does not support the temporal scaler required by this benchmark") }
+    if compareImageQuality { try verifyDroppedFootprintScaleFailsClosed() }
+    let evidence = try evidenceDirectory.map(MixedFXEvidence.init)
+    let front = try runMixedMetalFXTrial(device: device, oblique: false, compareImageQuality: compareImageQuality,
+                                         evidence: evidence)
     if compareImageQuality {
-        let oblique = try runMixedMetalFXTrial(device: device, oblique: true, compareImageQuality: true)
-        print(front && oblique ? "Mixed MetalFX passed the reveal quality gates on both fixtures."
-                               : "Mixed MetalFX rejected by the reveal quality gate. Runtime defaults remain unchanged.")
+        let oblique = try runMixedMetalFXTrial(device: device, oblique: true, compareImageQuality: true,
+                                              evidence: evidence)
+        let passed = front && oblique
+        try evidence?.finish(buildRevision: build, device: device.name,
+                             temporalSupported: temporalSupported, spatialSupported: spatialSupported,
+                             qualityAccepted: passed)
+        print(passed ? "Mixed MetalFX passed the reveal quality gates on both fixtures."
+                     : "Mixed MetalFX rejected by the reveal quality gate. Runtime defaults remain unchanged.")
+        guard passed else { throw RenderError.badCommand("Mixed MetalFX reference verdict or reveal quality gate rejected") }
+    } else {
+        try evidence?.finish(buildRevision: build, device: device.name,
+                             temporalSupported: temporalSupported, spatialSupported: spatialSupported,
+                             qualityAccepted: nil)
     }
 }
 
 @available(macOS 14.4, *)
-private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareImageQuality: Bool) throws -> Bool {
+private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareImageQuality: Bool,
+                                  evidence: MixedFXEvidence?) throws -> Bool {
     let (layout, material, table, handle) = try mixedFixture(oblique: oblique)
     let experiment = try MixedFXHarness(device: device, layout: layout, material: material, table: table)
+    let footprintControl: MixedFXAnalyticFootprintControl?
+    if compareImageQuality {
+        let control = try MixedFXAnalyticFootprintControl.run(renderer: experiment.renderer)
+        footprintControl = control
+        print(String(format: "Known-frequency cosine control through Street.metal frontage sampler (%@ fixture): expected LOD %.3f; analytic input/corrected/wrong averages %.6f/%.6f/%.6f; GPU center samples input/corrected/wrong %.6f/%.6f/%.6f against numerical mip values %.6f/%.6f; correct-footprint max error %.6f, deliberate wrong-scale peak error %.6f; 2D oblique control max/mismatch %.6f/%.6f; GPU probe total %.4f ms. Midpoint 1→2 error %.6f, 16-sample analytic error %.6f. Wrong-scale and unconverged verdicts rejected.",
+                     oblique ? "oblique" : "front", control.expectedLOD, control.inputAverage,
+                     control.correctedOutputAverage, control.mismatchedOutputAverage,
+                     control.gpuInputSample, control.gpuCorrectedOutputSample, control.gpuMismatchedSample,
+                     control.gpuExpectedInputSample, control.gpuExpectedMismatchedSample,
+                     control.matchedMaximumError, control.mismatchedPeakError,
+                     control.obliqueMaximumError, control.obliqueMismatchedPeakError,
+                     control.gpuControlMilliseconds, abs(control.coarseAverage - control.mediumAverage),
+                     abs(control.fineAverage - control.inputAverage)))
+    } else {
+        footprintControl = nil
+    }
     let width = MixedFXHarness.width, height = MixedFXHarness.height
     let outWidth = width * 2
     print("\(device.name), mixed MetalFX temporal encode at \(width) × \(height) to \(outWidth) × \(height * 2).")
@@ -234,9 +533,16 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
     var previousShift: SIMD2<Float>?
     var previousColor: [SIMD4<Float16>]?
     var revealed: [Int] = []
+    var referenceSampleIndices: [Int] = []
     var times: [Double] = []
     var reference: [SIMD3<Float>] = []
     var convergence = MixedFXImageError()
+    var coarseConvergence = MixedFXImageError()
+    var intermediateConvergence = MixedFXImageError()
+    var referencePathFootprintControl: MixedFXReferencePathFootprintControl?
+    var referenceFootprintMatched = false
+    var referenceConverged = false
+    var referenceGenerationMS: Double?
     var passesQuality = true
     for index in 0..<8 {
         let shift = mixedShifts[index % mixedShifts.count]
@@ -282,20 +588,71 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
                 revealed.append((pixel / width * 2 + 1) * outWidth + (pixel % width * 2 + 1))
             }
             guard revealed.count > 100 else { throw RenderError.badCommand("Mixed MetalFX reveal lacked samples") }
-            print("Reveal: \(revealed.count) wall samples projected behind the prior rigid actor; all marked reactive.")
+            print("Reveal: \(revealed.count) wall samples projected behind the prior rigid actor; all marked reactive. Frozen mask FNV-1a \(mixedFXMaskFingerprint(revealed)).")
             if compareImageQuality {
+                let pathControl = try measureReferencePathFootprint(device: device, layout: layout,
+                                                                    material: material, table: table,
+                                                                    snapshot: snapshot, revealed: revealed)
+                referencePathFootprintControl = pathControl
                 let oracle = try MixedFXImageReference(renderer: experiment.renderer, width: outWidth, height: height * 2,
-                                                        pixels: revealed)
-                reference = try oracle.mean(scene: snapshot, grid: 8)
-                let coarse = try oracle.mean(scene: snapshot, grid: 4)
-                // The wall and actor both remain stationary in world space from reveal through tail.
-                for sample in reference.indices where reference[sample].x <= reference[sample].y * 2 + 0.05 {
-                    convergence.add(reference[sample] - coarse[sample])
+                                                        inputWidth: width, inputHeight: height, pixels: revealed)
+                let expectedScale = SIMD2(Float(outWidth) / Float(width), Float(height * 2) / Float(height))
+                let scaleMatches = oracle.textureFootprintScale == expectedScale
+                guard let footprintControl else { throw RenderError.badCommand("Known-frequency footprint control was not run") }
+                let probeMatched = MixedFXReferenceVerdict(
+                    footprintMatched: scaleMatches && footprintControl.matchedMaximumError <= 0.001,
+                    convergenceRMS: [Float(footprintControl.matchedMaximumError)], convergenceTolerance: 0.001)
+                let wrongScale = MixedFXReferenceVerdict(
+                    footprintMatched: footprintControl.mismatchedPeakError <= 0.001,
+                    convergenceRMS: [0], convergenceTolerance: 0.001)
+                let actualFootprintVerdict = mixedFXReferenceFootprintVerdict(
+                    matchedControl: probeMatched, wrongScaleControl: wrongScale,
+                    actualWrongScaleError: pathControl.error, tolerance: 0.001)
+                let referenceStarted = ProcessInfo.processInfo.systemUptime
+                var maskReference = try oracle.mean(scene: snapshot, grid: 4)
+                // Freeze one wall-only subset from a deterministic reference pass
+                // and reuse those exact output pixels at every density and candidate.
+                referenceSampleIndices = maskReference.indices.filter {
+                    maskReference[$0].x <= maskReference[$0].y * 2 + 0.05
                 }
-                guard convergence.count > 100 else { throw RenderError.badCommand("Mixed MetalFX reference lacked revealed wall samples") }
-                print(String(format: "%@ reference convergence on %d wall samples, RMS %.6f, peak %.6f.",
-                             oblique ? "Oblique asymmetric" : "Front checker", convergence.count,
-                             convergence.rms, convergence.peak))
+                guard referenceSampleIndices.count > 100 else {
+                    throw RenderError.badCommand("Mixed MetalFX reference lacked revealed wall samples")
+                }
+                maskReference.removeAll(keepingCapacity: false)
+                var grid4 = try oracle.mean(scene: snapshot, grid: 4)
+                var grid8 = try oracle.mean(scene: snapshot, grid: 8)
+                coarseConvergence = oracle.difference(grid4, grid8, selected: referenceSampleIndices)
+                grid4.removeAll(keepingCapacity: false)
+                var grid16 = try oracle.mean(scene: snapshot, grid: 16)
+                intermediateConvergence = oracle.difference(grid8, grid16, selected: referenceSampleIndices)
+                grid8.removeAll(keepingCapacity: false)
+                reference = try oracle.mean(scene: snapshot, grid: 32)
+                convergence = oracle.difference(grid16, reference, selected: referenceSampleIndices)
+                grid16.removeAll(keepingCapacity: false)
+                referenceGenerationMS = (ProcessInfo.processInfo.systemUptime - referenceStarted) * 1000
+                if !actualFootprintVerdict.usable {
+                    referenceFootprintMatched = false
+                    passesQuality = false
+                    print(String(format: "Reference verdict unusable: output/input scale %@; helper-control error %.6f; synthetic wrong-scale peak %.6f; actual encodeBoxRasterReference wrong-scale RMS/peak %.6f/%.6f across %d samples; verdicts %@/%@.",
+                                 scaleMatches ? "2×/2×" : "mismatch", footprintControl.matchedMaximumError,
+                                 footprintControl.mismatchedPeakError, pathControl.error.rms,
+                                 pathControl.error.peak, pathControl.sampleCount,
+                                 wrongScale.usable ? "incorrectly usable" : "rejected",
+                                 actualFootprintVerdict.usable ? "incorrectly usable" : "rejected"))
+                } else {
+                    referenceFootprintMatched = true
+                    referenceConverged = intermediateConvergence.rms < coarseConvergence.rms
+                        && convergence.rms < intermediateConvergence.rms
+                    print(String(format: "%@ reference generation %.1f ms; output-space convention 1280×720, corrected texture gradients × %.1f/×%.1f, centered Cartesian jitter; logical temporary budget %.2f MiB. Frozen wall mask %d samples, FNV-1a %@. Density error 4→8 RMS/peak %.6f/%.6f; 8→16 %.6f/%.6f; 16→32 %.6f/%.6f. Actual encodeBoxRasterReference wrong-scale RMS/peak %.6f/%.6f, %d samples, control tile %.2f m.",
+                                 oblique ? "Oblique asymmetric" : "Front checker", referenceGenerationMS ?? 0,
+                                 oracle.textureFootprintScale.x, oracle.textureFootprintScale.y,
+                                 Double(oracle.logicalTransientBytes) / 1_048_576, referenceSampleIndices.count,
+                                 mixedFXMaskFingerprint(referenceSampleIndices.map { revealed[$0] }),
+                                 coarseConvergence.rms, coarseConvergence.peak,
+                                 intermediateConvergence.rms, intermediateConvergence.peak,
+                                 convergence.rms, convergence.peak,
+                                 pathControl.error.rms, pathControl.error.peak, pathControl.sampleCount, 1.0))
+                }
             }
         }
         if (3...6).contains(index) {
@@ -311,30 +668,71 @@ private func runMixedMetalFXTrial(device: any MTLDevice, oblique: Bool, compareI
         }
         if compareImageQuality, (3...6).contains(index) {
             var scalerError = MixedFXImageError(), resetError = MixedFXImageError(), bilinearError = MixedFXImageError()
-            for index in reference.indices {
+            for index in referenceSampleIndices {
                 let target = reference[index]
-                if target.x > target.y * 2 + 0.05 { continue }
                 let pixel = revealed[index]
                 scalerError.add(mixedFXRGB(frame.reconstructed[pixel]) - target)
                 resetError.add(mixedFXRGB(frame.resetControl[pixel]) - target)
                 bilinearError.add(mixedFXBilinear(frame.color, width: width, height: height, outputPixel: pixel, shift: shift) - target)
             }
-            let converged = convergence.rms <= max(0.001, bilinearError.rms * 0.1)
-            let improves = scalerError.rms <= bilinearError.rms
-            let controlled = scalerError.rms <= resetError.rms + convergence.rms
-                && scalerError.peak <= resetError.peak + convergence.peak
-            passesQuality = passesQuality && converged && improves && controlled
-            print(String(format: "Reveal +%d against supersampled output [bilinear/reset/temporal] RMS %.6f / %.6f / %.6f, peak %.6f / %.6f / %.6f. %@",
-                         index - 3, bilinearError.rms, resetError.rms, scalerError.rms,
-                         bilinearError.peak, resetError.peak, scalerError.peak,
-                         converged && improves && controlled ? "Accepted." : "Rejected."))
+            let convergenceTolerance = max(0.001, bilinearError.rms * 0.1)
+            let verdict = MixedFXReferenceVerdict(footprintMatched: referenceFootprintMatched,
+                                                  convergenceRMS: [convergence.rms],
+                                                  convergenceTolerance: convergenceTolerance)
+            let converging = intermediateConvergence.rms < coarseConvergence.rms
+                && convergence.rms < intermediateConvergence.rms
+            if !verdict.usable || !converging {
+                passesQuality = false
+                referenceConverged = false
+                print(String(format: "Reveal +%d reference verdict unusable: convergence tolerance %.6f; 4→8 RMS %.6f, 8→16 %.6f, 16→32 %.6f. Temporal/reset/current-only image errors withheld.",
+                             index - 3, convergenceTolerance, coarseConvergence.rms,
+                             intermediateConvergence.rms, convergence.rms))
+            } else {
+                let improves = scalerError.rms <= bilinearError.rms
+                let controlled = scalerError.rms <= resetError.rms + convergence.rms
+                    && scalerError.peak <= resetError.peak + convergence.peak
+                passesQuality = passesQuality && improves && controlled
+                print(String(format: "Reveal +%d errors vs converged 32× reference [current-only/reset/temporal] RMS %.6f / %.6f / %.6f, peak %.6f / %.6f / %.6f; preserved gates RMS tolerance %.6f and reference-error bounds %.6f/%.6f. %@",
+                             index - 3, bilinearError.rms, resetError.rms, scalerError.rms,
+                             bilinearError.peak, resetError.peak, scalerError.peak,
+                             convergenceTolerance, convergence.rms, convergence.peak,
+                             improves && controlled ? "Accepted." : "Rejected."))
+            }
+        }
+        if compareImageQuality, index == 5, let evidence {
+            guard let referencePathFootprintControl else {
+                throw RenderError.badCommand("Actual reference-path footprint control was not retained")
+            }
+            try evidence.writeCapture(oblique: oblique, frame: frame, reference: reference,
+                                      revealed: revealed, selected: referenceSampleIndices, shift: shift,
+                                      referenceUsable: referenceFootprintMatched && referenceConverged,
+                                      referenceGenerationMS: referenceGenerationMS ?? 0,
+                                      referenceError: convergence.rms,
+                                      coarseError: coarseConvergence.rms,
+                                      intermediateError: intermediateConvergence.rms,
+                                      referencePeak: convergence.peak,
+                                      referencePathWrongScaleRMS: referencePathFootprintControl.error.rms,
+                                      referencePathWrongScalePeak: referencePathFootprintControl.error.peak,
+                                      referencePathSampleCount: referencePathFootprintControl.sampleCount,
+                                      referencePathLogicalBytes: referencePathFootprintControl.logicalTransientBytes,
+                                      referencePathGenerationMS: referencePathFootprintControl.generationMilliseconds)
         }
         previousShift = shift
         previousColor = frame.color
     }
+    if compareImageQuality {
+        evidence?.updateReferenceVerdict(oblique: oblique,
+                                         usable: referenceFootprintMatched && referenceConverged)
+    }
     guard let stats = FrameStatistics(milliseconds: times) else { throw RenderError.resources }
     print(String(format: "Eight serial commands with input/output readback, GPU p50/p95 %.4f/%.4f ms.",
                  stats.medianMilliseconds, stats.p95Milliseconds))
+    if compareImageQuality {
+        print(String(format: "Reference status for %@ fixture: %@. Oracle generation %.1f ms; runtime timings above exclude the oracle.",
+                     oblique ? "oblique asymmetric" : "front checker",
+                     referenceFootprintMatched && referenceConverged ? "usable; density convergence evaluated independently" : "unusable",
+                     referenceGenerationMS ?? 0))
+    }
     print("Mixed MetalFX input and reset controls passed. Reveal differences measure history sensitivity on this fixture.")
     return passesQuality
 }
