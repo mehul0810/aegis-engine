@@ -208,6 +208,114 @@ final class NativeHostLifecycleTests: XCTestCase {
         }
     }
 
+    func testNativeSnapshotSessionConfigurationsAreAppliedAndEnforcedWithoutAWindow() async throws {
+        let configurations = try [
+            makeConfiguration(stepInterval: 0.125, maximumElapsed: 0.75,
+                              maximumSteps: 2, maximumResources: 1),
+            makeConfiguration(stepInterval: 0.25, maximumElapsed: 1.0,
+                              maximumSteps: 3, maximumResources: 3)
+        ]
+
+        for (index, configuration) in configurations.enumerated() {
+            let events = EventLog()
+            let renderer = EngineSubsystem(identifier: "renderer", start: {
+                events.append("+renderer")
+                if index == 0 && events.values.count == 1 {
+                    throw StartupFailure.injected("renderer")
+                }
+            }, stop: { events.append("-renderer") })
+            let runtime = try makeNativeSnapshotRuntime(configuration: configuration,
+                                                        rendererSubsystem: renderer)
+            XCTAssertEqual(runtime.configuration, configuration)
+            let lifecycle = NativeHostLifecycle(runtime: runtime)
+
+            if index == 0 {
+                XCTAssertThrowsError(try lifecycle.start()) { error in
+                    let failure = error as? EngineSubsystemStartFailure
+                    XCTAssertEqual(failure?.subsystemIdentifier, "renderer")
+                    XCTAssertEqual(failure?.underlyingError as? StartupFailure, .injected("renderer"))
+                }
+                XCTAssertEqual(runtime.state, .created)
+                XCTAssertEqual(runtime.ownedResourceCount, 0)
+                XCTAssertEqual(events.values, ["+renderer"])
+            }
+
+            // Startup can retry with the already validated configuration. No window or renderer
+            // resource is left behind by the failed first attempt.
+            try lifecycle.start()
+            XCTAssertEqual(runtime.state, .running)
+            XCTAssertEqual(events.values, index == 0 ? ["+renderer", "+renderer"] : ["+renderer"])
+
+            var clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
+            let advance = try runtime.advance(clock: &clock,
+                                              elapsedSeconds: configuration.fixedStepClock.maximumElapsedPerAdvance)
+            XCTAssertEqual(advance.fixedSteps,
+                           configuration.fixedStepClock.maximumStepsPerAdvance)
+            XCTAssertEqual(advance.stepLimitDroppedSeconds,
+                           index == 0 ? 0.5 : 0.25, accuracy: 0.000_001)
+
+            var incompatibleClock = FixedStepClock()
+            XCTAssertThrowsError(try runtime.advance(clock: &incompatibleClock,
+                                                     elapsedSeconds: 1.0 / 60.0)) {
+                XCTAssertEqual($0 as? EngineRuntimeError, .clockConfigurationMismatch)
+            }
+
+            var handles: [EngineResourceHandle<MarkerResource>] = []
+            for _ in 0..<configuration.maximumOwnedResources {
+                handles.append(try runtime.retainResource(MarkerResource()))
+            }
+            XCTAssertEqual(runtime.ownedResourceCount, configuration.maximumOwnedResources)
+            XCTAssertThrowsError(try runtime.retainResource(MarkerResource())) {
+                XCTAssertEqual($0 as? EngineRuntimeError,
+                               .ownedResourceLimitReached(limit: configuration.maximumOwnedResources))
+            }
+
+            guard case let .stopped(releasedCount, _, _) = await lifecycle.shutdown(timeout: 2) else {
+                XCTFail("configured snapshot session did not stop cleanly")
+                continue
+            }
+            XCTAssertEqual(releasedCount, configuration.maximumOwnedResources)
+            XCTAssertEqual(runtime.state, .stopped)
+            XCTAssertEqual(runtime.ownedResourceCount, 0)
+            XCTAssertEqual(events.values, index == 0
+                           ? ["+renderer", "+renderer", "-renderer"]
+                           : ["+renderer", "-renderer"])
+        }
+    }
+
+    func testNativeSessionConfigurationAcceptsExactBoundsAndRejectsInvalidValues() throws {
+        let maximumStepClock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: 0.001,
+            maximumElapsedPerAdvance: 0.256,
+            maximumStepsPerAdvance: EngineConfiguration.maximumStepsPerAdvance
+        ))
+        XCTAssertNotNil(EngineConfiguration(fixedStepClock: maximumStepClock, maximumOwnedResources: 1))
+        XCTAssertNotNil(EngineConfiguration(maximumOwnedResources: EngineConfiguration.maximumResourceLimit))
+
+        XCTAssertNil(EngineConfiguration(maximumOwnedResources: 0))
+        XCTAssertNil(EngineConfiguration(maximumOwnedResources: EngineConfiguration.maximumResourceLimit + 1))
+        let overLimitClock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: 0.001,
+            maximumElapsedPerAdvance: 0.257,
+            maximumStepsPerAdvance: EngineConfiguration.maximumStepsPerAdvance + 1
+        ))
+        XCTAssertNil(EngineConfiguration(fixedStepClock: overLimitClock, maximumOwnedResources: 1))
+        XCTAssertNil(FixedStepClock.Configuration(stepIntervalSeconds: 0,
+                                                  maximumElapsedPerAdvance: 0.1,
+                                                  maximumStepsPerAdvance: 1))
+    }
+
+    private func makeConfiguration(stepInterval: Double, maximumElapsed: Double,
+                                   maximumSteps: Int, maximumResources: Int) throws -> EngineConfiguration {
+        let clock = try XCTUnwrap(FixedStepClock.Configuration(
+            stepIntervalSeconds: stepInterval,
+            maximumElapsedPerAdvance: maximumElapsed,
+            maximumStepsPerAdvance: maximumSteps
+        ))
+        return try XCTUnwrap(EngineConfiguration(fixedStepClock: clock,
+                                                 maximumOwnedResources: maximumResources))
+    }
+
     private func makeRuntime(graph: [EngineSubsystem]) throws -> EngineRuntime {
         let jobConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
             maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))
