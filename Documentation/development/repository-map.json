@@ -1,0 +1,262 @@
+{
+  "schemaVersion": 1,
+  "targetSummaries": {
+    "AegisPhysicsBridge": "Narrow C++ bridge to the pinned Jolt Physics dependency.",
+    "AegisPhysics": "Swift physics wrapper and bounded world handles.",
+    "AegisPhysicsTests": "Regression tests for the public physics wrapper.",
+    "AegisCore": "Platform-independent simulation, input, world coordinates, streaming, and runtime contracts.",
+    "AegisAssets": "Bounded data-only scene and mesh readers, plus asset validation and catalog APIs.",
+    "AegisMetal": "Metal rendering implementation and canonical shader resources.",
+    "AegisPlatform": "AppKit host, native input collection, presentation, and lifecycle integration.",
+    "AegisDemo": "Interactive native engineering sample; procedural fixtures are not production game content.",
+    "AegisBenchmark": "Offscreen Metal experiments, asset compiler commands, and engineering measurements.",
+    "AegisCoreTests": "Unit and security tests for Core and Assets.",
+    "AegisRenderTests": "Rendering, Metal, and Platform tests."
+  },
+  "workflows": [
+    {
+      "topic": "Input and action mapping",
+      "status": "Implemented",
+      "entry": "Sources/Core/ActionInput.swift",
+      "tests": "Tests/Unit/ActionInputTests.swift",
+      "docs": "Documentation/adr/0134-per-tick-action-input.md",
+      "scope": "Maps bounded key and controller events to game-defined actions on fixed simulation ticks. NativeStreetApp still handles its lab controls separately; it does not yet adapt native events to ActionInput."
+    },
+    {
+      "topic": "Tile-local pathfinding reference",
+      "status": "Implemented",
+      "entry": "Sources/Core/WalkabilityTile.swift",
+      "tests": "Tests/Unit/WalkabilityTileTests.swift",
+      "docs": "Documentation/architecture/runtime-plan.md",
+      "scope": "Internal AegisCore reference with bounded breadth-first routing inside one tile. It is not public consumer API and does not cover cross-sector navigation."
+    },
+    {
+      "topic": "Consumer-facing navigation API",
+      "status": "Planned",
+      "entry": "Sources/Navigation",
+      "docs": "Documentation/architecture/runtime-plan.md",
+      "scope": "There is no public AegisNavigation product, navmesh, or game-level route planner. The roadmap calls for navigation continuity evidence in a consuming game."
+    },
+    {
+      "topic": "Physics",
+      "status": "Implemented",
+      "entry": "Sources/Physics/Swift/PhysicsWorld.swift",
+      "tests": "Tests/Physics/PhysicsWorldTests.swift",
+      "docs": "Documentation/adr/0090-physics-world-lifecycle-budget.md",
+      "scope": "Experimental bounded Jolt box worlds and virtual capsule controllers; this is not a production vehicle or character-physics stack."
+    },
+    {
+      "topic": "World streaming",
+      "status": "Implemented",
+      "entry": "Sources/Core/WorldSectorStream.swift",
+      "tests": "Tests/Unit/WorldSectorStreamTests.swift",
+      "docs": "Documentation/adr/0088-bounded-engine-job-system.md",
+      "scope": "Experimental asynchronous sector loading with bounded admission and resident payload accounting. Games still choose world extent, partitioning, and loaders."
+    },
+    {
+      "topic": "Static asset cooking",
+      "status": "Implemented",
+      "entry": "Scripts/compile-asset-manifest.py",
+      "command": "python3 Scripts/compile-asset-manifest.py MANIFEST.json NEW_OUTPUT_DIR --compiler .build/release/aegis-benchmark",
+      "docs": "Documentation/development/asset-manifest-v1.md",
+      "scope": "Offline manifest workflow for a bounded static glTF subset; it is not a general importer, asset editor, or production asset pipeline."
+    },
+    {
+      "topic": "Metal shader compilation",
+      "status": "Implemented",
+      "entry": "Scripts/compile-metal-shaders.py",
+      "command": "python3 Scripts/compile-metal-shaders.py",
+      "docs": "AGENTS.md",
+      "scope": "Compiles checked-in Metal sources with the Xcode Metal toolchain. The compile products are temporary validation outputs, not a shader-authoring application."
+    },
+    {
+      "topic": "Rigged asset cooking",
+      "status": "Implemented",
+      "entry": "Scripts/export-blender-rig.py",
+      "tests": "Scripts/test-blender-rig-export.py",
+      "docs": "Documentation/development/skinned-mesh.md",
+      "scope": "Experimental bounded Blender and USD rig export paths. They do not establish a production animation pipeline."
+    }
+  ],
+  "emptyDirectoryOverrides": {
+    "Sources/Input": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/ActionInput.swift",
+      "notes": "Action input types are owned by AegisCore; this placeholder is not a SwiftPM target."
+    },
+    "Sources/Navigation": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/WalkabilityTile.swift",
+      "roadmap": "ROADMAP.md#pending-production-work",
+      "notes": "Core contains an internal bounded route search for one tile. There is no public AegisNavigation product or cross-sector pathfinder."
+    },
+    "Tools/AssetCompiler": {
+      "status": "Implemented elsewhere",
+      "entry": "Scripts/compile-asset-manifest.py",
+      "notes": "The bounded offline compiler workflow lives in Scripts and AegisBenchmark, not in this placeholder."
+    },
+    "Tools/ShaderCompiler": {
+      "status": "Implemented elsewhere",
+      "entry": "Scripts/compile-metal-shaders.py",
+      "notes": "Shader compilation is a script-based validation step; this folder contains no tool application."
+    },
+    "Sources/Diagnostics": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Platform/WindowProbeDiagnostics.swift",
+      "notes": "Window, presentation, render, and memory diagnostics are owned by Platform and Render files; there is no separate diagnostics target."
+    },
+    "Sources/ECS": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/EntityRegistry.swift",
+      "notes": "Core has a bounded generational entity registry. Component storage and general ECS queries are not implemented."
+    },
+    "Sources/Geometry": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/SceneMesh.swift",
+      "notes": "Mesh geometry values live in Core and bounded readers live in Assets; there is no separate geometry target."
+    },
+    "Sources/Jobs": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/EngineJobSystem.swift",
+      "notes": "The experimental bounded job system is owned by AegisCore; this placeholder is not a SwiftPM target."
+    },
+    "Sources/Lighting": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Render/StreetEnvironment.swift",
+      "notes": "The current lab lighting and environment paths live in Render; there is no general lighting subsystem."
+    },
+    "Sources/Materials": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Assets/StaticMeshPack.swift",
+      "notes": "Bounded material data and renderer paths live in Assets and Render; there is no general material authoring system."
+    },
+    "Sources/Math": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/WorldPosition.swift",
+      "notes": "Small math and coordinate primitives live in Core; there is no standalone general-purpose math target."
+    },
+    "Sources/Memory": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/ResourceResidencyBudget.swift",
+      "notes": "Logical residency budgets and render allocation measurements live in Core and Render; full physical resource accounting remains incomplete."
+    },
+    "Sources/Motion": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/PlanarVehicleMotion.swift",
+      "notes": "The current planar motion and render history primitives live in Core and Render; there is no general motion subsystem."
+    },
+    "Sources/World": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/WorldSectorWindow.swift",
+      "notes": "World positions, sector windows, and bounded loading live in Core; games define total extent and loading policy."
+    },
+    "Sources/Persistence": {
+      "status": "Implemented elsewhere",
+      "entry": "Samples/PinnedScene/Sources/PinnedScene/main.swift",
+      "notes": "The sample owns a local checkpoint example. The engine has no reusable save or migration module."
+    },
+    "Shaders/Lighting": {
+      "status": "Implemented elsewhere",
+      "entry": "Shaders/Geometry/Street.metal",
+      "notes": "Current street lighting is in the geometry shader; this folder has no independent shader library."
+    },
+    "Shaders/Materials": {
+      "status": "Implemented elsewhere",
+      "entry": "Shaders/Geometry/Street.metal",
+      "notes": "Current material evaluation is in the geometry shader; this folder has no independent material shader set."
+    },
+    "Shaders/Shadows": {
+      "status": "Implemented elsewhere",
+      "entry": "Shaders/Geometry/Street.metal",
+      "notes": "Current street shadow shaders are in the geometry shader; this folder has no separate shadow library."
+    },
+    "Shaders/Reflections": {
+      "status": "Implemented elsewhere",
+      "entry": "Shaders/Geometry/Street.metal",
+      "notes": "The selected environment and reflection shader paths live in the geometry shader; a general reflection system remains open."
+    },
+    "Samples/LightingLab": {
+      "status": "Implemented elsewhere",
+      "entry": "Samples/NativeWindow/main.swift",
+      "notes": "Opt-in lighting and temporal labs run through aegis-demo; this placeholder is not a separate sample application."
+    },
+    "Samples/MaterialGallery": {
+      "status": "Implemented elsewhere",
+      "entry": "Samples/NativeWindow/main.swift",
+      "notes": "The native demo can inspect trusted local mesh packs with --mesh-gallery; this placeholder is not a separate gallery app."
+    },
+    "Samples/StreamingLab": {
+      "status": "Implemented elsewhere",
+      "entry": "Samples/NativeWindow/main.swift",
+      "roadmap": "ROADMAP.md#pending-production-work",
+      "notes": "The native demo has opt-in sector traversal routes; this placeholder is not a separate streaming sample and the route remains experimental."
+    },
+    "Benchmarks/CPU": {
+      "status": "Implemented elsewhere",
+      "entry": "Benchmarks/GPU/main.swift",
+      "notes": "The aegis-benchmark executable reports CPU timing for selected offscreen workloads; it is not a dedicated CPU benchmark target."
+    },
+    "Benchmarks/Memory": {
+      "status": "Implemented elsewhere",
+      "entry": "Scripts/report-physical-mac-captures.py",
+      "roadmap": "ROADMAP.md#pending-production-work",
+      "notes": "Memory capture reporting and selected residency samples exist outside this placeholder; representative production residency remains unverified."
+    },
+    "Benchmarks/Simulation": {
+      "status": "Implemented elsewhere",
+      "entry": "Benchmarks/GPU/main.swift",
+      "notes": "The benchmark executable runs selected simulation routes alongside render workloads; no separate simulation benchmark target exists."
+    },
+    "Benchmarks/Streaming": {
+      "status": "Implemented elsewhere",
+      "entry": "Benchmarks/GPU/main.swift",
+      "roadmap": "ROADMAP.md#pending-production-work",
+      "notes": "The experimental --world-stream-check path is in aegis-benchmark; visible traversal, physical residency, and hitch evidence remain roadmap work."
+    },
+    "Documentation/api": {
+      "status": "Implemented elsewhere",
+      "entry": "Documentation/development/starter-sdk-boundary.md",
+      "notes": "Consumer boundaries are documented under development; there is no stable generated API reference."
+    },
+    "Documentation/benchmarks": {
+      "status": "Implemented elsewhere",
+      "entry": "Documentation/development/physical-mac-performance-capture.md",
+      "notes": "Benchmark contracts and reports live under development and ADRs; this placeholder has no separate benchmark index."
+    },
+    "Tests/Integration": {
+      "status": "Implemented elsewhere",
+      "entry": "Scripts/test-clean-room-consumer.py",
+      "notes": "Consumer integration checks live with the clean-room and pinned-sample workflows; this placeholder has no SwiftPM test target."
+    },
+    "Tests/Performance": {
+      "status": "Implemented elsewhere",
+      "entry": "Scripts/test-asset-pipeline-report.py",
+      "notes": "Selected workload and performance report regressions live under Scripts and Benchmarks/GPU; this placeholder has no dedicated test target."
+    },
+    "Samples/UrbanDistrict": {
+      "status": "Planned",
+      "entry": "ROADMAP.md#first-game-integration-exit-test",
+      "notes": "The roadmap's first authored route is the current content gate; this placeholder contains no district sample."
+    },
+    "Sources/Atmosphere": {
+      "status": "Reserved",
+      "entry": "ROADMAP.md#pending-production-work",
+      "notes": "No atmosphere subsystem is implemented or assigned to a dedicated roadmap gate."
+    },
+    "Sources/Audio": {
+      "status": "Reserved",
+      "entry": "ROADMAP.md#pending-production-work",
+      "notes": "No audio subsystem is implemented or assigned to a dedicated roadmap gate."
+    },
+    "Sources/Intelligence": {
+      "status": "Reserved",
+      "entry": "ROADMAP.md#pending-production-work",
+      "notes": "No intelligence or AI subsystem is implemented or assigned to a dedicated roadmap gate."
+    },
+    "Sources/SDK": {
+      "status": "Reserved",
+      "entry": "ROADMAP.md#pending-production-work",
+      "notes": "There is no stable SDK layer; use the current SwiftPM products and the game-consumer gate."
+    }
+  }
+}

@@ -30,6 +30,10 @@ jobs:
       - run: python3 Scripts/test-capabilities.py
       - run: python3 Scripts/test-adrs.py
       - run: python3 Scripts/test-security-policy.py
+      - name: Check repository ownership map and local documentation links
+        run: python3 Scripts/test-repository-ownership.py
+      - name: Exercise ownership-check failure cases through its CLI
+        run: python3 Scripts/test-repository-ownership-regressions.py
       - name: Verify dependency, action, and module-boundary policy
         run: python3 Scripts/check-security-policy.py
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
