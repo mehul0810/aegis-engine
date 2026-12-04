@@ -67,6 +67,17 @@ the relocated signature and runs the existing `--inspect`, `--play-check`, and i
 checks from an empty working directory with a clean environment. It leaves the app available for
 testing the same binary on another Mac.
 
+The packager and relocation checker reject an existing output directory. Each Swift build phase
+has a 900-second deadline, each signing or signature-verification phase has a 120-second deadline,
+and each relocated signature or headless smoke phase has a 60-second deadline. Override these with
+`--build-timeout`, `--sign-timeout`, and, for the relocation checker, `--relocation-timeout` (all
+values are seconds). On timeout, the scripts stop the phase's child process group and report its
+name, command, working directory, and deadline. If the relocation check is interrupted while the
+consumer is packaging, it forwards Ctrl+C to the packager and waits for phase cleanup before
+removing temporary staging. A failure before the app is moved removes only the new empty output
+directory; a smoke failure after the move keeps the relocated app at the reported path for
+inspection.
+
 | macOS | Packaged headless evidence |
 | --- | --- |
 | 14 | Declared in the package and app plist. The tested arm64 executable records a 14.0 minimum. Runtime untested. |
