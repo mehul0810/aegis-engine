@@ -12,6 +12,7 @@ struct Camera {
     float4 lightRegion;
     float4 directionalLightDirection;
     float4 directionalLightColorIntensity;
+    float4 textureFootprintScale;
 };
 struct MotionUniform { float4x4 previousViewProjection; float4 viewportAndPair; };
 struct MotionVarying { float4 position [[position]]; float4 previousClip; };

@@ -49,6 +49,13 @@ private struct Camera {
     let lightRegion: SIMD4<Float>
     let directionalLightDirection: SIMD4<Float>
     let directionalLightColorIntensity: SIMD4<Float>
+    var textureFootprintScale: SIMD4<Float> = [1, 1, 0, 0]
+}
+
+private struct TextureFootprintProbeVertex {
+    var position: SIMD4<Float>
+    var uv: SIMD2<Float>
+    var padding = SIMD2<Float>.zero
 }
 
 private struct ShadowUniform {
@@ -89,7 +96,9 @@ public final class StreetRenderer {
     public static let sky = MTLClearColor(red: 0.53, green: 0.65, blue: 0.68, alpha: 1)
     private let renderGraphPlans: [Bool: RenderGraphPlan]
     private let colorPixelFormat: MTLPixelFormat
+    private let shaderLibrary: any MTLLibrary
     private let pipeline: any MTLRenderPipelineState
+    private var textureFootprintProbePipeline: (any MTLRenderPipelineState)?
     private let depthState: any MTLDepthStencilState
     private let mesh: any MTLBuffer
     private let street: any MTLBuffer
@@ -242,6 +251,7 @@ public final class StreetRenderer {
         else { throw RenderError.resources }
         let source = try String(contentsOf: url, encoding: .utf8)
         let library = try device.makeLibrary(source: source, options: nil)
+        shaderLibrary = library
         let d = MTLRenderPipelineDescriptor()
         d.label = "Street / forward opaque"
         d.vertexFunction = library.makeFunction(name: "street_vertex")
@@ -605,15 +615,77 @@ public final class StreetRenderer {
         return BoxSceneSnapshot.RegisteredMeshFrame(entries: entries)
     }
 
-    /// Package-only color control for a shifted reference at the same mip derivatives.
+    /// Package-only color control with an explicit texture-footprint scale for supersampled references.
     package func encodeBoxRasterReference(snapshot: BoxSceneSnapshot, pass: MTLRenderPassDescriptor,
-                                          command: any MTLCommandBuffer, rasterShiftPixels: SIMD2<Float>) -> Bool {
+                                          command: any MTLCommandBuffer, rasterShiftPixels: SIMD2<Float>,
+                                          textureFootprintScale: SIMD2<Float> = .one) -> Bool {
         guard let color = pass.colorAttachments[0].texture, color.pixelFormat == sceneColorFormat,
-              let transform = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: color.width, height: color.height)
+              let transform = StreetReferenceRasterShift.matrix(rasterShiftPixels, width: color.width, height: color.height),
+              textureFootprintScale.x.isFinite, textureFootprintScale.y.isFinite,
+              (1...8).contains(textureFootprintScale.x), (1...8).contains(textureFootprintScale.y)
         else { return false }
         return encodeImpl(input: .boxes(snapshot), aspect: Float(color.width) / Float(color.height), pass: pass,
                           command: command, elapsed: nil, motionDiagnostic: nil,
-                          referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform)
+                          referenceRasterTransform: rasterShiftPixels == .zero ? nil : transform,
+                          textureFootprintScale: textureFootprintScale)
+    }
+
+    /// Renders a bounded known-frequency texture through the same fragment sampler
+    /// and Camera uniform used by selected frontage. Benchmark-only validation.
+    package func encodeTextureFootprintProbe(texture: any MTLTexture, pass: MTLRenderPassDescriptor,
+                                             command: any MTLCommandBuffer,
+                                             textureFootprintScale: SIMD2<Float>, uvOrigin: SIMD2<Float>,
+                                             uvGradientX: SIMD2<Float>, uvGradientY: SIMD2<Float>) -> Bool {
+        guard command.commandQueue === queue, command.status == .notEnqueued,
+              let target = pass.colorAttachments[0].texture, target.pixelFormat == sceneColorFormat,
+              texture.textureType == .type2D, texture.pixelFormat == .r32Float,
+              (1...128).contains(target.width), (1...128).contains(target.height),
+              textureFootprintScale.x.isFinite, textureFootprintScale.y.isFinite,
+              (1...8).contains(textureFootprintScale.x), (1...8).contains(textureFootprintScale.y),
+              uvOrigin.x.isFinite, uvOrigin.y.isFinite,
+              uvGradientX.x.isFinite, uvGradientX.y.isFinite,
+              uvGradientY.x.isFinite, uvGradientY.y.isFinite else { return false }
+        if textureFootprintProbePipeline == nil {
+            guard let vertex = shaderLibrary.makeFunction(name: "street_texture_footprint_probe_vertex"),
+                  let fragment = shaderLibrary.makeFunction(name: "street_texture_footprint_probe_fragment") else {
+                return false
+            }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.label = "Street / texture footprint probe"
+            descriptor.vertexFunction = vertex
+            descriptor.fragmentFunction = fragment
+            descriptor.colorAttachments[0].pixelFormat = sceneColorFormat
+            textureFootprintProbePipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        guard let textureFootprintProbePipeline,
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let width = Float(target.width), height = Float(target.height)
+        let left = uvOrigin
+        let right = uvOrigin + uvGradientX * width
+        let top = uvOrigin + uvGradientY * height
+        let topRight = right + uvGradientY * height
+        let vertices = [
+            TextureFootprintProbeVertex(position: [-1, -1, 0, 1], uv: left),
+            TextureFootprintProbeVertex(position: [1, -1, 0, 1], uv: right),
+            TextureFootprintProbeVertex(position: [1, 1, 0, 1], uv: topRight),
+            TextureFootprintProbeVertex(position: [-1, -1, 0, 1], uv: left),
+            TextureFootprintProbeVertex(position: [1, 1, 0, 1], uv: topRight),
+            TextureFootprintProbeVertex(position: [-1, 1, 0, 1], uv: top)
+        ]
+        var camera = Camera(viewProjection: matrix_identity_float4x4, eye: .zero,
+                            lightPositionRange: .zero, lightColorIntensity: .zero, lightRegion: .zero,
+                            directionalLightDirection: .zero, directionalLightColorIntensity: .zero)
+        camera.textureFootprintScale = [textureFootprintScale.x, textureFootprintScale.y, 0, 0]
+        encoder.label = "Street texture footprint probe"
+        encoder.setRenderPipelineState(textureFootprintProbePipeline)
+        vertices.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress { encoder.setVertexBytes(base, length: bytes.count, index: 0) }
+        }
+        encoder.setFragmentBytes(&camera, length: MemoryLayout<Camera>.stride, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+        encoder.endEncoding()
+        return true
     }
 
     package var supportsPackedStaticHistory: Bool {
@@ -846,6 +918,7 @@ public final class StreetRenderer {
     private func encodeImpl(input: FrameInput, aspect: Float, pass: MTLRenderPassDescriptor,
                             command: any MTLCommandBuffer, elapsed: Float?,
                             motionDiagnostic: StreetMotionDiagnostic?, referenceRasterTransform: simd_float4x4?,
+                            textureFootprintScale: SIMD2<Float> = .one,
                             skinOutput: SkinDeformationPass.Output? = nil) -> Bool {
         cameraDiagnostic = nil
         guard aspect.isFinite && aspect > 0 else {
@@ -1090,6 +1163,7 @@ public final class StreetRenderer {
                                                lightRegion?.upper.x ?? 0, lightRegion?.upper.y ?? 0),
                             directionalLightDirection: .zero,
                             directionalLightColorIntensity: .zero)
+        camera.textureFootprintScale = [textureFootprintScale.x, textureFootprintScale.y, 0, 0]
         view.setRenderPipelineState(pipeline)
         view.setDepthStencilState(depthState)
         view.setVertexBuffer(mesh, offset: 0, index: 0)
