@@ -21,6 +21,17 @@ final class SceneDocumentTests: XCTestCase {
         XCTAssertNil(document.makeSnapshot(frameIdentifier: 42, interpolationAlpha: .nan))
     }
 
+    func testRejectsEveryTruncatedPrefixOfAValidVersionedDocument() throws {
+        let valid = Data(Self.source.utf8)
+        XCTAssertLessThanOrEqual(valid.count, SceneDocument.maximumEncodedBytes)
+        XCTAssertNoThrow(try SceneDocument.decode(valid))
+
+        for byteCount in 0..<valid.count {
+            XCTAssertThrowsError(try SceneDocument.decode(Data(valid.prefix(byteCount))),
+                                 "Accepted truncated synthetic scene input at byte count \(byteCount)")
+        }
+    }
+
     func testRejectsOversizedMalformedAndUnsupportedDocuments() {
         XCTAssertThrowsError(try SceneDocument.decode(Data(repeating: 0, count: SceneDocument.maximumEncodedBytes + 1))) {
             XCTAssertEqual($0 as? SceneDocumentError, .tooLarge)

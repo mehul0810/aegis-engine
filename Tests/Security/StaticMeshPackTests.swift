@@ -4,6 +4,17 @@ import Foundation
 import XCTest
 
 final class StaticMeshPackTests: XCTestCase {
+    func testRejectsEveryTruncatedPrefixOfValidVersionedJSONMesh() throws {
+        let valid = try bytes()
+        XCTAssertLessThanOrEqual(valid.count, StaticMeshPack.maximumBytes)
+        XCTAssertNoThrow(try StaticMeshPack.decode(valid))
+
+        for byteCount in 0..<valid.count {
+            XCTAssertThrowsError(try StaticMeshPack.decode(Data(valid.prefix(byteCount))),
+                                 "Accepted truncated synthetic mesh input at byte count \(byteCount)")
+        }
+    }
+
     func testBoundedIndexedMesh() throws {
         let mesh = try StaticMeshPack.decode(bytes())
         XCTAssertEqual(mesh.vertices.count, 3)
