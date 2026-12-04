@@ -1,11 +1,41 @@
+import Foundation
 import AegisCore
 import XCTest
 @testable import AegisPlatform
 
+private enum StartupFailure: Error, Equatable, Sendable { case injected(String) }
+
+private enum CommitAttemptOutcome: Equatable, Sendable {
+    case completed(Bool)
+    case failed(StartupFailure)
+    case unexpected(String)
+}
+
+private final class CommitAttemptResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var didStart = false
+    private var storedOutcome: CommitAttemptOutcome?
+
+    func markStarted() {
+        lock.withLock { didStart = true }
+    }
+
+    var hasStarted: Bool {
+        lock.withLock { didStart }
+    }
+
+    func record(_ outcome: CommitAttemptOutcome) {
+        lock.withLock { storedOutcome = outcome }
+    }
+
+    var outcome: CommitAttemptOutcome? {
+        lock.withLock { storedOutcome }
+    }
+}
+
 @MainActor
 final class NativeHostLifecycleTests: XCTestCase {
     private final class MarkerResource {}
-    private enum StartupFailure: Error, Equatable { case injected(String) }
 
     func testSubsystemStartupFailuresRollBackThroughTheGenericHostRoute() async throws {
         let stages = ["sector-jobs", "physics", "renderer"]
@@ -146,6 +176,196 @@ final class NativeHostLifecycleTests: XCTestCase {
 
         let repeated = await lifecycle.shutdown(timeout: 2)
         XCTAssertEqual(repeated, stopped)
+    }
+
+    func testFailedFrameCommitRetiresTicketBeforeHostReleasesResources() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let resource = try runtime.retainResource(MarkerResource())
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+
+        XCTAssertThrowsError(try lifecycle.submissions.submit(frame, committing: {
+            throw StartupFailure.injected("frame-commit")
+        })) { error in
+            XCTAssertEqual(error as? StartupFailure, .injected("frame-commit"))
+        }
+
+        let stopped = await lifecycle.shutdown(timeout: 1)
+        guard case let .stopped(releasedResourceCount, frames, jobs) = stopped else {
+            XCTFail("a rejected command commit left host shutdown waiting for a callback that cannot run")
+            return
+        }
+        XCTAssertEqual(releasedResourceCount, 1)
+        XCTAssertNil(resource.resource)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(frames.pendingCount, 0)
+        XCTAssertEqual(frames.submittedCount, 0)
+        XCTAssertEqual(frames.retiredCount, 0)
+        XCTAssertEqual(frames.failedCommitCount, 1)
+        XCTAssertEqual(frames.rejectedCount, 0)
+        XCTAssertEqual(jobs?.runningJobCount, 0)
+    }
+
+    func testShutdownRetainsFrameAndResourceWhileCommitIsInProgress() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let resource = try runtime.retainResource(MarkerResource())
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+        let submissions = lifecycle.submissions
+        let commitStarted = expectation(description: "frame commit began")
+        let allowCommitToFail = DispatchSemaphore(value: 0)
+        let commitFinished = expectation(description: "frame commit finished")
+        let commitResult = CommitAttemptResult()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: CommitAttemptOutcome
+            do {
+                let committed = try submissions.submit(frame, committing: {
+                    commitResult.markStarted()
+                    commitStarted.fulfill()
+                    guard allowCommitToFail.wait(timeout: .now() + 10) == .success else {
+                        throw StartupFailure.injected("commit-gate-timeout")
+                    }
+                    throw StartupFailure.injected("frame-commit")
+                })
+                outcome = .completed(committed)
+            } catch let error as StartupFailure {
+                outcome = .failed(error)
+            } catch {
+                outcome = .unexpected(String(describing: error))
+            }
+            commitResult.record(outcome)
+            commitFinished.fulfill()
+        }
+
+        await fulfillment(of: [commitStarted], timeout: 10)
+        guard commitResult.hasStarted else {
+            allowCommitToFail.signal()
+            await fulfillment(of: [commitFinished], timeout: 10)
+            return
+        }
+
+        lifecycle.stopAdmission()
+        let draining = await lifecycle.shutdown(timeout: 0)
+        guard case let .waitingForFrames(metrics) = draining else {
+            allowCommitToFail.signal()
+            await fulfillment(of: [commitFinished], timeout: 10)
+            XCTFail("host drain completed while the command commit still owned its ticket")
+            return
+        }
+        XCTAssertTrue(metrics.isClosed)
+        XCTAssertEqual(metrics.pendingCount, 1)
+        XCTAssertEqual(metrics.submittedCount, 0)
+        XCTAssertEqual(runtime.state, .stopping)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        XCTAssertNotNil(resource.resource)
+
+        allowCommitToFail.signal()
+        await fulfillment(of: [commitFinished], timeout: 10)
+        guard commitResult.outcome != nil else { return }
+        XCTAssertEqual(commitResult.outcome, .failed(.injected("frame-commit")))
+
+        let stopped = await lifecycle.shutdown(timeout: 1)
+        guard case let .stopped(releasedResourceCount, retired, _) = stopped else {
+            XCTFail("shutdown did not complete after the failed commit retired its ticket")
+            return
+        }
+        XCTAssertEqual(releasedResourceCount, 1)
+        XCTAssertEqual(retired.pendingCount, 0)
+        XCTAssertEqual(retired.failedCommitCount, 1)
+        XCTAssertEqual(retired.submittedCount, 0)
+        XCTAssertEqual(retired.retiredCount, 0)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(resource.resource)
+    }
+
+    func testSuccessfulCommitAfterCloseRetainsResourceUntilSingleCompletion() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let resource = try runtime.retainResource(MarkerResource())
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+        let submissions = lifecycle.submissions
+        let commitStarted = expectation(description: "frame commit began")
+        let allowCommitToSucceed = DispatchSemaphore(value: 0)
+        let commitFinished = expectation(description: "frame commit finished")
+        let commitResult = CommitAttemptResult()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: CommitAttemptOutcome
+            do {
+                let committed = try submissions.submit(frame, committing: {
+                    commitResult.markStarted()
+                    commitStarted.fulfill()
+                    guard allowCommitToSucceed.wait(timeout: .now() + 10) == .success else {
+                        throw StartupFailure.injected("commit-gate-timeout")
+                    }
+                })
+                outcome = .completed(committed)
+            } catch let error as StartupFailure {
+                outcome = .failed(error)
+            } catch {
+                outcome = .unexpected(String(describing: error))
+            }
+            commitResult.record(outcome)
+            commitFinished.fulfill()
+        }
+
+        await fulfillment(of: [commitStarted], timeout: 10)
+        guard commitResult.hasStarted else {
+            allowCommitToSucceed.signal()
+            await fulfillment(of: [commitFinished], timeout: 10)
+            return
+        }
+
+        lifecycle.stopAdmission()
+        let draining = await lifecycle.shutdown(timeout: 0)
+        guard case let .waitingForFrames(metrics) = draining else {
+            allowCommitToSucceed.signal()
+            await fulfillment(of: [commitFinished], timeout: 10)
+            XCTFail("host drain completed while the command commit still owned its ticket")
+            return
+        }
+        XCTAssertTrue(metrics.isClosed)
+        XCTAssertEqual(metrics.pendingCount, 1)
+        XCTAssertEqual(metrics.submittedCount, 0)
+        XCTAssertEqual(runtime.state, .stopping)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        XCTAssertNotNil(resource.resource)
+
+        allowCommitToSucceed.signal()
+        await fulfillment(of: [commitFinished], timeout: 10)
+        guard commitResult.outcome != nil else { return }
+        XCTAssertEqual(commitResult.outcome, .completed(true))
+
+        let waitingForCompletion = await lifecycle.shutdown(timeout: 0)
+        guard case let .waitingForFrames(submitted) = waitingForCompletion else {
+            XCTFail("successful commit must remain owned until its completion callback")
+            return
+        }
+        XCTAssertEqual(submitted.pendingCount, 1)
+        XCTAssertEqual(submitted.submittedCount, 1)
+        XCTAssertEqual(runtime.ownedResourceCount, 1)
+        XCTAssertNotNil(resource.resource)
+
+        lifecycle.submissions.complete(frame)
+        lifecycle.submissions.complete(frame)
+        let stopped = await lifecycle.shutdown(timeout: 1)
+        guard case let .stopped(releasedResourceCount, retired, _) = stopped else {
+            XCTFail("shutdown did not finish after the completion callback retired the frame")
+            return
+        }
+        XCTAssertEqual(releasedResourceCount, 1)
+        XCTAssertEqual(retired.pendingCount, 0)
+        XCTAssertEqual(retired.submittedCount, 1)
+        XCTAssertEqual(retired.retiredCount, 1)
+        XCTAssertEqual(retired.failedCommitCount, 0)
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(resource.resource)
     }
 
     func testRepeatedHostRestartAndLateFrameCompletionRemainSessionScoped() async throws {
