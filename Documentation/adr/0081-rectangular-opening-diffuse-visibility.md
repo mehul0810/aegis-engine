@@ -1,4 +1,4 @@
-# 0081. Rectangular opening diffuse visibility
+# ADR 0081: Rectangular opening diffuse visibility
 
 ## Decision
 

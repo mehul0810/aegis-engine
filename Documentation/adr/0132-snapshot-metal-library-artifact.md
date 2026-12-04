@@ -1,4 +1,4 @@
-# ADR 0132. Offline Metal library for generic scene snapshots
+# ADR 0132: Offline Metal library for generic scene snapshots
 
 **Status.** Proposed packaging contract for issue #32. The standalone builder and probe exercise the shader used by `SceneSnapshotRenderer` at base `2cdcd8c67bb85409ca438e5fcab95becafdf4c3c`. The renderer still compiles source during construction when it has mesh inputs.
 

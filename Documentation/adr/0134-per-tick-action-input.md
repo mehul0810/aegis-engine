@@ -1,4 +1,4 @@
-# ADR 0134. Preserve action transitions within each simulation tick
+# ADR 0134: Preserve action transitions within each simulation tick
 
 ## Status
 

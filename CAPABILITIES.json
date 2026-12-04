@@ -230,7 +230,7 @@
         "Scripts/test-asset-manifest.py",
         "Tests/Fixtures/AssetManifestV1/manifest.v1.json",
         "Documentation/development/asset-manifest-v1.md",
-        "Documentation/adr/0089-versioned-offline-asset-manifest.md"
+        "Documentation/adr/0098-versioned-offline-asset-manifest.md"
       ],
       "maturityLevel": 2,
       "maturity": "integrated",

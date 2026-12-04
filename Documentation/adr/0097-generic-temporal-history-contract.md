@@ -1,4 +1,6 @@
-# ADR 0075: Generic temporal history validity contract
+# ADR 0097: Generic temporal history validity contract
+
+Previously numbered 0075. [Record before renumbering](https://github.com/mehul0810/aegis-engine/blob/5ff0bcb3dd9cd96111b6eb93a24837da600dc633/Documentation/adr/0075-generic-temporal-history-contract.md).
 
 **Status:** accepted as a renderer-neutral validation foundation; no production resolve is integrated.
 

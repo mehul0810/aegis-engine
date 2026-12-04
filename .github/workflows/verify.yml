@@ -28,6 +28,7 @@ jobs:
               raise SystemExit("CHANGELOG.md must contain a heading for VERSION")
           PYTHON
       - run: python3 Scripts/test-capabilities.py
+      - run: python3 Scripts/test-adrs.py
       - run: python3 Scripts/test-security-policy.py
       - name: Verify dependency, action, and module-boundary policy
         run: python3 Scripts/check-security-policy.py

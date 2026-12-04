@@ -1,4 +1,4 @@
-# 0055 — Admit and evict sector meshes in an opt-in native scene
+# ADR 0055: Admit and evict sector meshes in an opt-in native scene
 
 ## Decision
 

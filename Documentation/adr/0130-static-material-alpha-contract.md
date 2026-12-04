@@ -1,4 +1,4 @@
-# ADR 0130 – V1 static material alpha coverage
+# ADR 0130: V1 static material alpha coverage
 
 ## Decision
 

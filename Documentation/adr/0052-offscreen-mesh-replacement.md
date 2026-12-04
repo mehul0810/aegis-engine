@@ -1,4 +1,4 @@
-# 0052 — Account for overlapping mesh registrations offscreen
+# ADR 0052: Account for overlapping mesh registrations offscreen
 
 ## Context
 

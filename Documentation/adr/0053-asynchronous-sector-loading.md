@@ -1,4 +1,4 @@
-# 0053 — Load game-selected sectors asynchronously
+# ADR 0053: Load game-selected sectors asynchronously
 
 ## Context
 

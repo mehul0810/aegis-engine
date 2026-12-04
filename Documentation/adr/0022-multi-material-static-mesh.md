@@ -1,4 +1,4 @@
-# Bounded multi-material static mesh
+# ADR 0022: Bounded multi-material static mesh
 
 **Status:** Accepted as a bootstrap extension; not a production asset system.
 

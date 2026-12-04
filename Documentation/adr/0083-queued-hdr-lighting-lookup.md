@@ -1,4 +1,4 @@
-# 0083. Queued HDR lighting lookup
+# ADR 0083: Queued HDR lighting lookup
 
 ## Decision
 
