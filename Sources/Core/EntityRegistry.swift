@@ -8,10 +8,21 @@ struct EntityHandle: Hashable, Sendable {
     let generation: UInt64
 }
 
+enum DeferredEntityMutationError: Error, Equatable, Sendable {
+    case invalidEntity
+    case capacityReached(limit: Int)
+}
+
+enum DeferredEntityMutationResult: Equatable, Sendable {
+    case destroyed
+    case staleTarget
+}
+
 /// Single-owner, synchronous identity store for the Core prototype.
 /// Creation, validation, and destruction use constant work after initialization.
 final class EntityRegistry {
     static let maximumCapacity = 10_000
+    static let maximumSupportedDeferredMutationCount = 10_000
 
     private struct Slot {
         var generation: UInt64 = 1
@@ -19,16 +30,24 @@ final class EntityRegistry {
     }
 
     let capacity: Int
+    let maximumDeferredMutationCount: Int
     private(set) var count = 0
+    var deferredMutationCount: Int { deferredDestructions.count }
     private let id = UUID()
     private var slots: [Slot] = []
     private var freeSlots: [Int] = []
+    private var deferredDestructions: [EntityHandle] = []
 
-    init?(capacity: Int) {
-        guard (1...Self.maximumCapacity).contains(capacity) else { return nil }
+    init?(capacity: Int,
+          maximumDeferredMutationCount: Int = EntityRegistry.maximumSupportedDeferredMutationCount) {
+        guard (1...Self.maximumCapacity).contains(capacity),
+              (1...Self.maximumSupportedDeferredMutationCount).contains(maximumDeferredMutationCount)
+        else { return nil }
         self.capacity = capacity
+        self.maximumDeferredMutationCount = maximumDeferredMutationCount
         slots.reserveCapacity(capacity)
         freeSlots.reserveCapacity(capacity)
+        deferredDestructions.reserveCapacity(maximumDeferredMutationCount)
     }
 
     /// Reuses the most recently freed slot before extending the table.
@@ -63,6 +82,38 @@ final class EntityRegistry {
             freeSlots.append(index)
         }
         return true
+    }
+
+    /// Queues destruction for the next explicit drain, preserving insertion order.
+    /// The target must be live when queued. It is checked again when the queue is drained.
+    func enqueueDestroy(_ entity: EntityHandle) throws {
+        guard contains(entity) else { throw DeferredEntityMutationError.invalidEntity }
+        guard deferredDestructions.count < maximumDeferredMutationCount else {
+            throw DeferredEntityMutationError.capacityReached(limit: maximumDeferredMutationCount)
+        }
+        deferredDestructions.append(entity)
+    }
+
+    /// Applies every queued command in FIFO order. Each command performs bounded registry work.
+    /// The registry is single-owner and invokes no user code during this drain.
+    func applyDeferredMutations() -> [DeferredEntityMutationResult] {
+        let batch = deferredDestructions
+        deferredDestructions.removeAll(keepingCapacity: true)
+
+        var results: [DeferredEntityMutationResult] = []
+        results.reserveCapacity(batch.count)
+        for entity in batch {
+            results.append(destroy(entity) ? .destroyed : .staleTarget)
+        }
+        return results
+    }
+
+    /// Cancels every pending command without changing entity state.
+    @discardableResult
+    func cancelDeferredMutations() -> Int {
+        let cancelledCount = deferredDestructions.count
+        deferredDestructions.removeAll(keepingCapacity: true)
+        return cancelledCount
     }
 
     /// Point-in-time snapshot in ascending slot order. Scans the allocated slots once.

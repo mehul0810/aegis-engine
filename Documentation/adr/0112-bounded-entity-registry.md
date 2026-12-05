@@ -21,8 +21,7 @@ to its lifetime.
 
 ## Consequences
 
-The registry owns identity only. No per-frame code enumerates this table. The
-next independently testable step is a bounded deferred mutation queue with a
-specified application order, overflow behavior and stale-target handling.
+The registry owns identity only. No per-frame code enumerates this table. ADR 0140
+defines the bounded deferred-destruction queue at this ownership boundary.
 Component ownership and active-window scheduling still require separate decisions.
 Host teardown and sector lifecycle integration depend on the contracts in #3 and #4.
