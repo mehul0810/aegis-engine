@@ -1602,10 +1602,12 @@ def _read_visual_review(run_root: Path, run: dict[str, Any], profile: dict[str, 
                 _require_keys(item, {"sampleId", "frameId", "internalTierId", "outputPixelSha256", "decision"},
                               f"visual review.samples[{index}]")
                 sample_id = _required_string(item.get("sampleId"), f"visual review.samples[{index}].sampleId", 128)
+                frame_id = _required_int(item.get("frameId"),
+                                         f"visual review.samples[{index}].frameId", 1)
                 expected = expected_samples.get(sample_id)
                 if expected is None or sample_id in seen:
                     raise BundleError("visual review sample identity is missing, duplicated, or unknown")
-                if (item.get("frameId") != expected["frameId"]
+                if (frame_id != expected["frameId"]
                         or item.get("internalTierId") != expected["internalTierId"]
                         or _validate_sha(item.get("outputPixelSha256"), "visual review outputPixelSha256")
                             != expected["outputPixelSha256"]):
@@ -1850,7 +1852,18 @@ def build_report(bundle: Path) -> dict[str, Any]:
                               f"capturedAtUTC must be at least {minimum_separation} seconds after the previous run")
         previous_start = route_start
         runs.append(run)
+    adaptive_capture_required = any(
+        run["hostProfile"] == "m1_max_32gb"
+        and run["target"].get("targetFPS") == 60
+        and run["target"].get("outputMode") == "reconstructed"
+        and run["target"].get("outputPixels") == {"width": 3840, "height": 2160}
+        for run in runs
+    )
     ledger_presence = ["frameLedgerEvidence" in run for run in runs]
+    if adaptive_capture_required and not all(ledger_presence):
+        raise MissingEvidenceError(
+            "reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2 for all three runs"
+        )
     if any(ledger_presence) and not all(ledger_presence):
         raise MissingEvidenceError("frameLedgerPath must be present for all three runs when using producer evidence")
     if all(ledger_presence):
@@ -1858,14 +1871,7 @@ def build_report(bundle: Path) -> dict[str, Any]:
         if len(ledger_versions) != 1:
             raise BundleError("all three producer sidecars must use the same schemaVersion")
         ledger_version = next(iter(ledger_versions))
-        adaptive_candidates = [
-            run["hostProfile"] == "m1_max_32gb"
-            and run["target"].get("targetFPS") == 60
-            and run["target"].get("outputMode") == "reconstructed"
-            and (run["target"].get("outputWidth"), run["target"].get("outputHeight")) == (3840, 2160)
-            for run in runs
-        ]
-        if any(adaptive_candidates) and ledger_version != ADAPTIVE_SCHEMA_VERSION:
+        if adaptive_capture_required and ledger_version != ADAPTIVE_SCHEMA_VERSION:
             raise BundleError("reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2")
         if ledger_version == ADAPTIVE_SCHEMA_VERSION:
             capture_ids = [run["frameLedgerEvidence"]["captureId"] for run in runs]

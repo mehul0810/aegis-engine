@@ -968,7 +968,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         if completeGPUCallback {
             XCTAssertTrue(collector.recordGPUCompletion(for: receipt.frame,
                                                          startSeconds: gpuStart, endSeconds: gpuStart + 0.003,
-                                                         completedAtRouteSeconds: elapsed + 0.02))
+                                                         completedAtRouteSeconds: ((elapsed + 0.02) * 1_000_000).rounded()
+                                                            / 1_000_000))
         }
         return receipt
     }
