@@ -91,6 +91,28 @@ for byte, checks the source, manifest, compiler and pack hashes, verifies the
 meter/axis, UV and material results, and confirms that `COLOR_0` is rejected
 without publishing an output directory. This check uses no Blender runtime.
 
+## Deterministic cooked material identities
+
+The V5 compiler compares complete cooked material values, including decoded
+texture dimensions and pixels, and stores an equivalent material once per
+compiled mesh. Compact IDs follow source material table order; each submesh maps
+its source material index to that canonical ID. This uses the existing V5
+material and submesh tables and does not add a manifest or runtime format.
+
+`Tests/Fixtures/AssetMaterialDedupV1` is a small original room corner with a
+floor, back wall, and side wall. Its three source materials use two separate
+embedded PNG entries with identical pixels: two plaster materials cook
+equivalently, while the floor keeps its distinct factors and shares the same
+base-color pixels. The compiled pack retains two materials and maps the three
+submeshes to `[0, 0, 1]`. `Scripts/test-asset-material-dedup.py` compiles two new
+output directories, compares every emitted byte, and checks the stable source,
+pack, and material identities.
+
+Deduplication is local to one mesh. The V5 JSON pack has no shared texture table,
+so distinct materials that use the same image still carry their texture pixels
+in each material record. Cross-asset material sharing, texture atlases, mip
+generation, and runtime resource sharing remain outside this slice.
+
 To exercise the current Blender exporter through the manifest compiler on a
 host with Blender installed, build the benchmark first and use a new output
 directory:

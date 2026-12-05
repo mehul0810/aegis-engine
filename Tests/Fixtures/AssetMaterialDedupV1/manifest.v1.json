@@ -1,0 +1,49 @@
+{
+  "assets": [
+    {
+      "id": "room.corner.material-dedup.synthetic.v1",
+      "provenance": {
+        "creator": "AEGIS project fixture",
+        "description": "Original synthetic three-surface room corner with two equivalent plaster materials and a distinct floor; the materials use the same cooked 1x1 base-color pixels from embedded PNG inputs.",
+        "origin": "original"
+      },
+      "source": "room-corner.gltf",
+      "sourceSha256": "10d06845c66901466aaee2b50ce4c1ab6eccefe8ce13cfd6d6d183aae9fc88ca"
+    }
+  ],
+  "conventions": {
+    "baseColor": "sRGB",
+    "coordinateSystem": "right-handed-y-up-z-forward",
+    "distanceUnit": "meter",
+    "frontFace": "counter-clockwise",
+    "metallicRoughness": "linear",
+    "normalMap": "linear"
+  },
+  "features": {
+    "rejected": [
+      "external-resources",
+      "multiple-scenes-or-meshes",
+      "non-identity-node-transforms",
+      "skins-and-animation",
+      "non-triangle-or-unindexed-primitives",
+      "transparency",
+      "unknown-extensions",
+      "unsupported-texture-formats"
+    ],
+    "supported": [
+      "gltf-2.0-json",
+      "one-scene",
+      "one-identity-node",
+      "one-static-mesh",
+      "indexed-triangle-primitives",
+      "embedded-buffer",
+      "opaque-metallic-roughness-factors",
+      "embedded-base-color-png-jpeg",
+      "embedded-metallic-roughness-png",
+      "embedded-normal-png-with-authored-tangents"
+    ]
+  },
+  "outputFormat": "aegis-static-mesh-json-v5",
+  "profile": "aegis-static-gltf-v1",
+  "schemaVersion": 1
+}

@@ -38,7 +38,7 @@ public enum GLTFStaticMeshCompiler {
         let normalized: Bool
     }
 
-    private struct Material {
+    private struct Material: Equatable {
         let color: SIMD3<Float>
         let metallic: Float
         let roughness: Float
@@ -153,7 +153,10 @@ public enum GLTFStaticMeshCompiler {
                                               samplerCount: samplers.count)
         let materialTable = try readMaterials(root["materials"], textureSources: textureSources,
                                               samplers: samplers, images: images.images)
-        let materials = materialTable.materials
+        let sourceMaterials = materialTable.materials
+        let canonicalTable = Self.canonicalizeMaterials(sourceMaterials)
+        let materials = canonicalTable.materials
+        let sourceToCanonicalMaterial = canonicalTable.sourceToCanonical
         let requiresTangents = materials.contains { $0.normalMap != nil }
         guard materialTable.usedTextures.count == textureSources.count,
               Set(textureSources.map(\.image)).count == images.images.count else {
@@ -194,8 +197,9 @@ public enum GLTFStaticMeshCompiler {
             let positionAccessor = accessors[positionIndex]
             let normalAccessor = accessors[normalIndex]
             let indexAccessor = accessors[indexAccessorNumber]
-            let materialIndex = try accessorIndex(primitive["material"], count: materials.count)
-            usedMaterials.insert(materialIndex)
+            let sourceMaterialIndex = try accessorIndex(primitive["material"], count: sourceMaterials.count)
+            usedMaterials.insert(sourceMaterialIndex)
+            let materialIndex = sourceToCanonicalMaterial[sourceMaterialIndex]
             let material = materials[materialIndex]
             guard (material.baseColor == nil && material.metallicRoughnessMap == nil && material.normalMap == nil)
                     || uvIndex != nil else {
@@ -284,7 +288,7 @@ public enum GLTFStaticMeshCompiler {
             }
             outputSubmeshes.append(submesh)
         }
-        guard usedAccessors.count == accessors.count, usedMaterials.count == materials.count else {
+        guard usedAccessors.count == accessors.count, usedMaterials.count == sourceMaterials.count else {
             throw GLTFStaticMeshCompilerError.unsupported
         }
         let accessorViews = Set(usedAccessors.map { accessors[$0].view })
@@ -319,6 +323,25 @@ public enum GLTFStaticMeshCompiler {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
         return mesh
+    }
+
+    /// Packs equivalent cooked materials once, keeping IDs stable by source material table order.
+    /// Submeshes use the returned source-to-canonical map; V5 remains the serialized contract.
+    private static func canonicalizeMaterials(_ source: [Material]) ->
+        (materials: [Material], sourceToCanonical: [Int]) {
+        var materials: [Material] = []
+        var sourceToCanonical: [Int] = []
+        materials.reserveCapacity(source.count)
+        sourceToCanonical.reserveCapacity(source.count)
+        for material in source {
+            if let existing = materials.firstIndex(of: material) {
+                sourceToCanonical.append(existing)
+            } else {
+                sourceToCanonical.append(materials.count)
+                materials.append(material)
+            }
+        }
+        return (materials, sourceToCanonical)
     }
 
     private static func encodeJSON(_ mesh: SceneMesh) throws -> Data {

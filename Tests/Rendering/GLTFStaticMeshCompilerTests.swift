@@ -46,6 +46,46 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertGreaterThan(blueCoverage, 100, "The second imported material was not visible in the Metal output.")
     }
 
+    func testEquivalentCookedMaterialsDeduplicateWithStableSubmeshMapping() throws {
+        let pixels: [UInt8] = [32, 64, 96, 255]
+        let png = try makePNG(width: 1, height: 1, rgba: pixels, alphaInfo: .last)
+        var root = try syntheticObject(baseColorImages: [png, png])
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+
+        var duplicateWall = materials[0]
+        var duplicatePBR = try XCTUnwrap(duplicateWall["pbrMetallicRoughness"] as? [String: Any])
+        duplicatePBR["baseColorTexture"] = ["index": 1, "texCoord": 0]
+        duplicateWall["pbrMetallicRoughness"] = duplicatePBR
+
+        var distinctSurface = materials[1]
+        var distinctPBR = try XCTUnwrap(distinctSurface["pbrMetallicRoughness"] as? [String: Any])
+        distinctPBR["baseColorTexture"] = ["index": 0, "texCoord": 0]
+        distinctSurface["pbrMetallicRoughness"] = distinctPBR
+        materials = [materials[0], duplicateWall, distinctSurface]
+
+        var meshes = try XCTUnwrap(root["meshes"] as? [[String: Any]])
+        var primitives = try XCTUnwrap(meshes[0]["primitives"] as? [[String: Any]])
+        var thirdPrimitive = primitives[0]
+        thirdPrimitive["material"] = 2
+        primitives.append(thirdPrimitive)
+        meshes[0]["primitives"] = primitives
+        root["materials"] = materials
+        root["meshes"] = meshes
+
+        let source = try json(root)
+        let firstPack = try GLTFStaticMeshCompiler.compile(source)
+        XCTAssertEqual(firstPack, try GLTFStaticMeshCompiler.compile(source))
+
+        let mesh = try StaticMeshPack.decode(firstPack)
+        XCTAssertEqual(mesh.materials.map(\.handle.rawValue), [0, 1])
+        XCTAssertEqual(mesh.submeshes.map(\.material.rawValue), [0, 0, 1])
+        XCTAssertEqual(mesh.materials[0].baseColor?.rgba, pixels)
+        XCTAssertEqual(mesh.materials[0].baseColor, mesh.materials[1].baseColor,
+                       "Equivalent decoded inputs from separate images should share one cooked material identity.")
+        XCTAssertNotEqual(mesh.materials[0].linearColor, mesh.materials[1].linearColor,
+                          "Distinct material factors must retain distinct packed material IDs.")
+    }
+
     private func render(_ mesh: SceneMesh, size: Int = 256) throws -> [UInt8] {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("No Metal device is available for the renderer-consumption check.")
@@ -427,12 +467,20 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
             materials[index]["pbrMetallicRoughness"] = pbr
         }
         materials.append(materials[0])
+        var thirdMaterial = materials[1]
+        var thirdPBR = try XCTUnwrap(thirdMaterial["pbrMetallicRoughness"] as? [String: Any])
+        thirdPBR["baseColorFactor"] = [0.2, 0.7, 0.3, 1]
+        thirdMaterial["pbrMetallicRoughness"] = thirdPBR
+        materials.append(thirdMaterial)
 
         var meshes = try XCTUnwrap(root["meshes"] as? [[String: Any]])
         var primitives = try XCTUnwrap(meshes[0]["primitives"] as? [[String: Any]])
         var repeatedPrimitive = primitives[0]
         repeatedPrimitive["material"] = 2
         primitives.append(repeatedPrimitive)
+        var thirdPrimitive = primitives[0]
+        thirdPrimitive["material"] = 3
+        primitives.append(thirdPrimitive)
         meshes[0]["primitives"] = primitives
 
         root["buffers"] = [["uri": "data:application/octet-stream;base64,\(binary.base64EncodedString())",
@@ -451,6 +499,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let binaryPack = try GLTFStaticMeshCompiler.compileBinary(json(root))
         let mesh = try StaticMeshPack.decode(binaryPack)
         XCTAssertEqual(mesh.materials.count, 3)
+        XCTAssertEqual(mesh.submeshes.map(\.material.rawValue), [0, 1, 0, 2])
         XCTAssertTrue(mesh.materials.allSatisfy { $0.baseColor?.rgba == pixels })
         XCTAssertLessThan(binaryPack.count, StaticMeshBinaryPack.maximumBytes)
     }
