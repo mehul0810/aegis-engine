@@ -108,20 +108,14 @@ final class ObjectiveOverlayView: NSView {
     private static func contrast(_ foreground: NSColor, against background: NSColor) -> Double {
         func luminance(_ color: NSColor) -> Double {
             guard let rgb = color.usingColorSpace(.sRGB) else { return 0 }
-            let red = Self.linearChannel(Double(rgb.redComponent))
-            let green = Self.linearChannel(Double(rgb.greenComponent))
-            let blue = Self.linearChannel(Double(rgb.blueComponent))
-            return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+            let components = [Double(rgb.redComponent), Double(rgb.greenComponent), Double(rgb.blueComponent)]
+                .map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * components[0] + 0.7152 * components[1] + 0.0722 * components[2]
         }
         let foregroundLuminance = luminance(foreground)
         let backgroundLuminance = luminance(background)
         return (max(foregroundLuminance, backgroundLuminance) + 0.05)
             / (min(foregroundLuminance, backgroundLuminance) + 0.05)
-    }
-
-    private static func linearChannel(_ component: Double) -> Double {
-        if component <= 0.04045 { return component / 12.92 }
-        return pow((component + 0.055) / 1.055, 2.4)
     }
 }
 

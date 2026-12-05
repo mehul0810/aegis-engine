@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         .package(url: "https://github.com/mehul0810/aegis-engine.git",
-                 revision: "73fcbdeb0341b463a362feda14920c793dd1fc5e")
+                 revision: "20936ba96da5ccc5ba1ea88fd12b5bd8b42d1194")
     ],
     targets: [
         .target(name: "PinnedSceneGame"),

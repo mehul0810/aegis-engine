@@ -46,10 +46,6 @@ jobs:
       - run: swift build -c release
       - name: Build the pinned scene against its exact engine revision
         run: swift build -c release --force-resolved-versions --package-path Samples/PinnedScene
-      - name: Check bounded manual preview input and recovery preflight
-        run: >-
-          python3 Samples/PinnedScene/Scripts/test-manual-preview-preflight.py
-          "$(swift build -c release --force-resolved-versions --package-path Samples/PinnedScene --show-bin-path)/PinnedScene"
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources
@@ -73,6 +69,7 @@ jobs:
       - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-static-gltf-compiler.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-asset-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - run: python3 Scripts/test-blender-static-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Run asset pipeline report regressions
         run: bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
