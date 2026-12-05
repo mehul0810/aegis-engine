@@ -221,6 +221,38 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertEqual(lifted.groundState, .onGround)
     }
 
+    func testCapsuleCharacterCarriesMovingSupportVelocityIntoJump() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        let platform = try world.createBox(position: [0, -0.25, 0], halfExtent: [3, 0.25, 3],
+                                           motion: .kinematic)
+        let character = try world.createCapsuleCharacter(feet: [0, 0.02, 0], radius: 0.35,
+                                                         cylinderHalfHeight: 0.55)
+        let seconds: Float = 1 / 60
+
+        for frame in 0..<30 {
+            try world.moveKinematic(platform, to: [Float(frame + 1) * seconds, -0.25, 0],
+                                    seconds: seconds)
+            try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0,
+                                    seconds: seconds)
+            try world.step(seconds: seconds)
+        }
+
+        let supported = try world.characterState(of: character)
+        XCTAssertEqual(supported.groundState, .onGround)
+        XCTAssertEqual(supported.velocity.x, 1, accuracy: 0.1)
+
+        try world.moveKinematic(platform, to: [0.5 + seconds, -0.25, 0], seconds: seconds)
+        try world.moveCharacter(character, horizontalVelocity: .zero, headingRadians: 0,
+                                jumpSpeed: 4, seconds: seconds)
+        try world.step(seconds: seconds)
+
+        let launched = try world.characterState(of: character)
+        XCTAssertEqual(launched.groundState, .inAir)
+        XCTAssertGreaterThan(launched.transform.position.x, supported.transform.position.x)
+        XCTAssertEqual(launched.velocity.x, 1, accuracy: 0.1)
+        XCTAssertGreaterThan(launched.velocity.y, 3.5)
+    }
+
     func testCapsuleCharacterDoesNotJumpFromSteepGround() throws {
         let world = try PhysicsWorld(maxBodies: 2)
         let angle = Float(55.0 * .pi / 180.0)
