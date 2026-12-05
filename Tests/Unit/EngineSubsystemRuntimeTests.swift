@@ -24,7 +24,7 @@ final class EngineSubsystemRuntimeTests: XCTestCase {
         XCTAssertTrue(runtime.startedIdentifiers.isEmpty)
     }
 
-    func testFailedStartRollsBackOnlyStartedSubsystemsAndCanRetry() throws {
+    func testFailedStartCleansUpPartialSubsystemThenRollsBackAndCanRetry() throws {
         let events = EventLog()
         let shouldFail = LockedFlag(true)
         let runtime = try EngineSubsystemRuntime([
@@ -40,9 +40,9 @@ final class EngineSubsystemRuntimeTests: XCTestCase {
             let failure = error as? EngineSubsystemStartFailure
             XCTAssertEqual(failure?.subsystemIdentifier, "audio")
             XCTAssertEqual(failure?.underlyingError as? StartFailure, .expected)
-            XCTAssertEqual(failure?.rolledBackSubsystems, ["renderer", "platform"])
+            XCTAssertEqual(failure?.rolledBackSubsystems, ["audio", "renderer", "platform"])
         }
-        XCTAssertEqual(events.values, ["+platform", "+renderer", "+audio", "-renderer", "-platform"])
+        XCTAssertEqual(events.values, ["+platform", "+renderer", "+audio", "-audio", "-renderer", "-platform"])
         XCTAssertEqual(runtime.state, .created)
         XCTAssertTrue(runtime.startedIdentifiers.isEmpty)
 

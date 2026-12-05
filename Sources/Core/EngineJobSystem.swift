@@ -3,6 +3,8 @@ import Foundation
 public enum EngineJobDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
+    case cancelled
+    case tooManyWaiters(limit: Int)
 }
 
 public enum EngineJobQoS: Sendable, Equatable {
@@ -23,26 +25,34 @@ public struct EngineJobSystemConfiguration: Sendable, Equatable {
     public static let maximumWorkerCountLimit = 64
     public static let maximumPendingQueueLimit = 65_536
     public static let maximumDependenciesPerJob = 64
+    public static let maximumOutstandingMemoryLimit = 4 * 1_024 * 1_024 * 1_024
 
     public let maximumConcurrentJobs: Int
     public let maximumQueuedJobs: Int
+    /// Caller-estimated working-set budget for queued and running operations combined.
+    public let maximumOutstandingMemoryBytes: Int
 
     public init?(maximumConcurrentJobs: Int, maximumQueuedJobs: Int,
+                 maximumOutstandingMemoryBytes: Int = 256 * 1_024 * 1_024,
                  activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount) {
         guard activeProcessorCount > 0,
               (1...min(Self.maximumWorkerCountLimit, activeProcessorCount)).contains(maximumConcurrentJobs),
-              (1...Self.maximumPendingQueueLimit).contains(maximumQueuedJobs) else { return nil }
+              (1...Self.maximumPendingQueueLimit).contains(maximumQueuedJobs),
+              (1...Self.maximumOutstandingMemoryLimit).contains(maximumOutstandingMemoryBytes) else { return nil }
         self.maximumConcurrentJobs = maximumConcurrentJobs
         self.maximumQueuedJobs = maximumQueuedJobs
+        self.maximumOutstandingMemoryBytes = maximumOutstandingMemoryBytes
     }
 
-    /// Uses a conservative worker count and a caller-owned queue bound.
+    /// Uses a conservative worker count and caller-owned queue and memory bounds.
     public static func recommended(maximumConcurrentJobs: Int? = nil,
-                                   maximumQueuedJobs: Int) -> EngineJobSystemConfiguration? {
+                                   maximumQueuedJobs: Int,
+                                   maximumOutstandingMemoryBytes: Int = 256 * 1_024 * 1_024) -> EngineJobSystemConfiguration? {
         let processors = ProcessInfo.processInfo.activeProcessorCount
         let requested = maximumConcurrentJobs ?? min(processors, 4)
         return EngineJobSystemConfiguration(maximumConcurrentJobs: min(requested, min(processors, Self.maximumWorkerCountLimit)),
                                             maximumQueuedJobs: maximumQueuedJobs,
+                                            maximumOutstandingMemoryBytes: maximumOutstandingMemoryBytes,
                                             activeProcessorCount: processors)
     }
 }
@@ -56,6 +66,8 @@ public enum EngineJobSystemError: Error, Equatable, Sendable {
     case foreignDependency
     case dependencyFailed(jobIdentifier: UInt64)
     case resultTypeMismatch
+    case invalidMemoryEstimate
+    case memoryBudgetFull(limit: Int)
 }
 
 public struct EngineJobSystemMetrics: Equatable, Sendable {
@@ -69,6 +81,8 @@ public struct EngineJobSystemMetrics: Equatable, Sendable {
     public let peakQueueDepth: Int
     public let cumulativeQueueWaitNanoseconds: UInt64
     public let maximumQueueWaitNanoseconds: UInt64
+    public let reservedMemoryBytes: Int
+    public let peakReservedMemoryBytes: Int
 }
 
 public struct EngineJobDependency: Sendable {
@@ -116,19 +130,23 @@ public struct EngineJobHandle<Output: Sendable>: Sendable {
     }
 }
 
-/// A bounded asynchronous executor. Queue limits cover pending work, while active work is
-/// separately limited by the configured worker budget. Dependencies must refer to existing jobs.
-/// Completed jobs are retained only by their handles, so scheduler bookkeeping stays bounded.
+/// A bounded asynchronous executor. Queue limits cover pending work, active work is bounded by
+/// worker count, and caller-estimated operation memory is reserved across queued and active work.
+/// The estimate must include closure captures and temporary working memory; completed output
+/// ownership transfers to the returned handle and is outside the scheduler reservation.
+/// Dependencies must refer to existing jobs. Completed jobs are retained only by their handles.
 public final class EngineJobSystem: @unchecked Sendable {
+    static let maximumDrainWaiters = EngineJobRetirementSignal.maximumWaiters
     private struct Job {
         let identifier: UInt64
         let dependencies: [EngineJobDependency]
+        let estimatedMemoryBytes: Int
         let enqueuedAt: ContinuousClock.Instant
         let qos: EngineJobQoS
         let operation: @Sendable () async throws -> any Sendable
         let resolve: @Sendable (Result<any Sendable, any Error>) -> Void
         let onCompletion: @Sendable (Result<any Sendable, any Error>) async -> Void
-        let didRetire: @Sendable () -> Void
+        let didRetire: @Sendable (Result<any Sendable, any Error>) async -> Void
     }
 
     private let lock = NSLock()
@@ -140,6 +158,7 @@ public final class EngineJobSystem: @unchecked Sendable {
     private var nextIdentifier: UInt64 = 1
     private var queue: [Job] = []
     private var running: [UInt64: Task<Void, Never>] = [:]
+    private var runningMemory: [UInt64: Int] = [:]
     private var isShutDown = false
     private var completionNotificationRegistrationCount = 0
     private var submittedCount: UInt64 = 0
@@ -150,6 +169,8 @@ public final class EngineJobSystem: @unchecked Sendable {
     private var peakQueueDepth = 0
     private var cumulativeQueueWaitNanoseconds: UInt64 = 0
     private var maximumQueueWaitNanoseconds: UInt64 = 0
+    private var reservedMemoryBytes = 0
+    private var peakReservedMemoryBytes = 0
 
     public init(configuration: EngineJobSystemConfiguration) {
         self.configuration = configuration
@@ -162,28 +183,33 @@ public final class EngineJobSystem: @unchecked Sendable {
                                   failedCount: failedCount, cancelledCount: cancelledCount,
                                   rejectedCount: rejectedCount, peakQueueDepth: peakQueueDepth,
                                   cumulativeQueueWaitNanoseconds: cumulativeQueueWaitNanoseconds,
-                                  maximumQueueWaitNanoseconds: maximumQueueWaitNanoseconds)
+                                  maximumQueueWaitNanoseconds: maximumQueueWaitNanoseconds,
+                                  reservedMemoryBytes: reservedMemoryBytes,
+                                  peakReservedMemoryBytes: peakReservedMemoryBytes)
         }
     }
 
-    /// Admits a job or fails immediately when the pending queue is full or shut down.
+    /// Admits a job or fails immediately when the queue or declared memory budget is full.
     /// Ready jobs preserve submission order; jobs with unresolved dependencies yield to later
     /// independent work. A failed dependency prevents the dependent operation from running.
     public func submit<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
+        estimatedMemoryBytes: Int,
         operation: @escaping @Sendable () async throws -> Output
     ) throws -> EngineJobHandle<Output> {
-        try submit(qos: qos, dependencies: dependencies, operation: operation,
-                   onCompletion: { _ in }, didRetire: {})
+        try submit(qos: qos, dependencies: dependencies, estimatedMemoryBytes: estimatedMemoryBytes,
+                   operation: operation,
+                   onCompletion: { _ in }, didRetire: { _ in })
     }
 
     func submit<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
+        estimatedMemoryBytes: Int,
         operation: @escaping @Sendable () async throws -> Output,
         onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in },
-        didRetire: @escaping @Sendable () -> Void = {}
+        didRetire: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in }
     ) throws -> EngineJobHandle<Output> {
         let result = EngineJobPromise<Output>()
         let completion = EngineJobPromise<Void>()
@@ -194,6 +220,11 @@ public final class EngineJobSystem: @unchecked Sendable {
             increment(&rejectedCount)
             throw EngineJobSystemError.tooManyDependencies(
                 limit: EngineJobSystemConfiguration.maximumDependenciesPerJob)
+        }
+        guard estimatedMemoryBytes > 0,
+              estimatedMemoryBytes <= configuration.maximumOutstandingMemoryBytes else {
+            increment(&rejectedCount)
+            throw EngineJobSystemError.invalidMemoryEstimate
         }
         guard !isShutDown else {
             increment(&rejectedCount)
@@ -207,6 +238,10 @@ public final class EngineJobSystem: @unchecked Sendable {
             increment(&rejectedCount)
             throw EngineJobSystemError.queueFull(limit: configuration.maximumQueuedJobs)
         }
+        guard reservedMemoryBytes <= configuration.maximumOutstandingMemoryBytes - estimatedMemoryBytes else {
+            increment(&rejectedCount)
+            throw EngineJobSystemError.memoryBudgetFull(limit: configuration.maximumOutstandingMemoryBytes)
+        }
         guard nextIdentifier < UInt64.max else {
             increment(&rejectedCount)
             throw EngineJobSystemError.identifierExhausted
@@ -214,7 +249,9 @@ public final class EngineJobSystem: @unchecked Sendable {
 
         let identifier = nextIdentifier
         nextIdentifier += 1
-        let job = Job(identifier: identifier, dependencies: dependencies, enqueuedAt: clock.now, qos: qos,
+        let job = Job(identifier: identifier, dependencies: dependencies,
+                      estimatedMemoryBytes: estimatedMemoryBytes,
+                      enqueuedAt: clock.now, qos: qos,
                       operation: { try await operation() },
                       resolve: { outcome in
             switch outcome {
@@ -242,8 +279,21 @@ public final class EngineJobSystem: @unchecked Sendable {
             case let .failure(error):
                 await onCompletion(.failure(error))
             }
-        }, didRetire: didRetire)
+        }, didRetire: { outcome in
+            switch outcome {
+            case let .success(value):
+                guard let output = value as? Output else {
+                    await didRetire(.failure(EngineJobSystemError.resultTypeMismatch))
+                    return
+                }
+                await didRetire(.success(output))
+            case let .failure(error):
+                await didRetire(.failure(error))
+            }
+        })
         queue.append(job)
+        reservedMemoryBytes += estimatedMemoryBytes
+        peakReservedMemoryBytes = max(peakReservedMemoryBytes, reservedMemoryBytes)
         increment(&submittedCount)
         peakQueueDepth = max(peakQueueDepth, queue.count)
 
@@ -264,7 +314,10 @@ public final class EngineJobSystem: @unchecked Sendable {
             isShutDown = true
             let queued = queue
             queue.removeAll(keepingCapacity: false)
-            for _ in queued { increment(&cancelledCount) }
+            for job in queued {
+                increment(&cancelledCount)
+                reservedMemoryBytes -= job.estimatedMemoryBytes
+            }
             // Include cancellation delivery in the drain boundary even if jobs retire concurrently.
             runningCompletionGroup.enter()
             completionNotificationRegistrationCount += 1
@@ -291,16 +344,22 @@ public final class EngineJobSystem: @unchecked Sendable {
     /// free them. Repeated waits share one completion observer and remove timed-out waiters.
     public func drain(timeout: TimeInterval) async -> EngineJobDrainResult {
         stopAdmission()
-        let drained = await retirementSignal.wait(timeout: timeout)
-        return drained ? .drained : .timedOut(runningJobCount: metrics.runningJobCount)
+        switch await retirementSignal.wait(timeout: timeout) {
+        case .completed: return .drained
+        case .timedOut: return .timedOut(runningJobCount: metrics.runningJobCount)
+        case .cancelled: return .cancelled
+        case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
+        }
     }
 
     /// Cancels queued and cooperative running work, then waits without a timeout.
     /// Long-running operations must check task cancellation at bounded intervals.
     /// Call shutdown from outside work submitted to this executor to avoid waiting on itself.
-    public func shutdown() async {
+    @discardableResult
+    public func shutdown() async -> Bool {
         stopAdmission()
-        _ = await retirementSignal.wait(timeout: nil)
+        if case .completed = await retirementSignal.wait(timeout: nil) { return true }
+        return false
     }
 
     var pendingDrainWaiterCount: Int { retirementSignal.pendingWaiterCount }
@@ -320,6 +379,7 @@ public final class EngineJobSystem: @unchecked Sendable {
             if let index = queue.firstIndex(where: { $0.identifier == identifier }) {
                 let job = queue.remove(at: index)
                 increment(&cancelledCount)
+                reservedMemoryBytes -= job.estimatedMemoryBytes
                 // A concurrent shutdown must wait for this detached queue entry to resolve.
                 runningCompletionGroup.enter()
                 return (job, nil)
@@ -350,6 +410,7 @@ public final class EngineJobSystem: @unchecked Sendable {
                 return false
             }) {
                 queue.remove(at: index)
+                reservedMemoryBytes -= job.estimatedMemoryBytes
                 job.resolve(.failure(EngineJobSystemError.dependencyFailed(jobIdentifier: failed.identifier)))
                 increment(&failedCount)
             } else {
@@ -383,16 +444,20 @@ public final class EngineJobSystem: @unchecked Sendable {
                 await job.onCompletion(outcome)
                 job.resolve(outcome)
                 if let self { self.finish(identifier: job.identifier, outcome: outcome) }
-                job.didRetire()
+                await job.didRetire(outcome)
                 completionGroup.leave()
             }
             running[job.identifier] = task
+            runningMemory[job.identifier] = job.estimatedMemoryBytes
         }
     }
 
     private func finish(identifier: UInt64, outcome: Result<any Sendable, any Error>) {
         synchronized {
             guard running.removeValue(forKey: identifier) != nil else { return }
+            if let jobMemory = runningMemory.removeValue(forKey: identifier) {
+                reservedMemoryBytes -= jobMemory
+            }
             switch outcome {
             case .success:
                 increment(&succeededCount)
@@ -434,8 +499,17 @@ public final class EngineJobSystem: @unchecked Sendable {
 }
 
 private final class EngineJobRetirementSignal: @unchecked Sendable {
+    enum WaitResult: Equatable {
+        case completed
+        case timedOut
+        case cancelled
+        case tooManyWaiters(Int)
+    }
+
+    static let maximumWaiters = 64
+
     private struct Waiter {
-        let continuation: CheckedContinuation<Bool, Never>
+        let continuation: CheckedContinuation<WaitResult, Never>
         let timeout: DispatchWorkItem?
     }
 
@@ -449,30 +523,61 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
         return waiters.count
     }
 
-    func wait(timeout: TimeInterval?) async -> Bool {
+    func wait(timeout: TimeInterval?) async -> WaitResult {
         let seconds = timeout.map { $0.isFinite ? min(max(0, $0), 60) : 0 }
-        return await withCheckedContinuation { continuation in
-            let identifier = UUID()
-            let timeoutWork = seconds.map { _ in
-                DispatchWorkItem { [weak self] in self?.resolve(identifier, completed: false) }
+        let identifier = UUID()
+        let cancellation = EngineJobWaitCancellationFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                register(identifier, cancellation: cancellation,
+                         continuation: continuation, seconds: seconds)
             }
-
-            lock.lock()
-            guard !completed else {
-                lock.unlock()
-                timeoutWork?.cancel()
-                continuation.resume(returning: true)
-                return
-            }
-            waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
-            lock.unlock()
-
-            if let seconds, let timeoutWork {
-                DispatchQueue.global(qos: .utility).asyncAfter(
-                    deadline: .now() + seconds, execute: timeoutWork
-                )
-            }
+        } onCancel: {
+            cancellation.cancel()
+            cancel(identifier)
         }
+    }
+
+    private func register(_ identifier: UUID,
+                          cancellation: EngineJobWaitCancellationFlag,
+                          continuation: CheckedContinuation<WaitResult, Never>,
+                          seconds: TimeInterval?) {
+        lock.lock()
+        if completed {
+            lock.unlock()
+            continuation.resume(returning: .completed)
+            return
+        }
+        if cancellation.isCancelled {
+            lock.unlock()
+            continuation.resume(returning: .cancelled)
+            return
+        }
+        guard waiters.count < Self.maximumWaiters else {
+            lock.unlock()
+            continuation.resume(returning: .tooManyWaiters(Self.maximumWaiters))
+            return
+        }
+        let timeoutWork = seconds.map { _ in
+            DispatchWorkItem { [weak self] in self?.resolve(identifier, result: .timedOut) }
+        }
+        waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
+        lock.unlock()
+
+        if let seconds, let timeoutWork {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timeoutWork)
+        }
+    }
+
+    private func cancel(_ identifier: UUID) {
+        lock.lock()
+        guard let waiter = waiters.removeValue(forKey: identifier) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        waiter.timeout?.cancel()
+        waiter.continuation.resume(returning: .cancelled)
     }
 
     func complete() {
@@ -488,11 +593,11 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
 
         for waiter in waiting {
             waiter.timeout?.cancel()
-            waiter.continuation.resume(returning: true)
+            waiter.continuation.resume(returning: .completed)
         }
     }
 
-    private func resolve(_ identifier: UUID, completed: Bool) {
+    private func resolve(_ identifier: UUID, result: WaitResult) {
         lock.lock()
         guard let waiter = waiters.removeValue(forKey: identifier) else {
             lock.unlock()
@@ -500,7 +605,7 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
         }
         lock.unlock()
         waiter.timeout?.cancel()
-        waiter.continuation.resume(returning: completed)
+        waiter.continuation.resume(returning: result)
     }
 }
 
@@ -508,7 +613,7 @@ fileprivate final class EngineJobPromise<Value: Sendable>: @unchecked Sendable {
     private static var maximumWaiters: Int { 64 }
     private let lock = NSLock()
     private var result: Result<Value, any Error>?
-    private var waiters: [CheckedContinuation<Value, any Error>] = []
+    private var waiters: [UUID: CheckedContinuation<Value, any Error>] = [:]
 
     var outcome: Result<Value, any Error>? {
         lock.lock()
@@ -517,20 +622,46 @@ fileprivate final class EngineJobPromise<Value: Sendable>: @unchecked Sendable {
     }
 
     func value() async throws -> Value {
-        try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if let result {
-                lock.unlock()
-                continuation.resume(with: result)
-            } else if waiters.count >= Self.maximumWaiters {
-                lock.unlock()
-                continuation.resume(throwing: EngineJobSystemError.tooManyWaiters(
-                    limit: Self.maximumWaiters))
-            } else {
-                waiters.append(continuation)
-                lock.unlock()
+        let identifier = UUID()
+        let cancellation = EngineJobWaitCancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                register(identifier, cancellation: cancellation, continuation: continuation)
             }
+        } onCancel: {
+            cancellation.cancel()
+            cancel(identifier)
         }
+    }
+
+    private func register(_ identifier: UUID,
+                          cancellation: EngineJobWaitCancellationFlag,
+                          continuation: CheckedContinuation<Value, any Error>) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(with: result)
+        } else if cancellation.isCancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+        } else if waiters.count >= Self.maximumWaiters {
+            lock.unlock()
+            continuation.resume(throwing: EngineJobSystemError.tooManyWaiters(
+                limit: Self.maximumWaiters))
+        } else {
+            waiters[identifier] = continuation
+            lock.unlock()
+        }
+    }
+
+    private func cancel(_ identifier: UUID) {
+        lock.lock()
+        guard let continuation = waiters.removeValue(forKey: identifier) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        continuation.resume(throwing: CancellationError())
     }
 
     @discardableResult
@@ -541,10 +672,27 @@ fileprivate final class EngineJobPromise<Value: Sendable>: @unchecked Sendable {
             return false
         }
         self.result = result
-        let continuations = waiters
+        let continuations = Array(waiters.values)
         waiters.removeAll(keepingCapacity: false)
         lock.unlock()
         for continuation in continuations { continuation.resume(with: result) }
         return true
+    }
+}
+
+private final class EngineJobWaitCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
     }
 }
