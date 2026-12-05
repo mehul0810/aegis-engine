@@ -10,6 +10,12 @@ Keep modularity, performance, security, scalability, maintainability, and access
 
 Use Conventional Commits and record significant decisions as ADRs under `Documentation/adr`. Review the [charter](Documentation/architecture/charter.md) and [roadmap](ROADMAP.md) before expanding scope. Keep planned gates distinct from demonstrated results.
 
+## Work and qualification gates
+
+- Before editing, check current main, the owning issue, active branches and PRs, and the relevant capability evidence. Reuse existing work. Keep each independently reviewable change isolated and scoped to its issue. Preserve exact consumer pins and verify the combined revision with relevant focused and hosted checks before merging. Close fully completed implementation issues; leave unresolved acceptance and qualification gates visible.
+- Keep the macOS 14 deployment floor and default renderer until the separate [macOS 26 and Metal 4 rollout](https://github.com/mehul0810/aegis-engine/issues/123) clears its release-app, fallback, correctness, and hardware gates. Start new techniques as opt-in; select qualified paths from actual API and device capabilities, never from chip names alone.
+- Follow the [performance targets](PERFORMANCE.md) and [physical capture contract](Documentation/development/physical-mac-performance-capture.md). Build, CI, synthetic fixtures, and merges are implementation evidence, not Level 3. Promote only the evidenced scope with reproducible results from an independently pinned consumer and physical hardware where required. Keep failed and unverified results distinct.
+
 ## AI coding tools
 
 `AGENTS.md` is the repository's canonical coding-agent instruction file. Tool-specific instruction files should point here and stay short; do not maintain conflicting copies. AI tools work directly in a checkout using the repository, shell, SwiftPM, and GitHub workflows. Do not add a required MCP gateway, model service, API key, or AI runtime dependency.
