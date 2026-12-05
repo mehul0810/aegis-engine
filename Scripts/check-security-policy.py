@@ -22,7 +22,8 @@ EXPECTED_ENGINE_EDGES = {
     "AegisPhysicsBridge": {"product:JoltPhysics"},
     "AegisPhysics": {"target:AegisPhysicsBridge"},
     "AegisMetal": {"target:AegisCore"},
-    "AegisPlatform": {"target:AegisCore", "target:AegisMetal"},
+    "AegisMetal4Support": set(),
+    "AegisPlatform": {"target:AegisCore", "target:AegisMetal", "target:AegisMetal4Support"},
 }
 EXPECTED_LIBRARY_PRODUCTS = {
     "AegisCore": {"AegisCore"},

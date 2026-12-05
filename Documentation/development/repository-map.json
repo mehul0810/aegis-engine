@@ -7,6 +7,7 @@
     "AegisCore": "Platform-independent simulation, input, world coordinates, streaming, and runtime contracts.",
     "AegisAssets": "Bounded data-only scene and mesh readers, plus asset validation and catalog APIs.",
     "AegisMetal": "Metal rendering implementation and canonical shader resources.",
+    "AegisMetal4Support": "SDK-gated Objective-C bridge for the opt-in Metal 4 diagnostic.",
     "AegisPlatform": "AppKit host, native input collection, presentation, and lifecycle integration.",
     "AegisDemo": "Interactive native engineering sample; procedural fixtures are not production game content.",
     "AegisBenchmark": "Offscreen Metal experiments, asset compiler commands, and engineering measurements.",
