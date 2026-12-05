@@ -71,7 +71,9 @@ def package_app(
                 "CFBundlePackageType": "APPL",
                 "CFBundleShortVersionString": "1.0",
                 "CFBundleVersion": "1",
+                "LSApplicationCategoryType": "public.app-category.games",
                 "LSMinimumSystemVersion": "14.0",
+                "LSSupportsGameMode": True,
                 "NSHighResolutionCapable": True,
             }, stream)
         run_phase(

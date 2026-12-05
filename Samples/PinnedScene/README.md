@@ -91,6 +91,15 @@ removing temporary staging. A failure before the app is moved removes only the n
 directory; a smoke failure after the move keeps the relocated app at the reported path for
 inspection.
 
+For a separate Game Mode check, launch the signed `.app` with Finder or
+`open "/path/to/PinnedScene.app"`, then enter the system full-screen mode. The
+packager sets the Games category and [`LSSupportsGameMode`](https://developer.apple.com/documentation/bundleresources/information-property-list/lssupportsgamemode)
+(macOS 26 and later); this does not change the declared macOS 14 minimum.
+Record the actual Game Mode state via the menu or Metal Performance HUD before
+comparing physical runs. If it isn't observed, record that as unknown; the
+plist shows eligibility, not activation. Keep this check separate from
+direct-executable headless tests. [Apple's Game Mode requirements](https://support.apple.com/en-asia/105118)
+
 | macOS | Packaged headless evidence |
 | --- | --- |
 | 14 | Declared in the package and app plist. The tested arm64 executable records a 14.0 minimum. Runtime untested. |
