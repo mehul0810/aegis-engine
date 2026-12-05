@@ -58,6 +58,22 @@ public final class NativePresentationCapture {
         }
     }
 
+    /// Bind one caller-owned frame receipt to the actual GPU and drawable callbacks, then retain
+    /// the existing interval diagnostic. Route metadata and frame identity remain caller-owned.
+    func observe(_ drawable: any CAMetalDrawable,
+                 submission: NativeFrameDiagnosticCollector.RenderReceipt,
+                 commandBuffer: any MTLCommandBuffer,
+                 using bridge: NativeFrameDiagnosticMetalBridge,
+                 startsSegment: Bool = false,
+                 renderPath: PresentationIntervals.RenderPath = .currentOnly,
+                 onGPUOutcome: (@Sendable (NativeFrameDiagnosticMetalBridge.GPUOutcome) -> Void)? = nil,
+                 onPresentationOutcome: (@Sendable (NativeFrameDiagnosticMetalBridge.PresentationOutcome) -> Void)? = nil) {
+        bridge.observeGPUCompletion(of: commandBuffer, for: submission.frame, onOutcome: onGPUOutcome)
+        bridge.observePresentation(on: drawable, for: submission.presentationToken,
+                                   onOutcome: onPresentationOutcome)
+        observe(drawable, startsSegment: startsSegment, renderPath: renderPath)
+    }
+
     /// Freeze this capture before the renderer is torn down. Late callbacks are
     /// ignored and a repeated finish returns nil.
     public func finish() -> Report? {
