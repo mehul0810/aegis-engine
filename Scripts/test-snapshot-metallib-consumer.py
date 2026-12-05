@@ -348,9 +348,10 @@ def main():
 
         run(["swift", "build", "--jobs", "2"], cwd=consumer, timeout=args.timeout)
         binary_path = Path(run(["swift", "build", "--show-bin-path"], cwd=consumer,
-                               timeout=60).stdout.strip())
-        bundle_relative = (binary_path / "PinnedScene_PinnedScene.bundle").relative_to(consumer)
-        executable_relative = (binary_path / "PinnedScene").relative_to(consumer)
+                               timeout=60).stdout.strip()).resolve()
+        consumer_path = consumer.resolve()
+        bundle_relative = (binary_path / "PinnedScene_PinnedScene.bundle").relative_to(consumer_path)
+        executable_relative = (binary_path / "PinnedScene").relative_to(consumer_path)
         if not (consumer / bundle_relative).is_dir():
             raise RuntimeError("SwiftPM did not package the consumer-owned resource bundle")
 
