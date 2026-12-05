@@ -177,6 +177,93 @@ def make_bundle(parent: Path, profile_name: str = "m1_max_32gb") -> Path:
     return bundle
 
 
+def add_frame_ledger(bundle: Path, evidence_scope: str = "physical") -> None:
+    """Attach a bounded synthetic ledger fixture matching each run's report inputs."""
+    for run_name in reporter.RUN_NAMES:
+        run_root = bundle / run_name
+        ledger_root = run_root / "frame-ledger"
+        ledger_root.mkdir()
+        for filename in ("rendered-frames.csv", "presentations.csv"):
+            (ledger_root / filename).write_bytes((run_root / filename).read_bytes())
+        with (ledger_root / "rendered-frames.csv").open(encoding="utf-8", newline="") as handle:
+            rendered_rows = list(csv.DictReader(handle))
+        with (ledger_root / "presentations.csv").open(encoding="utf-8", newline="") as handle:
+            presentation_rows = list(csv.DictReader(handle))
+        route_digests = {
+            int(row["frame_id"]): hashlib.sha256(f"synthetic-route-frame-{row['frame_id']}".encode()).hexdigest()
+            for row in rendered_rows
+        }
+        identities = [["render", row["frame_id"], row["frame_id"], route_digests[int(row["frame_id"])] ]
+                      for row in rendered_rows]
+        identities.extend([
+            ["presentation", row["presentation_id"], row["frame_id"], route_digests[int(row["frame_id"])] ]
+            for row in presentation_rows
+        ])
+        _write_csv(ledger_root / "route-frame-identities.csv", reporter.CSV_HEADERS["route-frame-identities.csv"],
+                   identities)
+
+        manifest_path = run_root / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["frameLedgerPath"] = "frame-ledger"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        capture = manifest["capture"]
+        capture_evidence = manifest["captureEvidence"]
+        repeated = sum(
+            left["frame_id"] == right["frame_id"]
+            for left, right in zip(presentation_rows, presentation_rows[1:])
+        )
+        ledger_counts = {
+            "acceptedSubmissions": capture_evidence["acceptedSubmissions"],
+            "excludedSubmissions": capture_evidence["excludedSubmissions"],
+            "invalidTimestamps": capture_evidence["invalidTimestamps"],
+            "invalidPairs": capture_evidence["invalidPairs"],
+            "segmentBreaks": capture_evidence["segmentBreaks"],
+            "offscreenSamples": capture_evidence["offscreenSamples"],
+            "renderedFrames": len(rendered_rows),
+            "presentationRequests": capture_evidence["acceptedSubmissions"],
+            "callbacksReceived": capture_evidence["callbacksReceived"],
+            "callbacksJoined": len(presentation_rows),
+            "callbacksMissing": capture_evidence["callbacksMissing"],
+            "callbackReceiptOrderDisorderCount": 0,
+            "presentations": len(presentation_rows),
+            "repeatedFramePresentations": repeated,
+        }
+        hardware_path = run_root / manifest["hardwareReportPath"]
+        outputs = {
+            "renderedFrames": "rendered-frames.csv",
+            "presentations": "presentations.csv",
+            "routeFrameIdentities": "route-frame-identities.csv",
+        }
+        evidence = {
+            "schemaVersion": 1,
+            "inputSha256": hashlib.sha256(manifest["runId"].encode()).hexdigest(),
+            "evidenceScope": evidence_scope,
+            "hostProfile": manifest["hostProfile"],
+            "source": {key: manifest["source"][key] for key in ("commit", "buildId", "binarySha256", "toolchain")},
+            "hardwareReportSha256": hashlib.sha256(hardware_path.read_bytes()).hexdigest(),
+            "routeSha256": manifest["route"]["sha256"],
+            "workloadSha256": manifest["workload"]["settingsSha256"],
+            "protocol": {"warmupSeconds": 60, "measuredSeconds": 180},
+            "target": {key: capture[key] for key in (
+                "targetFPS", "outputMode", "internalWidth", "internalHeight", "outputWidth", "outputHeight")},
+            "clockDomains": reporter.FRAME_LEDGER_CLOCK_DOMAINS,
+            "window": {"startSeconds": 60, "endSeconds": 240},
+            "counts": ledger_counts,
+            "diagnostics": [],
+            "captureEvidenceComplete": True,
+            "performanceTargets": "unverified",
+            "outputSha256": {
+                key: hashlib.sha256((ledger_root / filename).read_bytes()).hexdigest()
+                for key, filename in outputs.items()
+            },
+        }
+        evidence_path = ledger_root / "producer-evidence.json"
+        evidence_path.write_text(
+            json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+
 def make_profile(report: dict[str, object], evidence_scope: str = "synthetic") -> dict[str, object]:
     run = report["runs"][0]  # type: ignore[index]
     source = report["source"]  # type: ignore[index]
@@ -584,7 +671,100 @@ class PhysicalMacReportTests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["performanceTargets"]["status"], "unverified")
         self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+        self.assertNotIn("frameLedgerEvidence", report["runs"][0])
         self.assertLess(len(result.stdout.encode("utf-8")), reporter.MAX_REPORT_BYTES)
+
+    def test_frame_ledger_cli_binds_complete_producer_sidecars_and_keeps_targets_unverified(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_frame_ledger(bundle)
+            result = subprocess.run([sys.executable, str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+        self.assertEqual(report["performanceTargets"]["status"], "unverified")
+        self.assertEqual(report["runs"][0]["frameLedgerEvidence"]["evidenceScope"], "physical")
+        self.assertRegex(report["runs"][0]["frameLedgerEvidence"]["producerEvidenceSha256"], r"^[0-9a-f]{64}$")
+
+    def test_frame_ledger_sidecar_rejects_mismatched_identity_and_output_digest(self) -> None:
+        for mismatch in ("route", "output"):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+                bundle = make_bundle(Path(directory))
+                add_frame_ledger(bundle)
+                ledger_root = bundle / "run-01/frame-ledger"
+                evidence_path = ledger_root / "producer-evidence.json"
+                evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+                if mismatch == "route":
+                    evidence["routeSha256"] = "f" * 64
+                    expected_error = "routeSha256 does not match run.json"
+                else:
+                    output_path = ledger_root / "rendered-frames.csv"
+                    output_path.write_bytes(output_path.read_bytes() + b"\n")
+                    expected_error = "outputSha256.renderedFrames does not match"
+                evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+                with self.assertRaisesRegex(reporter.BundleError, expected_error):
+                    reporter.build_report(bundle)
+
+    def test_frame_ledger_missing_or_malformed_sidecar_cannot_pass(self) -> None:
+        for contents in (None, "{malformed"):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+                bundle = make_bundle(Path(directory))
+                add_frame_ledger(bundle)
+                evidence_path = bundle / "run-01/frame-ledger/producer-evidence.json"
+                if contents is None:
+                    evidence_path.unlink()
+                    expected_error = "producer-evidence.json is missing"
+                    error_type = reporter.MissingEvidenceError
+                else:
+                    evidence_path.write_text(contents, encoding="utf-8")
+                    expected_error = "not valid UTF-8 JSON"
+                    error_type = reporter.BundleError
+                with self.assertRaisesRegex(error_type, expected_error):
+                    reporter.build_report(bundle)
+
+    def test_synthetic_ledger_sidecar_cannot_bind_to_physical_host_capture(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_profile(report, evidence_scope="physical")
+            profile_path = root / "physical-profile.json"
+            write_profile(profile_path, profile)
+            for run_name in reporter.RUN_NAMES:
+                evidence_path = bundle / run_name / "frame-ledger/producer-evidence.json"
+                evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+                evidence["evidenceScope"] = "synthetic"
+                evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
+                                    capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("synthetic producer evidence", result.stderr)
+        self.assertNotIn('"status": "qualified"', result.stdout)
+
+    def test_incomplete_frame_ledger_sidecar_is_missing_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_frame_ledger(bundle)
+            evidence_path = bundle / "run-01/frame-ledger/producer-evidence.json"
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            evidence["captureEvidenceComplete"] = False
+            evidence["diagnostics"] = [{"code": "missing_callbacks", "count": 1}]
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            with self.assertRaisesRegex(reporter.MissingEvidenceError, "producer frame-ledger evidence is incomplete"):
+                reporter.build_report(bundle)
+
+    def test_frame_ledger_path_is_required_for_every_run_once_selected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_frame_ledger(bundle)
+            manifest_path = bundle / "run-02/run.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            del manifest["frameLedgerPath"]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(reporter.MissingEvidenceError, "frameLedgerPath must be present for all three runs"):
+                reporter.build_report(bundle)
 
     def test_reporter_detects_repeated_presented_frame_ids(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -797,6 +977,8 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertIn("captureWindow", schema["required"])
         self.assertIn("captureEvidence", schema["required"])
         self.assertIn("workload", schema["required"])
+        self.assertIn("frameLedgerPath", schema["properties"])
+        self.assertNotIn("frameLedgerPath", schema["required"])
 
 
 if __name__ == "__main__":

@@ -100,11 +100,15 @@ callbacks, or pixel digests remain missing and make the collector report
 incomplete.
 
 The collector and event sidecar retain `evidenceScope`, but structural
-completeness is not proof of physical provenance or a performance pass. The
-current physical bundle reporter does not consume `producer-evidence.json`;
-binding the producer scope into that report remains a separate integration
-gate. Synthetic ledger output is diagnostic only and must not be presented as a
-physical capture.
+completeness is not proof of physical provenance or a performance pass. When a
+run manifest sets `frameLedgerPath`, the physical bundle reporter consumes the
+producer sidecar and checks its identities, counts, output digests, and route
+frame joins against those files. A ledger-driven physical profile rejects a
+synthetic sidecar. These checks bind content and declarations; they do not
+independently attest the host, event source, or actual display presentation.
+Synthetic ledger output is diagnostic only and must not be presented as a
+physical capture. Legacy manifests without `frameLedgerPath` keep the earlier
+root-level CSV behavior.
 
 ## Current integration boundary
 

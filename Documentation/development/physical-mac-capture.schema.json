@@ -125,6 +125,12 @@
       }
     },
     "hardwareReportPath": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "frameLedgerPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Optional bundle-relative directory from the v1 frame-ledger producer. When present, it must contain producer-evidence.json, rendered-frames.csv, presentations.csv, and route-frame-identities.csv; the reporter validates their identity and digests. Omit only for legacy pre-ledger captures."
+    },
     "pixelEvidence": {
       "type": "object",
       "additionalProperties": false,
