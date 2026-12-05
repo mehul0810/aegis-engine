@@ -223,8 +223,6 @@
         "Tests/Security/StaticMeshPackTests.swift",
         "Sources/Assets/BoundedJSONArray.swift",
         "Sources/Assets/SceneMeshAssetCatalog.swift",
-        "Documentation/adr/0069-bounded-legacy-json-pack-decoding.md",
-        "Documentation/development/scene-document.md",
         "Tests/Security/SceneMeshAssetCatalogTests.swift",
         "Scripts/compile-asset-manifest.py",
         "Scripts/test-asset-manifest.py",
