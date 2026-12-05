@@ -32,6 +32,24 @@ final class NativeStreetSceneTests: XCTestCase {
         XCTAssertNil(NativeStreetScene(meshTable: table, snapshot: invalid))
     }
 
+    func testManualMeshPreviewRequiresADeclaredBoundForTheInitialTable() throws {
+        let (table, snapshot) = try Self.config()
+        let tooSmall = NativeStreetScene.ManualMeshPreview(
+            maximumLogicalMeshBytesInUse: table.estimatedLogicalBytes - 1
+        ) { table }
+        XCTAssertNil(NativeStreetScene(meshTable: table, snapshot: snapshot, manualMeshPreview: tooSmall))
+
+        let bounded = NativeStreetScene.ManualMeshPreview(
+            maximumLogicalMeshBytesInUse: table.estimatedLogicalBytes
+        ) { table }
+        XCTAssertNotNil(NativeStreetScene(meshTable: table, snapshot: snapshot, manualMeshPreview: bounded))
+
+        let unbounded = NativeStreetScene.ManualMeshPreview(
+            maximumLogicalMeshBytesInUse: 2 * SceneMeshResourceTable.maximumLogicalBytes + 1
+        ) { table }
+        XCTAssertNil(NativeStreetScene(meshTable: table, snapshot: snapshot, manualMeshPreview: unbounded))
+    }
+
     func testBoundedInputAndGameReducerUpdateResetAndRejectBadHandle() async throws {
         try await MainActor.run {
             let (table, initial) = try Self.config()
