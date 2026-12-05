@@ -1,0 +1,87 @@
+# Physical Mac frame-ledger producer
+
+The v1 bundle report consumes rendered-frame and presentation CSV files. This
+producer joins a recorder's bounded JSON Lines event stream into those files
+without relying on callback arrival order. It does not open a window, collect
+Metal or display callbacks, read pixels, sample resources, authenticate a host,
+or qualify a performance target. A route-specific host must supply the events.
+
+Run the executable entry point with an event stream and a new output path:
+
+```sh
+python3 Scripts/produce-physical-mac-frame-ledger.py \
+  /path/to/capture-events.jsonl /path/to/run-01/frame-ledger
+```
+
+The producer refuses an existing output path. It writes
+`rendered-frames.csv` and `presentations.csv` using the headers consumed by
+`report-physical-mac-captures.py`, a `route-frame-identities.csv` sidecar,
+and `producer-evidence.json`. Route-frame IDs are represented in output only
+by SHA-256 digests. The input stream's digest and the hardware, source/build,
+route, and workload digests are retained in the sidecar.
+
+## Event contract
+
+The first JSONL line is a version-1 header. It declares
+`evidenceScope` (`synthetic` or `physical`), `hostProfile`, source commit,
+build ID, binary digest and toolchain, hardware-report digest, route digest,
+workload digest, target mode and dimensions, and the fixed 60-second warm-up
+plus 180-second measurement protocol. Physical profiles must describe either
+native 3840×2160 at 60 FPS for `m1_max_32gb`, or reconstructed 3840×2160 at
+30 FPS from a smaller internal size for `base_m1_8gb`. The synthetic profile
+accepts fixture dimensions but can never qualify hardware performance.
+
+The header declares four separate clock domains. Route elapsed and presentation
+timestamps use host-monotonic seconds from route start, as required by the v1
+report. CPU start/end values are durations from the host CPU timing source.
+GPU start/end values are Metal command-buffer GPU timestamps. The producer
+subtracts each CPU or GPU pair within its own domain; it does not compare CPU
+timestamps to GPU timestamps or infer presentation time from callback arrival.
+These declarations are producer input and are not authenticated by this tool.
+
+Each measured-window `render` event has a contiguous capture-local frame ID,
+an opaque route-frame ID, a unique presentation token, route elapsed seconds,
+CPU timing pair, available GPU timing pair, actual internal/output and drawable
+dimensions, and decoded-pixel digests. Each `repeat` event associates a new
+display request with an already rendered frame and route-frame ID without
+adding a new render row, and carries the dimensions of that actual drawable.
+Each `presented` event carries a callback ID, presentation token,
+callback observation index, and actual presentation timestamp. Tokens join
+requests to callbacks; frame IDs join callbacks to newly rendered output.
+Multiple presentation rows can reference one frame ID, which is how repeated
+frame content remains distinct from new renders.
+
+The final JSONL event must be a terminal summary of accepted submissions,
+rendered frames, presentation requests, callbacks received, excluded
+submissions, invalid timestamps and pairs, segment breaks, and offscreen sample
+count. The producer reconciles the submission, render, request, and callback
+totals against the event rows. Any non-zero exclusion, invalid pair or
+timestamp, or segment break makes the evidence incomplete; a missing summary
+or truncated stream is rejected before output is published.
+
+Callbacks are sorted by their presentation timestamps when writing the report
+CSV. Receipt-order reversals are counted in the sidecar. Missing callbacks,
+duplicate callback IDs or tokens, unknown references, absent GPU timing,
+missing pixel digests, mismatched frame or drawable dimensions, backward
+presented-frame IDs, invalid frame ordering, and
+incomplete window coverage make `captureEvidenceComplete` false and return
+exit code 2. The diagnostic CSVs and sidecar remain available for inspection.
+The report's own evidence gate still runs afterward and rejects any missing
+bundle evidence.
+
+Input is capped at 64 MiB, 4 KiB per JSONL line, 16 levels of JSON nesting, and
+200,000 events. Each output CSV is capped at 16 MiB and the producer limits
+rendered frames and presentation requests to 50,000 rows, which covers the
+existing 180-second capture window at well above the 60 FPS target. The output
+sidecar always says `performanceTargets: unverified`; no quality floor,
+failure threshold, or performance verdict is defined here.
+
+## Current integration boundary
+
+The committed synthetic fixture validates the offline executable path,
+including shuffled callback receipt, repeated frame references, missing
+callbacks, duplicate callbacks, unavailable GPU timing, and target identity.
+The native sample does not yet emit this event stream, and no actual Monsoon
+route is included. Native per-frame pixel readback, resource and thermal
+sampling, private route replay, physical captures on either Mac, and the
+three-run report remain separate gates.
