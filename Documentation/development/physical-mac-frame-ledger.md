@@ -123,8 +123,18 @@ root-level CSV behavior.
 The committed synthetic fixture validates the offline executable path,
 including shuffled callback receipt, repeated frame references, missing
 callbacks, duplicate callbacks, unavailable GPU timing, and target identity.
-The collector core has no production host or renderer call sites yet, so the
-native sample does not emit actual observations and no actual Monsoon route is
-included. Native per-frame pixel readback, resource and thermal sampling,
-private route replay, physical captures on either Mac, and the three-run report
-remain separate gates.
+`NativeFrameDiagnosticMetalBridge` is an opt-in adapter for route-owned frame
+receipts. `NativePresentationCapture.observe` can register both a frame's
+command-buffer completion and drawable presentation callbacks: GPU start/end
+come from a completed `MTLCommandBuffer`; presentation time comes only from
+`MTLDrawable.addPresentedHandler` and `presentedTime`. The route supplies the
+frame receipt and monotonic host-time origin. A zero presented time returns a
+not-presented-or-dropped outcome and remains missing in the ledger; invalid
+times are rejected and counted. The ordinary rendering path creates no bridge
+and does no additional timing work.
+
+The native sample is not wired to construct a collector or emit these events.
+Its current host path does not own the required route, workload, source/build,
+hardware-report, or pixel-digest inputs. Native per-frame pixel readback,
+resource and thermal sampling, private route replay, physical captures on
+either Mac, and the three-run report remain separate gates.
