@@ -247,7 +247,11 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let presented = lines.filter { $0["type"] as? String == "presented" }
         XCTAssertEqual(presented.compactMap { $0["presentationToken"] as? String },
                        ["present-2", "present-3", "present-1"])
-        XCTAssertEqual(presented.compactMap { $0["presentedAtSeconds"] as? Double }, [239.95, 120.1, 60.05])
+        let presentedTimes = presented.compactMap { $0["presentedAtSeconds"] as? Double }
+        XCTAssertEqual(presentedTimes.count, 3)
+        for (actual, expected) in zip(presentedTimes, [239.95, 120.1, 60.05]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9)
+        }
 
         let produced = try runLedger(report)
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
