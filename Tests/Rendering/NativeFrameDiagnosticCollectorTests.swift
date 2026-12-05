@@ -145,17 +145,23 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let fixture = try Data(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Tests/Fixtures/PhysicalMacFrameLedger/synthetic-adaptive-events.jsonl"))
-        XCTAssertEqual(String(data: eventData, encoding: .utf8), String(data: fixture, encoding: .utf8),
-                       "The shared Swift-to-Python fixture must match.")
+        let fixtureEvents = try jsonLines(fixture)
+        XCTAssertEqual(events.count, fixtureEvents.count)
+        for (actual, expected) in zip(events, fixtureEvents) {
+            XCTAssertTrue((actual as NSDictionary).isEqual(to: expected),
+                          "The shared Swift-to-Python fixture must match independent of JSON key order.")
+        }
 
         let produced = try runLedger(report)
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
         XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
         XCTAssertEqual(produced.evidence["schemaVersion"] as? Int, 2)
-        let usage = try XCTUnwrap(produced.evidence["tierUsage"] as? [String: [String: Int]])
-        XCTAssertEqual(usage[quality.id]?["renderedFrames"], 2)
-        XCTAssertEqual(usage[balanced.id]?["renderedFrames"], 1)
-        XCTAssertEqual(usage[balanced.id]?["transitionsIntoTier"], 1)
+        let usage = try XCTUnwrap(produced.evidence["tierUsage"] as? [String: [String: Any]])
+        let qualityUsage = try XCTUnwrap(usage[quality.id])
+        let balancedUsage = try XCTUnwrap(usage[balanced.id])
+        XCTAssertEqual(qualityUsage["renderedFrames"] as? Int, 2)
+        XCTAssertEqual(balancedUsage["renderedFrames"] as? Int, 1)
+        XCTAssertEqual(balancedUsage["transitionsIntoTier"] as? Int, 1)
     }
 
     func testAdaptiveCollectorRejectsUndeclaredTierAndChangedOutputModeOrExtent() throws {
