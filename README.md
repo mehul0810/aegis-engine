@@ -15,7 +15,7 @@ Games define their own world extent. The current 256 m `StreetPack` bound belong
 
 ## Run locally
 
-Use Apple Silicon, macOS 14 or later and Xcode with Swift 6. From the checkout:
+Use Apple Silicon, macOS 26 or later and Xcode with Swift 6. From the checkout:
 
     swift test
     swift run -c release aegis-demo

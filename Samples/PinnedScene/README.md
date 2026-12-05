@@ -94,7 +94,7 @@ inspection.
 For a separate Game Mode check, launch the signed `.app` with Finder or
 `open "/path/to/PinnedScene.app"`, then enter the system full-screen mode. The
 packager sets the Games category and [`LSSupportsGameMode`](https://developer.apple.com/documentation/bundleresources/information-property-list/lssupportsgamemode)
-(macOS 26 and later); this does not change the declared macOS 14 minimum.
+(macOS 26 and later), matching the app's declared macOS 26 minimum.
 Record the actual Game Mode state via the menu or Metal Performance HUD before
 comparing physical runs. If it isn't observed, record that as unknown; the
 plist shows eligibility, not activation. Keep this check separate from
@@ -102,51 +102,18 @@ direct-executable headless tests. [Apple's Game Mode requirements](https://suppo
 
 | macOS | Packaged headless evidence |
 | --- | --- |
-| 14 | Declared in the package and app plist. The tested arm64 executable records a 14.0 minimum. Runtime untested. |
-| 15 (arm64) | Hosted relocation recipe below. Packaged runtime unverified. |
+| 26 | Declared in the package and app plist. Runtime on macOS 26 untested. |
 | 27.0.1 (arm64) | Local release build with Xcode 27.0 and Apple Swift 6.4. Relocated signature, scene inspection, deterministic objective/reset, and argument handling passed. |
 
 For a manual keyboard-only native-window pass, exercise the displayed left/right, interact and
 reset keys; compare the status text with the beacon; and resize the window to confirm wrapping and
 contrast. The headless layout check does not replace that pass.
 
-To check the floor, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
+To check the floor, place that same app on a macOS 26 arm64 host, record `sw_vers` and the
 executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
 against its packaged executable from an unrelated directory. Window presentation and Metal
 readbacks have their own checks.
 
-### Proposed hosted verification
-
-After checkout in the existing `macos-15` job, the following step exercises the Apple Silicon
-runner and leaves the relocated app in runner-local storage. The step selects the image's
-Xcode 26.3 for its process. GitHub retired the hosted macOS 14 image on November 2, 2026.
-[Runner labels](https://github.com/actions/runner-images#available-images) ·
-[macOS 15 arm64 toolchains](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md#xcode) ·
-[Retirement notice](https://blog.github.com/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/)
-
-```yaml
-      - name: Verify the relocated arm64 PinnedScene app
-        run: |
-          set -eu
-          sw_vers
-          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
-          test "$(uname -m)" = arm64
-          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
-          xcrun swift --version
-          xcrun --sdk macosx --show-sdk-version
-          out="$(mktemp -d "$RUNNER_TEMP/pinned-scene.XXXXXXXX")/relocated app"
-          python3 Samples/PinnedScene/Scripts/check-relocated-app.py "$out"
-          app="$out/PinnedScene.app"
-          bin="$app/Contents/MacOS/PinnedScene"
-          test "$(lipo -archs "$bin")" = arm64
-          xcrun vtool -show-build "$bin" > "$out/build-version.txt"
-          cat "$out/build-version.txt"
-          test "$(awk '$1 == "platform" {print $2}' "$out/build-version.txt")" = MACOS
-          test "$(awk '$1 == "minos" {print $2}' "$out/build-version.txt")" = 14.0
-          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" = 14.0
-          codesign --verify --strict --verbose=2 "$app"
-          codesign -dv --verbose=3 "$app" 2> "$out/signature.txt"
-          grep -Fx 'Signature=adhoc' "$out/signature.txt"
-          shasum -a 256 "$bin"
-```
+The packaged app's macOS 26 floor has not yet been exercised on a macOS 26 host. A macOS 15
+host cannot run this build. Keep the minimum-runtime check open until a macOS 26 arm64 host is
+available; the macOS 27.0.1 result above does not substitute for it.

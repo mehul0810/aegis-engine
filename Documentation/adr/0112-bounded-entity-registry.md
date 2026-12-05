@@ -21,8 +21,7 @@ to its lifetime.
 
 ## Consequences
 
-The registry owns identity only. No per-frame code enumerates this table. The
-next independently testable step is a bounded deferred mutation queue with a
-specified application order, overflow behavior and stale-target handling.
-Component ownership and active-window scheduling still require separate decisions.
+The registry owns identity and bounded Core state. ADR 0140 defines deferred
+destruction, and ADR 0141 defines transform, cell membership, activation, and the
+stable per-cell query. Fixed-step active-window scheduling remains separate.
 Host teardown and sector lifecycle integration depend on the contracts in #3 and #4.

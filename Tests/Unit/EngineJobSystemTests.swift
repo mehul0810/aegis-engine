@@ -19,6 +19,88 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotNil(EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
                                                       maximumQueuedJobs: 1,
                                                       activeProcessorCount: 1))
+        XCTAssertNil(EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                                                   maximumQueuedJobs: 1,
+                                                   maximumOutstandingMemoryBytes: 0,
+                                                   activeProcessorCount: 1))
+    }
+
+    func testDeclaredMemoryBudgetCoversQueuedAndRunningOperations() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2,
+                                         maximumOutstandingMemoryBytes: 10, activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "first job started")
+        let first = try system.submit(estimatedMemoryBytes: 7) {
+            started.fulfill()
+            await gate.pause()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = try system.submit(estimatedMemoryBytes: 3) { 2 }
+        XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) { 3 }) {
+            XCTAssertEqual($0 as? EngineJobAdmissionError, .memoryBudgetFull(limit: 10))
+        }
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 10)
+        XCTAssertEqual(system.metrics.peakReservedMemoryBytes, 10)
+
+        await gate.release()
+        let firstValue = try await first.value()
+        let queuedValue = try await queued.value()
+        XCTAssertEqual(firstValue, 1)
+        XCTAssertEqual(queuedValue, 2)
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
+    }
+
+    func testInvalidMemoryEstimatesAreRejected() throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         maximumOutstandingMemoryBytes: 8, activeProcessorCount: 1)))
+        for estimate in [0, -1, 9] {
+            XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: estimate) { 1 }) {
+                XCTAssertEqual($0 as? EngineJobAdmissionError, .invalidMemoryEstimate)
+            }
+        }
+    }
+
+    func testLegacySubmitAndRuntimeSubmitJobOverloadsRemainSourceCompatible() async throws {
+        let schedulerConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+            maximumOutstandingMemoryBytes: 8, activeProcessorCount: 1
+        ))
+        let scheduler = EngineJobSystem(configuration: schedulerConfiguration)
+        let schedulerGate = JobGate()
+        let schedulerStarted = expectation(description: "legacy scheduler job started")
+        let schedulerHandle = try scheduler.submit {
+            schedulerStarted.fulfill()
+            await schedulerGate.pause()
+            return 41
+        }
+        await fulfillment(of: [schedulerStarted], timeout: 3)
+        XCTAssertEqual(scheduler.metrics.reservedMemoryBytes, 8)
+        await schedulerGate.release()
+        let schedulerValue = try await schedulerHandle.value()
+        XCTAssertEqual(schedulerValue, 41)
+        await scheduler.shutdown()
+
+        let runtime = EngineRuntime(configuration: .nativeLab,
+                                     jobSystemConfiguration: schedulerConfiguration)
+        try runtime.start()
+        let runtimeGate = JobGate()
+        let runtimeStarted = expectation(description: "legacy runtime job started")
+        let runtimeHandle = try runtime.submitJob {
+            runtimeStarted.fulfill()
+            await runtimeGate.pause()
+            return 42
+        }
+        await fulfillment(of: [runtimeStarted], timeout: 3)
+        XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, 8)
+        await runtimeGate.release()
+        let runtimeValue = try await runtimeHandle.value()
+        XCTAssertEqual(runtimeValue, 42)
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
     }
 
     func testPendingQueueIsBoundedAndQueueWaitMetricsAreRecorded() async throws {
@@ -27,15 +109,15 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
                                          activeProcessorCount: 1)))
         let gate = JobGate()
         let firstStarted = expectation(description: "first job started")
-        let first = try system.submit {
+        let first = try system.submit(estimatedMemoryBytes: 1) {
             firstStarted.fulfill()
             await gate.pause()
             return 1
         }
         await fulfillment(of: [firstStarted], timeout: 3)
 
-        let second = try system.submit { 2 }
-        XCTAssertThrowsError(try system.submit { 3 }) { error in
+        let second = try system.submit(estimatedMemoryBytes: 1) { 2 }
+        XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) { 3 }) { error in
             XCTAssertEqual(error as? EngineJobSystemError, .queueFull(limit: 1))
         }
         let pendingMetrics = system.metrics
@@ -65,16 +147,16 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         let system = EngineJobSystem(configuration: try XCTUnwrap(
             EngineJobSystemConfiguration(maximumConcurrentJobs: 2, maximumQueuedJobs: 4,
                                          activeProcessorCount: 2)))
-        let prerequisite = try system.submit { 4 }
-        let successfulDependent = try system.submit(dependencies: [prerequisite.dependency]) { 8 }
+        let prerequisite = try system.submit(estimatedMemoryBytes: 1) { 4 }
+        let successfulDependent = try system.submit(dependencies: [prerequisite.dependency], estimatedMemoryBytes: 1) { 8 }
         let prerequisiteValue = try await prerequisite.value()
         let dependentValue = try await successfulDependent.value()
         XCTAssertEqual(prerequisiteValue, 4)
         XCTAssertEqual(dependentValue, 8)
 
-        let failed = try system.submit { () throws -> Int in throw FixtureError.expected }
+        let failed = try system.submit(estimatedMemoryBytes: 1) { () throws -> Int in throw FixtureError.expected }
         let dependentRan = LockedFlag()
-        let dependent = try system.submit(dependencies: [failed.dependency]) {
+        let dependent = try system.submit(dependencies: [failed.dependency], estimatedMemoryBytes: 1) {
             dependentRan.set()
             return 9
         }
@@ -96,8 +178,8 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         let otherSystem = EngineJobSystem(configuration: try XCTUnwrap(
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
                                          activeProcessorCount: 1)))
-        let otherJob = try otherSystem.submit { 1 }
-        XCTAssertThrowsError(try system.submit(dependencies: [otherJob.dependency]) { 2 }) {
+        let otherJob = try otherSystem.submit(estimatedMemoryBytes: 1) { 1 }
+        XCTAssertThrowsError(try system.submit(dependencies: [otherJob.dependency], estimatedMemoryBytes: 1) { 2 }) {
             XCTAssertEqual($0 as? EngineJobSystemError, .foreignDependency)
         }
         await system.shutdown()
@@ -110,14 +192,14 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
                                          activeProcessorCount: 1)))
         let gate = JobGate()
         let firstStarted = expectation(description: "running job started")
-        let running = try system.submit {
+        let running = try system.submit(estimatedMemoryBytes: 1) {
             firstStarted.fulfill()
             await gate.pause()
             try Task.checkCancellation()
             return 1
         }
         await fulfillment(of: [firstStarted], timeout: 3)
-        let queued = try system.submit { 2 }
+        let queued = try system.submit(estimatedMemoryBytes: 1) { 2 }
 
         running.cancel()
         queued.cancel()
@@ -150,7 +232,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         let started = expectation(description: "job installed its cancellation handler")
         let returned = expectation(description: "handle cancellation returned")
         let observedMetrics = LockedFlag()
-        let handle = try system.submit {
+        let handle = try system.submit(estimatedMemoryBytes: 1) {
             await withTaskCancellationHandler {
                 started.fulfill()
                 await gate.pause()
@@ -172,20 +254,122 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(system.metrics.cancelledCount, 1)
     }
 
+    func testCancellingAHandleValueWaiterRemovesItsContinuation() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "job started")
+        let handle = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            return 5
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let waiter = Task {
+            do {
+                _ = try await handle.value()
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        await Task.yield()
+        waiter.cancel()
+        let waiterCancelled = await waiter.value
+        XCTAssertTrue(waiterCancelled)
+        await gate.release()
+        let value = try await handle.value()
+        XCTAssertEqual(value, 5)
+        await system.shutdown()
+    }
+
+    func testDrainWaitersAreCancellableAndBounded() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "job started")
+        let job = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            try Task.checkCancellation()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+
+        let waiters = (0..<EngineJobSystem.maximumDrainWaiters).map { _ in
+            Task { await system.drain(timeout: 30) }
+        }
+        for _ in 0..<1_000 where system.pendingDrainWaiterCount < EngineJobSystem.maximumDrainWaiters {
+            await Task.yield()
+        }
+        XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
+        let overflow = await system.drain(timeout: 1)
+        XCTAssertEqual(overflow, .timedOut(runningJobCount: 1))
+        let shutdownWaiter = Task { await system.shutdown() }
+        await Task.yield()
+        XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
+
+        for waiter in waiters { waiter.cancel() }
+        let results = await withTaskGroup(of: EngineJobDrainResult.self, returning: [EngineJobDrainResult].self) { group in
+            for waiter in waiters { group.addTask { await waiter.value } }
+            var values: [EngineJobDrainResult] = []
+            for await result in group { values.append(result) }
+            return values
+        }
+        XCTAssertTrue(results.allSatisfy { $0 == .timedOut(runningJobCount: 1) })
+        XCTAssertEqual(system.pendingDrainWaiterCount, 0)
+        await gate.release()
+        do { _ = try await job.value() } catch is CancellationError {}
+        await shutdownWaiter.value
+    }
+
+    func testSequentialDrainCancellationRemovesLongTimeoutRegistrations() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "non-cooperative job started")
+        let job = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            try Task.checkCancellation()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+
+        for _ in 0..<128 {
+            let waiter = Task { await system.drain(timeout: 60) }
+            for _ in 0..<1_000 where system.pendingDrainWaiterCount == 0 { await Task.yield() }
+            XCTAssertEqual(system.pendingDrainWaiterCount, 1)
+            waiter.cancel()
+            let result = await waiter.value
+            XCTAssertEqual(result, .timedOut(runningJobCount: 1))
+            XCTAssertEqual(system.pendingDrainWaiterCount, 0)
+        }
+
+        await gate.release()
+        do { _ = try await job.value() } catch is CancellationError {}
+        await system.shutdown()
+    }
+
     func testShutdownCancelsQueuedAndCooperativeRunningJobs() async throws {
         let system = EngineJobSystem(configuration: try XCTUnwrap(
             EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2,
                                          activeProcessorCount: 1)))
         let gate = JobGate()
         let firstStarted = expectation(description: "running job started")
-        let running = try system.submit {
+        let running = try system.submit(estimatedMemoryBytes: 1) {
             firstStarted.fulfill()
             await gate.pause()
             try Task.checkCancellation()
             return 1
         }
         await fulfillment(of: [firstStarted], timeout: 3)
-        let queued = try system.submit { 2 }
+        let queued = try system.submit(estimatedMemoryBytes: 1) { 2 }
 
         let shutdown = Task { await system.shutdown() }
         do {
@@ -207,7 +391,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(metrics.queuedJobCount, 0)
         XCTAssertEqual(metrics.runningJobCount, 0)
         XCTAssertEqual(metrics.cancelledCount, 2)
-        XCTAssertThrowsError(try system.submit { 3 }) {
+        XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) { 3 }) {
             XCTAssertEqual($0 as? EngineJobSystemError, .alreadyShutDown)
         }
     }
@@ -218,16 +402,16 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
                                          activeProcessorCount: 1)))
         let gate = JobGate()
         let started = expectation(description: "non-cooperative work started")
-        let running = try system.submit {
+        let running = try system.submit(estimatedMemoryBytes: 1) {
             started.fulfill()
             await gate.pause()
             return 1
         }
         await fulfillment(of: [started], timeout: 3)
-        let queued = try system.submit { 2 }
+        let queued = try system.submit(estimatedMemoryBytes: 1) { 2 }
 
         system.stopAdmission()
-        XCTAssertThrowsError(try system.submit { 3 }) {
+        XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) { 3 }) {
             XCTAssertEqual($0 as? EngineJobSystemError, .alreadyShutDown)
         }
         do {
@@ -264,7 +448,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
                                          activeProcessorCount: 1)))
         let gate = JobGate()
         let started = expectation(description: "job started")
-        let handle = try system.submit {
+        let handle = try system.submit(estimatedMemoryBytes: 1) {
             started.fulfill()
             await gate.pause()
             return 1

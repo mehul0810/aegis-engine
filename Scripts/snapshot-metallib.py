@@ -14,7 +14,7 @@ SOURCE = Path("Shaders/Geometry/Street.metal")
 SOURCE_SHA256 = "7058eeffc8ed33fcfc4edf101582bb803c8fc220bac76f55246b8ef4bd935556"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
-TARGET = "air64-apple-macos14.0"
+TARGET = "air64-apple-macos26.0"
 LANGUAGE = "metal3.1"
 # These are the functions selected by SceneSnapshotRenderer.makePipeline.
 FUNCTIONS = {
