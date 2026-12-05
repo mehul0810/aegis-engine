@@ -17,12 +17,15 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE = ROOT / "Samples/PinnedScene"
+SAMPLE_PREFIX = "Samples/PinnedScene"
 ENGINE_URL = "https://github.com/mehul0810/aegis-engine.git"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 RESOURCE_SUBDIRECTORY = "Geometry/Precompiled"
 TERMINATION_GRACE_SECONDS = 0.2
+MAX_SAMPLE_FILE_BYTES = 16 * 1024 * 1024
+MAX_SAMPLE_TOTAL_BYTES = 64 * 1024 * 1024
+CACHE_DIRECTORY_NAMES = {".build", ".swiftpm", "DerivedData", "Carthage", "node_modules"}
 
 
 def stop_process_group(process):
@@ -71,6 +74,160 @@ def run_measured(arguments, *, cwd, timeout):
     started = time.perf_counter()
     completed = run(arguments, cwd=cwd, timeout=timeout)
     return completed, (time.perf_counter() - started) * 1000
+
+
+def committed_sample_entries(repository, revision):
+    listing = run(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", revision, "--", SAMPLE_PREFIX],
+        cwd=repository, timeout=60,
+    ).stdout
+    entries = []
+    total_bytes = 0
+    for record in listing.split("\0"):
+        if not record:
+            continue
+        try:
+            metadata, git_path = record.split("\t", 1)
+            mode, kind, object_id = metadata.split()
+            relative = Path(git_path).relative_to(SAMPLE_PREFIX)
+        except (ValueError, OSError) as error:
+            raise RuntimeError("Could not parse the committed PinnedScene tree safely") from error
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise RuntimeError(f"Refusing non-regular or symlink PinnedScene entry: {git_path}")
+        if relative.is_absolute() or not relative.parts or any(part in {".", ".."} for part in relative.parts):
+            raise RuntimeError(f"Refusing unsafe committed PinnedScene path: {git_path}")
+        if any(part in CACHE_DIRECTORY_NAMES for part in relative.parts):
+            raise RuntimeError(f"Refusing committed build/cache input: {git_path}")
+        size = int(run(["git", "cat-file", "-s", object_id], cwd=repository, timeout=60).stdout.strip())
+        if size > MAX_SAMPLE_FILE_BYTES or total_bytes + size > MAX_SAMPLE_TOTAL_BYTES:
+            raise RuntimeError(f"Committed PinnedScene input exceeds its bounded file budget: {git_path}")
+        total_bytes += size
+        entries.append((relative, mode, object_id, size))
+    if not entries:
+        raise RuntimeError("The requested base has no committed PinnedScene files")
+    return entries, total_bytes
+
+
+def copy_committed_sample(repository, revision, destination):
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("PinnedScene destination already exists")
+    entries, total_bytes = committed_sample_entries(repository, revision)
+    destination.mkdir(parents=True, exist_ok=False)
+    for relative, mode, object_id, expected_size in entries:
+        result = subprocess.run(
+            ["git", "cat-file", "blob", object_id], cwd=repository,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+        if result.returncode != 0 or len(result.stdout) != expected_size:
+            raise RuntimeError(f"Could not read committed PinnedScene blob {object_id}")
+        target = destination.joinpath(*relative.parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(result.stdout)
+        if mode == "100755":
+            target.chmod(0o755)
+    return len(entries), total_bytes
+
+
+def initialize_fixture_git(repository):
+    run(["git", "init", "--quiet"], cwd=repository, timeout=60)
+    for key, value in (
+        ("user.name", "PinnedScene fixture"),
+        ("user.email", "pinnedscene-fixture@example.invalid"),
+        ("core.hooksPath", "/dev/null"),
+        ("commit.gpgSign", "false"),
+    ):
+        run(["git", "config", key, value], cwd=repository, timeout=60)
+
+
+def test_committed_sample_staging():
+    with tempfile.TemporaryDirectory(prefix="aegis-pinned-scene-dirty-fixture-") as temporary:
+        workspace = Path(temporary)
+        repository = workspace / "fixture-repository"
+        sample = repository / SAMPLE_PREFIX
+        sample.mkdir(parents=True)
+        original_manifest = b"committed package manifest\n"
+        original_source = b"committed synthetic consumer source\n"
+        (sample / "Package.swift").write_bytes(original_manifest)
+        source_path = sample / "Sources/PinnedScene/main.swift"
+        source_path.parent.mkdir(parents=True)
+        source_path.write_bytes(original_source)
+        initialize_fixture_git(repository)
+        run(["git", "add", SAMPLE_PREFIX], cwd=repository, timeout=60)
+        run(["git", "commit", "--quiet", "-m", "committed fixture"], cwd=repository, timeout=60)
+        revision = run(["git", "rev-parse", "HEAD"], cwd=repository, timeout=60).stdout.strip()
+
+        (sample / "Package.swift").write_bytes(b"dirty local manifest\n")
+        source_path.write_bytes(b"dirty local main.swift\n")
+        cache = sample / ".build/oversized-cache.bin"
+        cache.parent.mkdir()
+        with cache.open("wb") as handle:
+            handle.seek(65 * 1024 * 1024 - 1)
+            handle.write(b"x")
+        (sample / "untracked-fixture.bin").write_bytes(b"untracked dirty input")
+        local_link = sample / ".swiftpm"
+        local_link.symlink_to(cache.parent, target_is_directory=True)
+
+        staged = workspace / "staged-consumer"
+        copied_count, copied_bytes = copy_committed_sample(repository, revision, staged)
+        if ((staged / "Package.swift").read_bytes() != original_manifest
+                or (staged / "Sources/PinnedScene/main.swift").read_bytes() != original_source
+                or (staged / ".build").exists() or (staged / ".swiftpm").exists()
+                or (staged / "untracked-fixture.bin").exists()
+                or cache.stat().st_size != 65 * 1024 * 1024):
+            raise RuntimeError("Committed PinnedScene staging included dirty files or omitted committed bytes")
+
+        tracked_cache = sample / ".build/tracked-cache.bin"
+        tracked_cache.write_bytes(b"committed cache input")
+        run(["git", "add", "--force", SAMPLE_PREFIX + "/.build/tracked-cache.bin"],
+            cwd=repository, timeout=60)
+        run(["git", "commit", "--quiet", "-m", "committed cache fixture"],
+            cwd=repository, timeout=60)
+        cache_revision = run(["git", "rev-parse", "HEAD"], cwd=repository, timeout=60).stdout.strip()
+        rejected_cache_destination = workspace / "cache-consumer"
+        try:
+            copy_committed_sample(repository, cache_revision, rejected_cache_destination)
+        except RuntimeError as error:
+            if "Refusing committed build/cache input" not in str(error):
+                raise
+        else:
+            raise RuntimeError("Committed PinnedScene cache directory was not rejected")
+        if rejected_cache_destination.exists():
+            raise RuntimeError("Rejected PinnedScene cache input left a partial destination")
+
+        symlink_repository = workspace / "symlink-fixture-repository"
+        symlink_sample = symlink_repository / SAMPLE_PREFIX
+        symlink_sample.mkdir(parents=True)
+        (symlink_sample / "Package.swift").write_text("committed fixture manifest\n")
+        symlink_source = symlink_sample / "Sources/PinnedScene/main.swift"
+        symlink_source.parent.mkdir(parents=True)
+        symlink_source.write_text("committed fixture source\n")
+        initialize_fixture_git(symlink_repository)
+        run(["git", "add", SAMPLE_PREFIX], cwd=symlink_repository, timeout=60)
+        run(["git", "commit", "--quiet", "-m", "symlink base fixture"],
+            cwd=symlink_repository, timeout=60)
+        committed_link = symlink_sample / "Sources/PinnedScene/CommittedLink"
+        committed_link.symlink_to(symlink_source)
+        run(["git", "add", SAMPLE_PREFIX + "/Sources/PinnedScene/CommittedLink"],
+            cwd=symlink_repository, timeout=60)
+        run(["git", "commit", "--quiet", "-m", "committed symlink fixture"],
+            cwd=symlink_repository, timeout=60)
+        symlink_revision = run(["git", "rev-parse", "HEAD"],
+                               cwd=symlink_repository, timeout=60).stdout.strip()
+        rejected_destination = workspace / "symlink-consumer"
+        try:
+            copy_committed_sample(symlink_repository, symlink_revision, rejected_destination)
+        except RuntimeError as error:
+            if "non-regular or symlink PinnedScene entry" not in str(error):
+                raise
+        else:
+            raise RuntimeError("Committed PinnedScene symlink was not rejected")
+        if rejected_destination.exists():
+            raise RuntimeError("Rejected PinnedScene input left a partial destination")
+        print(
+            "Committed PinnedScene staging regression passed: "
+            f"{copied_count} files/{copied_bytes} bytes; ignored dirty manifest/source, untracked files, "
+            "a 65 MiB sparse .build cache and local symlink; rejected committed cache and symlink inputs."
+        )
 
 
 def package_pin(package_path):
@@ -304,16 +461,32 @@ def read_library_pin():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-revision", required=True, help="exact remotely reachable AEGIS commit SHA")
+    parser.add_argument("--base-revision", required=True,
+                        help="exact main commit verified by the caller and used for predecessor files")
     parser.add_argument("--timeout", type=int, default=900, help="SwiftPM resolve/build deadline in seconds")
     parser.add_argument("--repetitions", type=int, default=3, help="paired source/staged readback repetitions")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision):
         parser.error("--engine-revision must be a full 40-character lowercase SHA")
+    if not re.fullmatch(r"[0-9a-f]{40}", args.base_revision):
+        parser.error("--base-revision must be a full 40-character lowercase SHA")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.repetitions < 1 or args.repetitions > 10:
         parser.error("--repetitions must be between 1 and 10")
 
+    tracked_main_ancestor = run(
+        ["git", "merge-base", args.base_revision, "origin/main"], cwd=ROOT, timeout=60
+    ).stdout.strip()
+    if tracked_main_ancestor != args.base_revision:
+        raise RuntimeError("The supplied base is not reachable from the checkout's locally tracked origin/main")
+    engine_ancestor = run(
+        ["git", "merge-base", args.engine_revision, args.base_revision], cwd=ROOT, timeout=60
+    ).stdout.strip()
+    if engine_ancestor != args.base_revision:
+        raise RuntimeError("The supplied base is not an ancestor of the tested engine revision")
+
+    test_committed_sample_staging()
     with tempfile.TemporaryDirectory(prefix="aegis-snapshot-consumer-") as temporary:
         workspace = Path(temporary)
         artifact = workspace / "artifact"
@@ -324,7 +497,11 @@ def main():
              "--expected-sha256", library_pin], cwd=ROOT, timeout=60)
 
         consumer = workspace / "consumer"
-        shutil.copytree(SAMPLE, consumer)
+        copied_count, copied_bytes = copy_committed_sample(ROOT, args.base_revision, consumer)
+        print(
+            f"Staged {copied_count} committed predecessor files ({copied_bytes} bytes) "
+            f"from base {args.base_revision}; working-tree files were not read"
+        )
         predecessor_revision = configure_consumer(consumer, args.engine_revision)
         print(f"Verified predecessor consumer pin: {ENGINE_URL}@{predecessor_revision}")
         precompiled = consumer / "Sources/PinnedScene/Geometry/Precompiled"
