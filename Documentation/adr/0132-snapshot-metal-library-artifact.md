@@ -68,6 +68,18 @@ The 2026-12-03 table records the earlier ABI 1 build. The sampler-bearing scene-
 | Artifact | Schema 1, shader ABI 3, 900,108 bytes, library SHA-256 `d490dfb163e9e13b71cba351b2f2aaaf4ff1fe80b7a9ac1d320c13b0682e6151`; source SHA-256 `7058eeffc8ed33fcfc4edf101582bb803c8fc220bac76f55246b8ef4bd935556`. |
 | Rebuild and verification | Two relocated cooks produced identical library and manifest bytes. Positive offline verification passed against the loader's independent library pin; changing one library byte and rewriting the manifest digest was rejected. The standalone probe compiled, but could not run because no Metal device was available in this environment. |
 
+| 2026-12-05 relocated consumer probe | Result |
+| --- | --- |
+| Tested engine revision | `3bd9ad2101894baea36204dcd0bc3fc9fa258a5f`, based on `2e76b776c2fdcb9894ed4ce06ace5219d93b52ba`. |
+| Host | arm64 Apple M1 Max, macOS 27.0.1 (26A434), Xcode 27.0 (27A266a), Apple Swift 6.4 (swift-driver 1.168.6), macOS SDK 27.0 (26A425). |
+| Dependency and relocation | The predecessor pin was `20936ba96da5ccc5ba1ea88fd12b5bd8b42d1194`; the disposable package resolved the exact AEGIS URL, identity and tested revision. SwiftPM packaged `.copy("Geometry")` under `Contents/Resources`; the relocated executable ran `--inspect` from an unrelated empty working directory. |
+| Selection and fallback | The valid source and staged paths rendered on the device. Missing library, missing sidecar, changed library digest, and ABI 2 sidecar each selected the classified source fallback and matched the source readback. The consumer bundle included an invalid `Street.metal` decoy; engine-source fallback also passed a direct loader test. |
+| Frame parity | Three alternating source/staged pairs produced byte-identical 64 × 64 single-view BGRA8 sRGB frames. Each contained rendered pixels; readback SHA-256 was `3a9a938457ac636cfedf52434de36d9f7672be29b1d163f825ab261cdcd7847c`. |
+| Process-to-readback milliseconds | Source: samples `52.14, 50.44, 49.85`, median `50.44`. Staged: `50.59, 50.69, 49.05`, median `50.59`. |
+| Renderer construction milliseconds | Source: `4.41, 3.59, 3.40`, median `3.59`. Staged: `3.89, 3.77, 3.55`, median `3.77`. |
+| Separate earlier invocation | On the same host and source, an earlier three-pair run had source process/constructor samples `361.25/301.51, 51.62/3.59, 50.32/3.51` ms and staged `104.80/56.13, 50.97/3.81, 49.55/3.64` ms. These values are retained as a separate run, not combined with the final sample. |
+| Timing interpretation | Three observations per path in each invocation. The first invocation showed large initial process or driver warm-up effects. Process-to-readback includes process launch, device selection, renderer construction, one frame and termination; driver caches may persist. These medians are not a performance result or device qualification. |
+
 ## Next acceptance gate
 
 Build a relocated release `.app` through the real sample packager after discarding the build tree, then exercise that app outside its source checkout. Verify it on a clean Mac without developer tools, including macOS 14 before declaring the deployment floor. The SwiftPM executable probe does not establish those conditions.
