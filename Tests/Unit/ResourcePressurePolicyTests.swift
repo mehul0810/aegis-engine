@@ -119,6 +119,54 @@ final class ResourcePressurePolicyTests: XCTestCase {
         XCTAssertEqual(recovered.optionalAdmission, .allow(upToEstimatedBytes: 25))
     }
 
+    func testDuplicateAndRegressedSamplesDoNotCountTowardRecovery() throws {
+        var policy = try makePolicy(recoverySamples: 2)
+        XCTAssertEqual(policy.evaluate(try telemetry(estimated: 80, processFootprint: 95,
+                                                     metalAllocation: 80, systemPressure: .critical,
+                                                     time: 10)).priority, .critical)
+
+        let firstLowWater = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                           metalAllocation: 5, time: 11))
+        XCTAssertEqual(firstLowWater.priority, .critical)
+        XCTAssertEqual(firstLowWater.recoverySamples, 1)
+
+        let duplicate = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                       metalAllocation: 5, time: 11))
+        XCTAssertEqual(duplicate.priority, .critical)
+        XCTAssertEqual(duplicate.recoverySamples, 1,
+                       "an equal timestamp is not a new recovery sample")
+
+        let regressed = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                       metalAllocation: 5, time: 9))
+        XCTAssertEqual(regressed.priority, .critical)
+        XCTAssertEqual(regressed.recoverySamples, 1,
+                       "an out-of-order timestamp is not a new recovery sample")
+
+        let secondFreshLowWater = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                                 metalAllocation: 5, time: 12))
+        XCTAssertEqual(secondFreshLowWater.priority, .normal)
+        XCTAssertEqual(secondFreshLowWater.recoverySamples, 0)
+    }
+
+    func testStaleCriticalPressureEscalatesWithoutMovingCooldownBack() throws {
+        var policy = try makePolicy(recoverySamples: 1, cooldown: 20)
+        XCTAssertEqual(policy.evaluate(try telemetry(estimated: 60, time: 100)).priority, .warning)
+
+        let staleCritical = policy.evaluate(try telemetry(estimated: 80, systemPressure: .critical,
+                                                           time: 90))
+        XCTAssertEqual(staleCritical.priority, .critical,
+                       "critical pressure must escalate even when its timestamp regresses")
+
+        let beforeCooldown = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                           metalAllocation: 5, time: 119))
+        XCTAssertEqual(beforeCooldown.priority, .critical,
+                       "a stale escalation timestamp must not shorten the cooldown")
+
+        let atCooldown = policy.evaluate(try telemetry(estimated: 10, processFootprint: 10,
+                                                       metalAllocation: 5, time: 120))
+        XCTAssertEqual(atCooldown.priority, .normal)
+    }
+
     func testMissingTelemetryDefersAdmissionsAndDoesNotRequestEviction() throws {
         var policy = try makePolicy()
         let missing = policy.evaluate(.init(residency: nil, systemPressure: nil,
