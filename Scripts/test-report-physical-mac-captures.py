@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "Scripts/report-physical-mac-captures.py"
 PRODUCER = ROOT / "Scripts/produce-physical-mac-frame-ledger.py"
 FRAME_EVENT_FIXTURE = ROOT / "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-events.jsonl"
+ADAPTIVE_FRAME_EVENT_FIXTURE = ROOT / "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-adaptive-events.jsonl"
 SPEC = importlib.util.spec_from_file_location("physical_mac_report", TOOL)
 assert SPEC is not None and SPEC.loader is not None
 reporter = importlib.util.module_from_spec(SPEC)
@@ -179,9 +180,45 @@ def make_bundle(parent: Path, profile_name: str = "m1_max_32gb") -> Path:
     return bundle
 
 
-def add_frame_ledger(bundle: Path, evidence_scope: str = "physical") -> None:
-    """Attach a bounded synthetic ledger fixture matching each run's report inputs."""
+def make_reconstructed_m1_max_4k60(bundle: Path) -> None:
+    """Turn the synthetic M1 Max bundle into the normalized adaptive-candidate target."""
     for run_name in reporter.RUN_NAMES:
+        run_root = bundle / run_name
+        settings_path = run_root / "settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        settings["renderMode"] = "reconstructed"
+        settings["internalWidth"] = 2560
+        settings["internalHeight"] = 1440
+        settings["reconstructionSettings"] = {"method": "synthetic-spatial-upscale"}
+        settings_bytes = json.dumps(settings, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False).encode("utf-8")
+        settings_path.write_bytes(settings_bytes)
+
+        internal_png = _png(2560, 1440, (18, 86, 140, 255))
+        (run_root / "pixels/internal.png").write_bytes(internal_png)
+        with (run_root / "rendered-frames.csv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        for row in rows:
+            row["internal_width"] = "2560"
+            row["internal_height"] = "1440"
+        rows[0]["internal_pixel_sha256"] = _pixel_sha(2560, 1440, (18, 86, 140, 255))
+        _write_csv(run_root / "rendered-frames.csv", reporter.CSV_HEADERS["rendered-frames.csv"],
+                   [[row[key] for key in reporter.CSV_HEADERS["rendered-frames.csv"]] for row in rows])
+
+        manifest_path = run_root / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["capture"]["outputMode"] = "reconstructed"
+        manifest["capture"]["internalWidth"] = 2560
+        manifest["capture"]["internalHeight"] = 1440
+        manifest["capture"]["reconstructionMethod"] = "synthetic-spatial-upscale"
+        manifest["workload"]["settingsSha256"] = hashlib.sha256(settings_bytes).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def add_frame_ledger(bundle: Path, evidence_scope: str = "physical",
+                     run_names: tuple[str, ...] = reporter.RUN_NAMES) -> None:
+    """Attach a bounded synthetic ledger fixture matching each run's report inputs."""
+    for run_name in run_names:
         run_root = bundle / run_name
         ledger_root = run_root / "frame-ledger"
         ledger_root.mkdir()
@@ -329,6 +366,110 @@ def add_produced_frame_ledger(bundle: Path) -> None:
         (run_root / "offscreen.csv").unlink()
 
 
+def add_adaptive_produced_frame_ledger(bundle: Path, *,
+                                       run_names: tuple[str, ...] = reporter.RUN_NAMES,
+                                       reuse_capture_id: bool = False) -> None:
+    """Attach bounded v2 ledgers and sparse post-completion samples to adaptive runs."""
+    fixture_events = json.loads(ADAPTIVE_FRAME_EVENT_FIXTURE.read_text(encoding="utf-8")) \
+        if ADAPTIVE_FRAME_EVENT_FIXTURE.suffix == ".json" else [
+            json.loads(line) for line in ADAPTIVE_FRAME_EVENT_FIXTURE.read_text(encoding="utf-8").splitlines()
+        ]
+    for run_name in run_names:
+        run_root = bundle / run_name
+        manifest_path = run_root / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        capture = manifest["capture"]
+        capture.update({"targetFPS": 60, "outputMode": "reconstructed", "internalWidth": 2560,
+                        "internalHeight": 1440, "outputWidth": 3840, "outputHeight": 2160,
+                        "reconstructionMethod": "qualified-metalfx-v1"})
+        settings = {"contentVersion": "synthetic-route-v1", "renderMode": "reconstructed",
+                    "targetFPS": 60, "internalWidth": 2560, "internalHeight": 1440,
+                    "outputWidth": 3840, "outputHeight": 2160,
+                    "qualityOptions": {"qualityTier": "synthetic-baseline"},
+                    "reconstructionSettings": {"method": "qualified-metalfx-v1"}}
+        settings_bytes = json.dumps(settings, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False).encode("utf-8")
+        (run_root / manifest["workload"]["settingsPath"]).write_bytes(settings_bytes)
+        manifest["workload"]["settingsSha256"] = hashlib.sha256(settings_bytes).hexdigest()
+
+        capture_id = ("00000000-0000-4000-8000-000000000093" if reuse_capture_id else
+                      f"00000000-0000-4000-8000-0000000000{reporter.RUN_NAMES.index(run_name) + 1:02d}")
+        events = json.loads(json.dumps(fixture_events))
+        header = events[0]
+        header.update({
+            "evidenceScope": "physical",
+            "hostProfile": manifest["hostProfile"],
+            "captureId": capture_id,
+            "source": {key: manifest["source"][key]
+                       for key in ("commit", "buildId", "binarySha256", "toolchain")},
+            "hardwareReportSha256": hashlib.sha256(
+                (run_root / manifest["hardwareReportPath"]).read_bytes()).hexdigest(),
+            "routeSha256": manifest["route"]["sha256"],
+            "workloadSha256": manifest["workload"]["settingsSha256"],
+            "target": {key: capture[key] for key in
+                       ("targetFPS", "outputMode", "outputWidth", "outputHeight", "reconstructionMethod")},
+        })
+        sample_dimensions = {
+            "visual-quality": ((2560, 1440), (18, 86, 140, 255)),
+            "visual-balanced": ((1920, 1080), (72, 126, 174, 255)),
+        }
+        sample_root = run_root / "pixels/visual-samples"
+        sample_root.mkdir(parents=True, exist_ok=True)
+        for event in events[1:]:
+            if event["type"] == "render":
+                event["outputMode"] = capture["outputMode"]
+                event["reconstructionMethod"] = capture["reconstructionMethod"]
+                event["gpuCompletedAtRouteSeconds"] = event["elapsedSeconds"] + 0.02
+                event["internalPixelSha256"] = None
+                event["outputPixelSha256"] = None
+            elif event["type"] == "visualSample":
+                event["captureId"] = capture_id
+                dimensions, color = sample_dimensions[event["sampleId"]]
+                output_color = (60, 110, 170, 255)
+                event["internalPixelSha256"] = _pixel_sha(*dimensions, color)
+                event["outputPixelSha256"] = _pixel_sha(3840, 2160, output_color)
+                sample_root.joinpath(f"{event['sampleId']}.internal.png").write_bytes(
+                    _png(*dimensions, color))
+                sample_root.joinpath(f"{event['sampleId']}.output.png").write_bytes(
+                    _png(3840, 2160, output_color))
+
+        first_sample = "visual-quality"
+        manifest["pixelEvidence"] = {
+            "frameId": 1,
+            "internalPNG": f"pixels/visual-samples/{first_sample}.internal.png",
+            "outputPNG": f"pixels/visual-samples/{first_sample}.output.png",
+        }
+        event_path = run_root / "synthetic-adaptive-frame-events.jsonl"
+        event_path.write_text("".join(
+            json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+            for event in events), encoding="utf-8")
+        ledger_root = run_root / "frame-ledger"
+        produced = subprocess.run([sys.executable, "-B", str(PRODUCER), str(event_path), str(ledger_root)],
+                                  capture_output=True, text=True, check=False)
+        if produced.returncode != 0:
+            raise AssertionError(f"adaptive frame-ledger producer failed: {produced.stderr}")
+
+        producer_evidence = json.loads((ledger_root / "producer-evidence.json").read_text(encoding="utf-8"))
+        counts = producer_evidence["counts"]
+        manifest["frameLedgerPath"] = "frame-ledger"
+        manifest["captureEvidence"].update({
+            "acceptedSubmissions": counts["acceptedSubmissions"],
+            "callbacksReceived": counts["callbacksReceived"],
+            "callbacksMissing": counts["callbacksMissing"],
+            "invalidTimestamps": counts["invalidTimestamps"],
+            "invalidPairs": counts["invalidPairs"],
+            "segmentBreaks": counts["segmentBreaks"],
+            "excludedSubmissions": counts["excludedSubmissions"],
+            "presentationIntervals": counts["presentations"] - 1,
+            "renderedFrames": counts["renderedFrames"],
+            "offscreenSamples": counts["offscreenSamples"],
+        })
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        offscreen_path = run_root / "offscreen.csv"
+        if offscreen_path.exists():
+            offscreen_path.unlink()
+
+
 def make_profile(report: dict[str, object], evidence_scope: str = "synthetic") -> dict[str, object]:
     run = report["runs"][0]  # type: ignore[index]
     source = report["source"]  # type: ignore[index]
@@ -386,20 +527,61 @@ def add_visual_reviews(bundle: Path, report: dict[str, object], profile: dict[st
         run = report["runs"][index - 1]  # type: ignore[index]
         captured = datetime.fromisoformat(run["capturedAtUTC"].replace("Z", "+00:00"))  # type: ignore[index]
         reviewed = captured + timedelta(minutes=5)
-        review = {
-            "schemaVersion": 1,
+        common = {
             "profileId": profile["profileId"],
             "profileVersion": profile["profileVersion"],
             "profileSha256": profile["profileSha256"],
             "runId": run["runId"],  # type: ignore[index]
-            "outputPixelSha256": run["pixelEvidence"]["output"]["pixelSha256"],  # type: ignore[index]
             "criteriaId": profile["visualReview"]["criteriaId"],  # type: ignore[index]
-            "decision": decision,
             "reviewer": "Synthetic fixture reviewer",
             "reviewedAtUTC": reviewed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         }
+        if run.get("frameLedgerEvidence", {}).get("schemaVersion") == 2:  # type: ignore[union-attr]
+            review = {
+                "schemaVersion": 2,
+                **common,
+                "samples": [{
+                    "sampleId": sample["sampleId"],
+                    "frameId": sample["frameId"],
+                    "internalTierId": sample["internalTierId"],
+                    "outputPixelSha256": sample["outputPixelSha256"],
+                    "decision": decision,
+                } for sample in run["visualSamples"]],  # type: ignore[index]
+            }
+        else:
+            review = {
+                "schemaVersion": 1,
+                **common,
+                "outputPixelSha256": run["pixelEvidence"]["output"]["pixelSha256"],  # type: ignore[index]
+                "decision": decision,
+            }
         run_name = f"run-{index:02d}"
         (bundle / run_name / "visual-review.json").write_text(json.dumps(review), encoding="utf-8")
+
+
+def make_adaptive_profile(report: dict[str, object], *, evidence_scope: str = "synthetic",
+                          profile_id: str = "m1_max_32gb_adaptive_4k60") -> dict[str, object]:
+    profile = make_profile(report, evidence_scope=evidence_scope)
+    profile["profileId"] = profile_id
+    target = profile["target"]
+    assert isinstance(target, dict)
+    target["renderTarget"] = dict(report["target"])  # type: ignore[arg-type]
+    if profile_id == "m1_max_32gb_8gib_game_footprint":
+        budgets = profile["budgets"]
+        assert isinstance(budgets, dict)
+        memory = budgets["memoryBytes"]
+        assert isinstance(memory, dict)
+        memory["processPhysicalFootprint"] = 8 * 1024 ** 3
+    refresh_profile_digest(profile)
+    return profile
+
+
+def refresh_ledger_output_hash(ledger_root: Path, evidence_key: str, file_name: str) -> None:
+    evidence_path = ledger_root / "producer-evidence.json"
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    evidence["outputSha256"][evidence_key] = hashlib.sha256((ledger_root / file_name).read_bytes()).hexdigest()
+    evidence_path.write_text(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n",
+                             encoding="utf-8")
 
 
 def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> None:
@@ -683,7 +865,7 @@ class PhysicalMacReportTests(unittest.TestCase):
             manifest = json.loads(path.read_text(encoding="utf-8"))
             manifest["capture"]["outputMode"] = "reconstructed"
             path.write_text(json.dumps(manifest), encoding="utf-8")
-            with self.assertRaisesRegex(reporter.BundleError, "m1_max_32gb outputMode must be native"):
+            with self.assertRaisesRegex(reporter.BundleError, "adaptive M1 Max capture must start in a declared internal tier"):
                 reporter.build_report(bundle)
 
     def test_missing_profile_and_malformed_profile_have_distinct_statuses(self) -> None:
@@ -771,6 +953,299 @@ class PhysicalMacReportTests(unittest.TestCase):
             self.assertIsNone(run["timingMs"]["offscreenGPU"])
             self.assertEqual(run["frameLedgerEvidence"]["counts"]["offscreenSamples"], 0)
 
+    def test_adaptive_mixed_tier_report_requires_samples_and_stays_diagnostic_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 2)
+        self.assertEqual(report["performanceTargets"]["status"], "unverified")
+        self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+        for run in report["runs"]:
+            self.assertEqual(run["frameLedgerEvidence"]["schemaVersion"], 2)
+            self.assertEqual(len(run["visualSamples"]), 2)
+            self.assertEqual({sample["internalTierId"] for sample in run["visualSamples"]},
+                             {"quality_2560x1440", "balanced_1920x1080"})
+            tiers = run["tierMeasurements"]
+            self.assertEqual(tiers["quality_2560x1440"]["renderedFrames"], 2)
+            self.assertEqual(tiers["quality_2560x1440"]["distinctPresentedFrames"], 2)
+            self.assertEqual(tiers["balanced_1920x1080"]["renderedFrames"], 1)
+            self.assertEqual(tiers["balanced_1920x1080"]["distinctPresentedFrames"], 1)
+            self.assertGreater(tiers["quality_2560x1440"]["freshPresentationFPSContribution"], 0)
+            self.assertGreater(tiers["balanced_1920x1080"]["freshPresentationFPSContribution"], 0)
+
+    def test_adaptive_game_footprint_profile_is_separate_and_fixed_at_8_gib(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_profile(report)
+            profile["profileId"] = "m1_max_32gb_8gib_game_footprint"
+            target = profile["target"]
+            budgets = profile["budgets"]
+            assert isinstance(target, dict) and isinstance(budgets, dict)
+            target["renderTarget"] = report["target"]
+            memory = budgets["memoryBytes"]
+            assert isinstance(memory, dict)
+            memory["processPhysicalFootprint"] = 8 * 1024 ** 3
+            refresh_profile_digest(profile)
+
+            validated = reporter._validate_profile(profile)
+            self.assertEqual(validated["target"]["hostProfile"], "m1_max_32gb")
+            self.assertEqual(validated["budgets"]["memoryBytes"]["processPhysicalFootprint"],
+                             8 * 1024 ** 3)
+
+            memory["processPhysicalFootprint"] -= 1
+            refresh_profile_digest(profile)
+            with self.assertRaisesRegex(reporter.BundleError, "owner-set 8 GiB process limit"):
+                reporter._validate_profile(profile)
+
+    def test_adaptive_profile_pass_and_failed_visual_decisions_use_every_sample(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_adaptive_profile(report)
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "adaptive-profile.json"
+            write_profile(profile_path, profile)
+
+            passing = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                      str(profile_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(passing.returncode, 3, passing.stderr)
+            pass_qualification = json.loads(passing.stdout)["qualification"]
+            self.assertEqual(pass_qualification["status"], "synthetic_only")
+            self.assertTrue(all(run["verdict"] == "pass" for run in pass_qualification["runs"]))
+            for run in pass_qualification["runs"]:
+                visual = next(check for check in run["checks"] if check["metric"] == "visualReview.decision")
+                self.assertEqual(visual["measured"], "pass")
+                self.assertEqual(visual["verdict"], "pass")
+
+            for run_name in reporter.RUN_NAMES:
+                review_path = bundle / run_name / "visual-review.json"
+                review = json.loads(review_path.read_text(encoding="utf-8"))
+                review["samples"][1]["decision"] = "fail"
+                review_path.write_text(json.dumps(review), encoding="utf-8")
+            failed = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                    str(profile_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(failed.returncode, 4, failed.stderr)
+        fail_qualification = json.loads(failed.stdout)["qualification"]
+        self.assertEqual(fail_qualification["status"], "failed")
+        self.assertTrue(all(run["verdict"] == "failed" for run in fail_qualification["runs"]))
+        self.assertTrue(all(any(check["metric"] == "visualReview.decision" and check["measured"] == "fail"
+                                and check["verdict"] == "fail" for check in run["checks"])
+                            for run in fail_qualification["runs"]))
+
+    def test_adaptive_profile_requires_visual_review_and_rejects_identity_or_drain_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_adaptive_profile(report)
+            add_visual_reviews(bundle, report, profile, runs=(1, 3))
+            profile_path = root / "adaptive-profile.json"
+            write_profile(profile_path, profile)
+            review_path = bundle / "run-02/visual-review.json"
+
+            missing = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                      str(profile_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(missing.returncode, 3, missing.stderr)
+            missing_qualification = json.loads(missing.stdout)["qualification"]
+            self.assertEqual(missing_qualification["status"], "missing_evidence")
+            self.assertEqual(missing_qualification["runs"][1]["verdict"], "missing_evidence")
+
+            add_visual_reviews(bundle, report, profile)
+            original_review = json.loads(review_path.read_text(encoding="utf-8"))
+
+            malformed_ids: tuple[object, ...] = (True, 1.0)
+            for frame_id in malformed_ids:
+                with self.subTest(frame_id=frame_id):
+                    review = json.loads(json.dumps(original_review))
+                    review["samples"][0]["frameId"] = frame_id
+                    review_path.write_text(json.dumps(review), encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                             str(profile_path)], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    qualification = json.loads(result.stdout)["qualification"]
+                    self.assertEqual(qualification["status"], "invalid_evidence")
+                    self.assertIn("frameId must be an integer", qualification["runs"][1]["reasons"][0])
+
+            mismatched = json.loads(json.dumps(original_review))
+            mismatched["samples"][0]["frameId"] = 99
+            review_path.write_text(json.dumps(mismatched), encoding="utf-8")
+            mismatch_result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                              str(profile_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(mismatch_result.returncode, 2, mismatch_result.stderr)
+            mismatch_qualification = json.loads(mismatch_result.stdout)["qualification"]
+            self.assertEqual(mismatch_qualification["status"], "invalid_evidence")
+            self.assertIn("sample identity or pixel digest does not match",
+                          mismatch_qualification["runs"][1]["reasons"][0])
+
+            early = json.loads(json.dumps(original_review))
+            captured = datetime.fromisoformat(report["runs"][1]["capturedAtUTC"].replace("Z", "+00:00"))
+            early["reviewedAtUTC"] = (captured + timedelta(seconds=244)).isoformat().replace("+00:00", "Z")
+            review_path.write_text(json.dumps(early), encoding="utf-8")
+            early_result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                           str(profile_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(early_result.returncode, 2, early_result.stderr)
+            early_qualification = json.loads(early_result.stdout)["qualification"]
+            self.assertEqual(early_qualification["status"], "invalid_evidence")
+            self.assertIn("after capture and all sampled pixels are available",
+                          early_qualification["runs"][1]["reasons"][0])
+
+    def test_adaptive_profile_rejects_a_missing_tier_sample(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_adaptive_profile(report)
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "adaptive-profile.json"
+            write_profile(profile_path, profile)
+
+            ledger_root = bundle / "run-02/frame-ledger"
+            evidence_path = ledger_root / "producer-evidence.json"
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            sample_path = ledger_root / "visual-samples.csv"
+            with sample_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            rows = [row for row in rows if row["internal_tier_id"] != "balanced_1920x1080"]
+            _write_csv(sample_path, reporter.VISUAL_SAMPLE_CSV_HEADERS, [[row[key] for key in
+                        reporter.VISUAL_SAMPLE_CSV_HEADERS] for row in rows])
+            evidence["counts"]["visualSamples"] = len(rows)
+            evidence["outputSha256"]["visualSamples"] = hashlib.sha256(sample_path.read_bytes()).hexdigest()
+            evidence_path.write_text(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n",
+                                     encoding="utf-8")
+
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                     str(profile_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("one post-completion visual sample per presented internal tier", result.stderr)
+
+    def test_adaptive_profile_fails_a_slow_render_measurement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_adaptive_profile(report)
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "adaptive-profile.json"
+            write_profile(profile_path, profile)
+
+            ledger_root = bundle / "run-02/frame-ledger"
+            frame_path = ledger_root / "rendered-frames.csv"
+            with frame_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            gpu_budget = profile["budgets"]["renderGPUms"]["max"]  # type: ignore[index]
+            rows[0]["gpu_ms"] = f"{gpu_budget + 1.0:.6f}"
+            _write_csv(frame_path, reporter.ADAPTIVE_CSV_HEADERS["rendered-frames.csv"],
+                       [[row[key] for key in reporter.ADAPTIVE_CSV_HEADERS["rendered-frames.csv"]]
+                        for row in rows])
+            refresh_ledger_output_hash(ledger_root, "renderedFrames", "rendered-frames.csv")
+
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                     str(profile_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        qualification = json.loads(result.stdout)["qualification"]
+        self.assertEqual(qualification["status"], "failed")
+        failed_run = qualification["runs"][1]
+        self.assertEqual(failed_run["verdict"], "failed")
+        gpu_check = next(check for check in failed_run["checks"]
+                         if check["metric"] == "timingMs.renderGPU.max")
+        self.assertEqual(gpu_check["verdict"], "fail")
+
+    def test_adaptive_8gib_profile_fails_over_limit_process_footprint_measurement(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            root = Path(directory)
+            bundle = make_bundle(root)
+            add_adaptive_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            profile = make_adaptive_profile(report, profile_id="m1_max_32gb_8gib_game_footprint")
+            add_visual_reviews(bundle, report, profile)
+            profile_path = root / "adaptive-8gib-profile.json"
+            write_profile(profile_path, profile)
+
+            resource_path = bundle / "run-02/resource-samples.csv"
+            with resource_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            rows[len(rows) // 2]["process_bytes"] = str(8 * 1024 ** 3 + 1)
+            _write_csv(resource_path, reporter.CSV_HEADERS["resource-samples.csv"],
+                       [[row[key] for key in reporter.CSV_HEADERS["resource-samples.csv"]] for row in rows])
+
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle), "--profile",
+                                     str(profile_path)], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        qualification = json.loads(result.stdout)["qualification"]
+        self.assertEqual(qualification["status"], "failed")
+        self.assertEqual(qualification["tier"], "m1_max_32gb_8gib_game_footprint")
+        failed_run = qualification["runs"][1]
+        footprint = next(check for check in failed_run["checks"]
+                         if check["metric"] == "memoryHighWaterBytes.processPhysicalFootprint")
+        self.assertEqual(footprint["threshold"], 8 * 1024 ** 3)
+        self.assertEqual(footprint["measured"], 8 * 1024 ** 3 + 1)
+        self.assertEqual(footprint["verdict"], "fail")
+
+    def test_adaptive_report_rejects_a_copied_capture_ledger_across_runs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle, reuse_capture_id=True)
+            with self.assertRaisesRegex(reporter.BundleError, "unique producer captureId"):
+                reporter.build_report(bundle)
+
+    def test_reporter_rejects_mixed_frame_ledger_schema_versions_explicitly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle, run_names=("run-01", "run-02"))
+            add_frame_ledger(bundle, run_names=("run-03",))
+            with self.assertRaisesRegex(reporter.BundleError, "same schemaVersion"):
+                reporter.build_report(bundle)
+
+    def test_adaptive_report_does_not_accept_timing_only_bundle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            ledger_root = bundle / "run-01/frame-ledger"
+            evidence_path = ledger_root / "producer-evidence.json"
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            sample_path = ledger_root / "visual-samples.csv"
+            with sample_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            rows = [row for row in rows if row["internal_tier_id"] != "balanced_1920x1080"]
+            _write_csv(sample_path, reporter.VISUAL_SAMPLE_CSV_HEADERS, [[row[key] for key in
+                        reporter.VISUAL_SAMPLE_CSV_HEADERS] for row in rows])
+            evidence["counts"]["visualSamples"] = len(rows)
+            evidence["outputSha256"]["visualSamples"] = hashlib.sha256(sample_path.read_bytes()).hexdigest()
+            evidence_path.write_text(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n",
+                                     encoding="utf-8")
+            with self.assertRaisesRegex(reporter.MissingEvidenceError, "one post-completion visual sample"):
+                reporter.build_report(bundle)
+
+    def test_adaptive_visual_sample_extent_is_bound_to_its_frame(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_adaptive_produced_frame_ledger(bundle)
+            ledger_root = bundle / "run-01/frame-ledger"
+            evidence_path = ledger_root / "producer-evidence.json"
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            sample_path = ledger_root / "visual-samples.csv"
+            with sample_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            rows[1]["output_width"] = "4000"
+            _write_csv(sample_path, reporter.VISUAL_SAMPLE_CSV_HEADERS, [[row[key] for key in
+                        reporter.VISUAL_SAMPLE_CSV_HEADERS] for row in rows])
+            evidence["outputSha256"]["visualSamples"] = hashlib.sha256(sample_path.read_bytes()).hexdigest()
+            evidence_path.write_text(json.dumps(evidence, sort_keys=True, separators=(",", ":")) + "\n",
+                                     encoding="utf-8")
+            with self.assertRaisesRegex(reporter.BundleError, "pixel sample extent does not match rendered frame"):
+                reporter.build_report(bundle)
+
     def test_producer_and_manifest_offscreen_counts_must_match(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             bundle = make_bundle(Path(directory))
@@ -848,7 +1323,8 @@ class PhysicalMacReportTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
                                     capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("synthetic producer evidence", result.stderr)
+        qualification = json.loads(result.stdout)["qualification"]
+        self.assertNotIn(qualification["status"], {"qualified", "synthetic_only", "diagnostic_only"})
         self.assertNotIn('"status": "qualified"', result.stdout)
 
     def test_incomplete_frame_ledger_sidecar_is_missing_evidence(self) -> None:
@@ -872,6 +1348,36 @@ class PhysicalMacReportTests(unittest.TestCase):
             del manifest["frameLedgerPath"]
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(reporter.MissingEvidenceError, "frameLedgerPath must be present for all three runs"):
+                reporter.build_report(bundle)
+
+    def test_reconstructed_m1_max_4k60_requires_v2_sidecars_even_when_all_are_absent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            make_reconstructed_m1_max_4k60(bundle)
+            with self.assertRaisesRegex(reporter.MissingEvidenceError,
+                                        "reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2"):
+                reporter.build_report(bundle)
+
+    def test_reconstructed_m1_max_4k60_requires_v2_sidecars_when_one_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            make_reconstructed_m1_max_4k60(bundle)
+            add_frame_ledger(bundle)
+            manifest_path = bundle / "run-02/run.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            del manifest["frameLedgerPath"]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(reporter.MissingEvidenceError,
+                                        "reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2"):
+                reporter.build_report(bundle)
+
+    def test_reconstructed_m1_max_4k60_rejects_v1_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            make_reconstructed_m1_max_4k60(bundle)
+            add_frame_ledger(bundle)
+            with self.assertRaisesRegex(reporter.BundleError,
+                                        "reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2"):
                 reporter.build_report(bundle)
 
     def test_reporter_detects_repeated_presented_frame_ids(self) -> None:
@@ -1090,6 +1596,20 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["captureEvidence"]["properties"]["offscreenSamples"]["minimum"], 0)
         self.assertEqual(schema["allOf"][-1]["else"]["properties"]["captureEvidence"]["properties"]
                          ["offscreenSamples"]["minimum"], 1)
+        adaptive_rule = next(
+            rule for rule in schema["allOf"]
+            if rule.get("if", {}).get("properties", {}).get("capture", {}).get("properties", {})
+            .get("outputMode") == {"const": "reconstructed"}
+        )
+        self.assertIn("frameLedgerPath", adaptive_rule["then"]["required"])
+        self.assertEqual(adaptive_rule["then"]["properties"]["capture"]["properties"]["targetFPS"],
+                         {"const": 60})
+        self.assertEqual(
+            {(pair["properties"]["capture"]["properties"]["internalWidth"]["const"],
+              pair["properties"]["capture"]["properties"]["internalHeight"]["const"])
+             for pair in adaptive_rule["then"]["oneOf"]},
+            {(1920, 1080), (2560, 1440)},
+        )
 
 
 if __name__ == "__main__":

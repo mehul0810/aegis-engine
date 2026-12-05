@@ -15,13 +15,18 @@ import re
 import statistics
 import sys
 from typing import Any
+from uuid import UUID
 import zlib
 
 SCHEMA_VERSION = 1
 QUALIFICATION_SCHEMA_VERSION = 1
+ADAPTIVE_SCHEMA_VERSION = 2
+ADAPTIVE_CAPTURE_CONTRACT_VERSION = 1
 RUN_NAMES = ("run-01", "run-02", "run-03")
 WARMUP_SECONDS = 60
 MEASURED_SECONDS = 180
+WINDOW_START = float(WARMUP_SECONDS)
+WINDOW_END = float(WARMUP_SECONDS + MEASURED_SECONDS)
 MAX_JSON_BYTES = 1_048_576
 MAX_CSV_BYTES = 16 * 1_048_576
 MAX_CSV_ROWS = 100_000
@@ -30,6 +35,7 @@ MAX_DECODED_PNG_BYTES = 64 * 1_048_576
 MAX_REPORT_BYTES = 1_048_576
 SHA256 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 COMMIT = re.compile(r"^[0-9a-f]{40}$", re.ASCII)
+TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", re.ASCII)
 THERMAL_STATES = {"nominal", "fair", "serious", "critical"}
 THERMAL_RANK = {state: index for index, state in enumerate(("nominal", "fair", "serious", "critical"))}
 CSV_HEADERS = {
@@ -40,6 +46,28 @@ CSV_HEADERS = {
     "offscreen.csv": ["sample_id", "elapsed_seconds", "cpu_ms", "gpu_ms"],
     "resource-samples.csv": ["sample_id", "elapsed_seconds", "process_bytes", "metal_bytes", "thermal_state"],
 }
+ADAPTIVE_CSV_HEADERS = {
+    **CSV_HEADERS,
+    "rendered-frames.csv": [
+        *CSV_HEADERS["rendered-frames.csv"],
+        "internal_tier_id", "transition_reason", "output_mode", "reconstruction_method", "presentation_token",
+        "gpu_completed_at_route_seconds",
+    ],
+}
+ADAPTIVE_INTERNAL_TIERS = [
+    {"id": "balanced_1920x1080", "width": 1920, "height": 1080, "qualityRank": 0},
+    {"id": "quality_2560x1440", "width": 2560, "height": 1440, "qualityRank": 1},
+]
+ADAPTIVE_SWITCHING = {"minimumTierDwellSeconds": 5.0, "maximumTierTransitions": 36,
+                      "maximumVisualSamples": 2, "maximumVisualSampleDrainSeconds": 5.0}
+ADAPTIVE_PRESENTATION_CSV_HEADERS = [*CSV_HEADERS["presentations.csv"], "presentation_token"]
+VISUAL_SAMPLE_CSV_HEADERS = [
+    "sample_id", "capture_id", "frame_id", "route_frame_id_sha256", "presentation_token",
+    "sampled_at_seconds", "internal_tier_id", "internal_width", "internal_height",
+    "output_width", "output_height", "output_mode", "reconstruction_method",
+    "internal_pixel_sha256", "output_pixel_sha256",
+]
+ADAPTIVE_TRANSITION_REASONS = {"initial", "reduceInternalResolution", "restoreInternalResolution"}
 FRAME_LEDGER_CLOCK_DOMAINS = {
     "routeElapsed": "host-monotonic-seconds-from-route-start",
     "cpu": "host-monotonic-seconds-duration-source",
@@ -51,17 +79,24 @@ FRAME_LEDGER_EVIDENCE_KEYS = {
     "routeSha256", "workloadSha256", "protocol", "target", "clockDomains", "window", "counts",
     "diagnostics", "captureEvidenceComplete", "performanceTargets", "outputSha256",
 }
+ADAPTIVE_FRAME_LEDGER_EVIDENCE_KEYS = FRAME_LEDGER_EVIDENCE_KEYS | {"captureId", "capturePolicy", "tierUsage"}
 FRAME_LEDGER_COUNT_KEYS = {
     "acceptedSubmissions", "excludedSubmissions", "invalidTimestamps", "invalidPairs", "segmentBreaks",
     "offscreenSamples", "renderedFrames", "presentationRequests", "callbacksReceived", "callbacksJoined",
     "callbacksMissing", "callbackReceiptOrderDisorderCount", "presentations", "repeatedFramePresentations",
 }
+ADAPTIVE_FRAME_LEDGER_COUNT_KEYS = FRAME_LEDGER_COUNT_KEYS | {"visualSamples"}
 PROFILES = {
     "m1_max_32gb": {"gpu_pattern": re.compile(r"\bM1 Max\b", re.I), "memory_gib": 32,
                      "target_fps": 60, "output_mode": "native"},
     "base_m1_8gb": {"gpu_pattern": re.compile(r"\bM1\b(?!.*\bMax\b)", re.I), "memory_gib": 8,
                     "target_fps": 30, "output_mode": "reconstructed"},
 }
+ADAPTIVE_PROFILE_HOSTS = {
+    "m1_max_32gb_adaptive_4k60": "m1_max_32gb",
+    "m1_max_32gb_8gib_game_footprint": "m1_max_32gb",
+}
+GAME_PROCESS_FOOTPRINT_LIMIT_BYTES = 8 * 1024 ** 3
 
 
 class BundleError(ValueError):
@@ -180,6 +215,30 @@ def _required_int(value: Any, label: str, minimum: int = 0) -> int:
     return value
 
 
+def _validate_adaptive_policy(value: Any, label: str = "renderPolicy") -> dict[str, Any]:
+    policy = _required_object(value, label)
+    _require_keys(policy, {"contractVersion", "internalTiers", "minimumTierDwellSeconds", "maximumTierTransitions",
+                           "maximumVisualSamples", "maximumVisualSampleDrainSeconds"}, label)
+    if type(policy.get("contractVersion")) is not int or policy["contractVersion"] != ADAPTIVE_CAPTURE_CONTRACT_VERSION:
+        raise BundleError(f"{label}.contractVersion must be {ADAPTIVE_CAPTURE_CONTRACT_VERSION}")
+    if policy.get("internalTiers") != ADAPTIVE_INTERNAL_TIERS:
+        raise BundleError(f"{label}.internalTiers must match the frozen adaptive M1 Max tier set")
+    dwell = _required_number(policy.get("minimumTierDwellSeconds"), f"{label}.minimumTierDwellSeconds")
+    transitions = _required_int(policy.get("maximumTierTransitions"), f"{label}.maximumTierTransitions")
+    sample_count = _required_int(policy.get("maximumVisualSamples"), f"{label}.maximumVisualSamples", 1)
+    drain = _required_number(policy.get("maximumVisualSampleDrainSeconds"),
+                             f"{label}.maximumVisualSampleDrainSeconds")
+    if (dwell != ADAPTIVE_SWITCHING["minimumTierDwellSeconds"]
+            or transitions != ADAPTIVE_SWITCHING["maximumTierTransitions"]
+            or sample_count != ADAPTIVE_SWITCHING["maximumVisualSamples"]
+            or drain != ADAPTIVE_SWITCHING["maximumVisualSampleDrainSeconds"]):
+        raise BundleError(f"{label} switching and visual-sample bounds do not match the frozen adaptive contract")
+    return {"contractVersion": ADAPTIVE_CAPTURE_CONTRACT_VERSION,
+            "internalTiers": ADAPTIVE_INTERNAL_TIERS,
+            "minimumTierDwellSeconds": dwell, "maximumTierTransitions": transitions,
+            "maximumVisualSamples": sample_count, "maximumVisualSampleDrainSeconds": drain}
+
+
 def _required_number(value: Any, label: str, minimum: float = 0.0) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BundleError(f"{label} must be a finite number >= {minimum}")
@@ -258,7 +317,9 @@ def _validate_sha(value: Any, label: str) -> str:
     return text
 
 
-def _read_csv(root: Path, name: str, *, allow_empty: bool = False) -> list[dict[str, str]]:
+def _read_csv(root: Path, name: str, *, allow_empty: bool = False,
+              expected_header: list[str] | None = None,
+              allowed_empty_fields: set[str] | None = None) -> list[dict[str, str]]:
     path = _safe_file(root, name, name, MAX_CSV_BYTES)
     try:
         with path.open("rb") as handle:
@@ -273,14 +334,17 @@ def _read_csv(root: Path, name: str, *, allow_empty: bool = False) -> list[dict[
         header = next(reader)
     except (StopIteration, csv.Error) as error:
         raise BundleError(f"{name} has no valid header") from error
-    if header != CSV_HEADERS[name]:
-        raise BundleError(f"{name} columns must be exactly: {','.join(CSV_HEADERS[name])}")
+    required_header = expected_header or CSV_HEADERS[name]
+    if header != required_header:
+        raise BundleError(f"{name} columns must be exactly: {','.join(required_header)}")
     rows: list[dict[str, str]] = []
     try:
         for row in reader:
             if len(rows) >= MAX_CSV_ROWS:
                 raise BundleError(f"{name} exceeds {MAX_CSV_ROWS} data rows")
-            if len(row) != len(header) or any(value == "" for value in row):
+            if len(row) != len(header) or any(
+                    value == "" and header[index] not in (allowed_empty_fields or set())
+                    for index, value in enumerate(row)):
                 raise BundleError(f"{name} line {reader.line_num} has missing or extra fields")
             rows.append(dict(zip(header, row)))
     except csv.Error as error:
@@ -328,16 +392,23 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
     ledger_root = _safe_directory(run_root, relative, "frameLedgerPath")
     evidence_path = _safe_file(ledger_root, "producer-evidence.json", "producer-evidence.json", MAX_JSON_BYTES)
     evidence = _read_json(evidence_path)
-    _require_keys(evidence, FRAME_LEDGER_EVIDENCE_KEYS, "producer-evidence.json")
-    if type(evidence.get("schemaVersion")) is not int or evidence["schemaVersion"] != 1:
-        raise BundleError("producer-evidence.json schemaVersion must be 1")
+    version = evidence.get("schemaVersion")
+    if type(version) is not int or version not in {SCHEMA_VERSION, ADAPTIVE_SCHEMA_VERSION}:
+        raise BundleError("producer-evidence.json schemaVersion must be 1 or 2")
+    expected_evidence_keys = ADAPTIVE_FRAME_LEDGER_EVIDENCE_KEYS if version == ADAPTIVE_SCHEMA_VERSION \
+        else FRAME_LEDGER_EVIDENCE_KEYS
+    _require_keys(evidence, expected_evidence_keys, "producer-evidence.json")
     _validate_sha(evidence.get("inputSha256"), "producer evidence.inputSha256")
     scope = _required_string(evidence.get("evidenceScope"), "producer evidence.evidenceScope", 32)
     if scope not in {"physical", "synthetic"}:
         raise BundleError("producer evidence.evidenceScope must be physical or synthetic")
-    if (scope == "synthetic") != (manifest["hostProfile"] == "synthetic"):
-        raise BundleError("synthetic producer evidence cannot be bound to a physical host profile")
-    if evidence.get("hostProfile") != manifest["hostProfile"]:
+    evidence_host_profile = _required_string(evidence.get("hostProfile"), "producer evidence.hostProfile", 64)
+    synthetic_host_mismatch = scope == "synthetic" and evidence_host_profile == "synthetic"
+    if scope == "physical" and evidence_host_profile != manifest["hostProfile"]:
+        raise BundleError("physical producer evidence.hostProfile does not match run.json")
+    if scope == "synthetic" and evidence_host_profile not in {"synthetic", manifest["hostProfile"]}:
+        raise BundleError("synthetic producer evidence host profile is unsupported")
+    if evidence_host_profile != manifest["hostProfile"] and not synthetic_host_mismatch:
         raise BundleError("producer evidence.hostProfile does not match run.json")
 
     evidence_source = _required_object(evidence.get("source"), "producer evidence.source")
@@ -360,25 +431,51 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
     if protocol != {"warmupSeconds": WARMUP_SECONDS, "measuredSeconds": MEASURED_SECONDS}:
         raise BundleError("producer evidence.protocol does not match the capture protocol")
     target = _required_object(evidence.get("target"), "producer evidence.target")
-    _require_keys(target, {"targetFPS", "outputMode", "internalWidth", "internalHeight", "outputWidth", "outputHeight"},
-                  "producer evidence.target")
-    expected_target = {"targetFPS": capture["targetFPS"], "outputMode": capture["outputMode"],
-                       "internalWidth": capture["internalWidth"], "internalHeight": capture["internalHeight"],
-                       "outputWidth": capture["outputWidth"], "outputHeight": capture["outputHeight"]}
+    adaptive_policy = None
+    capture_id = None
+    if version == ADAPTIVE_SCHEMA_VERSION:
+        _require_keys(target, {"targetFPS", "outputMode", "outputWidth", "outputHeight", "reconstructionMethod"},
+                      "producer evidence.target")
+        expected_target = {key: capture[key] for key in
+                           ("targetFPS", "outputMode", "outputWidth", "outputHeight", "reconstructionMethod")}
+        adaptive_policy = _validate_adaptive_policy(evidence.get("capturePolicy"), "producer evidence.capturePolicy")
+        capture_id = _required_string(evidence.get("captureId"), "producer evidence.captureId", 36)
+        try:
+            if str(UUID(capture_id)) != capture_id:
+                raise ValueError
+        except ValueError as error:
+            raise BundleError("producer evidence.captureId must be a canonical lowercase UUID") from error
+        if manifest.get("hostProfile") != "m1_max_32gb" or capture["outputMode"] != "reconstructed" \
+                or capture["targetFPS"] != 60 or (capture["outputWidth"], capture["outputHeight"]) != (3840, 2160):
+            raise BundleError("adaptive frame-ledger v2 requires reconstructed M1 Max 4K/60 output")
+        if (capture["internalWidth"], capture["internalHeight"]) not in {
+                (tier["width"], tier["height"]) for tier in adaptive_policy["internalTiers"]}:
+            raise BundleError("capture initial internal resolution must be a declared adaptive tier")
+        if adaptive_policy["maximumVisualSamples"] != ADAPTIVE_SWITCHING["maximumVisualSamples"]:
+            raise BundleError("adaptive capture visual sample bound is unsupported")
+        if adaptive_policy["maximumVisualSampleDrainSeconds"] != ADAPTIVE_SWITCHING["maximumVisualSampleDrainSeconds"]:
+            raise BundleError("adaptive capture visual sample drain bound is unsupported")
+    else:
+        _require_keys(target, {"targetFPS", "outputMode", "internalWidth", "internalHeight", "outputWidth", "outputHeight"},
+                      "producer evidence.target")
+        expected_target = {"targetFPS": capture["targetFPS"], "outputMode": capture["outputMode"],
+                           "internalWidth": capture["internalWidth"], "internalHeight": capture["internalHeight"],
+                           "outputWidth": capture["outputWidth"], "outputHeight": capture["outputHeight"]}
     if target != expected_target:
         raise BundleError("producer evidence.target does not match capture settings")
     clocks = _required_object(evidence.get("clockDomains"), "producer evidence.clockDomains")
     _require_keys(clocks, set(FRAME_LEDGER_CLOCK_DOMAINS), "producer evidence.clockDomains")
     if clocks != FRAME_LEDGER_CLOCK_DOMAINS:
-        raise BundleError("producer evidence.clockDomains does not match the v1 ledger clock contract")
+        raise BundleError("producer evidence.clockDomains does not match the frame-ledger clock contract")
     evidence_window = _required_object(evidence.get("window"), "producer evidence.window")
     _require_keys(evidence_window, {"startSeconds", "endSeconds"}, "producer evidence.window")
     if evidence_window != {"startSeconds": window["startSeconds"], "endSeconds": window["endSeconds"]}:
         raise BundleError("producer evidence.window does not match captureWindow")
 
     counts = _required_object(evidence.get("counts"), "producer evidence.counts")
-    _require_keys(counts, FRAME_LEDGER_COUNT_KEYS, "producer evidence.counts")
-    for key in FRAME_LEDGER_COUNT_KEYS:
+    count_keys = ADAPTIVE_FRAME_LEDGER_COUNT_KEYS if version == ADAPTIVE_SCHEMA_VERSION else FRAME_LEDGER_COUNT_KEYS
+    _require_keys(counts, count_keys, "producer evidence.counts")
+    for key in count_keys:
         _required_int(counts.get(key), f"producer evidence.counts.{key}")
     if counts["acceptedSubmissions"] == 0 or counts["renderedFrames"] == 0:
         raise MissingEvidenceError("producer evidence must contain measured submissions and rendered frames")
@@ -396,19 +493,24 @@ def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], 
         raise BundleError("producer evidence.performanceTargets must remain unverified")
 
     output_hashes = _required_object(evidence.get("outputSha256"), "producer evidence.outputSha256")
-    _require_keys(output_hashes, {"renderedFrames", "presentations", "routeFrameIdentities"},
-                  "producer evidence.outputSha256")
+    output_hash_keys = {"renderedFrames", "presentations", "routeFrameIdentities"}
+    if version == ADAPTIVE_SCHEMA_VERSION:
+        output_hash_keys.add("visualSamples")
+    _require_keys(output_hashes, output_hash_keys, "producer evidence.outputSha256")
     output_files = {
         "renderedFrames": "rendered-frames.csv",
         "presentations": "presentations.csv",
         "routeFrameIdentities": "route-frame-identities.csv",
     }
+    if version == ADAPTIVE_SCHEMA_VERSION:
+        output_files["visualSamples"] = "visual-samples.csv"
     for key, filename in output_files.items():
         digest = _validate_sha(output_hashes.get(key), f"producer evidence.outputSha256.{key}")
         path = _safe_file(ledger_root, filename, filename, MAX_CSV_BYTES)
         if _sha256(path) != digest:
             raise BundleError(f"producer evidence.outputSha256.{key} does not match {filename}")
-    return {"directory": ledger_root, "evidence": evidence, "evidenceSha256": _sha256(evidence_path)}
+    return {"directory": ledger_root, "evidence": evidence, "evidenceSha256": _sha256(evidence_path),
+            "schemaVersion": version, "capturePolicy": adaptive_policy, "captureId": capture_id}
 
 
 def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[str, int],
@@ -465,6 +567,121 @@ def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[st
                                      "route identity presentation route_frame_id_sha256")
         if route_digest != frame_digests.get(frame_id):
             raise BundleError("route-frame-identities.csv presentation route identity does not match its rendered frame")
+
+
+def _validate_adaptive_visual_samples(run_root: Path, ledger: dict[str, Any],
+                                      rendered: dict[int, dict[str, Any]],
+                                      presented_rows: list[dict[str, str]],
+                                      window: dict[str, Any]) -> list[dict[str, Any]]:
+    if ledger["schemaVersion"] != ADAPTIVE_SCHEMA_VERSION:
+        return []
+    policy = ledger["capturePolicy"]
+    evidence = ledger["evidence"]
+    sample_rows = _read_csv(ledger["directory"], "visual-samples.csv",
+                            expected_header=VISUAL_SAMPLE_CSV_HEADERS)
+    if len(sample_rows) != evidence["counts"]["visualSamples"]:
+        raise BundleError("producer evidence visualSamples count does not match visual-samples.csv")
+    if len(sample_rows) > policy["maximumVisualSamples"]:
+        raise BundleError("visual-samples.csv exceeds the frozen sample count bound")
+
+    callback_by_token: dict[str, tuple[int, float]] = {}
+    render_token_to_frame: dict[str, int] = {}
+    for frame_id, frame in rendered.items():
+        token = _required_string(frame.get("presentationToken"), f"rendered frame {frame_id}.presentationToken", 128)
+        if TOKEN.fullmatch(token) is None or token in render_token_to_frame:
+            raise BundleError("adaptive rendered frames must use unique valid presentation tokens")
+        render_token_to_frame[token] = frame_id
+    for row in presented_rows:
+        token = _required_string(row.get("presentation_token"), "presentation_token", 128)
+        if TOKEN.fullmatch(token) is None or token in callback_by_token:
+            raise BundleError("adaptive presentations must use unique valid presentation tokens")
+        frame_id = _csv_int(row, "frame_id", "presented frame_id", 1)
+        if token in render_token_to_frame and render_token_to_frame[token] != frame_id:
+            raise BundleError("presentation render token is attached to a different frame")
+        callback_by_token[token] = (frame_id,
+                                    _csv_number(row, "presented_at_seconds", "presented_at_seconds", 0.000_000_001))
+
+    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv")
+    render_route_digests: dict[int, str] = {}
+    for row in identity_rows:
+        if row["record_type"] == "render":
+            frame_id = _csv_int(row, "frame_id", "route identity frame_id", 1)
+            render_route_digests[frame_id] = _validate_sha(row.get("route_frame_id_sha256"),
+                                                            "route identity route_frame_id_sha256")
+
+    sample_ids: set[str] = set()
+    sample_frames: set[int] = set()
+    sample_tiers: set[str] = set()
+    visual_samples: list[dict[str, Any]] = []
+    for index, row in enumerate(sample_rows):
+        label = f"visual-samples.csv row {index + 2}"
+        sample_id = _required_string(row.get("sample_id"), f"{label}.sample_id", 128)
+        if TOKEN.fullmatch(sample_id) is None:
+            raise BundleError(f"{label}.sample_id contains unsupported characters")
+        capture_id = _required_string(row.get("capture_id"), f"{label}.capture_id", 36)
+        if capture_id != ledger["captureId"]:
+            raise BundleError(f"{label}.capture_id does not match the capture header")
+        frame_id = _csv_int(row, "frame_id", f"{label}.frame_id", 1)
+        frame = rendered.get(frame_id)
+        if frame is None:
+            raise BundleError(f"{label} refers to unknown rendered frame {frame_id}")
+        route_digest = _validate_sha(row.get("route_frame_id_sha256"), f"{label}.route_frame_id_sha256")
+        if route_digest != render_route_digests.get(frame_id):
+            raise BundleError(f"{label} route identity does not match rendered frame {frame_id}")
+        token = _required_string(row.get("presentation_token"), f"{label}.presentation_token", 128)
+        callback = callback_by_token.get(token)
+        if (token != frame["presentationToken"] or callback is None or callback[0] != frame_id):
+            raise BundleError(f"{label} is not attached to the actual presentation of frame {frame_id}")
+        sampled_at = _csv_number(row, "sampled_at_seconds", f"{label}.sampled_at_seconds", WINDOW_START)
+        if sampled_at > window["endSeconds"] + policy["maximumVisualSampleDrainSeconds"]:
+            raise BundleError(f"{label} exceeds the bounded post-capture sample drain")
+        if sampled_at < max(callback[1], frame["elapsedSeconds"], frame["gpuCompletedAtRouteSeconds"]):
+            raise BundleError(f"{label} predates frame presentation or GPU completion")
+        tier_id = _required_string(row.get("internal_tier_id"), f"{label}.internal_tier_id", 64)
+        if tier_id != frame["internalTierId"]:
+            raise BundleError(f"{label}.internal_tier_id does not match rendered frame {frame_id}")
+        internal_size = (_csv_int(row, "internal_width", f"{label}.internal_width", 1),
+                         _csv_int(row, "internal_height", f"{label}.internal_height", 1))
+        output_size = (_csv_int(row, "output_width", f"{label}.output_width", 1),
+                       _csv_int(row, "output_height", f"{label}.output_height", 1))
+        if internal_size != frame["dimensions"][:2] or output_size != frame["dimensions"][2:]:
+            raise BundleError(f"{label} pixel sample extent does not match rendered frame {frame_id}")
+        if (row.get("output_mode"), row.get("reconstruction_method")) != \
+                (frame["outputMode"], frame["reconstructionMethod"]):
+            raise BundleError(f"{label} output mode or reconstruction method does not match rendered frame {frame_id}")
+        if sample_id in sample_ids or frame_id in sample_frames or tier_id in sample_tiers:
+            raise BundleError("adaptive visual sample IDs, frame IDs, and tiers must each be unique")
+
+        internal_path = f"pixels/visual-samples/{sample_id}.internal.png"
+        output_path = f"pixels/visual-samples/{sample_id}.output.png"
+        internal_file = _safe_file(run_root, internal_path, f"{label}.internalPNG", 64 * 1_048_576)
+        output_file = _safe_file(run_root, output_path, f"{label}.outputPNG", 64 * 1_048_576)
+        internal_width, internal_height, internal_sha = _png_pixels(internal_file)
+        output_width, output_height, output_sha = _png_pixels(output_file)
+        if (internal_width, internal_height) != internal_size or (output_width, output_height) != output_size:
+            raise BundleError(f"{label} PNG dimensions do not match its frame sample")
+        if internal_sha != _validate_sha(row.get("internal_pixel_sha256"), f"{label}.internal_pixel_sha256") \
+                or output_sha != _validate_sha(row.get("output_pixel_sha256"), f"{label}.output_pixel_sha256"):
+            raise BundleError(f"{label} PNG digests do not match the post-completion sample")
+        visual_samples.append({
+            "sampleId": sample_id, "frameId": frame_id, "internalTierId": tier_id,
+            "sampledAtSeconds": sampled_at, "presentationToken": token,
+            "internalPixelSha256": internal_sha, "outputPixelSha256": output_sha,
+            "internalPNG": internal_path, "outputPNG": output_path,
+            "internalPixels": {"width": internal_width, "height": internal_height},
+            "outputPixels": {"width": output_width, "height": output_height},
+        })
+        sample_ids.add(sample_id)
+        sample_frames.add(frame_id)
+        sample_tiers.add(tier_id)
+
+    used_tiers = {frame["internalTierId"] for frame in rendered.values()
+                  if frame["presentationToken"] in callback_by_token}
+    if used_tiers - sample_tiers:
+        raise MissingEvidenceError("adaptive captures require one post-completion visual sample per presented internal tier")
+    if sample_tiers - used_tiers:
+        raise BundleError("visual sample refers to an internal tier with no presented fresh frame")
+    return sorted(visual_samples, key=lambda item: item["frameId"])
 
 
 def _rank(values: list[float], percentile: int) -> float:
@@ -671,7 +888,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if target_fps != profile["target_fps"]:
         raise BundleError(f"{profile_name} targetFPS must be {profile['target_fps']}")
     output_mode = _required_string(capture.get("outputMode"), "capture.outputMode", 32)
-    if output_mode != profile["output_mode"]:
+    adaptive_candidate = profile_name == "m1_max_32gb" and output_mode == "reconstructed"
+    if output_mode != profile["output_mode"] and not adaptive_candidate:
         raise BundleError(f"{profile_name} outputMode must be {profile['output_mode']}")
     internal_width = _required_int(capture.get("internalWidth"), "capture.internalWidth", 1)
     internal_height = _required_int(capture.get("internalHeight"), "capture.internalHeight", 1)
@@ -680,6 +898,11 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if (output_width, output_height) != (3840, 2160):
         raise BundleError("capture output must be 3840x2160")
     reconstruction_method = capture.get("reconstructionMethod")
+    adaptive_initial_tier = (internal_width, internal_height) in {
+        (tier["width"], tier["height"]) for tier in ADAPTIVE_INTERNAL_TIERS
+    }
+    if adaptive_candidate and not adaptive_initial_tier:
+        raise BundleError("adaptive M1 Max capture must start in a declared internal tier")
     if output_mode == "native":
         if (internal_width, internal_height) != (output_width, output_height) or reconstruction_method is not None:
             raise BundleError("native 4K capture must render 3840x2160 internally with no reconstruction method")
@@ -815,13 +1038,25 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
             {"commit": commit, "buildId": build_id, "binarySha256": binary_sha, "toolchain": toolchain},
             settings_sha, hardware_path, route_sha)
         frame_data_root = frame_ledger["directory"]
-
-    rendered_rows = _read_csv(frame_data_root, "rendered-frames.csv")
+    adaptive_capture = frame_ledger is not None and frame_ledger["schemaVersion"] == ADAPTIVE_SCHEMA_VERSION
+    adaptive_policy = frame_ledger["capturePolicy"] if adaptive_capture else None
+    adaptive_tiers = {tier["id"]: tier for tier in adaptive_policy["internalTiers"]} if adaptive_policy else {}
+    rendered_rows = _read_csv(
+        frame_data_root, "rendered-frames.csv",
+        expected_header=ADAPTIVE_CSV_HEADERS["rendered-frames.csv"] if adaptive_capture else None,
+        allowed_empty_fields=(
+            {"internal_pixel_sha256", "output_pixel_sha256", "transition_reason"}
+            if adaptive_capture else None
+        ),
+    )
     rendered: dict[int, dict[str, Any]] = {}
     cpu_ms: list[float] = []
     gpu_ms: list[float] = []
     rendered_times: list[float] = []
     dimensions: tuple[int, int, int, int] | None = None
+    previous_tier: dict[str, Any] | None = None
+    last_transition_elapsed: float | None = None
+    transition_count = 0
     for row in rendered_rows:
         frame_id = _csv_int(row, "frame_id", "rendered frame_id", 1)
         if frame_id in rendered:
@@ -836,15 +1071,71 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
                   _csv_int(row, "internal_height", "internal_height", 1),
                   _csv_int(row, "output_width", "output_width", 1),
                   _csv_int(row, "output_height", "output_height", 1))
-        if widths != (internal_width, internal_height, output_width, output_height):
-            raise BundleError("rendered frame dimensions do not match run.json")
-        if dimensions is not None and dimensions != widths:
-            raise BundleError("rendered frame dimensions changed during the measured capture")
+        if adaptive_capture:
+            presentation_token = _required_string(row.get("presentation_token"),
+                                                  "rendered presentation_token", 128)
+            if TOKEN.fullmatch(presentation_token) is None:
+                raise BundleError("rendered presentation_token contains unsupported characters")
+            gpu_completed_at = _csv_number(row, "gpu_completed_at_route_seconds",
+                                           "gpu_completed_at_route_seconds", WINDOW_START)
+            if gpu_completed_at > window_end + adaptive_policy["maximumVisualSampleDrainSeconds"]:
+                raise BundleError("GPU completion route time exceeds the bounded visual-sample drain")
+            if gpu_completed_at < elapsed:
+                raise BundleError(f"rendered frame {frame_id} GPU completion predates frame submission")
+            tier_id = _required_string(row.get("internal_tier_id"), "rendered internal_tier_id", 64)
+            tier = adaptive_tiers.get(tier_id)
+            if tier is None:
+                raise BundleError(f"rendered frame {frame_id} uses an undeclared internal tier")
+            if widths[:2] != (tier["width"], tier["height"]):
+                raise BundleError(f"rendered frame {frame_id} internal dimensions do not match its declared tier")
+            if widths[2:] != (output_width, output_height):
+                raise BundleError("adaptive rendered frame changed the fixed 3840x2160 output extent")
+            if (row.get("output_mode"), row.get("reconstruction_method")) != (output_mode, reconstruction_method):
+                raise BundleError("adaptive rendered frame changed output mode or reconstruction method")
+            reason = row.get("transition_reason") or None
+            if reason is not None and reason not in ADAPTIVE_TRANSITION_REASONS:
+                raise BundleError(f"rendered frame {frame_id} has an unsupported tier transition reason")
+            if previous_tier is None:
+                if reason != "initial":
+                    raise BundleError("the first adaptive rendered frame must declare transition_reason initial")
+                last_transition_elapsed = elapsed
+            elif tier["id"] == previous_tier["id"]:
+                if reason is not None:
+                    raise BundleError("transition_reason must be empty when the tier does not change")
+            else:
+                expected_reason = "reduceInternalResolution" if tier["qualityRank"] < previous_tier["qualityRank"] \
+                    else "restoreInternalResolution"
+                if reason != expected_reason:
+                    raise BundleError("adaptive tier transition direction does not match quality rank")
+                if last_transition_elapsed is None or elapsed - last_transition_elapsed < \
+                        adaptive_policy["minimumTierDwellSeconds"]:
+                    raise BundleError("adaptive tier changes violate the minimum dwell interval")
+                transition_count += 1
+                if transition_count > adaptive_policy["maximumTierTransitions"]:
+                    raise BundleError("adaptive tier changes exceed the frozen transition limit")
+                last_transition_elapsed = elapsed
+            previous_tier = tier
+            if row.get("internal_pixel_sha256") or row.get("output_pixel_sha256"):
+                raise BundleError("adaptive rendered rows must keep pixel hashes in separate visual-sample events")
+            internal_sha = output_sha = None
+            if frame_id == 1 and widths[:2] != (internal_width, internal_height):
+                raise BundleError("run.json capture internal dimensions must match the first adaptive frame")
+        else:
+            if widths != (internal_width, internal_height, output_width, output_height):
+                raise BundleError("rendered frame dimensions do not match run.json")
+            if dimensions is not None and dimensions != widths:
+                raise BundleError("rendered frame dimensions changed during the measured capture")
+            internal_sha = _validate_sha(row.get("internal_pixel_sha256"), "rendered internal_pixel_sha256")
+            output_sha = _validate_sha(row.get("output_pixel_sha256"), "rendered output_pixel_sha256")
         dimensions = widths
-        internal_sha = _validate_sha(row.get("internal_pixel_sha256"), "rendered internal_pixel_sha256")
-        output_sha = _validate_sha(row.get("output_pixel_sha256"), "rendered output_pixel_sha256")
         rendered[frame_id] = {"elapsedSeconds": elapsed, "cpuMs": cpu, "gpuMs": gpu_time,
                               "internalPixelSha256": internal_sha, "outputPixelSha256": output_sha,
+                              "internalTierId": row.get("internal_tier_id") if adaptive_capture else None,
+                              "outputMode": row.get("output_mode") if adaptive_capture else output_mode,
+                              "reconstructionMethod": row.get("reconstruction_method")
+                                  if adaptive_capture else reconstruction_method,
+                              "presentationToken": row.get("presentation_token") if adaptive_capture else None,
+                              "gpuCompletedAtRouteSeconds": gpu_completed_at if adaptive_capture else None,
                               "dimensions": widths}
         cpu_ms.append(cpu)
         gpu_ms.append(gpu_time)
@@ -855,7 +1146,10 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if rendered_times[0] > window_start + 1 or rendered_times[-1] < window_end - 1:
         raise MissingEvidenceError("rendered frame stream does not cover the measured capture window")
 
-    presented_rows = _read_csv(frame_data_root, "presentations.csv")
+    presented_rows = _read_csv(
+        frame_data_root, "presentations.csv",
+        expected_header=ADAPTIVE_PRESENTATION_CSV_HEADERS if adaptive_capture else None,
+    )
     presentation_times: list[float] = []
     presentation_ids: list[int] = []
     presented_frame_ids: list[int] = []
@@ -887,6 +1181,10 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         raise BundleError("captureEvidence.presentationIntervals does not match presentations.csv")
     if presentation_times[0] > window_start + 1 or presentation_times[-1] < window_end - 1:
         raise MissingEvidenceError("presentation timestamps do not cover the measured capture duration")
+
+    visual_samples = (_validate_adaptive_visual_samples(run_root, frame_ledger, rendered,
+                                                        presented_rows, window)
+                      if adaptive_capture else [])
     if any(not math.isfinite(value) or value <= 0 for value in presentation_intervals_ms):
         raise BundleError("presentation intervals must be finite and positive")
     repeated_frame_presentations = sum(left == right for left, right in zip(presented_frame_ids, presented_frame_ids[1:]))
@@ -949,22 +1247,54 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         raise BundleError("pixelEvidence.frameId must identify a rendered frame")
     key_frame = rendered[key_frame_id]
     pixel_results: dict[str, Any] = {}
-    for kind in ("internal", "output"):
-        pixel_path = _safe_file(run_root, pixel_evidence.get(f"{kind}PNG"), f"pixelEvidence.{kind}PNG", 64 * 1_048_576)
-        image_width, image_height, image_sha = _png_pixels(pixel_path)
-        image_size = (image_width, image_height)
-        expected_size = key_frame["dimensions"][:2] if kind == "internal" else key_frame["dimensions"][2:]
-        expected_sha = key_frame[f"{kind}PixelSha256"]
-        if image_sha != expected_sha or image_size != expected_size:
-            raise BundleError(f"{kind} pixel artifact hash or dimensions do not match frame {key_frame_id}")
-        pixel_results[kind] = {"path": str(pixel_path.relative_to(run_root)), "pixelSha256": image_sha,
-                               "width": image_size[0], "height": image_size[1]}
+    if adaptive_capture:
+        matching_samples = [sample for sample in visual_samples if sample["frameId"] == key_frame_id]
+        if len(matching_samples) != 1:
+            raise BundleError("pixelEvidence.frameId must identify one adaptive visual sample")
+        sample = matching_samples[0]
+        for kind in ("internal", "output"):
+            if pixel_evidence.get(f"{kind}PNG") != sample[f"{kind}PNG"]:
+                raise BundleError("pixelEvidence paths must name its referenced adaptive visual sample")
+            pixel_results[kind] = {"path": sample[f"{kind}PNG"],
+                                   "pixelSha256": sample[f"{kind}PixelSha256"],
+                                   **sample[f"{kind}Pixels"]}
+    else:
+        for kind in ("internal", "output"):
+            pixel_path = _safe_file(run_root, pixel_evidence.get(f"{kind}PNG"),
+                                    f"pixelEvidence.{kind}PNG", 64 * 1_048_576)
+            image_width, image_height, image_sha = _png_pixels(pixel_path)
+            image_size = (image_width, image_height)
+            expected_size = key_frame["dimensions"][:2] if kind == "internal" else key_frame["dimensions"][2:]
+            expected_sha = key_frame[f"{kind}PixelSha256"]
+            if image_sha != expected_sha or image_size != expected_size:
+                raise BundleError(f"{kind} pixel artifact hash or dimensions do not match frame {key_frame_id}")
+            pixel_results[kind] = {"path": str(pixel_path.relative_to(run_root)), "pixelSha256": image_sha,
+                                   "width": image_size[0], "height": image_size[1]}
 
     target_budget_ms = 1000.0 / target_fps
-    repeated_output_hashes = sum(
+    repeated_output_hashes = None if adaptive_capture else sum(
         rendered[left]["outputPixelSha256"] == rendered[right]["outputPixelSha256"]
         for left, right in zip(presented_frame_ids, presented_frame_ids[1:])
     )
+    tier_measurements: dict[str, Any] | None = None
+    if adaptive_capture:
+        tier_measurements = {}
+        presented_fresh_frame_ids = presented_frame_set
+        for tier in adaptive_policy["internalTiers"]:
+            tier_id = tier["id"]
+            tier_frames = [frame for frame in rendered.values() if frame["internalTierId"] == tier_id]
+            tier_presented = [frame_id for frame_id in presented_fresh_frame_ids
+                              if rendered[frame_id]["internalTierId"] == tier_id]
+            tier_measurements[tier_id] = {
+                "renderedFrames": len(tier_frames),
+                "distinctPresentedFrames": len(tier_presented),
+                "freshPresentationFPSContribution": len(tier_presented) / cadence_measurement_seconds,
+                "timingMs": {
+                    "renderCPU": _distribution([frame["cpuMs"] for frame in tier_frames]) if tier_frames else None,
+                    "renderGPU": _distribution([frame["gpuMs"] for frame in tier_frames]) if tier_frames else None,
+                },
+                "visualSampleCount": sum(sample["internalTierId"] == tier_id for sample in visual_samples),
+            }
     result = {
         "runId": run_id,
         "runIndex": run_index,
@@ -985,10 +1315,16 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "workload": {"sceneId": workload_id, "settingsSha256": settings_sha},
         "captureEvidence": evidence_counts,
         "captureWindow": {"startSeconds": window_start, "endSeconds": window_end, "clock": window["clock"]},
-        "target": {"outputMode": output_mode, "targetFPS": target_fps,
-                   "internalPixels": {"width": internal_width, "height": internal_height},
-                   "outputPixels": {"width": output_width, "height": output_height},
-                   "reconstructionMethod": reconstruction_method},
+        "target": ({"outputMode": output_mode, "targetFPS": target_fps,
+                    "internalTiers": adaptive_policy["internalTiers"],
+                    "outputPixels": {"width": output_width, "height": output_height},
+                    "reconstructionMethod": reconstruction_method,
+                    "capturePolicy": adaptive_policy}
+                   if adaptive_capture else
+                   {"outputMode": output_mode, "targetFPS": target_fps,
+                    "internalPixels": {"width": internal_width, "height": internal_height},
+                    "outputPixels": {"width": output_width, "height": output_height},
+                    "reconstructionMethod": reconstruction_method}),
         "pixelEvidence": {"frameId": key_frame_id, **pixel_results},
         "samples": {"offscreen": len(offscreen_rows), "rendered": len(rendered),
                     "presented": len(presented_rows), "presentationIntervals": len(presentation_intervals_ms),
@@ -997,6 +1333,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "distinctPresentedFrameCount": distinct_presented_frame_count,
         "cadenceMeasurementSeconds": cadence_measurement_seconds,
         "observedDistinctPresentedFrameFPS": distinct_presented_frame_count / cadence_measurement_seconds,
+        "cadenceDefinition": "distinct rendered frame IDs with actual presentation callbacks divided by the fixed 180-second measured window",
         "unpresentedRenderedFrames": unpresented_rendered_frames,
         "consecutiveIdenticalOutputPixels": repeated_output_hashes,
         "offscreenTimingAvailable": bool(offscreen_rows),
@@ -1013,10 +1350,16 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "thermal": {"start": thermals[0], "highest": max(thermals, key=lambda item: ["nominal", "fair", "serious", "critical"].index(item)),
                     "finish": thermals[-1]},
     }
+    if adaptive_capture:
+        result["visualSamples"] = visual_samples
+        result["tierMeasurements"] = tier_measurements
+        result["adaptiveCapturePolicy"] = adaptive_policy
     if frame_ledger is not None:
         ledger_evidence = frame_ledger["evidence"]
         result["frameLedgerEvidence"] = {
             "evidenceScope": ledger_evidence["evidenceScope"],
+            "schemaVersion": frame_ledger["schemaVersion"],
+            "captureId": frame_ledger["captureId"],
             "producerEvidenceSha256": frame_ledger["evidenceSha256"],
             "inputSha256": ledger_evidence["inputSha256"],
             "outputSha256": ledger_evidence["outputSha256"],
@@ -1052,7 +1395,8 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     if evidence_scope not in {"physical", "synthetic"}:
         raise BundleError("qualification profile evidenceScope must be physical or synthetic")
     profile_id = _required_string(profile.get("profileId"), "profileId", 64)
-    if profile_id not in PROFILES:
+    adaptive_profile = profile_id in ADAPTIVE_PROFILE_HOSTS
+    if profile_id not in PROFILES and not adaptive_profile:
         raise BundleError("profileId must identify a supported host profile")
     profile_version = _required_int(profile.get("profileVersion"), "profileVersion", 1)
     if profile_version > 2_147_483_647:
@@ -1074,7 +1418,8 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     target = _required_object(profile.get("target"), "profile target")
     _require_keys(target, {"hostProfile", "source", "route", "workload", "renderTarget", "protocol"},
                   "profile target")
-    if target.get("hostProfile") != profile_id:
+    expected_host_profile = ADAPTIVE_PROFILE_HOSTS.get(profile_id, profile_id)
+    if target.get("hostProfile") != expected_host_profile:
         raise BundleError("profile target.hostProfile must match profileId")
     source = _required_object(target.get("source"), "profile target.source")
     _require_keys(source, {"commit", "buildId", "binarySha256", "toolchain"}, "profile target.source")
@@ -1094,19 +1439,34 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _validate_sha(workload.get("settingsSha256"), "target.workload.settingsSha256")
 
     render_target = _required_object(target.get("renderTarget"), "profile target.renderTarget")
-    _require_keys(render_target, {"outputMode", "targetFPS", "internalPixels", "outputPixels",
-                                  "reconstructionMethod"}, "profile target.renderTarget")
-    profile_facts = PROFILES[profile_id]
+    profile_facts = PROFILES[expected_host_profile]
     fps = _required_int(render_target.get("targetFPS"), "target.renderTarget.targetFPS", 1)
     if fps != profile_facts["target_fps"]:
         raise BundleError(f"{profile_id} profile target must use {profile_facts['target_fps']} FPS")
     output_mode = render_target.get("outputMode")
-    if output_mode != profile_facts["output_mode"]:
+    if output_mode != profile_facts["output_mode"] and not adaptive_profile:
         raise BundleError(f"{profile_id} profile target must use {profile_facts['output_mode']} output")
-    internal = _required_object(render_target.get("internalPixels"), "target.renderTarget.internalPixels")
-    _require_keys(internal, {"width", "height"}, "target.renderTarget.internalPixels")
-    internal_size = (_required_int(internal.get("width"), "target.renderTarget.internalPixels.width", 1),
-                     _required_int(internal.get("height"), "target.renderTarget.internalPixels.height", 1))
+    if adaptive_profile:
+        _require_keys(render_target, {"outputMode", "targetFPS", "internalTiers", "outputPixels",
+                                      "reconstructionMethod", "capturePolicy"}, "profile target.renderTarget")
+        if output_mode != "reconstructed" or fps != 60:
+            raise BundleError("adaptive M1 Max profiles must target reconstructed 4K output at 60 FPS")
+        if render_target.get("internalTiers") != ADAPTIVE_INTERNAL_TIERS:
+            raise BundleError("adaptive profile internalTiers must match the frozen M1 Max tier set")
+        profile_policy = _validate_adaptive_policy(render_target.get("capturePolicy"),
+                                                   "target.renderTarget.capturePolicy")
+        if profile_policy["internalTiers"] != render_target["internalTiers"]:
+            raise BundleError("adaptive profile capturePolicy tiers must match internalTiers")
+        internal_size = None
+        reconstruction_method = _required_string(render_target.get("reconstructionMethod"),
+                                                 "target.renderTarget.reconstructionMethod", 128)
+    else:
+        _require_keys(render_target, {"outputMode", "targetFPS", "internalPixels", "outputPixels",
+                                      "reconstructionMethod"}, "profile target.renderTarget")
+        internal = _required_object(render_target.get("internalPixels"), "target.renderTarget.internalPixels")
+        _require_keys(internal, {"width", "height"}, "target.renderTarget.internalPixels")
+        internal_size = (_required_int(internal.get("width"), "target.renderTarget.internalPixels.width", 1),
+                         _required_int(internal.get("height"), "target.renderTarget.internalPixels.height", 1))
     output = _required_object(render_target.get("outputPixels"), "target.renderTarget.outputPixels")
     _require_keys(output, {"width", "height"}, "target.renderTarget.outputPixels")
     output_size = (_required_int(output.get("width"), "target.renderTarget.outputPixels.width", 1),
@@ -1114,7 +1474,10 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     if output_size != (3840, 2160):
         raise BundleError("profile outputPixels must be 3840x2160")
     reconstruction_method = render_target.get("reconstructionMethod")
-    if output_mode == "native":
+    if adaptive_profile:
+        if reconstruction_method == "":
+            raise BundleError("adaptive profile must identify a qualified reconstruction method")
+    elif output_mode == "native":
         if internal_size != output_size or reconstruction_method is not None:
             raise BundleError("native profile target must render 3840x2160 internally with no reconstruction")
     else:
@@ -1146,7 +1509,11 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _required_int(hitches.get("overOneAndHalfTargetBudget"), "budgets.hitches.overOneAndHalfTargetBudget")
     memory = _required_object(budgets.get("memoryBytes"), "budgets.memoryBytes")
     _require_keys(memory, {"processPhysicalFootprint", "metalAllocation"}, "budgets.memoryBytes")
-    _required_int(memory.get("processPhysicalFootprint"), "budgets.memoryBytes.processPhysicalFootprint", 1)
+    process_footprint_budget = _required_int(memory.get("processPhysicalFootprint"),
+                                             "budgets.memoryBytes.processPhysicalFootprint", 1)
+    if profile_id == "m1_max_32gb_8gib_game_footprint" \
+            and process_footprint_budget != GAME_PROCESS_FOOTPRINT_LIMIT_BYTES:
+        raise BundleError("the M1 Max 8 GiB game-footprint profile must use the owner-set 8 GiB process limit")
     _required_int(memory.get("metalAllocation"), "budgets.memoryBytes.metalAllocation", 1)
     maximum_thermal_state = _required_string(budgets.get("maximumThermalState"),
                                              "budgets.maximumThermalState", 16)
@@ -1206,6 +1573,66 @@ def _read_visual_review(run_root: Path, run: dict[str, Any], profile: dict[str, 
         return "invalid", f"visual-review.json is invalid: {error}"
 
     try:
+        adaptive = run.get("frameLedgerEvidence", {}).get("schemaVersion") == ADAPTIVE_SCHEMA_VERSION
+        if adaptive:
+            _require_keys(review, {"schemaVersion", "profileId", "profileVersion", "profileSha256", "runId",
+                                   "criteriaId", "reviewer", "reviewedAtUTC", "samples"}, "visual review")
+            if type(review.get("schemaVersion")) is not int or review["schemaVersion"] != 2:
+                raise BundleError("adaptive visual review schemaVersion must be 2")
+            if review.get("profileId") != profile["profileId"] or review.get("profileVersion") != profile["profileVersion"]:
+                raise BundleError("visual review profile identity does not match the frozen profile")
+            if type(review.get("profileVersion")) is not int or review["profileVersion"] < 1:
+                raise BundleError("visual review profileVersion must be a positive integer")
+            if review.get("profileSha256") != profile["profileSha256"]:
+                raise BundleError("visual review profile digest does not match the frozen profile")
+            if review.get("runId") != run["runId"]:
+                raise BundleError("visual review runId does not match the capture")
+            if review.get("criteriaId") != profile["visualReview"]["criteriaId"]:
+                raise BundleError("visual review criteriaId does not match the frozen profile")
+            _required_string(review.get("reviewer"), "visual review.reviewer", 128)
+            reviewed_at = _parse_route_start_utc(review.get("reviewedAtUTC"), "visual review.reviewedAtUTC")
+            samples = review.get("samples")
+            if not isinstance(samples, list) or len(samples) != len(run.get("visualSamples", [])) or not samples:
+                raise BundleError("adaptive visual review must include every captured visual sample exactly once")
+            expected_samples = {sample["sampleId"]: sample for sample in run["visualSamples"]}
+            seen: set[str] = set()
+            decisions: list[str] = []
+            for index, value in enumerate(samples):
+                item = _required_object(value, f"visual review.samples[{index}]")
+                _require_keys(item, {"sampleId", "frameId", "internalTierId", "outputPixelSha256", "decision"},
+                              f"visual review.samples[{index}]")
+                sample_id = _required_string(item.get("sampleId"), f"visual review.samples[{index}].sampleId", 128)
+                frame_id = _required_int(item.get("frameId"),
+                                         f"visual review.samples[{index}].frameId", 1)
+                expected = expected_samples.get(sample_id)
+                if expected is None or sample_id in seen:
+                    raise BundleError("visual review sample identity is missing, duplicated, or unknown")
+                if (frame_id != expected["frameId"]
+                        or item.get("internalTierId") != expected["internalTierId"]
+                        or _validate_sha(item.get("outputPixelSha256"), "visual review outputPixelSha256")
+                            != expected["outputPixelSha256"]):
+                    raise BundleError("visual review sample identity or pixel digest does not match the capture")
+                decision = item.get("decision")
+                if decision not in {"pass", "fail"}:
+                    raise BundleError("visual review sample decision must be pass or fail")
+                decisions.append(decision)
+                seen.add(sample_id)
+            if seen != set(expected_samples):
+                raise BundleError("visual review does not cover every captured tier sample")
+            run_started_at = _parse_route_start_utc(run["capturedAtUTC"], "capturedAtUTC")
+            try:
+                latest_visual_sample_seconds = max(
+                    (sample["sampledAtSeconds"] for sample in run.get("visualSamples", [])),
+                    default=WARMUP_SECONDS + MEASURED_SECONDS,
+                )
+                review_after_seconds = max(WARMUP_SECONDS + MEASURED_SECONDS, latest_visual_sample_seconds)
+                run_finished_at = run_started_at + timedelta(seconds=review_after_seconds)
+            except OverflowError as error:
+                raise BundleError("capturedAtUTC is too late to represent visual sample completion") from error
+            if reviewed_at < run_finished_at:
+                raise BundleError("visual review must occur after capture and all sampled pixels are available")
+            return ("fail" if "fail" in decisions else "pass"), None
+
         _require_keys(review, {"schemaVersion", "profileId", "profileVersion", "profileSha256", "runId",
                               "outputPixelSha256", "criteriaId", "decision", "reviewer", "reviewedAtUTC"},
                       "visual review")
@@ -1425,10 +1852,31 @@ def build_report(bundle: Path) -> dict[str, Any]:
                               f"capturedAtUTC must be at least {minimum_separation} seconds after the previous run")
         previous_start = route_start
         runs.append(run)
+    adaptive_capture_required = any(
+        run["hostProfile"] == "m1_max_32gb"
+        and run["target"].get("targetFPS") == 60
+        and run["target"].get("outputMode") == "reconstructed"
+        and run["target"].get("outputPixels") == {"width": 3840, "height": 2160}
+        for run in runs
+    )
     ledger_presence = ["frameLedgerEvidence" in run for run in runs]
+    if adaptive_capture_required and not all(ledger_presence):
+        raise MissingEvidenceError(
+            "reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2 for all three runs"
+        )
     if any(ledger_presence) and not all(ledger_presence):
         raise MissingEvidenceError("frameLedgerPath must be present for all three runs when using producer evidence")
     if all(ledger_presence):
+        ledger_versions = {run["frameLedgerEvidence"]["schemaVersion"] for run in runs}
+        if len(ledger_versions) != 1:
+            raise BundleError("all three producer sidecars must use the same schemaVersion")
+        ledger_version = next(iter(ledger_versions))
+        if adaptive_capture_required and ledger_version != ADAPTIVE_SCHEMA_VERSION:
+            raise BundleError("reconstructed M1 Max 4K/60 requires adaptive frame-ledger schema v2")
+        if ledger_version == ADAPTIVE_SCHEMA_VERSION:
+            capture_ids = [run["frameLedgerEvidence"]["captureId"] for run in runs]
+            if len(set(capture_ids)) != len(capture_ids):
+                raise BundleError("each adaptive run must have a unique producer captureId")
         scopes = {run["frameLedgerEvidence"]["evidenceScope"] for run in runs}
         if len(scopes) != 1:
             raise BundleError("all three producer sidecars must use the same evidenceScope")
@@ -1439,7 +1887,8 @@ def build_report(bundle: Path) -> dict[str, Any]:
             if run[key] != first[key]:
                 raise BundleError(f"all three runs must share identical {key} evidence")
     return {
-        "schemaVersion": SCHEMA_VERSION,
+        "schemaVersion": (2 if first.get("frameLedgerEvidence", {}).get("schemaVersion")
+                          == ADAPTIVE_SCHEMA_VERSION else SCHEMA_VERSION),
         "bundle": root.name,
         "evidenceStatus": "complete",
         "performanceTargets": {"status": "unverified", "reason": "This report defines evidence completeness; baseline quality floors and failure thresholds are not set."},
@@ -1468,7 +1917,7 @@ def main(argv: list[str] | None = None) -> int:
             report["qualification"] = _diagnostic_qualification()
         else:
             report["performanceTargets"]["reason"] = (
-                "The schema v1 status remains unverified for compatibility; see qualification.status for the profile verdict."
+                "The compatibility status remains unverified; see qualification.status for the frozen-profile verdict."
             )
             try:
                 profile = _read_profile(args.profile)

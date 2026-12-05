@@ -49,7 +49,8 @@ Each `presented` event carries a callback ID, presentation token,
 callback observation index, and actual presentation timestamp. Tokens join
 requests to callbacks; frame IDs join callbacks to newly rendered output.
 Multiple presentation rows can reference one frame ID, which is how repeated
-frame content remains distinct from new renders.
+frame content remains distinct from new renders. These frame-attached pixel
+digests belong to the fixed-mode v1 format.
 
 The final JSONL event must be a terminal summary of accepted submissions,
 rendered frames, presentation requests, callbacks received, excluded
@@ -77,6 +78,56 @@ exit code 2. The diagnostic CSVs and sidecar remain available for inspection.
 The report's own evidence gate still runs afterward and rejects any missing
 bundle evidence.
 
+## Adaptive reconstructed M1 Max v2 contract
+
+This additive contract is recorded in [ADR 0142](../adr/0142-adaptive-physical-capture-ledger.md).
+
+Schema v2 is additive. Keep run manifests at schema v1 and preserve their
+fixed-mode meaning. An adaptive M1 Max run is allowed only with a v2 frame
+ledger, a declared reconstruction method, 60 FPS, and fixed 3840×2160 output.
+`capture.internalWidth` and `capture.internalHeight` describe the initial tier;
+each fresh render row then records its actual internal tier and dimensions.
+The frozen tier set is `balanced_1920x1080` (1920×1080, rank 0) and
+`quality_2560x1440` (2560×1440, rank 1). A run starts at a declared tier and may
+move only one rank at a time, with an explicit `initial`,
+`reduceInternalResolution`, or `restoreInternalResolution` reason. The fixed
+switch bounds are five seconds of minimum dwell and at most 36 transitions in
+the 180-second measured window. These are capture-contract bounds, not quality
+or performance thresholds.
+
+For every fresh rendered frame, v2 validates the declared tier, internal
+dimensions, 4K output and drawable dimensions, output mode, reconstruction
+method, and transition reason. The producer rejects undeclared sizes and
+changes to the frozen output or reconstruction declaration. The report lists
+per-tier render counts, distinct presented-frame counts, CPU/GPU timing
+distributions, presentation-FPS contributions, and visual-sample counts. The
+qualification cadence gate counts distinct rendered frame IDs that were
+actually presented over the exact 180-second measurement interval. Callback
+interval cadence remains diagnostic, so repeated presentations cannot satisfy
+the fresh-frame rate.
+
+V2 visual sampling is a separate sparse event stream. A `visualSample` is
+bound to the capture ID, frame ID, route-frame digest, presentation token,
+internal tier and dimensions, fixed output dimensions, render mode, and
+reconstruction method. The sample time must follow GPU completion and fall
+within the bounded five-second drain. There can be at most two samples, one
+for each declared tier that presented a fresh frame. The host supplies the
+paired decoded-pixel digests and PNG artifacts; the collector stores digests
+only. It does not read a framebuffer-only drawable, block presentation, or
+hash every frame. The reviewer sidecar and reporter bind the human decision
+and pixel digest to each sampled frame. A missing, late, duplicate, dropped,
+wrong-capture, wrong-frame, or wrong-extent sample keeps the run incomplete or
+invalid; a timing-only bundle cannot pass adaptive qualification.
+
+The profile IDs `m1_max_32gb_adaptive_4k60` and
+`m1_max_32gb_8gib_game_footprint` both describe an M1 Max 32 GB host. The
+second applies the owner-set 8 GiB ceiling only to the measured game-process
+physical footprint; it is not an 8 GB-device profile. The base M1 8 GB device
+remains its own reconstructed 4K/30 host profile. No performance or visual
+budget is supplied by the fixture or this contract; each physical profile must
+retain previously accepted thresholds and be frozen before its acceptance
+runs.
+
 Input is capped at 64 MiB, 4 KiB per JSONL line, 16 levels of JSON nesting, and
 200,000 events. Each output CSV is capped at 16 MiB and the producer limits
 rendered frames and presentation requests to 50,000 rows, which covers the
@@ -98,14 +149,20 @@ Record methods use a try-lock, keep at most 50,000 presentation requests and
 callbacks, and do no serialization or file I/O. The serialized stream is capped
 at the ledger's 64 MiB input limit. `finish()` closes event admission, waits off
 the render path for calls already admitted to complete their accounting, then
-freezes the report and serializes the v1 JSONL. Record calls never wait for this
-finalization or for file I/O. Later calls are rejected and counted separately
+freezes the report and serializes fixed-mode v1 or adaptive v2 JSONL. Record
+calls never wait for this finalization or for file I/O. Later calls are rejected and counted separately
 as `postCutoffRejections`; they cannot change the frozen report. Since the v1
 ledger has no generic dropped-event field, the adapter sets its
 `excludedSubmissions` completeness marker when any admitted event is lost,
 while the returned report retains the exact loss counts. Missing GPU data,
-callbacks, or pixel digests remain missing and make the collector report
-incomplete.
+callbacks, or required visual samples remain missing and make the collector
+report incomplete. In v2, full-rate `render` rows deliberately contain no pixel
+digests. The separate `recordPixelSample` call accepts only bounded digests,
+requires their dimensions and frame/token identity to match a presented fresh
+frame, and validates the sample timestamp against the GPU-completion timestamp.
+The pixel callback may arrive before the completion callback; the final join
+checks the timestamps after all events have drained. No drawable readback,
+blocking presentation, or hashing runs inside this collector.
 
 The collector and event sidecar retain `evidenceScope`, but structural
 completeness is not proof of physical provenance or a performance pass. When a
@@ -116,7 +173,9 @@ synthetic sidecar. These checks bind content and declarations; they do not
 independently attest the host, event source, or actual display presentation.
 Synthetic ledger output is diagnostic only and must not be presented as a
 physical capture. Legacy manifests without `frameLedgerPath` keep the earlier
-root-level CSV behavior.
+root-level CSV behavior. The capture-session adapter and native sample do not
+yet supply adaptive policy or post-completion pixel samples; that host
+association remains a separate integration gate.
 
 ## Current integration boundary
 

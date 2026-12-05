@@ -18,6 +18,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "Scripts/produce-physical-mac-frame-ledger.py"
 FIXTURE = ROOT / "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-events.jsonl"
+ADAPTIVE_FIXTURE = ROOT / "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-adaptive-events.jsonl"
 REPORT_TOOL = ROOT / "Scripts/report-physical-mac-captures.py"
 SPEC = importlib.util.spec_from_file_location("frame_ledger_producer", TOOL)
 assert SPEC is not None and SPEC.loader is not None
@@ -31,6 +32,10 @@ REPORT_SPEC.loader.exec_module(reporter)
 
 def _read_fixture() -> list[dict[str, object]]:
     return [json.loads(line) for line in FIXTURE.read_text(encoding="utf-8").splitlines()]
+
+
+def _read_adaptive_fixture() -> list[dict[str, object]]:
+    return [json.loads(line) for line in ADAPTIVE_FIXTURE.read_text(encoding="utf-8").splitlines()]
 
 
 def _write_events(path: Path, events: list[dict[str, object]]) -> None:
@@ -61,6 +66,7 @@ class PhysicalMacFrameLedgerTests(unittest.TestCase):
         output = self.root / "run"
         evidence = json.loads((output / "producer-evidence.json").read_text(encoding="utf-8"))
         self.assertTrue(evidence["captureEvidenceComplete"])
+        self.assertEqual(evidence["schemaVersion"], 1)
         self.assertEqual(evidence["performanceTargets"], "unverified")
         self.assertEqual(evidence["source"]["buildId"], "synthetic-frame-ledger-v1")
         self.assertEqual(evidence["routeSha256"], "d" * 64)
@@ -87,6 +93,138 @@ class PhysicalMacFrameLedgerTests(unittest.TestCase):
         repeated = [row for row in identities if row["record_type"] == "presentation" and row["record_id"] == "4"]
         self.assertEqual(repeated[0]["frame_id"], "3")
         self.assertEqual(repeated[0]["route_frame_id_sha256"], hashlib.sha256(b"route-tick-0003").hexdigest())
+
+    def test_mixed_tier_contract_reports_per_tier_and_keeps_output_fixed(self) -> None:
+        result = self._run(_read_adaptive_fixture(), "adaptive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.root / "adaptive/producer-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(evidence["schemaVersion"], 2)
+        self.assertEqual(evidence["capturePolicy"]["contractVersion"], 1)
+        self.assertTrue(evidence["captureEvidenceComplete"])
+        self.assertEqual(evidence["tierUsage"]["quality_2560x1440"]["renderedFrames"], 2)
+        self.assertEqual(evidence["tierUsage"]["balanced_1920x1080"]["renderedFrames"], 1)
+        self.assertEqual(evidence["tierUsage"]["balanced_1920x1080"]["transitionsIntoTier"], 1)
+        self.assertEqual(evidence["counts"]["visualSamples"], 2)
+        self.assertEqual(evidence["counts"]["callbacksReceived"], 4)
+        self.assertEqual(evidence["counts"]["repeatedFramePresentations"], 1)
+        self.assertEqual(evidence["tierUsage"]["balanced_1920x1080"]["distinctPresentedFrames"], 1)
+        with (self.root / "adaptive/rendered-frames.csv").open(encoding="utf-8", newline="") as handle:
+            frames = list(csv.DictReader(handle))
+        self.assertEqual(list(frames[0]), producer.ADAPTIVE_CSV_HEADERS["rendered-frames.csv"])
+        self.assertEqual([row["internal_tier_id"] for row in frames], [
+            "quality_2560x1440", "quality_2560x1440", "balanced_1920x1080",
+        ])
+        self.assertEqual({(row["output_width"], row["output_height"]) for row in frames}, {("3840", "2160")})
+        with (self.root / "adaptive/presentations.csv").open(encoding="utf-8", newline="") as handle:
+            presentations = list(csv.DictReader(handle))
+        self.assertEqual([row["frame_id"] for row in presentations], ["1", "2", "3", "3"])
+        with (self.root / "adaptive/visual-samples.csv").open(encoding="utf-8", newline="") as handle:
+            samples = list(csv.DictReader(handle))
+        self.assertEqual([row["internal_tier_id"] for row in samples], [
+            "quality_2560x1440", "balanced_1920x1080",
+        ])
+
+    def test_adaptive_events_join_when_gpu_present_and_pixel_events_arrive_out_of_order(self) -> None:
+        events = _read_adaptive_fixture()
+        header, renders = events[0], [event for event in events if event.get("type") == "render"]
+        repeats = [event for event in events if event.get("type") == "repeat"]
+        callbacks = [event for event in events if event.get("type") == "presented"]
+        samples = [event for event in events if event.get("type") == "visualSample"]
+        summary = events[-1]
+        reordered = [header, *samples, *callbacks, *repeats, *reversed(renders), summary]
+        result = self._run(reordered, "adaptive-reordered")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.root / "adaptive-reordered/producer-evidence.json").read_text(encoding="utf-8"))
+        self.assertTrue(evidence["captureEvidenceComplete"])
+        self.assertEqual(evidence["counts"]["callbacksReceived"], 4)
+        self.assertEqual(evidence["counts"]["visualSamples"], 2)
+
+    def test_adaptive_visual_samples_fail_closed_for_bad_identity_duplicate_and_drain(self) -> None:
+        cases = ("wrong-capture", "wrong-frame", "wrong-extent", "duplicate", "late", "dropped", "missing")
+        for case in cases:
+            with self.subTest(case=case):
+                events = _read_adaptive_fixture()
+                samples = [event for event in events if event.get("type") == "visualSample"]
+                summary = events[-1]
+                if case == "wrong-capture":
+                    samples[0]["captureId"] = "00000000-0000-4000-8000-000000000094"
+                    diagnostic = "visual_sample_frame_or_extent_mismatch"
+                elif case == "wrong-frame":
+                    samples[0]["frameId"] = 99
+                    diagnostic = "visual_sample_frame_or_extent_mismatch"
+                elif case == "wrong-extent":
+                    samples[0]["outputWidth"] = 4000
+                    diagnostic = "visual_sample_frame_or_extent_mismatch"
+                elif case == "duplicate":
+                    duplicate = dict(samples[0])
+                    duplicate["sampleId"] = "visual-duplicate"
+                    events[events.index(samples[1])] = duplicate
+                    diagnostic = "duplicate_visual_samples_for_frame"
+                elif case == "late":
+                    samples[1]["sampledAtSeconds"] = 245.01
+                    diagnostic = "visual_sample_exceeds_bounded_drain"
+                elif case == "dropped":
+                    events.remove(samples[1])
+                    summary["visualSamplesRecorded"] = 1
+                    summary["excludedSubmissions"] = 1
+                    diagnostic = "terminal_summary_excludedsubmissions_nonzero"
+                else:
+                    events.remove(samples[1])
+                    diagnostic = "terminal_summary_visualsamplesrecorded_mismatch"
+
+                result = self._run(events, f"adaptive-{case}")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                evidence_path = self.root / f"adaptive-{case}/producer-evidence.json"
+                evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+                self.assertFalse(evidence["captureEvidenceComplete"])
+                codes = {item["code"] for item in evidence["diagnostics"]}
+                self.assertIn(diagnostic, codes)
+
+    def test_adaptive_initial_tier_dwell_is_enforced_from_first_frame(self) -> None:
+        events = _read_adaptive_fixture()
+        renders = [event for event in events if event.get("type") == "render"]
+        renders[1]["elapsedSeconds"] = 61.0
+        renders[2]["elapsedSeconds"] = 64.999
+        result = self._run(events, "adaptive-dwell-short")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("minimum five-second dwell", result.stderr)
+        self.assertFalse((self.root / "adaptive-dwell-short").exists())
+
+    def test_adaptive_dwell_accepts_exact_five_second_boundary_before_later_coverage_gap(self) -> None:
+        events = _read_adaptive_fixture()
+        renders = [event for event in events if event.get("type") == "render"]
+        renders[1]["elapsedSeconds"] = 61.0
+        renders[2]["elapsedSeconds"] = 65.0
+        result = self._run(events, "adaptive-dwell-boundary")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("minimum five-second dwell", result.stderr)
+
+    def test_adaptive_invalid_transition_reason_shapes_fail_without_tracebacks(self) -> None:
+        for name, invalid_reason in (("array", []), ("object", {})):
+            with self.subTest(shape=name):
+                events = _read_adaptive_fixture()
+                first_render = next(event for event in events if event.get("type") == "render")
+                first_render["transitionReason"] = invalid_reason
+                result = self._run(events, f"adaptive-transition-{name}")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("transitionReason is unsupported", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_mixed_tier_contract_rejects_undeclared_size_and_changed_output(self) -> None:
+        cases = (
+            ("undeclared-tier", {"internalTierId": "undeclared_2048x1152", "internalWidth": 2048,
+                                  "internalHeight": 1152}, "undeclared internal tier"),
+            ("changed-output", {"outputWidth": 4000}, "changed the fixed 3840x2160 output extent"),
+        )
+        for name, updates, message in cases:
+            with self.subTest(case=name):
+                events = _read_adaptive_fixture()
+                render = next(event for event in events if event.get("type") == "render")
+                render.update(updates)
+                result = self._run(events, name)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((self.root / name).exists())
 
     def test_missing_callback_writes_diagnostic_ledgers_and_fails(self) -> None:
         events = _read_fixture()
