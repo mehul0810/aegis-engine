@@ -80,9 +80,21 @@ The 2026-12-03 table records the earlier ABI 1 build. The sampler-bearing scene-
 | Separate earlier invocation | On the same host and source, an earlier three-pair run had source process/constructor samples `361.25/301.51, 51.62/3.59, 50.32/3.51` ms and staged `104.80/56.13, 50.97/3.81, 49.55/3.64` ms. These values are retained as a separate run, not combined with the final sample. |
 | Timing interpretation | Three observations per path in each invocation. The first invocation showed large initial process or driver warm-up effects. Process-to-readback includes process launch, device selection, renderer construction, one frame and termination; driver caches may persist. These medians are not a performance result or device qualification. |
 
+## 2026-12-05 standalone signed Release app
+
+A disposable arm64 PinnedScene Release app used AEGIS revision `216d2ecd064fc58c13c17732368a157e438609d0`. The ABI 3 pair was staged under `Geometry/Precompiled` before the sample packager ad-hoc signed the app. Strict signature verification passed for the moved app and three separately signed fallback copies. `Bundle.main` and the nested resource URLs resolved within each moved app.
+
+The build-tree-unavailable smoke and the Apple M1 Max GPU run were separate. The first moved only the app and ran while the original SwiftPM build-tree path was unavailable. The GPU run occurred after that build tree had been restored.
+
+| Probe | Result |
+| --- | --- |
+| Build-tree-unavailable smoke | `--inspect` and `--play-check` passed. No Metal device was available in this smoke, so it proves packaging and resource lookup only. |
+| M1 Max GPU readback | The valid source and bundled paths, plus missing-library, digest-mismatch, and ABI-mismatch fallback copies, selected the expected mode and rendered 484 colored pixels. All 64 × 64 single-view BGRA8 sRGB readbacks matched SHA-256 `3a9a938457ac636cfedf52434de36d9f7672be29b1d163f825ab261cdcd7847c`. The receipt does not record the OS or toolchain. |
+| Matched warm timings | Five alternating measured pairs after one warm-up pair. Source/bundled process-to-readback medians: 52.316833/54.469875 ms; renderer-construction medians: 2.948/3.122875 ms. This sample did not demonstrate a speedup. |
+
 ## Next acceptance gate
 
-Build a relocated release `.app` through the real sample packager after discarding the build tree, then exercise that app outside its source checkout. Verify it on a clean Mac without developer tools, including macOS 14 before declaring the deployment floor. The SwiftPM executable probe does not establish those conditions.
+The signed-app smoke and GPU run cover relocation and GPU behavior separately. GPU selection and readback have not been shown with the SwiftPM build tree unavailable in the same run. A clean Mac without developer tools remains untested; verify there, including macOS 14, before making a deployment-floor claim.
 
 Expand the readback comparison to the existing two-view snapshot workload and its geometry/color checks. On the same device, OS, formats, scene, poses and dimensions, require exact visible pixel bytes for deterministic SDR source and staged paths, excluding row padding. Report the first differing coordinate/channel and maximum channel delta on failure. HDR and other device/OS combinations need separate results. A one-view synthetic parity check on one host is narrower evidence.
 
