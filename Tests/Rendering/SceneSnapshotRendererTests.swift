@@ -1002,19 +1002,6 @@ final class SceneSnapshotRendererTests: XCTestCase {
             XCTAssertEqual(error as? SceneSnapshotRenderTargetError, .invalidAllocationBudget)
         }
 
-        let compatibilityPass = targets!.makeRenderPassDescriptor()
-        compatibilityPass.colorAttachments[0].loadAction = .load
-        compatibilityPass.colorAttachments[0].storeAction = .dontCare
-        compatibilityPass.depthAttachment.loadAction = .load
-        compatibilityPass.depthAttachment.storeAction = .store
-        let compatibilityFrame = try renderer.beginFrame()
-        for _ in 0..<2 {
-            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                    renderTargets: targets!, pass: compatibilityPass,
-                                    frame: compatibilityFrame)
-        }
-        compatibilityFrame.abandon()
-
         var color: (any MTLTexture)? = targets!.colorTexture
         let rowBytes = 128 * 4
         let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 128, options: .storageModeShared))
@@ -1173,6 +1160,37 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertNotNil(weakTargets.value, "Scheduled encoding must retain its target generation in the frame.")
         frame.abandon()
         XCTAssertNil(weakTargets.value, "Abandoning the unsubmitted frame releases its target generation.")
+    }
+
+    func testLegacyGraphTargetEncodingAllowsRepeatedPassesBeforeScheduleStarts() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for legacy graph-target encoding validation.")
+        }
+        let meshID = identifier(88)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.9, 0.05, 0.04]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                   instances: [makeInstance(89, mesh: meshID.rawValue, x: 0, mask: .max)])
+        let targets = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576
+        )
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+
+        let clearPass = targets.makeRenderPassDescriptor()
+        clearPass.depthAttachment.storeAction = .store
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                renderTargets: targets, pass: clearPass, frame: frame)
+
+        let loadPass = targets.makeRenderPassDescriptor()
+        loadPass.colorAttachments[0].loadAction = .load
+        loadPass.depthAttachment.loadAction = .load
+        loadPass.depthAttachment.storeAction = .store
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                renderTargets: targets, pass: loadPass, frame: frame)
     }
 
     func testFailedGraphTargetEncodesReleaseFrameRetentionBeforeRetry() throws {
