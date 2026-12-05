@@ -52,9 +52,6 @@ final class NativeHostLifecycle {
                             frames: submissions.metrics, jobs: runtime.jobMetrics)
         case let .timedOut(runningJobCount):
             return .waitingForJobs(runningJobCount: runningJobCount, metrics: runtime.jobMetrics)
-        case .cancelled, .tooManyWaiters:
-            return .waitingForJobs(runningJobCount: runtime.jobMetrics?.runningJobCount ?? 0,
-                                   metrics: runtime.jobMetrics)
         }
     }
 }

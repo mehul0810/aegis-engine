@@ -39,7 +39,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [started], timeout: 3)
         let queued = try system.submit(estimatedMemoryBytes: 3) { 2 }
         XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) { 3 }) {
-            XCTAssertEqual($0 as? EngineJobSystemError, .memoryBudgetFull(limit: 10))
+            XCTAssertEqual($0 as? EngineJobAdmissionError, .memoryBudgetFull(limit: 10))
         }
         XCTAssertEqual(system.metrics.reservedMemoryBytes, 10)
         XCTAssertEqual(system.metrics.peakReservedMemoryBytes, 10)
@@ -49,8 +49,6 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         let queuedValue = try await queued.value()
         XCTAssertEqual(firstValue, 1)
         XCTAssertEqual(queuedValue, 2)
-        let shutDown = await system.shutdown()
-        XCTAssertTrue(shutDown)
         XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
     }
 
@@ -60,9 +58,49 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
                                          maximumOutstandingMemoryBytes: 8, activeProcessorCount: 1)))
         for estimate in [0, -1, 9] {
             XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: estimate) { 1 }) {
-                XCTAssertEqual($0 as? EngineJobSystemError, .invalidMemoryEstimate)
+                XCTAssertEqual($0 as? EngineJobAdmissionError, .invalidMemoryEstimate)
             }
         }
+    }
+
+    func testLegacySubmitAndRuntimeSubmitJobOverloadsRemainSourceCompatible() async throws {
+        let schedulerConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+            maximumOutstandingMemoryBytes: 8, activeProcessorCount: 1
+        ))
+        let scheduler = EngineJobSystem(configuration: schedulerConfiguration)
+        let schedulerGate = JobGate()
+        let schedulerStarted = expectation(description: "legacy scheduler job started")
+        let schedulerHandle = try scheduler.submit {
+            schedulerStarted.fulfill()
+            await schedulerGate.pause()
+            return 41
+        }
+        await fulfillment(of: [schedulerStarted], timeout: 3)
+        XCTAssertEqual(scheduler.metrics.reservedMemoryBytes, 8)
+        await schedulerGate.release()
+        let schedulerValue = try await schedulerHandle.value()
+        XCTAssertEqual(schedulerValue, 41)
+        await scheduler.shutdown()
+
+        let runtime = EngineRuntime(configuration: .nativeLab,
+                                     jobSystemConfiguration: schedulerConfiguration)
+        try runtime.start()
+        let runtimeGate = JobGate()
+        let runtimeStarted = expectation(description: "legacy runtime job started")
+        let runtimeHandle = try runtime.submitJob {
+            runtimeStarted.fulfill()
+            await runtimeGate.pause()
+            return 42
+        }
+        await fulfillment(of: [runtimeStarted], timeout: 3)
+        XCTAssertEqual(runtime.jobMetrics?.reservedMemoryBytes, 8)
+        await runtimeGate.release()
+        let runtimeValue = try await runtimeHandle.value()
+        XCTAssertEqual(runtimeValue, 42)
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
     }
 
     func testPendingQueueIsBoundedAndQueueWaitMetricsAreRecorded() async throws {
@@ -245,8 +283,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         await gate.release()
         let value = try await handle.value()
         XCTAssertEqual(value, 5)
-        let shutDown = await system.shutdown()
-        XCTAssertTrue(shutDown)
+        await system.shutdown()
     }
 
     func testDrainWaitersAreCancellableAndBounded() async throws {
@@ -271,7 +308,10 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
         let overflow = await system.drain(timeout: 1)
-        XCTAssertEqual(overflow, .tooManyWaiters(limit: EngineJobSystem.maximumDrainWaiters))
+        XCTAssertEqual(overflow, .timedOut(runningJobCount: 1))
+        let shutdownWaiter = Task { await system.shutdown() }
+        await Task.yield()
+        XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
 
         for waiter in waiters { waiter.cancel() }
         let results = await withTaskGroup(of: EngineJobDrainResult.self, returning: [EngineJobDrainResult].self) { group in
@@ -280,12 +320,40 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
             for await result in group { values.append(result) }
             return values
         }
-        XCTAssertTrue(results.allSatisfy { $0 == .cancelled })
+        XCTAssertTrue(results.allSatisfy { $0 == .timedOut(runningJobCount: 1) })
         XCTAssertEqual(system.pendingDrainWaiterCount, 0)
         await gate.release()
         do { _ = try await job.value() } catch is CancellationError {}
-        let shutDown = await system.shutdown()
-        XCTAssertTrue(shutDown)
+        await shutdownWaiter.value
+    }
+
+    func testSequentialDrainCancellationRemovesLongTimeoutRegistrations() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1)))
+        let gate = JobGate()
+        let started = expectation(description: "non-cooperative job started")
+        let job = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            try Task.checkCancellation()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+
+        for _ in 0..<128 {
+            let waiter = Task { await system.drain(timeout: 60) }
+            for _ in 0..<1_000 where system.pendingDrainWaiterCount == 0 { await Task.yield() }
+            XCTAssertEqual(system.pendingDrainWaiterCount, 1)
+            waiter.cancel()
+            let result = await waiter.value
+            XCTAssertEqual(result, .timedOut(runningJobCount: 1))
+            XCTAssertEqual(system.pendingDrainWaiterCount, 0)
+        }
+
+        await gate.release()
+        do { _ = try await job.value() } catch is CancellationError {}
+        await system.shutdown()
     }
 
     func testShutdownCancelsQueuedAndCooperativeRunningJobs() async throws {
@@ -317,8 +385,7 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         } catch is CancellationError {
             // Expected after the operation observes the task cancellation.
         }
-        let shutdownCompleted = await shutdown.value
-        XCTAssertTrue(shutdownCompleted)
+        await shutdown.value
 
         let metrics = system.metrics
         XCTAssertEqual(metrics.queuedJobCount, 0)
