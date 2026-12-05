@@ -218,6 +218,88 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(gate.postCutoffRejections, 1)
     }
 
+    func testMetalBridgeKeepsGPUAndPresentedClocksSeparateWhenCallbacksReorder() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let bridge = NativeFrameDiagnosticMetalBridge(collector: collector, routeStartHostTime: 1_000.0)
+        let first = try XCTUnwrap(renderWithoutGPU(collector, routeFrameID: 41,
+                                                   elapsed: 60.0, cpuStart: 1_060.0))
+        let second = try XCTUnwrap(renderWithoutGPU(collector, routeFrameID: 42,
+                                                    elapsed: 239.8, cpuStart: 1_239.8))
+        let repeated = try XCTUnwrap(collector.recordRepeat(of: first.frame, elapsedSeconds: 120.0,
+                                                            drawableWidth: 1920, drawableHeight: 1080))
+
+        XCTAssertEqual(bridge.recordGPUCompletion(status: .completed,
+                                                  startSeconds: 1_239.801, endSeconds: 1_239.804,
+                                                  for: second.frame), .recorded)
+        XCTAssertEqual(bridge.recordPresentationTime(1_239.95, for: second.presentationToken), .recorded)
+        XCTAssertEqual(bridge.recordPresentationTime(1_120.1, for: repeated), .recorded)
+        XCTAssertEqual(bridge.recordGPUCompletion(status: .completed,
+                                                  startSeconds: 1_060.001, endSeconds: 1_060.004,
+                                                  for: first.frame), .recorded)
+        XCTAssertEqual(bridge.recordPresentationTime(1_060.05, for: first.presentationToken), .recorded)
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertTrue(report.captureEvidenceComplete)
+        let lines = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        let renders = lines.filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(renders.compactMap { $0["gpuStartSeconds"] as? Double }, [1_060.001, 1_239.801])
+        XCTAssertEqual(lines.filter { $0["type"] as? String == "repeat" }.count, 1)
+        let presented = lines.filter { $0["type"] as? String == "presented" }
+        XCTAssertEqual(presented.compactMap { $0["presentationToken"] as? String },
+                       ["present-2", "present-3", "present-1"])
+        let presentedTimes = presented.compactMap { $0["presentedAtSeconds"] as? Double }
+        XCTAssertEqual(presentedTimes.count, 3)
+        for (actual, expected) in zip(presentedTimes, [239.95, 120.1, 60.05]) {
+            XCTAssertEqual(actual, expected, accuracy: 1e-9)
+        }
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
+    }
+
+    func testMetalBridgeExplainsDroppedAndInvalidCallbacksAndLeavesEvidenceMissing() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let bridge = NativeFrameDiagnosticMetalBridge(collector: collector, routeStartHostTime: 2_000.0)
+        let dropped = try XCTUnwrap(renderWithoutGPU(collector, routeFrameID: 51,
+                                                     elapsed: 60.0, cpuStart: 2_060.0))
+        let invalid = try XCTUnwrap(renderWithoutGPU(collector, routeFrameID: 52,
+                                                     elapsed: 239.8, cpuStart: 2_239.8))
+
+        XCTAssertEqual(bridge.recordGPUCompletion(status: .error, startSeconds: 0, endSeconds: 0,
+                                                  for: dropped.frame), .rejected(.commandBufferFailed))
+        XCTAssertEqual(bridge.recordPresentationTime(0, for: dropped.presentationToken),
+                       .rejected(.drawableNotPresentedOrDropped))
+        XCTAssertEqual(bridge.recordGPUCompletion(status: .completed,
+                                                  startSeconds: 2_239.801, endSeconds: 2_239.804,
+                                                  for: invalid.frame), .recorded)
+        XCTAssertEqual(bridge.recordPresentationTime(.nan, for: invalid.presentationToken),
+                       .rejected(.invalidTimestamp))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 1)
+        XCTAssertEqual(report.missingPresentationCallbacks, 2)
+        XCTAssertEqual(report.invalidTimestamps, 1)
+        XCTAssertEqual(report.droppedEvents, 1)
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        XCTAssertFalse(produced.evidence["captureEvidenceComplete"] as? Bool ?? true)
+    }
+
+    private func renderWithoutGPU(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
+                                  elapsed: Double, cpuStart: Double)
+        -> NativeFrameDiagnosticCollector.RenderReceipt? {
+        collector.recordFreshRender(
+            routeFrameID: routeFrameID, elapsedSeconds: elapsed,
+            cpuStartSeconds: cpuStart, cpuEndSeconds: cpuStart + 0.004,
+            internalWidth: 1280, internalHeight: 720,
+            outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64))
+    }
+
     func testDrainSignalSurvivesCallLeavingBeforeFinalizerWaits() throws {
         let gate = NativeFrameDiagnosticAdmissionGate()
         XCTAssertTrue(gate.enter())

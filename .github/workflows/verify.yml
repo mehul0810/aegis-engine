@@ -74,6 +74,8 @@ jobs:
       - run: python3 Scripts/test-blender-static-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Run asset pipeline report regressions
         run: bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
+      - name: Check asset tool version handling
+        run: python3 Scripts/test-asset-regression-tool-versions.py
       - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check image probe reference and sampling inputs
         run: >-
