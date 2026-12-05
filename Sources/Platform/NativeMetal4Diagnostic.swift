@@ -2,8 +2,58 @@ import AegisMetal4Support
 import Foundation
 import Metal
 
+/// Serializes diagnostics and keeps a timed-out submission's slot until GPU completion.
+final class NativeMetal4DiagnosticAdmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOccupied = false
+
+    func acquire() -> Permit? {
+        lock.lock()
+        guard !isOccupied else {
+            lock.unlock()
+            return nil
+        }
+        isOccupied = true
+        lock.unlock()
+        return Permit(admission: self)
+    }
+
+    private func release() {
+        lock.lock()
+        isOccupied = false
+        lock.unlock()
+    }
+
+    final class Permit: @unchecked Sendable {
+        private let admission: NativeMetal4DiagnosticAdmission
+        private let lock = NSLock()
+        private var isReleased = false
+
+        fileprivate init(admission: NativeMetal4DiagnosticAdmission) {
+            self.admission = admission
+        }
+
+        func release() {
+            lock.lock()
+            guard !isReleased else {
+                lock.unlock()
+                return
+            }
+            isReleased = true
+            lock.unlock()
+            admission.release()
+        }
+
+        deinit {
+            release()
+        }
+    }
+}
+
 /// A one-shot, opt-in Metal 4 smoke diagnostic. Passing this check is not platform qualification.
 public enum NativeMetal4Diagnostic {
+    private static let admission = NativeMetal4DiagnosticAdmission()
+
     public enum Status: String, Codable, Sendable {
         case unavailable
         case unsupported
@@ -76,7 +126,18 @@ public enum NativeMetal4Diagnostic {
 
     /// Runs only when explicitly requested by a caller. The default device is queried at call time.
     public static func run(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) -> Report {
-        let payload = AegisMetal4DiagnosticRun(device)
+        run(device: device, admission: admission)
+    }
+
+    static func run(device: (any MTLDevice)?, admission: NativeMetal4DiagnosticAdmission) -> Report {
+        guard let permit = admission.acquire() else {
+            return Report(status: .unavailable, sdkAPI: .notChecked, osAPI: .notChecked,
+                          failureCode: "diagnostic_in_flight")
+        }
+
+        let payload = AegisMetal4DiagnosticRun(device, completionHandler: {
+            permit.release()
+        })
         guard JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let report = try? JSONDecoder().decode(Report.self, from: data) else {

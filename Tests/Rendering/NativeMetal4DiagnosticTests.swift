@@ -1,6 +1,24 @@
-import AegisPlatform
+@testable import AegisPlatform
+import Dispatch
 import Foundation
 import XCTest
+
+private final class DiagnosticAdmissionCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
 
 final class NativeMetal4DiagnosticTests: XCTestCase {
     func testMissingDeviceProducesMachineReadableUnqualifiedResult() throws {
@@ -57,5 +75,34 @@ final class NativeMetal4DiagnosticTests: XCTestCase {
         default:
             XCTFail("SDK support must be reported as available or unavailable")
         }
+    }
+
+    func testRepeatedAndConcurrentAdmissionStaysClosedUntilCompletion() throws {
+        let admission = NativeMetal4DiagnosticAdmission()
+        let activePermit = try XCTUnwrap(admission.acquire())
+
+        for _ in 0..<3 {
+            let report = NativeMetal4Diagnostic.run(device: nil, admission: admission)
+            XCTAssertEqual(report.status, .unavailable)
+            XCTAssertEqual(report.sdkAPI, .notChecked)
+            XCTAssertEqual(report.failureCode, "diagnostic_in_flight")
+        }
+
+        let unexpectedAdmissions = DiagnosticAdmissionCounter()
+        DispatchQueue.concurrentPerform(iterations: 32) { _ in
+            let report = NativeMetal4Diagnostic.run(device: nil, admission: admission)
+            if report.status != .unavailable
+                || report.sdkAPI != .notChecked
+                || report.failureCode != "diagnostic_in_flight" {
+                unexpectedAdmissions.increment()
+            }
+        }
+        XCTAssertEqual(unexpectedAdmissions.value, 0)
+
+        activePermit.release()
+        let retriedReport = NativeMetal4Diagnostic.run(device: nil, admission: admission)
+        XCTAssertEqual(retriedReport.status, .unavailable)
+        XCTAssertNotEqual(retriedReport.sdkAPI, .notChecked)
+        XCTAssertNil(retriedReport.failureCode)
     }
 }

@@ -51,6 +51,14 @@ static NSDictionary<NSString *, id> *AegisReport(NSString *status,
     };
 }
 
+static NSDictionary<NSString *, id> *AegisFinishReport(NSDictionary<NSString *, id> *report,
+                                                        void (^ _Nullable completionHandler)(void)) {
+    if (completionHandler) {
+        completionHandler();
+    }
+    return report;
+}
+
 #if AEGIS_METAL4_SDK_AVAILABLE
 static void AegisRetainResourcesUntilCompletion(id<MTL4CommandQueue> queue,
                                                  id<MTL4CommandBuffer> commandBuffer,
@@ -58,7 +66,8 @@ static void AegisRetainResourcesUntilCompletion(id<MTL4CommandQueue> queue,
                                                  id<MTLResidencySet> residency,
                                                  id<MTLSharedEvent> event,
                                                  id<MTLBuffer> buffer,
-                                                 id<MTL4ComputeCommandEncoder> encoder) API_AVAILABLE(macos(26.0)) {
+                                                 id<MTL4ComputeCommandEncoder> encoder,
+                                                 void (^ _Nullable completionHandler)(void)) API_AVAILABLE(macos(26.0)) {
     MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
     [event notifyListener:listener atValue:1 block:^(id<MTLSharedEvent> signaledEvent, uint64_t value) {
         (void)signaledEvent;
@@ -71,52 +80,57 @@ static void AegisRetainResourcesUntilCompletion(id<MTL4CommandQueue> queue,
         (void)buffer;
         (void)encoder;
         (void)listener;
+        if (completionHandler) {
+            completionHandler();
+        }
     }];
 }
 
-static NSDictionary<NSString *, id> *AegisRunMetal4(id<MTLDevice> _Nullable device) API_AVAILABLE(macos(26.0)) {
+static NSDictionary<NSString *, id> *AegisRunMetal4(
+    id<MTLDevice> _Nullable device,
+    void (^ _Nullable completionHandler)(void)) API_AVAILABLE(macos(26.0)) {
     if (!device) {
-        return AegisReport(@"unavailable", @"available", @"available", @"unavailable",
-                           @"not_checked", @"not_checked", @"not_checked", @"not_checked",
-                           @"not_checked", -1, nil);
+        return AegisFinishReport(AegisReport(@"unavailable", @"available", @"available", @"unavailable",
+                                             @"not_checked", @"not_checked", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, nil), completionHandler);
     }
     if (![device supportsFamily:MTLGPUFamilyMetal4]) {
-        return AegisReport(@"unsupported", @"available", @"available", @"available",
-                           @"unsupported", @"not_checked", @"not_checked", @"not_checked",
-                           @"not_checked", -1, nil);
+        return AegisFinishReport(AegisReport(@"unsupported", @"available", @"available", @"available",
+                                             @"unsupported", @"not_checked", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, nil), completionHandler);
     }
 
     id<MTL4CommandQueue> queue = [device newMTL4CommandQueue];
     if (!queue) {
-        return AegisReport(@"unavailable", @"available", @"available", @"available",
-                           @"supported", @"unavailable", @"not_checked", @"not_checked",
-                           @"not_checked", -1, @"metal4_queue_unavailable");
+        return AegisFinishReport(AegisReport(@"unavailable", @"available", @"available", @"available",
+                                             @"supported", @"unavailable", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, @"metal4_queue_unavailable"), completionHandler);
     }
 
     id<MTL4CommandAllocator> allocator = [device newCommandAllocator];
     if (!allocator) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"not_checked", @"not_checked",
-                           @"not_checked", -1, @"command_allocator_unavailable");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, @"command_allocator_unavailable"), completionHandler);
     }
     id<MTL4CommandBuffer> commandBuffer = [device newCommandBuffer];
     if (!commandBuffer) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"not_checked", @"not_checked",
-                           @"not_checked", -1, @"command_buffer_unavailable");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, @"command_buffer_unavailable"), completionHandler);
     }
     id<MTLSharedEvent> event = [device newSharedEvent];
     if (!event) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"not_checked", @"failed",
-                           @"not_checked", -1, @"shared_event_unavailable");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"not_checked", @"failed",
+                                             @"not_checked", -1, @"shared_event_unavailable"), completionHandler);
     }
     const NSUInteger byteCount = 4096;
     id<MTLBuffer> buffer = [device newBufferWithLength:byteCount options:MTLResourceStorageModeShared];
     if (!buffer) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"not_checked", @"not_checked",
-                           @"not_checked", -1, @"buffer_unavailable");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"not_checked", @"not_checked",
+                                             @"not_checked", -1, @"buffer_unavailable"), completionHandler);
     }
 
     MTLResidencySetDescriptor *residencyDescriptor = [[MTLResidencySetDescriptor alloc] init];
@@ -125,9 +139,9 @@ static NSDictionary<NSString *, id> *AegisRunMetal4(id<MTLDevice> _Nullable devi
     id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:residencyDescriptor
                                                                      error:&residencyError];
     if (!residency) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"failed", @"not_checked",
-                           @"not_checked", -1, @"residency_set_creation_failed");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"failed", @"not_checked",
+                                             @"not_checked", -1, @"residency_set_creation_failed"), completionHandler);
     }
 
     memset(buffer.contents, 0, byteCount);
@@ -139,9 +153,9 @@ static NSDictionary<NSString *, id> *AegisRunMetal4(id<MTLDevice> _Nullable devi
     id<MTL4ComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
     if (!encoder) {
         [commandBuffer endCommandBuffer];
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"available", @"not_checked",
-                           @"not_checked", -1, @"compute_encoder_unavailable");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"available", @"not_checked",
+                                             @"not_checked", -1, @"compute_encoder_unavailable"), completionHandler);
     }
 
     [encoder fillBuffer:buffer range:NSMakeRange(0, byteCount) value:0xA5];
@@ -152,7 +166,8 @@ static NSDictionary<NSString *, id> *AegisRunMetal4(id<MTLDevice> _Nullable devi
     [queue commit:commandBuffers count:1];
     [queue signalEvent:event value:1];
     if (![event waitUntilSignaledValue:1 timeoutMS:3000]) {
-        AegisRetainResourcesUntilCompletion(queue, commandBuffer, allocator, residency, event, buffer, encoder);
+        AegisRetainResourcesUntilCompletion(queue, commandBuffer, allocator, residency, event, buffer, encoder,
+                                            completionHandler);
         return AegisReport(@"failed", @"available", @"available", @"available",
                            @"supported", @"available", @"available", @"timed_out",
                            @"not_checked", -1, @"completion_timeout");
@@ -166,30 +181,32 @@ static NSDictionary<NSString *, id> *AegisRunMetal4(id<MTLDevice> _Nullable devi
         }
     }
     if (matchedByteCount != byteCount) {
-        return AegisReport(@"failed", @"available", @"available", @"available",
-                           @"supported", @"available", @"available", @"passed",
-                           @"failed", matchedByteCount, @"gpu_readback_mismatch");
+        return AegisFinishReport(AegisReport(@"failed", @"available", @"available", @"available",
+                                             @"supported", @"available", @"available", @"passed",
+                                             @"failed", matchedByteCount, @"gpu_readback_mismatch"), completionHandler);
     }
 
-    return AegisReport(@"passed", @"available", @"available", @"available",
-                       @"supported", @"available", @"passed", @"passed",
-                       @"passed", matchedByteCount, nil);
+    return AegisFinishReport(AegisReport(@"passed", @"available", @"available", @"available",
+                                         @"supported", @"available", @"passed", @"passed",
+                                         @"passed", matchedByteCount, nil), completionHandler);
 }
 #endif
 
-NSDictionary<NSString *, id> *AegisMetal4DiagnosticRun(id<MTLDevice> _Nullable device) {
+NSDictionary<NSString *, id> *AegisMetal4DiagnosticRun(
+    id<MTLDevice> _Nullable device,
+    void (^ _Nullable completionHandler)(void)) {
 #if AEGIS_METAL4_SDK_AVAILABLE
     NSString *deviceStatus = device ? @"available" : @"unavailable";
     if (@available(macOS 26.0, *)) {
-        return AegisRunMetal4(device);
+        return AegisRunMetal4(device, completionHandler);
     }
-    return AegisReport(@"unavailable", @"available", @"unavailable", deviceStatus,
-                       @"not_checked", @"not_checked", @"not_checked", @"not_checked",
-                       @"not_checked", -1, nil);
+    return AegisFinishReport(AegisReport(@"unavailable", @"available", @"unavailable", deviceStatus,
+                                         @"not_checked", @"not_checked", @"not_checked", @"not_checked",
+                                         @"not_checked", -1, nil), completionHandler);
 #else
-    return AegisReport(@"unavailable", @"unavailable", @"not_checked",
-                       device ? @"available" : @"unavailable", @"not_checked",
-                       @"not_checked", @"not_checked", @"not_checked", @"not_checked",
-                       -1, nil);
+    return AegisFinishReport(AegisReport(@"unavailable", @"unavailable", @"not_checked",
+                                         device ? @"available" : @"unavailable", @"not_checked",
+                                         @"not_checked", @"not_checked", @"not_checked", @"not_checked",
+                                         -1, nil), completionHandler);
 #endif
 }
