@@ -5,16 +5,18 @@ import Metal
 import XCTest
 
 final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
-    func testValidManifestBindsTheArtifactDigestAndShaderContract() throws {
+    func testValidManifestReturnsTheOwnedBytesWhoseDigestWasChecked() throws {
         let fixture = try makeArtifactFixture()
         let expectedDigest = digest(fixture.library)
-        let verifiedURL = try SceneSnapshotShaderLibraryLoader.verifiedLibraryURL(
+        let verifiedBytes = try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
             libraryURL: fixture.libraryURL,
             manifestURL: fixture.manifestURL,
             expectedLibrarySHA256: expectedDigest
         )
 
-        XCTAssertEqual(verifiedURL, fixture.libraryURL)
+        XCTAssertEqual(verifiedBytes, fixture.library)
+        try Data("replacement".utf8).write(to: fixture.libraryURL)
+        XCTAssertEqual(verifiedBytes, fixture.library)
     }
 
     func testManifestRejectsWrongABIAndShaderIdentity() throws {
@@ -36,7 +38,7 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
             var manifest = original
             manifest[key] = value
             try write(manifest, to: fixture.manifestURL)
-            XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryURL(
+            XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
                 libraryURL: fixture.libraryURL,
                 manifestURL: fixture.manifestURL,
                 expectedLibrarySHA256: digest(fixture.library)
@@ -46,7 +48,7 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         var manifest = original
         manifest["requiredFunctions"] = ["vertex": ["unexpected"], "fragment": []]
         try write(manifest, to: fixture.manifestURL)
-        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryURL(
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
             libraryURL: fixture.libraryURL,
             manifestURL: fixture.manifestURL,
             expectedLibrarySHA256: digest(fixture.library)
@@ -67,44 +69,81 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         rewritten["librarySHA256"] = digest(changedLibrary)
         try write(rewritten, to: fixture.manifestURL)
 
-        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryURL(
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
             libraryURL: fixture.libraryURL,
             manifestURL: fixture.manifestURL,
             expectedLibrarySHA256: expectedDigest
         ))
     }
 
-    func testSelectorUsesVerifiedBundleFirstAndSourceFallbackAfterFailure() throws {
-        var attempts: [String] = []
-        let selected = try SceneSnapshotShaderLibraryLoader.selectLibrary(
-            bundled: {
-                attempts.append("bundle")
-                return "bundled library"
-            },
-            source: {
-                attempts.append("source")
-                return "source library"
-            }
+    func testOwnedReaderAcceptsRegularBytesAndRejectsOverflow() throws {
+        let fixture = try makeArtifactFixture()
+        let ownedBytes = try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+            fixture.libraryURL,
+            maximumBytes: fixture.library.count,
+            missingReason: .libraryMissing
         )
-        XCTAssertEqual(selected, "bundled library")
-        XCTAssertEqual(attempts, ["bundle"])
+        XCTAssertEqual(ownedBytes, fixture.library)
 
-        attempts.removeAll()
-        let fallback: String = try SceneSnapshotShaderLibraryLoader.selectLibrary(
-            bundled: {
-                attempts.append("bundle")
-                throw SceneSnapshotShaderLibraryError.invalidArtifact
-            },
-            source: {
-                attempts.append("source")
-                return "source library"
-            }
-        )
-        XCTAssertEqual(fallback, "source library")
-        XCTAssertEqual(attempts, ["bundle", "source"])
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+            fixture.libraryURL,
+            maximumBytes: fixture.library.count - 1,
+            missingReason: .libraryMissing
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .invalidArtifact)
+        }
     }
 
-    func testInvalidBundledArtifactFallsBackToCurrentShaderSource() throws {
+    func testOwnedReaderRejectsDirectoriesAndSymbolicLinks() throws {
+        let fixture = try makeArtifactFixture()
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+            fixture.directory,
+            maximumBytes: 4096,
+            missingReason: .libraryMissing
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .invalidArtifact)
+        }
+
+        let symbolicLink = fixture.directory.appendingPathComponent("linked.metallib")
+        try FileManager.default.createSymbolicLink(at: symbolicLink, withDestinationURL: fixture.libraryURL)
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.readOwnedRegularFile(
+            symbolicLink,
+            maximumBytes: 4096,
+            missingReason: .libraryMissing
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .invalidArtifact)
+        }
+    }
+
+    func testMissingArtifactReportsSafeFallbackReasons() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for shader-library fallback validation.")
+        }
+        let sourceURL = SceneSnapshotShaderLibraryLoader.sourceURL()
+        let fixture = try makeArtifactFixture()
+
+        let missingLibrary = try SceneSnapshotShaderLibraryLoader.load(
+            device: device,
+            libraryURL: nil,
+            manifestURL: fixture.manifestURL,
+            sourceURL: sourceURL,
+            mode: .bundledWithSourceFallback
+        )
+        XCTAssertEqual(missingLibrary.selection, .sourceFallback(.libraryMissing))
+        assertSnapshotFunctions(in: missingLibrary.library)
+
+        let missingManifest = try SceneSnapshotShaderLibraryLoader.load(
+            device: device,
+            libraryURL: fixture.libraryURL,
+            manifestURL: nil,
+            sourceURL: sourceURL,
+            mode: .bundledWithSourceFallback
+        )
+        XCTAssertEqual(missingManifest.selection, .sourceFallback(.manifestMissing))
+        assertSnapshotFunctions(in: missingManifest.library)
+    }
+
+    func testIncompatibleArtifactReportsFallbackClassification() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for shader-library fallback validation.")
         }
@@ -114,52 +153,57 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         manifest["shaderABI"] = SceneSnapshotShaderLibraryLoader.shaderABI - 1
         try write(manifest, to: fixture.manifestURL)
 
-        let library = try SceneSnapshotShaderLibraryLoader.load(
+        let result = try SceneSnapshotShaderLibraryLoader.load(
             device: device,
             libraryURL: fixture.libraryURL,
             manifestURL: fixture.manifestURL,
             sourceURL: SceneSnapshotShaderLibraryLoader.sourceURL(),
             mode: .bundledWithSourceFallback
         )
-        assertSnapshotFunctions(in: library)
+        XCTAssertEqual(result.selection, .sourceFallback(.incompatibleArtifact))
+        assertSnapshotFunctions(in: result.library)
+    }
+
+    func testDigestMismatchReportsFallbackClassification() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for shader-library fallback validation.")
+        }
+        let fixture = try makeArtifactFixture()
+        let result = try SceneSnapshotShaderLibraryLoader.load(
+            device: device,
+            libraryURL: fixture.libraryURL,
+            manifestURL: fixture.manifestURL,
+            sourceURL: SceneSnapshotShaderLibraryLoader.sourceURL(),
+            mode: .bundledWithSourceFallback
+        )
+        XCTAssertEqual(result.selection, .sourceFallback(.digestMismatch))
+        assertSnapshotFunctions(in: result.library)
     }
 
     func testSourceModeKeepsCurrentLibrarySelectionDefault() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("No Metal device is available for shader-library fallback validation.")
+            throw XCTSkip("No Metal device is available for shader-library selection validation.")
         }
-        let library = try SceneSnapshotShaderLibraryLoader.load(
+        let result = try SceneSnapshotShaderLibraryLoader.load(
             device: device,
             libraryURL: nil,
             manifestURL: nil,
             sourceURL: SceneSnapshotShaderLibraryLoader.sourceURL()
         )
-        assertSnapshotFunctions(in: library)
-    }
-
-    func testMissingArtifactUsesExplicitSourceFallbackMode() throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            throw XCTSkip("No Metal device is available for shader-library fallback validation.")
-        }
-        let library = try SceneSnapshotShaderLibraryLoader.load(
-            device: device,
-            libraryURL: nil,
-            manifestURL: nil,
-            sourceURL: SceneSnapshotShaderLibraryLoader.sourceURL(),
-            mode: .bundledWithSourceFallback
-        )
-        assertSnapshotFunctions(in: library)
+        XCTAssertEqual(result.selection, .source)
+        assertSnapshotFunctions(in: result.library)
     }
 
     func testBundleResourceLookupRunsInStagedMode() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for shader-library bundle validation.")
         }
-        let library = try SceneSnapshotShaderLibraryLoader.load(
+        let result = try SceneSnapshotShaderLibraryLoader.load(
             device: device,
             mode: .bundledWithSourceFallback
         )
-        assertSnapshotFunctions(in: library)
+        XCTAssertEqual(result.selection, .sourceFallback(.libraryMissing))
+        assertSnapshotFunctions(in: result.library)
     }
 
     private func assertSnapshotFunctions(in library: any MTLLibrary, file: StaticString = #filePath,

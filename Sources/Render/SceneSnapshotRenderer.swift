@@ -32,6 +32,8 @@ public final class SceneSnapshotRenderer {
     public let device: any MTLDevice
     public let queue: any MTLCommandQueue
     public let colorPixelFormat: MTLPixelFormat
+    /// The selected shader-library path, or nil when the renderer has no meshes.
+    public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
     /// Planned vertex, index, texture-mip and three-frame transform bytes.
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
@@ -154,9 +156,14 @@ public final class SceneSnapshotRenderer {
         let library: (any MTLLibrary)?
         if meshInputs.isEmpty {
             library = nil
+            shaderLibrarySelection = nil
         } else {
             do {
-                library = try SceneSnapshotShaderLibraryLoader.load(device: device, mode: shaderLibraryMode)
+                let loadedLibrary = try SceneSnapshotShaderLibraryLoader.load(
+                    device: device, mode: shaderLibraryMode
+                )
+                library = loadedLibrary.library
+                shaderLibrarySelection = loadedLibrary.selection
             } catch {
                 throw SceneSnapshotRendererError.resourceAllocation
             }
