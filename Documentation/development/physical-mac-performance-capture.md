@@ -13,6 +13,8 @@ The two profiles remain separate:
 | `m1_max_32gb` | 60 FPS | 3840×2160 | Native 3840×2160 internal pixels |
 | `base_m1_8gb` | 30 FPS | 3840×2160 | Reconstructed from a smaller, recorded internal size |
 
+These are schema-v1 admissibility rules, not the full project target. The planned M1 Max reference allows qualified reconstruction at 4K output and 60 distinct freshly rendered frames presented per second, with native 4K as a separate control. The planned 8 GiB game-process footprint profile on that 32 GB Mac is separate from physical base-M1 8 GB qualification. Do not label adaptive or constrained captures as native v1 evidence; version and verify the producer and evaluator before accepting them.
+
 Each host report must show the expected M1 GPU and unified memory, a display mode at least 3840×2160, and an active refresh rate that supports the target. `NativeHardwareReport` also records the display's advertised maximum separately from the active mode refresh.
 
 ## Bundle files
