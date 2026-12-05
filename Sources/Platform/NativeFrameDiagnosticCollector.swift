@@ -1,5 +1,86 @@
 import Foundation
 import Darwin
+import Dispatch
+
+/// Closes event admission before finalization and waits off the render path for admitted calls
+/// to finish their loss accounting. Calls after the cutoff are counted separately.
+final class NativeFrameDiagnosticAdmissionGate: @unchecked Sendable {
+    struct LossSnapshot: Equatable, Sendable {
+        let events: UInt64
+        let submissions: UInt64
+    }
+
+    private static let closedBit = Int64.min
+    private static let activeMask = Int64.max
+
+    private var state: Int64 = 0
+    private var droppedEventCount: Int64 = 0
+    private var droppedSubmissionCount: Int64 = 0
+    private var postCutoffRejectionCount: Int64 = 0
+    private let drained = DispatchSemaphore(value: 0)
+
+    /// Nonblocking. A successful entry must be paired with exactly one `leave()`.
+    func enter() -> Bool {
+        while true {
+            let current = OSAtomicAdd64Barrier(0, &state)
+            guard current & Self.closedBit == 0 else {
+                OSAtomicIncrement64Barrier(&postCutoffRejectionCount)
+                return false
+            }
+            let next = current &+ 1
+            if OSAtomicCompareAndSwap64Barrier(current, next, &state) {
+                return true
+            }
+        }
+    }
+
+    /// Must be called by an admitted record call before it leaves.
+    func noteDrop(submission: Bool) {
+        OSAtomicIncrement64Barrier(&droppedEventCount)
+        if submission {
+            OSAtomicIncrement64Barrier(&droppedSubmissionCount)
+        }
+    }
+
+    /// Releases one successful `enter()`. Signaling never waits for finalization.
+    func leave() {
+        let current = OSAtomicDecrement64Barrier(&state)
+        if current & Self.closedBit != 0 && current & Self.activeMask == 0 {
+            drained.signal()
+        }
+    }
+
+    /// Returns false when another caller already began finalization.
+    func closeAdmissions() -> Bool {
+        while true {
+            let current = OSAtomicAdd64Barrier(0, &state)
+            guard current & Self.closedBit == 0 else { return false }
+            if OSAtomicCompareAndSwap64Barrier(current, current | Self.closedBit, &state) {
+                return true
+            }
+        }
+    }
+
+    /// Called only off the render path after `closeAdmissions()` succeeds.
+    func waitForDrainAndSnapshot(onActiveCallObserved: (() -> Void)? = nil) -> LossSnapshot {
+        let current = OSAtomicAdd64Barrier(0, &state)
+        precondition(current & Self.closedBit != 0)
+        if current & Self.activeMask != 0 {
+            onActiveCallObserved?()
+            drained.wait()
+        }
+        let drainedState = OSAtomicAdd64Barrier(0, &state)
+        precondition(drainedState & Self.activeMask == 0)
+        return LossSnapshot(
+            events: UInt64(max(0, OSAtomicAdd64Barrier(0, &droppedEventCount))),
+            submissions: UInt64(max(0, OSAtomicAdd64Barrier(0, &droppedSubmissionCount)))
+        )
+    }
+
+    var postCutoffRejections: UInt64 {
+        UInt64(max(0, OSAtomicAdd64Barrier(0, &postCutoffRejectionCount)))
+    }
+}
 
 /// Opt-in, bounded collector for route-owned native frame observations.
 ///
@@ -153,10 +234,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     private let metadata: Metadata
     private let limits: Limits
     private let captureID = UUID()
+    private let admissionGate = NativeFrameDiagnosticAdmissionGate()
     private let lock = NSLock()
-    // Use Darwin atomics to keep the drop counters lock-free at the macOS 14 deployment target.
-    private var droppedEventCount: Int64 = 0
-    private var droppedSubmissionCount: Int64 = 0
     private var invalidTimestampCount: Int64 = 0
     private var invalidPairCount: Int64 = 0
     private var frames: [FrameRecord] = []
@@ -164,6 +243,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     private var callbacks: [CallbackRecord] = []
     private var segmentBreakCount: UInt64 = 0
     private var isFinalized = false
+
+    /// Record calls rejected after finalization admission closed. These are separate from the
+    /// frozen loss counts in `Report`, which include only calls admitted before the cutoff.
+    var postCutoffRejections: UInt64 { admissionGate.postCutoffRejections }
 
     init(metadata: Metadata, limits: Limits = Limits()) throws {
         guard (1...Self.maximumPresentationRequests).contains(limits.maximumRequests),
@@ -192,6 +275,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                            outputWidth: Int?, outputHeight: Int?,
                            drawableWidth: Int, drawableHeight: Int,
                            internalPixelSHA256: String?, outputPixelSHA256: String?) -> RenderReceipt? {
+        guard admissionGate.enter() else { return nil }
+        defer { admissionGate.leave() }
         guard lock.try() else {
             noteDrop(submission: true)
             return nil
@@ -239,6 +324,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// timing is left absent; this collector never substitutes CPU time or completion time.
     @discardableResult
     func recordGPUCompletion(for frame: FrameIdentity, startSeconds: Double, endSeconds: Double) -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
         guard lock.try() else {
             noteDrop()
             return false
@@ -274,6 +361,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// Repeats receive their own token and do not add a rendered-frame row.
     func recordRepeat(of frame: FrameIdentity, elapsedSeconds: Double,
                       drawableWidth: Int, drawableHeight: Int) -> PresentationToken? {
+        guard admissionGate.enter() else { return nil }
+        defer { admissionGate.leave() }
         guard lock.try() else {
             noteDrop(submission: true)
             return nil
@@ -313,6 +402,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// must already be expressed in host-monotonic seconds from route start.
     @discardableResult
     func recordPresented(_ token: PresentationToken, at presentedAtSeconds: Double) -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
         guard lock.try() else {
             noteDrop()
             return false
@@ -347,6 +438,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// as incomplete rather than bridging elapsed-time gaps.
     @discardableResult
     func recordSegmentBreak() -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
         guard lock.try() else {
             noteDrop()
             return false
@@ -367,6 +460,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// Freezes the records and serializes their v1 event stream off the render path. Stop event
     /// producers before finalizing. A second call returns nil; later record calls are rejected.
     func finish() -> Report? {
+        guard admissionGate.closeAdmissions() else { return nil }
+        let lossSnapshot = admissionGate.waitForDrainAndSnapshot()
         lock.lock()
         guard !isFinalized else {
             lock.unlock()
@@ -377,8 +472,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let repeats = self.repeats
         let callbacks = self.callbacks
         let segmentBreaks = segmentBreakCount
-        let dropped = UInt64(max(0, OSAtomicAdd64Barrier(0, &droppedEventCount)))
-        let droppedSubmissions = UInt64(max(0, OSAtomicAdd64Barrier(0, &droppedSubmissionCount)))
+        let dropped = lossSnapshot.events
+        let droppedSubmissions = lossSnapshot.submissions
         let invalidTimestamps = UInt64(max(0, OSAtomicAdd64Barrier(0, &invalidTimestampCount)))
         let invalidPairs = UInt64(max(0, OSAtomicAdd64Barrier(0, &invalidPairCount)))
         lock.unlock()
@@ -424,8 +519,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     }
 
     private func noteDrop(submission: Bool = false) {
-        OSAtomicIncrement64Barrier(&droppedEventCount)
-        if submission { OSAtomicIncrement64Barrier(&droppedSubmissionCount) }
+        admissionGate.noteDrop(submission: submission)
     }
 
     private static func valid(_ metadata: Metadata) -> Bool {

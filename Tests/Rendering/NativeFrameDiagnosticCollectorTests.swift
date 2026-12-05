@@ -1,4 +1,5 @@
 @testable import AegisPlatform
+import Dispatch
 import Foundation
 import XCTest
 
@@ -179,6 +180,85 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertFalse(report.frameWindowCovered)
         XCTAssertFalse(report.presentationWindowCovered)
         XCTAssertNotNil(report.ledgerJSONL)
+        XCTAssertNil(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 1280, internalHeight: 720, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertEqual(collector.postCutoffRejections, 1)
+        XCTAssertEqual(report.droppedEvents, 0, "Post-cutoff calls do not alter the frozen report")
+    }
+
+    func testFinalizationWaitsForAdmittedLossAccountingAndSeparatesPostCutoffCalls() throws {
+        let gate = NativeFrameDiagnosticAdmissionGate()
+        XCTAssertTrue(gate.enter())
+        XCTAssertTrue(gate.closeAdmissions())
+        XCTAssertFalse(gate.enter())
+        XCTAssertEqual(gate.postCutoffRejections, 1)
+
+        let activeCallObserved = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let snapshot = LossSnapshotBox()
+        DispatchQueue.global().async {
+            snapshot.store(gate.waitForDrainAndSnapshot(onActiveCallObserved: { activeCallObserved.signal() }))
+            completed.signal()
+        }
+
+        XCTAssertEqual(activeCallObserved.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(completed.wait(timeout: .now() + 0.05), .timedOut,
+                       "Finalization waits for already-admitted calls")
+        // This represents a failed try-lock call that had entered before the cutoff and is
+        // still recording its paired loss counters.
+        gate.noteDrop(submission: true)
+        gate.leave()
+
+        XCTAssertEqual(completed.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(snapshot.value, .init(events: 1, submissions: 1))
+        XCTAssertEqual(gate.postCutoffRejections, 1)
+    }
+
+    func testDrainSignalSurvivesCallLeavingBeforeFinalizerWaits() throws {
+        let gate = NativeFrameDiagnosticAdmissionGate()
+        XCTAssertTrue(gate.enter())
+        XCTAssertTrue(gate.closeAdmissions())
+
+        let observedActiveCall = DispatchSemaphore(value: 0)
+        let allowWait = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let snapshot = LossSnapshotBox()
+        DispatchQueue.global().async {
+            snapshot.store(gate.waitForDrainAndSnapshot(onActiveCallObserved: {
+                observedActiveCall.signal()
+                allowWait.wait()
+            }))
+            completed.signal()
+        }
+
+        XCTAssertEqual(observedActiveCall.wait(timeout: .now() + 1), .success)
+        gate.noteDrop(submission: true)
+        gate.leave() // Signal arrives before the finalizer enters drained.wait().
+        allowWait.signal()
+
+        XCTAssertEqual(completed.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(snapshot.value, .init(events: 1, submissions: 1))
+    }
+
+    private final class LossSnapshotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: NativeFrameDiagnosticAdmissionGate.LossSnapshot?
+
+        var value: NativeFrameDiagnosticAdmissionGate.LossSnapshot? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func store(_ snapshot: NativeFrameDiagnosticAdmissionGate.LossSnapshot) {
+            lock.lock()
+            stored = snapshot
+            lock.unlock()
+        }
     }
 
     private func metadata() -> NativeFrameDiagnosticCollector.Metadata {

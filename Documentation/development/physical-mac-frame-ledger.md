@@ -88,13 +88,16 @@ The collector keeps CPU, GPU, route-elapsed, and presentation clocks separate.
 
 Record methods use a try-lock, keep at most 50,000 presentation requests and
 callbacks, and do no serialization or file I/O. The serialized stream is capped
-at the ledger's 64 MiB input limit. Callers stop event production and invoke
-`finish()` off the render path; it returns the v1 JSONL stream plus finalization
-and loss counts. Since the v1 ledger has no generic dropped-event
-field, the adapter sets its `excludedSubmissions` completeness marker when any
-collector event is lost, while the returned report retains the exact drop
-count. Missing GPU data, callbacks, or pixel digests remain missing and make
-the collector report incomplete.
+at the ledger's 64 MiB input limit. `finish()` closes event admission, waits off
+the render path for calls already admitted to complete their accounting, then
+freezes the report and serializes the v1 JSONL. Record calls never wait for this
+finalization or for file I/O. Later calls are rejected and counted separately
+as `postCutoffRejections`; they cannot change the frozen report. Since the v1
+ledger has no generic dropped-event field, the adapter sets its
+`excludedSubmissions` completeness marker when any admitted event is lost,
+while the returned report retains the exact loss counts. Missing GPU data,
+callbacks, or pixel digests remain missing and make the collector report
+incomplete.
 
 The collector and event sidecar retain `evidenceScope`, but structural
 completeness is not proof of physical provenance or a performance pass. The
