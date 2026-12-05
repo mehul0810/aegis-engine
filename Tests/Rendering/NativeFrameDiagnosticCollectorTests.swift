@@ -1,0 +1,338 @@
+@testable import AegisPlatform
+import Dispatch
+import Foundation
+import XCTest
+
+final class NativeFrameDiagnosticCollectorTests: XCTestCase {
+    func testFreshFramesRepeatAndDisorderedActualCallbacksReachLedgerCLI() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let first = try XCTUnwrap(render(collector, routeFrameID: 1, elapsed: 60.0,
+                                        cpuStart: 100.0, gpuStart: 20.0))
+        let second = try XCTUnwrap(render(collector, routeFrameID: 2, elapsed: 150.0,
+                                         cpuStart: 200.0, gpuStart: 300.0))
+        let third = try XCTUnwrap(render(collector, routeFrameID: 3, elapsed: 239.8,
+                                        cpuStart: 400.0, gpuStart: 500.0))
+        let repeated = try XCTUnwrap(collector.recordRepeat(of: third.frame, elapsedSeconds: 239.9,
+                                                            drawableWidth: 1920, drawableHeight: 1080))
+
+        XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(third.presentationToken, at: 239.95))
+        XCTAssertTrue(collector.recordPresented(second.presentationToken, at: 150.05))
+        XCTAssertTrue(collector.recordPresented(repeated, at: 239.97))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertTrue(report.finalized)
+        XCTAssertTrue(report.captureEvidenceComplete)
+        XCTAssertEqual(report.acceptedSubmissions, 4)
+        XCTAssertEqual(report.renderedFrames, 3)
+        XCTAssertEqual(report.presentationRequests, 4)
+        XCTAssertEqual(report.callbacksReceived, 4)
+        XCTAssertEqual(report.droppedEvents, 0)
+        XCTAssertEqual(report.missingGPUCompletions, 0)
+        XCTAssertEqual(report.missingPixelDigests, 0)
+
+        let events = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        let header = try XCTUnwrap(events.first)
+        XCTAssertEqual(header["evidenceScope"] as? String, "synthetic")
+        XCTAssertEqual(header["hostProfile"] as? String, "synthetic")
+        XCTAssertEqual(header["routeSha256"] as? String, String(repeating: "d", count: 64))
+        XCTAssertEqual(header["workloadSha256"] as? String, String(repeating: "e", count: 64))
+        XCTAssertEqual((header["source"] as? [String: Any])?["buildId"] as? String,
+                       "synthetic-native-collector-v1")
+        XCTAssertEqual(events.compactMap { $0["type"] as? String },
+                       ["render", "render", "render", "repeat", "presented", "presented",
+                        "presented", "presented", "summary"])
+        let renders = events.filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(renders.compactMap { $0["frameId"] as? Int }, [1, 2, 3])
+        XCTAssertEqual(renders[0]["cpuStartSeconds"] as? Double, 100.0)
+        XCTAssertEqual(renders[0]["gpuStartSeconds"] as? Double, 20.0)
+        let repeatEvent = try XCTUnwrap(events.first { $0["type"] as? String == "repeat" })
+        XCTAssertEqual(repeatEvent["frameId"] as? Int, 3)
+        XCTAssertEqual(repeatEvent["routeFrameId"] as? String, "route-3")
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
+        XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+        XCTAssertEqual(produced.evidence["hostProfile"] as? String, "synthetic")
+        XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
+        let counts = try XCTUnwrap(produced.evidence["counts"] as? [String: Any])
+        XCTAssertEqual(counts["callbackReceiptOrderDisorderCount"] as? Int, 1)
+        XCTAssertEqual(counts["repeatedFramePresentations"] as? Int, 1)
+        XCTAssertEqual(counts["renderedFrames"] as? Int, 3)
+        XCTAssertEqual(counts["presentationRequests"] as? Int, 4)
+    }
+
+    func testMissingGPUAndPresentationStayMissingInTheLedger() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let missing = try XCTUnwrap(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 1280, internalHeight: 720, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertEqual(missing.presentationToken.value, 1)
+        let complete = try XCTUnwrap(render(collector, routeFrameID: 2, elapsed: 239.8,
+                                           cpuStart: 400.0, gpuStart: 500.0))
+        XCTAssertTrue(collector.recordPresented(complete.presentationToken, at: 239.95))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 1)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        let renderEvent = try XCTUnwrap(jsonLines(XCTUnwrap(report.ledgerJSONL))
+            .first { $0["type"] as? String == "render" })
+        XCTAssertTrue(renderEvent["gpuStartSeconds"] is NSNull)
+        XCTAssertTrue(renderEvent["gpuEndSeconds"] is NSNull)
+        XCTAssertEqual(renderEvent["presentationToken"] as? String, "present-1")
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        let codes = Set(diagnostics.compactMap { $0["code"] as? String })
+        XCTAssertTrue(codes.contains("gpu_timing_missing"))
+        XCTAssertTrue(codes.contains("missing_callbacks"))
+        XCTAssertFalse(produced.evidence["captureEvidenceComplete"] as? Bool ?? true)
+    }
+
+    func testZeroGPUStartTimestampIsRejectedAndRemainsMissing() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let receipt = try XCTUnwrap(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 1280, internalHeight: 720, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+
+        XCTAssertFalse(collector.recordGPUCompletion(for: receipt.frame, startSeconds: 0, endSeconds: 0.003))
+        XCTAssertTrue(collector.recordPresented(receipt.presentationToken, at: 60.05))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 1)
+        XCTAssertEqual(report.invalidPairs, 1)
+        XCTAssertEqual(report.droppedEvents, 1)
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        let codes = Set(diagnostics.compactMap { $0["code"] as? String })
+        XCTAssertTrue(codes.contains("gpu_timing_missing"))
+        XCTAssertTrue(codes.contains("terminal_summary_invalidpairs_nonzero"))
+    }
+
+    func testDuplicateCallbackDoesNotBecomeARepeatPresentationRequest() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let first = try XCTUnwrap(render(collector, routeFrameID: 1, elapsed: 60.0,
+                                        cpuStart: 100.0, gpuStart: 20.0))
+        let last = try XCTUnwrap(render(collector, routeFrameID: 2, elapsed: 239.8,
+                                       cpuStart: 400.0, gpuStart: 500.0))
+        XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(last.presentationToken, at: 239.95))
+        XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.06))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.presentationRequests, 2)
+        XCTAssertEqual(report.callbacksReceived, 3)
+        XCTAssertEqual(report.missingPresentationCallbacks, 0)
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        XCTAssertTrue(diagnostics.contains { $0["code"] as? String == "duplicate_callbacks_for_presentation_token" })
+        XCTAssertEqual((produced.evidence["counts"] as? [String: Any])?["presentationRequests"] as? Int, 2)
+    }
+
+    func testCapacityOverflowIsReportedAndTheLedgerFailsClosed() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata(),
+                                                           limits: .init(maximumRequests: 2))
+        let first = try XCTUnwrap(render(collector, routeFrameID: 1, elapsed: 60.0,
+                                        cpuStart: 100.0, gpuStart: 20.0))
+        let second = try XCTUnwrap(render(collector, routeFrameID: 2, elapsed: 239.8,
+                                         cpuStart: 400.0, gpuStart: 500.0))
+        XCTAssertNil(render(collector, routeFrameID: 3, elapsed: 200.0,
+                           cpuStart: 300.0, gpuStart: 400.0))
+        XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(second.presentationToken, at: 239.95))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.droppedEvents, 1)
+        XCTAssertEqual(report.droppedSubmissions, 1)
+        XCTAssertNil(collector.finish(), "Finalization is one-shot")
+        let summary = try XCTUnwrap(jsonLines(XCTUnwrap(report.ledgerJSONL)).last)
+        XCTAssertEqual(summary["excludedSubmissions"] as? Int, 1)
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        XCTAssertTrue(diagnostics.contains { $0["code"] as? String == "terminal_summary_excludedsubmissions_nonzero" })
+    }
+
+    func testEmptyFinalizedCaptureCannotClaimCompleteEvidence() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let report = try XCTUnwrap(collector.finish())
+
+        XCTAssertTrue(report.finalized)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.acceptedSubmissions, 0)
+        XCTAssertEqual(report.renderedFrames, 0)
+        XCTAssertFalse(report.frameWindowCovered)
+        XCTAssertFalse(report.presentationWindowCovered)
+        XCTAssertNotNil(report.ledgerJSONL)
+        XCTAssertNil(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 1280, internalHeight: 720, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertEqual(collector.postCutoffRejections, 1)
+        XCTAssertEqual(report.droppedEvents, 0, "Post-cutoff calls do not alter the frozen report")
+    }
+
+    func testFinalizationWaitsForAdmittedLossAccountingAndSeparatesPostCutoffCalls() throws {
+        let gate = NativeFrameDiagnosticAdmissionGate()
+        XCTAssertTrue(gate.enter())
+        XCTAssertTrue(gate.closeAdmissions())
+        XCTAssertFalse(gate.enter())
+        XCTAssertEqual(gate.postCutoffRejections, 1)
+
+        let activeCallObserved = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let snapshot = LossSnapshotBox()
+        DispatchQueue.global().async {
+            snapshot.store(gate.waitForDrainAndSnapshot(onActiveCallObserved: { activeCallObserved.signal() }))
+            completed.signal()
+        }
+
+        XCTAssertEqual(activeCallObserved.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(completed.wait(timeout: .now() + 0.05), .timedOut,
+                       "Finalization waits for already-admitted calls")
+        // This represents a failed try-lock call that had entered before the cutoff and is
+        // still recording its paired loss counters.
+        gate.noteDrop(submission: true)
+        gate.leave()
+
+        XCTAssertEqual(completed.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(snapshot.value, .init(events: 1, submissions: 1))
+        XCTAssertEqual(gate.postCutoffRejections, 1)
+    }
+
+    func testDrainSignalSurvivesCallLeavingBeforeFinalizerWaits() throws {
+        let gate = NativeFrameDiagnosticAdmissionGate()
+        XCTAssertTrue(gate.enter())
+        XCTAssertTrue(gate.closeAdmissions())
+
+        let observedActiveCall = DispatchSemaphore(value: 0)
+        let allowWait = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let snapshot = LossSnapshotBox()
+        DispatchQueue.global().async {
+            snapshot.store(gate.waitForDrainAndSnapshot(onActiveCallObserved: {
+                observedActiveCall.signal()
+                allowWait.wait()
+            }))
+            completed.signal()
+        }
+
+        XCTAssertEqual(observedActiveCall.wait(timeout: .now() + 1), .success)
+        gate.noteDrop(submission: true)
+        gate.leave() // Signal arrives before the finalizer enters drained.wait().
+        allowWait.signal()
+
+        XCTAssertEqual(completed.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(snapshot.value, .init(events: 1, submissions: 1))
+    }
+
+    private final class LossSnapshotBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: NativeFrameDiagnosticAdmissionGate.LossSnapshot?
+
+        var value: NativeFrameDiagnosticAdmissionGate.LossSnapshot? {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func store(_ snapshot: NativeFrameDiagnosticAdmissionGate.LossSnapshot) {
+            lock.lock()
+            stored = snapshot
+            lock.unlock()
+        }
+    }
+
+    private func metadata() -> NativeFrameDiagnosticCollector.Metadata {
+        .init(evidenceScope: .synthetic, hostProfile: .synthetic,
+              source: .init(commit: String(repeating: "a", count: 40),
+                            buildID: "synthetic-native-collector-v1",
+                            binarySHA256: String(repeating: "b", count: 64),
+                            toolchain: "synthetic-swift-toolchain"),
+              hardwareReportSHA256: String(repeating: "c", count: 64),
+              routeSHA256: String(repeating: "d", count: 64),
+              workloadSHA256: String(repeating: "e", count: 64),
+              target: .init(targetFPS: 30, outputMode: .reconstructed,
+                            internalWidth: 1280, internalHeight: 720,
+                            outputWidth: 1920, outputHeight: 1080))
+    }
+
+    private func render(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
+                        elapsed: Double, cpuStart: Double, gpuStart: Double)
+        -> NativeFrameDiagnosticCollector.RenderReceipt? {
+        guard let receipt = collector.recordFreshRender(
+            routeFrameID: routeFrameID, elapsedSeconds: elapsed,
+            cpuStartSeconds: cpuStart, cpuEndSeconds: cpuStart + 0.004,
+            internalWidth: 1280, internalHeight: 720,
+            outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)) else { return nil }
+        XCTAssertTrue(collector.recordGPUCompletion(for: receipt.frame,
+                                                     startSeconds: gpuStart, endSeconds: gpuStart + 0.003))
+        return receipt
+    }
+
+    private func jsonLines(_ data: Data) throws -> [[String: Any]] {
+        let text = try XCTUnwrap(String(data: data, encoding: .utf8))
+        return try text.split(separator: "\n").map { line in
+            let value = try JSONSerialization.jsonObject(with: Data(line.utf8))
+            return try XCTUnwrap(value as? [String: Any])
+        }
+    }
+
+    private struct LedgerProcessResult {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+        let evidence: [String: Any]
+    }
+
+    private func runLedger(_ report: NativeFrameDiagnosticCollector.Report) throws -> LedgerProcessResult {
+        let data = try XCTUnwrap(report.ledgerJSONL)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aegis-native-frame-collector-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let events = directory.appendingPathComponent("events.jsonl")
+        let output = directory.appendingPathComponent("ledger")
+        try data.write(to: events, options: .withoutOverwriting)
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let script = root.appendingPathComponent("Scripts/produce-physical-mac-frame-ledger.py")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", script.path, events.path, output.path]
+        let standardOutput = Pipe()
+        let standardError = Pipe()
+        process.standardOutput = standardOutput
+        process.standardError = standardError
+        try process.run()
+        process.waitUntilExit()
+        let stdout = String(decoding: standardOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stderr = String(decoding: standardError.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let evidenceData = try Data(contentsOf: output.appendingPathComponent("producer-evidence.json"))
+        let decoded = try JSONSerialization.jsonObject(with: evidenceData)
+        return LedgerProcessResult(exitCode: process.terminationStatus, stdout: stdout,
+                                   stderr: stderr, evidence: try XCTUnwrap(decoded as? [String: Any]))
+    }
+}
