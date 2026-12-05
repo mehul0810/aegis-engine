@@ -18,8 +18,8 @@ enum DeferredEntityMutationResult: Equatable, Sendable {
     case staleTarget
 }
 
-/// Single-owner, synchronous identity store for the Core prototype.
-/// Creation, validation, and destruction use constant work after initialization.
+/// Single-owner, synchronous identity and component store for the Core prototype.
+/// Creation and handle validation use constant work after initialization.
 final class EntityRegistry {
     static let maximumCapacity = 10_000
     static let maximumSupportedDeferredMutationCount = 10_000
@@ -27,6 +27,9 @@ final class EntityRegistry {
     private struct Slot {
         var generation: UInt64 = 1
         var isLive = true
+        var transform: SceneRenderPose?
+        var cellID: EntityCellID?
+        var activation: EntityActivation?
     }
 
     let capacity: Int
@@ -37,6 +40,7 @@ final class EntityRegistry {
     private var slots: [Slot] = []
     private var freeSlots: [Int] = []
     private var deferredDestructions: [EntityHandle] = []
+    private var slotsByCell: [EntityCellID: Set<Int>] = [:]
 
     init?(capacity: Int,
           maximumDeferredMutationCount: Int = EntityRegistry.maximumSupportedDeferredMutationCount) {
@@ -74,6 +78,12 @@ final class EntityRegistry {
     func destroy(_ entity: EntityHandle) -> Bool {
         guard contains(entity) else { return false }
         let index = entity.slot
+        if let cellID = slots[index].cellID {
+            remove(index, from: cellID)
+        }
+        slots[index].transform = nil
+        slots[index].cellID = nil
+        slots[index].activation = nil
         slots[index].isLive = false
         count -= 1
         // Retire an exhausted slot permanently so an old identity can never recur.
@@ -82,6 +92,80 @@ final class EntityRegistry {
             freeSlots.append(index)
         }
         return true
+    }
+
+    /// Stores a validated position, orientation, and scale for a live entity.
+    @discardableResult
+    func setTransform(_ transform: SceneRenderPose, for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        slots[entity.slot].transform = transform
+        return true
+    }
+
+    @discardableResult
+    func removeTransform(for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        slots[entity.slot].transform = nil
+        return true
+    }
+
+    /// Stores or replaces the game-selected cell membership for a live entity.
+    @discardableResult
+    func setCellMembership(_ cellID: EntityCellID, for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        let index = entity.slot
+        guard slots[index].cellID != cellID else { return true }
+        if let oldCell = slots[index].cellID {
+            remove(index, from: oldCell)
+        }
+        slots[index].cellID = cellID
+        insert(index, into: cellID)
+        return true
+    }
+
+    @discardableResult
+    func removeCellMembership(for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        let index = entity.slot
+        guard let cellID = slots[index].cellID else { return true }
+        remove(index, from: cellID)
+        slots[index].cellID = nil
+        return true
+    }
+
+    /// Sets an entity's active or dormant state.
+    @discardableResult
+    func setActivation(_ activation: EntityActivation, for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        slots[entity.slot].activation = activation
+        return true
+    }
+
+    @discardableResult
+    func removeActivation(for entity: EntityHandle) -> Bool {
+        guard contains(entity) else { return false }
+        slots[entity.slot].activation = nil
+        return true
+    }
+
+    /// Returns active entities with transforms in one cell, ordered by slot index.
+    /// Work scales with the cell's member count and sorts that bounded candidate set.
+    func activeEntities(in cellID: EntityCellID) -> EntityCellQueryResult {
+        guard let candidateSlots = slotsByCell[cellID] else {
+            return EntityCellQueryResult(candidatesExamined: 0, activeEntities: [])
+        }
+        var activeEntities: [EntityTransformSnapshot] = []
+        activeEntities.reserveCapacity(candidateSlots.count)
+        for index in candidateSlots.sorted() {
+            let slot = slots[index]
+            guard slot.isLive, slot.activation == .active, let transform = slot.transform else {
+                continue
+            }
+            activeEntities.append(EntityTransformSnapshot(entity: handle(at: index),
+                                                           transform: transform))
+        }
+        return EntityCellQueryResult(candidatesExamined: candidateSlots.count,
+                                     activeEntities: activeEntities)
     }
 
     /// Queues destruction for the next explicit drain, preserving insertion order.
@@ -129,5 +213,16 @@ final class EntityRegistry {
 
     private func handle(at index: Int) -> EntityHandle {
         EntityHandle(registryID: id, slot: index, generation: slots[index].generation)
+    }
+
+    private func insert(_ index: Int, into cellID: EntityCellID) {
+        slotsByCell[cellID, default: []].insert(index)
+    }
+
+    private func remove(_ index: Int, from cellID: EntityCellID) {
+        guard slotsByCell[cellID]?.remove(index) != nil else { return }
+        if slotsByCell[cellID]?.isEmpty == true {
+            slotsByCell.removeValue(forKey: cellID)
+        }
     }
 }
