@@ -150,6 +150,13 @@ the supplied host, route, or asset rights are genuine. Its default maximum is
 remains diagnostic until the offline producer and physical-bundle evaluator
 accept all required evidence.
 
+`finish()` closes admission and allows at most 250 ms for already-admitted
+record and handler-registration calls to leave. If it returns `timedOut`, it
+emits no report and keeps the session closed; call it again after those calls
+complete. The admission lock is not held while Metal handlers are installed or
+callbacks run. Asynchronous GPU or presentation outcomes that have not reached
+the collector when finalization succeeds remain missing.
+
 The native sample is not wired to construct this session or emit these events.
 No current public route provides the complete rights-cleared route/workload
 inputs, source/build identity, captured hardware report, paired internal and

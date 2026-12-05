@@ -311,7 +311,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05,
                                                              for: first.value.presentationToken), .recorded)
 
-        let report = try XCTUnwrap(session.finish())
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
         XCTAssertTrue(report.captureEvidenceComplete)
         let events = try jsonLines(XCTUnwrap(report.ledgerJSONL))
         let header = try XCTUnwrap(events.first)
@@ -342,7 +342,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             internalPixelSHA256: nil, outputPixelSHA256: nil)))
         XCTAssertTrue(session.recordSegmentBreak())
 
-        let report = try XCTUnwrap(session.finish())
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
         XCTAssertFalse(report.captureEvidenceComplete)
         XCTAssertEqual(report.missingGPUCompletions, 1)
         XCTAssertEqual(report.missingPixelDigests, 1)
@@ -394,7 +394,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                                                              install: installPresentation),
                        .rejected(.unacceptedReceipt))
 
-        let report = try XCTUnwrap(session.finish())
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
         XCTAssertEqual(session.registerFreshCallbacks(for: frame, installGPU: installGPU,
                                                       installPresentation: installPresentation),
                        .rejected(.finalized))
@@ -406,7 +406,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertFalse(report.captureEvidenceComplete)
     }
 
-    func testCaptureSessionFinalizationWaitsForAdmittedHandlerInstallation() throws {
+    func testCaptureSessionFinalizationTimesOutThenRetriesAfterHandlerInstallation() throws {
         let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(),
                                                               routeStartHostTime: 9_000.0,
                                                               maximumRequests: 2)
@@ -415,8 +415,6 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let installationEntered = DispatchSemaphore(value: 0)
         let allowInstallation = DispatchSemaphore(value: 0)
         let installationFinished = DispatchSemaphore(value: 0)
-        let finalizationFinished = DispatchSemaphore(value: 0)
-        let reportBox = CaptureSessionReportBox()
 
         DispatchQueue.global().async {
             let result = session.registerFreshCallbacks(for: frame, installGPU: {
@@ -428,20 +426,96 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         }
         XCTAssertEqual(installationEntered.wait(timeout: .now() + 1), .success)
 
-        DispatchQueue.global().async {
-            reportBox.store(session.finish())
-            finalizationFinished.signal()
-        }
-        XCTAssertEqual(finalizationFinished.wait(timeout: .now() + 0.05), .timedOut,
-                       "Finalization waits for admitted synchronous handler installation")
+        assertTimedOut(session.finish(by: .now()), activeRecords: 0, activeRegistrations: 1)
+        assertTimedOut(session.finish(by: .now()), activeRecords: 0, activeRegistrations: 1,
+                       "A timed-out close keeps ownership and can be retried")
+        XCTAssertNil(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 92, hostTime: 9_070.0, cpuStart: 9_070.001)),
+            "Timeout leaves admission closed")
         allowInstallation.signal()
 
         XCTAssertEqual(installationFinished.wait(timeout: .now() + 1), .success)
-        XCTAssertEqual(finalizationFinished.wait(timeout: .now() + 1), .success)
-        XCTAssertEqual(reportBox.value?.missingGPUCompletions, 1,
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertEqual(report.missingGPUCompletions, 1,
                        "Registration alone does not fabricate a GPU completion")
-        XCTAssertEqual(reportBox.value?.missingPresentationCallbacks, 1,
+        XCTAssertEqual(report.missingPresentationCallbacks, 1,
                        "Registration alone does not fabricate a presented callback")
+        guard case .alreadyFinalized = session.finish() else {
+            return XCTFail("A second successful finalization must be reported")
+        }
+    }
+
+    func testCallbackAdmissionTimeoutRetainsActiveRecordAndAllowsRetry() {
+        let admission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: 1)
+        XCTAssertTrue(admission.beginRecord())
+
+        XCTAssertEqual(admission.closeAndWait(until: .now()),
+                       .timedOut(activeRecords: 1, activeRegistrations: 0))
+        XCTAssertFalse(admission.beginRecord(), "Cutoff rejects new records while draining")
+
+        admission.finishRecord()
+        XCTAssertEqual(admission.closeAndWait(until: .now()), .ready)
+        XCTAssertEqual(admission.closeAndWait(until: .now()), .alreadyFinalizing)
+        admission.markFinalized()
+        XCTAssertEqual(admission.closeAndWait(until: .now()), .alreadyFinalized)
+    }
+
+    func testConcurrentCallbackAdmissionCloseClaimsFinalizationOnce() {
+        let admission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: 1)
+        XCTAssertTrue(admission.beginRecord())
+        let firstWaiting = DispatchSemaphore(value: 0)
+        let secondWaiting = DispatchSemaphore(value: 0)
+        let finished = DispatchGroup()
+        let results = CallbackAdmissionCloseResults()
+
+        finished.enter()
+        DispatchQueue.global().async {
+            results.append(admission.closeAndWait(until: .now() + .seconds(1), onWaiting: {
+                firstWaiting.signal()
+            }))
+            finished.leave()
+        }
+        finished.enter()
+        DispatchQueue.global().async {
+            results.append(admission.closeAndWait(until: .now() + .seconds(1), onWaiting: {
+                secondWaiting.signal()
+            }))
+            finished.leave()
+        }
+
+        XCTAssertEqual(firstWaiting.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(secondWaiting.wait(timeout: .now() + 1), .success)
+        admission.finishRecord()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+
+        let outcomes = results.values
+        XCTAssertEqual(outcomes.filter { $0 == .ready }.count, 1)
+        XCTAssertEqual(outcomes.filter { $0 == .alreadyFinalizing }.count, 1)
+        admission.markFinalized()
+        XCTAssertEqual(admission.closeAndWait(until: .now()), .alreadyFinalized)
+    }
+
+    func testReentrantFinishDuringHandlerInstallationTimesOutWithoutDeadlock() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(),
+                                                              routeStartHostTime: 10_000.0,
+                                                              maximumRequests: 2)
+        let frame = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 101, hostTime: 10_060.0, cpuStart: 10_060.001)))
+        var reentrantResult: NativeFrameDiagnosticCaptureSession.FinalizationResult?
+
+        XCTAssertEqual(session.registerFreshCallbacks(for: frame, installGPU: {
+            reentrantResult = session.finish(by: .now())
+            XCTAssertNil(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 102, hostTime: 10_070.0, cpuStart: 10_070.001)))
+        }, installPresentation: {}), .registered)
+        guard case .some(.timedOut(activeRecords: 0, activeRegistrations: 1)) = reentrantResult else {
+            return XCTFail("Reentrant finalization must report the outstanding registration")
+        }
+
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 1)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
     }
 
     private func renderWithoutGPU(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
@@ -500,21 +574,42 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         }
     }
 
-    private final class CaptureSessionReportBox: @unchecked Sendable {
+    private final class CallbackAdmissionCloseResults: @unchecked Sendable {
         private let lock = NSLock()
-        private var stored: NativeFrameDiagnosticCaptureSession.Report?
+        private var stored: [NativeFrameDiagnosticCallbackAdmission.CloseResult] = []
 
-        var value: NativeFrameDiagnosticCaptureSession.Report? {
+        var values: [NativeFrameDiagnosticCallbackAdmission.CloseResult] {
             lock.lock()
             defer { lock.unlock() }
             return stored
         }
 
-        func store(_ report: NativeFrameDiagnosticCaptureSession.Report?) {
+        func append(_ result: NativeFrameDiagnosticCallbackAdmission.CloseResult) {
             lock.lock()
-            stored = report
+            stored.append(result)
             lock.unlock()
         }
+    }
+
+    private func finalizedReport(_ result: NativeFrameDiagnosticCaptureSession.FinalizationResult,
+                                 file: StaticString = #filePath, line: UInt = #line)
+        -> NativeFrameDiagnosticCaptureSession.Report? {
+        guard case .finalized(let report) = result else {
+            XCTFail("Expected finalized report, got \(result)", file: file, line: line)
+            return nil
+        }
+        return report
+    }
+
+    private func assertTimedOut(_ result: NativeFrameDiagnosticCaptureSession.FinalizationResult,
+                                activeRecords: Int, activeRegistrations: Int,
+                                _ message: String = "Expected bounded finalization timeout",
+                                file: StaticString = #filePath, line: UInt = #line) {
+        guard case .timedOut(let records, let registrations) = result else {
+            return XCTFail("\(message); got \(result)", file: file, line: line)
+        }
+        XCTAssertEqual(records, activeRecords, file: file, line: line)
+        XCTAssertEqual(registrations, activeRegistrations, file: file, line: line)
     }
 
     private func metadata() -> NativeFrameDiagnosticCollector.Metadata {

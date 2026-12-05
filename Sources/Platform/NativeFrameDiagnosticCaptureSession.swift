@@ -1,14 +1,24 @@
 import Foundation
+import Dispatch
 import Metal
 import QuartzCore
 
 /// Bounded admission for host callback registration. Records are added only after the collector
 /// accepts them, and finalization waits for synchronous handler installation to leave this gate.
-/// The condition is never held while Metal handlers are installed or while callbacks run.
-private final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
-    private let condition = NSCondition()
+/// Its lock is never held while Metal handlers are installed or while callbacks run.
+final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
+    enum CloseResult: Equatable {
+        case ready
+        case timedOut(activeRecords: Int, activeRegistrations: Int)
+        case alreadyFinalizing
+        case alreadyFinalized
+    }
+
+    private let lock = NSLock()
+    private let admittedCalls = DispatchGroup()
     private var closed = false
     private var finalizationClaimed = false
+    private var finalized = false
     private var activeRecords = 0
     private var activeRegistrations = 0
     private var postCutoffRejectionCount: UInt64 = 0
@@ -26,56 +36,61 @@ private final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable 
     }
 
     func beginRecord() -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else {
             notePostCutoffRejection()
             return false
         }
         activeRecords += 1
+        admittedCalls.enter()
         return true
     }
 
     func beginRepeatRecord(for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else {
             notePostCutoffRejection()
             return false
         }
         guard acceptedFrames[frame] != nil else { return false }
         activeRecords += 1
+        admittedCalls.enter()
         return true
     }
 
     func finishFreshRecord(_ receipt: NativeFrameDiagnosticCollector.RenderReceipt?) {
-        condition.lock()
+        lock.lock()
         if let receipt {
             acceptedFrames[receipt.frame] = receipt.presentationToken
             acceptedPresentations.insert(receipt.presentationToken)
         }
         finishRecordLocked()
-        condition.unlock()
+        admittedCalls.leave()
+        lock.unlock()
     }
 
     func finishRepeatRecord(_ token: NativeFrameDiagnosticCollector.PresentationToken?) {
-        condition.lock()
+        lock.lock()
         if let token { acceptedPresentations.insert(token) }
         finishRecordLocked()
-        condition.unlock()
+        admittedCalls.leave()
+        lock.unlock()
     }
 
     func finishRecord() {
-        condition.lock()
+        lock.lock()
         finishRecordLocked()
-        condition.unlock()
+        admittedCalls.leave()
+        lock.unlock()
     }
 
     func reserveFreshCallbacks(frame: NativeFrameDiagnosticCollector.FrameIdentity,
                                presentation: NativeFrameDiagnosticCollector.PresentationToken)
         -> NativeFrameDiagnosticCaptureSession.CallbackRegistrationResult {
-        condition.lock()
-        defer { condition.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else {
             notePostCutoffRejection()
             return .rejected(.finalized)
@@ -89,13 +104,14 @@ private final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable 
         registeredGPUFrames.insert(frame)
         registeredPresentations.insert(presentation)
         activeRegistrations += 1
+        admittedCalls.enter()
         return .registered
     }
 
     func reservePresentation(_ presentation: NativeFrameDiagnosticCollector.PresentationToken)
         -> NativeFrameDiagnosticCaptureSession.CallbackRegistrationResult {
-        condition.lock()
-        defer { condition.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         guard !closed else {
             notePostCutoffRejection()
             return .rejected(.finalized)
@@ -108,48 +124,76 @@ private final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable 
         }
         registeredPresentations.insert(presentation)
         activeRegistrations += 1
+        admittedCalls.enter()
         return .registered
     }
 
     func finishRegistration() {
-        condition.lock()
+        lock.lock()
         precondition(activeRegistrations > 0)
         activeRegistrations -= 1
-        if activeRegistrations == 0 && activeRecords == 0 { condition.broadcast() }
-        condition.unlock()
+        admittedCalls.leave()
+        lock.unlock()
     }
 
-    /// Called only away from the measured route path. Calls admitted before cutoff finish their
-    /// record or handler-registration handoff before the collector freezes its report.
-    func closeAndWaitForRecords() -> Bool {
-        condition.lock()
+    /// Closes admission even if the bounded drain times out. Existing operations remain owners
+    /// until they leave; a later call can claim finalization after they complete.
+    func closeAndWait(until deadline: DispatchTime,
+                      onWaiting: (() -> Void)? = nil) -> CloseResult {
+        lock.lock()
+        guard !finalized else {
+            lock.unlock()
+            return .alreadyFinalized
+        }
         guard !finalizationClaimed else {
-            condition.unlock()
-            return false
+            lock.unlock()
+            return .alreadyFinalizing
         }
         closed = true
-        while activeRecords > 0 || activeRegistrations > 0 {
-            condition.wait()
+        let hasAdmittedCalls = activeRecords > 0 || activeRegistrations > 0
+        lock.unlock()
+
+        if hasAdmittedCalls {
+            onWaiting?()
+            _ = admittedCalls.wait(timeout: deadline)
+        }
+
+        lock.lock()
+        guard !finalized else {
+            lock.unlock()
+            return .alreadyFinalized
         }
         guard !finalizationClaimed else {
-            condition.unlock()
-            return false
+            lock.unlock()
+            return .alreadyFinalizing
+        }
+        guard activeRecords == 0, activeRegistrations == 0 else {
+            let result = CloseResult.timedOut(activeRecords: activeRecords,
+                                              activeRegistrations: activeRegistrations)
+            lock.unlock()
+            return result
         }
         finalizationClaimed = true
-        condition.unlock()
-        return true
+        lock.unlock()
+        return .ready
+    }
+
+    func markFinalized() {
+        lock.lock()
+        precondition(finalizationClaimed)
+        finalized = true
+        lock.unlock()
     }
 
     var postCutoffRejections: UInt64 {
-        condition.lock()
-        defer { condition.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return postCutoffRejectionCount
     }
 
     private func finishRecordLocked() {
         precondition(activeRecords > 0)
         activeRecords -= 1
-        if activeRecords == 0 && activeRegistrations == 0 { condition.broadcast() }
     }
 
     private func notePostCutoffRejection() {
@@ -344,6 +388,13 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         case rejected(CallbackRegistrationRejection)
     }
 
+    public enum FinalizationResult: Sendable {
+        case finalized(Report)
+        case timedOut(activeRecords: Int, activeRegistrations: Int)
+        case alreadyFinalizing
+        case alreadyFinalized
+    }
+
     public enum InitializationError: Error, Equatable {
         case invalidRouteStartHostTime
         case invalidMetadataOrLimits
@@ -379,6 +430,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     }
 
     public static let maximumPresentationRequests = NativeFrameDiagnosticCollector.maximumPresentationRequests
+    public static let finalizationDrainLimitMilliseconds = 250
 
     private let collector: NativeFrameDiagnosticCollector
     private let callbackAdmission: NativeFrameDiagnosticCallbackAdmission
@@ -428,8 +480,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             drawableWidth: input.drawableSize.width, drawableHeight: input.drawableSize.height,
             internalPixelSHA256: input.internalPixelSHA256, outputPixelSHA256: input.outputPixelSHA256
         )
+        let receipt = value.map(RenderReceipt.init)
         callbackAdmission.finishFreshRecord(value)
-        return value.map(RenderReceipt.init)
+        return receipt
     }
 
     /// Records a display request that reuses a previously accepted rendered frame identity.
@@ -440,8 +493,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         let value = collector.recordRepeat(of: frame.value.frame, elapsedSeconds: elapsedSeconds,
                                            drawableWidth: drawableSize.width,
                                            drawableHeight: drawableSize.height)
+        let receipt = value.map(PresentationReceipt.init)
         callbackAdmission.finishRepeatRecord(value)
-        return value.map(PresentationReceipt.init)
+        return receipt
     }
 
     /// Registers GPU completion and actual drawable-presentation callbacks for one fresh frame.
@@ -508,11 +562,31 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         return collector.recordSegmentBreak()
     }
 
-    /// Stops admission and finalizes the event stream. Stop producing events and drain or
-    /// explicitly time out outstanding Metal callbacks before calling this method.
-    public func finish() -> Report? {
-        guard callbackAdmission.closeAndWaitForRecords() else { return nil }
-        return collector.finish().map(Report.init)
+    /// Closes admission and allows up to 250 milliseconds for already-admitted synchronous
+    /// record and callback-registration calls to leave. A timeout returns no report and keeps
+    /// admission closed; call again after those operations finish. Asynchronous Metal outcomes
+    /// not recorded before finalization remain missing evidence.
+    public func finish() -> FinalizationResult {
+        finish(by: .now() + .milliseconds(Self.finalizationDrainLimitMilliseconds))
+    }
+
+    /// Monotonic-deadline seam for deterministic closeout tests.
+    func finish(by deadline: DispatchTime) -> FinalizationResult {
+        switch callbackAdmission.closeAndWait(until: deadline) {
+        case .timedOut(let records, let registrations):
+            return .timedOut(activeRecords: records, activeRegistrations: registrations)
+        case .alreadyFinalizing:
+            return .alreadyFinalizing
+        case .alreadyFinalized:
+            return .alreadyFinalized
+        case .ready:
+            guard let report = collector.finish().map(Report.init) else {
+                callbackAdmission.markFinalized()
+                return .alreadyFinalized
+            }
+            callbackAdmission.markFinalized()
+            return .finalized(report)
+        }
     }
 
     private static func map(_ outcome: NativeFrameDiagnosticMetalBridge.GPUOutcome) -> GPUOutcome {
