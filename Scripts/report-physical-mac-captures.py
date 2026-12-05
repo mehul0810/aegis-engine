@@ -36,8 +36,25 @@ CSV_HEADERS = {
     "rendered-frames.csv": ["frame_id", "elapsed_seconds", "cpu_ms", "gpu_ms", "internal_width", "internal_height",
                             "output_width", "output_height", "internal_pixel_sha256", "output_pixel_sha256"],
     "presentations.csv": ["presentation_id", "frame_id", "presented_at_seconds"],
+    "route-frame-identities.csv": ["record_type", "record_id", "frame_id", "route_frame_id_sha256"],
     "offscreen.csv": ["sample_id", "elapsed_seconds", "cpu_ms", "gpu_ms"],
     "resource-samples.csv": ["sample_id", "elapsed_seconds", "process_bytes", "metal_bytes", "thermal_state"],
+}
+FRAME_LEDGER_CLOCK_DOMAINS = {
+    "routeElapsed": "host-monotonic-seconds-from-route-start",
+    "cpu": "host-monotonic-seconds-duration-source",
+    "gpu": "metal-command-buffer-gpu-seconds",
+    "presentation": "host-monotonic-seconds-from-route-start",
+}
+FRAME_LEDGER_EVIDENCE_KEYS = {
+    "schemaVersion", "inputSha256", "evidenceScope", "hostProfile", "source", "hardwareReportSha256",
+    "routeSha256", "workloadSha256", "protocol", "target", "clockDomains", "window", "counts",
+    "diagnostics", "captureEvidenceComplete", "performanceTargets", "outputSha256",
+}
+FRAME_LEDGER_COUNT_KEYS = {
+    "acceptedSubmissions", "excludedSubmissions", "invalidTimestamps", "invalidPairs", "segmentBreaks",
+    "offscreenSamples", "renderedFrames", "presentationRequests", "callbacksReceived", "callbacksJoined",
+    "callbacksMissing", "callbackReceiptOrderDisorderCount", "presentations", "repeatedFramePresentations",
 }
 PROFILES = {
     "m1_max_32gb": {"gpu_pattern": re.compile(r"\bM1 Max\b", re.I), "memory_gib": 32,
@@ -203,6 +220,29 @@ def _safe_file(root: Path, relative: Any, label: str, maximum_bytes: int) -> Pat
     return resolved
 
 
+def _safe_directory(root: Path, relative: Any, label: str) -> Path:
+    text = _required_string(relative, label, 256)
+    rel = PurePosixPath(text)
+    if rel.is_absolute() or any(part in {"", ".", ".."} for part in rel.parts):
+        raise BundleError(f"{label} must be a safe bundle-relative directory")
+    candidate = root.joinpath(*rel.parts)
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root.resolve(strict=True))
+    except FileNotFoundError as error:
+        raise MissingEvidenceError(f"{label} is missing") from error
+    except (OSError, ValueError) as error:
+        raise BundleError(f"{label} is missing or escapes the bundle") from error
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise BundleError(f"{label} must not use symlinks")
+    if not resolved.is_dir():
+        raise BundleError(f"{label} must refer to a directory")
+    return resolved
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -218,7 +258,7 @@ def _validate_sha(value: Any, label: str) -> str:
     return text
 
 
-def _read_csv(root: Path, name: str) -> list[dict[str, str]]:
+def _read_csv(root: Path, name: str, *, allow_empty: bool = False) -> list[dict[str, str]]:
     path = _safe_file(root, name, name, MAX_CSV_BYTES)
     try:
         with path.open("rb") as handle:
@@ -245,9 +285,19 @@ def _read_csv(root: Path, name: str) -> list[dict[str, str]]:
             rows.append(dict(zip(header, row)))
     except csv.Error as error:
         raise BundleError(f"{name} has malformed CSV: {error}") from error
-    if not rows:
+    if not rows and not allow_empty:
         raise MissingEvidenceError(f"{name} contains no samples")
     return rows
+
+
+def _read_ledger_offscreen_csv(run_root: Path, expected_count: int) -> list[dict[str, str]]:
+    """Read optional offscreen diagnostics while keeping their declared count strict."""
+    path = run_root / "offscreen.csv"
+    if not path.exists() and not path.is_symlink():
+        if expected_count == 0:
+            return []
+        raise MissingEvidenceError("offscreen.csv is missing")
+    return _read_csv(run_root, "offscreen.csv", allow_empty=expected_count == 0)
 
 
 def _csv_int(row: dict[str, str], name: str, label: str, minimum: int = 0) -> int:
@@ -270,6 +320,151 @@ def _csv_number(row: dict[str, str], name: str, label: str, minimum: float = 0.0
     if not math.isfinite(value) or value < minimum:
         raise BundleError(f"{label} must be a finite number >= {minimum}")
     return value
+
+
+def _read_frame_ledger(run_root: Path, relative: Any, manifest: dict[str, Any], capture: dict[str, Any],
+                       window: dict[str, Any], source: dict[str, Any], settings_sha: str,
+                       hardware_path: Path, route_sha: str) -> dict[str, Any]:
+    ledger_root = _safe_directory(run_root, relative, "frameLedgerPath")
+    evidence_path = _safe_file(ledger_root, "producer-evidence.json", "producer-evidence.json", MAX_JSON_BYTES)
+    evidence = _read_json(evidence_path)
+    _require_keys(evidence, FRAME_LEDGER_EVIDENCE_KEYS, "producer-evidence.json")
+    if type(evidence.get("schemaVersion")) is not int or evidence["schemaVersion"] != 1:
+        raise BundleError("producer-evidence.json schemaVersion must be 1")
+    _validate_sha(evidence.get("inputSha256"), "producer evidence.inputSha256")
+    scope = _required_string(evidence.get("evidenceScope"), "producer evidence.evidenceScope", 32)
+    if scope not in {"physical", "synthetic"}:
+        raise BundleError("producer evidence.evidenceScope must be physical or synthetic")
+    if (scope == "synthetic") != (manifest["hostProfile"] == "synthetic"):
+        raise BundleError("synthetic producer evidence cannot be bound to a physical host profile")
+    if evidence.get("hostProfile") != manifest["hostProfile"]:
+        raise BundleError("producer evidence.hostProfile does not match run.json")
+
+    evidence_source = _required_object(evidence.get("source"), "producer evidence.source")
+    _require_keys(evidence_source, {"commit", "buildId", "binarySha256", "toolchain"}, "producer evidence.source")
+    for key in ("commit", "buildId", "binarySha256", "toolchain"):
+        if evidence_source.get(key) != source[key]:
+            raise BundleError(f"producer evidence.source.{key} does not match run.json")
+    _validate_sha(evidence.get("hardwareReportSha256"), "producer evidence.hardwareReportSha256")
+    if evidence["hardwareReportSha256"] != _sha256(hardware_path):
+        raise BundleError("producer evidence.hardwareReportSha256 does not match hardware-report.json")
+    _validate_sha(evidence.get("routeSha256"), "producer evidence.routeSha256")
+    if evidence["routeSha256"] != route_sha:
+        raise BundleError("producer evidence.routeSha256 does not match run.json")
+    _validate_sha(evidence.get("workloadSha256"), "producer evidence.workloadSha256")
+    if evidence["workloadSha256"] != settings_sha:
+        raise BundleError("producer evidence.workloadSha256 does not match workload.settingsSha256")
+
+    protocol = _required_object(evidence.get("protocol"), "producer evidence.protocol")
+    _require_keys(protocol, {"warmupSeconds", "measuredSeconds"}, "producer evidence.protocol")
+    if protocol != {"warmupSeconds": WARMUP_SECONDS, "measuredSeconds": MEASURED_SECONDS}:
+        raise BundleError("producer evidence.protocol does not match the capture protocol")
+    target = _required_object(evidence.get("target"), "producer evidence.target")
+    _require_keys(target, {"targetFPS", "outputMode", "internalWidth", "internalHeight", "outputWidth", "outputHeight"},
+                  "producer evidence.target")
+    expected_target = {"targetFPS": capture["targetFPS"], "outputMode": capture["outputMode"],
+                       "internalWidth": capture["internalWidth"], "internalHeight": capture["internalHeight"],
+                       "outputWidth": capture["outputWidth"], "outputHeight": capture["outputHeight"]}
+    if target != expected_target:
+        raise BundleError("producer evidence.target does not match capture settings")
+    clocks = _required_object(evidence.get("clockDomains"), "producer evidence.clockDomains")
+    _require_keys(clocks, set(FRAME_LEDGER_CLOCK_DOMAINS), "producer evidence.clockDomains")
+    if clocks != FRAME_LEDGER_CLOCK_DOMAINS:
+        raise BundleError("producer evidence.clockDomains does not match the v1 ledger clock contract")
+    evidence_window = _required_object(evidence.get("window"), "producer evidence.window")
+    _require_keys(evidence_window, {"startSeconds", "endSeconds"}, "producer evidence.window")
+    if evidence_window != {"startSeconds": window["startSeconds"], "endSeconds": window["endSeconds"]}:
+        raise BundleError("producer evidence.window does not match captureWindow")
+
+    counts = _required_object(evidence.get("counts"), "producer evidence.counts")
+    _require_keys(counts, FRAME_LEDGER_COUNT_KEYS, "producer evidence.counts")
+    for key in FRAME_LEDGER_COUNT_KEYS:
+        _required_int(counts.get(key), f"producer evidence.counts.{key}")
+    if counts["acceptedSubmissions"] == 0 or counts["renderedFrames"] == 0:
+        raise MissingEvidenceError("producer evidence must contain measured submissions and rendered frames")
+    diagnostics = evidence.get("diagnostics")
+    if not isinstance(diagnostics, list):
+        raise BundleError("producer evidence.diagnostics must be an array")
+    for index, diagnostic_value in enumerate(diagnostics):
+        diagnostic = _required_object(diagnostic_value, f"producer evidence.diagnostics[{index}]")
+        _require_keys(diagnostic, {"code", "count"}, f"producer evidence.diagnostics[{index}]")
+        _required_string(diagnostic.get("code"), f"producer evidence.diagnostics[{index}].code", 128)
+        _required_int(diagnostic.get("count"), f"producer evidence.diagnostics[{index}].count", 1)
+    if evidence.get("captureEvidenceComplete") is not True or diagnostics:
+        raise MissingEvidenceError("producer frame-ledger evidence is incomplete")
+    if evidence.get("performanceTargets") != "unverified":
+        raise BundleError("producer evidence.performanceTargets must remain unverified")
+
+    output_hashes = _required_object(evidence.get("outputSha256"), "producer evidence.outputSha256")
+    _require_keys(output_hashes, {"renderedFrames", "presentations", "routeFrameIdentities"},
+                  "producer evidence.outputSha256")
+    output_files = {
+        "renderedFrames": "rendered-frames.csv",
+        "presentations": "presentations.csv",
+        "routeFrameIdentities": "route-frame-identities.csv",
+    }
+    for key, filename in output_files.items():
+        digest = _validate_sha(output_hashes.get(key), f"producer evidence.outputSha256.{key}")
+        path = _safe_file(ledger_root, filename, filename, MAX_CSV_BYTES)
+        if _sha256(path) != digest:
+            raise BundleError(f"producer evidence.outputSha256.{key} does not match {filename}")
+    return {"directory": ledger_root, "evidence": evidence, "evidenceSha256": _sha256(evidence_path)}
+
+
+def _validate_frame_ledger_rows(ledger: dict[str, Any], evidence_counts: dict[str, int],
+                                rendered: dict[int, dict[str, Any]], presented_rows: list[dict[str, str]],
+                                offscreen_count: int, repeated_frame_presentations: int) -> None:
+    counts = ledger["evidence"]["counts"]
+    expected = {
+        "acceptedSubmissions": evidence_counts["acceptedSubmissions"],
+        "excludedSubmissions": evidence_counts["excludedSubmissions"],
+        "invalidTimestamps": evidence_counts["invalidTimestamps"],
+        "invalidPairs": evidence_counts["invalidPairs"],
+        "segmentBreaks": evidence_counts["segmentBreaks"],
+        "offscreenSamples": offscreen_count,
+        "renderedFrames": len(rendered),
+        "callbacksReceived": evidence_counts["callbacksReceived"],
+        "callbacksMissing": evidence_counts["callbacksMissing"],
+        "presentations": len(presented_rows),
+        "repeatedFramePresentations": repeated_frame_presentations,
+    }
+    for key, value in expected.items():
+        if counts[key] != value:
+            raise BundleError(f"producer evidence.counts.{key} does not match capture evidence")
+    if (counts["presentationRequests"] != counts["acceptedSubmissions"]
+            or counts["callbacksJoined"] != len(presented_rows)
+            or counts["callbacksReceived"] != counts["callbacksJoined"]
+            or counts["callbacksMissing"] != 0
+            or any(counts[key] != 0 for key in ("excludedSubmissions", "invalidTimestamps", "invalidPairs", "segmentBreaks"))):
+        raise BundleError("producer evidence counts do not reconcile complete frame and presentation rows")
+
+    identity_rows = _read_csv(ledger["directory"], "route-frame-identities.csv")
+    if len(identity_rows) != len(rendered) + len(presented_rows):
+        raise BundleError("route-frame-identities.csv row count does not match the frame ledgers")
+    frame_digests: dict[int, str] = {}
+    ordered_frame_ids = sorted(rendered)
+    for index, frame_id in enumerate(ordered_frame_ids):
+        row = identity_rows[index]
+        if row["record_type"] != "render":
+            raise BundleError("route-frame-identities.csv render rows must precede presentation rows")
+        if (_csv_int(row, "record_id", "route identity render record_id", 1) != frame_id
+                or _csv_int(row, "frame_id", "route identity render frame_id", 1) != frame_id):
+            raise BundleError("route-frame-identities.csv render identity does not match rendered-frames.csv")
+        frame_digests[frame_id] = _validate_sha(row.get("route_frame_id_sha256"),
+                                                "route identity render route_frame_id_sha256")
+    for offset, presentation in enumerate(presented_rows, start=len(rendered)):
+        row = identity_rows[offset]
+        presentation_id = _csv_int(presentation, "presentation_id", "presentation_id", 1)
+        frame_id = _csv_int(presentation, "frame_id", "presented frame_id", 1)
+        if row["record_type"] != "presentation":
+            raise BundleError("route-frame-identities.csv must contain presentation identities after renders")
+        if (_csv_int(row, "record_id", "route identity presentation record_id", 1) != presentation_id
+                or _csv_int(row, "frame_id", "route identity presentation frame_id", 1) != frame_id):
+            raise BundleError("route-frame-identities.csv presentation identity does not match presentations.csv")
+        route_digest = _validate_sha(row.get("route_frame_id_sha256"),
+                                     "route identity presentation route_frame_id_sha256")
+        if route_digest != frame_digests.get(frame_id):
+            raise BundleError("route-frame-identities.csv presentation route identity does not match its rendered frame")
 
 
 def _rank(values: list[float], percentile: int) -> float:
@@ -441,9 +636,12 @@ def _validate_route(route: dict[str, Any], route_info: dict[str, Any], total_sec
 def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     manifest_path = _safe_file(run_root, "run.json", "run.json", MAX_JSON_BYTES)
     manifest = _read_json(manifest_path)
-    _require_keys(manifest, {"schemaVersion", "runId", "runIndex", "capturedAtUTC", "hostProfile", "machine",
-                             "capture", "captureWindow", "captureEvidence", "workload", "source", "route",
-                             "hardwareReportPath", "pixelEvidence"}, "run.json")
+    manifest_keys = {"schemaVersion", "runId", "runIndex", "capturedAtUTC", "hostProfile", "machine",
+                     "capture", "captureWindow", "captureEvidence", "workload", "source", "route",
+                     "hardwareReportPath", "pixelEvidence"}
+    if "frameLedgerPath" in manifest:
+        manifest_keys.add("frameLedgerPath")
+    _require_keys(manifest, manifest_keys, "run.json")
     if type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"] != SCHEMA_VERSION:
         raise BundleError("run.json schemaVersion must be 1")
     run_id = _required_string(manifest.get("runId"), "runId", 128)
@@ -609,7 +807,16 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     route = _read_json(route_path)
     route_id = _validate_route(route, route_meta, WARMUP_SECONDS + MEASURED_SECONDS)
 
-    rendered_rows = _read_csv(run_root, "rendered-frames.csv")
+    frame_ledger = None
+    frame_data_root = run_root
+    if "frameLedgerPath" in manifest:
+        frame_ledger = _read_frame_ledger(
+            run_root, manifest["frameLedgerPath"], manifest, capture, window,
+            {"commit": commit, "buildId": build_id, "binarySha256": binary_sha, "toolchain": toolchain},
+            settings_sha, hardware_path, route_sha)
+        frame_data_root = frame_ledger["directory"]
+
+    rendered_rows = _read_csv(frame_data_root, "rendered-frames.csv")
     rendered: dict[int, dict[str, Any]] = {}
     cpu_ms: list[float] = []
     gpu_ms: list[float] = []
@@ -648,7 +855,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if rendered_times[0] > window_start + 1 or rendered_times[-1] < window_end - 1:
         raise MissingEvidenceError("rendered frame stream does not cover the measured capture window")
 
-    presented_rows = _read_csv(run_root, "presentations.csv")
+    presented_rows = _read_csv(frame_data_root, "presentations.csv")
     presentation_times: list[float] = []
     presentation_ids: list[int] = []
     presented_frame_ids: list[int] = []
@@ -693,7 +900,11 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if decreasing_frame_transitions:
         raise BundleError("presented frame IDs must never move backwards")
 
-    offscreen_rows = _read_csv(run_root, "offscreen.csv")
+    offscreen_rows = (_read_csv(run_root, "offscreen.csv") if frame_ledger is None
+                      else _read_ledger_offscreen_csv(run_root, evidence_counts["offscreenSamples"]))
+    if frame_ledger is not None:
+        _validate_frame_ledger_rows(frame_ledger, evidence_counts, rendered, presented_rows,
+                                    len(offscreen_rows), repeated_frame_presentations)
     offscreen_cpu = [_csv_number(row, "cpu_ms", "offscreen cpu_ms") for row in offscreen_rows]
     offscreen_gpu = [_csv_number(row, "gpu_ms", "offscreen gpu_ms") for row in offscreen_rows]
     offscreen_ids = [_csv_int(row, "sample_id", "offscreen sample_id", 1) for row in offscreen_rows]
@@ -754,7 +965,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         rendered[left]["outputPixelSha256"] == rendered[right]["outputPixelSha256"]
         for left, right in zip(presented_frame_ids, presented_frame_ids[1:])
     )
-    return {
+    result = {
         "runId": run_id,
         "runIndex": run_index,
         "capturedAtUTC": captured_at,
@@ -788,8 +999,10 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "observedDistinctPresentedFrameFPS": distinct_presented_frame_count / cadence_measurement_seconds,
         "unpresentedRenderedFrames": unpresented_rendered_frames,
         "consecutiveIdenticalOutputPixels": repeated_output_hashes,
+        "offscreenTimingAvailable": bool(offscreen_rows),
         "timingMs": {"renderCPU": _distribution(cpu_ms), "renderGPU": _distribution(gpu_ms),
-                     "offscreenCPU": _distribution(offscreen_cpu), "offscreenGPU": _distribution(offscreen_gpu),
+                     "offscreenCPU": _distribution(offscreen_cpu) if offscreen_cpu else None,
+                     "offscreenGPU": _distribution(offscreen_gpu) if offscreen_gpu else None,
                      "presentationInterval": _distribution(presentation_intervals_ms)},
         "hitches": {"overTargetBudget": sum(value > target_budget_ms for value in presentation_intervals_ms),
                     "overOneAndHalfTargetBudget": sum(value > 1.5 * target_budget_ms
@@ -800,6 +1013,16 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "thermal": {"start": thermals[0], "highest": max(thermals, key=lambda item: ["nominal", "fair", "serious", "critical"].index(item)),
                     "finish": thermals[-1]},
     }
+    if frame_ledger is not None:
+        ledger_evidence = frame_ledger["evidence"]
+        result["frameLedgerEvidence"] = {
+            "evidenceScope": ledger_evidence["evidenceScope"],
+            "producerEvidenceSha256": frame_ledger["evidenceSha256"],
+            "inputSha256": ledger_evidence["inputSha256"],
+            "outputSha256": ledger_evidence["outputSha256"],
+            "counts": ledger_evidence["counts"],
+        }
+    return result
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
@@ -1043,6 +1266,10 @@ def _evaluate_run(run_root: Path, run: dict[str, Any], profile: dict[str, Any],
             reasons.append("capture began before the profile was frozen")
     except BundleError as error:
         reasons.append(f"capture/profile timestamps are invalid: {error}")
+    ledger_evidence = run.get("frameLedgerEvidence")
+    if (profile["evidenceScope"] == "physical" and isinstance(ledger_evidence, dict)
+            and ledger_evidence.get("evidenceScope") != "physical"):
+        reasons.append("producer frame-ledger evidence is synthetic and cannot satisfy a physical profile")
 
     if reasons:
         return {"runId": run.get("runId"), "runIndex": run.get("runIndex"), "tier": profile["profileId"],
@@ -1198,6 +1425,13 @@ def build_report(bundle: Path) -> dict[str, Any]:
                               f"capturedAtUTC must be at least {minimum_separation} seconds after the previous run")
         previous_start = route_start
         runs.append(run)
+    ledger_presence = ["frameLedgerEvidence" in run for run in runs]
+    if any(ledger_presence) and not all(ledger_presence):
+        raise MissingEvidenceError("frameLedgerPath must be present for all three runs when using producer evidence")
+    if all(ledger_presence):
+        scopes = {run["frameLedgerEvidence"]["evidenceScope"] for run in runs}
+        if len(scopes) != 1:
+            raise BundleError("all three producer sidecars must use the same evidenceScope")
     first = runs[0]
     for run in runs[1:]:
         for key in ("hostProfile", "machineModelIdentifier", "displayID", "gpu", "gpuCapabilities", "memoryBytes",
