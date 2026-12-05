@@ -214,8 +214,8 @@
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. A versioned, hash-checked offline manifest compiles original synthetic glTF fixtures through the existing importer, including one Blender-exported mesh with authored UVs and material factors.",
-      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. The Blender path covers one synthetic static export via embedded glTF 2.0 JSON; .blend and GLB are not manifest inputs, and vertex COLOR_0 remains unsupported. LOD and mip generation, cross-asset material sharing, pinned-consumer qualification and physical upload measurements remain open. Logical payload accounting excludes temporary decoding and physical memory.",
+      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. A versioned, hash-checked offline manifest compiles original synthetic glTF fixtures through the existing importer, including Blender-authored UV/material data and deterministic per-mesh material deduplication with stable submesh mapping.",
+      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. The Blender path covers one synthetic static export via embedded glTF 2.0 JSON; .blend and GLB are not manifest inputs, and vertex COLOR_0 remains unsupported. Equivalent cooked materials deduplicate only within one mesh; the V5 JSON pack has no shared texture table. LOD and mip generation, cross-asset material sharing, pinned-consumer qualification and physical upload measurements remain open. Logical payload accounting excludes temporary decoding and physical memory.",
       "evidence": [
         "Sources/Assets/StaticMeshPack.swift",
         "Sources/Core/SceneMesh.swift",
@@ -223,14 +223,14 @@
         "Tests/Security/StaticMeshPackTests.swift",
         "Sources/Assets/BoundedJSONArray.swift",
         "Sources/Assets/SceneMeshAssetCatalog.swift",
-        "Documentation/adr/0069-bounded-legacy-json-pack-decoding.md",
-        "Documentation/development/scene-document.md",
         "Tests/Security/SceneMeshAssetCatalogTests.swift",
         "Scripts/compile-asset-manifest.py",
         "Scripts/test-asset-manifest.py",
+        "Scripts/test-asset-material-dedup.py",
         "Scripts/test-blender-static-manifest.py",
         "Scripts/test-storefront-asset-cook.py",
-        "Tests/Fixtures/AssetManifestV1/manifest.v1.json",
+        "Tests/Fixtures/AssetMaterialDedupV1/manifest.v1.json",
+        "Tests/Fixtures/AssetMaterialDedupV1/room-corner.gltf",
         "Documentation/development/asset-manifest-v1.md",
         "Documentation/adr/0098-versioned-offline-asset-manifest.md"
       ],
@@ -257,12 +257,13 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "The offline compiler accepts a documented bounded static glTF JSON or GLB subset, including selected embedded material textures, for experimental static mesh export.",
-      "limitations": "No general glTF support, external resources, generated mapped tangents, arbitrary normal conventions, vertex COLOR_0, transparent materials, animation, skinning, full scene graph, texture streaming or general Blender/.blend import. Confirm exact command and output formats against the integrated compiler.",
+      "summary": "The offline compiler accepts a documented bounded static glTF JSON or GLB subset, including selected embedded material textures, and deterministically deduplicates equivalent cooked material records within each mesh while preserving stable submesh mappings.",
+      "limitations": "No general glTF support, external resources, generated mapped tangents, arbitrary normal conventions, vertex COLOR_0, transparent materials, animation, skinning, full scene graph, cross-asset material/texture sharing, texture streaming or general Blender/.blend import. Confirm exact command and output formats against the integrated compiler.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
+        "Scripts/test-asset-material-dedup.py",
         "Documentation/development/static-mesh.md"
       ],
       "maturityLevel": 2,
