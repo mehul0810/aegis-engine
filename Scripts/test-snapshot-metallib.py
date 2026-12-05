@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "Scripts/snapshot-metallib.py"
 SOURCE = Path("Shaders/Geometry/Street.metal")
+LOADER = ROOT / "Sources/Render/SceneSnapshotShaderLibraryLoader.swift"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 
@@ -32,6 +33,37 @@ def copied_builder(root):
     return tool
 
 
+def loader_pins():
+    source = LOADER.read_text()
+    patterns = {
+        "schemaVersion": r"static let schemaVersion = (\d+)",
+        "shaderABI": r"static let shaderABI = (\d+)",
+        "metalTarget": r'static let metalTarget = "([^"]+)"',
+        "language": r'static let language = "([^"]+)"',
+        "sourceSHA256": r'static let sourceSHA256 = "([0-9a-f]{64})"',
+        "librarySHA256": r'static let librarySHA256 = "([0-9a-f]{64})"',
+        "library": r'static let libraryName = "([^"]+)"',
+    }
+    pins = {}
+    for name, pattern in patterns.items():
+        match = re.search(pattern, source)
+        if match is None:
+            raise RuntimeError(f"could not read {name} from the loader")
+        pins[name] = int(match.group(1)) if name in ("schemaVersion", "shaderABI") else match.group(1)
+    functions = {}
+    for stage in ("vertex", "fragment"):
+        match = re.search(rf'"{stage}": \[(.*?)\]', source, re.DOTALL)
+        if match is None:
+            raise RuntimeError(f"could not read {stage} functions from the loader")
+        functions[stage] = re.findall(r'"(street_[a-z_]+)"', match.group(1))
+    pins["requiredFunctions"] = functions
+    manifest_name = re.search(r'static let manifestName = "([^"]+)"', source)
+    if manifest_name is None:
+        raise RuntimeError("could not read manifestName from the loader")
+    pins["manifestName"] = manifest_name.group(1)
+    return pins
+
+
 class SnapshotLibraryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -42,7 +74,20 @@ class SnapshotLibraryTests(unittest.TestCase):
         result = invoke("build", cls.bundle)
         if result.returncode:
             raise RuntimeError(result.stderr)
+        cls.pins = loader_pins()
+        contract = json.loads((cls.bundle / MANIFEST).read_bytes())
         cls.digest = hashlib.sha256((cls.bundle / LIBRARY).read_bytes()).hexdigest()
+        for name, expected in cls.pins.items():
+            if name == "manifestName":
+                actual = MANIFEST
+            else:
+                actual = contract.get(name)
+            if actual != expected:
+                raise RuntimeError(f"builder {name} does not match the reviewed loader pin")
+        if contract["byteCount"] != len((cls.bundle / LIBRARY).read_bytes()):
+            raise RuntimeError("manifest byte count does not match the built library")
+        if cls.digest != cls.pins["librarySHA256"]:
+            raise RuntimeError("rebuilt library differs from the independently reviewed loader digest")
         if cls.digest not in result.stdout:
             raise RuntimeError("builder omitted the reference digest")
 
@@ -70,13 +115,16 @@ class SnapshotLibraryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         functions = json.loads((self.copy / MANIFEST).read_bytes())["requiredFunctions"]
         renderer = (ROOT / "Sources/Render/SceneSnapshotRenderer.swift").read_text()
+        loader = LOADER.read_text()
         selected = set(re.findall(r'"(street_[a-z_]+)"', renderer))
         self.assertEqual(set(functions["vertex"] + functions["fragment"]), selected)
+        self.assertEqual(set(functions["vertex"] + functions["fragment"]),
+                         set(re.findall(r'"(street_[a-z_]+)"', loader)))
 
     def test_manifest_mismatch(self):
         manifest = self.copy / MANIFEST
         original = json.loads(manifest.read_bytes())
-        for key, value in [("shaderABI", 3), ("schemaVersion", 2), ("metalTarget", "other"),
+        for key, value in [("shaderABI", self.pins["shaderABI"] - 1), ("schemaVersion", 2), ("metalTarget", "other"),
                            ("sourceSHA256", "0" * 64), ("requiredFunctions", {})]:
             with self.subTest(field=key):
                 manifest.write_text(json.dumps({**original, key: value}, sort_keys=True, indent=2) + "\n")
