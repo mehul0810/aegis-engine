@@ -1002,6 +1002,19 @@ final class SceneSnapshotRendererTests: XCTestCase {
             XCTAssertEqual(error as? SceneSnapshotRenderTargetError, .invalidAllocationBudget)
         }
 
+        let compatibilityPass = targets!.makeRenderPassDescriptor()
+        compatibilityPass.colorAttachments[0].loadAction = .load
+        compatibilityPass.colorAttachments[0].storeAction = .dontCare
+        compatibilityPass.depthAttachment.loadAction = .load
+        compatibilityPass.depthAttachment.storeAction = .store
+        let compatibilityFrame = try renderer.beginFrame()
+        for _ in 0..<2 {
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                    renderTargets: targets!, pass: compatibilityPass,
+                                    frame: compatibilityFrame)
+        }
+        compatibilityFrame.abandon()
+
         var color: (any MTLTexture)? = targets!.colorTexture
         let rowBytes = 128 * 4
         let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 128, options: .storageModeShared))
@@ -1102,6 +1115,64 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertThrowsError(try abandonedFrame.submit()) { error in
             XCTAssertEqual(error as? SceneSnapshotRendererError, .frameTerminated)
         }
+    }
+
+    func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for scheduled graph encoding validation.")
+        }
+        let meshID = identifier(89)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.9, 0.05, 0.04]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                   instances: [makeInstance(90, mesh: meshID.rawValue, x: 0, mask: .max)])
+        var targets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576
+        )
+        let weakTargets = WeakTargetSetReference(targets)
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+        let presentation = try XCTUnwrap(makeTarget(device: device, format: .bgra8Unorm_srgb, size: 32))
+        let mismatchedPresentation = try XCTUnwrap(makeTarget(device: device, format: .bgra8Unorm_srgb, size: 16))
+
+        XCTAssertThrowsError(try renderer.encodeResolve(renderTargets: try XCTUnwrap(targets),
+                                                        to: presentation, frame: frame)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+        }
+
+        let scheduledPass = try XCTUnwrap(targets).makeRenderPassDescriptor()
+        _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1),
+                                         renderTargets: try XCTUnwrap(targets),
+                                         pass: scheduledPass, frame: frame)
+
+        let legacyPass = try XCTUnwrap(targets).makeRenderPassDescriptor()
+        legacyPass.colorAttachments[0].storeAction = .dontCare
+        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                 renderTargets: try XCTUnwrap(targets),
+                                                 pass: legacyPass, frame: frame)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+        }
+
+        let customPass = try XCTUnwrap(targets).makeRenderPassDescriptor()
+        customPass.colorAttachments[0].storeAction = .dontCare
+        XCTAssertThrowsError(try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                 pass: customPass, frame: frame)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+        }
+
+        XCTAssertThrowsError(try renderer.encodeResolve(renderTargets: try XCTUnwrap(targets),
+                                                        to: mismatchedPresentation, frame: frame)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .incompatibleRenderTargetSet)
+        }
+        try renderer.encodeResolve(renderTargets: try XCTUnwrap(targets), to: presentation, frame: frame)
+
+        targets = nil
+        XCTAssertNotNil(weakTargets.value, "Scheduled encoding must retain its target generation in the frame.")
+        frame.abandon()
+        XCTAssertNil(weakTargets.value, "Abandoning the unsubmitted frame releases its target generation.")
     }
 
     func testFailedGraphTargetEncodesReleaseFrameRetentionBeforeRetry() throws {

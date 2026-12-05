@@ -13,6 +13,9 @@ enum RenderGraphScheduleError: Error, Equatable, Sendable {
     case tooManyColorAttachments(pass: String)
     case tooManyDepthAttachments(pass: String)
     case attachmentExtentMismatch(pass: String)
+    case transferExtentMismatch(pass: String)
+    case transferFormatMismatch(pass: String)
+    case invalidTransferPass(pass: String)
 }
 
 enum RenderGraphAttachmentLoadIntent: Equatable, Sendable {
@@ -32,6 +35,8 @@ enum RenderGraphPassStorageIntent: Equatable, Sendable {
     case sampledTexture
     case colorAttachment(load: RenderGraphAttachmentLoadIntent, store: RenderGraphAttachmentStoreIntent)
     case depthAttachment(load: RenderGraphAttachmentLoadIntent, store: RenderGraphAttachmentStoreIntent)
+    case transferSource
+    case transferDestination
 }
 
 struct RenderGraphPassResourceUse: Equatable, Sendable {
@@ -98,7 +103,8 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
         var graphPasses: [RenderGraphPassDescriptor] = []
         graphPasses.reserveCapacity(passes.count)
         var inputs: Set<String> = []
-        var outputStores: [String: RenderGraphAttachmentStoreIntent] = [:]
+        var writtenResources: Set<String> = []
+        var storedResources: Set<String> = []
 
         for pass in passes {
             guard pass.dependencies.count <= passes.count else {
@@ -118,6 +124,12 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
             var depthAttachmentCount = 0
             var attachmentWidth: Int?
             var attachmentHeight: Int?
+            var transferWidth: Int?
+            var transferHeight: Int?
+            var transferFormat: RenderGraphTextureFormat?
+            var transferSourceCount = 0
+            var transferDestinationCount = 0
+            var hasRenderUse = false
 
             for use in pass.resourceUses {
                 let identifier = use.resourceIdentifier
@@ -137,6 +149,7 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
 
                 switch use.storageIntent {
                 case .sampledTexture:
+                    hasRenderUse = true
                     guard texture.usage.contains(.shaderRead) else {
                         throw RenderGraphScheduleError.incompatibleResourceUse(pass: pass.identifier,
                                                                                resource: identifier)
@@ -144,6 +157,7 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                     reads.insert(identifier)
                     inputs.insert(identifier)
                 case let .colorAttachment(load, store):
+                    hasRenderUse = true
                     colorAttachmentCount += 1
                     guard colorAttachmentCount == 1 else {
                         throw RenderGraphScheduleError.tooManyColorAttachments(pass: pass.identifier)
@@ -164,8 +178,10 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                         inputs.insert(identifier)
                     }
                     writes.insert(identifier)
-                    outputStores[identifier] = store
+                    writtenResources.insert(identifier)
+                    if store == .store { storedResources.insert(identifier) }
                 case let .depthAttachment(load, store):
+                    hasRenderUse = true
                     depthAttachmentCount += 1
                     guard depthAttachmentCount == 1 else {
                         throw RenderGraphScheduleError.tooManyDepthAttachments(pass: pass.identifier)
@@ -186,7 +202,45 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                         inputs.insert(identifier)
                     }
                     writes.insert(identifier)
-                    outputStores[identifier] = store
+                    writtenResources.insert(identifier)
+                    if store == .store { storedResources.insert(identifier) }
+                case .transferSource, .transferDestination:
+                    if use.storageIntent == .transferSource {
+                        transferSourceCount += 1
+                    } else {
+                        transferDestinationCount += 1
+                    }
+                    guard texture.format != .depth32Float else {
+                        throw RenderGraphScheduleError.incompatibleResourceUse(pass: pass.identifier,
+                                                                               resource: identifier)
+                    }
+                    if let transferWidth,
+                       (transferWidth != texture.width || transferHeight != texture.height) {
+                        throw RenderGraphScheduleError.transferExtentMismatch(pass: pass.identifier)
+                    }
+                    if let transferFormat, transferFormat != texture.format {
+                        throw RenderGraphScheduleError.transferFormatMismatch(pass: pass.identifier)
+                    }
+                    transferWidth = texture.width
+                    transferHeight = texture.height
+                    transferFormat = texture.format
+                    switch use.storageIntent {
+                    case .transferSource:
+                        reads.insert(identifier)
+                        inputs.insert(identifier)
+                    case .transferDestination:
+                        writes.insert(identifier)
+                        writtenResources.insert(identifier)
+                        storedResources.insert(identifier)
+                    default:
+                        break
+                    }
+                }
+            }
+
+            if transferSourceCount > 0 || transferDestinationCount > 0 {
+                guard !hasRenderUse, transferSourceCount == 1, transferDestinationCount == 1 else {
+                    throw RenderGraphScheduleError.invalidTransferPass(pass: pass.identifier)
                 }
             }
 
@@ -201,10 +255,10 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
             guard resourcesByIdentifier[output] != nil else {
                 throw RenderGraphScheduleError.unknownOutput(output)
             }
-            guard let store = outputStores[output] else {
+            guard writtenResources.contains(output) else {
                 throw RenderGraphScheduleError.outputNotWritten(output)
             }
-            guard store == .store else { throw RenderGraphScheduleError.outputNotStored(output) }
+            guard storedResources.contains(output) else { throw RenderGraphScheduleError.outputNotStored(output) }
         }
 
         var passIndexByIdentifier: [String: Int] = [:]
@@ -219,6 +273,8 @@ struct RenderGraphPassSchedule: Equatable, Sendable {
                     storeIntent = nil
                 case let .colorAttachment(_, store), let .depthAttachment(_, store):
                     storeIntent = store
+                case .transferSource, .transferDestination:
+                    storeIntent = nil
                 }
                 guard storeIntent == .dontCare else { continue }
                 let resource = use.resourceIdentifier
@@ -255,6 +311,10 @@ struct RenderGraphPassScheduleExecution {
 
     fileprivate init(graphExecution: RenderGraphExecution) {
         self.graphExecution = graphExecution
+    }
+
+    func canEnter(_ passIdentifier: String) -> Bool {
+        graphExecution.canEnter(passIdentifier)
     }
 
     mutating func enter(_ passIdentifier: String) -> Bool {

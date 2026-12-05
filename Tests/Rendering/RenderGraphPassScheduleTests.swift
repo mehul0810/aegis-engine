@@ -1,4 +1,5 @@
 import XCTest
+import Metal
 @testable import AegisMetal
 
 final class RenderGraphPassScheduleTests: XCTestCase {
@@ -54,12 +55,112 @@ final class RenderGraphPassScheduleTests: XCTestCase {
         var execution = schedule.makeExecution()
 
         XCTAssertFalse(execution.isComplete)
+        XCTAssertFalse(execution.canEnter("second-pass"))
+        XCTAssertTrue(execution.canEnter("first-pass"))
         XCTAssertFalse(execution.enter("second-pass"))
         XCTAssertTrue(execution.enter("first-pass"))
+        XCTAssertFalse(execution.canEnter("first-pass"))
+        XCTAssertTrue(execution.canEnter("second-pass"))
         XCTAssertFalse(execution.isComplete)
         XCTAssertTrue(execution.enter("second-pass"))
         XCTAssertTrue(execution.isComplete)
         XCTAssertFalse(execution.enter("second-pass"))
+    }
+
+    func testSchedulesOpaqueDepthAndTransferResolveOnOneQueue() throws {
+        let resources = [
+            texture("scene.color", format: .bgra8UnormSRGB, usage: [.renderTarget]),
+            texture("scene.depth", format: .depth32Float, usage: [.renderTarget]),
+            texture("scene.presented", format: .bgra8UnormSRGB, usage: [.renderTarget],
+                    isExternalTexture: true)
+        ]
+        let schedule = try compile(resources: resources, passes: [
+            pass("scene.opaque", uses: [
+                use("scene.color", .colorAttachment(load: .clear, store: .store)),
+                use("scene.depth", .depthAttachment(load: .clear, store: .dontCare))
+            ]),
+            pass("scene.resolve", dependencies: ["scene.opaque"], uses: [
+                use("scene.color", .transferSource),
+                use("scene.presented", .transferDestination)
+            ])
+        ], outputs: ["scene.presented"])
+
+        XCTAssertEqual(schedule.orderedPasses.map(\.identifier), ["scene.opaque", "scene.resolve"])
+        XCTAssertEqual(schedule.inputs, ["scene.color"])
+        XCTAssertEqual(schedule.outputs, ["scene.presented"])
+        XCTAssertEqual(schedule.queuePolicy, .single)
+        XCTAssertEqual(schedule.graphPlan.resourceLifetimes["scene.color"],
+                       RenderGraphResourceLifetime(firstPassIndex: 0, lastPassIndex: 1))
+        XCTAssertEqual(schedule.graphPlan.resourceLifetimes["scene.depth"],
+                       RenderGraphResourceLifetime(firstPassIndex: 0, lastPassIndex: 0))
+        XCTAssertNil(schedule.graphPlan.textureDescriptors["scene.presented"],
+                     "The caller-owned presentation output is not graph allocated.")
+
+        var execution = schedule.makeExecution()
+        XCTAssertFalse(execution.enter("scene.resolve"))
+        XCTAssertTrue(execution.enter("scene.opaque"))
+        XCTAssertTrue(execution.enter("scene.resolve"))
+        XCTAssertTrue(execution.isComplete)
+    }
+
+    func testTransferPassRequiresMatchingExtentAndFormat() {
+        let source = texture("source", format: .bgra8UnormSRGB, usage: [.renderTarget])
+        let output = texture("output", format: .bgra8UnormSRGB, usage: [.renderTarget],
+                             isExternalTexture: true, width: 16)
+        XCTAssertThrowsError(try compile(resources: [source, output], passes: [pass("resolve", uses: [
+            use("source", .transferSource), use("output", .transferDestination)
+        ])], outputs: ["output"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError, .transferExtentMismatch(pass: "resolve"))
+        }
+
+        let mismatchedFormat = texture("output", format: .rgba8UnormSRGB, usage: [.renderTarget],
+                                       isExternalTexture: true)
+        XCTAssertThrowsError(try compile(resources: [source, mismatchedFormat], passes: [pass("resolve", uses: [
+            use("source", .transferSource), use("output", .transferDestination)
+        ])], outputs: ["output"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError, .transferFormatMismatch(pass: "resolve"))
+        }
+    }
+
+    func testTransferPassRequiresOneSourceAndOneDestinationWithoutRenderUses() {
+        let source = texture("source", format: .bgra8UnormSRGB, usage: [.renderTarget],
+                             initiallyAvailable: true, isExternalTexture: true)
+        let destination = texture("destination", format: .bgra8UnormSRGB, usage: [.renderTarget],
+                                  isExternalTexture: true)
+        XCTAssertThrowsError(try compile(resources: [source], passes: [pass("resolve", uses: [
+            use("source", .transferSource)
+        ])], outputs: ["source"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError, .invalidTransferPass(pass: "resolve"))
+        }
+        XCTAssertThrowsError(try compile(resources: [destination], passes: [pass("resolve", uses: [
+            use("destination", .transferDestination)
+        ])], outputs: ["destination"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError, .invalidTransferPass(pass: "resolve"))
+        }
+
+        let color = texture("color", format: .bgra8UnormSRGB, usage: [.renderTarget])
+        XCTAssertThrowsError(try compile(resources: [source, destination, color], passes: [pass("mixed", uses: [
+            use("source", .transferSource),
+            use("destination", .transferDestination),
+            use("color", .colorAttachment(load: .clear, store: .store))
+        ])], outputs: ["destination", "color"])) {
+            XCTAssertEqual($0 as? RenderGraphScheduleError, .invalidTransferPass(pass: "mixed"))
+        }
+    }
+
+    func testPresentationDestinationRejectsFramebufferOnlyAndMemorylessTextures() {
+        XCTAssertTrue(RenderGraphPresentationTexturePolicy.accepts(
+            storageMode: .private, usage: [.renderTarget], isFramebufferOnly: false
+        ))
+        XCTAssertFalse(RenderGraphPresentationTexturePolicy.accepts(
+            storageMode: .private, usage: [.renderTarget], isFramebufferOnly: true
+        ))
+        XCTAssertFalse(RenderGraphPresentationTexturePolicy.accepts(
+            storageMode: .memoryless, usage: [.renderTarget], isFramebufferOnly: false
+        ))
+        XCTAssertFalse(RenderGraphPresentationTexturePolicy.accepts(
+            storageMode: .private, usage: [.shaderRead], isFramebufferOnly: false
+        ))
     }
 
     func testRejectsSampledInputWithoutShaderReadUsage() {

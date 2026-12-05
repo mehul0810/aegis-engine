@@ -248,10 +248,14 @@ struct RenderGraphExecution {
     }
 
     mutating func enter(_ passIdentifier: String) -> Bool {
-        guard orderedPassIdentifiers.indices.contains(enteredPassCount),
-              orderedPassIdentifiers[enteredPassCount] == passIdentifier else { return false }
+        guard canEnter(passIdentifier) else { return false }
         enteredPassCount += 1
         return true
+    }
+
+    func canEnter(_ passIdentifier: String) -> Bool {
+        orderedPassIdentifiers.indices.contains(enteredPassCount) &&
+            orderedPassIdentifiers[enteredPassCount] == passIdentifier
     }
 
     var isComplete: Bool { enteredPassCount == orderedPassIdentifiers.count }
