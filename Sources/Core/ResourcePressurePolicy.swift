@@ -1,0 +1,344 @@
+import Foundation
+
+/// Stateful, platform-neutral advice for optional memory work.
+///
+/// This policy reads the existing residency ledger and its separate process and Metal
+/// measurements. It does not allocate, evict resources, choose a quality profile, or change
+/// gameplay. Callers retain ownership of mandatory resources and can use `QualityProfileAdvisor`
+/// for game-authored, measured profile choices.
+public struct ResourcePressurePolicy: Sendable {
+    public enum Priority: Int, Equatable, Sendable {
+        case normal
+        case warning
+        case critical
+    }
+
+    public enum SystemPressure: Int, Equatable, Sendable {
+        case normal
+        case warning
+        case critical
+    }
+
+    public struct Signals: OptionSet, Equatable, Sendable {
+        public let rawValue: UInt8
+
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+        public static let engineEstimate = Self(rawValue: 1 << 0)
+        public static let processFootprint = Self(rawValue: 1 << 1)
+        public static let metalAllocation = Self(rawValue: 1 << 2)
+        public static let systemPressure = Self(rawValue: 1 << 3)
+    }
+
+    /// Byte thresholds for one distinct signal. Recovery requires the signal to reach its
+    /// low-water mark; warning and critical entries apply at or above their thresholds.
+    public struct ByteThresholds: Equatable, Sendable {
+        public let lowWaterBytes: UInt64
+        public let warningBytes: UInt64
+        public let criticalBytes: UInt64
+
+        public init?(lowWaterBytes: UInt64, warningBytes: UInt64, criticalBytes: UInt64) {
+            guard lowWaterBytes < warningBytes, warningBytes < criticalBytes else { return nil }
+            self.lowWaterBytes = lowWaterBytes
+            self.warningBytes = warningBytes
+            self.criticalBytes = criticalBytes
+        }
+    }
+
+    public struct Configuration: Sendable {
+        public let budgetLimits: ResourceResidencyBudgetLimits
+        public let engineEstimateThresholds: ByteThresholds
+        public let processFootprintThresholds: ByteThresholds?
+        public let metalAllocationThresholds: ByteThresholds?
+        public let observesSystemPressure: Bool
+        public let maximumOptionalAdmissionEstimatedBytes: UInt64
+        public let maximumResidencyReductionEstimatedBytes: UInt64
+        public let minimumRecoverySamples: UInt32
+        public let recoveryCooldownNanoseconds: UInt64
+
+        public init?(budgetLimits: ResourceResidencyBudgetLimits,
+                     engineEstimateThresholds: ByteThresholds,
+                     maximumOptionalAdmissionEstimatedBytes: UInt64,
+                     maximumResidencyReductionEstimatedBytes: UInt64,
+                     minimumRecoverySamples: UInt32,
+                     recoveryCooldownNanoseconds: UInt64,
+                     processFootprintThresholds: ByteThresholds? = nil,
+                     metalAllocationThresholds: ByteThresholds? = nil,
+                     observesSystemPressure: Bool = true) {
+            guard budgetLimits.maximumTotalEstimatedBytes > 0,
+                  engineEstimateThresholds.criticalBytes <= UInt64(budgetLimits.maximumTotalEstimatedBytes),
+                  maximumOptionalAdmissionEstimatedBytes <= UInt64(budgetLimits.maximumTotalEstimatedBytes),
+                  budgetLimits.maximumResidentEstimatedBytes >= 0,
+                  maximumResidencyReductionEstimatedBytes <= UInt64(budgetLimits.maximumResidentEstimatedBytes),
+                  minimumRecoverySamples > 0 else { return nil }
+            self.budgetLimits = budgetLimits
+            self.engineEstimateThresholds = engineEstimateThresholds
+            self.processFootprintThresholds = processFootprintThresholds
+            self.metalAllocationThresholds = metalAllocationThresholds
+            self.observesSystemPressure = observesSystemPressure
+            self.maximumOptionalAdmissionEstimatedBytes = maximumOptionalAdmissionEstimatedBytes
+            self.maximumResidencyReductionEstimatedBytes = maximumResidencyReductionEstimatedBytes
+            self.minimumRecoverySamples = minimumRecoverySamples
+            self.recoveryCooldownNanoseconds = recoveryCooldownNanoseconds
+        }
+    }
+
+    /// Injected inputs only. The ledger's estimated bytes, process footprint, and Metal
+    /// allocation remain separate values and are never summed.
+    public struct Telemetry: Sendable {
+        public let residency: ResourceResidencyBudgetSnapshot?
+        public let systemPressure: SystemPressure?
+        public let monotonicTimeNanoseconds: UInt64
+
+        public init(residency: ResourceResidencyBudgetSnapshot?,
+                    systemPressure: SystemPressure?, monotonicTimeNanoseconds: UInt64) {
+            self.residency = residency
+            self.systemPressure = systemPressure
+            self.monotonicTimeNanoseconds = monotonicTimeNanoseconds
+        }
+    }
+
+    public enum Status: Equatable, Sendable {
+        case withinBudget
+        case pressureDetected
+        case telemetryUnavailable
+        case recoveryPending
+    }
+
+    public enum AdmissionDeferral: Equatable, Sendable {
+        case warningPressure
+        case criticalPressure
+        case telemetryUnavailable
+        case budgetExhausted
+        case disabledByPolicy
+    }
+
+    public enum OptionalAdmission: Equatable, Sendable {
+        /// An optional item may proceed only when its caller estimate is within this limit;
+        /// `ResourceResidencyBudget.admit` remains authoritative for actual ledger admission.
+        case allow(upToEstimatedBytes: UInt64)
+        case deferAdmission(AdmissionDeferral)
+    }
+
+    public enum ResidencyReduction: Equatable, Sendable {
+        case none
+        /// A request ceiling for subsystem-owned noncritical resources. This is not an estimate
+        /// of physical bytes freed and does not authorize eviction by itself.
+        case request(upToEstimatedBytes: UInt64)
+    }
+
+    public struct Decision: Equatable, Sendable {
+        public let priority: Priority
+        public let observedPriority: Priority
+        public let activeSignals: Signals
+        public let missingSignals: Signals
+        public let status: Status
+        public let optionalAdmission: OptionalAdmission
+        public let residencyReduction: ResidencyReduction
+        public let recoverySamples: UInt32
+
+        fileprivate init(priority: Priority, observedPriority: Priority,
+                         activeSignals: Signals, missingSignals: Signals, status: Status,
+                         optionalAdmission: OptionalAdmission,
+                         residencyReduction: ResidencyReduction, recoverySamples: UInt32) {
+            self.priority = priority
+            self.observedPriority = observedPriority
+            self.activeSignals = activeSignals
+            self.missingSignals = missingSignals
+            self.status = status
+            self.optionalAdmission = optionalAdmission
+            self.residencyReduction = residencyReduction
+            self.recoverySamples = recoverySamples
+        }
+    }
+
+    private let configuration: Configuration
+    private var priority: Priority = .normal
+    private var escalationTimeNanoseconds: UInt64?
+    private var previousTimeNanoseconds: UInt64?
+    private var recoverySamples: UInt32 = 0
+
+    public init(configuration: Configuration) {
+        self.configuration = configuration
+    }
+
+    /// Evaluates one sample without allocation or side effects. Call serially from a policy or
+    /// control path, not from the render hot path. Escalation is immediate; recovery requires
+    /// complete low-water samples plus the configured cooldown.
+    public mutating func evaluate(_ telemetry: Telemetry) -> Decision {
+        var observedPriority: Priority = .normal
+        var activeSignals: Signals = []
+        var missingSignals: Signals = []
+        var belowAllLowWaterMarks = true
+
+        let residency = telemetry.residency
+        if let residency {
+            observe(UInt64(max(0, residency.currentEstimatedByteCount)),
+                    thresholds: configuration.engineEstimateThresholds, signal: .engineEstimate,
+                    priority: &observedPriority, activeSignals: &activeSignals,
+                    belowAllLowWaterMarks: &belowAllLowWaterMarks)
+
+            if let thresholds = configuration.processFootprintThresholds {
+                observe(residency.processPhysicalFootprintBytes, thresholds: thresholds,
+                        signal: .processFootprint, priority: &observedPriority,
+                        activeSignals: &activeSignals, missingSignals: &missingSignals,
+                        belowAllLowWaterMarks: &belowAllLowWaterMarks)
+            }
+            if let thresholds = configuration.metalAllocationThresholds {
+                observe(residency.metalDeviceAllocationBytes, thresholds: thresholds,
+                        signal: .metalAllocation, priority: &observedPriority,
+                        activeSignals: &activeSignals, missingSignals: &missingSignals,
+                        belowAllLowWaterMarks: &belowAllLowWaterMarks)
+            }
+        } else {
+            missingSignals.insert(.engineEstimate)
+            if configuration.processFootprintThresholds != nil { missingSignals.insert(.processFootprint) }
+            if configuration.metalAllocationThresholds != nil { missingSignals.insert(.metalAllocation) }
+            belowAllLowWaterMarks = false
+        }
+        if configuration.observesSystemPressure {
+            guard let level = telemetry.systemPressure else {
+                missingSignals.insert(.systemPressure)
+                belowAllLowWaterMarks = false
+                return finish(telemetry, residency: residency, observedPriority: observedPriority,
+                              activeSignals: activeSignals, missingSignals: missingSignals,
+                              belowAllLowWaterMarks: belowAllLowWaterMarks)
+            }
+            switch level {
+            case .normal: break
+            case .warning:
+                observedPriority = max(observedPriority, .warning)
+                activeSignals.insert(.systemPressure)
+                belowAllLowWaterMarks = false
+            case .critical:
+                observedPriority = .critical
+                activeSignals.insert(.systemPressure)
+                belowAllLowWaterMarks = false
+            }
+        }
+
+        return finish(telemetry, residency: residency, observedPriority: observedPriority,
+                      activeSignals: activeSignals, missingSignals: missingSignals,
+                      belowAllLowWaterMarks: belowAllLowWaterMarks)
+    }
+
+    private func observe(_ value: UInt64?, thresholds: ByteThresholds, signal: Signals,
+                         priority: inout Priority, activeSignals: inout Signals,
+                         missingSignals: inout Signals, belowAllLowWaterMarks: inout Bool) {
+        guard let value else {
+            missingSignals.insert(signal)
+            belowAllLowWaterMarks = false
+            return
+        }
+        observe(value, thresholds: thresholds, signal: signal, priority: &priority,
+                activeSignals: &activeSignals, belowAllLowWaterMarks: &belowAllLowWaterMarks)
+    }
+
+    private func observe(_ value: UInt64, thresholds: ByteThresholds, signal: Signals,
+                         priority: inout Priority, activeSignals: inout Signals,
+                         belowAllLowWaterMarks: inout Bool) {
+        if value >= thresholds.criticalBytes {
+            priority = .critical
+            activeSignals.insert(signal)
+        } else if value >= thresholds.warningBytes {
+            priority = max(priority, .warning)
+            activeSignals.insert(signal)
+        }
+        if value > thresholds.lowWaterBytes { belowAllLowWaterMarks = false }
+    }
+
+    private mutating func finish(_ telemetry: Telemetry, residency: ResourceResidencyBudgetSnapshot?,
+                                 observedPriority: Priority, activeSignals: Signals,
+                                 missingSignals: Signals, belowAllLowWaterMarks: Bool) -> Decision {
+        let complete = missingSignals.isEmpty
+        let requestedPriority = complete ? observedPriority : max(observedPriority, .warning)
+        let monotonic = previousTimeNanoseconds.map { telemetry.monotonicTimeNanoseconds >= $0 } ?? true
+
+        if requestedPriority.rawValue > priority.rawValue {
+            priority = requestedPriority
+            escalationTimeNanoseconds = telemetry.monotonicTimeNanoseconds
+            recoverySamples = 0
+        } else if requestedPriority.rawValue < priority.rawValue {
+            guard complete, belowAllLowWaterMarks, monotonic else {
+                recoverySamples = 0
+                previousTimeNanoseconds = telemetry.monotonicTimeNanoseconds
+                return decision(residency: residency, observedPriority: observedPriority,
+                                activeSignals: activeSignals, missingSignals: missingSignals,
+                                complete: complete, recoveryPending: complete)
+            }
+
+            if recoverySamples < configuration.minimumRecoverySamples { recoverySamples += 1 }
+            let cooldownElapsed = escalationTimeNanoseconds.map {
+                telemetry.monotonicTimeNanoseconds >= $0 &&
+                    telemetry.monotonicTimeNanoseconds - $0 >= configuration.recoveryCooldownNanoseconds
+            } ?? true
+            if recoverySamples >= configuration.minimumRecoverySamples && cooldownElapsed {
+                priority = requestedPriority
+                recoverySamples = 0
+                escalationTimeNanoseconds = nil
+            }
+        } else {
+            recoverySamples = 0
+        }
+
+        previousTimeNanoseconds = telemetry.monotonicTimeNanoseconds
+        return decision(residency: residency, observedPriority: observedPriority,
+                        activeSignals: activeSignals, missingSignals: missingSignals,
+                        complete: complete, recoveryPending: complete && priority.rawValue > observedPriority.rawValue)
+    }
+
+    private func decision(residency: ResourceResidencyBudgetSnapshot?,
+                          observedPriority: Priority, activeSignals: Signals, missingSignals: Signals,
+                          complete: Bool, recoveryPending: Bool) -> Decision {
+        let status: Status
+        if observedPriority != .normal {
+            status = .pressureDetected
+        } else if !complete {
+            status = .telemetryUnavailable
+        } else if recoveryPending || priority != .normal {
+            status = .recoveryPending
+        } else {
+            status = .withinBudget
+        }
+
+        let admission: OptionalAdmission
+        if priority == .critical {
+            admission = .deferAdmission(.criticalPressure)
+        } else if !complete && observedPriority == .normal {
+            admission = .deferAdmission(.telemetryUnavailable)
+        } else if priority == .warning {
+            admission = .deferAdmission(.warningPressure)
+        } else if !complete {
+            admission = .deferAdmission(.telemetryUnavailable)
+        } else if configuration.maximumOptionalAdmissionEstimatedBytes == 0 {
+            admission = .deferAdmission(.disabledByPolicy)
+        } else if let residency, residency.currentEstimatedByteCount >= 0 {
+            let maximum = UInt64(configuration.budgetLimits.maximumTotalEstimatedBytes)
+            let current = UInt64(residency.currentEstimatedByteCount)
+            let headroom = current < maximum ? maximum - current : 0
+            let allowed = min(configuration.maximumOptionalAdmissionEstimatedBytes, headroom)
+            admission = allowed > 0 ? .allow(upToEstimatedBytes: allowed) : .deferAdmission(.budgetExhausted)
+        } else {
+            admission = .deferAdmission(.telemetryUnavailable)
+        }
+
+        let reduction: ResidencyReduction
+        if observedPriority != .normal, let residency, residency.resident.estimatedByteCount > 0 {
+            let residentBytes = UInt64(residency.resident.estimatedByteCount)
+            let request = min(configuration.maximumResidencyReductionEstimatedBytes, residentBytes)
+            reduction = request > 0 ? .request(upToEstimatedBytes: request) : .none
+        } else {
+            reduction = .none
+        }
+
+        return Decision(priority: priority, observedPriority: observedPriority,
+                        activeSignals: activeSignals, missingSignals: missingSignals, status: status,
+                        optionalAdmission: admission, residencyReduction: reduction,
+                        recoverySamples: recoverySamples)
+    }
+}
+
+private func max(_ lhs: ResourcePressurePolicy.Priority, _ rhs: ResourcePressurePolicy.Priority)
+    -> ResourcePressurePolicy.Priority {
+    lhs.rawValue >= rhs.rawValue ? lhs : rhs
+}
