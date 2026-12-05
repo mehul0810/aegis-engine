@@ -6,7 +6,7 @@
 
 Run `python3 Scripts/snapshot-metallib.py build <new-directory>` with an installed Xcode Metal compiler. The parent directory must exist. The builder copies the exact reviewed bytes of `Shaders/Geometry/Street.metal` to a fresh build directory, gives the compiler fixed relative paths and a fresh module cache, then publishes the completed directory in one rename. An unsuccessful compile can be retried with the same destination. The existing all-shader AIR compilation check serves a separate CI purpose.
 
-The single-source Metal driver compiles and links with `-target air64-apple-macos14.0 -std=metal3.1`. This selects a GPU intermediate representation and deployment floor for a future arm64 macOS consumer. Pin the Xcode build, SDK build and Metal compiler version in the release build environment. A toolchain change requires two clean builds and a new reviewed library digest before updating the package pin.
+The single-source Metal driver compiles and links with `-target air64-apple-macos26.0 -std=metal3.1`. This selects a GPU intermediate representation and deployment floor for an arm64 macOS 26 consumer. Pin the Xcode build, SDK build and Metal compiler version in the release build environment. A toolchain change requires two clean builds and a new reviewed library digest before updating the package pin.
 
 The proposed package uses two fixed resources.
 
@@ -38,7 +38,7 @@ python3 Scripts/snapshot-metallib.py build "$work/library"
 # ABI 3 pin from the 2026-12-05 reproducibility check below.
 pin=d490dfb163e9e13b71cba351b2f2aaaf4ff1fe80b7a9ac1d320c13b0682e6151
 python3 Scripts/snapshot-metallib.py verify "$work/library" --expected-sha256 "$pin"
-xcrun --sdk macosx swiftc -j 2 -target arm64-apple-macos14.0 \
+xcrun --sdk macosx swiftc -j 2 -target arm64-apple-macos26.0 \
   -module-cache-path "$work/swift-cache" Scripts/probe-snapshot-metallib.swift -o "$work/probe"
 python3 Scripts/snapshot-metallib.py verify "$work/library" --expected-sha256 "$pin" \
   --device-probe "$work/probe"
@@ -67,6 +67,12 @@ The 2026-12-03 table records the earlier ABI 1 build. The sampler-bearing scene-
 | Build host | arm64 macOS 27.0.1 (26A434), Xcode 27.0 (27A266a), Apple metal 32023.921 (metalfe-32023.921.6) from the installed MetalToolchain v27.1.266. |
 | Artifact | Schema 1, shader ABI 3, 900,108 bytes, library SHA-256 `d490dfb163e9e13b71cba351b2f2aaaf4ff1fe80b7a9ac1d320c13b0682e6151`; source SHA-256 `7058eeffc8ed33fcfc4edf101582bb803c8fc220bac76f55246b8ef4bd935556`. |
 | Rebuild and verification | Two relocated cooks produced identical library and manifest bytes. Positive offline verification passed against the loader's independent library pin; changing one library byte and rewriting the manifest digest was rejected. The standalone probe compiled, but could not run because no Metal device was available in this environment. |
+
+| 2026-12-06 macOS 26 target update | Result |
+| --- | --- |
+| Build host | arm64 macOS 27.0, Xcode 27.0 (27A266a), macOS SDK 27.0, Apple metal 32023.921. |
+| Artifact | Schema 1, shader ABI 3, target `air64-apple-macos26.0`, 900,860 bytes, library SHA-256 `a8d6825985d07879c166a9918d75051dc6dab611ab84e061088ae87d42c2f9a9`; source SHA-256 remains `7058eeffc8ed33fcfc4edf101582bb803c8fc220bac76f55246b8ef4bd935556`. |
+| Verification | Offline verification passed against the loader's independent pin. The six CLI tests rebuilt identical library and manifest bytes in a relocated checkout. This verifies the target artifact on macOS 27; runtime on macOS 26 remains untested. |
 
 | 2026-12-05 relocated consumer probe | Result |
 | --- | --- |
@@ -108,7 +114,7 @@ These are separate selection/readback runs, not timing measurements. They establ
 
 ## Next acceptance gate
 
-The signed-app smoke and GPU run now cover relocation and same-run GPU selection/readback with the original SwiftPM build tree unavailable. A clean Mac without developer tools remains untested; verify there, including macOS 14, before making a deployment-floor claim.
+The signed-app smoke and GPU run now cover relocation and same-run GPU selection/readback with the original SwiftPM build tree unavailable. A clean Mac without developer tools remains untested; verify there, including macOS 26, before making a deployment-floor claim.
 
 Expand the readback comparison to the existing two-view snapshot workload and its geometry/color checks. On the same device, OS, formats, scene, poses and dimensions, require exact visible pixel bytes for deterministic SDR source and staged paths, excluding row padding. Report the first differing coordinate/channel and maximum channel delta on failure. HDR and other device/OS combinations need separate results. A one-view synthetic parity check on one host is narrower evidence.
 

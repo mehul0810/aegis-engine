@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AegisEngine",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("26.0")],
     products: [
         .library(name: "AegisCore", targets: ["AegisCore"]),
         .library(name: "AegisPhysics", targets: ["AegisPhysics"]),

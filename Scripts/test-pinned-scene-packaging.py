@@ -260,7 +260,7 @@ class PinnedScenePackagingTests(unittest.TestCase):
                         info = plistlib.load(stream)
                     self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.games")
                     self.assertIs(info["LSSupportsGameMode"], True)
-                    self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
+                    self.assertEqual(info["LSMinimumSystemVersion"], "26.0")
                     self.assertEqual(info["CFBundleExecutable"], "PinnedScene")
 
             with patch.object(PACKAGER, "run_phase", side_effect=staged_phase) as run:

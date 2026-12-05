@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AegisCleanRoomGame",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("26.0")],
     dependencies: [
         .package(url: "https://github.com/mehul0810/aegis-engine.git",
                  revision: "8d216048853ccdd297a8070e0a325c8c10375a82")
