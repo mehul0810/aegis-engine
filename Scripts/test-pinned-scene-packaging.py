@@ -4,6 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import plistlib
 import signal
 import subprocess
 import sys
@@ -241,6 +242,35 @@ class PinnedScenePackagingTests(unittest.TestCase):
                         self.fail(f"process {pid} survived outer relocation interruption")
             finally:
                 stop_test_processes()
+
+    def test_game_metadata_is_written_before_signing_without_raising_the_os_floor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            products = root / "products"
+            products.mkdir()
+            (products / "PinnedScene").touch()
+            for name in PACKAGER.RESOURCE_BUNDLES:
+                (products / name).mkdir()
+
+            def staged_phase(phase, command, **kwargs):
+                if phase == "release build product lookup":
+                    return str(products)
+                if phase == "app signing":
+                    with (command[-1] / "Contents" / "Info.plist").open("rb") as stream:
+                        info = plistlib.load(stream)
+                    self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.games")
+                    self.assertIs(info["LSSupportsGameMode"], True)
+                    self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
+                    self.assertEqual(info["CFBundleExecutable"], "PinnedScene")
+
+            with patch.object(PACKAGER, "run_phase", side_effect=staged_phase) as run:
+                app = PACKAGER.package_app(root / "package")
+            self.assertEqual([call.args[0] for call in run.call_args_list], [
+                "release build", "release build product lookup", "app signing",
+                "app signature verification",
+            ])
+            with (app / "Contents" / "Info.plist").open("rb") as stream:
+                self.assertIs(plistlib.load(stream)["LSSupportsGameMode"], True)
 
     def test_existing_packaging_destination_is_preserved_without_starting_a_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
