@@ -110,6 +110,54 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         case reconstructed
     }
 
+    enum TierTransitionReason: String, Codable, Sendable {
+        case initial
+        case reduceInternalResolution
+        case restoreInternalResolution
+    }
+
+    struct InternalTier: Equatable, Sendable {
+        let id: String
+        let width: Int
+        let height: Int
+        let qualityRank: Int
+
+        static let balanced1920x1080 = InternalTier(id: "balanced_1920x1080", width: 1920,
+                                                    height: 1080, qualityRank: 0)
+        static let quality2560x1440 = InternalTier(id: "quality_2560x1440", width: 2560,
+                                                   height: 1440, qualityRank: 1)
+        static let adaptiveM1MaxTiers = [balanced1920x1080, quality2560x1440]
+    }
+
+    /// Structural bounds for the adaptive M1 Max capture format. These are not performance
+    /// budgets; a frozen profile supplies those only after an accepted baseline exists.
+    struct AdaptiveCapturePolicy: Sendable {
+        let reconstructionMethod: String
+        let internalTiers: [InternalTier]
+        let minimumTierDwellSeconds: Double
+        let maximumTierTransitions: Int
+        let maximumVisualSamples: Int
+        let maximumVisualSampleDrainSeconds: Double
+
+        static let minimumTierDwellSeconds = 5.0
+        static let maximumTierTransitions = 36
+        static let maximumVisualSamples = 2
+        static let maximumVisualSampleDrainSeconds = 5.0
+
+        init(reconstructionMethod: String, internalTiers: [InternalTier],
+             minimumTierDwellSeconds: Double = 5.0,
+             maximumTierTransitions: Int = 36,
+             maximumVisualSamples: Int = 2,
+             maximumVisualSampleDrainSeconds: Double = 5.0) {
+            self.reconstructionMethod = reconstructionMethod
+            self.internalTiers = internalTiers
+            self.minimumTierDwellSeconds = minimumTierDwellSeconds
+            self.maximumTierTransitions = maximumTierTransitions
+            self.maximumVisualSamples = maximumVisualSamples
+            self.maximumVisualSampleDrainSeconds = maximumVisualSampleDrainSeconds
+        }
+    }
+
     struct Source: Sendable {
         let commit: String
         let buildID: String
@@ -127,6 +175,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     }
 
     struct Metadata: Sendable {
+        let captureID: UUID
         let evidenceScope: EvidenceScope
         let hostProfile: HostProfile
         let source: Source
@@ -134,6 +183,22 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let routeSHA256: String
         let workloadSHA256: String
         let target: Target
+        let adaptiveCapturePolicy: AdaptiveCapturePolicy?
+
+        init(evidenceScope: EvidenceScope, hostProfile: HostProfile, source: Source,
+             hardwareReportSHA256: String, routeSHA256: String, workloadSHA256: String,
+             target: Target, adaptiveCapturePolicy: AdaptiveCapturePolicy? = nil,
+             captureID: UUID = UUID()) {
+            self.captureID = captureID
+            self.evidenceScope = evidenceScope
+            self.hostProfile = hostProfile
+            self.source = source
+            self.hardwareReportSHA256 = hardwareReportSHA256
+            self.routeSHA256 = routeSHA256
+            self.workloadSHA256 = workloadSHA256
+            self.target = target
+            self.adaptiveCapturePolicy = adaptiveCapturePolicy
+        }
     }
 
     struct Limits: Sendable {
@@ -170,6 +235,9 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let callbacksReceived: Int
         let missingGPUCompletions: Int
         let missingPixelDigests: Int
+        let missingVisualSamples: Int
+        let invalidVisualSamples: Int
+        let visualSampleCount: Int
         let missingPresentationCallbacks: Int
         let invalidFrameRecords: Int
         let invalidPresentationRecords: Int
@@ -181,13 +249,17 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let invalidPairs: UInt64
         let segmentBreaks: UInt64
         let serializationFailed: Bool
+        let adaptiveCapture: Bool
 
         /// True only when the retained source events are sufficient for a complete capture.
         /// The downstream ledger producer remains the authority for joined-frame consistency.
         var captureEvidenceComplete: Bool {
             finalized && ledgerJSONL != nil && droppedEvents == 0 && invalidTimestamps == 0
                 && invalidPairs == 0 && segmentBreaks == 0 && missingGPUCompletions == 0
-                && missingPixelDigests == 0 && missingPresentationCallbacks == 0
+                && (adaptiveCapture
+                    ? missingVisualSamples == 0 && invalidVisualSamples == 0
+                    : missingPixelDigests == 0)
+                && missingPresentationCallbacks == 0
                 && invalidFrameRecords == 0 && invalidPresentationRecords == 0
                 && frameWindowCovered && presentationWindowCovered
                 && callbacksReceived == presentationRequests
@@ -197,6 +269,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     private struct GPUSample {
         let startSeconds: Double
         let endSeconds: Double
+        let completedAtRouteSeconds: Double?
     }
 
     private struct FrameRecord {
@@ -214,6 +287,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let drawableHeight: Int
         let internalPixelSHA256: String?
         let outputPixelSHA256: String?
+        let internalTierID: String?
+        let transitionReason: TierTransitionReason?
+        let frameOutputMode: OutputMode?
+        let reconstructionMethod: String?
     }
 
     private struct RepeatRecord {
@@ -231,9 +308,18 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let presentedAtSeconds: Double
     }
 
+    private struct PixelSampleRecord {
+        let sampleID: String
+        let identity: FrameIdentity
+        let presentationToken: UInt64
+        let sampledAtSeconds: Double
+        let internalPixelSHA256: String
+        let outputPixelSHA256: String
+    }
+
     private let metadata: Metadata
     private let limits: Limits
-    private let captureID = UUID()
+    private let captureID: UUID
     private let admissionGate = NativeFrameDiagnosticAdmissionGate()
     private let lock = NSLock()
     private var invalidTimestampCount: Int64 = 0
@@ -241,7 +327,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     private var frames: [FrameRecord] = []
     private var repeats: [RepeatRecord] = []
     private var callbacks: [CallbackRecord] = []
+    private var pixelSamples: [PixelSampleRecord] = []
     private var segmentBreakCount: UInt64 = 0
+    private var lastTierTransitionSeconds: Double?
+    private var tierTransitionCount = 0
     private var isFinalized = false
 
     /// Record calls rejected after finalization admission closed. These are separate from the
@@ -255,6 +344,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         }
         self.metadata = metadata
         self.limits = limits
+        self.captureID = metadata.captureID
         // Reserve capture capacity off the render path so successful record calls do not grow
         // arrays or allocate their backing storage while a frame is being submitted.
         frames.reserveCapacity(limits.maximumRequests)
@@ -274,7 +364,9 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                            internalWidth: Int?, internalHeight: Int?,
                            outputWidth: Int?, outputHeight: Int?,
                            drawableWidth: Int, drawableHeight: Int,
-                           internalPixelSHA256: String?, outputPixelSHA256: String?) -> RenderReceipt? {
+                           internalPixelSHA256: String?, outputPixelSHA256: String?,
+                           internalTierID: String? = nil, transitionReason: TierTransitionReason? = nil,
+                           outputMode: OutputMode? = nil, reconstructionMethod: String? = nil) -> RenderReceipt? {
         guard admissionGate.enter() else { return nil }
         defer { admissionGate.leave() }
         guard lock.try() else {
@@ -300,6 +392,20 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             noteDrop(submission: true)
             return nil
         }
+        guard Self.validFrameContract(metadata: metadata, elapsedSeconds: elapsedSeconds,
+                                      internalPixelSHA256: internalPixelSHA256,
+                                      outputPixelSHA256: outputPixelSHA256,
+                                      internalWidth: internalWidth, internalHeight: internalHeight,
+                                      outputWidth: outputWidth, outputHeight: outputHeight,
+                                      drawableWidth: drawableWidth, drawableHeight: drawableHeight,
+                                      internalTierID: internalTierID, transitionReason: transitionReason,
+                                      outputMode: outputMode, reconstructionMethod: reconstructionMethod,
+                                      previousFrame: frames.last, lastTierTransitionSeconds: lastTierTransitionSeconds,
+                                      tierTransitionCount: tierTransitionCount) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            noteDrop(submission: true)
+            return nil
+        }
         guard frames.count + repeats.count < limits.maximumRequests else {
             noteDrop(submission: true)
             return nil
@@ -315,7 +421,17 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                                   outputWidth: outputWidth, outputHeight: outputHeight,
                                   drawableWidth: drawableWidth, drawableHeight: drawableHeight,
                                   internalPixelSHA256: internalPixelSHA256,
-                                  outputPixelSHA256: outputPixelSHA256))
+                                  outputPixelSHA256: outputPixelSHA256,
+                                  internalTierID: internalTierID,
+                                  transitionReason: transitionReason,
+                                  frameOutputMode: outputMode,
+                                  reconstructionMethod: reconstructionMethod))
+        if transitionReason == .initial {
+            lastTierTransitionSeconds = elapsedSeconds
+        } else if transitionReason == .reduceInternalResolution || transitionReason == .restoreInternalResolution {
+            tierTransitionCount += 1
+            lastTierTransitionSeconds = elapsedSeconds
+        }
         return RenderReceipt(frame: identity,
                              presentationToken: PresentationToken(captureID: captureID, value: tokenValue))
     }
@@ -323,7 +439,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     /// Associates an actual command-buffer GPU timing pair with a submitted frame. Missing GPU
     /// timing is left absent; this collector never substitutes CPU time or completion time.
     @discardableResult
-    func recordGPUCompletion(for frame: FrameIdentity, startSeconds: Double, endSeconds: Double) -> Bool {
+    func recordGPUCompletion(for frame: FrameIdentity, startSeconds: Double, endSeconds: Double,
+                             completedAtRouteSeconds: Double? = nil) -> Bool {
         guard admissionGate.enter() else { return false }
         defer { admissionGate.leave() }
         guard lock.try() else {
@@ -342,7 +459,18 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             noteDrop()
             return false
         }
-        guard Self.validPair(startSeconds, endSeconds), startSeconds > 0 else {
+        let completionTimeIsValid: Bool
+        if let policy = metadata.adaptiveCapturePolicy {
+            if let completedAtRouteSeconds {
+                completionTimeIsValid = Self.validDrainTime(completedAtRouteSeconds, policy: policy)
+                    && completedAtRouteSeconds >= frames[Int(frame.frameID - 1)].elapsedSeconds
+            } else {
+                completionTimeIsValid = false
+            }
+        } else {
+            completionTimeIsValid = completedAtRouteSeconds == nil
+        }
+        guard Self.validPair(startSeconds, endSeconds), startSeconds > 0, completionTimeIsValid else {
             OSAtomicIncrement64Barrier(&invalidPairCount)
             noteDrop()
             return false
@@ -353,7 +481,72 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             noteDrop()
             return false
         }
-        frames[index].gpu = GPUSample(startSeconds: startSeconds, endSeconds: endSeconds)
+        frames[index].gpu = GPUSample(startSeconds: startSeconds, endSeconds: endSeconds,
+                                      completedAtRouteSeconds: completedAtRouteSeconds)
+        return true
+    }
+
+    /// Records a sparse decoded-pixel sample after GPU completion. The collector accepts only
+    /// digests and joins the sample to the original frame and presentation identity; it never
+    /// reads a drawable or performs readback in the measured render call.
+    @discardableResult
+    func recordPixelSample(for frame: FrameIdentity, presentationToken: PresentationToken,
+                           sampleID: String, sampledAtSeconds: Double,
+                           internalWidth: Int, internalHeight: Int,
+                           outputWidth: Int, outputHeight: Int,
+                           internalPixelSHA256: String, outputPixelSHA256: String) -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
+        guard lock.try() else {
+            noteDrop()
+            return false
+        }
+        defer { lock.unlock() }
+        guard !isFinalized else {
+            noteDrop()
+            return false
+        }
+        guard let policy = metadata.adaptiveCapturePolicy,
+              frame.captureID == captureID, presentationToken.captureID == captureID, frame.frameID > 0,
+              frame.frameID <= UInt64(frames.count) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            return false
+        }
+        let record = frames[Int(frame.frameID - 1)]
+        let tokenMatchesFrame = record.presentationToken == presentationToken.value
+        let sampleIDBytes = sampleID.utf8
+        let hasTokenPrefix = sampleIDBytes.first.map { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+        } ?? false
+        guard record.identity == frame,
+              tokenMatchesFrame,
+              record.internalTierID != nil,
+              record.internalWidth == internalWidth, record.internalHeight == internalHeight,
+              record.outputWidth == outputWidth, record.outputHeight == outputHeight,
+              outputWidth == metadata.target.outputWidth, outputHeight == metadata.target.outputHeight,
+              Self.validDigest(internalPixelSHA256), Self.validDigest(outputPixelSHA256),
+              Self.validDrainTime(sampledAtSeconds, policy: policy), sampledAtSeconds >= record.elapsedSeconds,
+              hasTokenPrefix, sampleIDBytes.count <= 128,
+              sampleIDBytes.dropFirst().allSatisfy({ byte in
+                  (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+                      || (byte >= 97 && byte <= 122) || byte == 45 || byte == 46 || byte == 95 || byte == 58
+              }) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            return false
+        }
+        guard pixelSamples.count < policy.maximumVisualSamples,
+              !pixelSamples.contains(where: { existing in
+                  existing.sampleID == sampleID || existing.identity.frameID == frame.frameID
+                      || frames.first(where: { $0.identity == existing.identity })?.internalTierID == record.internalTierID
+              }) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            return false
+        }
+        pixelSamples.append(PixelSampleRecord(sampleID: sampleID, identity: frame,
+                                              presentationToken: presentationToken.value,
+                                              sampledAtSeconds: sampledAtSeconds,
+                                              internalPixelSHA256: internalPixelSHA256,
+                                              outputPixelSHA256: outputPixelSHA256))
         return true
     }
 
@@ -471,6 +664,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let frames = self.frames
         let repeats = self.repeats
         let callbacks = self.callbacks
+        let pixelSamples = self.pixelSamples
         let segmentBreaks = segmentBreakCount
         let dropped = lossSnapshot.events
         let droppedSubmissions = lossSnapshot.submissions
@@ -479,17 +673,21 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         lock.unlock()
 
         let missingGPU = frames.lazy.filter { $0.gpu == nil }.count
-        let missingPixelDigests = frames.lazy.filter {
-            $0.internalPixelSHA256 == nil || $0.outputPixelSHA256 == nil
-        }.count
+        let missingPixelDigests = metadata.adaptiveCapturePolicy == nil
+            ? frames.lazy.filter { $0.internalPixelSHA256 == nil || $0.outputPixelSHA256 == nil }.count
+            : 0
         let requestCount = frames.count + repeats.count
         let joinedTokens = Set(callbacks.map(\.presentationToken))
         let missingCallbacks = max(0, requestCount - joinedTokens.count)
-        let invalidFrames = Self.invalidFrameCount(frames, target: metadata.target)
+        let invalidFrames = Self.invalidFrameCount(frames, target: metadata.target,
+                                                   adaptivePolicy: metadata.adaptiveCapturePolicy)
         let frameWindowCovered = Self.coversMeasuredWindow(frames.map(\.elapsedSeconds))
         let requestByToken = Self.requestsByToken(frames: frames, repeats: repeats)
         let invalidPresentations = Self.invalidPresentationCount(callbacks, requests: requestByToken,
                                                                  target: metadata.target)
+        let visualSampleStatus = Self.visualSampleStatus(pixelSamples, frames: frames, repeats: repeats,
+                                                         callbacks: callbacks, requests: requestByToken,
+                                                         target: metadata.target, policy: metadata.adaptiveCapturePolicy)
         let presentationWindowCovered = Self.coversMeasuredWindow(
             callbacks.filter { requestByToken[$0.presentationToken] != nil }
                 .map(\.presentedAtSeconds)
@@ -497,7 +695,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let encoded: Data?
         do {
             encoded = try Self.encodeLedger(metadata: metadata, frames: frames, repeats: repeats,
-                                            callbacks: callbacks, segmentBreaks: segmentBreaks,
+                                            callbacks: callbacks, pixelSamples: pixelSamples,
+                                            segmentBreaks: segmentBreaks,
                                             droppedEvents: dropped, invalidTimestamps: invalidTimestamps,
                                             invalidPairs: invalidPairs)
         } catch {
@@ -508,6 +707,9 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                       presentationRequests: requestCount, callbacksReceived: callbacks.count,
                       missingGPUCompletions: missingGPU,
                       missingPixelDigests: missingPixelDigests,
+                      missingVisualSamples: visualSampleStatus.missing,
+                      invalidVisualSamples: visualSampleStatus.invalid,
+                      visualSampleCount: pixelSamples.count,
                       missingPresentationCallbacks: missingCallbacks,
                       invalidFrameRecords: invalidFrames,
                       invalidPresentationRecords: invalidPresentations,
@@ -515,7 +717,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                       presentationWindowCovered: presentationWindowCovered,
                       droppedEvents: dropped, droppedSubmissions: droppedSubmissions,
                       invalidTimestamps: invalidTimestamps, invalidPairs: invalidPairs,
-                      segmentBreaks: segmentBreaks, serializationFailed: encoded == nil)
+                      segmentBreaks: segmentBreaks, serializationFailed: encoded == nil,
+                      adaptiveCapture: metadata.adaptiveCapturePolicy != nil)
     }
 
     private func noteDrop(submission: Bool = false) {
@@ -530,12 +733,26 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         case .synthetic:
             physicalPairIsValid = metadata.evidenceScope == .synthetic
         case .m1Max32GB:
-            physicalPairIsValid = metadata.evidenceScope == .physical
-                && target.targetFPS == 60 && target.outputMode == .native
-                && (target.internalWidth, target.internalHeight, target.outputWidth, target.outputHeight)
-                    == (3840, 2160, 3840, 2160)
+            if let policy = metadata.adaptiveCapturePolicy {
+                physicalPairIsValid = metadata.evidenceScope == .physical
+                    && target.targetFPS == 60 && target.outputMode == .reconstructed
+                    && (target.outputWidth, target.outputHeight) == (3840, 2160)
+                    && policy.reconstructionMethod == policy.reconstructionMethod.trimmingCharacters(in: .whitespacesAndNewlines)
+                    && !policy.reconstructionMethod.isEmpty
+                    && policy.internalTiers == InternalTier.adaptiveM1MaxTiers
+                    && policy.minimumTierDwellSeconds == AdaptiveCapturePolicy.minimumTierDwellSeconds
+                    && policy.maximumTierTransitions == AdaptiveCapturePolicy.maximumTierTransitions
+                    && policy.maximumVisualSamples == AdaptiveCapturePolicy.maximumVisualSamples
+                    && policy.maximumVisualSampleDrainSeconds == AdaptiveCapturePolicy.maximumVisualSampleDrainSeconds
+            } else {
+                physicalPairIsValid = metadata.evidenceScope == .physical
+                    && target.targetFPS == 60 && target.outputMode == .native
+                    && (target.internalWidth, target.internalHeight, target.outputWidth, target.outputHeight)
+                        == (3840, 2160, 3840, 2160)
+            }
         case .baseM18GB:
-            physicalPairIsValid = metadata.evidenceScope == .physical
+            physicalPairIsValid = metadata.adaptiveCapturePolicy == nil
+                && metadata.evidenceScope == .physical
                 && target.targetFPS == 30 && target.outputMode == .reconstructed
                 && target.outputWidth == 3840 && target.outputHeight == 2160
                 && target.internalWidth < target.outputWidth && target.internalHeight < target.outputHeight
@@ -573,8 +790,46 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return value > 0
     }
 
+    private static func validFrameContract(metadata: Metadata, elapsedSeconds: Double,
+                                           internalPixelSHA256: String?, outputPixelSHA256: String?,
+                                           internalWidth: Int?, internalHeight: Int?,
+                                           outputWidth: Int?, outputHeight: Int?,
+                                           drawableWidth: Int, drawableHeight: Int,
+                                           internalTierID: String?, transitionReason: TierTransitionReason?,
+                                           outputMode: OutputMode?, reconstructionMethod: String?,
+                                           previousFrame: FrameRecord?, lastTierTransitionSeconds: Double?,
+                                           tierTransitionCount: Int) -> Bool {
+        guard let policy = metadata.adaptiveCapturePolicy else {
+            return internalTierID == nil && transitionReason == nil && outputMode == nil
+                && reconstructionMethod == nil
+        }
+        guard let internalTierID,
+              internalPixelSHA256 == nil, outputPixelSHA256 == nil,
+              outputMode == metadata.target.outputMode,
+              reconstructionMethod == policy.reconstructionMethod,
+              outputWidth == metadata.target.outputWidth, outputHeight == metadata.target.outputHeight,
+              drawableWidth == metadata.target.outputWidth, drawableHeight == metadata.target.outputHeight,
+              let tier = policy.internalTiers.first(where: { $0.id == internalTierID }),
+              internalWidth == tier.width, internalHeight == tier.height else { return false }
+        guard let previousFrame else { return transitionReason == .initial }
+        guard let previousTierID = previousFrame.internalTierID,
+              let previousTier = policy.internalTiers.first(where: { $0.id == previousTierID }) else { return false }
+        if tier.id == previousTier.id { return transitionReason == nil }
+        guard transitionReason == (tier.qualityRank < previousTier.qualityRank
+                                   ? .reduceInternalResolution : .restoreInternalResolution),
+              tierTransitionCount < policy.maximumTierTransitions else { return false }
+        let previousTransitionTime = lastTierTransitionSeconds ?? previousFrame.elapsedSeconds
+        return elapsedSeconds - previousTransitionTime >= policy.minimumTierDwellSeconds
+    }
+
     private static func validRouteTime(_ value: Double) -> Bool {
         value.isFinite && value >= measuredWindowStart && value <= measuredWindowEnd
+    }
+
+    private static func validDrainTime(_ value: Double?, policy: AdaptiveCapturePolicy) -> Bool {
+        guard let value, value.isFinite else { return false }
+        return value >= measuredWindowStart
+            && value <= measuredWindowEnd + policy.maximumVisualSampleDrainSeconds
     }
 
     private static func validPair(_ start: Double, _ end: Double) -> Bool {
@@ -588,15 +843,21 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return first <= measuredWindowStart + 1 && last >= measuredWindowEnd - 1
     }
 
-    private static func invalidFrameCount(_ frames: [FrameRecord], target: Target) -> Int {
+    private static func invalidFrameCount(_ frames: [FrameRecord], target: Target,
+                                          adaptivePolicy: AdaptiveCapturePolicy?) -> Int {
         var invalid = 0
         var previousElapsed: Double?
         for frame in frames {
             if let previousElapsed, frame.elapsedSeconds <= previousElapsed { invalid += 1 }
             previousElapsed = frame.elapsedSeconds
-            if frame.internalWidth != target.internalWidth || frame.internalHeight != target.internalHeight
-                || frame.outputWidth != target.outputWidth || frame.outputHeight != target.outputHeight
-                || frame.drawableWidth != target.outputWidth || frame.drawableHeight != target.outputHeight {
+            let invalidInternal = adaptivePolicy == nil
+                ? frame.internalWidth != target.internalWidth || frame.internalHeight != target.internalHeight
+                : !(adaptivePolicy?.internalTiers.contains(where: {
+                    $0.id == frame.internalTierID && $0.width == frame.internalWidth && $0.height == frame.internalHeight
+                }) ?? false)
+            let invalidOutput = frame.outputWidth != target.outputWidth || frame.outputHeight != target.outputHeight
+                || frame.drawableWidth != target.outputWidth || frame.drawableHeight != target.outputHeight
+            if invalidInternal || invalidOutput {
                 invalid += 1
             }
         }
@@ -656,8 +917,57 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return invalid
     }
 
+    private struct VisualSampleStatus {
+        let missing: Int
+        let invalid: Int
+    }
+
+    private static func visualSampleStatus(_ samples: [PixelSampleRecord], frames: [FrameRecord],
+                                           repeats: [RepeatRecord], callbacks: [CallbackRecord],
+                                           requests: [UInt64: (frameID: UInt64, elapsedSeconds: Double,
+                                                              drawableWidth: Int, drawableHeight: Int)], target: Target,
+                                           policy: AdaptiveCapturePolicy?) -> VisualSampleStatus {
+        guard let policy else { return VisualSampleStatus(missing: 0, invalid: 0) }
+        let framesByID = Dictionary(uniqueKeysWithValues: frames.map { ($0.identity.frameID, $0) })
+        let callbacksByToken = Dictionary(callbacks.map { ($0.presentationToken, $0) }, uniquingKeysWith: { first, _ in first })
+        let presentedFreshFrames = Set(callbacks.compactMap { requests[$0.presentationToken]?.frameID })
+        let usedTiers = Set(frames.compactMap { presentedFreshFrames.contains($0.identity.frameID) ? $0.internalTierID : nil })
+        var validTiers = Set<String>()
+        var sampleIDs = Set<String>()
+        var sampledFrames = Set<UInt64>()
+        var invalid = 0
+        for sample in samples {
+            guard sampleIDs.insert(sample.sampleID).inserted,
+                  sampledFrames.insert(sample.identity.frameID).inserted,
+                  let frame = framesByID[sample.identity.frameID],
+                  frame.identity == sample.identity,
+                  let request = requests[sample.presentationToken],
+                  request.frameID == frame.identity.frameID,
+                  let tierID = frame.internalTierID,
+                  !validTiers.contains(tierID),
+                  let gpuCompletion = frame.gpu?.completedAtRouteSeconds,
+                  sample.sampledAtSeconds >= gpuCompletion,
+                  let callback = callbacksByToken[sample.presentationToken],
+                  request.drawableWidth == target.outputWidth,
+                  request.drawableHeight == target.outputHeight,
+                  sample.sampledAtSeconds >= callback.presentedAtSeconds,
+                  Self.validDrainTime(sample.sampledAtSeconds, policy: policy),
+                  Self.validDigest(sample.internalPixelSHA256), Self.validDigest(sample.outputPixelSHA256),
+                  frame.internalWidth == policy.internalTiers.first(where: { $0.id == tierID })?.width,
+                  frame.internalHeight == policy.internalTiers.first(where: { $0.id == tierID })?.height,
+                  frame.outputWidth == target.outputWidth,
+                  frame.outputHeight == target.outputHeight else {
+                invalid += 1
+                continue
+            }
+            validTiers.insert(tierID)
+        }
+        return VisualSampleStatus(missing: usedTiers.subtracting(validTiers).count, invalid: invalid)
+    }
+
     private static func encodeLedger(metadata: Metadata, frames: [FrameRecord], repeats: [RepeatRecord],
-                                     callbacks: [CallbackRecord], segmentBreaks: UInt64,
+                                     callbacks: [CallbackRecord], pixelSamples: [PixelSampleRecord],
+                                     segmentBreaks: UInt64,
                                      droppedEvents: UInt64, invalidTimestamps: UInt64,
                                      invalidPairs: UInt64) throws -> Data {
         let encoder = JSONEncoder()
@@ -674,7 +984,11 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
         try appendLine(Header(metadata))
         for frame in frames {
-            try appendLine(RenderEvent(frame))
+            if metadata.adaptiveCapturePolicy == nil {
+                try appendLine(RenderEvent(frame))
+            } else {
+                try appendLine(AdaptiveRenderEvent(frame))
+            }
         }
         for repeated in repeats {
             try appendLine(RepeatEvent(repeated))
@@ -682,17 +996,36 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         for callback in callbacks {
             try appendLine(PresentedEvent(callback))
         }
+        if let policy = metadata.adaptiveCapturePolicy {
+            for sample in pixelSamples {
+                try appendLine(VisualSampleEvent(captureID: metadata.captureID, sample: sample, frames: frames,
+                                                 policy: policy))
+            }
+        }
         // The existing v1 ledger has no generic dropped-event counter. Use its conservative
         // incompleteness sentinel for any collector loss; Report retains the exact drop count.
         let excluded = droppedEvents == 0 ? UInt64(0) : max(1, droppedEvents)
-        try appendLine(SummaryEvent(acceptedSubmissions: frames.count + repeats.count,
-                                    renderedFrames: frames.count,
-                                    presentationRequests: frames.count + repeats.count,
-                                    callbacksReceived: callbacks.count,
-                                    excludedSubmissions: excluded,
-                                    invalidTimestamps: invalidTimestamps,
-                                    invalidPairs: invalidPairs,
-                                    segmentBreaks: segmentBreaks))
+        if let policy = metadata.adaptiveCapturePolicy {
+            try appendLine(AdaptiveSummaryEvent(acceptedSubmissions: frames.count + repeats.count,
+                                                renderedFrames: frames.count,
+                                                presentationRequests: frames.count + repeats.count,
+                                                callbacksReceived: callbacks.count,
+                                                excludedSubmissions: excluded,
+                                                invalidTimestamps: invalidTimestamps,
+                                                invalidPairs: invalidPairs,
+                                                segmentBreaks: segmentBreaks,
+                                                visualSamplesRecorded: pixelSamples.count,
+                                                visualSampleDrainSeconds: policy.maximumVisualSampleDrainSeconds))
+        } else {
+            try appendLine(SummaryEvent(acceptedSubmissions: frames.count + repeats.count,
+                                        renderedFrames: frames.count,
+                                        presentationRequests: frames.count + repeats.count,
+                                        callbacksReceived: callbacks.count,
+                                        excludedSubmissions: excluded,
+                                        invalidTimestamps: invalidTimestamps,
+                                        invalidPairs: invalidPairs,
+                                        segmentBreaks: segmentBreaks))
+        }
         return output
     }
 
@@ -701,35 +1034,37 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     }
 
     private struct Header: Encodable {
-        let kind = "physicalMacFrameEvents"
-        let schemaVersion = 1
-        private let evidenceScope: EvidenceScope
-        private let hostProfile: HostProfile
-        private let source: SourceValue
-        private let hardwareReportSha256: String
-        private let routeSha256: String
-        private let workloadSha256: String
-        private let protocolValue: ProtocolValue
-        private let target: TargetValue
-        private let clockDomains: ClockDomains
+        private let metadata: Metadata
 
         private enum CodingKeys: String, CodingKey {
-            case kind, schemaVersion, evidenceScope, hostProfile, source
-            case hardwareReportSha256, routeSha256, workloadSha256
-            case protocolValue = "protocol"
-            case target, clockDomains
+            case kind, schemaVersion, captureId, evidenceScope, hostProfile, source, hardwareReportSha256
+            case routeSha256, workloadSha256, protocolValue = "protocol", target, clockDomains, capturePolicy
         }
 
-        init(_ metadata: Metadata) {
-            evidenceScope = metadata.evidenceScope
-            hostProfile = metadata.hostProfile
-            source = SourceValue(metadata.source)
-            hardwareReportSha256 = metadata.hardwareReportSHA256
-            routeSha256 = metadata.routeSHA256
-            workloadSha256 = metadata.workloadSHA256
-            target = TargetValue(metadata.target)
-            protocolValue = ProtocolValue()
-            clockDomains = ClockDomains()
+        init(_ metadata: Metadata) { self.metadata = metadata }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode("physicalMacFrameEvents", forKey: .kind)
+            try container.encode(metadata.adaptiveCapturePolicy == nil ? 1 : 2, forKey: .schemaVersion)
+            if metadata.adaptiveCapturePolicy != nil {
+                try container.encode(metadata.captureID.uuidString.lowercased(), forKey: .captureId)
+            }
+            try container.encode(metadata.evidenceScope, forKey: .evidenceScope)
+            try container.encode(metadata.hostProfile, forKey: .hostProfile)
+            try container.encode(SourceValue(metadata.source), forKey: .source)
+            try container.encode(metadata.hardwareReportSHA256, forKey: .hardwareReportSha256)
+            try container.encode(metadata.routeSHA256, forKey: .routeSha256)
+            try container.encode(metadata.workloadSHA256, forKey: .workloadSha256)
+            try container.encode(ProtocolValue(), forKey: .protocolValue)
+            try container.encode(ClockDomains(), forKey: .clockDomains)
+            if let adaptivePolicy = metadata.adaptiveCapturePolicy {
+                try container.encode(AdaptiveTargetValue(metadata.target, reconstructionMethod: adaptivePolicy.reconstructionMethod),
+                                     forKey: .target)
+                try container.encode(CapturePolicyValue(adaptivePolicy), forKey: .capturePolicy)
+            } else {
+                try container.encode(TargetValue(metadata.target), forKey: .target)
+            }
         }
 
         private struct SourceValue: Encodable {
@@ -761,6 +1096,53 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                 internalHeight = target.internalHeight
                 outputWidth = target.outputWidth
                 outputHeight = target.outputHeight
+            }
+        }
+
+        private struct AdaptiveTargetValue: Encodable {
+            let targetFPS: Int
+            let outputMode: OutputMode
+            let outputWidth: Int
+            let outputHeight: Int
+            let reconstructionMethod: String
+
+            init(_ target: Target, reconstructionMethod: String) {
+                targetFPS = target.targetFPS
+                outputMode = target.outputMode
+                outputWidth = target.outputWidth
+                outputHeight = target.outputHeight
+                self.reconstructionMethod = reconstructionMethod
+            }
+        }
+
+        private struct CapturePolicyValue: Encodable {
+            let contractVersion = 1
+            let internalTiers: [TierValue]
+            let minimumTierDwellSeconds: Double
+            let maximumTierTransitions: Int
+            let maximumVisualSamples: Int
+            let maximumVisualSampleDrainSeconds: Double
+
+            init(_ policy: AdaptiveCapturePolicy) {
+                internalTiers = policy.internalTiers.map(TierValue.init)
+                minimumTierDwellSeconds = policy.minimumTierDwellSeconds
+                maximumTierTransitions = policy.maximumTierTransitions
+                maximumVisualSamples = policy.maximumVisualSamples
+                maximumVisualSampleDrainSeconds = policy.maximumVisualSampleDrainSeconds
+            }
+        }
+
+        private struct TierValue: Encodable {
+            let id: String
+            let width: Int
+            let height: Int
+            let qualityRank: Int
+
+            init(_ tier: InternalTier) {
+                id = tier.id
+                width = tier.width
+                height = tier.height
+                qualityRank = tier.qualityRank
             }
         }
 
@@ -844,6 +1226,122 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         }
     }
 
+    private struct VisualSampleEvent: Encodable {
+        let type = "visualSample"
+        let captureId: String
+        let sampleId: String
+        let frameId: UInt64
+        let routeFrameId: String
+        let presentationToken: String
+        let sampledAtSeconds: Double
+        let internalWidth: Int
+        let internalHeight: Int
+        let outputWidth: Int
+        let outputHeight: Int
+        let internalPixelSha256: String
+        let outputPixelSha256: String
+
+        init(captureID: UUID, sample: PixelSampleRecord, frames: [FrameRecord], policy: AdaptiveCapturePolicy) {
+            let frame = frames[Int(sample.identity.frameID - 1)]
+            captureId = captureID.uuidString.lowercased()
+            sampleId = sample.sampleID
+            frameId = sample.identity.frameID
+            routeFrameId = "route-\(sample.identity.routeFrameID)"
+            presentationToken = "present-\(sample.presentationToken)"
+            sampledAtSeconds = sample.sampledAtSeconds
+            internalWidth = policy.internalTiers.first(where: { $0.id == frame.internalTierID })?.width ?? 0
+            internalHeight = policy.internalTiers.first(where: { $0.id == frame.internalTierID })?.height ?? 0
+            outputWidth = frame.outputWidth ?? 0
+            outputHeight = frame.outputHeight ?? 0
+            internalPixelSha256 = sample.internalPixelSHA256
+            outputPixelSha256 = sample.outputPixelSHA256
+        }
+    }
+
+    private struct AdaptiveRenderEvent: Encodable {
+        let type = "render"
+        let frameId: UInt64
+        let routeFrameId: String
+        let presentationToken: String
+        let elapsedSeconds: Double
+        let cpuStartSeconds: Double
+        let cpuEndSeconds: Double
+        let gpuStartSeconds: Double?
+        let gpuEndSeconds: Double?
+        let gpuCompletedAtRouteSeconds: Double?
+        let internalWidth: Int?
+        let internalHeight: Int?
+        let outputWidth: Int?
+        let outputHeight: Int?
+        let drawableWidth: Int
+        let drawableHeight: Int
+        let internalPixelSha256: String?
+        let outputPixelSha256: String?
+        let internalTierId: String?
+        let transitionReason: String?
+        let outputMode: OutputMode?
+        let reconstructionMethod: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, frameId, routeFrameId, presentationToken, elapsedSeconds
+            case cpuStartSeconds, cpuEndSeconds, gpuStartSeconds, gpuEndSeconds
+            case gpuCompletedAtRouteSeconds
+            case internalWidth, internalHeight, outputWidth, outputHeight, drawableWidth, drawableHeight
+            case internalPixelSha256, outputPixelSha256, internalTierId, transitionReason, outputMode
+            case reconstructionMethod
+        }
+
+        init(_ frame: FrameRecord) {
+            frameId = frame.identity.frameID
+            routeFrameId = "route-\(frame.identity.routeFrameID)"
+            presentationToken = "present-\(frame.presentationToken)"
+            elapsedSeconds = frame.elapsedSeconds
+            cpuStartSeconds = frame.cpuStartSeconds
+            cpuEndSeconds = frame.cpuEndSeconds
+            gpuStartSeconds = frame.gpu?.startSeconds
+            gpuEndSeconds = frame.gpu?.endSeconds
+            gpuCompletedAtRouteSeconds = frame.gpu?.completedAtRouteSeconds
+            internalWidth = frame.internalWidth
+            internalHeight = frame.internalHeight
+            outputWidth = frame.outputWidth
+            outputHeight = frame.outputHeight
+            drawableWidth = frame.drawableWidth
+            drawableHeight = frame.drawableHeight
+            internalPixelSha256 = frame.internalPixelSHA256
+            outputPixelSha256 = frame.outputPixelSHA256
+            internalTierId = frame.internalTierID
+            transitionReason = frame.transitionReason?.rawValue
+            outputMode = frame.frameOutputMode
+            reconstructionMethod = frame.reconstructionMethod
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(type, forKey: .type)
+            try container.encode(frameId, forKey: .frameId)
+            try container.encode(routeFrameId, forKey: .routeFrameId)
+            try container.encode(presentationToken, forKey: .presentationToken)
+            try container.encode(elapsedSeconds, forKey: .elapsedSeconds)
+            try container.encode(cpuStartSeconds, forKey: .cpuStartSeconds)
+            try container.encode(cpuEndSeconds, forKey: .cpuEndSeconds)
+            try container.encode(gpuStartSeconds, forKey: .gpuStartSeconds)
+            try container.encode(gpuEndSeconds, forKey: .gpuEndSeconds)
+            try container.encode(gpuCompletedAtRouteSeconds, forKey: .gpuCompletedAtRouteSeconds)
+            try container.encode(internalWidth, forKey: .internalWidth)
+            try container.encode(internalHeight, forKey: .internalHeight)
+            try container.encode(outputWidth, forKey: .outputWidth)
+            try container.encode(outputHeight, forKey: .outputHeight)
+            try container.encode(drawableWidth, forKey: .drawableWidth)
+            try container.encode(drawableHeight, forKey: .drawableHeight)
+            try container.encode(internalPixelSha256, forKey: .internalPixelSha256)
+            try container.encode(outputPixelSha256, forKey: .outputPixelSha256)
+            try container.encode(internalTierId, forKey: .internalTierId)
+            try container.encode(transitionReason, forKey: .transitionReason)
+            try container.encode(outputMode, forKey: .outputMode)
+            try container.encode(reconstructionMethod, forKey: .reconstructionMethod)
+        }
+    }
+
     private struct RepeatEvent: Encodable {
         let type = "repeat"
         let frameId: UInt64
@@ -889,5 +1387,20 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let invalidPairs: UInt64
         let segmentBreaks: UInt64
         let offscreenSamples = 0
+    }
+
+    private struct AdaptiveSummaryEvent: Encodable {
+        let type = "summary"
+        let acceptedSubmissions: Int
+        let renderedFrames: Int
+        let presentationRequests: Int
+        let callbacksReceived: Int
+        let excludedSubmissions: UInt64
+        let invalidTimestamps: UInt64
+        let invalidPairs: UInt64
+        let segmentBreaks: UInt64
+        let offscreenSamples = 0
+        let visualSamplesRecorded: Int
+        let visualSampleDrainSeconds: Double
     }
 }

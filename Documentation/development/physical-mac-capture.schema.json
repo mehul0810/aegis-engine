@@ -52,8 +52,10 @@
         "measuredSeconds": { "const": 180 },
         "targetFPS": { "enum": [30, 60] },
         "outputMode": { "enum": ["native", "reconstructed"] },
-        "internalWidth": { "type": "integer", "minimum": 1 },
-        "internalHeight": { "type": "integer", "minimum": 1 },
+        "internalWidth": { "type": "integer", "minimum": 1,
+          "description": "Initial internal render width. Adaptive M1 Max captures use one frozen v2 tier; later frame dimensions are recorded per frame in the ledger." },
+        "internalHeight": { "type": "integer", "minimum": 1,
+          "description": "Initial internal render height. Adaptive M1 Max captures use one frozen v2 tier; later frame dimensions are recorded per frame in the ledger." },
         "outputWidth": { "const": 3840 },
         "outputHeight": { "const": 2160 },
         "reconstructionMethod": { "type": ["string", "null"], "maxLength": 128 },
@@ -133,7 +135,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "description": "Optional bundle-relative directory from the v1 frame-ledger producer. When present, it must contain producer-evidence.json, rendered-frames.csv, presentations.csv, and route-frame-identities.csv; the reporter validates their identity and digests. Omit only for legacy pre-ledger captures."
+      "description": "Optional bundle-relative directory from the versioned frame-ledger producer. V1 contains producer-evidence.json, rendered-frames.csv, presentations.csv, and route-frame-identities.csv. Adaptive M1 Max v2 also contains visual-samples.csv and is required for reconstructed 4K/60. The reporter validates the version, identities, dimensions, and digests. Omit only for legacy pre-ledger or fixed-mode captures."
     },
     "pixelEvidence": {
       "type": "object",
@@ -148,8 +150,38 @@
   },
   "allOf": [
     {
-      "if": { "properties": { "hostProfile": { "const": "m1_max_32gb" } }, "required": ["hostProfile"] },
-      "then": { "properties": { "capture": { "properties": { "targetFPS": { "const": 60 }, "outputMode": { "const": "native" } } } } }
+      "if": {
+        "properties": {
+          "hostProfile": { "const": "m1_max_32gb" },
+          "capture": { "properties": { "outputMode": { "const": "native" } }, "required": ["outputMode"] }
+        },
+        "required": ["hostProfile", "capture"]
+      },
+      "then": { "properties": { "capture": { "properties": { "targetFPS": { "const": 60 } } } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "hostProfile": { "const": "m1_max_32gb" },
+          "capture": { "properties": { "outputMode": { "const": "reconstructed" } }, "required": ["outputMode"] }
+        },
+        "required": ["hostProfile", "capture"]
+      },
+      "then": {
+        "required": ["frameLedgerPath"],
+        "properties": {
+          "capture": {
+            "properties": {
+              "targetFPS": { "const": 60 },
+              "reconstructionMethod": { "type": "string", "minLength": 1, "maxLength": 128 }
+            }
+          }
+        },
+        "oneOf": [
+          { "properties": { "capture": { "properties": { "internalWidth": { "const": 1920 }, "internalHeight": { "const": 1080 } } } } },
+          { "properties": { "capture": { "properties": { "internalWidth": { "const": 2560 }, "internalHeight": { "const": 1440 } } } } }
+        ]
+      }
     },
     {
       "if": { "properties": { "hostProfile": { "const": "base_m1_8gb" } }, "required": ["hostProfile"] },
