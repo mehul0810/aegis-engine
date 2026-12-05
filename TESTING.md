@@ -33,6 +33,12 @@ After the release build, run the same synthetic asset-report fixture as baseline
 
     bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
 
-To include the headless rig regressions, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. Blender 5.3.0 and its bundled Python 3.13.13 with OpenUSD 26.08 were exercised locally.
+To include the headless rig regressions, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. The runner accepts Blender 5.3.x and OpenUSD 26.08. Blender 5.3.0 with its bundled Python 3.13.13 and OpenUSD 26.08 were exercised locally. Other versions fail the requested fixture before it runs.
 
 The runner prints versions and elapsed time for each requested fixture. It reports a skip for each omitted tool path and exits with a failure if the benchmark or any requested fixture fails.
+
+Check runner version dispatch without installing either tool:
+
+    python3 Scripts/test-asset-regression-tool-versions.py
+
+This regression uses stub executables. Its fixture calls deliberately fail with a message that they were not run, so these checks cover routing and refusal behavior without claiming tool qualification.
