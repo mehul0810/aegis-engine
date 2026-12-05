@@ -1,0 +1,611 @@
+import Foundation
+import Dispatch
+import Metal
+import QuartzCore
+
+/// Bounded admission for host callback registration. Records are added only after the collector
+/// accepts them, and finalization waits for synchronous handler installation to leave this gate.
+/// Its lock is never held while Metal handlers are installed or while callbacks run.
+final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
+    enum CloseResult: Equatable {
+        case ready
+        case timedOut(activeRecords: Int, activeRegistrations: Int)
+        case alreadyFinalizing
+        case alreadyFinalized
+    }
+
+    private let lock = NSLock()
+    private let admittedCalls = DispatchGroup()
+    private var closed = false
+    private var finalizationClaimed = false
+    private var finalized = false
+    private var activeRecords = 0
+    private var activeRegistrations = 0
+    private var postCutoffRejectionCount: UInt64 = 0
+    private var acceptedFrames: [NativeFrameDiagnosticCollector.FrameIdentity:
+                                 NativeFrameDiagnosticCollector.PresentationToken] = [:]
+    private var acceptedPresentations: Set<NativeFrameDiagnosticCollector.PresentationToken> = []
+    private var registeredGPUFrames: Set<NativeFrameDiagnosticCollector.FrameIdentity> = []
+    private var registeredPresentations: Set<NativeFrameDiagnosticCollector.PresentationToken> = []
+
+    init(maximumRequests: Int) {
+        acceptedFrames.reserveCapacity(maximumRequests)
+        acceptedPresentations.reserveCapacity(maximumRequests)
+        registeredGPUFrames.reserveCapacity(maximumRequests)
+        registeredPresentations.reserveCapacity(maximumRequests)
+    }
+
+    func beginRecord() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else {
+            notePostCutoffRejection()
+            return false
+        }
+        activeRecords += 1
+        admittedCalls.enter()
+        return true
+    }
+
+    func beginRepeatRecord(for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else {
+            notePostCutoffRejection()
+            return false
+        }
+        guard acceptedFrames[frame] != nil else { return false }
+        activeRecords += 1
+        admittedCalls.enter()
+        return true
+    }
+
+    func finishFreshRecord(_ receipt: NativeFrameDiagnosticCollector.RenderReceipt?) {
+        lock.lock()
+        if let receipt {
+            acceptedFrames[receipt.frame] = receipt.presentationToken
+            acceptedPresentations.insert(receipt.presentationToken)
+        }
+        finishRecordLocked()
+        admittedCalls.leave()
+        lock.unlock()
+    }
+
+    func finishRepeatRecord(_ token: NativeFrameDiagnosticCollector.PresentationToken?) {
+        lock.lock()
+        if let token { acceptedPresentations.insert(token) }
+        finishRecordLocked()
+        admittedCalls.leave()
+        lock.unlock()
+    }
+
+    func finishRecord() {
+        lock.lock()
+        finishRecordLocked()
+        admittedCalls.leave()
+        lock.unlock()
+    }
+
+    func reserveFreshCallbacks(frame: NativeFrameDiagnosticCollector.FrameIdentity,
+                               presentation: NativeFrameDiagnosticCollector.PresentationToken)
+        -> NativeFrameDiagnosticCaptureSession.CallbackRegistrationResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else {
+            notePostCutoffRejection()
+            return .rejected(.finalized)
+        }
+        guard acceptedFrames[frame] == presentation else {
+            return .rejected(.unacceptedReceipt)
+        }
+        guard !registeredGPUFrames.contains(frame), !registeredPresentations.contains(presentation) else {
+            return .rejected(.alreadyRegistered)
+        }
+        registeredGPUFrames.insert(frame)
+        registeredPresentations.insert(presentation)
+        activeRegistrations += 1
+        admittedCalls.enter()
+        return .registered
+    }
+
+    func reservePresentation(_ presentation: NativeFrameDiagnosticCollector.PresentationToken)
+        -> NativeFrameDiagnosticCaptureSession.CallbackRegistrationResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else {
+            notePostCutoffRejection()
+            return .rejected(.finalized)
+        }
+        guard acceptedPresentations.contains(presentation) else {
+            return .rejected(.unacceptedReceipt)
+        }
+        guard !registeredPresentations.contains(presentation) else {
+            return .rejected(.alreadyRegistered)
+        }
+        registeredPresentations.insert(presentation)
+        activeRegistrations += 1
+        admittedCalls.enter()
+        return .registered
+    }
+
+    func finishRegistration() {
+        lock.lock()
+        precondition(activeRegistrations > 0)
+        activeRegistrations -= 1
+        admittedCalls.leave()
+        lock.unlock()
+    }
+
+    /// Closes admission even if the bounded drain times out. Existing operations remain owners
+    /// until they leave; a later call can claim finalization after they complete.
+    func closeAndWait(until deadline: DispatchTime,
+                      onWaiting: (() -> Void)? = nil) -> CloseResult {
+        lock.lock()
+        guard !finalized else {
+            lock.unlock()
+            return .alreadyFinalized
+        }
+        guard !finalizationClaimed else {
+            lock.unlock()
+            return .alreadyFinalizing
+        }
+        closed = true
+        let hasAdmittedCalls = activeRecords > 0 || activeRegistrations > 0
+        lock.unlock()
+
+        if hasAdmittedCalls {
+            onWaiting?()
+            _ = admittedCalls.wait(timeout: deadline)
+        }
+
+        lock.lock()
+        guard !finalized else {
+            lock.unlock()
+            return .alreadyFinalized
+        }
+        guard !finalizationClaimed else {
+            lock.unlock()
+            return .alreadyFinalizing
+        }
+        guard activeRecords == 0, activeRegistrations == 0 else {
+            let result = CloseResult.timedOut(activeRecords: activeRecords,
+                                              activeRegistrations: activeRegistrations)
+            lock.unlock()
+            return result
+        }
+        finalizationClaimed = true
+        lock.unlock()
+        return .ready
+    }
+
+    func markFinalized() {
+        lock.lock()
+        precondition(finalizationClaimed)
+        finalized = true
+        lock.unlock()
+    }
+
+    var postCutoffRejections: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return postCutoffRejectionCount
+    }
+
+    private func finishRecordLocked() {
+        precondition(activeRecords > 0)
+        activeRecords -= 1
+    }
+
+    private func notePostCutoffRejection() {
+        if postCutoffRejectionCount < UInt64.max { postCutoffRejectionCount += 1 }
+    }
+}
+
+/// Experimental opt-in owner for route-supplied frame evidence and native Metal callbacks.
+///
+/// The route owner supplies every identity, timestamp, dimension, digest, and report reference.
+/// This session does not open a window, render frames, read pixels, or attest that supplied
+/// metadata describes a physical host. Creating no session leaves ordinary rendering unchanged.
+public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
+    public enum EvidenceScope: String, Sendable {
+        case synthetic
+        case physical
+    }
+
+    public enum HostProfile: String, Sendable {
+        case synthetic
+        case m1Max32GB = "m1_max_32gb"
+        case baseM18GB = "base_m1_8gb"
+    }
+
+    public enum OutputMode: String, Sendable {
+        case native
+        case reconstructed
+    }
+
+    public struct Source: Sendable {
+        public let commit: String
+        public let buildID: String
+        public let binarySHA256: String
+        public let toolchain: String
+
+        public init(commit: String, buildID: String, binarySHA256: String, toolchain: String) {
+            self.commit = commit
+            self.buildID = buildID
+            self.binarySHA256 = binarySHA256
+            self.toolchain = toolchain
+        }
+    }
+
+    public struct Target: Sendable {
+        public let targetFPS: Int
+        public let outputMode: OutputMode
+        public let internalWidth: Int
+        public let internalHeight: Int
+        public let outputWidth: Int
+        public let outputHeight: Int
+
+        public init(targetFPS: Int, outputMode: OutputMode, internalWidth: Int, internalHeight: Int,
+                    outputWidth: Int, outputHeight: Int) {
+            self.targetFPS = targetFPS
+            self.outputMode = outputMode
+            self.internalWidth = internalWidth
+            self.internalHeight = internalHeight
+            self.outputWidth = outputWidth
+            self.outputHeight = outputHeight
+        }
+    }
+
+    /// Values must come from the route owner and its build and hardware reports.
+    /// Digests bind those declarations into the ledger; they do not authenticate their source.
+    public struct Metadata: Sendable {
+        public let evidenceScope: EvidenceScope
+        public let hostProfile: HostProfile
+        public let source: Source
+        public let hardwareReportSHA256: String
+        public let routeSHA256: String
+        public let workloadSHA256: String
+        public let target: Target
+
+        public init(evidenceScope: EvidenceScope, hostProfile: HostProfile, source: Source,
+                    hardwareReportSHA256: String, routeSHA256: String, workloadSHA256: String,
+                    target: Target) {
+            self.evidenceScope = evidenceScope
+            self.hostProfile = hostProfile
+            self.source = source
+            self.hardwareReportSHA256 = hardwareReportSHA256
+            self.routeSHA256 = routeSHA256
+            self.workloadSHA256 = workloadSHA256
+            self.target = target
+        }
+
+        fileprivate var collectorValue: NativeFrameDiagnosticCollector.Metadata {
+            let scope: NativeFrameDiagnosticCollector.EvidenceScope = switch evidenceScope {
+            case .synthetic: .synthetic
+            case .physical: .physical
+            }
+            let profile: NativeFrameDiagnosticCollector.HostProfile = switch hostProfile {
+            case .synthetic: .synthetic
+            case .m1Max32GB: .m1Max32GB
+            case .baseM18GB: .baseM18GB
+            }
+            let mode: NativeFrameDiagnosticCollector.OutputMode = switch target.outputMode {
+            case .native: .native
+            case .reconstructed: .reconstructed
+            }
+            return .init(evidenceScope: scope, hostProfile: profile,
+                         source: .init(commit: source.commit, buildID: source.buildID,
+                                       binarySHA256: source.binarySHA256, toolchain: source.toolchain),
+                         hardwareReportSHA256: hardwareReportSHA256, routeSHA256: routeSHA256,
+                         workloadSHA256: workloadSHA256,
+                         target: .init(targetFPS: target.targetFPS, outputMode: mode,
+                                       internalWidth: target.internalWidth, internalHeight: target.internalHeight,
+                                       outputWidth: target.outputWidth, outputHeight: target.outputHeight))
+        }
+    }
+
+    public struct Dimensions: Sendable {
+        public let width: Int
+        public let height: Int
+
+        public init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// One newly rendered frame, with metadata measured by the consuming route.
+    /// Pixel digests stay nil until decoded pixels have actually been read and hashed.
+    public struct FrameInput: Sendable {
+        public let routeFrameID: UInt64
+        /// Monotonic host time in the same domain as `routeStartHostTime` and drawable presentation time.
+        public let hostMonotonicSeconds: CFTimeInterval
+        public let cpuStartSeconds: Double
+        public let cpuEndSeconds: Double
+        public let internalSize: Dimensions?
+        public let outputSize: Dimensions?
+        public let drawableSize: Dimensions
+        public let internalPixelSHA256: String?
+        public let outputPixelSHA256: String?
+
+        public init(routeFrameID: UInt64, hostMonotonicSeconds: CFTimeInterval,
+                    cpuStartSeconds: Double, cpuEndSeconds: Double,
+                    internalSize: Dimensions?, outputSize: Dimensions?, drawableSize: Dimensions,
+                    internalPixelSHA256: String?, outputPixelSHA256: String?) {
+            self.routeFrameID = routeFrameID
+            self.hostMonotonicSeconds = hostMonotonicSeconds
+            self.cpuStartSeconds = cpuStartSeconds
+            self.cpuEndSeconds = cpuEndSeconds
+            self.internalSize = internalSize
+            self.outputSize = outputSize
+            self.drawableSize = drawableSize
+            self.internalPixelSHA256 = internalPixelSHA256
+            self.outputPixelSHA256 = outputPixelSHA256
+        }
+    }
+
+    /// Opaque receipt returned only after the collector accepts a fresh render submission.
+    public struct RenderReceipt: Sendable {
+        let value: NativeFrameDiagnosticCollector.RenderReceipt
+    }
+
+    /// Opaque receipt for a new presentation of previously rendered frame content.
+    public struct PresentationReceipt: Sendable {
+        let value: NativeFrameDiagnosticCollector.PresentationToken
+    }
+
+    public enum GPURejection: Equatable, Sendable {
+        case commandBufferFailed
+        case invalidTiming
+        case collectorRejected
+    }
+
+    public enum GPUOutcome: Equatable, Sendable {
+        case recorded
+        case rejected(GPURejection)
+    }
+
+    public enum PresentationRejection: Equatable, Sendable {
+        case drawableNotPresentedOrDropped
+        case invalidTimestamp
+        case timestampBeforeCaptureStart
+        case collectorRejected
+    }
+
+    public enum PresentationOutcome: Equatable, Sendable {
+        case recorded
+        case rejected(PresentationRejection)
+    }
+
+    public enum CallbackRegistrationRejection: Equatable, Sendable {
+        case finalized
+        case unacceptedReceipt
+        case alreadyRegistered
+    }
+
+    public enum CallbackRegistrationResult: Equatable, Sendable {
+        case registered
+        case rejected(CallbackRegistrationRejection)
+    }
+
+    public enum FinalizationResult: Sendable {
+        case finalized(Report)
+        case timedOut(activeRecords: Int, activeRegistrations: Int)
+        case alreadyFinalizing
+        case alreadyFinalized
+    }
+
+    public enum InitializationError: Error, Equatable {
+        case invalidRouteStartHostTime
+        case invalidMetadataOrLimits
+    }
+
+    public struct Report: Sendable {
+        private let value: NativeFrameDiagnosticCollector.Report
+
+        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report) {
+            self.value = value
+        }
+
+        public var ledgerJSONL: Data? { value.ledgerJSONL }
+        public var finalized: Bool { value.finalized }
+        public var captureEvidenceComplete: Bool { value.captureEvidenceComplete }
+        public var acceptedSubmissions: Int { value.acceptedSubmissions }
+        public var renderedFrames: Int { value.renderedFrames }
+        public var presentationRequests: Int { value.presentationRequests }
+        public var callbacksReceived: Int { value.callbacksReceived }
+        public var missingGPUCompletions: Int { value.missingGPUCompletions }
+        public var missingPixelDigests: Int { value.missingPixelDigests }
+        public var missingPresentationCallbacks: Int { value.missingPresentationCallbacks }
+        public var invalidFrameRecords: Int { value.invalidFrameRecords }
+        public var invalidPresentationRecords: Int { value.invalidPresentationRecords }
+        public var frameWindowCovered: Bool { value.frameWindowCovered }
+        public var presentationWindowCovered: Bool { value.presentationWindowCovered }
+        public var droppedEvents: UInt64 { value.droppedEvents }
+        public var droppedSubmissions: UInt64 { value.droppedSubmissions }
+        public var invalidTimestamps: UInt64 { value.invalidTimestamps }
+        public var invalidPairs: UInt64 { value.invalidPairs }
+        public var segmentBreaks: UInt64 { value.segmentBreaks }
+        public var serializationFailed: Bool { value.serializationFailed }
+    }
+
+    public static let maximumPresentationRequests = NativeFrameDiagnosticCollector.maximumPresentationRequests
+    public static let finalizationDrainLimitMilliseconds = 250
+
+    private let collector: NativeFrameDiagnosticCollector
+    private let callbackAdmission: NativeFrameDiagnosticCallbackAdmission
+    // Kept module-internal for deterministic tests; hosts register callbacks through this session.
+    let bridge: NativeFrameDiagnosticMetalBridge
+    private let routeStartHostTime: CFTimeInterval
+
+    /// Calls after `finish()` closes admission are counted separately from its frozen report.
+    public var postCutoffRejections: UInt64 {
+        let (total, overflow) = collector.postCutoffRejections
+            .addingReportingOverflow(callbackAdmission.postCutoffRejections)
+        return overflow ? UInt64.max : total
+    }
+
+    /// Starts an opt-in route capture. The owner must supply the same host-time domain used by
+    /// its route timestamps and `CAMetalDrawable.presentedTime`.
+    public init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
+                maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests) throws {
+        guard routeStartHostTime.isFinite, routeStartHostTime > 0 else {
+            throw InitializationError.invalidRouteStartHostTime
+        }
+        do {
+            let collector = try NativeFrameDiagnosticCollector(
+                metadata: metadata.collectorValue,
+                limits: .init(maximumRequests: maximumRequests)
+            )
+            self.collector = collector
+            callbackAdmission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: maximumRequests)
+            bridge = NativeFrameDiagnosticMetalBridge(collector: collector,
+                                                       routeStartHostTime: routeStartHostTime)
+        } catch {
+            throw InitializationError.invalidMetadataOrLimits
+        }
+        self.routeStartHostTime = routeStartHostTime
+    }
+
+    /// Records only values supplied by the route. Missing dimensions or pixel digests remain
+    /// missing evidence and are reported as incomplete; the session does not synthesize them.
+    public func recordFreshFrame(_ input: FrameInput) -> RenderReceipt? {
+        guard callbackAdmission.beginRecord() else { return nil }
+        let elapsedSeconds = input.hostMonotonicSeconds - routeStartHostTime
+        let value = collector.recordFreshRender(
+            routeFrameID: input.routeFrameID, elapsedSeconds: elapsedSeconds,
+            cpuStartSeconds: input.cpuStartSeconds, cpuEndSeconds: input.cpuEndSeconds,
+            internalWidth: input.internalSize?.width, internalHeight: input.internalSize?.height,
+            outputWidth: input.outputSize?.width, outputHeight: input.outputSize?.height,
+            drawableWidth: input.drawableSize.width, drawableHeight: input.drawableSize.height,
+            internalPixelSHA256: input.internalPixelSHA256, outputPixelSHA256: input.outputPixelSHA256
+        )
+        let receipt = value.map(RenderReceipt.init)
+        callbackAdmission.finishFreshRecord(value)
+        return receipt
+    }
+
+    /// Records a display request that reuses a previously accepted rendered frame identity.
+    public func recordRepeatedFrame(_ frame: RenderReceipt, hostMonotonicSeconds: CFTimeInterval,
+                                    drawableSize: Dimensions) -> PresentationReceipt? {
+        guard callbackAdmission.beginRepeatRecord(for: frame.value.frame) else { return nil }
+        let elapsedSeconds = hostMonotonicSeconds - routeStartHostTime
+        let value = collector.recordRepeat(of: frame.value.frame, elapsedSeconds: elapsedSeconds,
+                                           drawableWidth: drawableSize.width,
+                                           drawableHeight: drawableSize.height)
+        let receipt = value.map(PresentationReceipt.init)
+        callbackAdmission.finishRepeatRecord(value)
+        return receipt
+    }
+
+    /// Registers GPU completion and actual drawable-presentation callbacks for one fresh frame.
+    /// Call before committing the command buffer and presenting the drawable. A foreign,
+    /// repeated, or finalized receipt is rejected before either Metal handler is installed.
+    @discardableResult
+    public func observe(_ drawable: any CAMetalDrawable, commandBuffer: any MTLCommandBuffer,
+                        frame: RenderReceipt,
+                        onGPUOutcome: (@Sendable (GPUOutcome) -> Void)? = nil,
+                        onPresentationOutcome: (@Sendable (PresentationOutcome) -> Void)? = nil)
+        -> CallbackRegistrationResult {
+        registerFreshCallbacks(for: frame, installGPU: { [bridge] in
+            bridge.observeGPUCompletion(of: commandBuffer, for: frame.value.frame) { outcome in
+                onGPUOutcome?(Self.map(outcome))
+            }
+        }, installPresentation: { [bridge] in
+            bridge.observePresentation(on: drawable, for: frame.value.presentationToken) { outcome in
+                onPresentationOutcome?(Self.map(outcome))
+            }
+        })
+    }
+
+    /// Registers only the actual presentation callback for content rendered in an earlier frame.
+    /// Call before presenting the drawable; each accepted repeat receipt can be registered once.
+    @discardableResult
+    public func observePresentation(on drawable: any CAMetalDrawable, for request: PresentationReceipt,
+                                    onOutcome: (@Sendable (PresentationOutcome) -> Void)? = nil)
+        -> CallbackRegistrationResult {
+        registerPresentationCallback(for: request, install: { [bridge] in
+            bridge.observePresentation(on: drawable, for: request.value) { outcome in
+                onOutcome?(Self.map(outcome))
+            }
+        })
+    }
+
+    /// Test seam used by the native entry points above; installation closures run without the
+    /// admission condition held, after a fresh accepted receipt has been reserved exactly once.
+    func registerFreshCallbacks(for frame: RenderReceipt, installGPU: () -> Void,
+                                installPresentation: () -> Void) -> CallbackRegistrationResult {
+        let result = callbackAdmission.reserveFreshCallbacks(frame: frame.value.frame,
+                                                              presentation: frame.value.presentationToken)
+        guard result == .registered else { return result }
+        defer { callbackAdmission.finishRegistration() }
+        installGPU()
+        installPresentation()
+        return .registered
+    }
+
+    /// Test seam for the repeated-frame presentation registration path.
+    func registerPresentationCallback(for request: PresentationReceipt,
+                                      install: () -> Void) -> CallbackRegistrationResult {
+        let result = callbackAdmission.reservePresentation(request.value)
+        guard result == .registered else { return result }
+        defer { callbackAdmission.finishRegistration() }
+        install()
+        return .registered
+    }
+
+    /// Marks a pause or route interruption. The v1 ledger treats segment breaks as incomplete.
+    @discardableResult
+    public func recordSegmentBreak() -> Bool {
+        guard callbackAdmission.beginRecord() else { return false }
+        defer { callbackAdmission.finishRecord() }
+        return collector.recordSegmentBreak()
+    }
+
+    /// Closes admission and allows up to 250 milliseconds for already-admitted synchronous
+    /// record and callback-registration calls to leave. A timeout returns no report and keeps
+    /// admission closed; call again after those operations finish. Asynchronous Metal outcomes
+    /// not recorded before finalization remain missing evidence.
+    public func finish() -> FinalizationResult {
+        finish(by: .now() + .milliseconds(Self.finalizationDrainLimitMilliseconds))
+    }
+
+    /// Monotonic-deadline seam for deterministic closeout tests.
+    func finish(by deadline: DispatchTime) -> FinalizationResult {
+        switch callbackAdmission.closeAndWait(until: deadline) {
+        case .timedOut(let records, let registrations):
+            return .timedOut(activeRecords: records, activeRegistrations: registrations)
+        case .alreadyFinalizing:
+            return .alreadyFinalizing
+        case .alreadyFinalized:
+            return .alreadyFinalized
+        case .ready:
+            guard let report = collector.finish().map(Report.init) else {
+                callbackAdmission.markFinalized()
+                return .alreadyFinalized
+            }
+            callbackAdmission.markFinalized()
+            return .finalized(report)
+        }
+    }
+
+    private static func map(_ outcome: NativeFrameDiagnosticMetalBridge.GPUOutcome) -> GPUOutcome {
+        switch outcome {
+        case .recorded: .recorded
+        case .rejected(.commandBufferFailed): .rejected(.commandBufferFailed)
+        case .rejected(.invalidTiming): .rejected(.invalidTiming)
+        case .rejected(.collectorRejected): .rejected(.collectorRejected)
+        }
+    }
+
+    private static func map(_ outcome: NativeFrameDiagnosticMetalBridge.PresentationOutcome)
+        -> PresentationOutcome {
+        switch outcome {
+        case .recorded: .recorded
+        case .rejected(.drawableNotPresentedOrDropped): .rejected(.drawableNotPresentedOrDropped)
+        case .rejected(.invalidTimestamp): .rejected(.invalidTimestamp)
+        case .rejected(.timestampBeforeCaptureStart): .rejected(.timestampBeforeCaptureStart)
+        case .rejected(.collectorRejected): .rejected(.collectorRejected)
+        }
+    }
+}
