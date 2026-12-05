@@ -287,6 +287,73 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertFalse(produced.evidence["captureEvidenceComplete"] as? Bool ?? true)
     }
 
+    func testCaptureSessionBindsRouteSuppliedMetadataAndFrameInputsToLedgerProducer() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(),
+                                                              routeStartHostTime: 5_000.0,
+                                                              maximumRequests: 4)
+        let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 41, hostTime: 5_060.0, cpuStart: 5_060.001)))
+        let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.801)))
+        let repeated = try XCTUnwrap(session.recordRepeatedFrame(
+            first, hostMonotonicSeconds: 5_120.0,
+            drawableSize: .init(width: 1920, height: 1080)))
+
+        XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed,
+                                                          startSeconds: 20.001, endSeconds: 20.004,
+                                                          for: last.value.frame), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_239.95,
+                                                             for: last.value.presentationToken), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_120.1, for: repeated.value), .recorded)
+        XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed,
+                                                          startSeconds: 10.001, endSeconds: 10.004,
+                                                          for: first.value.frame), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05,
+                                                             for: first.value.presentationToken), .recorded)
+
+        let report = try XCTUnwrap(session.finish())
+        XCTAssertTrue(report.captureEvidenceComplete)
+        let events = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        let header = try XCTUnwrap(events.first)
+        XCTAssertEqual(header["evidenceScope"] as? String, "synthetic")
+        XCTAssertEqual(header["routeSha256"] as? String, String(repeating: "d", count: 64))
+        XCTAssertEqual(header["workloadSha256"] as? String, String(repeating: "e", count: 64))
+        XCTAssertEqual(header["hardwareReportSha256"] as? String, String(repeating: "c", count: 64))
+        XCTAssertEqual((header["source"] as? [String: Any])?["buildId"] as? String,
+                       "synthetic-native-capture-session-v1")
+        let frames = events.filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(frames.compactMap { $0["routeFrameId"] as? String }, ["route-41", "route-42"])
+        XCTAssertEqual(frames.compactMap { $0["internalPixelSha256"] as? String },
+                       [String(repeating: "1", count: 64), String(repeating: "1", count: 64)])
+        XCTAssertEqual(events.filter { $0["type"] as? String == "repeat" }.count, 1)
+
+        let produced = try runLedger(report.ledgerJSONL)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
+        XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
+    }
+
+    func testCaptureSessionDoesNotInventMissingPixelsOrCallbacks() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(),
+                                                              routeStartHostTime: 7_000.0,
+                                                              maximumRequests: 2)
+        _ = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 77, hostTime: 7_060.0, cpuStart: 7_060.001,
+            internalPixelSHA256: nil, outputPixelSHA256: nil)))
+        XCTAssertTrue(session.recordSegmentBreak())
+
+        let report = try XCTUnwrap(session.finish())
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 1)
+        XCTAssertEqual(report.missingPixelDigests, 1)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        XCTAssertEqual(report.segmentBreaks, 1)
+
+        let produced = try runLedger(report.ledgerJSONL)
+        XCTAssertEqual(produced.exitCode, 2)
+        XCTAssertFalse(produced.evidence["captureEvidenceComplete"] as? Bool ?? true)
+    }
+
     private func renderWithoutGPU(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
                                   elapsed: Double, cpuStart: Double)
         -> NativeFrameDiagnosticCollector.RenderReceipt? {
@@ -357,6 +424,33 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                             outputWidth: 1920, outputHeight: 1080))
     }
 
+    private func sessionMetadata() -> NativeFrameDiagnosticCaptureSession.Metadata {
+        .init(evidenceScope: .synthetic, hostProfile: .synthetic,
+              source: .init(commit: String(repeating: "a", count: 40),
+                            buildID: "synthetic-native-capture-session-v1",
+                            binarySHA256: String(repeating: "b", count: 64),
+                            toolchain: "synthetic-swift-toolchain"),
+              hardwareReportSHA256: String(repeating: "c", count: 64),
+              routeSHA256: String(repeating: "d", count: 64),
+              workloadSHA256: String(repeating: "e", count: 64),
+              target: .init(targetFPS: 30, outputMode: .reconstructed,
+                            internalWidth: 1280, internalHeight: 720,
+                            outputWidth: 1920, outputHeight: 1080))
+    }
+
+    private func sessionFrame(routeFrameID: UInt64, hostTime: Double, cpuStart: Double,
+                              internalPixelSHA256: String? = String(repeating: "1", count: 64),
+                              outputPixelSHA256: String? = String(repeating: "2", count: 64))
+        -> NativeFrameDiagnosticCaptureSession.FrameInput {
+        .init(routeFrameID: routeFrameID, hostMonotonicSeconds: hostTime,
+              cpuStartSeconds: cpuStart, cpuEndSeconds: cpuStart + 0.004,
+              internalSize: .init(width: 1280, height: 720),
+              outputSize: .init(width: 1920, height: 1080),
+              drawableSize: .init(width: 1920, height: 1080),
+              internalPixelSHA256: internalPixelSHA256,
+              outputPixelSHA256: outputPixelSHA256)
+    }
+
     private func render(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
                         elapsed: Double, cpuStart: Double, gpuStart: Double)
         -> NativeFrameDiagnosticCollector.RenderReceipt? {
@@ -389,7 +483,11 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     private func runLedger(_ report: NativeFrameDiagnosticCollector.Report) throws -> LedgerProcessResult {
-        let data = try XCTUnwrap(report.ledgerJSONL)
+        try runLedger(report.ledgerJSONL)
+    }
+
+    private func runLedger(_ ledgerJSONL: Data?) throws -> LedgerProcessResult {
+        let data = try XCTUnwrap(ledgerJSONL)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("aegis-native-frame-collector-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

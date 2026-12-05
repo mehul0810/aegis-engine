@@ -133,8 +133,30 @@ not-presented-or-dropped outcome and remains missing in the ledger; invalid
 times are rejected and counted. The ordinary rendering path creates no bridge
 and does no additional timing work.
 
-The native sample is not wired to construct a collector or emit these events.
-Its current host path does not own the required route, workload, source/build,
-hardware-report, or pixel-digest inputs. Native per-frame pixel readback,
-resource and thermal sampling, private route replay, physical captures on
-either Mac, and the three-run report remain separate gates.
+`AegisPlatform.NativeFrameDiagnosticCaptureSession` is the experimental
+host-owned handoff for a controlled consumer. Its initializer requires explicit
+evidence scope, host profile, source/build identity, hardware-report digest,
+route and workload digests, target settings, and the route-start host timestamp.
+For each fresh render, the route supplies its frame identity, host and CPU
+times, internal/output/drawable dimensions, and decoded-pixel digests when
+those have actually been measured. A repeated presentation reuses an accepted
+render receipt and receives its own presentation token. `observe` registers
+the existing Metal bridge on the command buffer and drawable; GPU and actual
+presentation callbacks remain separate. The session does not read back or
+hash pixels, sample thermal or memory state, own the game loop, or verify that
+the supplied host, route, or asset rights are genuine. Its default maximum is
+50,000 requests. The route owner must mark pauses and interruptions with
+`recordSegmentBreak()`; v1 treats any such break as incomplete. The report
+remains diagnostic until the offline producer and physical-bundle evaluator
+accept all required evidence.
+
+The native sample is not wired to construct this session or emit these events.
+No current public route provides the complete rights-cleared route/workload
+inputs, source/build identity, captured hardware report, paired internal and
+output pixel digests, and sustained Metal callback stream together. The
+consumer must provide and preserve those values, then run three warmed captures
+on each target Mac. Native per-frame pixel readback, resource and thermal
+sampling, actual display-mode capture, private route replay, physical captures
+on either Mac, and the three-run report remain separate gates. No physical
+4K/60, reconstructed 4K/30, quality-floor, or failure-threshold result is
+established by this adapter or its synthetic tests.
