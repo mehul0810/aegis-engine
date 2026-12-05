@@ -53,7 +53,7 @@ final class EngineRuntimeTests: XCTestCase {
         let handlerReturned = expectation(description: "handler safely reentered runtime")
         let shutdownReturned = expectation(description: "stop-admission returned")
         let reentered = LockedFlag()
-        let handle = try runtime.submitJob {
+        let handle = try runtime.submitJob(estimatedMemoryBytes: 1) {
             await withTaskCancellationHandler {
                 started.fulfill()
                 await gate.pause()
@@ -107,9 +107,11 @@ final class EngineRuntimeTests: XCTestCase {
         XCTAssertEqual(afterReset.interpolationAlpha, 0.5, accuracy: 0.000_001)
 
         let report = runtime.shutdown()
+        XCTAssertTrue(report.completed)
         XCTAssertEqual(report.releasedResourceCount, 0)
         XCTAssertEqual(runtime.state, .stopped)
         XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+        XCTAssertTrue(runtime.shutdown().completed)
         XCTAssertThrowsError(try runtime.advance(clock: &clock, elapsedSeconds: 0.02)) {
             XCTAssertEqual($0 as? EngineRuntimeError,
                            .invalidState(operation: .advanceClock, currentState: .stopped))
@@ -293,7 +295,7 @@ final class EngineRuntimeTests: XCTestCase {
         let callbackStarted = expectation(description: "completion callback started")
         let gate = CompletionGate()
         let published = LockedFlag()
-        let job = try runtime.submitJob(operation: { 42 }, onCompletion: { result in
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1, operation: { 42 }, onCompletion: { result in
             guard case .success = result else { return }
             callbackStarted.fulfill()
             await gate.pause()
@@ -304,12 +306,17 @@ final class EngineRuntimeTests: XCTestCase {
         let timedOut = await runtime.shutdownAndDrain(timeout: 0.01)
         XCTAssertEqual(timedOut, .timedOut(runningJobCount: 1))
         XCTAssertFalse(published.value)
+        let deferred = runtime.shutdown()
+        XCTAssertFalse(deferred.completed)
+        XCTAssertEqual(runtime.state, .stopping)
 
         await gate.release()
         let drained = await runtime.shutdownAndDrain(timeout: 2)
         XCTAssertEqual(drained, .drained)
         XCTAssertFalse(published.value)
-        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+        let completed = runtime.shutdown()
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.releasedResourceCount, 0)
         XCTAssertEqual(runtime.state, .stopped)
         let jobValue = try await job.value()
         XCTAssertEqual(jobValue, 42)

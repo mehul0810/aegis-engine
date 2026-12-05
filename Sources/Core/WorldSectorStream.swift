@@ -19,7 +19,10 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     public typealias Load = @Sendable (Request) async throws -> Payload
     public typealias Validate = @Sendable (Request, Payload) -> Bool
     private typealias Completion = @Sendable (Result<Payload, any Error>) async -> Void
-    private typealias Submit = @Sendable (Request, SectorCompletionHandler<Payload>) throws -> EngineJobHandle<Payload>
+    private typealias Retirement = @Sendable (Result<Payload, any Error>) async -> Void
+    private typealias Submit = @Sendable (
+        Request, SectorCompletionHandler<Payload>, @escaping Retirement
+    ) throws -> EngineJobHandle<Payload>
 
     public enum Failure: Error, Equatable {
         case payloadDoesNotMatchRequest
@@ -73,18 +76,19 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             scheduler = jobSystem
         } else {
             guard let configuration = EngineJobSystemConfiguration.recommended(
-                maximumConcurrentJobs: maximumConcurrentLoads, maximumQueuedJobs: maximumSectors
+                maximumConcurrentJobs: maximumConcurrentLoads, maximumQueuedJobs: maximumSectors,
+                maximumOutstandingMemoryBytes: maximumResidentBytes
             ) else { return nil }
             scheduler = EngineJobSystem(configuration: configuration)
         }
         self.window = window
         maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
-        submit = { request, onCompletion in
-            try scheduler.submit(qos: .utility, operation: {
+        submit = { request, onCompletion, didRetire in
+            try scheduler.submit(qos: .utility, estimatedMemoryBytes: request.residentBytes, operation: {
                 try Task.checkCancellation()
                 return try await load(request)
-            }, onCompletion: onCompletion.operation)
+            }, onCompletion: onCompletion.operation, didRetire: didRetire)
         }
         ownedJobSystem = jobSystem == nil ? scheduler : nil
         runtimeOwner = nil
@@ -105,11 +109,11 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         self.window = window
         self.maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
-        submit = { request, onCompletion in
-            try runtime.submitJob(qos: .utility, operation: {
+        submit = { request, onCompletion, didRetire in
+            try runtime.submitJob(qos: .utility, estimatedMemoryBytes: request.residentBytes, operation: {
                 try Task.checkCancellation()
                 return try await load(request)
-            }, onCompletion: onCompletion.operation)
+            }, onCompletion: onCompletion.operation, didRetire: didRetire)
         }
         ownedJobSystem = nil
         runtimeOwner = runtime
@@ -274,15 +278,24 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             guard request.residentBytes <= remaining else { return }
             do {
                 let completionState = SectorCompletionState()
-                let completionHandler = SectorCompletionHandler<Payload> { [weak self, completionState] result in
-                    guard completionState.markHandled(), let self else { return }
-                    await self.finish(key, request: request, result: result)
+                let retirement = SectorRetirementLatch()
+                let completionHandler = SectorCompletionHandler<Payload> { [completionState] _ in
+                    completionState.noteCompletionCallback()
                 }
-                let handle = try submit(request, completionHandler)
-                let completion = Task.detached(priority: .utility) { [weak self, completionState] in
+                let handle = try submit(request, completionHandler, { [weak self, completionState, retirement] result in
+                    if let self, completionState.markHandled() {
+                        await self.finish(key, request: request, result: result)
+                    }
+                    await retirement.complete()
+                })
+                let completion = Task.detached(priority: .utility) { [weak self, completionState, retirement] in
                     let result: Result<Payload, any Error>
                     do { result = .success(try await handle.value()) }
                     catch { result = .failure(error) }
+                    if completionState.hasCompletionCallback {
+                        await retirement.wait()
+                        return
+                    }
                     guard completionState.markHandled(), let self else { return }
                     await self.finish(key, request: request, result: result)
                 }
@@ -355,6 +368,19 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 private final class SectorCompletionState: @unchecked Sendable {
     private let lock = NSLock()
     private var handled = false
+    private var completionCallbackRan = false
+
+    var hasCompletionCallback: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completionCallbackRan
+    }
+
+    func noteCompletionCallback() {
+        lock.lock()
+        completionCallbackRan = true
+        lock.unlock()
+    }
 
     func markHandled() -> Bool {
         lock.lock()
@@ -362,6 +388,24 @@ private final class SectorCompletionState: @unchecked Sendable {
         guard !handled else { return false }
         handled = true
         return true
+    }
+}
+
+private actor SectorRetirementLatch {
+    private var completed = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !completed else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func complete() {
+        guard !completed else { return }
+        completed = true
+        let pending = waiters
+        waiters.removeAll(keepingCapacity: false)
+        for waiter in pending { waiter.resume() }
     }
 }
 

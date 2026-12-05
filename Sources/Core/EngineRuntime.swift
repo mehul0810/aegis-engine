@@ -50,9 +50,12 @@ public enum EngineRuntimeError: Error, Equatable, Sendable {
 }
 
 public struct EngineRuntimeShutdownReport: Equatable, Sendable {
+    /// False means shutdown is deferred because admitted work has not retired yet.
+    public let completed: Bool
     public let releasedResourceCount: Int
 
-    fileprivate init(releasedResourceCount: Int) {
+    fileprivate init(completed: Bool, releasedResourceCount: Int) {
+        self.completed = completed
         self.releasedResourceCount = releasedResourceCount
     }
 }
@@ -60,6 +63,8 @@ public struct EngineRuntimeShutdownReport: Equatable, Sendable {
 public enum EngineRuntimeDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
+    case cancelled
+    case tooManyWaiters(limit: Int)
 }
 
 /// Owns one session's lifecycle, fixed-step policy, optional job executor, subsystem graph,
@@ -169,9 +174,11 @@ public final class EngineRuntime: @unchecked Sendable {
     public func submitJob<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
+        estimatedMemoryBytes: Int,
         operation: @escaping @Sendable () async throws -> Output
     ) throws -> EngineJobHandle<Output> {
-        try submitJob(qos: qos, dependencies: dependencies, operation: operation,
+        try submitJob(qos: qos, dependencies: dependencies,
+                      estimatedMemoryBytes: estimatedMemoryBytes, operation: operation,
                       onCompletion: { _ in })
     }
 
@@ -180,8 +187,10 @@ public final class EngineRuntime: @unchecked Sendable {
     func submitJob<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
+        estimatedMemoryBytes: Int,
         operation: @escaping @Sendable () async throws -> Output,
-        onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void
+        onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void,
+        didRetire: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in }
     ) throws -> EngineJobHandle<Output> {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
@@ -191,9 +200,11 @@ public final class EngineRuntime: @unchecked Sendable {
         }
         guard let ownedJobSystem else { throw EngineRuntimeError.jobSystemUnavailable }
         return try ownedJobSystem.submit(qos: qos, dependencies: dependencies,
+                                         estimatedMemoryBytes: estimatedMemoryBytes,
                                          operation: operation, onCompletion: onCompletion,
-                                         didRetire: { [self] in
+                                         didRetire: { [self] result in
             _ = self.configuration
+            await didRetire(result)
         })
     }
 
@@ -250,7 +261,8 @@ public final class EngineRuntime: @unchecked Sendable {
             }
         }()
         // Resource deinitializers may call runtime APIs. Drop owners outside lifecycleLock.
-        return EngineRuntimeShutdownReport(releasedResourceCount: releasedResources.count)
+        return EngineRuntimeShutdownReport(completed: state == .stopped,
+                                           releasedResourceCount: releasedResources.count)
     }
 
     /// Stops all new work and waits up to `timeout` seconds for jobs to retire. This async method
@@ -259,8 +271,11 @@ public final class EngineRuntime: @unchecked Sendable {
     public func shutdownAndDrain(timeout: TimeInterval) async -> EngineRuntimeDrainResult {
         stopAdmission()
         if let ownedJobSystem {
-            if case let .timedOut(runningJobCount) = await ownedJobSystem.drain(timeout: timeout) {
-                return .timedOut(runningJobCount: runningJobCount)
+            switch await ownedJobSystem.drain(timeout: timeout) {
+            case .drained: break
+            case let .timedOut(runningJobCount): return .timedOut(runningJobCount: runningJobCount)
+            case .cancelled: return .cancelled
+            case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
             }
         }
         return .drained

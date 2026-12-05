@@ -59,7 +59,7 @@ final class NativeHostLifecycleTests: XCTestCase {
             }
             let failedIndex = try XCTUnwrap(stages.firstIndex(of: failedStage))
             var expected = stages.prefix(failedIndex + 1).map { "+\($0)" }
-            expected += stages[..<failedIndex].reversed().map { "-\($0)" }
+            expected += stages[...failedIndex].reversed().map { "-\($0)" }
             XCTAssertEqual(events.values, expected)
             XCTAssertEqual(runtime.state, .created)
             XCTAssertEqual(runtime.ownedResourceCount, 0)
@@ -98,7 +98,7 @@ final class NativeHostLifecycleTests: XCTestCase {
         XCTAssertTrue(lifecycle.submissions.submit(frame))
         let gate = JobGate()
         let jobStarted = expectation(description: "load job started")
-        let job = try runtime.submitJob {
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1) {
             jobStarted.fulfill()
             await gate.pause()
             return 1
@@ -114,7 +114,7 @@ final class NativeHostLifecycleTests: XCTestCase {
             XCTAssertEqual($0 as? EngineRuntimeError,
                            .invalidState(operation: .advanceClock, currentState: .stopping))
         }
-        XCTAssertThrowsError(try runtime.submitJob { 2 }) {
+        XCTAssertThrowsError(try runtime.submitJob(estimatedMemoryBytes: 1) { 2 }) {
             XCTAssertEqual($0 as? EngineRuntimeError,
                            .invalidState(operation: .submitJob, currentState: .stopping))
         }
@@ -457,14 +457,16 @@ final class NativeHostLifecycleTests: XCTestCase {
                 }
                 XCTAssertEqual(runtime.state, .created)
                 XCTAssertEqual(runtime.ownedResourceCount, 0)
-                XCTAssertEqual(events.values, ["+renderer"])
+                XCTAssertEqual(events.values, ["+renderer", "-renderer"])
             }
 
             // Startup can retry with the already validated configuration. No window or renderer
             // resource is left behind by the failed first attempt.
             try lifecycle.start()
             XCTAssertEqual(runtime.state, .running)
-            XCTAssertEqual(events.values, index == 0 ? ["+renderer", "+renderer"] : ["+renderer"])
+            XCTAssertEqual(events.values, index == 0
+                           ? ["+renderer", "-renderer", "+renderer"]
+                           : ["+renderer"])
 
             var clock = FixedStepClock(configuration: runtime.configuration.fixedStepClock)
             let advance = try runtime.advance(clock: &clock,
@@ -498,7 +500,7 @@ final class NativeHostLifecycleTests: XCTestCase {
             XCTAssertEqual(runtime.state, .stopped)
             XCTAssertEqual(runtime.ownedResourceCount, 0)
             XCTAssertEqual(events.values, index == 0
-                           ? ["+renderer", "+renderer", "-renderer"]
+                           ? ["+renderer", "-renderer", "+renderer", "-renderer"]
                            : ["+renderer", "-renderer"])
         }
     }

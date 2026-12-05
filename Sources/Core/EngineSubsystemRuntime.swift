@@ -43,10 +43,11 @@ public enum EngineSubsystemLifecycleError: Error, Equatable, Sendable {
     public enum Operation: Equatable, Sendable { case start, shutdown }
 }
 
-/// A start failure after all previously started subsystems have been stopped in reverse order.
+/// A start failure after the failing subsystem and previously started subsystems were stopped.
 public struct EngineSubsystemStartFailure: Error {
     public let subsystemIdentifier: String
     public let underlyingError: any Error
+    /// Stop order: the failing subsystem first, then prior subsystems in reverse start order.
     public let rolledBackSubsystems: [String]
 
     fileprivate init(subsystemIdentifier: String, underlyingError: any Error,
@@ -60,8 +61,9 @@ public struct EngineSubsystemStartFailure: Error {
 /// Starts a bounded subsystem graph in dependency order and unwinds partial startup safely.
 ///
 /// Use this object from one executor. Independent subsystems preserve their registration order.
-/// A failed start returns the runtime to `.created`, allowing a caller to repair external state
-/// and retry. Successful shutdown is terminal and idempotent.
+/// A failed start calls `stop` on the failing subsystem (which must tolerate partial startup),
+/// then unwinds prior subsystems. It returns to `.created`, allowing repair and retry. Successful
+/// shutdown is terminal and idempotent.
 public final class EngineSubsystemRuntime {
     public static let maximumSubsystems = 64
     public static let maximumIdentifierLength = 64
@@ -91,7 +93,8 @@ public final class EngineSubsystemRuntime {
                 startedSubsystems.append(subsystem)
             } catch {
                 let failedIdentifier = subsystem.identifier
-                let rolledBack = stopStartedSubsystems()
+                subsystem.stop()
+                let rolledBack = [failedIdentifier] + stopStartedSubsystems()
                 throw EngineSubsystemStartFailure(subsystemIdentifier: failedIdentifier,
                                                   underlyingError: error,
                                                   rolledBackSubsystems: rolledBack)

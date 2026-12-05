@@ -150,8 +150,8 @@
     {
       "id": "entity_component_system",
       "area": "simulation",
-      "summary": "No generational entity registry or data-oriented component storage and query system is implemented.",
-      "limitations": "The street lab uses direct simulation state and fixed scene structures; it does not expose a scalable ECS.",
+      "summary": "Core includes an internal generational entity identity registry with bounded capacity and stale-handle rejection.",
+      "limitations": "No public data-oriented component storage, archetype/chunk layout, query system, or deferred structural-change pipeline is implemented. The street lab still uses direct simulation state and fixed scene structures; it does not expose a scalable ECS.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Documentation/architecture/runtime-plan.md"
