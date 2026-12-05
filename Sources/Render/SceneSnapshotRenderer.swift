@@ -79,7 +79,8 @@ public final class SceneSnapshotRenderer {
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
                 budget: SceneSnapshotRendererBudget = .standard,
-                lodGroups lodGroupInputs: [SceneRenderLODGroup] = []) throws {
+                lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
+                shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source) throws {
         guard let device, let queue = device.makeCommandQueue() else {
             throw SceneSnapshotRendererError.unavailable
         }
@@ -154,12 +155,8 @@ public final class SceneSnapshotRenderer {
         if meshInputs.isEmpty {
             library = nil
         } else {
-            guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal",
-                                              subdirectory: "Geometry") else {
-                throw SceneSnapshotRendererError.resourceAllocation
-            }
             do {
-                library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+                library = try SceneSnapshotShaderLibraryLoader.load(device: device, mode: shaderLibraryMode)
             } catch {
                 throw SceneSnapshotRendererError.resourceAllocation
             }
