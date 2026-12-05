@@ -355,6 +355,23 @@ public final class SceneSnapshotRenderer {
                        frame: SceneSnapshotFrame,
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
+        _ = try frame.commandBuffer(for: self)
+        guard !frame.usesScheduledGraphTextures(in: pass) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        return try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
+                          pass: pass, frame: frame,
+                          maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                          cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+                          graphTargets: nil)
+    }
+
+    private func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                        layerMask: UInt64, pass: MTLRenderPassDescriptor,
+                        frame: SceneSnapshotFrame,
+                        maximumProjectedErrorPixels: Float?,
+                        cameraFrustumCullingEnabled: Bool,
+                        graphTargets: SceneSnapshotRenderTargetSet?) throws -> SceneSnapshotRenderStatistics {
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         guard snapshot.instances.count <= budget.maximumInstances else {
@@ -368,6 +385,11 @@ public final class SceneSnapshotRenderer {
               pass.colorAttachments[0].level == 0, pass.colorAttachments[0].slice == 0,
               color.device.registryID == device.registryID,
               depth.device.registryID == device.registryID else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        if let graphTargets,
+           !frame.canEnterGraphPass(schedule: graphTargets.renderGraphSchedule,
+                                    renderTargets: graphTargets, passIdentifier: "scene.opaque") {
             throw SceneSnapshotRendererError.invalidRenderTarget
         }
 
@@ -414,6 +436,13 @@ public final class SceneSnapshotRenderer {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
             if let acquiredFrameSlot { frame.cancelAcquiredSlot(acquiredFrameSlot) }
             throw SceneSnapshotRendererError.resourceAllocation
+        }
+        if let graphTargets,
+           !frame.enterGraphPass(schedule: graphTargets.renderGraphSchedule,
+                                 renderTargets: graphTargets, passIdentifier: "scene.opaque") {
+            encoder.endEncoding()
+            if let acquiredFrameSlot { frame.cancelAcquiredSlot(acquiredFrameSlot) }
+            throw SceneSnapshotRendererError.invalidRenderTarget
         }
         encoder.label = "AEGIS generic scene snapshot"
         encoder.setDepthStencilState(depthState)
@@ -493,6 +522,9 @@ public final class SceneSnapshotRenderer {
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
         _ = try frame.commandBuffer(for: self)
+        guard !frame.hasStartedGraph(for: renderTargets) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
         guard renderTargets.device.registryID == device.registryID,
               renderTargets.colorPixelFormat == colorPixelFormat,
               pass.colorAttachments[0].texture === renderTargets.colorTexture,
@@ -512,6 +544,81 @@ public final class SceneSnapshotRenderer {
             if retainedForFrame { frame.releaseBeforeSubmission(renderTargets) }
             throw error
         }
+    }
+
+    /// Encodes the validated opaque/depth pass for the generic graph route. The existing
+    /// render-target overload remains compatible with caller-selected attachment actions
+    /// before scheduled execution starts. After this call enters the opaque pass, do not write
+    /// either target texture with a custom encoder before `encodeResolve` enters the resolve pass.
+    @discardableResult
+    public func encodeScheduled(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                layerMask: UInt64 = .max,
+                                renderTargets: SceneSnapshotRenderTargetSet,
+                                pass: MTLRenderPassDescriptor,
+                                frame: SceneSnapshotFrame,
+                                maximumProjectedErrorPixels: Float? = nil,
+                                cameraFrustumCullingEnabled: Bool = false)
+        throws -> SceneSnapshotRenderStatistics {
+        _ = try frame.commandBuffer(for: self)
+        guard renderTargets.device.registryID == device.registryID,
+              renderTargets.colorPixelFormat == colorPixelFormat,
+              pass.colorAttachments[0].texture === renderTargets.colorTexture,
+              pass.depthAttachment.texture === renderTargets.depthTexture,
+              renderTargets.hasScheduledOpaqueActions(pass),
+              pass.colorAttachments[0].level == 0, pass.colorAttachments[0].slice == 0,
+              pass.depthAttachment.level == 0, pass.depthAttachment.slice == 0 else {
+            throw SceneSnapshotRendererError.incompatibleRenderTargetSet
+        }
+        let retainedForFrame = try frame.retainUntilCompleted(renderTargets)
+        do {
+            return try encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                              layerMask: layerMask,
+                              pass: pass, frame: frame,
+                              maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                              cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+                              graphTargets: renderTargets)
+        } catch {
+            if retainedForFrame { frame.releaseBeforeSubmission(renderTargets) }
+            throw error
+        }
+    }
+
+    /// Executes the scheduled graph resolve copy into a compatible caller-owned output.
+    /// Call after encoding this target generation into the same frame and queue.
+    public func encodeResolve(renderTargets: SceneSnapshotRenderTargetSet,
+                              to destination: any MTLTexture,
+                              frame: SceneSnapshotFrame) throws {
+        let command = try frame.beginEncoding(for: self)
+        defer { frame.endEncoding() }
+        guard renderTargets.device.registryID == device.registryID,
+              renderTargets.colorPixelFormat == colorPixelFormat,
+              renderTargets.renderGraphSchedule.queuePolicy == .single,
+              renderTargets.acceptsPresentationTexture(destination),
+              destination.device.registryID == device.registryID else {
+            throw SceneSnapshotRendererError.incompatibleRenderTargetSet
+        }
+        guard !frame.isScheduledGraphTexture(destination) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        guard frame.canEnterGraphPass(schedule: renderTargets.renderGraphSchedule,
+                                      renderTargets: renderTargets, passIdentifier: "scene.resolve") else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        guard let encoder = command.makeBlitCommandEncoder() else {
+            throw SceneSnapshotRendererError.resourceAllocation
+        }
+        guard frame.enterGraphPass(schedule: renderTargets.renderGraphSchedule,
+                                   renderTargets: renderTargets, passIdentifier: "scene.resolve") else {
+            encoder.endEncoding()
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
+        encoder.label = "AEGIS generic scene resolve"
+        encoder.copy(from: renderTargets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                     sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                     sourceSize: MTLSize(width: renderTargets.width, height: renderTargets.height, depth: 1),
+                     to: destination, destinationSlice: 0, destinationLevel: 0,
+                     destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        encoder.endEncoding()
     }
 
     private static func makePipeline(device: any MTLDevice, library: any MTLLibrary,
@@ -729,6 +836,8 @@ public final class SceneSnapshotFrame {
     fileprivate weak var renderer: SceneSnapshotRenderer?
     private let rendererIdentity: SceneSnapshotRendererIdentity
     private let resources: SceneSnapshotFrameResources
+    private var graphExecutions: [ObjectIdentifier: RenderGraphPassScheduleExecution] = [:]
+    private var scheduledGraphTextureIdentifiers: Set<ObjectIdentifier> = []
 
     fileprivate init(command: any MTLCommandBuffer, renderer: SceneSnapshotRenderer,
                      slotPool: SceneSnapshotFrameSlotPool, maximumSlots: Int,
@@ -771,6 +880,7 @@ public final class SceneSnapshotFrame {
     }
 
     /// Encodes custom blit work in a scoped encoder that is ended before this method returns.
+    /// Do not write scheduled graph target textures between `encodeScheduled` and `encodeResolve`.
     public func withBlitCommandEncoder<Result>(
         _ encode: (any MTLBlitCommandEncoder) throws -> Result
     ) throws -> Result {
@@ -784,6 +894,7 @@ public final class SceneSnapshotFrame {
     }
 
     /// Encodes custom render work in a scoped encoder that is ended before this method returns.
+    /// Do not write scheduled graph target textures between `encodeScheduled` and `encodeResolve`.
     public func withRenderCommandEncoder<Result>(
         descriptor: MTLRenderPassDescriptor,
         _ encode: (any MTLRenderCommandEncoder) throws -> Result
@@ -798,6 +909,7 @@ public final class SceneSnapshotFrame {
     }
 
     /// Encodes custom compute work in a scoped encoder that is ended before this method returns.
+    /// Do not write scheduled graph target textures between `encodeScheduled` and `encodeResolve`.
     public func withComputeCommandEncoder<Result>(
         descriptor: MTLComputePassDescriptor? = nil,
         _ encode: (any MTLComputeCommandEncoder) throws -> Result
@@ -862,6 +974,50 @@ public final class SceneSnapshotFrame {
 
     fileprivate func cancelAcquiredSlot(_ slot: Int) {
         resources.cancelSlot(slot)
+    }
+
+    fileprivate func canEnterGraphPass(schedule: RenderGraphPassSchedule,
+                                       renderTargets: SceneSnapshotRenderTargetSet,
+                                       passIdentifier: String) -> Bool {
+        let key = ObjectIdentifier(renderTargets)
+        return (graphExecutions[key] ?? schedule.makeExecution()).canEnter(passIdentifier)
+    }
+
+    fileprivate func isScheduledGraphTexture(_ texture: any MTLTexture) -> Bool {
+        var candidate: (any MTLTexture)? = texture
+        while let current = candidate {
+            if scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(current as AnyObject)) {
+                return true
+            }
+            candidate = current.parent
+        }
+        return false
+    }
+
+    fileprivate func hasStartedGraph(for renderTargets: SceneSnapshotRenderTargetSet) -> Bool {
+        graphExecutions[ObjectIdentifier(renderTargets)] != nil
+    }
+
+    fileprivate func usesScheduledGraphTextures(in pass: MTLRenderPassDescriptor) -> Bool {
+        if let color = pass.colorAttachments[0].texture, isScheduledGraphTexture(color) {
+            return true
+        }
+        if let depth = pass.depthAttachment.texture, isScheduledGraphTexture(depth) {
+            return true
+        }
+        return false
+    }
+
+    fileprivate func enterGraphPass(schedule: RenderGraphPassSchedule,
+                                    renderTargets: SceneSnapshotRenderTargetSet,
+                                    passIdentifier: String) -> Bool {
+        let key = ObjectIdentifier(renderTargets)
+        var execution = graphExecutions[key] ?? schedule.makeExecution()
+        guard execution.enter(passIdentifier) else { return false }
+        graphExecutions[key] = execution
+        scheduledGraphTextureIdentifiers.insert(ObjectIdentifier(renderTargets.colorTexture as AnyObject))
+        scheduledGraphTextureIdentifiers.insert(ObjectIdentifier(renderTargets.depthTexture as AnyObject))
+        return true
     }
 
     fileprivate func endEncoding() {

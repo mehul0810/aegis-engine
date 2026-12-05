@@ -32,6 +32,8 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     public let colorTexture: any MTLTexture
     public let depthTexture: any MTLTexture
 
+    let renderGraphSchedule: RenderGraphPassSchedule
+    private let presentationTextureDescriptor: RenderGraphTextureDescriptor
     private let allocation: RenderGraphTextureAllocation
     private let residencyReservation: SceneSnapshotRenderTargetResidencyBudget.Reservation
 
@@ -55,6 +57,8 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
                                                            format: colorFormat, usage: .renderTarget)
         let depthDescriptor = RenderGraphTextureDescriptor(width: width, height: height,
                                                            format: .depth32Float, usage: .renderTarget)
+        let presentedDescriptor = RenderGraphTextureDescriptor(width: width, height: height,
+                                                               format: colorFormat, usage: .renderTarget)
         guard let colorLogicalBytes = colorDescriptor.logicalByteCount,
               let depthLogicalBytes = depthDescriptor.logicalByteCount else {
             throw SceneSnapshotRenderTargetError.invalidDimensions
@@ -66,15 +70,31 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
             RenderGraphResourceDescriptor(identifier: "scene.color", allocationByteCount: nil,
                                           textureDescriptor: colorDescriptor),
             RenderGraphResourceDescriptor(identifier: "scene.depth", allocationByteCount: nil,
-                                          textureDescriptor: depthDescriptor)
+                                          textureDescriptor: depthDescriptor),
+            RenderGraphResourceDescriptor(identifier: "scene.presented", allocationByteCount: nil,
+                                          textureDescriptor: presentedDescriptor, isExternalTexture: true)
         ]
-        let passes = [RenderGraphPassDescriptor(identifier: "scene.output",
-                                                writes: ["scene.color", "scene.depth"])]
+        let passes = [
+            RenderGraphExecutablePassDescriptor(identifier: "scene.opaque", resourceUses: [
+                RenderGraphPassResourceUse("scene.color",
+                    storageIntent: .colorAttachment(load: .clear, store: .store)),
+                RenderGraphPassResourceUse("scene.depth",
+                    storageIntent: .depthAttachment(load: .clear, store: .dontCare))
+            ]),
+            RenderGraphExecutablePassDescriptor(identifier: "scene.resolve", dependencies: ["scene.opaque"],
+                resourceUses: [
+                    RenderGraphPassResourceUse("scene.color", storageIntent: .transferSource),
+                    RenderGraphPassResourceUse("scene.presented", storageIntent: .transferDestination)
+                ])
+        ]
 
+        let schedule: RenderGraphPassSchedule
         let plan: RenderGraphPlan
         do {
-            plan = try RenderGraphPlan.compile(resources: resources, passes: passes,
-                                               allocationBudgetBytes: allocationBudgetBytes)
+            schedule = try RenderGraphPassSchedule.compile(resources: resources, passes: passes,
+                                                           outputs: ["scene.presented"],
+                                                           allocationBudgetBytes: allocationBudgetBytes)
+            plan = schedule.graphPlan
         } catch RenderGraphError.allocationBudgetExceeded(let limit) {
             throw SceneSnapshotRenderTargetError.allocationBudgetExceeded(limit: limit)
         } catch {
@@ -120,6 +140,8 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
         plannedHeapByteCount = graphAllocation.plannedHeapBytes
         self.colorTexture = colorTexture
         self.depthTexture = depthTexture
+        renderGraphSchedule = schedule
+        presentationTextureDescriptor = presentedDescriptor
         allocation = graphAllocation
         residencyReservation = reservation
     }
@@ -148,6 +170,24 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
         return pass
     }
 
+    func hasScheduledOpaqueActions(_ pass: MTLRenderPassDescriptor) -> Bool {
+        pass.colorAttachments[0].loadAction == .clear &&
+            pass.colorAttachments[0].storeAction == .store &&
+            pass.depthAttachment.loadAction == .clear &&
+            pass.depthAttachment.storeAction == .dontCare
+    }
+
+    func acceptsPresentationTexture(_ texture: any MTLTexture) -> Bool {
+        texture !== colorTexture &&
+            RenderGraphPresentationTexturePolicy.accepts(storageMode: texture.storageMode,
+                                                         usage: texture.usage,
+                                                         isFramebufferOnly: texture.isFramebufferOnly) &&
+            texture.textureType == .type2D &&
+            texture.width == width && texture.height == height &&
+            texture.depth == 1 && texture.arrayLength == 1 && texture.mipmapLevelCount == 1 &&
+            texture.sampleCount == 1 && texture.pixelFormat == presentationTextureDescriptor.format.metalPixelFormat
+    }
+
     private static func graphFormat(for format: MTLPixelFormat) -> RenderGraphTextureFormat? {
         switch format {
         case .bgra8Unorm_srgb: .bgra8UnormSRGB
@@ -155,5 +195,12 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
         case .rgba16Float: .rgba16Float
         default: nil
         }
+    }
+}
+
+enum RenderGraphPresentationTexturePolicy {
+    static func accepts(storageMode: MTLStorageMode, usage: MTLTextureUsage,
+                        isFramebufferOnly: Bool) -> Bool {
+        !isFramebufferOnly && storageMode != .memoryless && usage.contains(.renderTarget)
     }
 }

@@ -590,8 +590,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The street offscreen/native paths validate bounded pass plans and frame ownership; the separate generic scene path tracks target-heap generations under a shared residency budget. A data-only generic schedule validates texture uses, external texture metadata, attachment load/store intent, graph outputs and a single-queue pass order.",
-      "limitations": "The schedule is not wired to Metal encoding or the native host; both render paths still encode manually. It allows one color and one depth attachment per pass and requires matching extents. Shared heap accounting excludes other resources and driver overhead. There is no general pool, transient aliasing or cross-queue synchronization. Integrated Metal behavior and visible resize remain unverified for the schedule.",
+      "summary": "The street paths retain their bounded pass plans. The generic scene target set uses a validated RenderGraphPassSchedule for opaque color/depth work followed by a same-format presentation transfer on the renderer's private command buffer; immutable target generations remain retained through Metal completion.",
+      "limitations": "The generic schedule allows one color and one depth attachment per pass and bounds resolve to a transfer copy. The caller-owned presentation output is validated but not graph allocated. Custom encoders must not write scheduled textures between opaque and resolve. GPU output parity, in-flight resize/failure injection through this route, visible presentation, and Apple GPU pass/attachment traffic remain unverified. Shared heap accounting excludes other resources and driver overhead. There is no transient aliasing, general pool, or cross-queue synchronization.",
       "evidence": [
         "Sources/Render/FramePassPlan.swift",
         "Sources/Render/StreetOffscreenBindings.swift",
@@ -603,11 +603,11 @@
         "Sources/Render/RenderGraphPassSchedule.swift",
         "Tests/Rendering/RenderGraphPassScheduleTests.swift",
         "Sources/Render/SceneSnapshotRenderTargetSet.swift",
-        "Tests/Rendering/RenderGraphPlanTests.swift",
+        "Sources/Render/SceneSnapshotRenderer.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Benchmarks/GPU/SceneSnapshotReference.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
-        "Documentation/adr/0068-shared-render-target-residency-budget.md",
         "Documentation/adr/0095-bounded-render-graph-pass-schedule.md"
       ],
       "dependencies": [

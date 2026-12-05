@@ -396,15 +396,9 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
             let frame = try renderer.beginFrame()
             sceneFrame = frame
             let pass = targets.makeRenderPassDescriptor(clearColor: MTLClearColorMake(0.035, 0.055, 0.085, 1))
-            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: viewIdentifier,
-                                    renderTargets: targets, pass: pass, frame: frame)
-            try frame.withBlitCommandEncoder { blit in
-                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
-                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                          sourceSize: MTLSize(width: width, height: height, depth: 1),
-                          to: drawable.texture, destinationSlice: 0, destinationLevel: 0,
-                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            }
+            _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                                             renderTargets: targets, pass: pass, frame: frame)
+            try renderer.encodeResolve(renderTargets: targets, to: drawable.texture, frame: frame)
             try frame.present(drawable)
             guard try submissions.submit(ticket, committing: { try frame.submit() }) else { return }
             submitted = true
