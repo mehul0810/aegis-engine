@@ -155,7 +155,8 @@ public struct ResourcePressurePolicy: Sendable {
     private let configuration: Configuration
     private var priority: Priority = .normal
     private var escalationTimeNanoseconds: UInt64?
-    private var previousTimeNanoseconds: UInt64?
+    /// Maximum timestamp accepted so far. Duplicate or out-of-order samples cannot move it back.
+    private var timeHighWaterNanoseconds: UInt64?
     private var recoverySamples: UInt32 = 0
 
     public init(configuration: Configuration) {
@@ -252,16 +253,29 @@ public struct ResourcePressurePolicy: Sendable {
                                  missingSignals: Signals, belowAllLowWaterMarks: Bool) -> Decision {
         let complete = missingSignals.isEmpty
         let requestedPriority = complete ? observedPriority : max(observedPriority, .warning)
-        let monotonic = previousTimeNanoseconds.map { telemetry.monotonicTimeNanoseconds >= $0 } ?? true
+        let previousHighWater = timeHighWaterNanoseconds
+        let freshSample = previousHighWater.map { telemetry.monotonicTimeNanoseconds > $0 } ?? true
+        let sampleHighWater = previousHighWater.map {
+            max($0, telemetry.monotonicTimeNanoseconds)
+        } ?? telemetry.monotonicTimeNanoseconds
+        if freshSample {
+            timeHighWaterNanoseconds = telemetry.monotonicTimeNanoseconds
+        }
 
         if requestedPriority.rawValue > priority.rawValue {
             priority = requestedPriority
-            escalationTimeNanoseconds = telemetry.monotonicTimeNanoseconds
+            // A stale critical reading still escalates immediately, but its timestamp cannot
+            // move the cooldown origin behind the latest accepted monotonic time.
+            escalationTimeNanoseconds = sampleHighWater
             recoverySamples = 0
         } else if requestedPriority.rawValue < priority.rawValue {
-            guard complete, belowAllLowWaterMarks, monotonic else {
+            guard complete, belowAllLowWaterMarks else {
                 recoverySamples = 0
-                previousTimeNanoseconds = telemetry.monotonicTimeNanoseconds
+                return decision(residency: residency, observedPriority: observedPriority,
+                                activeSignals: activeSignals, missingSignals: missingSignals,
+                                complete: complete, recoveryPending: complete)
+            }
+            guard freshSample else {
                 return decision(residency: residency, observedPriority: observedPriority,
                                 activeSignals: activeSignals, missingSignals: missingSignals,
                                 complete: complete, recoveryPending: complete)
@@ -281,7 +295,6 @@ public struct ResourcePressurePolicy: Sendable {
             recoverySamples = 0
         }
 
-        previousTimeNanoseconds = telemetry.monotonicTimeNanoseconds
         return decision(residency: residency, observedPriority: observedPriority,
                         activeSignals: activeSignals, missingSignals: missingSignals,
                         complete: complete, recoveryPending: complete && priority.rawValue > observedPriority.rawValue)
