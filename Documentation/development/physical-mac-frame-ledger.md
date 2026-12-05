@@ -59,6 +59,14 @@ totals against the event rows. Any non-zero exclusion, invalid pair or
 timestamp, or segment break makes the evidence incomplete; a missing summary
 or truncated stream is rejected before output is published.
 
+The producer records `offscreenSamples` but does not emit offscreen timing rows.
+When the count is zero, ledger-mode reports keep `samples.offscreen` at zero and
+emit null offscreen timing distributions with `offscreenTimingAvailable: false`;
+this is missing optional diagnostic data, not performance evidence. When the
+count is positive, the route-owned capture wrapper must provide a root-level
+`offscreen.csv`, and its row count must match both `run.json` and the producer
+sidecar. Legacy pre-ledger bundles continue to require offscreen sample rows.
+
 Callbacks are sorted by their presentation timestamps when writing the report
 CSV. Receipt-order reversals are counted in the sidecar. Missing callbacks,
 duplicate callback IDs or tokens, unknown references, absent GPU timing,
@@ -100,11 +108,15 @@ callbacks, or pixel digests remain missing and make the collector report
 incomplete.
 
 The collector and event sidecar retain `evidenceScope`, but structural
-completeness is not proof of physical provenance or a performance pass. The
-current physical bundle reporter does not consume `producer-evidence.json`;
-binding the producer scope into that report remains a separate integration
-gate. Synthetic ledger output is diagnostic only and must not be presented as a
-physical capture.
+completeness is not proof of physical provenance or a performance pass. When a
+run manifest sets `frameLedgerPath`, the physical bundle reporter consumes the
+producer sidecar and checks its identities, counts, output digests, and route
+frame joins against those files. A ledger-driven physical profile rejects a
+synthetic sidecar. These checks bind content and declarations; they do not
+independently attest the host, event source, or actual display presentation.
+Synthetic ledger output is diagnostic only and must not be presented as a
+physical capture. Legacy manifests without `frameLedgerPath` keep the earlier
+root-level CSV behavior.
 
 ## Current integration boundary
 
