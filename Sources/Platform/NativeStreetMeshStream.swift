@@ -1,29 +1,54 @@
 import AegisCore
 import AegisMetal
+import Foundation
 import Metal
 
 /// Mutable mesh resources for the opt-in native scene. Draws and updates share the
 /// main actor and the renderer's command queue.
 @MainActor
 package final class NativeStreetMeshStream {
+    package enum ManualPreviewResult: Equatable {
+        case disabled
+        case waitingForRetirement
+        case unchanged
+        case adopted(handle: SceneMeshResourceTable.Handle, logicalBytes: Int, maximumLogicalBytes: Int,
+                     stageAndUploadMilliseconds: Double)
+        case rejected(String)
+    }
+
     package enum ChangeResult: Equatable {
         case unchanged, added, evicted, stillReferenced, uploadFailed
         case rejected(StreetMeshReplacementSession.Rejection)
     }
 
     private let residency: StreetMeshReplacementSession
-    private let streaming: NativeStreetScene.MeshStreaming
+    private let streaming: NativeStreetScene.MeshStreaming?
+    private let manualPreview: NativeStreetScene.ManualMeshPreview?
+    private var currentTable: SceneMeshResourceTable
     package private(set) var lastChange: ChangeResult = .unchanged
 
     package init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
-         streaming: NativeStreetScene.MeshStreaming) throws {
+                 streaming: NativeStreetScene.MeshStreaming?,
+                 manualPreview: NativeStreetScene.ManualMeshPreview? = nil) throws {
+        if let manualPreview, let streaming,
+           manualPreview.maximumLogicalMeshBytesInUse > streaming.budgetBytes {
+            throw StreetMeshReplacementSession.Rejection.meshBudgetExceeded
+        }
         self.streaming = streaming
+        self.manualPreview = manualPreview
+        currentTable = table
+        let budgetBytes = streaming?.budgetBytes ?? manualPreview?.maximumLogicalMeshBytesInUse
+            ?? table.estimatedLogicalBytes
         residency = try StreetMeshReplacementSession(renderer: renderer, layout: layout, table: table,
-                                                       budgetBytes: streaming.budgetBytes)
+                                                       budgetBytes: budgetBytes)
     }
 
     package func advance(_ scene: NativeStreetSceneSession, input: NativeStreetSceneInput) -> NativeStreetSceneSession.AdvanceResult {
-        lastChange = apply(streaming.nextChange(residency.installedHandles, scene.snapshot), holding: scene.snapshot)
+        if let streaming {
+            lastChange = apply(streaming.nextChange(residency.installedHandles, scene.snapshot), holding: scene.snapshot)
+        } else {
+            lastChange = .unchanged
+        }
         return scene.advance(input, installedMeshes: residency.installedHandles)
     }
 
@@ -32,6 +57,59 @@ package final class NativeStreetMeshStream {
     package func logicalMeshBytesInUse() -> Int { residency.logicalBytesInUse() }
 
     func canSubmit() -> Bool { residency.canSubmit() }
+
+    package func previewStagedMeshes() -> ManualPreviewResult {
+        guard let manualPreview else { return .disabled }
+        guard residency.canReplaceMesh() else { return .waitingForRetirement }
+        let stageStart = ProcessInfo.processInfo.systemUptime
+
+        let staged: SceneMeshResourceTable
+        do {
+            staged = try manualPreview.stage()
+        } catch {
+            return .rejected("Staging failed: \(error)")
+        }
+
+        guard staged.entries.count == currentTable.entries.count,
+              staged.logicalByteBudget == currentTable.logicalByteBudget,
+              staged.shareIdenticalTextures == currentTable.shareIdenticalTextures,
+              staged.shareMaterialPipelines == currentTable.shareMaterialPipelines,
+              staged.measureUploadTiming == currentTable.measureUploadTiming,
+              staged.estimatedLogicalBytes <= SceneMeshResourceTable.maximumLogicalBytes else {
+            return .rejected("The staged table changed its renderer policy, entry count, or table budget")
+        }
+
+        let previous = Dictionary(uniqueKeysWithValues: currentTable.entries.map { ($0.handle, $0.mesh) })
+        let candidates = Dictionary(uniqueKeysWithValues: staged.entries.map { ($0.handle, $0.mesh) })
+        guard Set(previous.keys) == Set(candidates.keys), Set(previous.keys) == residency.installedHandles else {
+            return .rejected("The staged table changed registered mesh IDs")
+        }
+
+        let changed = staged.entries.filter { previous[$0.handle] != $0.mesh }
+        guard changed.count <= 1 else {
+            return .rejected("A manual preview may change only one registered mesh per frame-boundary swap")
+        }
+        guard let replacement = changed.first else { return .unchanged }
+
+        let activeBytes = residency.logicalBytesInUse()
+        let replacementBytes = SceneMeshResourceTable.logicalBytes(for: replacement.mesh)
+        guard activeBytes <= manualPreview.maximumLogicalMeshBytesInUse,
+              replacementBytes <= manualPreview.maximumLogicalMeshBytesInUse - activeBytes else {
+            return .rejected("The old table and staged mesh exceed the configured logical overlap budget")
+        }
+
+        do {
+            try residency.replaceMesh(with: replacement)
+        } catch let rejection as StreetMeshReplacementSession.Rejection {
+            return .rejected("Renderer rejected the staged mesh: \(rejection)")
+        } catch {
+            return .rejected("Renderer upload failed: \(error)")
+        }
+        currentTable = staged
+        return .adopted(handle: replacement.handle, logicalBytes: residency.logicalBytesInUse(),
+                        maximumLogicalBytes: manualPreview.maximumLogicalMeshBytesInUse,
+                        stageAndUploadMilliseconds: max(0, (ProcessInfo.processInfo.systemUptime - stageStart) * 1_000))
+    }
 
     package func trackSubmission(_ command: any MTLCommandBuffer) throws {
         try residency.trackSubmission(command)
