@@ -19,6 +19,51 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         XCTAssertEqual(verifiedBytes, fixture.library)
     }
 
+    func testConsumerBundleSuppliesArtifactsAndKeepsSourceFallbackInEngineBundle() throws {
+        let fixture = try makeConsumerBundleFixture()
+        let resources = SceneSnapshotShaderLibraryLoader.artifactURLs(in: fixture.bundle)
+
+        XCTAssertEqual(resources.libraryURL, fixture.libraryURL)
+        XCTAssertEqual(resources.manifestURL, fixture.manifestURL)
+        XCTAssertNotEqual(SceneSnapshotShaderLibraryLoader.sourceURL(), fixture.sourceDecoyURL)
+        XCTAssertEqual(SceneSnapshotShaderLibraryLoader.sourceURL()?.lastPathComponent, "Street.metal")
+    }
+
+    func testConsumerBundleMissingLibraryFallsBackToEngineSourceNotConsumerDecoy() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for consumer fallback ownership validation.")
+        }
+        let fixture = try makeConsumerBundleFixture()
+        try FileManager.default.removeItem(at: fixture.libraryURL)
+
+        let result = try SceneSnapshotShaderLibraryLoader.load(
+            device: device,
+            shaderLibraryBundle: fixture.bundle,
+            mode: .bundledWithSourceFallback
+        )
+
+        XCTAssertEqual(result.selection, .sourceFallback(.libraryMissing))
+        assertSnapshotFunctions(in: result.library)
+    }
+
+    func testMissingConsumerResourcesHaveStableFallbackReasonsWithoutMetal() throws {
+        let fixture = try makeArtifactFixture()
+        let missingLibrary = fixture.directory.appendingPathComponent("absent.metallib")
+        let missingManifest = fixture.directory.appendingPathComponent("absent.json")
+
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
+            libraryURL: missingLibrary, manifestURL: fixture.manifestURL
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .libraryMissing)
+        }
+
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
+            libraryURL: fixture.libraryURL, manifestURL: missingManifest
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .manifestMissing)
+        }
+    }
+
     func testManifestRejectsWrongABIAndShaderIdentity() throws {
         let fixture = try makeArtifactFixture()
         let original = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.manifestURL))
@@ -73,7 +118,26 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
             libraryURL: fixture.libraryURL,
             manifestURL: fixture.manifestURL,
             expectedLibrarySHA256: expectedDigest
-        ))
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .digestMismatch)
+        }
+    }
+
+    func testABI3MismatchIsClassifiedBeforeLibraryInstantiation() throws {
+        let fixture = try makeArtifactFixture()
+        let original = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.manifestURL))
+            as! [String: Any]
+        var incompatible = original
+        incompatible["shaderABI"] = SceneSnapshotShaderLibraryLoader.shaderABI - 1
+        try write(incompatible, to: fixture.manifestURL)
+
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.verifiedLibraryData(
+            libraryURL: fixture.libraryURL,
+            manifestURL: fixture.manifestURL,
+            expectedLibrarySHA256: digest(fixture.library)
+        )) {
+            XCTAssertEqual($0 as? SceneSnapshotShaderLibraryFallbackReason, .incompatibleArtifact)
+        }
     }
 
     func testOwnedReaderAcceptsRegularBytesAndRejectsOverflow() throws {
@@ -184,11 +248,11 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for shader-library selection validation.")
         }
+        let consumer = try makeConsumerBundleFixture()
         let result = try SceneSnapshotShaderLibraryLoader.load(
             device: device,
-            libraryURL: nil,
-            manifestURL: nil,
-            sourceURL: SceneSnapshotShaderLibraryLoader.sourceURL()
+            shaderLibraryBundle: consumer.bundle,
+            mode: .source
         )
         XCTAssertEqual(result.selection, .source)
         assertSnapshotFunctions(in: result.library)
@@ -240,6 +304,46 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
             "librarySHA256": digest(library),
         ], to: manifestURL)
         return (directory, libraryURL, manifestURL, library)
+    }
+
+    private func makeConsumerBundleFixture() throws
+        -> (directory: URL, bundle: Bundle, libraryURL: URL, manifestURL: URL, sourceDecoyURL: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aegis-snapshot-consumer-\(UUID().uuidString).bundle", isDirectory: true)
+        let precompiled = directory.appendingPathComponent("Geometry/Precompiled", isDirectory: true)
+        let geometry = directory.appendingPathComponent("Geometry", isDirectory: true)
+        try FileManager.default.createDirectory(at: precompiled, withIntermediateDirectories: true)
+        let library = Data("MTLBconsumer-fixture".utf8)
+        let libraryURL = precompiled.appendingPathComponent(SceneSnapshotShaderLibraryLoader.libraryName)
+        let manifestURL = precompiled.appendingPathComponent(SceneSnapshotShaderLibraryLoader.manifestName)
+        try library.write(to: libraryURL)
+        try write([
+            "schemaVersion": SceneSnapshotShaderLibraryLoader.schemaVersion,
+            "shaderABI": SceneSnapshotShaderLibraryLoader.shaderABI,
+            "metalTarget": SceneSnapshotShaderLibraryLoader.metalTarget,
+            "language": SceneSnapshotShaderLibraryLoader.language,
+            "sourceSHA256": SceneSnapshotShaderLibraryLoader.sourceSHA256,
+            "requiredFunctions": SceneSnapshotShaderLibraryLoader.requiredFunctions,
+            "library": SceneSnapshotShaderLibraryLoader.libraryName,
+            "byteCount": library.count,
+            "librarySHA256": digest(library),
+        ], to: manifestURL)
+        let sourceDecoyURL = geometry.appendingPathComponent("Street.metal")
+        try Data("consumer-owned source must not be used as fallback".utf8).write(to: sourceDecoyURL)
+        let info: [String: String] = [
+            "CFBundleIdentifier": "org.aegisengine.tests.consumer-resources",
+            "CFBundlePackageType": "BNDL",
+            "CFBundleVersion": "1",
+        ]
+        let infoData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try infoData.write(to: directory.appendingPathComponent("Info.plist"))
+        guard let bundle = Bundle(url: directory) else {
+            throw NSError(domain: "SceneSnapshotShaderLibraryLoaderTests", code: 1)
+        }
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return (directory, bundle, libraryURL, manifestURL, sourceDecoyURL)
     }
 
     private func write(_ object: [String: Any], to url: URL) throws {

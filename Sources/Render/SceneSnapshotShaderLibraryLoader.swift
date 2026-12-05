@@ -8,7 +8,8 @@ import Metal
 public enum SceneSnapshotShaderLibraryMode: Sendable, Equatable {
     /// Compile the bundled shader source, preserving the current renderer behavior.
     case source
-    /// Prefer the verified bundled library and compile source if the artifact is unavailable or invalid.
+    /// Prefer the verified library from `shaderLibraryBundle` (or AegisMetal's bundle when nil),
+    /// then compile AegisMetal's source if the artifact is unavailable or invalid.
     case bundledWithSourceFallback
 }
 
@@ -73,17 +74,26 @@ enum SceneSnapshotShaderLibraryLoader {
 
     static func load(device: any MTLDevice,
                      bundle: Bundle = .module,
+                     shaderLibraryBundle: Bundle? = nil,
                      mode: SceneSnapshotShaderLibraryMode = .source) throws -> SceneSnapshotShaderLibraryLoadResult {
         let sourceURL = sourceURL(in: bundle)
         guard mode == .bundledWithSourceFallback else {
             return try load(device: device, libraryURL: nil, manifestURL: nil, sourceURL: sourceURL, mode: .source)
         }
-        let libraryURL = bundle.url(forResource: "SceneSnapshot", withExtension: "metallib",
-                                    subdirectory: "Geometry/Precompiled")
-        let manifestURL = bundle.url(forResource: "SceneSnapshot", withExtension: "json",
-                                     subdirectory: "Geometry/Precompiled")
+        let resources = artifactURLs(in: shaderLibraryBundle ?? bundle)
+        let libraryURL = resources.libraryURL
+        let manifestURL = resources.manifestURL
         return try load(device: device, libraryURL: libraryURL, manifestURL: manifestURL,
                         sourceURL: sourceURL, mode: mode)
+    }
+
+    static func artifactURLs(in bundle: Bundle) -> (libraryURL: URL?, manifestURL: URL?) {
+        (
+            bundle.url(forResource: "SceneSnapshot", withExtension: "metallib",
+                       subdirectory: "Geometry/Precompiled"),
+            bundle.url(forResource: "SceneSnapshot", withExtension: "json",
+                       subdirectory: "Geometry/Precompiled")
+        )
     }
 
     static func sourceURL(in bundle: Bundle = .module) -> URL? {
