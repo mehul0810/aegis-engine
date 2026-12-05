@@ -26,6 +26,13 @@ do {
         print(String(decoding: try encoder.encode(report), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
+    if CommandLine.arguments.dropFirst().elementsEqual(["--metal4-diagnostic"]) {
+        let report = NativeMetal4Diagnostic.run()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        print(String(decoding: try encoder.encode(report), as: UTF8.self))
+        exit(report.status == .passed ? EXIT_SUCCESS : EXIT_FAILURE)
+    }
     let routeArguments = Array(CommandLine.arguments.dropFirst())
     if routeArguments == ["--reference-walk-check"] {
         print(String(decoding: try referenceWalkCheck(), as: UTF8.self))
