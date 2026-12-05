@@ -984,7 +984,14 @@ public final class SceneSnapshotFrame {
     }
 
     fileprivate func isScheduledGraphTexture(_ texture: any MTLTexture) -> Bool {
-        scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(texture as AnyObject))
+        var candidate: (any MTLTexture)? = texture
+        while let current = candidate {
+            if scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(current as AnyObject)) {
+                return true
+            }
+            candidate = current.parent
+        }
+        return false
     }
 
     fileprivate func hasStartedGraph(for renderTargets: SceneSnapshotRenderTargetSet) -> Bool {
@@ -992,12 +999,10 @@ public final class SceneSnapshotFrame {
     }
 
     fileprivate func usesScheduledGraphTextures(in pass: MTLRenderPassDescriptor) -> Bool {
-        if let color = pass.colorAttachments[0].texture,
-           scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(color as AnyObject)) {
+        if let color = pass.colorAttachments[0].texture, isScheduledGraphTexture(color) {
             return true
         }
-        if let depth = pass.depthAttachment.texture,
-           scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(depth as AnyObject)) {
+        if let depth = pass.depthAttachment.texture, isScheduledGraphTexture(depth) {
             return true
         }
         return false
