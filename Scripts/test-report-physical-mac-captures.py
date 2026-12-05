@@ -18,6 +18,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "Scripts/report-physical-mac-captures.py"
+PRODUCER = ROOT / "Scripts/produce-physical-mac-frame-ledger.py"
+FRAME_EVENT_FIXTURE = ROOT / "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-events.jsonl"
 SPEC = importlib.util.spec_from_file_location("physical_mac_report", TOOL)
 assert SPEC is not None and SPEC.loader is not None
 reporter = importlib.util.module_from_spec(SPEC)
@@ -262,6 +264,69 @@ def add_frame_ledger(bundle: Path, evidence_scope: str = "physical") -> None:
             json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+
+
+def add_produced_frame_ledger(bundle: Path) -> None:
+    """Run the actual JSONL producer against the synthetic fixture for each bundle run."""
+    fixture_events = [json.loads(line) for line in FRAME_EVENT_FIXTURE.read_text(encoding="utf-8").splitlines()]
+    for run_name in reporter.RUN_NAMES:
+        run_root = bundle / run_name
+        manifest_path = run_root / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        capture = manifest["capture"]
+
+        # The fixture exercises physical-profile dimensions and reporter wiring only. Its generated
+        # reports remain synthetic test artifacts and do not establish real host measurements.
+        events = [dict(event) for event in fixture_events]
+        header = events[0]
+        header["evidenceScope"] = "physical"
+        header["hostProfile"] = manifest["hostProfile"]
+        header["source"] = {key: manifest["source"][key]
+                            for key in ("commit", "buildId", "binarySha256", "toolchain")}
+        header["hardwareReportSha256"] = hashlib.sha256(
+            (run_root / manifest["hardwareReportPath"]).read_bytes()).hexdigest()
+        header["routeSha256"] = manifest["route"]["sha256"]
+        header["workloadSha256"] = manifest["workload"]["settingsSha256"]
+        header["target"] = {key: capture[key] for key in (
+            "targetFPS", "outputMode", "internalWidth", "internalHeight", "outputWidth", "outputHeight")}
+
+        with (run_root / "rendered-frames.csv").open(encoding="utf-8", newline="") as handle:
+            frame_one = next(row for row in csv.DictReader(handle) if row["frame_id"] == "1")
+        for event in events[1:]:
+            if event["type"] in {"render", "repeat"}:
+                event["drawableWidth"] = capture["outputWidth"]
+                event["drawableHeight"] = capture["outputHeight"]
+            if event["type"] == "render":
+                event["internalWidth"] = capture["internalWidth"]
+                event["internalHeight"] = capture["internalHeight"]
+                event["outputWidth"] = capture["outputWidth"]
+                event["outputHeight"] = capture["outputHeight"]
+                if event["frameId"] == 1:
+                    event["internalPixelSha256"] = frame_one["internal_pixel_sha256"]
+                    event["outputPixelSha256"] = frame_one["output_pixel_sha256"]
+
+        event_path = run_root / "synthetic-frame-events.jsonl"
+        event_path.write_text("".join(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
+                                        for event in events), encoding="utf-8")
+        ledger_root = run_root / "frame-ledger"
+        produced = subprocess.run([sys.executable, "-B", str(PRODUCER), str(event_path), str(ledger_root)],
+                                  capture_output=True, text=True, check=False)
+        if produced.returncode != 0:
+            raise AssertionError(f"frame-ledger producer failed: {produced.stderr}")
+
+        producer_evidence = json.loads((ledger_root / "producer-evidence.json").read_text(encoding="utf-8"))
+        counts = producer_evidence["counts"]
+        manifest["frameLedgerPath"] = "frame-ledger"
+        manifest["captureEvidence"].update({
+            "acceptedSubmissions": counts["acceptedSubmissions"],
+            "callbacksReceived": counts["callbacksReceived"],
+            "callbacksMissing": counts["callbacksMissing"],
+            "presentationIntervals": counts["presentations"] - 1,
+            "renderedFrames": counts["renderedFrames"],
+            "offscreenSamples": counts["offscreenSamples"],
+        })
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (run_root / "offscreen.csv").unlink()
 
 
 def make_profile(report: dict[str, object], evidence_scope: str = "synthetic") -> dict[str, object]:
@@ -687,6 +752,49 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(report["runs"][0]["frameLedgerEvidence"]["evidenceScope"], "physical")
         self.assertRegex(report["runs"][0]["frameLedgerEvidence"]["producerEvidenceSha256"], r"^[0-9a-f]{64}$")
 
+    def test_actual_frame_ledger_producer_and_reporter_accept_zero_offscreen_samples(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_produced_frame_ledger(bundle)
+            # A capture wrapper may omit offscreen.csv or leave its header when no diagnostic samples exist.
+            _write_csv(bundle / "run-02/offscreen.csv", reporter.CSV_HEADERS["offscreen.csv"], [])
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+        self.assertEqual(report["performanceTargets"]["status"], "unverified")
+        for run in report["runs"]:
+            self.assertEqual(run["samples"]["offscreen"], 0)
+            self.assertFalse(run["offscreenTimingAvailable"])
+            self.assertIsNone(run["timingMs"]["offscreenCPU"])
+            self.assertIsNone(run["timingMs"]["offscreenGPU"])
+            self.assertEqual(run["frameLedgerEvidence"]["counts"]["offscreenSamples"], 0)
+
+    def test_producer_and_manifest_offscreen_counts_must_match(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            add_produced_frame_ledger(bundle)
+            run_root = bundle / "run-01"
+            _write_csv(run_root / "offscreen.csv", reporter.CSV_HEADERS["offscreen.csv"],
+                       [[1, 61.0, 2.0, 3.0]])
+            manifest_path = run_root / "run.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["captureEvidence"]["offscreenSamples"] = 1
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("producer evidence.counts.offscreenSamples does not match capture evidence", result.stderr)
+        self.assertNotIn('"status": "qualified"', result.stdout)
+
+    def test_legacy_capture_still_requires_offscreen_samples(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
+            bundle = make_bundle(Path(directory))
+            _write_csv(bundle / "run-01/offscreen.csv", reporter.CSV_HEADERS["offscreen.csv"], [])
+            with self.assertRaisesRegex(reporter.MissingEvidenceError, "offscreen.csv contains no samples"):
+                reporter.build_report(bundle)
+
     def test_frame_ledger_sidecar_rejects_mismatched_identity_and_output_digest(self) -> None:
         for mismatch in ("route", "output"):
             with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -979,6 +1087,9 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertIn("workload", schema["required"])
         self.assertIn("frameLedgerPath", schema["properties"])
         self.assertNotIn("frameLedgerPath", schema["required"])
+        self.assertEqual(schema["properties"]["captureEvidence"]["properties"]["offscreenSamples"]["minimum"], 0)
+        self.assertEqual(schema["allOf"][-1]["else"]["properties"]["captureEvidence"]["properties"]
+                         ["offscreenSamples"]["minimum"], 1)
 
 
 if __name__ == "__main__":

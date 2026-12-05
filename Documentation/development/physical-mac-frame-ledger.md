@@ -59,6 +59,14 @@ totals against the event rows. Any non-zero exclusion, invalid pair or
 timestamp, or segment break makes the evidence incomplete; a missing summary
 or truncated stream is rejected before output is published.
 
+The producer records `offscreenSamples` but does not emit offscreen timing rows.
+When the count is zero, ledger-mode reports keep `samples.offscreen` at zero and
+emit null offscreen timing distributions with `offscreenTimingAvailable: false`;
+this is missing optional diagnostic data, not performance evidence. When the
+count is positive, the route-owned capture wrapper must provide a root-level
+`offscreen.csv`, and its row count must match both `run.json` and the producer
+sidecar. Legacy pre-ledger bundles continue to require offscreen sample rows.
+
 Callbacks are sorted by their presentation timestamps when writing the report
 CSV. Receipt-order reversals are counted in the sidecar. Missing callbacks,
 duplicate callback IDs or tokens, unknown references, absent GPU timing,

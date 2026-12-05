@@ -258,7 +258,7 @@ def _validate_sha(value: Any, label: str) -> str:
     return text
 
 
-def _read_csv(root: Path, name: str) -> list[dict[str, str]]:
+def _read_csv(root: Path, name: str, *, allow_empty: bool = False) -> list[dict[str, str]]:
     path = _safe_file(root, name, name, MAX_CSV_BYTES)
     try:
         with path.open("rb") as handle:
@@ -285,9 +285,19 @@ def _read_csv(root: Path, name: str) -> list[dict[str, str]]:
             rows.append(dict(zip(header, row)))
     except csv.Error as error:
         raise BundleError(f"{name} has malformed CSV: {error}") from error
-    if not rows:
+    if not rows and not allow_empty:
         raise MissingEvidenceError(f"{name} contains no samples")
     return rows
+
+
+def _read_ledger_offscreen_csv(run_root: Path, expected_count: int) -> list[dict[str, str]]:
+    """Read optional offscreen diagnostics while keeping their declared count strict."""
+    path = run_root / "offscreen.csv"
+    if not path.exists() and not path.is_symlink():
+        if expected_count == 0:
+            return []
+        raise MissingEvidenceError("offscreen.csv is missing")
+    return _read_csv(run_root, "offscreen.csv", allow_empty=expected_count == 0)
 
 
 def _csv_int(row: dict[str, str], name: str, label: str, minimum: int = 0) -> int:
@@ -890,7 +900,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if decreasing_frame_transitions:
         raise BundleError("presented frame IDs must never move backwards")
 
-    offscreen_rows = _read_csv(run_root, "offscreen.csv")
+    offscreen_rows = (_read_csv(run_root, "offscreen.csv") if frame_ledger is None
+                      else _read_ledger_offscreen_csv(run_root, evidence_counts["offscreenSamples"]))
     if frame_ledger is not None:
         _validate_frame_ledger_rows(frame_ledger, evidence_counts, rendered, presented_rows,
                                     len(offscreen_rows), repeated_frame_presentations)
@@ -988,8 +999,10 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "observedDistinctPresentedFrameFPS": distinct_presented_frame_count / cadence_measurement_seconds,
         "unpresentedRenderedFrames": unpresented_rendered_frames,
         "consecutiveIdenticalOutputPixels": repeated_output_hashes,
+        "offscreenTimingAvailable": bool(offscreen_rows),
         "timingMs": {"renderCPU": _distribution(cpu_ms), "renderGPU": _distribution(gpu_ms),
-                     "offscreenCPU": _distribution(offscreen_cpu), "offscreenGPU": _distribution(offscreen_gpu),
+                     "offscreenCPU": _distribution(offscreen_cpu) if offscreen_cpu else None,
+                     "offscreenGPU": _distribution(offscreen_gpu) if offscreen_gpu else None,
                      "presentationInterval": _distribution(presentation_intervals_ms)},
         "hitches": {"overTargetBudget": sum(value > target_budget_ms for value in presentation_intervals_ms),
                     "overOneAndHalfTargetBudget": sum(value > 1.5 * target_budget_ms

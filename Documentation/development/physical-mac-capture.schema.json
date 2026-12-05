@@ -89,7 +89,11 @@
         "excludedSubmissions": { "type": "integer", "minimum": 0 },
         "presentationIntervals": { "type": "integer", "minimum": 1 },
         "renderedFrames": { "type": "integer", "minimum": 1 },
-        "offscreenSamples": { "type": "integer", "minimum": 1 }
+        "offscreenSamples": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Zero is allowed only for a ledger-mode run with no offscreen diagnostics; legacy captures require at least one sample."
+        }
       }
     },
     "workload": {
@@ -150,6 +154,23 @@
     {
       "if": { "properties": { "hostProfile": { "const": "base_m1_8gb" } }, "required": ["hostProfile"] },
       "then": { "properties": { "capture": { "properties": { "targetFPS": { "const": 30 }, "outputMode": { "const": "reconstructed" } } } } }
+    },
+    {
+      "if": { "required": ["frameLedgerPath"] },
+      "then": {
+        "properties": {
+          "captureEvidence": {
+            "properties": { "offscreenSamples": { "minimum": 0 } }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "captureEvidence": {
+            "properties": { "offscreenSamples": { "minimum": 1 } }
+          }
+        }
+      }
     }
   ]
 }
