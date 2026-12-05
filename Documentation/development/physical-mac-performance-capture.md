@@ -85,4 +85,12 @@ The evaluator processes one tier per invocation and does not join two reports in
 
 ## Current producer gap
 
-The v1 schema and validator are ready for synthetic evidence. The native sample currently exports a point-in-time hardware report and presentation intervals/resource summaries, but it does not export fixed-time route replay, per-frame CPU/GPU samples, rendered-frame IDs, callback counts scoped to a common measurement window, or paired internal/output PNGs. Until those producers are integrated with a representative route, no physical bundle can pass this report gate. This work has not captured or qualified either target machine.
+The v1 schema and validator are ready for synthetic evidence. The bounded
+[frame-ledger producer](physical-mac-frame-ledger.md) can join a route producer's
+JSONL render and display-callback events into the report's two frame CSVs while
+preserving capture identity and marking incomplete evidence. The native sample
+does not yet emit that event stream or paired internal/output PNGs, and the
+ledger tool does not collect host callbacks, route input, resources, or
+thermals. Until those producers are integrated with the representative route,
+no physical bundle can pass this report gate. This work has not captured or
+qualified either target machine.
