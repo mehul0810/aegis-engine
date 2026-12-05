@@ -1,4 +1,4 @@
-# ADR 0142: Move the native renderer to Metal 4 and add spatial upscaling
+# ADR 0143: Move the native renderer to Metal 4 and add spatial upscaling
 
 **Status:** Accepted; implementation in progress. The owner requested a full main-renderer migration and MetalFX upscaling on 2026-12-06.
 
