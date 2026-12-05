@@ -367,6 +367,10 @@ def main():
         resource_root = bundle / "Contents/Resources"
         if not resource_root.is_dir():
             raise RuntimeError("Relocated SwiftPM resource bundle has no macOS Contents/Resources directory")
+        decoy_path = resource_root / "Geometry/Street.metal"
+        decoy = "// Consumer-owned decoy; fallback must load AegisMetal's module resource.\n"
+        if not decoy_path.is_file() or decoy_path.read_text() != decoy:
+            raise RuntimeError("Relocated consumer resource bundle lost its fallback ownership decoy")
         library_path = resource_root / RESOURCE_SUBDIRECTORY / LIBRARY
         manifest_path = resource_root / RESOURCE_SUBDIRECTORY / MANIFEST
         original_library = library_path.read_bytes()
