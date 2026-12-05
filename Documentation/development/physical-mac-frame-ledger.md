@@ -76,12 +76,40 @@ existing 180-second capture window at well above the 60 FPS target. The output
 sidecar always says `performanceTargets: unverified`; no quality floor,
 failure threshold, or performance verdict is defined here.
 
+## Native collector foundation
+
+`Sources/Platform/NativeFrameDiagnosticCollector.swift` provides an opt-in
+bounded recorder core for a route-owned host to integrate later. It assigns
+capture-local frame identities and presentation tokens, accepts GPU timings
+only through an explicit GPU-completion call, and accepts presentation rows
+only through an explicit call made with an actual presented timestamp. A repeat
+gets a new presentation token while retaining the original rendered-frame ID.
+The collector keeps CPU, GPU, route-elapsed, and presentation clocks separate.
+
+Record methods use a try-lock, keep at most 50,000 presentation requests and
+callbacks, and do no serialization or file I/O. The serialized stream is capped
+at the ledger's 64 MiB input limit. Callers stop event production and invoke
+`finish()` off the render path; it returns the v1 JSONL stream plus finalization
+and loss counts. Since the v1 ledger has no generic dropped-event
+field, the adapter sets its `excludedSubmissions` completeness marker when any
+collector event is lost, while the returned report retains the exact drop
+count. Missing GPU data, callbacks, or pixel digests remain missing and make
+the collector report incomplete.
+
+The collector and event sidecar retain `evidenceScope`, but structural
+completeness is not proof of physical provenance or a performance pass. The
+current physical bundle reporter does not consume `producer-evidence.json`;
+binding the producer scope into that report remains a separate integration
+gate. Synthetic ledger output is diagnostic only and must not be presented as a
+physical capture.
+
 ## Current integration boundary
 
 The committed synthetic fixture validates the offline executable path,
 including shuffled callback receipt, repeated frame references, missing
 callbacks, duplicate callbacks, unavailable GPU timing, and target identity.
-The native sample does not yet emit this event stream, and no actual Monsoon
-route is included. Native per-frame pixel readback, resource and thermal
-sampling, private route replay, physical captures on either Mac, and the
-three-run report remain separate gates.
+The collector core has no production host or renderer call sites yet, so the
+native sample does not emit actual observations and no actual Monsoon route is
+included. Native per-frame pixel readback, resource and thermal sampling,
+private route replay, physical captures on either Mac, and the three-run report
+remain separate gates.
