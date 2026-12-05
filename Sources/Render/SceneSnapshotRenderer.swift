@@ -32,6 +32,8 @@ public final class SceneSnapshotRenderer {
     public let device: any MTLDevice
     public let queue: any MTLCommandQueue
     public let colorPixelFormat: MTLPixelFormat
+    /// The selected shader-library path, or nil when the renderer has no meshes.
+    public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
     /// Planned vertex, index, texture-mip and three-frame transform bytes.
     /// Driver metadata and pipeline-state allocations are not included.
     public let logicalResourceByteCount: Int
@@ -79,7 +81,8 @@ public final class SceneSnapshotRenderer {
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
                 budget: SceneSnapshotRendererBudget = .standard,
-                lodGroups lodGroupInputs: [SceneRenderLODGroup] = []) throws {
+                lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
+                shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source) throws {
         guard let device, let queue = device.makeCommandQueue() else {
             throw SceneSnapshotRendererError.unavailable
         }
@@ -153,13 +156,14 @@ public final class SceneSnapshotRenderer {
         let library: (any MTLLibrary)?
         if meshInputs.isEmpty {
             library = nil
+            shaderLibrarySelection = nil
         } else {
-            guard let url = Bundle.module.url(forResource: "Street", withExtension: "metal",
-                                              subdirectory: "Geometry") else {
-                throw SceneSnapshotRendererError.resourceAllocation
-            }
             do {
-                library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+                let loadedLibrary = try SceneSnapshotShaderLibraryLoader.load(
+                    device: device, mode: shaderLibraryMode
+                )
+                library = loadedLibrary.library
+                shaderLibrarySelection = loadedLibrary.selection
             } catch {
                 throw SceneSnapshotRendererError.resourceAllocation
             }
