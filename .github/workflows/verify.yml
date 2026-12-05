@@ -39,6 +39,7 @@ jobs:
       - run: python3 Scripts/test-compare-offscreen-benchmarks.py
       - run: python3 Scripts/test-analyze-frame-intervals.py
       - run: python3 Scripts/test-report-physical-mac-captures.py
+      - run: python3 Scripts/test-physical-mac-frame-ledger.py
       - run: python3 Scripts/test-parser-corpus-runner.py
       - run: python3 Scripts/test-pinned-scene-packaging.py
       - run: swift test
