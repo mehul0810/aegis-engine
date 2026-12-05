@@ -77,12 +77,15 @@ public final class SceneSnapshotRenderer {
 
     /// Builds immutable mesh resources and optional game-authored levels. Every LOD level
     /// must refer to a mesh in `meshes`, so all levels count against the same renderer budgets.
+    /// Pass `shaderLibraryBundle` with `.bundledWithSourceFallback` to opt into a
+    /// consumer-owned `Geometry/Precompiled` resource pair. Source fallback remains in AegisMetal.
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
                 budget: SceneSnapshotRendererBudget = .standard,
                 lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
-                shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source) throws {
+                shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
+                shaderLibraryBundle: Bundle? = nil) throws {
         guard let device, let queue = device.makeCommandQueue() else {
             throw SceneSnapshotRendererError.unavailable
         }
@@ -160,7 +163,7 @@ public final class SceneSnapshotRenderer {
         } else {
             do {
                 let loadedLibrary = try SceneSnapshotShaderLibraryLoader.load(
-                    device: device, mode: shaderLibraryMode
+                    device: device, shaderLibraryBundle: shaderLibraryBundle, mode: shaderLibraryMode
                 )
                 library = loadedLibrary.library
                 shaderLibrarySelection = loadedLibrary.selection
