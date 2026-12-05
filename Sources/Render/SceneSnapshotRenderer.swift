@@ -597,6 +597,9 @@ public final class SceneSnapshotRenderer {
               destination.device.registryID == device.registryID else {
             throw SceneSnapshotRendererError.incompatibleRenderTargetSet
         }
+        guard !frame.isScheduledGraphTexture(destination) else {
+            throw SceneSnapshotRendererError.invalidRenderTarget
+        }
         guard frame.canEnterGraphPass(schedule: renderTargets.renderGraphSchedule,
                                       renderTargets: renderTargets, passIdentifier: "scene.resolve") else {
             throw SceneSnapshotRendererError.invalidRenderTarget
@@ -978,6 +981,10 @@ public final class SceneSnapshotFrame {
                                        passIdentifier: String) -> Bool {
         let key = ObjectIdentifier(renderTargets)
         return (graphExecutions[key] ?? schedule.makeExecution()).canEnter(passIdentifier)
+    }
+
+    fileprivate func isScheduledGraphTexture(_ texture: any MTLTexture) -> Bool {
+        scheduledGraphTextureIdentifiers.contains(ObjectIdentifier(texture as AnyObject))
     }
 
     fileprivate func hasStartedGraph(for renderTargets: SceneSnapshotRenderTargetSet) -> Bool {

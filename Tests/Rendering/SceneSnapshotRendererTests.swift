@@ -1162,6 +1162,46 @@ final class SceneSnapshotRendererTests: XCTestCase {
         XCTAssertNil(weakTargets.value, "Abandoning the unsubmitted frame releases its target generation.")
     }
 
+    func testScheduledResolveRejectsAnotherActiveGraphTargetWithoutAdvancingEitherResolve() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for scheduled resolve ownership validation.")
+        }
+        let meshID = identifier(92)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.9, 0.05, 0.04]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                   instances: [makeInstance(93, mesh: meshID.rawValue, x: 0, mask: .max)])
+        let targetsA = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576
+        )
+        let targetsB = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576
+        )
+        let presentationA = try XCTUnwrap(makeTarget(device: device, format: .bgra8Unorm_srgb, size: 32))
+        let presentationB = try XCTUnwrap(makeTarget(device: device, format: .bgra8Unorm_srgb, size: 32))
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+
+        _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1),
+                                         renderTargets: targetsA,
+                                         pass: targetsA.makeRenderPassDescriptor(), frame: frame)
+        _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1),
+                                         renderTargets: targetsB,
+                                         pass: targetsB.makeRenderPassDescriptor(), frame: frame)
+
+        XCTAssertThrowsError(try renderer.encodeResolve(renderTargets: targetsA,
+                                                        to: targetsB.colorTexture, frame: frame)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidRenderTarget)
+        }
+
+        try renderer.encodeResolve(renderTargets: targetsA, to: presentationA, frame: frame)
+        try renderer.encodeResolve(renderTargets: targetsB, to: presentationB, frame: frame)
+    }
+
     func testLegacyGraphTargetEncodingAllowsRepeatedPassesBeforeScheduleStarts() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for legacy graph-target encoding validation.")
