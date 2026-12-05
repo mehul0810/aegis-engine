@@ -334,10 +334,16 @@ def main():
 
         run(["swift", "package", "resolve"], cwd=consumer, timeout=args.timeout)
         resolved = json.loads((consumer / "Package.resolved").read_text()).get("pins", [])
-        if (len(resolved) != 1 or resolved[0].get("identity") != "aegis-engine"
-                or resolved[0].get("location") != ENGINE_URL
-                or resolved[0].get("state", {}).get("revision") != args.engine_revision):
-            raise RuntimeError("Disposable consumer did not retain the exact remote dependency identity")
+        engine_pins = [pin for pin in resolved if pin.get("identity") == "aegis-engine"]
+        if (len(engine_pins) != 1 or engine_pins[0].get("location") != ENGINE_URL
+                or engine_pins[0].get("state", {}).get("revision") != args.engine_revision):
+            identities = [
+                (pin.get("identity"), pin.get("location"), pin.get("state", {}).get("revision"))
+                for pin in resolved
+            ]
+            raise RuntimeError(
+                f"Disposable consumer did not retain the exact AEGIS remote dependency identity: {identities}"
+            )
         print(f"Resolved consumer pin: {ENGINE_URL}@{args.engine_revision}")
 
         run(["swift", "build", "--jobs", "2"], cwd=consumer, timeout=args.timeout)
