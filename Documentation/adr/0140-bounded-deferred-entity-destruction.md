@@ -25,7 +25,7 @@ this prototype's contract.
 ## Consequences
 
 This adds deferred destruction at the registry ownership boundary without
-introducing component storage or a simulation scheduler. Queue processing,
-snapshot enumeration, and result storage are explicitly bounded by the
-configured capacity. Activation, transform and cell data, fixed-step active
-windows, and streaming lifecycle integration remain separate work.
+introducing a simulation scheduler. Queue processing, snapshot enumeration, and
+result storage are explicitly bounded by the configured capacity. ADR 0141 adds
+bounded transform, cell membership, activation, and per-cell query storage.
+Fixed-step active windows and streaming lifecycle integration remain separate.
