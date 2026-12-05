@@ -3,8 +3,6 @@ import Foundation
 public enum EngineJobDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
-    case cancelled
-    case tooManyWaiters(limit: Int)
 }
 
 public enum EngineJobQoS: Sendable, Equatable {
@@ -26,6 +24,7 @@ public struct EngineJobSystemConfiguration: Sendable, Equatable {
     public static let maximumPendingQueueLimit = 65_536
     public static let maximumDependenciesPerJob = 64
     public static let maximumOutstandingMemoryLimit = 4 * 1_024 * 1_024 * 1_024
+    public static let defaultJobMemoryEstimateBytes = 16 * 1_024 * 1_024
 
     public let maximumConcurrentJobs: Int
     public let maximumQueuedJobs: Int
@@ -66,6 +65,9 @@ public enum EngineJobSystemError: Error, Equatable, Sendable {
     case foreignDependency
     case dependencyFailed(jobIdentifier: UInt64)
     case resultTypeMismatch
+}
+
+public enum EngineJobAdmissionError: Error, Equatable, Sendable {
     case invalidMemoryEstimate
     case memoryBudgetFull(limit: Int)
 }
@@ -160,6 +162,7 @@ public final class EngineJobSystem: @unchecked Sendable {
     private var running: [UInt64: Task<Void, Never>] = [:]
     private var runningMemory: [UInt64: Int] = [:]
     private var isShutDown = false
+    private var shutdownWaitTask: Task<Void, Never>?
     private var completionNotificationRegistrationCount = 0
     private var submittedCount: UInt64 = 0
     private var succeededCount: UInt64 = 0
@@ -189,9 +192,26 @@ public final class EngineJobSystem: @unchecked Sendable {
         }
     }
 
+    var defaultEstimatedMemoryBytes: Int {
+        min(EngineJobSystemConfiguration.defaultJobMemoryEstimateBytes,
+            configuration.maximumOutstandingMemoryBytes)
+    }
+
     /// Admits a job or fails immediately when the queue or declared memory budget is full.
     /// Ready jobs preserve submission order; jobs with unresolved dependencies yield to later
     /// independent work. A failed dependency prevents the dependent operation from running.
+    /// Source-compatible entry point using the documented default working-set estimate.
+    /// Pass an explicit estimate for larger or unusually memory-intensive operations. The fallback
+    /// is capped by the configured total; budgets below 16 MiB therefore serialize legacy jobs.
+    public func submit<Output: Sendable>(
+        qos: EngineJobQoS = .utility,
+        dependencies: [EngineJobDependency] = [],
+        operation: @escaping @Sendable () async throws -> Output
+    ) throws -> EngineJobHandle<Output> {
+        return try submit(qos: qos, dependencies: dependencies,
+                          estimatedMemoryBytes: defaultEstimatedMemoryBytes, operation: operation)
+    }
+
     public func submit<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
@@ -224,7 +244,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         guard estimatedMemoryBytes > 0,
               estimatedMemoryBytes <= configuration.maximumOutstandingMemoryBytes else {
             increment(&rejectedCount)
-            throw EngineJobSystemError.invalidMemoryEstimate
+            throw EngineJobAdmissionError.invalidMemoryEstimate
         }
         guard !isShutDown else {
             increment(&rejectedCount)
@@ -240,7 +260,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         }
         guard reservedMemoryBytes <= configuration.maximumOutstandingMemoryBytes - estimatedMemoryBytes else {
             increment(&rejectedCount)
-            throw EngineJobSystemError.memoryBudgetFull(limit: configuration.maximumOutstandingMemoryBytes)
+            throw EngineJobAdmissionError.memoryBudgetFull(limit: configuration.maximumOutstandingMemoryBytes)
         }
         guard nextIdentifier < UInt64.max else {
             increment(&rejectedCount)
@@ -347,19 +367,23 @@ public final class EngineJobSystem: @unchecked Sendable {
         switch await retirementSignal.wait(timeout: timeout) {
         case .completed: return .drained
         case .timedOut: return .timedOut(runningJobCount: metrics.runningJobCount)
-        case .cancelled: return .cancelled
-        case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
+        case .cancelled, .tooManyWaiters: return .timedOut(runningJobCount: metrics.runningJobCount)
         }
     }
 
     /// Cancels queued and cooperative running work, then waits without a timeout.
     /// Long-running operations must check task cancellation at bounded intervals.
     /// Call shutdown from outside work submitted to this executor to avoid waiting on itself.
-    @discardableResult
-    public func shutdown() async -> Bool {
+    public func shutdown() async {
         stopAdmission()
-        if case .completed = await retirementSignal.wait(timeout: nil) { return true }
-        return false
+        let signal = retirementSignal
+        let waitTask = synchronized { () -> Task<Void, Never> in
+            if let shutdownWaitTask { return shutdownWaitTask }
+            let task = Task { await signal.waitForCompletion() }
+            shutdownWaitTask = task
+            return task
+            }
+        await waitTask.value
     }
 
     var pendingDrainWaiterCount: Int { retirementSignal.pendingWaiterCount }
@@ -510,12 +534,13 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
 
     private struct Waiter {
         let continuation: CheckedContinuation<WaitResult, Never>
-        let timeout: DispatchWorkItem?
+        let timeout: DispatchSourceTimer?
     }
 
     private let lock = NSLock()
     private var completed = false
     private var waiters: [UUID: Waiter] = [:]
+    private var shutdownContinuation: CheckedContinuation<Void, Never>?
 
     var pendingWaiterCount: Int {
         lock.lock()
@@ -527,14 +552,30 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
         let seconds = timeout.map { $0.isFinite ? min(max(0, $0), 60) : 0 }
         let identifier = UUID()
         let cancellation = EngineJobWaitCancellationFlag()
-        return await withTaskCancellationHandler {
+        let registerWaiter: () async -> WaitResult = {
             await withCheckedContinuation { continuation in
-                register(identifier, cancellation: cancellation,
-                         continuation: continuation, seconds: seconds)
+                self.register(identifier, cancellation: cancellation,
+                              continuation: continuation, seconds: seconds)
             }
+        }
+        return await withTaskCancellationHandler {
+            await registerWaiter()
         } onCancel: {
             cancellation.cancel()
             cancel(identifier)
+        }
+    }
+
+    func waitForCompletion() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if completed {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                shutdownContinuation = continuation
+                lock.unlock()
+            }
         }
     }
 
@@ -558,15 +599,15 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
             continuation.resume(returning: .tooManyWaiters(Self.maximumWaiters))
             return
         }
-        let timeoutWork = seconds.map { _ in
-            DispatchWorkItem { [weak self] in self?.resolve(identifier, result: .timedOut) }
+        let timeoutSource = seconds.map { seconds in
+            let source = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            source.setEventHandler { [weak self] in self?.resolve(identifier, result: .timedOut) }
+            source.schedule(deadline: .now() + seconds)
+            return source
         }
-        waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutWork)
+        waiters[identifier] = Waiter(continuation: continuation, timeout: timeoutSource)
+        timeoutSource?.resume()
         lock.unlock()
-
-        if let seconds, let timeoutWork {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timeoutWork)
-        }
     }
 
     private func cancel(_ identifier: UUID) {
@@ -589,12 +630,15 @@ private final class EngineJobRetirementSignal: @unchecked Sendable {
         completed = true
         let waiting = Array(waiters.values)
         waiters.removeAll(keepingCapacity: false)
+        let shutdownWaiter = shutdownContinuation
+        shutdownContinuation = nil
         lock.unlock()
 
         for waiter in waiting {
             waiter.timeout?.cancel()
             waiter.continuation.resume(returning: .completed)
         }
+        shutdownWaiter?.resume()
     }
 
     private func resolve(_ identifier: UUID, result: WaitResult) {

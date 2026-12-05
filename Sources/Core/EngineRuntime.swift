@@ -63,8 +63,6 @@ public struct EngineRuntimeShutdownReport: Equatable, Sendable {
 public enum EngineRuntimeDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
-    case cancelled
-    case tooManyWaiters(limit: Int)
 }
 
 /// Owns one session's lifecycle, fixed-step policy, optional job executor, subsystem graph,
@@ -167,6 +165,20 @@ public final class EngineRuntime: @unchecked Sendable {
             }
             clock.reset()
         }
+    }
+
+    /// Admits work only while the session is running. The retirement capture keeps the runtime's
+    /// owners alive until executor bookkeeping and the operation have both finished.
+    /// This source-compatible overload reserves the scheduler's documented default working-set estimate.
+    public func submitJob<Output: Sendable>(
+        qos: EngineJobQoS = .utility,
+        dependencies: [EngineJobDependency] = [],
+        operation: @escaping @Sendable () async throws -> Output
+    ) throws -> EngineJobHandle<Output> {
+        let estimate = ownedJobSystem?.defaultEstimatedMemoryBytes
+            ?? EngineJobSystemConfiguration.defaultJobMemoryEstimateBytes
+        return try submitJob(qos: qos, dependencies: dependencies,
+                             estimatedMemoryBytes: estimate, operation: operation)
     }
 
     /// Admits work only while the session is running. The retirement capture keeps the runtime's
@@ -274,8 +286,6 @@ public final class EngineRuntime: @unchecked Sendable {
             switch await ownedJobSystem.drain(timeout: timeout) {
             case .drained: break
             case let .timedOut(runningJobCount): return .timedOut(runningJobCount: runningJobCount)
-            case .cancelled: return .cancelled
-            case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
             }
         }
         return .drained
