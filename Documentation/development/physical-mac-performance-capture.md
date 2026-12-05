@@ -6,14 +6,27 @@ Version 1 defines a bounded evidence bundle for separate, repeatable hardware ba
 
 Create one bundle per host profile. Each bundle contains `run-01`, `run-02`, and `run-03`. Use the same clean source revision, release binary, fixed-time input trace, scene settings, and display mode for all three runs. Warm up on that route for 60 seconds, then measure for 180 seconds. Set `capturedAtUTC` to the UTC wall-clock time when the fixed-time route begins, including warm-up. The runs must be in start-time order and each must begin at least 240 seconds after the previous run; this validates the declared windows without authenticating the producer or proving when a run occurred. Those durations define the capture protocol only; they are not performance pass thresholds.
 
-The two profiles remain separate:
+Keep hardware identity, render mode, and game-footprint limits explicit. The
+`hostProfile` identifies the physical machine; the evaluator `profileId` selects
+the frozen target on that host:
 
-| Host profile | Requested target | Required output | Required render mode |
-| --- | --- | --- | --- |
-| `m1_max_32gb` | 60 FPS | 3840×2160 | Native 3840×2160 internal pixels |
-| `base_m1_8gb` | 30 FPS | 3840×2160 | Reconstructed from a smaller, recorded internal size |
+| Evaluator profile ID | Host profile | Requested target | Required output | Render mode and memory scope |
+| --- | --- | --- | --- | --- |
+| `m1_max_32gb` | `m1_max_32gb` | 60 fresh FPS | 3840×2160 | Fixed native 3840×2160 internal pixels, v1 ledger |
+| `m1_max_32gb_adaptive_4k60` | `m1_max_32gb` | 60 fresh FPS | 3840×2160 | Declared reconstruction with the frozen v2 internal tiers |
+| `m1_max_32gb_8gib_game_footprint` | `m1_max_32gb` | 60 fresh FPS | 3840×2160 | Same adaptive target, with an 8 GiB game-process footprint ceiling |
+| `base_m1_8gb` | `base_m1_8gb` | 30 fresh FPS | 3840×2160 | Reconstructed from a smaller, recorded internal size |
 
-These are schema-v1 admissibility rules, not the full project target. The planned M1 Max reference allows qualified reconstruction at 4K output and 60 distinct freshly rendered frames presented per second, with native 4K as a separate control. The planned 8 GiB game-process footprint profile on that 32 GB Mac is separate from physical base-M1 8 GB qualification. Do not label adaptive or constrained captures as native v1 evidence; version and verify the producer and evaluator before accepting them.
+The `run.json` manifest remains schema v1. Its fixed-mode M1 Max reference is
+still native 4K/60. Reconstructed M1 Max 4K/60 is admissible only with a v2
+frame-ledger sidecar and a frozen profile that declares its reconstruction
+method and accepted quality/resource budgets. V2 records the initial tier in
+the manifest and each fresh frame's actual tier and extent in the ledger.
+Fresh cadence counts distinct rendered frame IDs actually presented over the
+measured interval; callback cadence remains diagnostic. Keep the native
+reference, adaptive target, and separate process-footprint profile distinct.
+The 8 GiB limit applies to game-process physical footprint on the M1 Max. It
+does not emulate or qualify a physical 8 GB base M1.
 
 Each host report must show the expected M1 GPU and unified memory, a display mode at least 3840×2160, and an active refresh rate that supports the target. `NativeHardwareReport` also records the display's advertised maximum separately from the active mode refresh.
 
@@ -87,16 +100,14 @@ Each run directory contains `visual-review.json` with schema version, profile ID
 
 The evaluator reports each measured value, threshold, unit, and verdict for every run and the bundle's single hardware tier. A valid run can still fail a measured budget. Missing required evidence, invalid evidence, and measured failure are separate results. Diagnostic mode remains the default and reports evidence completeness with `qualification.status: "diagnostic_only"`; it returns 0 when the bundle is valid and does not qualify performance. It retains the legacy exit code 2 for missing evidence. Profile mode returns 0 only for a physical profile whose three runs pass. A synthetic profile can exercise comparisons but reports `synthetic_only` and exits 3. Missing profile/evidence exits 3, malformed or mismatched profile/evidence exits 2, and measured budget failure exits 4. The report is capped at 1 MiB and output files are never overwritten.
 
-The evaluator processes one tier per invocation and does not join two reports into one verdict. Before interpreting both tiers together, compare their full source tuples to confirm they use the same independently pinned game build. For a future Level 3 registry qualification v1, treat this complete evaluator report as run evidence and use its file digest for `runEvidenceSha256`; build the registry tier summary and its canonical `resultSha256` separately. Include the matching `NativeHardwareReport` snapshot and independently pinned consumer evidence in that registry record. The reporter's nested `qualification` object is not the registry qualification record, and its engine source tuple alone does not prove the consumer pin or a capability promotion. The evaluator does not collect captures, authenticate their producer, publish private artifacts, or establish hardware results without the two actual target-tier bundles. Collect rights-cleared physical runs on the same independently pinned game build, then retain their reports, display configurations, and human visual decisions as evidence. A failed real capture is a valid evaluator result, but it is not a passed performance gate.
+The evaluator processes one frozen profile per invocation and does not join separate reports into one verdict. Before comparing profile results, compare their full source tuples to confirm they use the same independently pinned game build. For a future Level 3 registry qualification v1, treat this complete evaluator report as run evidence and use its file digest for `runEvidenceSha256`; build the registry tier summary and its canonical `resultSha256` separately. Include the matching `NativeHardwareReport` snapshot and independently pinned consumer evidence in that registry record. The reporter's nested `qualification` object is not the registry qualification record, and its engine source tuple alone does not prove the consumer pin or a capability promotion. The evaluator does not collect captures, authenticate their producer, publish private artifacts, or establish hardware results without actual physical runs. Collect rights-cleared runs on the same independently pinned game build, then retain their reports, display configurations, and human visual decisions as evidence. A failed real capture is a valid evaluator result, but it is not a passed performance gate.
 
 ## Current producer gap
 
-The v1 schema and validator are ready for synthetic evidence. The bounded
-[frame-ledger producer](physical-mac-frame-ledger.md) can join a route producer's
-JSONL render and display-callback events into the report's two frame CSVs while
-preserving capture identity and marking incomplete evidence. The native sample
-does not yet emit that event stream or paired internal/output PNGs, and the
-ledger tool does not collect host callbacks, route input, resources, or
-thermals. Until those producers are integrated with the representative route,
-no physical bundle can pass this report gate. This work has not captured or
-qualified either target machine.
+The v1 fixed-mode path and v2 adaptive collector-to-producer-to-reporter path
+are exercised with synthetic evidence, including a mixed-tier Swift fixture
+consumed by the Python producer. The native sample is not wired to emit the v2
+event stream or bounded post-completion pixel samples. The ledger tool also
+does not collect host callbacks, route input, resources, or thermals, and this
+work has not captured either target Mac. Synthetic fixtures validate the
+contract only; they do not pass a physical profile or establish performance.

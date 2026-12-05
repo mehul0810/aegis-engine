@@ -63,6 +63,276 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(counts["presentationRequests"] as? Int, 4)
     }
 
+    func testFixedModeDimensionFailuresKeepReceiptsAndReportAtFinalization() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let missingDimensions = try XCTUnwrap(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: nil, internalHeight: 720, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        let changedOutput = try XCTUnwrap(collector.recordFreshRender(
+            routeFrameID: 2, elapsedSeconds: 61.0, cpuStartSeconds: 101.0, cpuEndSeconds: 101.004,
+            internalWidth: 1280, internalHeight: 720, outputWidth: 1921, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "3", count: 64),
+            outputPixelSHA256: String(repeating: "4", count: 64)))
+
+        XCTAssertTrue(collector.recordGPUCompletion(for: missingDimensions.frame,
+                                                     startSeconds: 20.0, endSeconds: 20.003))
+        XCTAssertTrue(collector.recordGPUCompletion(for: changedOutput.frame,
+                                                     startSeconds: 21.0, endSeconds: 21.003))
+        XCTAssertTrue(collector.recordPresented(missingDimensions.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(changedOutput.presentationToken, at: 61.05))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertEqual(report.renderedFrames, 2)
+        XCTAssertEqual(report.callbacksReceived, 2)
+        XCTAssertEqual(report.invalidFrameRecords, 2)
+        XCTAssertEqual(report.invalidPresentationRecords, 0)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertNotNil(report.ledgerJSONL)
+    }
+
+    func testAdaptiveCollectorMatchesMixedTierFixtureAndPythonProducer() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        let quality = NativeFrameDiagnosticCollector.InternalTier.quality2560x1440
+        let balanced = NativeFrameDiagnosticCollector.InternalTier.balanced1920x1080
+        let first = try XCTUnwrap(renderAdaptive(collector, routeFrameID: 101, elapsed: 60.0,
+                                               cpuStart: 100.0, gpuStart: 20.0, tier: quality,
+                                               reason: .initial, completeGPUCallback: false))
+        let second = try XCTUnwrap(renderAdaptive(collector, routeFrameID: 102, elapsed: 150.0,
+                                                cpuStart: 200.0, gpuStart: 30.0, tier: quality,
+                                                reason: nil))
+        let third = try XCTUnwrap(renderAdaptive(collector, routeFrameID: 103, elapsed: 239.8,
+                                               cpuStart: 300.0, gpuStart: 40.0, tier: balanced,
+                                               reason: .reduceInternalResolution))
+        XCTAssertTrue(collector.recordPixelSample(
+            for: first.frame, presentationToken: first.presentationToken, sampleID: "visual-quality",
+            sampledAtSeconds: 60.1, internalWidth: quality.width, internalHeight: quality.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertTrue(collector.recordGPUCompletion(for: first.frame,
+                                                     startSeconds: 20.0, endSeconds: 20.003,
+                                                     completedAtRouteSeconds: 60.02))
+        XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(second.presentationToken, at: 150.05))
+        XCTAssertTrue(collector.recordPresented(third.presentationToken, at: 239.95))
+        XCTAssertTrue(collector.recordPixelSample(
+            for: third.frame, presentationToken: third.presentationToken, sampleID: "visual-balanced",
+            sampledAtSeconds: 244.5, internalWidth: balanced.width, internalHeight: balanced.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "5", count: 64),
+            outputPixelSHA256: String(repeating: "6", count: 64)))
+        let repeated = try XCTUnwrap(collector.recordRepeat(of: third.frame, elapsedSeconds: 239.99,
+                                                             drawableWidth: 3840, drawableHeight: 2160))
+        XCTAssertTrue(collector.recordPresented(repeated, at: 239.995))
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertTrue(report.captureEvidenceComplete)
+        let eventData = try XCTUnwrap(report.ledgerJSONL)
+        let events = try jsonLines(eventData)
+        XCTAssertEqual(events.first?["schemaVersion"] as? Int, 2)
+        XCTAssertEqual(events.compactMap { $0["type"] as? String },
+                       ["render", "render", "render", "repeat", "presented", "presented", "presented", "presented",
+                        "visualSample", "visualSample", "summary"])
+        let renderedEvents = events.filter { $0["type"] as? String == "render" }
+        XCTAssertTrue(renderedEvents.allSatisfy {
+            $0["internalPixelSha256"] is NSNull && $0["outputPixelSha256"] is NSNull
+        }, "Full-rate render events must not imply pixel readback or hashing.")
+        XCTAssertEqual(events.filter { $0["type"] as? String == "visualSample" }.count, 2)
+        let fixture = try Data(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Tests/Fixtures/PhysicalMacFrameLedger/synthetic-adaptive-events.jsonl"))
+        XCTAssertEqual(String(data: eventData, encoding: .utf8), String(data: fixture, encoding: .utf8),
+                       "The shared Swift-to-Python fixture must match.")
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
+        XCTAssertEqual(produced.evidence["schemaVersion"] as? Int, 2)
+        let usage = try XCTUnwrap(produced.evidence["tierUsage"] as? [String: [String: Int]])
+        XCTAssertEqual(usage[quality.id]?["renderedFrames"], 2)
+        XCTAssertEqual(usage[balanced.id]?["renderedFrames"], 1)
+        XCTAssertEqual(usage[balanced.id]?["transitionsIntoTier"], 1)
+    }
+
+    func testAdaptiveCollectorRejectsUndeclaredTierAndChangedOutputModeOrExtent() throws {
+        let undeclared = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        XCTAssertNil(undeclared.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 2048, internalHeight: 1152, outputWidth: 3840, outputHeight: 2160,
+            drawableWidth: 3840, drawableHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64), outputPixelSHA256: String(repeating: "2", count: 64),
+            internalTierID: "undeclared_2048x1152", transitionReason: .initial,
+            outputMode: .reconstructed, reconstructionMethod: "qualified-metalfx-v1"))
+
+        let changedMode = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        XCTAssertNil(changedMode.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 2560, internalHeight: 1440, outputWidth: 3840, outputHeight: 2160,
+            drawableWidth: 3840, drawableHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64), outputPixelSHA256: String(repeating: "2", count: 64),
+            internalTierID: "quality_2560x1440", transitionReason: .initial,
+            outputMode: .native, reconstructionMethod: "qualified-metalfx-v1"))
+
+        let changedExtent = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        XCTAssertNil(changedExtent.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60.0, cpuStartSeconds: 100.0, cpuEndSeconds: 100.004,
+            internalWidth: 2560, internalHeight: 1440, outputWidth: 4000, outputHeight: 2160,
+            drawableWidth: 4000, drawableHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64), outputPixelSHA256: String(repeating: "2", count: 64),
+            internalTierID: "quality_2560x1440", transitionReason: .initial,
+            outputMode: .reconstructed, reconstructionMethod: "qualified-metalfx-v1"))
+    }
+
+    func testAdaptiveVisualSampleRejectsRepeatPresentationTokenAndPunctuationPrefix() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        let tier = NativeFrameDiagnosticCollector.InternalTier.quality2560x1440
+        let receipt = try XCTUnwrap(renderAdaptive(collector, routeFrameID: 1, elapsed: 60,
+                                                  cpuStart: 100, gpuStart: 20, tier: tier,
+                                                  reason: .initial))
+        let repeatToken = try XCTUnwrap(collector.recordRepeat(of: receipt.frame, elapsedSeconds: 60.2,
+                                                               drawableWidth: 3840, drawableHeight: 2160))
+        XCTAssertTrue(collector.recordPresented(receipt.presentationToken, at: 60.05))
+        XCTAssertTrue(collector.recordPresented(repeatToken, at: 60.25))
+
+        XCTAssertFalse(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: repeatToken, sampleID: "visual-repeat",
+            sampledAtSeconds: 60.3, internalWidth: tier.width, internalHeight: tier.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertFalse(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: receipt.presentationToken, sampleID: "-visual-invalid",
+            sampledAtSeconds: 60.3, internalWidth: tier.width, internalHeight: tier.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertTrue(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: receipt.presentationToken, sampleID: "visual-valid",
+            sampledAtSeconds: 60.3, internalWidth: tier.width, internalHeight: tier.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+    }
+
+    func testAdaptiveVisualSampleRejectsForeignCaptureFrameAndExtent() throws {
+        let captureID = UUID(uuidString: "00000000-0000-4000-8000-000000000093")!
+        let collector = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata(captureID: captureID))
+        let tier = NativeFrameDiagnosticCollector.InternalTier.quality2560x1440
+        let receipt = try XCTUnwrap(renderAdaptive(collector, routeFrameID: 101, elapsed: 60,
+                                                  cpuStart: 100, gpuStart: 20, tier: tier, reason: .initial))
+        XCTAssertTrue(collector.recordPresented(receipt.presentationToken, at: 60.05))
+
+        let foreignCapture = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata(captureID: UUID()))
+        let foreignCaptureReceipt = try XCTUnwrap(renderAdaptive(
+            foreignCapture, routeFrameID: 101, elapsed: 60,
+            cpuStart: 100, gpuStart: 20, tier: tier, reason: .initial))
+        XCTAssertFalse(collector.recordPixelSample(
+            for: foreignCaptureReceipt.frame, presentationToken: receipt.presentationToken,
+            sampleID: "visual-foreign-capture", sampledAtSeconds: 60.1,
+            internalWidth: tier.width, internalHeight: tier.height, outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+
+        let sameCaptureDifferentFrame = try NativeFrameDiagnosticCollector(
+            metadata: adaptiveMetadata(captureID: captureID))
+        let wrongFrame = try XCTUnwrap(renderAdaptive(
+            sameCaptureDifferentFrame, routeFrameID: 102, elapsed: 60,
+            cpuStart: 100, gpuStart: 20, tier: tier, reason: .initial))
+        XCTAssertFalse(collector.recordPixelSample(
+            for: wrongFrame.frame, presentationToken: receipt.presentationToken,
+            sampleID: "visual-wrong-frame", sampledAtSeconds: 60.1,
+            internalWidth: tier.width, internalHeight: tier.height, outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertFalse(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: receipt.presentationToken,
+            sampleID: "visual-wrong-extent", sampledAtSeconds: 60.1,
+            internalWidth: tier.width, internalHeight: tier.height, outputWidth: 4000, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertTrue(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: receipt.presentationToken,
+            sampleID: "visual-valid-identity", sampledAtSeconds: 60.1,
+            internalWidth: tier.width, internalHeight: tier.height, outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertFalse(collector.recordPixelSample(
+            for: receipt.frame, presentationToken: receipt.presentationToken,
+            sampleID: "visual-duplicate-frame", sampledAtSeconds: 60.2,
+            internalWidth: tier.width, internalHeight: tier.height, outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+    }
+
+    func testAdaptiveVisualSamplesStaySparseAndLateSamplesFailTheBoundedDrain() throws {
+        let withinBound = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        let quality = NativeFrameDiagnosticCollector.InternalTier.quality2560x1440
+        let balanced = NativeFrameDiagnosticCollector.InternalTier.balanced1920x1080
+        let first = try XCTUnwrap(renderAdaptive(withinBound, routeFrameID: 101, elapsed: 60,
+                                                 cpuStart: 100, gpuStart: 20, tier: quality, reason: .initial))
+        let middle = try XCTUnwrap(renderAdaptive(withinBound, routeFrameID: 102, elapsed: 150,
+                                                  cpuStart: 200, gpuStart: 30, tier: quality, reason: nil))
+        let last = try XCTUnwrap(renderAdaptive(withinBound, routeFrameID: 103, elapsed: 239.8,
+                                                cpuStart: 300, gpuStart: 40, tier: balanced,
+                                                reason: .reduceInternalResolution))
+        XCTAssertTrue(withinBound.recordPresented(first.presentationToken, at: 60.05))
+        XCTAssertTrue(withinBound.recordPresented(middle.presentationToken, at: 150.05))
+        XCTAssertTrue(withinBound.recordPresented(last.presentationToken, at: 239.95))
+        XCTAssertTrue(withinBound.recordPixelSample(
+            for: first.frame, presentationToken: first.presentationToken, sampleID: "visual-quality",
+            sampledAtSeconds: 60.1, internalWidth: quality.width, internalHeight: quality.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertTrue(withinBound.recordPixelSample(
+            for: last.frame, presentationToken: last.presentationToken, sampleID: "visual-balanced",
+            sampledAtSeconds: 244.5, internalWidth: balanced.width, internalHeight: balanced.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "5", count: 64),
+            outputPixelSHA256: String(repeating: "6", count: 64)))
+        XCTAssertFalse(withinBound.recordPixelSample(
+            for: middle.frame, presentationToken: middle.presentationToken, sampleID: "visual-extra",
+            sampledAtSeconds: 150.1, internalWidth: quality.width, internalHeight: quality.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "7", count: 64),
+            outputPixelSHA256: String(repeating: "8", count: 64)))
+        let boundedReport = try XCTUnwrap(withinBound.finish())
+        XCTAssertFalse(boundedReport.captureEvidenceComplete)
+        XCTAssertEqual(boundedReport.visualSampleCount, 2)
+        XCTAssertEqual(boundedReport.invalidPairs, 1)
+        let boundedEvents = try jsonLines(XCTUnwrap(boundedReport.ledgerJSONL))
+        XCTAssertEqual(boundedEvents.filter { $0["type"] as? String == "visualSample" }.count, 2)
+
+        let lateCollector = try NativeFrameDiagnosticCollector(metadata: adaptiveMetadata())
+        let lateFirst = try XCTUnwrap(renderAdaptive(lateCollector, routeFrameID: 201, elapsed: 60,
+                                                    cpuStart: 400, gpuStart: 50, tier: quality, reason: .initial))
+        let lateLast = try XCTUnwrap(renderAdaptive(lateCollector, routeFrameID: 202, elapsed: 239.8,
+                                                   cpuStart: 500, gpuStart: 60, tier: balanced,
+                                                   reason: .reduceInternalResolution))
+        XCTAssertTrue(lateCollector.recordPresented(lateFirst.presentationToken, at: 60.05))
+        XCTAssertTrue(lateCollector.recordPresented(lateLast.presentationToken, at: 239.95))
+        XCTAssertTrue(lateCollector.recordPixelSample(
+            for: lateFirst.frame, presentationToken: lateFirst.presentationToken, sampleID: "visual-quality",
+            sampledAtSeconds: 60.1, internalWidth: quality.width, internalHeight: quality.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertFalse(lateCollector.recordPixelSample(
+            for: lateLast.frame, presentationToken: lateLast.presentationToken, sampleID: "visual-late",
+            sampledAtSeconds: 245.01, internalWidth: balanced.width, internalHeight: balanced.height,
+            outputWidth: 3840, outputHeight: 2160,
+            internalPixelSHA256: String(repeating: "5", count: 64),
+            outputPixelSHA256: String(repeating: "6", count: 64)))
+        let lateReport = try XCTUnwrap(lateCollector.finish())
+        XCTAssertFalse(lateReport.captureEvidenceComplete)
+        XCTAssertEqual(lateReport.missingVisualSamples, 1)
+        XCTAssertEqual(lateReport.invalidPairs, 1)
+    }
+
     func testMissingGPUAndPresentationStayMissingInTheLedger() throws {
         let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
         let missing = try XCTUnwrap(collector.recordFreshRender(
@@ -651,6 +921,50 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
               drawableSize: .init(width: 1920, height: 1080),
               internalPixelSHA256: internalPixelSHA256,
               outputPixelSHA256: outputPixelSHA256)
+    }
+
+    private func adaptiveMetadata(captureID: UUID = UUID(uuidString: "00000000-0000-4000-8000-000000000093")!)
+        throws -> NativeFrameDiagnosticCollector.Metadata {
+        .init(evidenceScope: .synthetic, hostProfile: .synthetic,
+              source: .init(commit: String(repeating: "a", count: 40),
+                            buildID: "synthetic-adaptive-collector-v1",
+                            binarySHA256: String(repeating: "b", count: 64),
+                            toolchain: "synthetic-swift-toolchain"),
+              hardwareReportSHA256: String(repeating: "c", count: 64),
+              routeSHA256: String(repeating: "d", count: 64),
+              workloadSHA256: String(repeating: "e", count: 64),
+              target: .init(targetFPS: 60, outputMode: .reconstructed,
+                            internalWidth: 2560, internalHeight: 1440,
+                            outputWidth: 3840, outputHeight: 2160),
+              adaptiveCapturePolicy: .init(reconstructionMethod: "qualified-metalfx-v1",
+                                           internalTiers: NativeFrameDiagnosticCollector.InternalTier.adaptiveM1MaxTiers,
+                                           minimumTierDwellSeconds: 5,
+                                           maximumTierTransitions: 36),
+              captureID: captureID)
+    }
+
+    private func renderAdaptive(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
+                                elapsed: Double, cpuStart: Double, gpuStart: Double,
+                                tier: NativeFrameDiagnosticCollector.InternalTier,
+                                reason: NativeFrameDiagnosticCollector.TierTransitionReason?,
+                                completeGPUCallback: Bool = true)
+        -> NativeFrameDiagnosticCollector.RenderReceipt? {
+        guard let receipt = collector.recordFreshRender(
+            routeFrameID: routeFrameID, elapsedSeconds: elapsed,
+            cpuStartSeconds: cpuStart, cpuEndSeconds: cpuStart + 0.004,
+            internalWidth: tier.width, internalHeight: tier.height,
+            outputWidth: 3840, outputHeight: 2160,
+            drawableWidth: 3840, drawableHeight: 2160,
+            internalPixelSHA256: nil,
+            outputPixelSHA256: nil,
+            internalTierID: tier.id, transitionReason: reason,
+            outputMode: .reconstructed, reconstructionMethod: "qualified-metalfx-v1") else { return nil }
+        if completeGPUCallback {
+            XCTAssertTrue(collector.recordGPUCompletion(for: receipt.frame,
+                                                         startSeconds: gpuStart, endSeconds: gpuStart + 0.003,
+                                                         completedAtRouteSeconds: elapsed + 0.02))
+        }
+        return receipt
     }
 
     private func render(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
