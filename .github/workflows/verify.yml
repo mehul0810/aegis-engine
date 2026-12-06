@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   swift:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -83,7 +83,7 @@ jobs:
 
   address-sanitizer:
     name: Address Sanitizer (Swift and C++ interop)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
