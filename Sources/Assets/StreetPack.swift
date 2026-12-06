@@ -29,7 +29,7 @@ public enum StreetPack {
     public static func decode(_ data: Data) throws -> StreetLayout {
         guard data.count <= maximumBytes else { throw ScenePackError.tooLarge }
         let pack: Pack
-        do { try AssetJSONShape.validate(data) }
+        do { try EngineJSONShape.validate(data) }
         catch { throw ScenePackError.malformed }
         do { pack = try JSONDecoder().decode(Pack.self, from: data) }
         catch is AssetJSONArrayLimitError { throw ScenePackError.invalidGeometry }

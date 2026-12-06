@@ -4,6 +4,8 @@ import Foundation
 /// Static API/device facts and dynamic resource availability are supplied separately.
 public struct TechniqueCatalog: Sendable {
     public static let maximumRegistryJSONBytes = 1_048_576
+    public static let maximumRegistryJSONTokens = 250_000
+    public static let maximumRegistryJSONDepth = 16
     public static let maximumTechniqueCount = 256
     public static let maximumRequirementsPerTechnique = 64
     public static let maximumParametersPerTechnique = 64
@@ -64,11 +66,13 @@ public struct TechniqueCatalog: Sendable {
     }
 
     public struct Technique: Codable, Sendable {
-        public static let currentContractVersion: UInt16 = 2
+        public static let currentContractVersion: UInt16 = 3
 
         public let id: String
         public let contractVersion: UInt16
         public let qualification: Qualification
+        public let requiresDevice: Bool
+        public let requiresCommandQueue: Bool
         public let requiredAPIs: [String]
         public let requiredDeviceFeatures: [String]
         public let requiredResources: [String]
@@ -77,7 +81,8 @@ public struct TechniqueCatalog: Sendable {
         public let qualificationEvidence: Measurement?
         public let fallbackID: String?
 
-        public init(id: String, contractVersion: UInt16 = 2, qualification: Qualification,
+        public init(id: String, contractVersion: UInt16 = 3, qualification: Qualification,
+                    requiresDevice: Bool = false, requiresCommandQueue: Bool = false,
                     requiredAPIs: [String] = [], requiredDeviceFeatures: [String] = [],
                     requiredResources: [String] = [], dependencies: [String] = [],
                     parameterRanges: [ParameterRange] = [], qualificationEvidence: Measurement? = nil,
@@ -85,6 +90,8 @@ public struct TechniqueCatalog: Sendable {
             self.id = id
             self.contractVersion = contractVersion
             self.qualification = qualification
+            self.requiresDevice = requiresDevice
+            self.requiresCommandQueue = requiresCommandQueue
             self.requiredAPIs = requiredAPIs
             self.requiredDeviceFeatures = requiredDeviceFeatures
             self.requiredResources = requiredResources
@@ -127,6 +134,8 @@ public struct TechniqueCatalog: Sendable {
         case experimentalOptInRequired(String)
         case missingOrStaleEvidence(String)
         case unmetAPI(String, Fact)
+        case deviceUnavailable(Fact)
+        case commandQueueUnavailable(Fact)
         case unmetDeviceFeature(String, Fact)
         case unavailableResource(String, Fact)
         case invalidParameter(String)
@@ -135,6 +144,7 @@ public struct TechniqueCatalog: Sendable {
 
     public enum DecisionReason: String, Codable, Sendable {
         case preferredTechniqueAvailable = "preferred_technique_available"
+        case alternatePreferenceAvailable = "alternate_preference_available"
         case qualifiedFallbackSelected = "qualified_fallback_selected"
         case noSelectableTechnique = "no_selectable_technique"
     }
@@ -151,11 +161,15 @@ public struct TechniqueCatalog: Sendable {
 
     public enum ValidationError: Error, Equatable, Sendable {
         case registryPayloadTooLarge
+        case registryNestingTooDeep
+        case registryTokenBudgetExceeded
+        case malformedRegistryJSON
         case tooManyTechniques
         case unsupportedSchemaVersion(Int)
         case emptyID
         case identifierTooLong(String)
         case invalidMeasurement(String)
+        case missingQualificationEvidence(String)
         case duplicateID(String)
         case invalidContractVersion(String)
         case duplicateRequirement(String, String)
@@ -171,7 +185,7 @@ public struct TechniqueCatalog: Sendable {
 
     /// Portable registry envelope. Static contract data is separate from each runtime environment.
     public struct RegistryDocument: Codable, Sendable {
-        public static let currentSchemaVersion = 2
+        public static let currentSchemaVersion = 3
 
         public let schemaVersion: Int
         public let techniques: [Technique]
@@ -191,6 +205,16 @@ public struct TechniqueCatalog: Sendable {
     /// Decodes a bounded JSON registry and validates its schema, references, and graph structure.
     public static func loadRegistry(from data: Data) throws -> TechniqueCatalog {
         guard data.count <= maximumRegistryJSONBytes else { throw ValidationError.registryPayloadTooLarge }
+        do {
+            try EngineJSONShape.validate(data, maximumDepth: maximumRegistryJSONDepth,
+                                         maximumTokens: maximumRegistryJSONTokens)
+        } catch EngineJSONShapeError.nestingTooDeep {
+            throw ValidationError.registryNestingTooDeep
+        } catch EngineJSONShapeError.tooManyTokens {
+            throw ValidationError.registryTokenBudgetExceeded
+        } catch {
+            throw ValidationError.malformedRegistryJSON
+        }
         let document = try JSONDecoder().decode(RegistryDocument.self, from: data)
         return try TechniqueCatalog(document: document)
     }
@@ -203,6 +227,9 @@ public struct TechniqueCatalog: Sendable {
             guard Self.validIdentifier(technique.id) else { throw ValidationError.identifierTooLong(technique.id) }
             guard technique.contractVersion == Technique.currentContractVersion else {
                 throw ValidationError.invalidContractVersion(technique.id)
+            }
+            if technique.qualification == .qualified, technique.qualificationEvidence == nil {
+                throw ValidationError.missingQualificationEvidence(technique.id)
             }
             guard byID[technique.id] == nil else { throw ValidationError.duplicateID(technique.id) }
             byID[technique.id] = technique
@@ -335,6 +362,8 @@ public struct TechniqueCatalog: Sendable {
                 }
             }
             guard technique.requiredAPIs.allSatisfy({ environment.apiAvailability[$0] == .available }),
+                  (!technique.requiresDevice || environment.deviceAvailability == .available),
+                  (!technique.requiresCommandQueue || environment.commandQueueAvailability == .available),
                   technique.requiredDeviceFeatures.allSatisfy({ environment.deviceSupport[$0] == .supported }),
                   technique.requiredResources.allSatisfy({ environment.resourceAvailability[$0] == .available }) else {
                 dependencySelectability[id] = false
@@ -345,7 +374,7 @@ public struct TechniqueCatalog: Sendable {
             return selectable
         }
 
-        func attempt(_ id: String) -> String? {
+        func attempt(_ id: String, isFallback: Bool = false) -> (id: String, isFallback: Bool)? {
             guard attempted.insert(id).inserted else { return nil }
             guard let technique = techniques[id] else {
                 rejections.append(.unknownTechnique(id))
@@ -353,11 +382,11 @@ public struct TechniqueCatalog: Sendable {
             }
             if technique.qualification == .planned {
                 rejections.append(.qualificationNotSelectable(id))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             if technique.qualification == .experimental && !explicitOptIn.contains(id) {
                 rejections.append(.experimentalOptInRequired(id))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             if technique.qualification == .qualified {
                 guard let evidence = technique.qualificationEvidence,
@@ -365,42 +394,54 @@ public struct TechniqueCatalog: Sendable {
                       evidence.workloadID == environment.workloadID,
                       evidence.hardwareScopeID == environment.hardwareScopeID else {
                     rejections.append(.missingOrStaleEvidence(id))
-                    return technique.fallbackID.flatMap(attempt)
+                    return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
                 }
+            }
+            if technique.requiresDevice, environment.deviceAvailability != .available {
+                rejections.append(.deviceUnavailable(environment.deviceAvailability))
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
+            }
+            if technique.requiresCommandQueue, environment.commandQueueAvailability != .available {
+                rejections.append(.commandQueueUnavailable(environment.commandQueueAvailability))
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             for api in technique.requiredAPIs where environment.apiAvailability[api] != .available {
                 rejections.append(.unmetAPI(api, environment.apiAvailability[api] ?? .unknown))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             for feature in technique.requiredDeviceFeatures where environment.deviceSupport[feature] != .supported {
                 rejections.append(.unmetDeviceFeature(feature, environment.deviceSupport[feature] ?? .unknown))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             for resource in technique.requiredResources where environment.resourceAvailability[resource] != .available {
                 let availability = environment.resourceAvailability[resource] ?? .unknown
                 rejections.append(.unavailableResource(resource, availability))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             for dependency in technique.dependencies where !isSelectable(dependency) {
                 rejections.append(.unmetDependency(dependency))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
             }
             for (name, value) in parameters {
                 guard value.isFinite,
                       let range = technique.parameterRanges.first(where: { $0.name == name }),
                       value >= range.minimum, value <= range.maximum else {
                     rejections.append(.invalidParameter(name))
-                    return technique.fallbackID.flatMap(attempt)
+                    return technique.fallbackID.flatMap { attempt($0, isFallback: true) }
                 }
             }
-            return id
+            return (id, isFallback)
         }
 
-        for id in preferences {
+        for (index, id) in preferences.enumerated() {
             if let selected = attempt(id) {
-                let reason: DecisionReason = selected == requestedID
-                    ? .preferredTechniqueAvailable : .qualifiedFallbackSelected
-                return Decision(requestedID: requestedID, selectedID: selected,
+                let reason: DecisionReason
+                if selected.isFallback {
+                    reason = .qualifiedFallbackSelected
+                } else {
+                    reason = index == 0 ? .preferredTechniqueAvailable : .alternatePreferenceAvailable
+                }
+                return Decision(requestedID: requestedID, selectedID: selected.id,
                                 reason: reason,
                                 rejections: rejections, engineRevision: environment.engineRevision,
                                 workloadID: environment.workloadID, hardwareScopeID: environment.hardwareScopeID)

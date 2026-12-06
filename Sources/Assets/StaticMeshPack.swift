@@ -118,7 +118,7 @@ public enum StaticMeshPack {
         guard data.count <= maximumBytes else { throw StaticMeshPackError.tooLarge }
         if data.starts(with: BinaryStaticMeshPack.signature) { return try BinaryStaticMeshPack.decode(data) }
         let raw: Pack
-        do { try AssetJSONShape.validate(data) }
+        do { try EngineJSONShape.validate(data) }
         catch { throw StaticMeshPackError.malformed }
         do { raw = try JSONDecoder().decode(Pack.self, from: data) }
         catch is AssetJSONArrayLimitError { throw StaticMeshPackError.invalidMesh }

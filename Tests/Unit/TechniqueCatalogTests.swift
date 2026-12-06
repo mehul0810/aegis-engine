@@ -12,23 +12,26 @@ final class TechniqueCatalogTests: XCTestCase {
 
     private func environment(api: Catalog.Fact = .available, feature: Catalog.Fact = .supported,
                              resource: Catalog.Fact = .available, revision: String = "engine-123",
-                             workload: String = "route-a", hardwareScopeID: String? = "test-gpu") -> Catalog.Environment {
+                             workload: String = "route-a", hardwareScopeID: String? = "test-gpu",
+                             deviceAvailability: Catalog.Fact = .available,
+                             commandQueueAvailability: Catalog.Fact = .available) -> Catalog.Environment {
         .init(engineRevision: revision, workloadID: workload, hardwareScopeID: hardwareScopeID,
-              apiAvailability: ["metalfx.temporal": api],
-              deviceSupport: ["apple.family.7": feature],
+              apiAvailability: ["metalfx.temporal": api], deviceAvailability: deviceAvailability,
+              deviceSupport: ["apple.family.7": feature], commandQueueAvailability: commandQueueAvailability,
               resourceAvailability: ["history-buffer": resource])
     }
 
     private func techniques() -> [Catalog.Technique] {
         [
-            .init(id: "native", qualification: .qualified,
+            .init(id: "native", qualification: .qualified, requiresDevice: true,
                   qualificationEvidence: evidence()),
-            .init(id: "temporal", qualification: .qualified,
+            .init(id: "temporal", qualification: .qualified, requiresDevice: true,
+                  requiresCommandQueue: true,
                   requiredAPIs: ["metalfx.temporal"], requiredDeviceFeatures: ["apple.family.7"],
                   requiredResources: ["history-buffer"], parameterRanges: [
                     .init(name: "scale", minimum: 0.5, maximum: 1.0)
                   ], qualificationEvidence: evidence(), fallbackID: "native"),
-            .init(id: "experimental-ray", qualification: .experimental,
+            .init(id: "experimental-ray", qualification: .experimental, requiresDevice: true,
                   requiredDeviceFeatures: ["apple.family.7"], fallbackID: "native"),
             .init(id: "planned-neural", qualification: .planned, fallbackID: "native")
         ]
@@ -43,6 +46,34 @@ final class TechniqueCatalogTests: XCTestCase {
         XCTAssertEqual(result.rejections, [.unmetDeviceFeature("apple.family.7", .unknown)])
         XCTAssertEqual(result.engineRevision, "engine-123")
         XCTAssertEqual(result.workloadID, "route-a")
+    }
+
+    func testMissingAndUnknownDeviceQueueFactsChooseSafeFallbacks() throws {
+        let catalog = try Catalog([
+            .init(id: "gpu-path", qualification: .experimental, requiresDevice: true,
+                  requiresCommandQueue: true, fallbackID: "cpu-path"),
+            .init(id: "cpu-path", qualification: .experimental),
+        ])
+
+        let noDevice = catalog.select(preferences: ["gpu-path"], explicitOptIn: ["gpu-path", "cpu-path"],
+                                      environment: environment(deviceAvailability: .unavailable))
+        XCTAssertEqual(noDevice.selectedID, "cpu-path")
+        XCTAssertEqual(noDevice.reason, .qualifiedFallbackSelected)
+        XCTAssertEqual(noDevice.rejections, [.deviceUnavailable(.unavailable)])
+
+        let unknownQueue = catalog.select(preferences: ["gpu-path"], explicitOptIn: ["gpu-path", "cpu-path"],
+                                          environment: environment(commandQueueAvailability: .unknown))
+        XCTAssertEqual(unknownQueue.selectedID, "cpu-path")
+        XCTAssertEqual(unknownQueue.rejections, [.commandQueueUnavailable(.unknown)])
+    }
+
+    func testSecondPreferredTechniqueIsNotReportedAsFallback() throws {
+        let result = try Catalog(techniques()).select(preferences: ["not-registered", "native"],
+                                                      environment: environment())
+        XCTAssertEqual(result.requestedID, "not-registered")
+        XCTAssertEqual(result.selectedID, "native")
+        XCTAssertEqual(result.reason, .alternatePreferenceAvailable)
+        XCTAssertEqual(result.rejections, [.unknownTechnique("not-registered")])
     }
 
     func testMissingAPIsAndDynamicResourcesFailClosed() throws {
@@ -131,6 +162,9 @@ final class TechniqueCatalogTests: XCTestCase {
             parameterRanges: [.init(name: "scale", minimum: 1, maximum: 0)]
         )
         XCTAssertThrowsError(try Catalog([invalidRange]))
+        XCTAssertThrowsError(try Catalog([.init(id: "unmeasured", qualification: .qualified)])) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .missingQualificationEvidence("unmeasured"))
+        }
     }
 
     func testRegistryDocumentHasAnExplicitSchemaVersionAndDecisionsAreSerializable() throws {
@@ -143,12 +177,47 @@ final class TechniqueCatalogTests: XCTestCase {
 
         XCTAssertEqual(decoded.schemaVersion, Catalog.RegistryDocument.currentSchemaVersion)
         XCTAssertEqual(roundTrip, decision)
-        XCTAssertThrowsError(try Catalog(document: .init(schemaVersion: 3, techniques: techniques()))) { error in
-            XCTAssertEqual(error as? Catalog.ValidationError, .unsupportedSchemaVersion(3))
+        XCTAssertThrowsError(try Catalog(document: .init(schemaVersion: 4, techniques: techniques()))) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .unsupportedSchemaVersion(4))
         }
         let oversizedData = Data(repeating: 0x20, count: Catalog.maximumRegistryJSONBytes + 1)
         XCTAssertThrowsError(try Catalog.loadRegistry(from: oversizedData)) { error in
             XCTAssertEqual(error as? Catalog.ValidationError, .registryPayloadTooLarge)
+        }
+    }
+
+    func testRegistryRejectsDeepNestingBeforeFoundationDecoding() {
+        let nestedValue = String(repeating: "[", count: Catalog.maximumRegistryJSONDepth + 1)
+            + "0"
+            + String(repeating: "]", count: Catalog.maximumRegistryJSONDepth + 1)
+        let source = "{\"schemaVersion\":\(Catalog.RegistryDocument.currentSchemaVersion),\"techniques\":[],\"ignored\":\(nestedValue)}"
+
+        XCTAssertThrowsError(try Catalog.loadRegistry(from: Data(source.utf8))) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .registryNestingTooDeep)
+        }
+    }
+
+    func testRegistryStructuralScanIgnoresQuotedBracketsAndHonorsTokenBudget() throws {
+        let quotedBrackets = String(repeating: "[", count: Catalog.maximumRegistryJSONDepth + 4)
+            + "\\\""
+            + String(repeating: "{", count: Catalog.maximumRegistryJSONDepth + 4)
+            + "\\\\"
+            + String(repeating: "]", count: Catalog.maximumRegistryJSONDepth + 4)
+        let validDocument: [String: Any] = [
+            "schemaVersion": Catalog.RegistryDocument.currentSchemaVersion,
+            "techniques": [],
+            "ignored": quotedBrackets,
+        ]
+        let validData = try JSONSerialization.data(withJSONObject: validDocument)
+        XCTAssertNoThrow(try Catalog.loadRegistry(from: validData))
+
+        let values = String(repeating: "0,", count: Catalog.maximumRegistryJSONTokens + 1) + "0"
+        let oversizedStructure = Data(
+            ("{\"schemaVersion\":\(Catalog.RegistryDocument.currentSchemaVersion),\"techniques\":[],\"ignored\":[" + values + "]}").utf8
+        )
+        XCTAssertLessThan(oversizedStructure.count, Catalog.maximumRegistryJSONBytes)
+        XCTAssertThrowsError(try Catalog.loadRegistry(from: oversizedStructure)) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .registryTokenBudgetExceeded)
         }
     }
 
@@ -177,7 +246,7 @@ final class TechniqueCatalogTests: XCTestCase {
             XCTAssertEqual(error as? Catalog.ValidationError, .invalidMeasurement("measured"))
         }
 
-        let future = Catalog.Technique(id: "future", contractVersion: 3, qualification: .experimental)
+        let future = Catalog.Technique(id: "future", contractVersion: 4, qualification: .experimental)
         XCTAssertThrowsError(try Catalog([future])) { error in
             XCTAssertEqual(error as? Catalog.ValidationError, .invalidContractVersion("future"))
         }

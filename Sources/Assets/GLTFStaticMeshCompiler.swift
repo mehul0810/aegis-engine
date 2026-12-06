@@ -101,8 +101,8 @@ public enum GLTFStaticMeshCompiler {
         guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
         do {
-            try AssetJSONShape.validate(source)
-        } catch AssetJSONShapeError.tooManyTokens {
+            try EngineJSONShape.validate(source)
+        } catch EngineJSONShapeError.tooManyTokens {
             throw GLTFStaticMeshCompilerError.tooLarge
         } catch {
             throw GLTFStaticMeshCompilerError.malformed
