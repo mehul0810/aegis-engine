@@ -12,6 +12,10 @@ public struct TechniqueCatalog: Sendable {
     public static let maximumPreferenceCount = 64
     public static let maximumSelectionParameterCount = 64
 
+    // Rejected decisions serialize invalid required provenance as this bounded sentinel.
+    // Invalid optional hardware scope is omitted.
+    private static let invalidProvenanceSentinel = "invalid"
+
     public enum Qualification: String, Codable, Sendable {
         case planned
         case experimental
@@ -141,6 +145,8 @@ public struct TechniqueCatalog: Sendable {
         case noSelectableTechnique = "no_selectable_technique"
     }
 
+    /// A serializable selection result. On a bounds rejection, invalid required provenance uses
+    /// the `invalid` sentinel and invalid optional hardware scope is omitted.
     public struct Decision: Codable, Equatable, Sendable {
         public let requestedID: String
         public let selectedID: String?
@@ -190,6 +196,18 @@ public struct TechniqueCatalog: Sendable {
 
     private static func validIdentifier(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= maximumIdentifierUTF8Bytes
+    }
+
+    private func requestBoundsRejection(requestedID: String, environment: Environment) -> Decision {
+        Decision(requestedID: requestedID, selectedID: nil, reason: .noSelectableTechnique,
+                 rejections: [.requestExceedsBounds],
+                 engineRevision: Self.validIdentifier(environment.engineRevision)
+                    ? environment.engineRevision : Self.invalidProvenanceSentinel,
+                 workloadID: Self.validIdentifier(environment.workloadID)
+                    ? environment.workloadID : Self.invalidProvenanceSentinel,
+                 hardwareScopeID: environment.hardwareScopeID.flatMap {
+                    Self.validIdentifier($0) ? $0 : nil
+                 })
     }
 
     /// Bounds container depth before Foundation's JSONDecoder sees untrusted input.
@@ -343,14 +361,10 @@ public struct TechniqueCatalog: Sendable {
             || parameters.keys.contains(where: { !Self.validIdentifier($0) })
             || !Self.validIdentifier(environment.engineRevision)
             || !Self.validIdentifier(environment.workloadID) {
-            return Decision(requestedID: requestedID, selectedID: nil, reason: .noSelectableTechnique,
-                            rejections: [.requestExceedsBounds], engineRevision: environment.engineRevision,
-                            workloadID: environment.workloadID, hardwareScopeID: environment.hardwareScopeID)
+            return requestBoundsRejection(requestedID: requestedID, environment: environment)
         }
         if let hardwareScopeID = environment.hardwareScopeID, !Self.validIdentifier(hardwareScopeID) {
-            return Decision(requestedID: requestedID, selectedID: nil, reason: .noSelectableTechnique,
-                            rejections: [.requestExceedsBounds], engineRevision: environment.engineRevision,
-                            workloadID: environment.workloadID, hardwareScopeID: environment.hardwareScopeID)
+            return requestBoundsRejection(requestedID: requestedID, environment: environment)
         }
         var rejections: [Rejection] = []
         var attempted = Set<String>()
