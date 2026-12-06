@@ -4,6 +4,7 @@ import Foundation
 /// Static API/device facts and dynamic resource availability are supplied separately.
 public struct TechniqueCatalog: Sendable {
     public static let maximumRegistryJSONBytes = 1_048_576
+    public static let maximumRegistryJSONNestingDepth = 64
     public static let maximumTechniqueCount = 256
     public static let maximumRequirementsPerTechnique = 64
     public static let maximumParametersPerTechnique = 64
@@ -151,6 +152,8 @@ public struct TechniqueCatalog: Sendable {
 
     public enum ValidationError: Error, Equatable, Sendable {
         case registryPayloadTooLarge
+        case registryEncodingInvalid
+        case registryNestingExceeded
         case tooManyTechniques
         case unsupportedSchemaVersion(Int)
         case emptyID
@@ -188,9 +191,44 @@ public struct TechniqueCatalog: Sendable {
         !value.isEmpty && value.utf8.count <= maximumIdentifierUTF8Bytes
     }
 
+    /// Bounds container depth before Foundation's JSONDecoder sees untrusted input.
+    /// Input is validated as UTF-8 by the caller. Brackets inside strings,
+    /// including escaped quotes, do not contribute to depth.
+    private static func exceedsRegistryJSONNestingDepth(_ data: Data) -> Bool {
+        var depth = 0
+        var insideString = false
+        var escaped = false
+        for byte in data {
+            if insideString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C { // backslash
+                    escaped = true
+                } else if byte == 0x22 { // quote
+                    insideString = false
+                }
+                continue
+            }
+            switch byte {
+            case 0x22: // quote
+                insideString = true
+            case 0x7B, 0x5B: // { [
+                depth += 1
+                if depth > maximumRegistryJSONNestingDepth { return true }
+            case 0x7D, 0x5D: // } ]
+                depth = max(0, depth - 1)
+            default:
+                break
+            }
+        }
+        return false
+    }
+
     /// Decodes a bounded JSON registry and validates its schema, references, and graph structure.
     public static func loadRegistry(from data: Data) throws -> TechniqueCatalog {
         guard data.count <= maximumRegistryJSONBytes else { throw ValidationError.registryPayloadTooLarge }
+        guard String(data: data, encoding: .utf8) != nil else { throw ValidationError.registryEncodingInvalid }
+        guard !exceedsRegistryJSONNestingDepth(data) else { throw ValidationError.registryNestingExceeded }
         let document = try JSONDecoder().decode(RegistryDocument.self, from: data)
         return try TechniqueCatalog(document: document)
     }

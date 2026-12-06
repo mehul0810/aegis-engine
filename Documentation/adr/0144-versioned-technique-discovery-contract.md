@@ -10,7 +10,7 @@ Automatic selection must fail closed when facts or evidence are missing. A fallb
 
 ## Decision
 
-- Add a platform-neutral, Codable Core registry envelope with explicit schema and contract versions. Bound JSON payload size, catalog count, identifiers, requirements, parameters, and every selection input.
+- Add a platform-neutral, Codable Core registry envelope with explicit schema and contract versions. Require UTF-8 JSON and bound payload size, nesting depth (64 containers), catalog count, identifiers, requirements, parameters, and every selection input. Scan JSON structure before decoding so hostile nesting is rejected independently of Foundation's recursion behavior; brackets inside quoted strings do not count.
 - Keep API availability, device feature support, and dynamic resource availability in separate maps supplied by the caller.
 - Validate requirement names, parameter ranges, references, dependency cycles, fallback cycles, evidence values, hardware scope, and supported contract versions when constructing the catalog.
 - Permit automatic selection only for qualified techniques whose measurement matches the current engine revision, workload, and hardware scope. Permit experimental entries only when the caller explicitly opts them in.

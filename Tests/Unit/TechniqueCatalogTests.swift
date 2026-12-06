@@ -152,6 +152,33 @@ final class TechniqueCatalogTests: XCTestCase {
         }
     }
 
+    func testRegistryNestingIsBoundedBeforeDecodeAndQuotedBracketsAreIgnored() throws {
+        let textWithManyBrackets = String(repeating: "[", count: Catalog.maximumRegistryJSONNestingDepth + 1)
+            + "\\\"still a string\\\""
+        let quotedTechnique = Catalog.Technique(id: textWithManyBrackets, qualification: .experimental)
+        XCTAssertNoThrow(try Catalog.loadRegistry(from: JSONEncoder().encode(
+            Catalog.RegistryDocument(techniques: [quotedTechnique])
+        )))
+
+        let depth = Catalog.maximumRegistryJSONNestingDepth + 1
+        let nestedValue = String(repeating: "[", count: depth) + "null"
+            + String(repeating: "]", count: depth)
+        let deeplyNested = Data(("{\"schemaVersion\":2,\"techniques\":[],\"ignored\":"
+            + nestedValue + "}").utf8)
+        XCTAssertThrowsError(try Catalog.loadRegistry(from: deeplyNested)) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .registryNestingExceeded)
+        }
+    }
+
+    func testRegistryRejectsNonUTF8BeforeByteLevelNestingScan() throws {
+        let utf16 = try XCTUnwrap(
+            #"{"schemaVersion":2,"techniques":[],"ignored":"["}"#.data(using: .utf16)
+        )
+        XCTAssertThrowsError(try Catalog.loadRegistry(from: utf16)) { error in
+            XCTAssertEqual(error as? Catalog.ValidationError, .registryEncodingInvalid)
+        }
+    }
+
     func testFallbackCyclesAreRejected() {
         let cycle = [
             Catalog.Technique(id: "a", qualification: .experimental, fallbackID: "b"),
