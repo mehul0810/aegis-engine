@@ -47,7 +47,7 @@ let package = Package(
                           path: "Tools/SceneDocumentCLI"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
                     path: "Tests", exclude: ["Rendering", "Fixtures"], sources: ["Unit", "Security"]),
-        .testTarget(name: "AegisRenderTests", dependencies: ["AegisAssets", "AegisMetal", "AegisPlatform"],
+        .testTarget(name: "AegisRenderTests", dependencies: ["AegisCore", "AegisAssets", "AegisMetal", "AegisPlatform"],
                     path: "Tests/Rendering")
     ],
     cxxLanguageStandard: .cxx17

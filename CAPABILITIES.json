@@ -913,6 +913,22 @@
         "render_graph_and_resource_lifetimes",
         "visual_quality_assurance"
       ]
+    },
+    {
+      "id": "qualified_technique_discovery_contract",
+      "area": "core",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "A bounded, versioned Core registry contract validates technique requirements and chooses only qualified paths or explicitly opted-in experiments, returning a machine-readable reason with engine, workload, and hardware-scope provenance.",
+      "limitations": "The contract does not provide production technique entries, feed renderer or residency decisions, or establish physical hardware qualification. The existing hardware adapter queries native facts; callers must supply current resource, revision, workload, and matching hardware-scope evidence.",
+      "evidence": [
+        "Sources/Core/TechniqueDiscovery.swift",
+        "Tests/Unit/TechniqueCatalogTests.swift",
+        "Documentation/adr/0144-versioned-technique-discovery-contract.md"
+      ],
+      "dependencies": [
+        "platform_capability_detection"
+      ]
     }
   ],
   "maturityScale": [
