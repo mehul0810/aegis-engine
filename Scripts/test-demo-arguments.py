@@ -18,7 +18,7 @@ class DemoArgumentsTest(unittest.TestCase):
         result = subprocess.run([str(DEMO), "--hardware-report"], check=True,
                                 capture_output=True, text=True, timeout=5)
         report = json.loads(result.stdout)
-        self.assertEqual(report["schemaVersion"], 1)
+        self.assertEqual(report["schemaVersion"], 2)
         self.assertGreater(report["activeLogicalCPUCount"], 0)
         self.assertGreater(report["physicalMemoryBytes"], 0)
         self.assertNotIn("requestedFPS", report)

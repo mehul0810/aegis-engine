@@ -989,8 +989,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
 
     hardware_path = _safe_file(run_root, manifest.get("hardwareReportPath"), "hardwareReportPath", MAX_JSON_BYTES)
     hardware = _read_json(hardware_path)
-    if type(hardware.get("schemaVersion")) is not int or hardware["schemaVersion"] != 1:
-        raise BundleError("NativeHardwareReport schemaVersion must be 1")
+    if type(hardware.get("schemaVersion")) is not int or hardware["schemaVersion"] not in {1, 2}:
+        raise BundleError("NativeHardwareReport schemaVersion must be 1 or 2")
     macos_version = _required_string(hardware.get("macOSVersion"), "hardware.macOSVersion", 64)
     hardware_cpu_count = _required_int(hardware.get("activeLogicalCPUCount"), "hardware.activeLogicalCPUCount", 1)
     memory_bytes = _required_int(hardware.get("physicalMemoryBytes"), "hardware.physicalMemoryBytes", 1)

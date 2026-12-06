@@ -314,6 +314,26 @@ class CapabilityRegistryTests(unittest.TestCase):
         run_evidence["resultSha256"] = tier["resultSha256"]
         self.assertEqual(validator.validate_document(candidate), [])
 
+    def test_native_hardware_report_v2_accepts_metal4_fields_with_bound_digest(self) -> None:
+        candidate, qualification = self._level_three_candidate()
+        hardware = qualification["tierResults"][0]["hardwareReport"]
+        report = hardware["report"]
+        report["schemaVersion"] = 2
+        report["gpu"].update({
+            "supportsMetal4Family": True,
+            "supportsMetal4FXSpatial": False,
+            "supportsMetal4FXTemporal": True,
+        })
+        hardware["sha256"] = canonical_digest(report)
+        evidence = next(item for item in qualification["evidence"] if item["role"] == "hardware_report")
+        evidence["sha256"] = hardware["sha256"]
+        tier = qualification["tierResults"][0]
+        tier["resultSha256"] = canonical_digest({key: value for key, value in tier.items()
+                                                  if key != "resultSha256"})
+        run_evidence = next(item for item in qualification["evidence"] if item["role"] == "runtime_run")
+        run_evidence["resultSha256"] = tier["resultSha256"]
+        self.assertEqual(validator.validate_document(candidate), [])
+
     def test_level_four_behavior_is_unchanged_by_the_level_three_policy(self) -> None:
         candidate = copy.deepcopy(self.document)
         capability = next(item for item in candidate["capabilities"]
@@ -376,11 +396,11 @@ class CapabilityRegistryTests(unittest.TestCase):
         errors = validator.validate_document(candidate)
         self.assertTrue(any("required gate frame_budget failed" in error for error in errors))
 
-    def test_level_three_requires_hardware_report_v1_for_runtime_tiers(self) -> None:
+    def test_level_three_rejects_unknown_hardware_report_version(self) -> None:
         candidate, qualification = self._level_three_candidate()
-        qualification["tierResults"][0]["hardwareReport"]["report"]["schemaVersion"] = 2
+        qualification["tierResults"][0]["hardwareReport"]["report"]["schemaVersion"] = 3
         errors = validator.validate_document(candidate)
-        self.assertTrue(any("NativeHardwareReport schema version 1" in error for error in errors))
+        self.assertTrue(any("NativeHardwareReport schema version 1 or 2" in error for error in errors))
 
     def test_malformed_qualification_enums_return_diagnostics(self) -> None:
         candidate, qualification = self._level_three_candidate()

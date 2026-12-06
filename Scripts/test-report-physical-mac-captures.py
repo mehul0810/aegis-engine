@@ -63,7 +63,7 @@ def _write_csv(path: Path, header: list[str], rows: list[list[object]]) -> None:
         writer.writerows(rows)
 
 
-def make_bundle(parent: Path, profile_name: str = "m1_max_32gb") -> Path:
+def make_bundle(parent: Path, profile_name: str = "m1_max_32gb", hardware_report_version: int = 1) -> Path:
     profile = reporter.PROFILES[profile_name]
     bundle = parent / f"synthetic-{profile_name}"
     bundle.mkdir()
@@ -76,13 +76,15 @@ def make_bundle(parent: Path, profile_name: str = "m1_max_32gb") -> Path:
         run_root = bundle / run_name
         (run_root / "pixels").mkdir(parents=True)
         hardware = {
-            "schemaVersion": 1,
+            "schemaVersion": hardware_report_version,
             "macOSVersion": "15.6",
             "activeLogicalCPUCount": 8,
             "physicalMemoryBytes": memory,
             "thermalState": "nominal",
             "gpu": {"name": gpu_name, "maximumBufferBytes": 268435456,
-                    "recommendedWorkingSetBytes": 20000000000, "unifiedMemory": True},
+                    "recommendedWorkingSetBytes": 20000000000, "unifiedMemory": True,
+                    **({"supportsMetal4Family": True, "supportsMetal4FXSpatial": False,
+                        "supportsMetal4FXTemporal": True} if hardware_report_version == 2 else {})},
             "display": {"displayID": 1, "advertisedMaximumFPS": 60, "modeWidthPixels": 3840,
                         "modeHeightPixels": 2160, "modeRefreshHz": 60.0},
         }
@@ -920,6 +922,16 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(report["qualification"]["status"], "diagnostic_only")
         self.assertNotIn("frameLedgerEvidence", report["runs"][0])
         self.assertLess(len(result.stdout.encode("utf-8")), reporter.MAX_REPORT_BYTES)
+
+    def test_native_hardware_report_v2_is_accepted_by_physical_capture_reader(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-v2-") as directory:
+            bundle = make_bundle(Path(directory), hardware_report_version=2)
+            result = subprocess.run([sys.executable, "-B", str(TOOL), str(bundle)], capture_output=True,
+                                    text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+        self.assertEqual(report["performanceTargets"]["status"], "unverified")
 
     def test_frame_ledger_cli_binds_complete_producer_sidecars_and_keeps_targets_unverified(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
