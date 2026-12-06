@@ -80,6 +80,22 @@ final class TechniqueCatalogTests: XCTestCase {
         XCTAssertEqual(result.rejections, [.unmetDependency("dependency")])
     }
 
+    func testDependencyOnlyValidatesParametersItDeclares() throws {
+        let dependency = Catalog.Technique(id: "dependency", qualification: .qualified,
+                                           qualificationEvidence: evidence())
+        let parent = Catalog.Technique(id: "parent", qualification: .qualified, dependencies: ["dependency"],
+                                        parameterRanges: [.init(name: "scale", minimum: 0.5, maximum: 1)],
+                                        qualificationEvidence: evidence())
+        let catalog = try Catalog([dependency, parent])
+
+        let result = catalog.select(preferences: ["parent"], parameters: ["scale": 0.8],
+                                    environment: environment())
+
+        XCTAssertEqual(result.selectedID, "parent")
+        XCTAssertEqual(result.reason, .preferredTechniqueAvailable)
+        XCTAssertTrue(result.rejections.isEmpty)
+    }
+
     func testDecisionReasonDistinguishesFallbacksFromAlternatePreferences() throws {
         let fallback = Catalog.Technique(id: "fallback", qualification: .experimental)
         let primary = Catalog.Technique(id: "primary", qualification: .qualified,

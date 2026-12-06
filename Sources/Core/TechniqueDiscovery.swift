@@ -382,9 +382,12 @@ public struct TechniqueCatalog: Sendable {
                 return false
             }
             for (name, value) in parameters {
-                guard value.isFinite,
-                      let range = technique.parameterRanges.first(where: { $0.name == name }),
-                      value >= range.minimum, value <= range.maximum else {
+                // Parameters belong to the selected technique. A dependency only constrains a
+                // supplied parameter when it declares the same parameter in its own contract.
+                guard let range = technique.parameterRanges.first(where: { $0.name == name }) else {
+                    continue
+                }
+                guard value.isFinite, value >= range.minimum, value <= range.maximum else {
                     dependencySelectability[id] = false
                     return false
                 }
