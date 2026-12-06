@@ -2,6 +2,24 @@ import AegisMetal4Support
 import Foundation
 import Metal
 
+/// Holds an exact device object alive so a bound diagnostic cannot be confused with a later object
+/// that happens to reuse the same address.
+final class NativeMetalDeviceIdentity: @unchecked Sendable {
+    private let object: AnyObject
+
+    init(device: any MTLDevice) {
+        object = device as AnyObject
+    }
+
+    init(object: AnyObject) {
+        self.object = object
+    }
+
+    func matches(_ other: NativeMetalDeviceIdentity) -> Bool {
+        object === other.object
+    }
+}
+
 /// Serializes diagnostics and keeps a timed-out submission's slot until GPU completion.
 final class NativeMetal4DiagnosticAdmission: @unchecked Sendable {
     private let lock = NSLock()
@@ -120,6 +138,23 @@ public enum NativeMetal4Diagnostic {
         }
     }
 
+    /// A live diagnostic bound to the exact MTLDevice instance that produced it.
+    /// This wrapper is deliberately not Codable: persisted diagnostic JSON cannot authorize a device path.
+    public struct DeviceBoundReport: Sendable {
+        public let report: Report
+        let deviceIdentity: NativeMetalDeviceIdentity?
+
+        init(report: Report, deviceIdentity: NativeMetalDeviceIdentity?) {
+            self.report = report
+            self.deviceIdentity = deviceIdentity
+        }
+
+        func matches(deviceIdentity: NativeMetalDeviceIdentity?) -> Bool {
+            guard let boundIdentity = self.deviceIdentity, let deviceIdentity else { return false }
+            return boundIdentity.matches(deviceIdentity)
+        }
+    }
+
     /// Maximum CPU wait after signaling GPU work, excluding device/resource setup time.
     public static let completionTimeoutMilliseconds: UInt64 = 3_000
     public static let bufferByteCount = 4_096
@@ -127,6 +162,14 @@ public enum NativeMetal4Diagnostic {
     /// Runs only when explicitly requested by a caller. The default device is queried at call time.
     public static func run(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) -> Report {
         run(device: device, admission: admission)
+    }
+
+    /// Runs the opt-in diagnostic and binds its result to the same live device handle.
+    /// Only this bound value may contribute diagnostic facts to a hardware report.
+    public static func runBound(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) -> DeviceBoundReport {
+        let report = run(device: device)
+        let identity = device.map { NativeMetalDeviceIdentity(device: $0) }
+        return DeviceBoundReport(report: report, deviceIdentity: identity)
     }
 
     static func run(device: (any MTLDevice)?, admission: NativeMetal4DiagnosticAdmission) -> Report {
