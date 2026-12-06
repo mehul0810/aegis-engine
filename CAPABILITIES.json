@@ -924,7 +924,8 @@
       "evidence": [
         "Sources/Core/TechniqueDiscovery.swift",
         "Tests/Unit/TechniqueCatalogTests.swift",
-        "Documentation/adr/0144-versioned-technique-discovery-contract.md"
+        "Documentation/adr/0144-versioned-technique-discovery-contract.md",
+        "Documentation/development/technique-discovery-m1-max-2026-12-06.md"
       ],
       "dependencies": [
         "platform_capability_detection"
