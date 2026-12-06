@@ -3,6 +3,8 @@ import Foundation
 public enum EngineJobDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
+    case cancelled
+    case tooManyWaiters(limit: Int)
 }
 
 public enum EngineJobQoS: Sendable, Equatable {
@@ -65,9 +67,6 @@ public enum EngineJobSystemError: Error, Equatable, Sendable {
     case foreignDependency
     case dependencyFailed(jobIdentifier: UInt64)
     case resultTypeMismatch
-}
-
-public enum EngineJobAdmissionError: Error, Equatable, Sendable {
     case invalidMemoryEstimate
     case memoryBudgetFull(limit: Int)
 }
@@ -244,7 +243,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         guard estimatedMemoryBytes > 0,
               estimatedMemoryBytes <= configuration.maximumOutstandingMemoryBytes else {
             increment(&rejectedCount)
-            throw EngineJobAdmissionError.invalidMemoryEstimate
+            throw EngineJobSystemError.invalidMemoryEstimate
         }
         guard !isShutDown else {
             increment(&rejectedCount)
@@ -260,7 +259,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         }
         guard reservedMemoryBytes <= configuration.maximumOutstandingMemoryBytes - estimatedMemoryBytes else {
             increment(&rejectedCount)
-            throw EngineJobAdmissionError.memoryBudgetFull(limit: configuration.maximumOutstandingMemoryBytes)
+            throw EngineJobSystemError.memoryBudgetFull(limit: configuration.maximumOutstandingMemoryBytes)
         }
         guard nextIdentifier < UInt64.max else {
             increment(&rejectedCount)
@@ -367,14 +366,16 @@ public final class EngineJobSystem: @unchecked Sendable {
         switch await retirementSignal.wait(timeout: timeout) {
         case .completed: return .drained
         case .timedOut: return .timedOut(runningJobCount: metrics.runningJobCount)
-        case .cancelled, .tooManyWaiters: return .timedOut(runningJobCount: metrics.runningJobCount)
+        case .cancelled: return .cancelled
+        case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
         }
     }
 
     /// Cancels queued and cooperative running work, then waits without a timeout.
     /// Long-running operations must check task cancellation at bounded intervals.
     /// Call shutdown from outside work submitted to this executor to avoid waiting on itself.
-    public func shutdown() async {
+    @discardableResult
+    public func shutdown() async -> Bool {
         stopAdmission()
         let signal = retirementSignal
         let waitTask = synchronized { () -> Task<Void, Never> in
@@ -384,6 +385,7 @@ public final class EngineJobSystem: @unchecked Sendable {
             return task
             }
         await waitTask.value
+        return true
     }
 
     var pendingDrainWaiterCount: Int { retirementSignal.pendingWaiterCount }

@@ -63,6 +63,8 @@ public struct EngineRuntimeShutdownReport: Equatable, Sendable {
 public enum EngineRuntimeDrainResult: Equatable, Sendable {
     case drained
     case timedOut(runningJobCount: Int)
+    case cancelled
+    case tooManyWaiters(limit: Int)
 }
 
 /// Owns one session's lifecycle, fixed-step policy, optional job executor, subsystem graph,
@@ -286,6 +288,8 @@ public final class EngineRuntime: @unchecked Sendable {
             switch await ownedJobSystem.drain(timeout: timeout) {
             case .drained: break
             case let .timedOut(runningJobCount): return .timedOut(runningJobCount: runningJobCount)
+            case .cancelled: return .cancelled
+            case let .tooManyWaiters(limit): return .tooManyWaiters(limit: limit)
             }
         }
         return .drained
