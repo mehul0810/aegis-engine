@@ -228,7 +228,9 @@ public struct TechniqueCatalog: Sendable {
     /// Decodes a bounded JSON registry and validates its schema, references, and graph structure.
     public static func loadRegistry(from data: Data) throws -> TechniqueCatalog {
         guard data.count <= maximumRegistryJSONBytes else { throw ValidationError.registryPayloadTooLarge }
-        guard String(data: data, encoding: .utf8) != nil else { throw ValidationError.registryEncodingInvalid }
+        guard !data.contains(0), String(data: data, encoding: .utf8) != nil else {
+            throw ValidationError.registryEncodingInvalid
+        }
         guard !exceedsRegistryJSONNestingDepth(data) else { throw ValidationError.registryNestingExceeded }
         let document = try JSONDecoder().decode(RegistryDocument.self, from: data)
         return try TechniqueCatalog(document: document)

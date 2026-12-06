@@ -211,11 +211,24 @@ final class TechniqueCatalogTests: XCTestCase {
     }
 
     func testRegistryRejectsNonUTF8BeforeByteLevelNestingScan() throws {
-        let utf16 = try XCTUnwrap(
-            #"{"schemaVersion":2,"techniques":[],"ignored":"["}"#.data(using: .utf16)
-        )
-        XCTAssertThrowsError(try Catalog.loadRegistry(from: utf16)) { error in
-            XCTAssertEqual(error as? Catalog.ValidationError, .registryEncodingInvalid)
+        let nested = String(repeating: "[", count: Catalog.maximumRegistryJSONNestingDepth + 1)
+            + "null" + String(repeating: "]", count: Catalog.maximumRegistryJSONNestingDepth + 1)
+        let source = #"{"schemaVersion":2,"techniques":[],"text":"∈ [{ brackets }]","ignored":"#
+            + nested + "\"}"
+        let units = Array(source.utf16)
+        let scalars = source.unicodeScalars.map(\.value)
+        let encodings: [Data] = [
+            Data(units.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] }),
+            Data(units.flatMap { [UInt8($0 >> 8), UInt8($0 & 0xFF)] }),
+            Data(scalars.flatMap { [UInt8(($0 >> 24) & 0xFF), UInt8(($0 >> 16) & 0xFF),
+                                    UInt8(($0 >> 8) & 0xFF), UInt8($0 & 0xFF)] }),
+            Data(scalars.flatMap { [UInt8($0 & 0xFF), UInt8(($0 >> 8) & 0xFF),
+                                    UInt8(($0 >> 16) & 0xFF), UInt8(($0 >> 24) & 0xFF)] })
+        ]
+        for encoded in encodings {
+            XCTAssertThrowsError(try Catalog.loadRegistry(from: encoded)) { error in
+                XCTAssertEqual(error as? Catalog.ValidationError, .registryEncodingInvalid)
+            }
         }
     }
 
