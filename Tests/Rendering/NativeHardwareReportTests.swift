@@ -16,7 +16,7 @@ final class NativeHardwareReportTests: XCTestCase {
             XCTAssertGreaterThan(report.physicalMemoryBytes, 0)
             let encoded = try JSONEncoder().encode(report)
             let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-            XCTAssertEqual(json["schemaVersion"] as? Int, 1)
+            XCTAssertEqual(json["schemaVersion"] as? Int, 2)
             XCTAssertNotNil(json["macOSVersion"] as? String)
             XCTAssertNil(json["gpu"])
             XCTAssertNil(json["display"])
@@ -29,8 +29,10 @@ final class NativeHardwareReportTests: XCTestCase {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
             let report = NativeHardwareReport(device: device, screen: nil)
             let gpu = try XCTUnwrap(report.gpu)
-            XCTAssertEqual(report.techniqueEnvironment(engineRevision: "test", workloadID: "test").hardwareScopeID,
-                           device.name)
+            XCTAssertNil(report.techniqueEnvironment(engineRevision: "test", workloadID: "test").hardwareScopeID)
+            XCTAssertEqual(report.techniqueEnvironment(engineRevision: "test", workloadID: "test",
+                                                        hardwareScopeID: "frozen-device-config-1").hardwareScopeID,
+                           "frozen-device-config-1")
             let boundDiagnostic = NativeMetal4Diagnostic.runBound(device: device)
             XCTAssertTrue(report.accepts(boundDiagnostic))
             XCTAssertEqual(report.techniqueEnvironment(engineRevision: "test", workloadID: "test",

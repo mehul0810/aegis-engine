@@ -74,7 +74,7 @@ public struct NativeHardwareReport: Encodable, Sendable {
         }
     }
 
-    public let schemaVersion = 1
+    public let schemaVersion = 2
     public let macOSVersion: String
     public let activeLogicalCPUCount: Int
     public let physicalMemoryBytes: UInt64
@@ -114,7 +114,10 @@ public struct NativeHardwareReport: Encodable, Sendable {
     /// Builds a selector environment from queried OS/device facts and caller-owned live resources.
     /// A bound diagnostic contributes facts only when it came from this exact MTLDevice instance.
     /// The Metal 4 queue remains unknown without one; this method never submits GPU work itself.
+    /// Supply a hardware scope ID only when it matches the frozen qualification measurement.
+    /// The GPU marketing name is deliberately not used as a qualification identity.
     public func techniqueEnvironment(engineRevision: String, workloadID: String,
+                                     hardwareScopeID: String? = nil,
                                      resourceAvailability: [String: TechniqueCatalog.Fact] = [:],
                                      metal4Diagnostic: NativeMetal4Diagnostic.DeviceBoundReport? = nil)
         -> TechniqueCatalog.Environment {
@@ -150,7 +153,7 @@ public struct NativeHardwareReport: Encodable, Sendable {
             }
         }
 
-        return .init(engineRevision: engineRevision, workloadID: workloadID, hardwareScopeID: gpu?.name,
+        return .init(engineRevision: engineRevision, workloadID: workloadID, hardwareScopeID: hardwareScopeID,
                      apiAvailability: apiAvailability, deviceAvailability: deviceAvailability,
                      deviceSupport: deviceSupport, commandQueueAvailability: commandQueueAvailability,
                      resourceAvailability: resourceAvailability)

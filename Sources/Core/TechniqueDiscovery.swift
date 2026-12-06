@@ -136,7 +136,8 @@ public struct TechniqueCatalog: Sendable {
 
     public enum DecisionReason: String, Codable, Sendable {
         case preferredTechniqueAvailable = "preferred_technique_available"
-        case qualifiedFallbackSelected = "qualified_fallback_selected"
+        case preferredAlternativeSelected = "preferred_alternative_selected"
+        case declaredFallbackSelected = "declared_fallback_selected"
         case noSelectableTechnique = "no_selectable_technique"
     }
 
@@ -378,12 +379,20 @@ public struct TechniqueCatalog: Sendable {
                 dependencySelectability[id] = false
                 return false
             }
+            for (name, value) in parameters {
+                guard value.isFinite,
+                      let range = technique.parameterRanges.first(where: { $0.name == name }),
+                      value >= range.minimum, value <= range.maximum else {
+                    dependencySelectability[id] = false
+                    return false
+                }
+            }
             let selectable = technique.dependencies.allSatisfy(isSelectable)
             dependencySelectability[id] = selectable
             return selectable
         }
 
-        func attempt(_ id: String) -> String? {
+        func attempt(_ id: String, viaFallback: Bool) -> (id: String, viaFallback: Bool)? {
             guard attempted.insert(id).inserted else { return nil }
             guard let technique = techniques[id] else {
                 rejections.append(.unknownTechnique(id))
@@ -391,11 +400,11 @@ public struct TechniqueCatalog: Sendable {
             }
             if technique.qualification == .planned {
                 rejections.append(.qualificationNotSelectable(id))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             if technique.qualification == .experimental && !explicitOptIn.contains(id) {
                 rejections.append(.experimentalOptInRequired(id))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             if technique.qualification == .qualified {
                 guard let evidence = technique.qualificationEvidence,
@@ -403,42 +412,43 @@ public struct TechniqueCatalog: Sendable {
                       evidence.workloadID == environment.workloadID,
                       evidence.hardwareScopeID == environment.hardwareScopeID else {
                     rejections.append(.missingOrStaleEvidence(id))
-                    return technique.fallbackID.flatMap(attempt)
+                    return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
                 }
             }
             for api in technique.requiredAPIs where environment.apiAvailability[api] != .available {
                 rejections.append(.unmetAPI(api, environment.apiAvailability[api] ?? .unknown))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             for feature in technique.requiredDeviceFeatures where environment.deviceSupport[feature] != .supported {
                 rejections.append(.unmetDeviceFeature(feature, environment.deviceSupport[feature] ?? .unknown))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             for resource in technique.requiredResources where environment.resourceAvailability[resource] != .available {
                 let availability = environment.resourceAvailability[resource] ?? .unknown
                 rejections.append(.unavailableResource(resource, availability))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             for dependency in technique.dependencies where !isSelectable(dependency) {
                 rejections.append(.unmetDependency(dependency))
-                return technique.fallbackID.flatMap(attempt)
+                return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
             }
             for (name, value) in parameters {
                 guard value.isFinite,
                       let range = technique.parameterRanges.first(where: { $0.name == name }),
                       value >= range.minimum, value <= range.maximum else {
                     rejections.append(.invalidParameter(name))
-                    return technique.fallbackID.flatMap(attempt)
+                    return technique.fallbackID.flatMap { attempt($0, viaFallback: true) }
                 }
             }
-            return id
+            return (id, viaFallback)
         }
 
         for id in preferences {
-            if let selected = attempt(id) {
-                let reason: DecisionReason = selected == requestedID
-                    ? .preferredTechniqueAvailable : .qualifiedFallbackSelected
-                return Decision(requestedID: requestedID, selectedID: selected,
+            if let selected = attempt(id, viaFallback: false) {
+                let reason: DecisionReason = selected.id == requestedID
+                    ? .preferredTechniqueAvailable
+                    : (selected.viaFallback ? .declaredFallbackSelected : .preferredAlternativeSelected)
+                return Decision(requestedID: requestedID, selectedID: selected.id,
                                 reason: reason,
                                 rejections: rejections, engineRevision: environment.engineRevision,
                                 workloadID: environment.workloadID, hardwareScopeID: environment.hardwareScopeID)

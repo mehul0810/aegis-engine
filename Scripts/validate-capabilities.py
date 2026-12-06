@@ -207,8 +207,9 @@ def _validate_native_hardware_report(value: Any, location: str, errors: list[str
     required = {"schemaVersion", "macOSVersion", "activeLogicalCPUCount", "physicalMemoryBytes", "thermalState"}
     allowed = required | {"gpu", "display"}
     _qualification_fields(report, required, allowed, location, errors)
-    if type(report.get("schemaVersion")) is not int or report.get("schemaVersion") != 1:
-        errors.append(f"{location}.schemaVersion: expected NativeHardwareReport schema version 1")
+    version = report.get("schemaVersion")
+    if type(version) is not int or version not in {1, 2}:
+        errors.append(f"{location}.schemaVersion: expected NativeHardwareReport schema version 1 or 2")
     _qualification_string(report.get("macOSVersion"), f"{location}.macOSVersion", errors, 64)
     _qualification_integer(report.get("activeLogicalCPUCount"), f"{location}.activeLogicalCPUCount", errors,
                            maximum=1_048_576)
@@ -225,7 +226,14 @@ def _validate_native_hardware_report(value: Any, location: str, errors: list[str
             gpu_fields = {"name", "maximumBufferBytes", "recommendedWorkingSetBytes", "unifiedMemory",
                           "supportedFamilies", "supportsRayTracingAPI", "supportsMetalFXSpatial",
                           "supportsMetalFXTemporal"}
-            _qualification_fields(gpu, gpu_fields, gpu_fields, gpu_location, errors)
+            gpu_allowed = gpu_fields
+            if version == 2:
+                gpu_allowed = gpu_fields | {"supportsMetal4Family", "supportsMetal4FXSpatial",
+                                            "supportsMetal4FXTemporal"}
+                for field in sorted(gpu_allowed - gpu_fields):
+                    if type(gpu.get(field)) is not bool:
+                        errors.append(f"{gpu_location}.{field}: expected a boolean")
+            _qualification_fields(gpu, gpu_fields, gpu_allowed, gpu_location, errors)
             _qualification_string(gpu.get("name"), f"{gpu_location}.name", errors, 128)
             _qualification_integer(gpu.get("maximumBufferBytes"), f"{gpu_location}.maximumBufferBytes", errors)
             _qualification_integer(gpu.get("recommendedWorkingSetBytes"),

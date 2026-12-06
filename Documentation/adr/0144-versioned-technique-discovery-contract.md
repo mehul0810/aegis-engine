@@ -12,7 +12,9 @@ Automatic selection must fail closed when facts or evidence are missing. A fallb
 
 - Add a platform-neutral, Codable Core registry envelope with explicit schema and contract versions. Require UTF-8 JSON and bound payload size, nesting depth (64 containers), catalog count, identifiers, requirements, parameters, and every selection input. Scan JSON structure before decoding so hostile nesting is rejected independently of Foundation's recursion behavior; brackets inside quoted strings do not count.
 - Keep API availability, device feature support, and dynamic resource availability in separate maps supplied by the caller.
+- Qualification hardware scope is supplied by the caller from the frozen measurement configuration. A GPU marketing name is descriptive report data and cannot authorize qualified selection.
 - Validate requirement names, parameter ranges, references, dependency cycles, fallback cycles, evidence values, hardware scope, and supported contract versions when constructing the catalog.
+- Validate each supplied parameter against the selected technique and every dependency that declares that parameter; report declared fallback use separately from a later preferred alternative.
 - Permit automatic selection only for qualified techniques whose measurement matches the current engine revision, workload, and hardware scope. Permit experimental entries only when the caller explicitly opts them in.
 - Resolve declared fallbacks through the same checks and return a Codable decision with the requested and selected IDs, rejection reasons, and engine/workload provenance.
 - Keep querying hardware, publishing production technique data, applying profile changes, and subsystem resource ownership outside this first slice.

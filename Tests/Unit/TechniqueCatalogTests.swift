@@ -39,7 +39,7 @@ final class TechniqueCatalogTests: XCTestCase {
         let result = catalog.select(preferences: ["temporal"], environment: environment(feature: .unknown))
 
         XCTAssertEqual(result.selectedID, "native")
-        XCTAssertEqual(result.reason, .qualifiedFallbackSelected)
+        XCTAssertEqual(result.reason, .declaredFallbackSelected)
         XCTAssertEqual(result.rejections, [.unmetDeviceFeature("apple.family.7", .unknown)])
         XCTAssertEqual(result.engineRevision, "engine-123")
         XCTAssertEqual(result.workloadID, "route-a")
@@ -55,6 +55,46 @@ final class TechniqueCatalogTests: XCTestCase {
         let noHistory = catalog.select(preferences: ["temporal"], environment: environment(resource: .unavailable))
         XCTAssertEqual(noHistory.selectedID, "native")
         XCTAssertEqual(noHistory.rejections, [.unavailableResource("history-buffer", .unavailable)])
+    }
+
+    func testDependencyParametersMustSatisfyDeclaredRanges() throws {
+        let evidence = evidence()
+        let dependency = Catalog.Technique(
+            id: "dependency", qualification: .qualified,
+            parameterRanges: [.init(name: "scale", minimum: 0.25, maximum: 0.5)],
+            qualificationEvidence: evidence
+        )
+        let parent = Catalog.Technique(
+            id: "parent", qualification: .qualified, dependencies: ["dependency"],
+            parameterRanges: [.init(name: "scale", minimum: 0.5, maximum: 1)],
+            qualificationEvidence: evidence, fallbackID: "fallback"
+        )
+        let fallback = Catalog.Technique(id: "fallback", qualification: .qualified,
+                                         parameterRanges: [.init(name: "scale", minimum: 0, maximum: 1)],
+                                         qualificationEvidence: evidence)
+        let catalog = try Catalog([dependency, parent, fallback])
+        let result = catalog.select(preferences: ["parent"], parameters: ["scale": 0.8],
+                                    environment: environment())
+
+        XCTAssertEqual(result.selectedID, "fallback")
+        XCTAssertEqual(result.rejections, [.unmetDependency("dependency")])
+    }
+
+    func testDecisionReasonDistinguishesFallbacksFromAlternatePreferences() throws {
+        let fallback = Catalog.Technique(id: "fallback", qualification: .experimental)
+        let primary = Catalog.Technique(id: "primary", qualification: .qualified,
+                                        requiredAPIs: ["unavailable"], qualificationEvidence: evidence(),
+                                        fallbackID: "fallback")
+        let catalog = try Catalog([primary, fallback])
+        let fromFallback = catalog.select(preferences: ["primary"], explicitOptIn: ["fallback"],
+                                          environment: environment())
+        XCTAssertEqual(fromFallback.selectedID, "fallback")
+        XCTAssertEqual(fromFallback.reason, .declaredFallbackSelected)
+
+        let alternative = catalog.select(preferences: ["missing", "fallback"], explicitOptIn: ["fallback"],
+                                         environment: environment())
+        XCTAssertEqual(alternative.selectedID, "fallback")
+        XCTAssertEqual(alternative.reason, .preferredAlternativeSelected)
     }
 
     func testExperimentalRequiresExplicitOptInAndPlannedNeverSelects() throws {
