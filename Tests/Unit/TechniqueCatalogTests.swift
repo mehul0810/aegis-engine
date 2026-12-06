@@ -316,4 +316,48 @@ final class TechniqueCatalogTests: XCTestCase {
         XCTAssertNil(oversizedParameter.selectedID)
         XCTAssertEqual(oversizedParameter.rejections, [.requestExceedsBounds])
     }
+
+    func testRequestBoundsRejectionsBoundInvalidSerializedProvenance() throws {
+        let catalog = try Catalog(techniques())
+        let oversized = String(repeating: "x", count: Catalog.maximumIdentifierUTF8Bytes + 1)
+
+        let invalidRequiredProvenance = catalog.select(
+            preferences: ["temporal"],
+            environment: environment(revision: oversized, workload: oversized, hardwareScopeID: oversized)
+        )
+        XCTAssertNil(invalidRequiredProvenance.selectedID)
+        XCTAssertEqual(invalidRequiredProvenance.rejections, [.requestExceedsBounds])
+        XCTAssertEqual(invalidRequiredProvenance.engineRevision, "invalid")
+        XCTAssertEqual(invalidRequiredProvenance.workloadID, "invalid")
+        XCTAssertNil(invalidRequiredProvenance.hardwareScopeID)
+        let invalidRequiredJSON = try JSONEncoder().encode(invalidRequiredProvenance)
+        XCTAssertLessThan(invalidRequiredJSON.count, 512)
+        XCTAssertFalse(String(decoding: invalidRequiredJSON, as: UTF8.self).contains(oversized))
+
+        let invalidOptionalProvenance = catalog.select(
+            preferences: ["temporal"],
+            environment: environment(hardwareScopeID: oversized)
+        )
+        XCTAssertNil(invalidOptionalProvenance.selectedID)
+        XCTAssertEqual(invalidOptionalProvenance.rejections, [.requestExceedsBounds])
+        XCTAssertEqual(invalidOptionalProvenance.engineRevision, "engine-123")
+        XCTAssertEqual(invalidOptionalProvenance.workloadID, "route-a")
+        XCTAssertNil(invalidOptionalProvenance.hardwareScopeID)
+        let invalidOptionalJSON = try JSONEncoder().encode(invalidOptionalProvenance)
+        XCTAssertLessThan(invalidOptionalJSON.count, 512)
+        XCTAssertFalse(String(decoding: invalidOptionalJSON, as: UTF8.self).contains(oversized))
+    }
+
+    func testRequestBoundsRejectionRetainsValidProvenance() throws {
+        let catalog = try Catalog(techniques())
+        let preferences = Array(repeating: "temporal", count: Catalog.maximumPreferenceCount + 1)
+
+        let result = catalog.select(preferences: preferences, environment: environment())
+
+        XCTAssertNil(result.selectedID)
+        XCTAssertEqual(result.rejections, [.requestExceedsBounds])
+        XCTAssertEqual(result.engineRevision, "engine-123")
+        XCTAssertEqual(result.workloadID, "route-a")
+        XCTAssertEqual(result.hardwareScopeID, "test-gpu")
+    }
 }
