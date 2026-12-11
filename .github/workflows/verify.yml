@@ -55,9 +55,11 @@ jobs:
         run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Check held-out HDR specular cases and candidate errors
         run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
-      - name: Compare generic scene LOD submission on Metal
+      - name: Qualify selected generic scene LOD technique on Metal
         run: >-
-          "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-lod-report
+          python3 Scripts/test-scene-snapshot-lod-technique-evidence.py
+          "$(swift build -c release --show-bin-path)/aegis-benchmark"
+          "$(git rev-parse HEAD)"
       - name: Compare generic scene frustum culling on Metal
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-culling-report

@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Run the synthetic LOD technique-selection benchmark and validate its evidence packet."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+PREFIX = "Technique evidence: "
+FIXTURE_ID = "scene-snapshot-lod-synthetic-v1"
+WORKLOAD_ID = "scene.snapshot.lod.synthetic.v1"
+LOD_ID = "scene.snapshot.lod.screen-space"
+FULL_ID = "scene.snapshot.full-detail"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+REVISION = re.compile(r"[0-9a-f]{40}")
+
+
+class EvidenceError(ValueError):
+    pass
+
+
+def validate_packet(packet: dict, expected_revision: str) -> None:
+    if packet.get("schemaVersion") != 1:
+        raise EvidenceError("unsupported evidence schema")
+    if packet.get("engineRevision") != expected_revision or not REVISION.fullmatch(expected_revision):
+        raise EvidenceError("evidence revision does not match the tested checkout")
+    if packet.get("workloadID") != WORKLOAD_ID or packet.get("fixtureID") != FIXTURE_ID:
+        raise EvidenceError("unexpected workload or fixture identity")
+    if not isinstance(packet.get("fixtureSHA256"), str) or not SHA256.fullmatch(packet["fixtureSHA256"]):
+        raise EvidenceError("fixture digest is missing or malformed")
+    if packet.get("qualification") != "qualified" or packet.get("result") != "passed":
+        raise EvidenceError("selected technique is not qualified or the workload failed")
+    if packet.get("qualificationScope") != "synthetic_workload_only":
+        raise EvidenceError("qualification scope is missing or too broad")
+    if packet.get("selectedTechniqueID") != LOD_ID:
+        raise EvidenceError("qualified LOD technique was not selected")
+    if packet.get("appliedTechniqueID") != packet.get("selectedTechniqueID"):
+        raise EvidenceError("selected technique does not match the path applied to the renderer")
+    if packet.get("rendererObservedTechniqueID") != packet.get("selectedTechniqueID"):
+        raise EvidenceError("renderer submissions do not match the selected technique")
+    if not isinstance(packet.get("hardwareScopeID"), str) or not packet["hardwareScopeID"].strip():
+        raise EvidenceError("renderer device identity is missing")
+    resolution = packet.get("resolution")
+    if not isinstance(resolution, dict) or (resolution.get("width"), resolution.get("height")) != (1280, 720):
+        raise EvidenceError("unexpected offscreen resolution")
+    evidence = packet.get("rendererEvidence")
+    if not isinstance(evidence, dict):
+        raise EvidenceError("renderer evidence is missing")
+    if not isinstance(evidence.get("readbackSHA256"), str) or not SHA256.fullmatch(evidence["readbackSHA256"]):
+        raise EvidenceError("readback digest is missing or malformed")
+    if evidence.get("matchesFullDetailReadback") is not True:
+        raise EvidenceError("selected output did not match the full-detail reference")
+    if evidence.get("redVisiblePixels", 0) <= 100 or evidence.get("greenVisiblePixels", 0) <= 100:
+        raise EvidenceError("readback did not contain both expected visible layers")
+    full = evidence.get("fullDetailSubmittedTrianglesPerView")
+    selected = evidence.get("selectedSubmittedTrianglesPerView")
+    if not isinstance(full, int) or not isinstance(selected, int) or not 0 < selected < full:
+        raise EvidenceError("renderer submissions did not demonstrate LOD reduction")
+    if evidence.get("drawCallsPerView") != 1:
+        raise EvidenceError("unexpected draw count")
+    measurement = packet.get("qualificationEvidence")
+    if not isinstance(measurement, dict) or measurement.get("unit") != "submitted_triangles_per_view":
+        raise EvidenceError("selector evidence does not name the renderer measurement")
+    if measurement.get("cost") != selected or measurement.get("benefit") != full - selected:
+        raise EvidenceError("selector evidence does not match observed renderer submissions")
+    controls = packet.get("negativeControls")
+    if not isinstance(controls, dict) or controls.get("unqualifiedTechniqueFellBack") is not True:
+        raise EvidenceError("unqualified selection did not fail safe")
+    if controls.get("selectedRendererMismatchRejected") is not True:
+        raise EvidenceError("selected/observed mismatch control did not reject")
+
+
+def canonical_sha256(packet: dict) -> str:
+    encoded = json.dumps(packet, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class EvidenceValidationTests(unittest.TestCase):
+    def packet(self) -> dict:
+        return {
+            "schemaVersion": 1,
+            "engineRevision": "a" * 40,
+            "workloadID": WORKLOAD_ID,
+            "fixtureID": FIXTURE_ID,
+            "fixtureSHA256": "b" * 64,
+            "hardwareScopeID": "Synthetic Metal test device",
+            "resolution": {"width": 1280, "height": 720},
+            "selectedTechniqueID": LOD_ID,
+            "appliedTechniqueID": LOD_ID,
+            "rendererObservedTechniqueID": LOD_ID,
+            "qualification": "qualified",
+            "qualificationScope": "synthetic_workload_only",
+            "qualificationEvidence": {
+                "cost": 2,
+                "benefit": 298,
+                "unit": "submitted_triangles_per_view",
+            },
+            "rendererEvidence": {
+                "readbackSHA256": "c" * 64,
+                "matchesFullDetailReadback": True,
+                "redVisiblePixels": 150,
+                "greenVisiblePixels": 160,
+                "fullDetailSubmittedTrianglesPerView": 300,
+                "selectedSubmittedTrianglesPerView": 2,
+                "drawCallsPerView": 1,
+            },
+            "negativeControls": {
+                "unqualifiedTechniqueFellBack": True,
+                "selectedRendererMismatchRejected": True,
+            },
+            "result": "passed",
+        }
+
+    def test_accepts_revision_bound_positive_packet(self):
+        packet = self.packet()
+        validate_packet(packet, "a" * 40)
+        self.assertEqual(len(canonical_sha256(packet)), 64)
+
+    def test_rejects_renderer_mismatch_negative_control(self):
+        packet = self.packet()
+        packet["rendererObservedTechniqueID"] = FULL_ID
+        with self.assertRaisesRegex(EvidenceError, "renderer submissions"):
+            validate_packet(packet, "a" * 40)
+
+    def test_rejects_unqualified_or_wrong_revision_packet(self):
+        packet = self.packet()
+        packet["qualification"] = "experimental"
+        with self.assertRaisesRegex(EvidenceError, "not qualified"):
+            validate_packet(packet, "a" * 40)
+        packet = self.packet()
+        with self.assertRaisesRegex(EvidenceError, "revision"):
+            validate_packet(packet, "d" * 40)
+
+
+def run_benchmark(executable: Path, revision: str) -> int:
+    if not REVISION.fullmatch(revision):
+        raise SystemExit("engine revision must be a 40-character lowercase SHA")
+    completed = subprocess.run(
+        [str(executable), "--scene-snapshot-lod-report", "--engine-revision", revision],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.stdout:
+        print(completed.stdout, end="")
+    if completed.stderr:
+        print(completed.stderr, end="", file=sys.stderr)
+    if completed.returncode != 0:
+        raise SystemExit(completed.returncode)
+    packets = []
+    for line in completed.stdout.splitlines():
+        if line.startswith(PREFIX):
+            packets.append(json.loads(line[len(PREFIX):]))
+    if len(packets) != 3:
+        raise SystemExit(f"expected 3 tier evidence packets, got {len(packets)}")
+    for packet in packets:
+        validate_packet(packet, revision)
+        negative = copy.deepcopy(packet)
+        negative["rendererObservedTechniqueID"] = FULL_ID
+        try:
+            validate_packet(negative, revision)
+        except EvidenceError:
+            pass
+        else:
+            raise SystemExit("mismatched renderer fixture unexpectedly passed evidence validation")
+        print(f"Validated technique evidence SHA-256: {canonical_sha256(packet)}")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceValidationTests)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
+    if len(sys.argv) != 3:
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION | --self-test")
+    raise SystemExit(run_benchmark(Path(sys.argv[1]), sys.argv[2]))

@@ -1,5 +1,6 @@
 import AegisCore
 import AegisMetal
+import CryptoKit
 import Foundation
 import Metal
 import simd
@@ -222,7 +223,7 @@ func runSceneSnapshotScaleReport() throws {
 
 /// Compares full-detail and opt-in LOD submission for the same bounded synthetic scene.
 /// The planar meshes differ in tessellation only, so their offscreen images must match exactly.
-func runSceneSnapshotLODReport() throws {
+func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
     let width = 1280
     let height = 720
     let warmupCount = 5
@@ -298,6 +299,13 @@ func runSceneSnapshotLODReport() throws {
 
     print("Generic scene snapshot LOD comparison (offscreen, synthetic)")
     print("Device: \(device.name); OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    if let engineRevision {
+        guard engineRevision.count == 40,
+              engineRevision.allSatisfy({ $0.isHexDigit }) else {
+            throw SceneSnapshotReferenceError.invalidFixture
+        }
+        print("Engine revision: \(engineRevision)")
+    }
     print("Resolution: \(width)x\(height); views: 2; warmup pairs: \(warmupCount); measured pairs/tier: \(sampleCount)")
     print("Instance tiers: \(instanceTiers.map { $0.formatted() }.joined(separator: ", ")); full/coarse triangles per mesh: \(fullTriangleCount)/\(coarseTriangleCount)")
     print("Projected error budget: \(projectedErrorBudget) pixels; LOD geometric-error bound: \(geometricErrorMeters) meters")
@@ -326,6 +334,98 @@ func runSceneSnapshotLODReport() throws {
                             expectedTriangles: expectedCoarseTriangles,
                             pixelBytesPerView: pixelBytesPerView) else {
             throw SceneSnapshotReferenceError.image("LOD tier \(instanceCount) changed pixels, layers, or submission counts")
+        }
+
+        if let engineRevision {
+            let expectedFullTriangles = fullTriangleCount * visiblePerView
+            let expectedCoarseTriangles = coarseTriangleCount * visiblePerView
+            let selection = try selectSyntheticLODTechnique(
+                engineRevision: engineRevision, deviceName: device.name,
+                fullTriangles: fullImage.redStatistics.submittedTriangles,
+                coarseTriangles: lodImage.redStatistics.submittedTriangles
+            )
+            guard let selectedID = selection.selectedID else {
+                throw SceneSnapshotReferenceError.image("TechniqueCatalog did not select a qualified LOD path")
+            }
+            let appliedID = selectedID
+            let selectedErrorBudget = appliedID == "scene.snapshot.lod.screen-space"
+                ? projectedErrorBudget : nil
+            let selectedImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                           passes: passes, readback: readback, capturePixels: true,
+                                           width: width, height: height,
+                                           maximumProjectedErrorPixels: selectedErrorBudget)
+            let rendererObservedID = observedLODTechnique(
+                selectedImage, fullTriangles: expectedFullTriangles,
+                coarseTriangles: expectedCoarseTriangles
+            )
+            guard let rendererObservedID,
+                  selectedImage.pixels == lodPixels,
+                  validLODImage(selectedImage, instanceCount: instanceCount,
+                                expectedTriangles: expectedCoarseTriangles,
+                                pixelBytesPerView: pixelBytesPerView) else {
+                throw SceneSnapshotReferenceError.image("selected LOD technique did not drive the expected renderer submissions and readback")
+            }
+            try validateTechniqueExecution(selectedID: selectedID, rendererObservedID: rendererObservedID)
+
+            let unqualifiedRejected = try verifyUnqualifiedLODRejection(
+                engineRevision: engineRevision, deviceName: device.name,
+                fullTriangles: fullImage.redStatistics.submittedTriangles,
+                coarseTriangles: lodImage.redStatistics.submittedTriangles
+            )
+            let mismatchedExecutionRejected = verifyMismatchedLODExecutionRejection(
+                selectedID: selectedID, fallbackID: "scene.snapshot.full-detail"
+            )
+            guard unqualifiedRejected, mismatchedExecutionRejected,
+                  let selectedPixels = selectedImage.pixels else {
+                throw SceneSnapshotReferenceError.image("LOD positive or negative technique control failed")
+            }
+
+            let fixture = try sceneSnapshotLODFixtureDigest(
+                width: width, height: height, instanceCount: instanceCount,
+                subdivisions: subdivisions, fullTriangles: fullTriangleCount,
+                coarseTriangles: coarseTriangleCount,
+                projectedErrorBudget: projectedErrorBudget,
+                geometricErrorMeters: geometricErrorMeters
+            )
+            let packet: [String: Any] = [
+                "schemaVersion": 1,
+                "engineRevision": engineRevision,
+                "workloadID": "scene.snapshot.lod.synthetic.v1",
+                "fixtureID": "scene-snapshot-lod-synthetic-v1",
+                "fixtureSHA256": fixture,
+                "hardwareScopeID": device.name,
+                "resolution": ["width": width, "height": height],
+                "instanceCount": instanceCount,
+                "selectedTechniqueID": selectedID,
+                "appliedTechniqueID": appliedID,
+                "rendererObservedTechniqueID": rendererObservedID,
+                "selectionReason": selection.reason.rawValue,
+                "qualification": "qualified",
+                "qualificationScope": "synthetic_workload_only",
+                "qualificationEvidence": [
+                    "cost": expectedCoarseTriangles,
+                    "benefit": expectedFullTriangles - expectedCoarseTriangles,
+                    "unit": "submitted_triangles_per_view"
+                ],
+                "rendererEvidence": [
+                    "readbackSHA256": sceneSnapshotSHA256(Data(selectedPixels)),
+                    "matchesFullDetailReadback": selectedPixels == fullPixels,
+                    "redVisiblePixels": countDominantPixels(selectedPixels, offset: 0,
+                                                               count: pixelBytesPerView, channel: 2),
+                    "greenVisiblePixels": countDominantPixels(selectedPixels, offset: pixelBytesPerView,
+                                                                 count: pixelBytesPerView, channel: 1),
+                    "fullDetailSubmittedTrianglesPerView": fullImage.redStatistics.submittedTriangles,
+                    "selectedSubmittedTrianglesPerView": selectedImage.redStatistics.submittedTriangles,
+                    "drawCallsPerView": selectedImage.redStatistics.drawCalls
+                ],
+                "negativeControls": [
+                    "unqualifiedTechniqueFellBack": unqualifiedRejected,
+                    "selectedRendererMismatchRejected": mismatchedExecutionRejected
+                ],
+                "result": "passed"
+            ]
+            let packetData = try JSONSerialization.data(withJSONObject: packet, options: [.sortedKeys])
+            print("Technique evidence: \(String(decoding: packetData, as: UTF8.self))")
         }
 
         var fullSamples: [SceneSnapshotSample] = []
@@ -370,6 +470,120 @@ func runSceneSnapshotLODReport() throws {
         try printLODComparisonSamples("lod", instanceCount: instanceCount, samples: lodSamples)
     }
     print("Matched synthetic geometry and serial timing only; this does not establish authored-scene image quality, target-device speedup, display cadence, sustained thermals, or production performance.")
+}
+
+private func selectSyntheticLODTechnique(engineRevision: String, deviceName: String,
+                                         fullTriangles: Int, coarseTriangles: Int) throws
+    -> TechniqueCatalog.Decision {
+    guard fullTriangles > coarseTriangles, coarseTriangles >= 0,
+          let fullEvidence = TechniqueCatalog.Measurement(
+            engineRevision: engineRevision, workloadID: "scene.snapshot.lod.synthetic.v1",
+            hardwareScopeID: deviceName, cost: Double(fullTriangles), benefit: 0
+          ),
+          let lodEvidence = TechniqueCatalog.Measurement(
+            engineRevision: engineRevision, workloadID: "scene.snapshot.lod.synthetic.v1",
+            hardwareScopeID: deviceName, cost: Double(coarseTriangles),
+            benefit: Double(fullTriangles - coarseTriangles)
+          ) else {
+        throw SceneSnapshotReferenceError.invalidFixture
+    }
+    let fullID = "scene.snapshot.full-detail"
+    let lodID = "scene.snapshot.lod.screen-space"
+    let catalog = try TechniqueCatalog([
+        .init(id: fullID, qualification: .qualified, qualificationEvidence: fullEvidence),
+        .init(id: lodID, qualification: .qualified,
+              requiredDeviceFeatures: ["metal.offscreen-rendering"],
+              requiredResources: ["offscreen-targets", "shared-readback"],
+              qualificationEvidence: lodEvidence, fallbackID: fullID)
+    ])
+    let environment = TechniqueCatalog.Environment(
+        engineRevision: engineRevision, workloadID: "scene.snapshot.lod.synthetic.v1",
+        hardwareScopeID: deviceName, apiAvailability: [:], deviceAvailability: .available,
+        deviceSupport: ["metal.offscreen-rendering": .supported],
+        commandQueueAvailability: .available,
+        resourceAvailability: ["offscreen-targets": .available, "shared-readback": .available]
+    )
+    return catalog.select(preferences: [lodID, fullID], environment: environment)
+}
+
+private func observedLODTechnique(_ sample: SceneSnapshotSample, fullTriangles: Int,
+                                 coarseTriangles: Int) -> String? {
+    let triangles = sample.redStatistics.submittedTriangles
+    guard sample.greenStatistics.submittedTriangles == triangles else { return nil }
+    if triangles == coarseTriangles { return "scene.snapshot.lod.screen-space" }
+    if triangles == fullTriangles { return "scene.snapshot.full-detail" }
+    return nil
+}
+
+private func validateTechniqueExecution(selectedID: String, rendererObservedID: String) throws {
+    guard selectedID == rendererObservedID else {
+        throw SceneSnapshotReferenceError.image(
+            "selected technique \(selectedID) differs from renderer-observed technique \(rendererObservedID)"
+        )
+    }
+}
+
+private func verifyUnqualifiedLODRejection(engineRevision: String, deviceName: String,
+                                           fullTriangles: Int, coarseTriangles: Int) throws -> Bool {
+    guard fullTriangles > coarseTriangles, coarseTriangles >= 0,
+          let fullEvidence = TechniqueCatalog.Measurement(
+        engineRevision: engineRevision, workloadID: "scene.snapshot.lod.synthetic.v1",
+        hardwareScopeID: deviceName, cost: Double(fullTriangles), benefit: 0
+    ) else { throw SceneSnapshotReferenceError.invalidFixture }
+    let fullID = "scene.snapshot.full-detail"
+    let lodID = "scene.snapshot.lod.screen-space"
+    let catalog = try TechniqueCatalog([
+        .init(id: fullID, qualification: .qualified, qualificationEvidence: fullEvidence),
+        .init(id: lodID, qualification: .experimental, fallbackID: fullID)
+    ])
+    let environment = TechniqueCatalog.Environment(
+        engineRevision: engineRevision, workloadID: "scene.snapshot.lod.synthetic.v1",
+        hardwareScopeID: deviceName, apiAvailability: [:], deviceAvailability: .available,
+        deviceSupport: ["metal.offscreen-rendering": .supported],
+        commandQueueAvailability: .available,
+        resourceAvailability: ["offscreen-targets": .available, "shared-readback": .available]
+    )
+    let decision = catalog.select(preferences: [lodID], environment: environment)
+    guard let selectedID = decision.selectedID, selectedID == fullID,
+          decision.rejections.contains(.experimentalOptInRequired(lodID)) else { return false }
+    try validateTechniqueExecution(selectedID: selectedID, rendererObservedID: fullID)
+    return true
+}
+
+private func verifyMismatchedLODExecutionRejection(selectedID: String, fallbackID: String) -> Bool {
+    do {
+        try validateTechniqueExecution(selectedID: selectedID, rendererObservedID: fallbackID)
+        return false
+    } catch {
+        return true
+    }
+}
+
+private func sceneSnapshotLODFixtureDigest(width: Int, height: Int, instanceCount: Int,
+                                           subdivisions: Int, fullTriangles: Int,
+                                           coarseTriangles: Int, projectedErrorBudget: Float,
+                                           geometricErrorMeters: Float) throws -> String {
+    let fixture: [String: Any] = [
+        "fixtureID": "scene-snapshot-lod-synthetic-v1",
+        "width": width,
+        "height": height,
+        "instanceCount": instanceCount,
+        "subdivisions": subdivisions,
+        "fullTrianglesPerMesh": fullTriangles,
+        "coarseTrianglesPerMesh": coarseTriangles,
+        "projectedErrorBudgetPixels": projectedErrorBudget,
+        "geometricErrorMeters": geometricErrorMeters,
+        "surfaceColors": [[0.95, 0.04, 0.03], [0.03, 0.9, 0.06]],
+        "projection": ["verticalFieldOfViewRadians": Double(Float.pi / 3),
+                       "nearPlaneMeters": 0.1, "farPlaneMeters": 100.0],
+        "views": [["id": 1, "cameraX": -0.05, "layerMask": 1],
+                  ["id": 2, "cameraX": 0.05, "layerMask": 2]]
+    ]
+    return sceneSnapshotSHA256(try JSONSerialization.data(withJSONObject: fixture, options: [.sortedKeys]))
+}
+
+private func sceneSnapshotSHA256(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
 /// Compares full submission with opt-in conservative per-view camera-frustum culling.
