@@ -56,8 +56,17 @@ jobs:
       - name: Check held-out HDR specular cases and candidate errors
         run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Validate synthetic MetalFX motion history and reset controls
-        run: >-
-          "$(swift build -c release --show-bin-path)/aegis-benchmark" --metalfx-pilot
+        run: |
+          benchmark="$(swift build -c release --show-bin-path)/aegis-benchmark"
+          capability="$("$benchmark" --metalfx-capability-check)"
+          printf '%s\n' "$capability"
+          if python3 -c 'import json, sys; report = json.load(sys.stdin); expected = {"640x360": "accepted", "384x216": "accepted", "400x200": "rejected"}; status = report.get("status"); reason = report.get("reason"); valid = report.get("schemaVersion") == 1 and report.get("dimensionControls") == expected and ((status == "supported" and isinstance(report.get("deviceName"), str) and bool(report["deviceName"]) and reason is None) or (status == "unsupported" and reason in {"metalfx_temporal_scaler_not_supported", "metal_device_unavailable", "reactive_mask_api_requires_macos_14_4"})); sys.exit(0 if valid and status == "supported" else 42 if valid else 1)' <<<"$capability"; then
+            "$benchmark" --metalfx-pilot
+          else
+            capability_status=$?
+            if [ "$capability_status" -ne 42 ]; then exit "$capability_status"; fi
+            echo '::notice::MetalFX temporal scaler is explicitly unsupported on this hosted device; the renderer pilot did not run.'
+          fi
       - name: Qualify selected generic scene LOD technique on Metal
         run: >-
           python3 Scripts/test-scene-snapshot-lod-technique-evidence.py

@@ -10,6 +10,18 @@ private enum FXError: Error, CustomStringConvertible {
     var description: String { switch self { case .failed(let message): "MetalFX pilot: \(message)" } }
 }
 
+private func fxSupportsExtent(width: Int, height: Int) -> Bool {
+    (width == 640 && height == 360) || (width == 384 && height == 216)
+}
+
+private func fxValidateDimensionControls() throws {
+    guard fxSupportsExtent(width: 640, height: 360),
+          fxSupportsExtent(width: 384, height: 216),
+          !fxSupportsExtent(width: 400, height: 200) else {
+        throw FXError.failed("extent acceptance/rejection control")
+    }
+}
+
 private struct FXFrame {
     let source: RigidFrame
     let staticMotion: Data, motion: Data, reactive: Data, category: Data
@@ -52,9 +64,12 @@ private final class FXHarness {
     private var previousJitter: SIMD2<Float>?
 
     init(layout: StreetLayout, material: StreetFrontageMaterial, width: Int, height: Int, jitterSign: Float = 1) throws {
-        guard ((width==640 && height==360) || (width==384 && height==216)), (jitterSign==1 || jitterSign == -1),
-              let device=MTLCreateSystemDefaultDevice(),MTLFXTemporalScalerDescriptor.supportsDevice(device) else {
-            throw FXError.failed("unsupported dimensions or temporal-scaler device")
+        guard fxSupportsExtent(width: width, height: height), jitterSign == 1 || jitterSign == -1 else {
+            throw FXError.failed("invalid pilot dimensions or jitter sign")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else { throw FXError.failed("Metal device unavailable") }
+        guard MTLFXTemporalScalerDescriptor.supportsDevice(device) else {
+            throw FXError.failed("MetalFX temporal scaler unsupported on device \(device.name)")
         }
         self.width=width; self.height=height; outWidth=width*2; outHeight=height*2; self.jitterSign=jitterSign
         // Fixed-size application-owned resources, excluding opaque MetalFX internals and scene resources.
@@ -250,6 +265,42 @@ private final class FXHarness {
                        scalerGPUms:(fx.gpuEndTime-fx.gpuStartTime)*1000,fallbackGPUms:(safe.gpuEndTime-safe.gpuStartTime)*1000,
                        scalerCPUms:(encoded-start)*1000)
     }
+}
+
+/// Reports API/device capability independently of the pilot renderer construction.
+/// The extent controls always run first so invalid inputs cannot be mistaken for
+/// a hardware limitation by the hosted workflow.
+func runFXCapabilityCheck() throws {
+    try fxValidateDimensionControls()
+    let device = MTLCreateSystemDefaultDevice()
+    let status: String
+    let reason: String?
+    if #available(macOS 14.4, *) {
+        if let device {
+            if MTLFXTemporalScalerDescriptor.supportsDevice(device) {
+                status = "supported"
+                reason = nil
+            } else {
+                status = "unsupported"
+                reason = "metalfx_temporal_scaler_not_supported"
+            }
+        } else {
+            status = "unsupported"
+            reason = "metal_device_unavailable"
+        }
+    } else {
+        status = "unsupported"
+        reason = "reactive_mask_api_requires_macos_14_4"
+    }
+    var report: [String: Any] = [
+        "schemaVersion": 1,
+        "status": status,
+        "dimensionControls": ["640x360": "accepted", "384x216": "accepted", "400x200": "rejected"]
+    ]
+    if let device { report["deviceName"] = device.name }
+    if let reason { report["reason"] = reason }
+    let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+    print(String(decoding: data, as: UTF8.self))
 }
 
 private func fxUInt16(_ data: Data, _ pixel: Int) -> UInt16 {
@@ -688,6 +739,7 @@ private func runFXPilotImpl(evidence: FXEvidence?) throws {
 }
 
 func runFXPilot(evidenceDirectory: URL? = nil) throws {
+    try fxValidateDimensionControls()
     guard #available(macOS 14.4, *) else { throw FXError.failed("reactive-mask API requires macOS 14.4") }
     let evidence=try evidenceDirectory.map(FXEvidence.init)
     do { try runFXPilotImpl(evidence:evidence) }
