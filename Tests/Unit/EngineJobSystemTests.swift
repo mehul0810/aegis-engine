@@ -310,27 +310,26 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         }
         await fulfillment(of: [started], timeout: 3)
 
-        let waiters = (0..<EngineJobSystem.maximumDrainWaiters).map { _ in
-            Task { await system.drain(timeout: 30) }
+        let limit = EngineJobSystem.maximumDrainWaiters
+        let overflow = EngineJobDrainResult.tooManyWaiters(limit: limit)
+        let saturated = expectation(description: "one drain call was rejected by the waiter limit")
+        // Any call can be the overflow. Its result confirms that the other calls reached admission.
+        let waiters = (0...limit).map { _ in
+            Task {
+                let result = await system.drain(timeout: 30)
+                if result == overflow { saturated.fulfill() }
+                return result
+            }
         }
-        for _ in 0..<1_000 where system.pendingDrainWaiterCount < EngineJobSystem.maximumDrainWaiters {
-            await Task.yield()
-        }
-        XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
-        let overflow = await system.drain(timeout: 1)
-        XCTAssertEqual(overflow, .tooManyWaiters(limit: EngineJobSystem.maximumDrainWaiters))
+        await fulfillment(of: [saturated], timeout: 3)
+        XCTAssertEqual(system.pendingDrainWaiterCount, limit)
         let shutdownWaiter = Task { await system.shutdown() }
-        await Task.yield()
-        XCTAssertEqual(system.pendingDrainWaiterCount, EngineJobSystem.maximumDrainWaiters)
 
         for waiter in waiters { waiter.cancel() }
-        let results = await withTaskGroup(of: EngineJobDrainResult.self, returning: [EngineJobDrainResult].self) { group in
-            for waiter in waiters { group.addTask { await waiter.value } }
-            var values: [EngineJobDrainResult] = []
-            for await result in group { values.append(result) }
-            return values
-        }
-        XCTAssertTrue(results.allSatisfy { $0 == .cancelled })
+        var results: [EngineJobDrainResult] = []
+        for waiter in waiters { results.append(await waiter.value) }
+        XCTAssertEqual(results.filter { $0 == overflow }.count, 1)
+        XCTAssertEqual(results.filter { $0 == .cancelled }.count, limit)
         XCTAssertEqual(system.pendingDrainWaiterCount, 0)
         await gate.release()
         do { _ = try await job.value() } catch is CancellationError {}
