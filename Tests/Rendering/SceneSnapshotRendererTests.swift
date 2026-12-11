@@ -1238,6 +1238,158 @@ final class SceneSnapshotRendererTests: XCTestCase {
         print("Synthetic frame lifecycle: fixture=scene-snapshot-repeated-frames-v1 revision=\(revision) device=\(device.name) resolution=64x64 frames=\(completedFrameCount) targetHeapBytes=\(targetBytes) peakReservedTargetBytes=\(residencyBudget.peakReservedByteCount) finalReservedTargetBytes=\(residencyBudget.reservedByteCount)")
     }
 
+    func testSnapshotRendererOverlappingFramesRetainAndRetireDistinctTargets() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for overlapping headless frame validation.")
+        }
+        guard let event = device.makeSharedEvent() else {
+            throw XCTSkip("Metal shared events are unavailable for deterministic overlapping-frame validation.")
+        }
+        event.signaledValue = 0
+        defer { event.signaledValue = 1 }
+
+        let redMeshID = identifier(211)
+        let greenMeshID = identifier(212)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: redMeshID, mesh: makeQuad(color: [0.95, 0.04, 0.03])),
+                     SceneRenderMesh(identifier: greenMeshID, mesh: makeQuad(color: [0.03, 0.95, 0.04]))]
+        )
+        let view = makeView(1, mask: 1)
+        let redSnapshot = makeSnapshot(frameIdentifier: 20_001, views: [view],
+                                       instances: [makeInstance(221, mesh: redMeshID.rawValue, x: 0, mask: 1)])
+        let greenSnapshot = makeSnapshot(frameIdentifier: 20_002, views: [view],
+                                         instances: [makeInstance(222, mesh: greenMeshID.rawValue, x: 0, mask: 1)])
+        let probeBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        var probe: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: probeBudget
+        )
+        let targetBytes = try XCTUnwrap(probe).allocatedByteCount
+        XCTAssertGreaterThan(targetBytes, 0)
+        probe = nil
+        XCTAssertEqual(probeBudget.reservedByteCount, 0)
+        let (aggregateLimit, overflow) = targetBytes.multipliedReportingOverflow(by: 2)
+        XCTAssertFalse(overflow)
+
+        let residencyBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: aggregateLimit)
+        var redTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        var greenTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        let redBytes = try XCTUnwrap(redTargets).allocatedByteCount
+        let greenBytes = try XCTUnwrap(greenTargets).allocatedByteCount
+        XCTAssertEqual(redBytes, targetBytes)
+        XCTAssertEqual(greenBytes, targetBytes)
+        XCTAssertEqual(residencyBudget.reservedByteCount, aggregateLimit)
+        XCTAssertEqual(residencyBudget.peakReservedByteCount, aggregateLimit)
+
+        let rowBytes = 64 * 4
+        let redReadback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 64, options: .storageModeShared))
+        let greenReadback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 64, options: .storageModeShared))
+        let redFrame = try renderer.beginFrame()
+        try redFrame.wait(for: event, value: 1)
+        _ = try renderer.encode(snapshot: redSnapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                renderTargets: try XCTUnwrap(redTargets),
+                                pass: try XCTUnwrap(redTargets).makeRenderPassDescriptor(), frame: redFrame)
+        try redFrame.withBlitCommandEncoder { blit in
+            blit.copy(from: try XCTUnwrap(redTargets).colorTexture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: 64, height: 64, depth: 1),
+                      to: redReadback, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 64)
+        }
+        try redFrame.submit()
+
+        let greenFrame = try renderer.beginFrame()
+        try greenFrame.wait(for: event, value: 1)
+        _ = try renderer.encode(snapshot: greenSnapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                renderTargets: try XCTUnwrap(greenTargets),
+                                pass: try XCTUnwrap(greenTargets).makeRenderPassDescriptor(), frame: greenFrame)
+        try greenFrame.withBlitCommandEncoder { blit in
+            blit.copy(from: try XCTUnwrap(greenTargets).colorTexture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: 64, height: 64, depth: 1),
+                      to: greenReadback, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 64)
+        }
+        try greenFrame.submit()
+
+        XCTAssertNotEqual(redFrame.status, .completed, "The unsignaled GPU gate must keep the red frame in flight.")
+        XCTAssertNotEqual(greenFrame.status, .completed, "The unsignaled GPU gate must keep the green frame in flight.")
+        let weakRedTargets = WeakTargetSetReference(redTargets)
+        let weakGreenTargets = WeakTargetSetReference(greenTargets)
+        redTargets = nil
+        greenTargets = nil
+        XCTAssertNotNil(weakRedTargets.value, "The pending red frame must retain its render targets.")
+        XCTAssertNotNil(weakGreenTargets.value, "The pending green frame must retain its render targets.")
+        XCTAssertEqual(residencyBudget.reservedByteCount, aggregateLimit)
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRenderTargetError,
+                           .residencyBudgetExceeded(limit: aggregateLimit))
+        }
+        XCTAssertEqual(residencyBudget.reservedByteCount, aggregateLimit,
+                       "Budget pressure while both frames are pending must not disturb either target.")
+
+        event.signaledValue = 1
+        try redFrame.waitUntilCompleted()
+        try greenFrame.waitUntilCompleted()
+        XCTAssertEqual(redFrame.status, .completed, redFrame.error?.localizedDescription ?? "")
+        XCTAssertEqual(greenFrame.status, .completed, greenFrame.error?.localizedDescription ?? "")
+
+        let redBytesOut = redReadback.contents().assumingMemoryBound(to: UInt8.self)
+        let greenBytesOut = greenReadback.contents().assumingMemoryBound(to: UInt8.self)
+        let redPixels = Array(UnsafeBufferPointer(start: redBytesOut, count: rowBytes * 64))
+        let greenPixels = Array(UnsafeBufferPointer(start: greenBytesOut, count: rowBytes * 64))
+        XCTAssertGreaterThan(countDominant(redPixels, size: 64, channel: 2, leftHalf: false), 20)
+        XCTAssertEqual(countDominant(redPixels, size: 64, channel: 1, leftHalf: false), 0,
+                       "The red submission must read back from its own target and buffer.")
+        XCTAssertGreaterThan(countDominant(greenPixels, size: 64, channel: 1, leftHalf: false), 20)
+        XCTAssertEqual(countDominant(greenPixels, size: 64, channel: 2, leftHalf: false), 0,
+                       "The green submission must read back from its own target and buffer.")
+        XCTAssertNil(weakRedTargets.value, "Completed red work must retire its graph target.")
+        XCTAssertNil(weakGreenTargets.value, "Completed green work must retire its graph target.")
+        XCTAssertEqual(residencyBudget.reservedByteCount, 0)
+
+        var reusedTargets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        XCTAssertEqual(try XCTUnwrap(reusedTargets).allocatedByteCount, targetBytes)
+        let reuseFrame = try renderer.beginFrame()
+        _ = try renderer.encode(snapshot: redSnapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                renderTargets: try XCTUnwrap(reusedTargets),
+                                pass: try XCTUnwrap(reusedTargets).makeRenderPassDescriptor(), frame: reuseFrame)
+        try reuseFrame.withBlitCommandEncoder { blit in
+            blit.copy(from: try XCTUnwrap(reusedTargets).colorTexture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: 64, height: 64, depth: 1),
+                      to: redReadback, destinationOffset: 0,
+                      destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 64)
+        }
+        try reuseFrame.submit()
+        try reuseFrame.waitUntilCompleted()
+        XCTAssertEqual(reuseFrame.status, .completed, reuseFrame.error?.localizedDescription ?? "")
+        reusedTargets = nil
+        XCTAssertEqual(residencyBudget.reservedByteCount, 0,
+                       "A fresh render-target generation must also retire after its completed frame.")
+
+        let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
+        print("Synthetic overlapping frames: fixture=scene-snapshot-overlap-v1 revision=\(revision) device=\(device.name) resolution=64x64 frames=2 targetHeapBytes=\(targetBytes) peakReservedTargetBytes=\(residencyBudget.peakReservedByteCount) finalReservedTargetBytes=\(residencyBudget.reservedByteCount) redReadback=red greenReadback=green")
+    }
+
     func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for scheduled graph encoding validation.")
