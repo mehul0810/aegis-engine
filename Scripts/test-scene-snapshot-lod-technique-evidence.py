@@ -81,15 +81,36 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("over-budget residency admission was not rejected")
     if residency.get("overBudgetFallbackTechniqueID") != FULL_ID:
         raise EvidenceError("over-budget selection did not fall back to full detail")
+    if residency.get("fallbackRendererObservedTechniqueID") != FULL_ID:
+        raise EvidenceError("over-budget fallback was not observed on the renderer")
+    if residency.get("fallbackSubmittedTrianglesPerView") != full:
+        raise EvidenceError("fallback renderer submissions do not match the full-detail reference")
+    if residency.get("fallbackMatchesFullDetailReadback") is not True:
+        raise EvidenceError("fallback renderer readback does not match the full-detail reference")
     if residency.get("admissionRecoveredAfterRelease") is not True:
         raise EvidenceError("residency admission did not recover after release")
-    if residency.get("recoveredTechniqueID") != LOD_ID or residency.get("currentEstimatedBytesAfterRelease") != 0:
+    if residency.get("recoveredTechniqueID") != LOD_ID or residency.get("recoveredRendererObservedTechniqueID") != LOD_ID:
+        raise EvidenceError("recovered LOD was not observed on the renderer")
+    if residency.get("recoveredSubmittedTrianglesPerView") != selected:
+        raise EvidenceError("recovered renderer submissions do not match the selected LOD")
+    if residency.get("recoveredMatchesLODReadback") is not True:
+        raise EvidenceError("recovered LOD renderer readback does not match the selected LOD")
+    if (residency.get("residentBytesDuringFallbackRender") != charge
+            or residency.get("residentBytesDuringRecoveryRender") != charge):
+        raise EvidenceError("fallback or recovered renderer ran without its expected residency charge")
+    if residency.get("currentEstimatedBytesAfterRelease") != 0:
         raise EvidenceError("recovered LOD admission or release accounting is inconsistent")
     controls = packet.get("negativeControls")
     if not isinstance(controls, dict) or controls.get("unqualifiedTechniqueFellBack") is not True:
         raise EvidenceError("unqualified selection did not fail safe")
     if controls.get("selectedRendererMismatchRejected") is not True:
         raise EvidenceError("selected/observed mismatch control did not reject")
+    if controls.get("fallbackWithoutRendererExecutionRejected") is not True:
+        raise EvidenceError("a claimed fallback without renderer evidence was not rejected")
+    if controls.get("fallbackRendererExecutionConfirmed") is not True:
+        raise EvidenceError("fallback renderer execution was not confirmed")
+    if controls.get("recoveredRendererExecutionConfirmed") is not True:
+        raise EvidenceError("recovered renderer execution was not confirmed")
 
 
 def canonical_sha256(packet: dict) -> str:
@@ -124,8 +145,16 @@ class EvidenceValidationTests(unittest.TestCase):
                 "peakEstimatedBytes": 8,
                 "overBudgetAdmissionRejected": True,
                 "overBudgetFallbackTechniqueID": FULL_ID,
+                "fallbackRendererObservedTechniqueID": FULL_ID,
+                "fallbackSubmittedTrianglesPerView": 300,
+                "fallbackMatchesFullDetailReadback": True,
                 "admissionRecoveredAfterRelease": True,
                 "recoveredTechniqueID": LOD_ID,
+                "recoveredRendererObservedTechniqueID": LOD_ID,
+                "recoveredSubmittedTrianglesPerView": 2,
+                "recoveredMatchesLODReadback": True,
+                "residentBytesDuringFallbackRender": 8,
+                "residentBytesDuringRecoveryRender": 8,
                 "currentEstimatedBytesAfterRelease": 0,
             },
             "rendererEvidence": {
@@ -140,6 +169,9 @@ class EvidenceValidationTests(unittest.TestCase):
             "negativeControls": {
                 "unqualifiedTechniqueFellBack": True,
                 "selectedRendererMismatchRejected": True,
+                "fallbackWithoutRendererExecutionRejected": True,
+                "fallbackRendererExecutionConfirmed": True,
+                "recoveredRendererExecutionConfirmed": True,
             },
             "result": "passed",
         }
@@ -168,6 +200,12 @@ class EvidenceValidationTests(unittest.TestCase):
         packet = self.packet()
         packet["residencyEvidence"]["overBudgetFallbackTechniqueID"] = LOD_ID
         with self.assertRaisesRegex(EvidenceError, "did not fall back"):
+            validate_packet(packet, "a" * 40)
+
+    def test_rejects_claimed_fallback_without_renderer_execution(self):
+        packet = self.packet()
+        packet["residencyEvidence"]["fallbackRendererObservedTechniqueID"] = None
+        with self.assertRaisesRegex(EvidenceError, "was not observed"):
             validate_packet(packet, "a" * 40)
 
 
