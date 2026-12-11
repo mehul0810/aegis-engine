@@ -91,7 +91,7 @@ jobs:
       - name: Run the consumer against its reviewed remote pin
         run: swift run -c release --force-resolved-versions --package-path Examples/CleanRoomGame CleanRoomGame
       - name: Run the consumer against the candidate checkout
-        run: python3 Scripts/run-clean-room-candidate.py
+        run: python3 Scripts/run-clean-room-candidate.py --require-metal
       - run: python3 Scripts/test-static-mesh-preflight.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-static-gltf-compiler.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - run: python3 Scripts/test-asset-manifest.py "$(swift build -c release --show-bin-path)/aegis-benchmark"

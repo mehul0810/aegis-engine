@@ -2,7 +2,32 @@ import Foundation
 import AegisCore
 import AegisAssets
 import AegisMetal
+import CryptoKit
 import Metal
+
+private struct TechniqueExecutionEvidence: Encodable {
+    let selectedTechniqueID: String
+    let appliedTechniqueID: String
+    let rendererObservedTechniqueID: String
+    let selectionReason: String
+    let redVisiblePixelCount: Int
+    let greenVisiblePixelCount: Int
+    let readbackSHA256: String
+}
+
+private struct ConsumerTechniqueEvidence: Encodable {
+    let schemaVersion: Int
+    let engineRevision: String
+    let workloadID: String
+    let fixtureID: String
+    let fixtureSHA256: String
+    let hardwareScopeID: String
+    let evidenceScope: String
+    let selected: TechniqueExecutionEvidence
+    let fallback: TechniqueExecutionEvidence
+    let fallbackReason: String
+    let unavailableLODResourceRejected: Bool
+}
 
 private struct FrameRenderReport: Encodable {
     let available: Bool
@@ -15,11 +40,13 @@ private struct FrameRenderReport: Encodable {
     let geometryPixelCount: Int?
     let imageChecksum: String?
     let targetAllocatedBytes: Int?
+    let techniqueEvidence: ConsumerTechniqueEvidence?
 
     static func unavailable() -> Self {
         Self(available: false, commandCompleted: false, device: nil,
              width: nil, height: nil, submittedInstances: nil, drawCalls: nil,
-             geometryPixelCount: nil, imageChecksum: nil, targetAllocatedBytes: nil)
+             geometryPixelCount: nil, imageChecksum: nil, targetAllocatedBytes: nil,
+             techniqueEvidence: nil)
     }
 }
 
@@ -66,6 +93,7 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
     case invalidSyntheticWorld
     case noVisibleGeometry
     case readback
+    case invalidTechniqueEvidence
 
     var description: String {
         switch self {
@@ -74,6 +102,7 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
         case .invalidSyntheticWorld: "The bounded synthetic world consumer could not build a valid active snapshot."
         case .noVisibleGeometry: "The consumer frame completed without visible geometry pixels."
         case .readback: "Metal could not allocate or encode the consumer pixel readback."
+        case .invalidTechniqueEvidence: "The candidate consumer technique selection did not match its Metal readback."
         }
     }
 }
@@ -105,7 +134,7 @@ enum SceneDocumentConsumer {
 
             let syntheticWorld = try runSyntheticWorld()
             let render = try renderFrame(snapshot: snapshot, renderMeshes: renderMeshes)
-            let report = SceneLoadReport(schemaVersion: 2,
+            let report = SceneLoadReport(schemaVersion: 3,
                                          status: "completed",
                                          viewCount: snapshot.views.count,
                                          instanceCount: snapshot.instances.count,
@@ -420,12 +449,204 @@ enum SceneDocumentConsumer {
         }
         let rawChecksum = String(checksum, radix: 16)
         let paddedChecksum = String(repeating: "0", count: max(0, 16 - rawChecksum.count)) + rawChecksum
+        let techniqueEvidence = try renderTechniqueEvidence(snapshot: snapshot,
+                                                             sourceMesh: renderMeshes[0].mesh,
+                                                             device: device,
+                                                             width: width, height: height)
         return FrameRenderReport(available: true, commandCompleted: true, device: device.name,
                                  width: width, height: height,
                                  submittedInstances: statistics.submittedInstances,
                                  drawCalls: statistics.drawCalls,
                                  geometryPixelCount: geometryPixelCount,
                                  imageChecksum: paddedChecksum,
-                                 targetAllocatedBytes: targets.allocatedByteCount)
+                                 targetAllocatedBytes: targets.allocatedByteCount,
+                                 techniqueEvidence: techniqueEvidence)
+    }
+
+    private static func renderTechniqueEvidence(snapshot: RenderSceneSnapshot, sourceMesh: SceneMesh,
+                                                device: any MTLDevice, width: Int, height: Int)
+        throws -> ConsumerTechniqueEvidence {
+        let environment = ProcessInfo.processInfo.environment
+        guard let revision = environment["AEGIS_ENGINE_REVISION"],
+              revision.count == 40, revision.allSatisfy({ "0123456789abcdef".contains($0) }),
+              let fixtureSHA256 = environment["AEGIS_CONSUMER_FIXTURE_SHA256"],
+              fixtureSHA256.count == 64,
+              fixtureSHA256.allSatisfy({ "0123456789abcdef".contains($0) }),
+              sourceMesh.vertices.count == 3, sourceMesh.indices == [0, 1, 2],
+              let baseMeshID = SceneRenderIdentifier(rawValue: 9),
+              snapshot.instances.count == 1,
+              snapshot.instances[0].meshIdentifier == baseMeshID,
+              let fullID = SceneRenderIdentifier(rawValue: 9001),
+              let coarseID = SceneRenderIdentifier(rawValue: 9002),
+              let fullLevel = SceneRenderLODLevel(meshIdentifier: fullID, geometricErrorMeters: 0),
+              let coarseLevel = SceneRenderLODLevel(meshIdentifier: coarseID, geometricErrorMeters: 0.001),
+              let lodGroup = SceneRenderLODGroup(identifier: fullID, levels: [fullLevel, coarseLevel]),
+              let budget = SceneRenderSnapshotBudget(maximumViews: snapshot.views.count,
+                                                     maximumInstances: snapshot.instances.count,
+                                                     maximumLogicalBytes: 1_024 * 1_024) else {
+            throw SceneConsumerError.invalidTechniqueEvidence
+        }
+
+        let fullVertices = subdividedTriangle(sourceMesh.vertices)
+        guard let fullMesh = SceneMesh(vertices: fullVertices,
+                                       indices: [0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5],
+                                       linearColor: [0.95, 0.03, 0.02]),
+              let coarseMesh = SceneMesh(vertices: sourceMesh.vertices,
+                                         indices: [0, 1, 2], linearColor: [0.02, 0.9, 0.04]) else {
+            throw SceneConsumerError.invalidTechniqueEvidence
+        }
+        let lodSnapshotInstances = snapshot.instances.map { instance in
+            SceneRenderInstance(identifier: instance.identifier,
+                                entityIdentifier: instance.entityIdentifier,
+                                meshIdentifier: fullID,
+                                previousPose: instance.previousPose,
+                                currentPose: instance.currentPose,
+                                visibilityMask: instance.visibilityMask)
+        }
+        guard let lodSnapshot = RenderSceneSnapshot(frameIdentifier: snapshot.frameIdentifier,
+                                                    interpolationAlpha: snapshot.interpolationAlpha,
+                                                    views: snapshot.views,
+                                                    instances: lodSnapshotInstances,
+                                                    budget: budget),
+              let rendererBudget = SceneSnapshotRendererBudget(
+                maximumMeshes: 2, maximumInstances: 1,
+                maximumResourceBytes: 4 * 1_024 * 1_024, maximumDrawCalls: 1
+              ) else {
+            throw SceneConsumerError.invalidTechniqueEvidence
+        }
+        let lodRenderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: fullID, mesh: fullMesh),
+                     SceneRenderMesh(identifier: coarseID, mesh: coarseMesh)],
+            budget: rendererBudget, lodGroups: [lodGroup]
+        )
+        let targetBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
+        let targets = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: width, height: height, allocationBudgetBytes: 4 * 1_024 * 1_024,
+            residencyBudget: targetBudget
+        )
+        let workloadID = "scene.document.consumer.lod.synthetic.v1"
+        let fullIDString = "scene.snapshot.full-detail"
+        let lodIDString = "scene.snapshot.lod.screen-space"
+        let fullTriangleCount = fullMesh.indices.count / 3
+        let coarseTriangleCount = coarseMesh.indices.count / 3
+        guard let fullMeasurement = TechniqueCatalog.Measurement(
+            engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
+            cost: Double(fullTriangleCount), benefit: 0
+        ), let lodMeasurement = TechniqueCatalog.Measurement(
+            engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
+            cost: Double(coarseTriangleCount), benefit: Double(fullTriangleCount - coarseTriangleCount)
+        ) else {
+            throw SceneConsumerError.invalidTechniqueEvidence
+        }
+        let catalog = try TechniqueCatalog([
+            .init(id: fullIDString, qualification: .qualified,
+                  qualificationEvidence: fullMeasurement),
+            .init(id: lodIDString, qualification: .qualified,
+                  requiredDeviceFeatures: ["metal.offscreen-rendering"],
+                  requiredResources: ["consumer-lod-levels", "consumer-offscreen-targets", "consumer-readback"],
+                  qualificationEvidence: lodMeasurement, fallbackID: fullIDString)
+        ])
+
+        func selection(lodAvailable: Bool) -> TechniqueCatalog.Decision {
+            catalog.select(
+                preferences: [lodIDString, fullIDString],
+                environment: TechniqueCatalog.Environment(
+                    engineRevision: revision, workloadID: workloadID, hardwareScopeID: device.name,
+                    apiAvailability: [:], deviceAvailability: .available,
+                    deviceSupport: ["metal.offscreen-rendering": .supported],
+                    commandQueueAvailability: .available,
+                    resourceAvailability: [
+                        "consumer-lod-levels": lodAvailable ? .available : .unavailable,
+                        "consumer-offscreen-targets": .available,
+                        "consumer-readback": .available
+                    ]
+                )
+            )
+        }
+
+        func render(_ decision: TechniqueCatalog.Decision) throws -> TechniqueExecutionEvidence {
+            guard let selectedID = decision.selectedID else { throw SceneConsumerError.invalidTechniqueEvidence }
+            let appliedID = selectedID
+            let maximumProjectedErrorPixels: Float? = selectedID == lodIDString ? 64 : nil
+            let rowBytes = width * MemoryLayout<UInt32>.stride
+            let byteCount = rowBytes * height
+            guard let readback = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+                throw SceneConsumerError.readback
+            }
+            let frame = try lodRenderer.beginFrame()
+            let statistics = try lodRenderer.encode(
+                snapshot: lodSnapshot, viewIdentifier: snapshot.views[0].identifier,
+                renderTargets: targets, frame: frame,
+                maximumProjectedErrorPixels: maximumProjectedErrorPixels
+            )
+            try frame.withBlitCommandEncoder { blit in
+                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: readback, destinationOffset: 0,
+                          destinationBytesPerRow: rowBytes, destinationBytesPerImage: byteCount)
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            guard frame.status == .completed, statistics.submittedInstances == 1,
+                  statistics.drawCalls == 1 else {
+                throw SceneConsumerError.invalidTechniqueEvidence
+            }
+            let pixels = Array(UnsafeBufferPointer(
+                start: readback.contents().bindMemory(to: UInt8.self, capacity: byteCount), count: byteCount
+            ))
+            var redPixels = 0
+            var greenPixels = 0
+            for offset in stride(from: 0, to: byteCount, by: 4) {
+                let blue = pixels[offset]
+                let green = pixels[offset + 1]
+                let red = pixels[offset + 2]
+                if red > 32, Int(red) > Int(green) + 20, Int(red) > Int(blue) + 20 { redPixels += 1 }
+                if green > 32, Int(green) > Int(red) + 20, Int(green) > Int(blue) + 20 { greenPixels += 1 }
+            }
+            let observedID: String?
+            if redPixels > 100, greenPixels == 0 { observedID = fullIDString }
+            else if greenPixels > 100, redPixels == 0 { observedID = lodIDString }
+            else { observedID = nil }
+            guard observedID == selectedID else { throw SceneConsumerError.invalidTechniqueEvidence }
+            let readbackSHA256 = SHA256.hash(data: Data(pixels))
+                .map { String(format: "%02x", Int($0)) }.joined()
+            return TechniqueExecutionEvidence(selectedTechniqueID: selectedID,
+                                              appliedTechniqueID: appliedID,
+                                              rendererObservedTechniqueID: observedID!,
+                                              selectionReason: decision.reason.rawValue,
+                                              redVisiblePixelCount: redPixels,
+                                              greenVisiblePixelCount: greenPixels,
+                                              readbackSHA256: readbackSHA256)
+        }
+
+        let selectedDecision = selection(lodAvailable: true)
+        guard selectedDecision.selectedID == lodIDString else { throw SceneConsumerError.invalidTechniqueEvidence }
+        let selected = try render(selectedDecision)
+        let fallbackDecision = selection(lodAvailable: false)
+        guard fallbackDecision.selectedID == fullIDString,
+              fallbackDecision.rejections.contains(.unavailableResource("consumer-lod-levels", .unavailable)) else {
+            throw SceneConsumerError.invalidTechniqueEvidence
+        }
+        let fallback = try render(fallbackDecision)
+        return ConsumerTechniqueEvidence(schemaVersion: 1, engineRevision: revision,
+                                         workloadID: workloadID,
+                                         fixtureID: "scene-document-consumer-lod-v1",
+                                         fixtureSHA256: fixtureSHA256, hardwareScopeID: device.name,
+                                         evidenceScope: "engine_owned_synthetic_candidate_consumer",
+                                         selected: selected, fallback: fallback,
+                                         fallbackReason: fallbackDecision.reason.rawValue,
+                                         unavailableLODResourceRejected: true)
+    }
+
+    private static func subdividedTriangle(_ vertices: [SceneMesh.Vertex]) -> [SceneMesh.Vertex] {
+        func midpoint(_ lhs: SceneMesh.Vertex, _ rhs: SceneMesh.Vertex) -> SceneMesh.Vertex {
+            SceneMesh.Vertex(position: (lhs.position + rhs.position) * 0.5,
+                              normal: lhs.normal, uv: (lhs.uv + rhs.uv) * 0.5)
+        }
+        let a = vertices[0], b = vertices[1], c = vertices[2]
+        return [a, b, c, midpoint(a, b), midpoint(b, c), midpoint(c, a)]
     }
 }

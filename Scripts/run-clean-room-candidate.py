@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build and run the clean-room route against the current AEGIS checkout."""
 
+import copy
+import hashlib
 import json
 import argparse
 import os
@@ -16,6 +18,66 @@ SOURCE = ROOT / "Examples" / "CleanRoomGame" / "Sources" / "CleanRoomGame" / "ma
 SCENE_PROBE_SOURCE = ROOT / "Examples" / "SceneDocumentConsumer" / "main.swift"
 SCENE_PROBE_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "scene-v1.json"
 SCENE_MESH_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "mesh-9.json"
+CONSUMER_LOD_ID = "scene.snapshot.lod.screen-space"
+CONSUMER_FULL_ID = "scene.snapshot.full-detail"
+CONSUMER_LOD_WORKLOAD = "scene.document.consumer.lod.synthetic.v1"
+CONSUMER_LOD_FIXTURE = "scene-document-consumer-lod-v1"
+
+
+class TechniqueEvidenceError(ValueError):
+    pass
+
+
+def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha256: str,
+                                expected_device: str) -> None:
+    if not isinstance(report, dict) or report.get("schemaVersion") != 1:
+        raise TechniqueEvidenceError("unsupported consumer technique evidence schema")
+    if report.get("engineRevision") != engine_revision or re.fullmatch(r"[0-9a-f]{40}", engine_revision) is None:
+        raise TechniqueEvidenceError("consumer technique evidence revision does not match the candidate")
+    if report.get("workloadID") != CONSUMER_LOD_WORKLOAD or report.get("fixtureID") != CONSUMER_LOD_FIXTURE:
+        raise TechniqueEvidenceError("consumer technique workload or fixture identity is unexpected")
+    if report.get("fixtureSHA256") != fixture_sha256 or re.fullmatch(r"[0-9a-f]{64}", fixture_sha256) is None:
+        raise TechniqueEvidenceError("consumer technique evidence fixture digest does not match its inputs")
+    if report.get("evidenceScope") != "engine_owned_synthetic_candidate_consumer":
+        raise TechniqueEvidenceError("consumer evidence scope is missing or too broad")
+    if report.get("hardwareScopeID") != expected_device or not expected_device.strip():
+        raise TechniqueEvidenceError("consumer technique evidence device identity does not match the Metal renderer")
+
+    selected = report.get("selected")
+    if not isinstance(selected, dict):
+        raise TechniqueEvidenceError("selected consumer technique evidence is missing")
+    if (selected.get("selectedTechniqueID") != CONSUMER_LOD_ID
+            or selected.get("appliedTechniqueID") != CONSUMER_LOD_ID
+            or selected.get("rendererObservedTechniqueID") != CONSUMER_LOD_ID
+            or selected.get("selectionReason") != "preferred_technique_available"):
+        raise TechniqueEvidenceError("selected consumer technique differs from renderer-observed execution")
+    if (type(selected.get("redVisiblePixelCount")) is not int
+            or selected["redVisiblePixelCount"] != 0
+            or type(selected.get("greenVisiblePixelCount")) is not int
+            or selected["greenVisiblePixelCount"] <= 100
+            or re.fullmatch(r"[0-9a-f]{64}", str(selected.get("readbackSHA256", ""))) is None):
+        raise TechniqueEvidenceError("selected consumer readback does not prove the LOD path rendered")
+
+    fallback = report.get("fallback")
+    if not isinstance(fallback, dict):
+        raise TechniqueEvidenceError("consumer fallback evidence is missing")
+    if (fallback.get("selectedTechniqueID") != CONSUMER_FULL_ID
+            or fallback.get("appliedTechniqueID") != CONSUMER_FULL_ID
+            or fallback.get("rendererObservedTechniqueID") != CONSUMER_FULL_ID
+            or fallback.get("selectionReason") != "declared_fallback_selected"):
+        raise TechniqueEvidenceError("forced consumer fallback differs from renderer-observed execution")
+    if (type(fallback.get("redVisiblePixelCount")) is not int
+            or fallback["redVisiblePixelCount"] <= 100
+            or type(fallback.get("greenVisiblePixelCount")) is not int
+            or fallback["greenVisiblePixelCount"] != 0
+            or re.fullmatch(r"[0-9a-f]{64}", str(fallback.get("readbackSHA256", ""))) is None):
+        raise TechniqueEvidenceError("fallback readback does not prove the full-detail path rendered")
+    if report.get("fallbackReason") != "declared_fallback_selected":
+        raise TechniqueEvidenceError("catalog did not report its declared fallback decision")
+    if report.get("unavailableLODResourceRejected") is not True:
+        raise TechniqueEvidenceError("catalog did not reject the unavailable LOD resource")
+    if selected["readbackSHA256"] == fallback["readbackSHA256"]:
+        raise TechniqueEvidenceError("selected LOD and full-detail fallback readbacks are indistinguishable")
 
 
 def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
@@ -54,6 +116,24 @@ def main() -> None:
         help="Fail if the candidate scene cannot complete its same-frame Metal readback.",
     )
     args = parser.parse_args()
+
+    engine_revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    if re.fullmatch(r"[0-9a-f]{40}", engine_revision) is None:
+        raise SystemExit("Candidate engine revision must be a full lowercase SHA.")
+    fixture_spec = {
+        "fixtureID": CONSUMER_LOD_FIXTURE,
+        "sceneSHA256": hashlib.sha256(SCENE_PROBE_FIXTURE.read_bytes()).hexdigest(),
+        "meshSHA256": hashlib.sha256(SCENE_MESH_FIXTURE.read_bytes()).hexdigest(),
+        "fullMeshSubdivision": "triangle-midpoint-4",
+        "lodGeometricErrorMeters": 0.001,
+        "maximumProjectedErrorPixels": 64,
+        "resolution": [320, 180],
+    }
+    fixture_sha256 = hashlib.sha256(
+        json.dumps(fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
     with tempfile.TemporaryDirectory(prefix="aegis-candidate-consumer-", dir="/private/tmp") as temporary:
         package = Path(temporary)
@@ -97,7 +177,9 @@ let package = Package(
 '''
         (package / "Package.swift").write_text(package_manifest, encoding="utf-8")
 
-        environment = None
+        environment = os.environ.copy()
+        environment["AEGIS_ENGINE_REVISION"] = engine_revision
+        environment["AEGIS_CONSUMER_FIXTURE_SHA256"] = fixture_sha256
         if args.disable_swiftpm_sandbox:
             # Keep Clang module-cache writes inside the disposable candidate package.
             module_cache = package / "module-cache"
@@ -112,7 +194,7 @@ let package = Package(
             f"steps={report['steps']} driving={report['driving']} goalReached={report['goalReached']}"
         )
         scene_report = run_target(package, "SceneDocumentConsumer", args.disable_swiftpm_sandbox, environment)
-        if (scene_report.get("schemaVersion") != 2
+        if (scene_report.get("schemaVersion") != 3
                 or scene_report.get("status") != "completed"
                 or scene_report.get("viewCount") != 1
                 or scene_report.get("instanceCount") != 1
@@ -164,6 +246,28 @@ let package = Package(
                     or not isinstance(render.get("targetAllocatedBytes"), int)
                     or render["targetAllocatedBytes"] <= 0):
                 raise SystemExit(f"Candidate-checkout Metal frame report is invalid: {render}")
+            technique_evidence = render.get("techniqueEvidence")
+            try:
+                validate_technique_evidence(technique_evidence, engine_revision, fixture_sha256, render["device"])
+            except TechniqueEvidenceError as error:
+                raise SystemExit(f"Candidate-checkout technique evidence is invalid: {error}") from error
+            negative = copy.deepcopy(technique_evidence)
+            negative["selected"]["rendererObservedTechniqueID"] = CONSUMER_FULL_ID
+            try:
+                validate_technique_evidence(negative, engine_revision, fixture_sha256, render["device"])
+            except TechniqueEvidenceError:
+                print("Candidate-checkout technique receipt mismatch control rejected.")
+            else:
+                raise SystemExit("Candidate-checkout technique receipt accepted mismatched renderer execution.")
+            print(
+                "Candidate-checkout technique receipt passed: "
+                f"selected={technique_evidence['selected']['selectedTechniqueID']} "
+                f"observed={technique_evidence['selected']['rendererObservedTechniqueID']} "
+                f"fallback={technique_evidence['fallback']['selectedTechniqueID']} "
+                f"fallbackObserved={technique_evidence['fallback']['rendererObservedTechniqueID']} "
+                f"engineRevision={engine_revision} fixtureSHA256={fixture_sha256} "
+                "scope=engine_owned_synthetic_candidate_consumer"
+            )
         print(
             "Candidate-checkout scene document passed: "
             f"views={scene_report['viewCount']} instances={scene_report['instanceCount']} "
@@ -191,6 +295,8 @@ let package = Package(
                 f"targetBytes={render['targetAllocatedBytes']} checksum={render['imageChecksum']}"
             )
         else:
+            if args.require_metal:
+                raise SystemExit("Candidate-checkout technique evidence requires a completed Metal readback.")
             print("Candidate-checkout Metal frame skipped: no Metal device is available")
 
 
