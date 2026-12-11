@@ -112,6 +112,49 @@ final class ResourceResidencyBudgetTests: XCTestCase {
         XCTAssertEqual(budget.snapshot.currentLogicalByteCount, 0)
     }
 
+    func testSustainedRetirementPressureRejectsOvercommitAndRecoversAfterCompletion() throws {
+        let budget = ResourceResidencyBudget(limits: try limits(resident: 64, retirement: 32,
+                                                                totalEstimated: 64, totalLogical: 64,
+                                                                maxLeases: 2))
+        let resource = try estimate(logical: 32, estimated: 32)
+        let excess = try estimate(logical: 1, estimated: 1)
+
+        for cycle in 0..<512 {
+            let retiring = try budget.admit(resource, to: .resident)
+            XCTAssertTrue(try budget.transition(retiring, to: .inFlightRetirement, estimate: resource),
+                          "Failed to retire resource in cycle \(cycle)")
+            let replacement = try budget.admit(resource, to: .resident)
+
+            let pressured = budget.snapshot
+            XCTAssertEqual(pressured.resident.estimatedByteCount, 32)
+            XCTAssertEqual(pressured.inFlightRetirement.estimatedByteCount, 32)
+            XCTAssertEqual(pressured.currentEstimatedByteCount, 64)
+            XCTAssertThrowsError(try budget.admit(excess, to: .resident)) {
+                XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                               .totalEstimatedBudgetExceeded(requiredEstimatedByteCount: 65, limit: 64))
+            }
+            XCTAssertEqual(budget.snapshot.currentEstimatedByteCount, pressured.currentEstimatedByteCount,
+                           "Rejected admission changed usage in cycle \(cycle)")
+            XCTAssertEqual(budget.snapshot.liveLeaseCount, 2)
+
+            XCTAssertTrue(budget.release(retiring), "Completion did not release retirement in cycle \(cycle)")
+            XCTAssertFalse(budget.release(retiring), "A stale lease released twice in cycle \(cycle)")
+            let recovered = try budget.admit(resource, to: .resident)
+            XCTAssertEqual(budget.snapshot.currentEstimatedByteCount, 64)
+            XCTAssertEqual(budget.snapshot.inFlightRetirement.estimatedByteCount, 0)
+
+            XCTAssertTrue(budget.release(replacement))
+            XCTAssertTrue(budget.release(recovered))
+            XCTAssertEqual(budget.snapshot.currentEstimatedByteCount, 0,
+                           "Lease remained after cleanup in cycle \(cycle)")
+            XCTAssertEqual(budget.snapshot.currentLogicalByteCount, 0)
+            XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        }
+
+        XCTAssertEqual(budget.snapshot.peakEstimatedByteCount, 64)
+        XCTAssertEqual(budget.snapshot.peakLiveLeaseCount, 2)
+    }
+
     func testTransitionChecksDestinationUsageAndPreservesSourceOnRejection() throws {
         let budget = ResourceResidencyBudget(limits: try limits(resident: 100, retirement: 100,
                                                                 totalEstimated: 200, totalLogical: 200))
