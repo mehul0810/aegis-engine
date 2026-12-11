@@ -56,7 +56,8 @@ jobs:
       - name: Check held-out HDR specular cases and candidate errors
         run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Validate synthetic MetalFX motion history and reset controls
-        run: "$(swift build -c release --show-bin-path)/aegis-benchmark" --metalfx-pilot
+        run: >-
+          "$(swift build -c release --show-bin-path)/aegis-benchmark" --metalfx-pilot
       - name: Qualify selected generic scene LOD technique on Metal
         run: >-
           python3 Scripts/test-scene-snapshot-lod-technique-evidence.py
