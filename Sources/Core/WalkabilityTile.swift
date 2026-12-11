@@ -1,6 +1,6 @@
 /// In-memory reference tile. Version 1 stores one walkability flag per cell in
 /// row-major order. Coordinates are tile-local; both axes start at zero.
-struct WalkabilityTile {
+struct WalkabilityTile: Sendable {
     typealias Cell = SIMD2<Int>
     static let maximumCellCount = 4_096
 
