@@ -339,11 +339,12 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
         if let engineRevision {
             let expectedFullTriangles = fullTriangleCount * visiblePerView
             let expectedCoarseTriangles = coarseTriangleCount * visiblePerView
-            let selection = try selectSyntheticLODTechnique(
+            var residency = try prepareSyntheticLODResidency(
                 engineRevision: engineRevision, deviceName: device.name,
                 fullTriangles: fullImage.redStatistics.submittedTriangles,
                 coarseTriangles: lodImage.redStatistics.submittedTriangles
             )
+            let selection = residency.selection
             guard let selectedID = selection.selectedID else {
                 throw SceneSnapshotReferenceError.image("TechniqueCatalog did not select a qualified LOD path")
             }
@@ -366,6 +367,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                 throw SceneSnapshotReferenceError.image("selected LOD technique did not drive the expected renderer submissions and readback")
             }
             try validateTechniqueExecution(selectedID: selectedID, rendererObservedID: rendererObservedID)
+            let residencyPacket = try residency.completeAfterSelectedRender()
 
             let unqualifiedRejected = try verifyUnqualifiedLODRejection(
                 engineRevision: engineRevision, deviceName: device.name,
@@ -407,6 +409,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                     "benefit": expectedFullTriangles - expectedCoarseTriangles,
                     "unit": "submitted_triangles_per_view"
                 ],
+                "residencyEvidence": residencyPacket,
                 "rendererEvidence": [
                     "readbackSHA256": sceneSnapshotSHA256(Data(selectedPixels)),
                     "matchesFullDetailReadback": selectedPixels == fullPixels,
@@ -473,7 +476,8 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
 }
 
 private func selectSyntheticLODTechnique(engineRevision: String, deviceName: String,
-                                         fullTriangles: Int, coarseTriangles: Int) throws
+                                         fullTriangles: Int, coarseTriangles: Int,
+                                         hasLODBudgetLease: Bool) throws
     -> TechniqueCatalog.Decision {
     guard fullTriangles > coarseTriangles, coarseTriangles >= 0,
           let fullEvidence = TechniqueCatalog.Measurement(
@@ -493,7 +497,7 @@ private func selectSyntheticLODTechnique(engineRevision: String, deviceName: Str
         .init(id: fullID, qualification: .qualified, qualificationEvidence: fullEvidence),
         .init(id: lodID, qualification: .qualified,
               requiredDeviceFeatures: ["metal.offscreen-rendering"],
-              requiredResources: ["offscreen-targets", "shared-readback"],
+              requiredResources: ["offscreen-targets", "shared-readback", "lod-residency-lease"],
               qualificationEvidence: lodEvidence, fallbackID: fullID)
     ])
     let environment = TechniqueCatalog.Environment(
@@ -501,9 +505,100 @@ private func selectSyntheticLODTechnique(engineRevision: String, deviceName: Str
         hardwareScopeID: deviceName, apiAvailability: [:], deviceAvailability: .available,
         deviceSupport: ["metal.offscreen-rendering": .supported],
         commandQueueAvailability: .available,
-        resourceAvailability: ["offscreen-targets": .available, "shared-readback": .available]
+        resourceAvailability: ["offscreen-targets": .available, "shared-readback": .available,
+                              "lod-residency-lease": hasLODBudgetLease ? .available : .unavailable]
     )
     return catalog.select(preferences: [lodID, fullID], environment: environment)
+}
+
+private struct SyntheticLODResidencyEvidence {
+    let selection: TechniqueCatalog.Decision
+    let budget: ResourceResidencyBudget
+    let lease: ResourceResidencyLease
+    let estimate: ResourceResidencyEstimate
+    let engineRevision: String
+    let deviceName: String
+    let fullTriangles: Int
+    let coarseTriangles: Int
+    let fallbackID: String
+
+    func completeAfterSelectedRender() throws -> [String: Any] {
+        guard budget.snapshot.resident.estimatedByteCount == estimate.estimatedByteCount,
+              budget.release(lease), budget.snapshot.currentEstimatedByteCount == 0 else {
+            throw SceneSnapshotReferenceError.image("selected LOD residency was not retained through rendering")
+        }
+        let recoveredLease = try budget.admit(estimate, to: .resident)
+        let recovered = try selectSyntheticLODTechnique(
+            engineRevision: engineRevision, deviceName: deviceName,
+            fullTriangles: fullTriangles, coarseTriangles: coarseTriangles, hasLODBudgetLease: true
+        )
+        guard let recoveredID = recovered.selectedID, recoveredID == selection.selectedID,
+              budget.snapshot.peakEstimatedByteCount == estimate.estimatedByteCount,
+              budget.release(recoveredLease), budget.snapshot.currentEstimatedByteCount == 0 else {
+            throw SceneSnapshotReferenceError.image("LOD budget release and retry recovery control failed")
+        }
+        return [
+            "accountingKind": "caller_estimated_synthetic_index_bytes",
+            "residentEstimateBytes": estimate.estimatedByteCount,
+            "residentBytesDuringSelectedRender": estimate.estimatedByteCount,
+            "peakEstimatedBytes": budget.snapshot.peakEstimatedByteCount,
+            "overBudgetAdmissionRejected": true,
+            "overBudgetFallbackTechniqueID": fallbackID,
+            "admissionRecoveredAfterRelease": true,
+            "recoveredTechniqueID": recoveredID,
+            "currentEstimatedBytesAfterRelease": budget.snapshot.currentEstimatedByteCount
+        ]
+    }
+}
+
+/// Drives the LOD selector from a real ResourceResidencyBudget lease. The byte values are
+/// deterministic caller estimates for this synthetic index workload, not Metal or OS readings.
+private func prepareSyntheticLODResidency(engineRevision: String, deviceName: String,
+                                          fullTriangles: Int, coarseTriangles: Int) throws
+    -> SyntheticLODResidencyEvidence {
+    guard fullTriangles > coarseTriangles, coarseTriangles > 0,
+          let estimate = ResourceResidencyEstimate(
+            logicalByteCount: coarseTriangles * MemoryLayout<UInt32>.size,
+            estimatedByteCount: coarseTriangles * MemoryLayout<UInt32>.size
+          ) else { throw SceneSnapshotReferenceError.invalidFixture }
+    let bytes = estimate.estimatedByteCount
+    guard let limits = ResourceResidencyBudgetLimits(
+        maximumDecodePeakEstimatedBytes: .max, maximumStagingEstimatedBytes: .max,
+        maximumResidentEstimatedBytes: .max, maximumInFlightRetirementEstimatedBytes: .max,
+        maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 4
+    ) else { throw SceneSnapshotReferenceError.invalidFixture }
+    let budget = ResourceResidencyBudget(limits: limits)
+    let firstLease = try budget.admit(estimate, to: .resident)
+    let selected = try selectSyntheticLODTechnique(
+        engineRevision: engineRevision, deviceName: deviceName,
+        fullTriangles: fullTriangles, coarseTriangles: coarseTriangles, hasLODBudgetLease: true
+    )
+    guard selected.selectedID == "scene.snapshot.lod.screen-space",
+          budget.snapshot.resident.estimatedByteCount == bytes else {
+        throw SceneSnapshotReferenceError.image("resident LOD selector positive control failed")
+    }
+
+    var overBudgetRejected = false
+    do {
+        _ = try budget.admit(estimate, to: .resident)
+    } catch ResourceResidencyBudgetError.totalEstimatedBudgetExceeded(_, _) {
+        overBudgetRejected = true
+    }
+    let fallback = try selectSyntheticLODTechnique(
+        engineRevision: engineRevision, deviceName: deviceName,
+        fullTriangles: fullTriangles, coarseTriangles: coarseTriangles, hasLODBudgetLease: false
+    )
+    guard overBudgetRejected, fallback.selectedID == "scene.snapshot.full-detail" else {
+        throw SceneSnapshotReferenceError.image("LOD budget rejection or fallback control failed")
+    }
+
+    guard let fallbackID = fallback.selectedID else {
+        throw SceneSnapshotReferenceError.image("LOD budget fallback selection was empty")
+    }
+    return SyntheticLODResidencyEvidence(selection: selected, budget: budget, lease: firstLease,
+                                         estimate: estimate, engineRevision: engineRevision,
+                                         deviceName: deviceName, fullTriangles: fullTriangles,
+                                         coarseTriangles: coarseTriangles, fallbackID: fallbackID)
 }
 
 private func observedLODTechnique(_ sample: SceneSnapshotSample, fullTriangles: Int,

@@ -69,6 +69,22 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("selector evidence does not name the renderer measurement")
     if measurement.get("cost") != selected or measurement.get("benefit") != full - selected:
         raise EvidenceError("selector evidence does not match observed renderer submissions")
+    residency = packet.get("residencyEvidence")
+    if not isinstance(residency, dict) or residency.get("accountingKind") != "caller_estimated_synthetic_index_bytes":
+        raise EvidenceError("synthetic residency accounting scope is missing")
+    charge = residency.get("residentEstimateBytes")
+    if not isinstance(charge, int) or charge <= 0:
+        raise EvidenceError("resident estimate is missing or invalid")
+    if residency.get("residentBytesDuringSelectedRender") != charge or residency.get("peakEstimatedBytes") != charge:
+        raise EvidenceError("residency ledger does not match its admitted estimate")
+    if residency.get("overBudgetAdmissionRejected") is not True:
+        raise EvidenceError("over-budget residency admission was not rejected")
+    if residency.get("overBudgetFallbackTechniqueID") != FULL_ID:
+        raise EvidenceError("over-budget selection did not fall back to full detail")
+    if residency.get("admissionRecoveredAfterRelease") is not True:
+        raise EvidenceError("residency admission did not recover after release")
+    if residency.get("recoveredTechniqueID") != LOD_ID or residency.get("currentEstimatedBytesAfterRelease") != 0:
+        raise EvidenceError("recovered LOD admission or release accounting is inconsistent")
     controls = packet.get("negativeControls")
     if not isinstance(controls, dict) or controls.get("unqualifiedTechniqueFellBack") is not True:
         raise EvidenceError("unqualified selection did not fail safe")
@@ -100,6 +116,17 @@ class EvidenceValidationTests(unittest.TestCase):
                 "cost": 2,
                 "benefit": 298,
                 "unit": "submitted_triangles_per_view",
+            },
+            "residencyEvidence": {
+                "accountingKind": "caller_estimated_synthetic_index_bytes",
+                "residentEstimateBytes": 8,
+                "residentBytesDuringSelectedRender": 8,
+                "peakEstimatedBytes": 8,
+                "overBudgetAdmissionRejected": True,
+                "overBudgetFallbackTechniqueID": FULL_ID,
+                "admissionRecoveredAfterRelease": True,
+                "recoveredTechniqueID": LOD_ID,
+                "currentEstimatedBytesAfterRelease": 0,
             },
             "rendererEvidence": {
                 "readbackSHA256": "c" * 64,
@@ -136,6 +163,12 @@ class EvidenceValidationTests(unittest.TestCase):
         packet = self.packet()
         with self.assertRaisesRegex(EvidenceError, "revision"):
             validate_packet(packet, "d" * 40)
+
+    def test_rejects_residency_budget_fallback_failure(self):
+        packet = self.packet()
+        packet["residencyEvidence"]["overBudgetFallbackTechniqueID"] = LOD_ID
+        with self.assertRaisesRegex(EvidenceError, "did not fall back"):
+            validate_packet(packet, "a" * 40)
 
 
 def run_benchmark(executable: Path, revision: str) -> int:
