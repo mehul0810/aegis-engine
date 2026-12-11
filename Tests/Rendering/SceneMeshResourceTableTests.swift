@@ -115,6 +115,79 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertEqual(session.logicalBytesInUse(), 0)
     }
 
+    func testTableBudgetBackpressurePreservesAdmittedMeshesAndAllowsRetry() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        func entry(_ id: UInt16, color: SIMD3<Float>) throws -> SceneMeshResourceTable.Entry {
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: color))
+            return .init(handle: .init(rawValue: id), mesh: mesh)
+        }
+        let stable = try entry(1, color: [0, 1, 0])
+        let removable = try entry(2, color: [1, 0, 0])
+        let candidate = try entry(3, color: [0, 0, 1])
+        let charge = SceneMeshResourceTable.logicalBytes(for: candidate.mesh)
+        let tableCap = 2 * charge
+        let sessionCap = tableCap + 2 * charge
+        let table = try XCTUnwrap(SceneMeshResourceTable([stable, removable], logicalByteBudget: tableCap))
+        XCTAssertEqual(table.estimatedLogicalBytes, tableCap)
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table,
+                                                        budgetBytes: sessionCap)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let left = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: [-1.5, 0, 0], resource: stable.handle))
+        let right = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: [1.5, 0, 0], resource: removable.handle))
+        let admitted = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: right.translation,
+                                                                   resource: candidate.handle))
+        func read(_ placements: [BoxSceneSnapshot.MeshPlacement]) throws -> Data {
+            let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                       boxes: [], meshPlacements: placements))
+            let command = try XCTUnwrap(session.makeCommandBuffer())
+            try session.submit(scene, to: targets, command: command)
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        }
+
+        let stablePixels = try read([left])
+        XCTAssertNotEqual(stablePixels, try read([]), "The retained mesh must visibly render.")
+        let originalPixels = try read([left, right])
+        XCTAssertNotEqual(originalPixels, stablePixels, "The removable mesh must visibly render.")
+        let before = session.logicalBytesInUse()
+        XCTAssertLessThan(before + charge, sessionCap, "Only the table cap should block this candidate.")
+
+        typealias Rejection = StreetMeshReplacementSession.Rejection
+        XCTAssertThrowsError(try session.addMesh(candidate)) {
+            XCTAssertEqual($0 as? Rejection, .meshBudgetExceeded)
+        }
+        let afterRejection = session.logicalBytesInUse()
+        XCTAssertEqual(afterRejection, tableCap)
+        XCTAssertEqual(session.installedHandles, Set([stable.handle, removable.handle]))
+        XCTAssertEqual(try read([left, right]), originalPixels)
+
+        try session.evictMesh(removable.handle)
+        let afterEviction = session.logicalBytesInUse()
+        XCTAssertEqual(afterEviction, charge)
+        XCTAssertEqual(session.installedHandles, Set([stable.handle]))
+        try session.addMesh(candidate)
+        let afterRetry = session.logicalBytesInUse()
+        XCTAssertEqual(afterRetry, tableCap)
+        XCTAssertEqual(session.installedHandles, Set([stable.handle, candidate.handle]))
+        XCTAssertEqual(try read([left]), stablePixels)
+        let retryPixels = try read([left, admitted])
+        XCTAssertNotEqual(retryPixels, stablePixels, "The newly admitted mesh must visibly render.")
+        XCTAssertNotEqual(retryPixels, originalPixels, "The new handle must render its own material.")
+
+        try session.evictMesh(candidate.handle)
+        try session.evictMesh(stable.handle)
+        let final = session.logicalBytesInUse()
+        XCTAssertEqual(final, 0)
+        let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
+        print("Mesh table budget fixture=registered-mesh-table-budget-v1 revision=\(revision) device=\(device.name) "
+              + "resolution=128x128 tableCap=\(tableCap) sessionCap=\(sessionCap) "
+              + "before=\(before) afterRejection=\(afterRejection) afterEviction=\(afterEviction) "
+              + "afterRetry=\(afterRetry) final=\(final)")
+    }
+
     func testSingleMeshReplacementPreservesQueueAndUntouchedResources() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let changed = SceneMeshResourceTable.Handle(rawValue: 1)
