@@ -613,11 +613,22 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                  "fullDetail": lodTimingSample(pair.full),
                  "lod": lodTimingSample(pair.lod)]
             }
-            packet["timingEvidence"] = [
+            #if DEBUG
+            let buildConfiguration = "debug"
+            #else
+            let buildConfiguration = "release"
+            #endif
+            var timingEvidence: [String: Any] = [
+                "protocolID": "scene-snapshot-lod-serial-timing-v1",
+                "buildConfiguration": buildConfiguration,
                 "operatingSystem": operatingSystem,
                 "warmupPairCount": warmupCount,
                 "pairs": timingPairs
-            ] as [String: Any]
+            ]
+            if let runnerClass = ProcessInfo.processInfo.environment["AEGIS_BENCHMARK_RUNNER_CLASS"] {
+                timingEvidence["runnerClass"] = runnerClass
+            }
+            packet["timingEvidence"] = timingEvidence
             let packetData = try JSONSerialization.data(withJSONObject: packet, options: [.sortedKeys])
             print("Technique evidence: \(String(decoding: packetData, as: UTF8.self))")
         }

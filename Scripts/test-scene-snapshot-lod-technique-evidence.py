@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the synthetic LOD technique-selection benchmark and validate its evidence packet."""
+"""Validate synthetic LOD benchmark evidence or compare two saved runs."""
 
 from __future__ import annotations
 
@@ -7,13 +7,16 @@ import copy
 import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 PREFIX = "Technique evidence: "
+PACKET_LINE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}T\S+Z )?" + re.escape(PREFIX))
 FIXTURE_ID = "scene-snapshot-lod-synthetic-v1"
 WORKLOAD_ID = "scene.snapshot.lod.synthetic.v1"
 LOD_ID = "scene.snapshot.lod.screen-space"
@@ -24,6 +27,9 @@ INSTANCE_TIERS = (256, 1024, 4096)
 TIMING_METRICS = ("cpuEncodeMs", "gpuMs", "serialWallMs")
 WARMUP_PAIRS = 5
 MEASURED_PAIRS = 30
+TIMING_PROTOCOL = "scene-snapshot-lod-serial-timing-v1"
+RUNNER_CLASS = re.compile(r"(?:github-hosted|physical|virtual):[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}")
+MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
 class EvidenceError(ValueError):
@@ -31,7 +37,7 @@ class EvidenceError(ValueError):
 
 
 def validate_packet(packet: dict, expected_revision: str) -> None:
-    if packet.get("schemaVersion") != 1:
+    if not isinstance(packet, dict) or type(packet.get("schemaVersion")) is not int or packet["schemaVersion"] != 1:
         raise EvidenceError("unsupported evidence schema")
     if packet.get("engineRevision") != expected_revision or not REVISION.fullmatch(expected_revision):
         raise EvidenceError("evidence revision does not match the tested checkout")
@@ -54,7 +60,8 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
     if not isinstance(packet.get("hardwareScopeID"), str) or not packet["hardwareScopeID"].strip():
         raise EvidenceError("renderer device identity is missing")
     resolution = packet.get("resolution")
-    if not isinstance(resolution, dict) or (resolution.get("width"), resolution.get("height")) != (1280, 720):
+    if (not isinstance(resolution, dict) or type(resolution.get("width")) is not int
+            or type(resolution.get("height")) is not int or (resolution["width"], resolution["height"]) != (1280, 720)):
         raise EvidenceError("unexpected offscreen resolution")
     evidence = packet.get("rendererEvidence")
     if not isinstance(evidence, dict):
@@ -63,7 +70,8 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("readback digest is missing or malformed")
     if evidence.get("matchesFullDetailReadback") is not True:
         raise EvidenceError("selected output did not match the full-detail reference")
-    if evidence.get("redVisiblePixels", 0) <= 100 or evidence.get("greenVisiblePixels", 0) <= 100:
+    if any(type(evidence.get(key)) is not int or evidence[key] <= 100
+           for key in ("redVisiblePixels", "greenVisiblePixels")):
         raise EvidenceError("readback did not contain both expected visible layers")
     full = evidence.get("fullDetailSubmittedTrianglesPerView")
     selected = evidence.get("selectedSubmittedTrianglesPerView")
@@ -162,7 +170,8 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
 
 
 def validate_timing_evidence(evidence: dict) -> None:
-    if not isinstance(evidence, dict) or evidence.get("warmupPairCount") != WARMUP_PAIRS:
+    if (not isinstance(evidence, dict) or type(evidence.get("warmupPairCount")) is not int
+            or evidence["warmupPairCount"] != WARMUP_PAIRS):
         raise EvidenceError("timing evidence or warmup count is missing")
     os_version = evidence.get("operatingSystem")
     if not isinstance(os_version, str) or not os_version.strip():
@@ -180,20 +189,24 @@ def validate_timing_evidence(evidence: dict) -> None:
             if not isinstance(sample, dict):
                 raise EvidenceError(f"invalid timing sample for pair {index}, {path}")
             for metric in TIMING_METRICS:
-                value = sample.get(metric)
+                if metric not in sample or sample[metric] is None:
+                    raise EvidenceError(f"missing timing measurement for pair {index}, {path}.{metric}")
+                value = sample[metric]
                 if (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
                         or (metric != "cpuEncodeMs" and value == 0)):
                     raise EvidenceError(f"invalid timing sample for pair {index}, {path}.{metric}")
+
+
+def timing_percentiles(sorted_values: list) -> tuple[float, float]:
+    count = len(sorted_values)
+    return sorted_values[math.ceil(count * 0.5) - 1], sorted_values[math.ceil(count * 0.95) - 1]
 
 
 def paired_timing_summary(pairs: list) -> dict:
     summary = {}
     for metric in TIMING_METRICS:
         deltas = sorted(pair["lod"][metric] - pair["fullDetail"][metric] for pair in pairs)
-        count = len(deltas)
-        summary[metric] = (deltas[math.ceil(count * 0.5) - 1],
-                           deltas[math.ceil(count * 0.95) - 1],
-                           sum(delta < 0 for delta in deltas))
+        summary[metric] = (*timing_percentiles(deltas), sum(delta < 0 for delta in deltas))
     return summary
 
 
@@ -220,6 +233,87 @@ def paired_timing_report(pairs: list) -> list[str]:
 def canonical_sha256(packet: dict) -> str:
     encoded = json.dumps(packet, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def validated_run(log: str, expected_revision: str | None = None) -> list[dict]:
+    packets = [json.loads(line[match.end():]) for line in log.splitlines()
+               if (match := PACKET_LINE.match(line))]
+    if len(packets) != len(INSTANCE_TIERS):
+        raise EvidenceError(f"expected {len(INSTANCE_TIERS)} ordered LOD tier packets, got {len(packets)}")
+    if expected_revision is None and isinstance(packets[0], dict):
+        expected_revision = packets[0].get("engineRevision")
+    if not isinstance(expected_revision, str) or not REVISION.fullmatch(expected_revision):
+        raise EvidenceError("missing or invalid run revision")
+    for packet in packets:
+        validate_packet(packet, expected_revision)
+    if tuple(packet["instanceCount"] for packet in packets) != INSTANCE_TIERS:
+        raise EvidenceError(f"expected one evidence packet per ordered LOD tier {INSTANCE_TIERS}")
+    return packets
+
+
+def read_saved_run(file: Path) -> list[dict]:
+    with file.open("rb") as handle:
+        raw = handle.read(MAX_LOG_BYTES + 1)
+    if len(raw) > MAX_LOG_BYTES:
+        raise EvidenceError(f"{file}: benchmark log exceeds 2 MiB")
+    try:
+        return validated_run(raw.decode("utf-8"))
+    except ValueError as error:
+        raise EvidenceError(f"{file}: {error}") from error
+
+
+def comparison_context(packets: list[dict]) -> dict:
+    context = {}
+    for packet in packets:
+        timing = packet["timingEvidence"]
+        if timing.get("protocolID") != TIMING_PROTOCOL:
+            raise EvidenceError("missing or unsupported timing protocol")
+        runner = timing.get("runnerClass")
+        if not isinstance(runner, str) or not RUNNER_CLASS.fullmatch(runner):
+            raise EvidenceError("missing or invalid runner class recorded at capture")
+        build = timing.get("buildConfiguration")
+        if build not in ("debug", "release"):
+            raise EvidenceError("missing or invalid build configuration")
+        current = {"runner class": runner, "Metal device": packet["hardwareScopeID"],
+                   "operating system": timing["operatingSystem"], "build configuration": build}
+        if context and current != context:
+            raise EvidenceError("runner, device, OS, or build differs between tiers in one run")
+        context = current
+    return context
+
+
+def validate_comparability(baseline: list[dict], candidate: list[dict]) -> None:
+    baseline_context = comparison_context(baseline)
+    candidate_context = comparison_context(candidate)
+    for field in baseline_context:
+        if baseline_context[field] != candidate_context[field]:
+            raise EvidenceError(f"{field} differs between runs")
+    for before, after in zip(baseline, candidate):
+        tier = before["instanceCount"]
+        if before["fixtureSHA256"] != after["fixtureSHA256"]:
+            raise EvidenceError(f"fixture digest differs at the {tier}-instance tier")
+        for key in ("fullDetailSubmittedTrianglesPerView", "selectedSubmittedTrianglesPerView", "drawCallsPerView"):
+            if before["rendererEvidence"][key] != after["rendererEvidence"][key]:
+                raise EvidenceError(f"renderer workload differs at the {tier}-instance tier")
+
+
+def compare_saved_runs(baseline_file: Path, candidate_file: Path) -> int:
+    baseline = read_saved_run(baseline_file)
+    candidate = read_saved_run(candidate_file)
+    validate_comparability(baseline, candidate)
+    print(f"Baseline {baseline[0]['engineRevision']} → candidate {candidate[0]['engineRevision']}")
+    print("Offscreen timings in milliseconds (baseline → candidate)")
+    for before, after in zip(baseline, candidate):
+        print(f"{before['instanceCount']} instances")
+        for path in ("fullDetail", "lod"):
+            for metric in TIMING_METRICS:
+                base_p50, base_p95 = timing_percentiles(sorted(
+                    pair[path][metric] for pair in before["timingEvidence"]["pairs"]))
+                cand_p50, cand_p95 = timing_percentiles(sorted(
+                    pair[path][metric] for pair in after["timingEvidence"]["pairs"]))
+                print(f"  {path} {metric}: p50 {base_p50:.4f} → {cand_p50:.4f}, "
+                      f"p95 {base_p95:.4f} → {cand_p95:.4f}")
+    return 0
 
 
 class EvidenceValidationTests(unittest.TestCase):
@@ -301,7 +395,10 @@ class EvidenceValidationTests(unittest.TestCase):
                 "recoveredRendererExecutionConfirmed": True,
             },
             "timingEvidence": {
+                "protocolID": TIMING_PROTOCOL,
+                "buildConfiguration": "release",
                 "operatingSystem": "Synthetic OS",
+                "runnerClass": "virtual:synthetic-arm64",
                 "warmupPairCount": 5,
                 "pairs": [
                     {
@@ -423,6 +520,59 @@ class EvidenceValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "did not reuse"):
             validate_packet(packet, "a" * 40)
 
+    def saved_run(self, revision):
+        packets = [self.packet() for _ in INSTANCE_TIERS]
+        for tier, packet in zip(INSTANCE_TIERS, packets):
+            packet["engineRevision"] = revision
+            packet["instanceCount"] = tier
+        return packets
+
+    def compare(self, baseline, candidate):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory, name) for name in ("baseline.log", "candidate.log")]
+            for file, packets, prefix in zip(paths, (baseline, candidate), ("", "2026-12-11T17:23:45.123Z ")):
+                file.write_text("\n".join(prefix + PREFIX + json.dumps(packet) for packet in packets), encoding="utf-8")
+            return subprocess.run([sys.executable, __file__, "--compare", *map(str, paths)],
+                                  capture_output=True, text=True, check=False)
+
+    def test_compares_matching_saved_runs_and_preserves_measured_zero(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        for pair in candidate[0]["timingEvidence"]["pairs"]:
+            pair["fullDetail"]["cpuEncodeMs"] = 0.0
+        result = self.compare(baseline, candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("fullDetail cpuEncodeMs: p50 2.0000 → 0.0000, p95 2.0000 → 0.0000", result.stdout)
+        self.assertIn(f"Baseline {'a' * 40} → candidate {'d' * 40}", result.stdout)
+
+    def test_refuses_incompatible_or_incomplete_runs_without_timing_output(self):
+        baseline = self.saved_run("a" * 40)
+        controls = (
+            ("fixture digest", lambda p: p.__setitem__("fixtureSHA256", "d" * 64)),
+            ("resolution", lambda p: p["resolution"].__setitem__("width", 1920)),
+            ("ordered LOD tier", lambda p: p.__setitem__("instanceCount", 1024)),
+            ("warmup count", lambda p: p["timingEvidence"].__setitem__("warmupPairCount", 4)),
+            ("timing pair trace", lambda p: p["timingEvidence"]["pairs"].pop()),
+            ("execution order", lambda p: p["timingEvidence"]["pairs"][0].__setitem__("firstPath", "fullDetail")),
+            ("timing protocol", lambda p: p["timingEvidence"].__setitem__("protocolID", "other-v1")),
+            ("runner class", lambda p: p["timingEvidence"].__setitem__("runnerClass", "physical:lab")),
+            ("runner class recorded at capture", lambda p: p["timingEvidence"].pop("runnerClass")),
+            ("Metal device", lambda p: p.__setitem__("hardwareScopeID", "Other Metal device")),
+            ("operating system", lambda p: p["timingEvidence"].__setitem__("operatingSystem", "Other OS")),
+            ("build configuration", lambda p: p["timingEvidence"].__setitem__("buildConfiguration", "debug")),
+            ("missing timing measurement", lambda p: p["timingEvidence"]["pairs"][0]["lod"].pop("cpuEncodeMs")),
+            ("missing timing measurement", lambda p: p["timingEvidence"]["pairs"][0]["lod"].__setitem__("cpuEncodeMs", None)),
+        )
+        for message, corrupt in controls:
+            with self.subTest(message=message):
+                candidate = self.saved_run("d" * 40)
+                for packet in candidate:
+                    corrupt(packet)
+                result = self.compare(baseline, candidate)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(result.stdout, "")
+
 
 def run_benchmark(executable: Path, revision: str) -> int:
     if not REVISION.fullmatch(revision):
@@ -437,14 +587,10 @@ def run_benchmark(executable: Path, revision: str) -> int:
         print(completed.stderr, end="", file=sys.stderr)
     if completed.returncode != 0:
         raise SystemExit(completed.returncode)
-    packets = []
-    for line in completed.stdout.splitlines():
-        if line.startswith(PREFIX):
-            packets.append(json.loads(line[len(PREFIX):]))
-    for packet in packets:
-        validate_packet(packet, revision)
-    if tuple(packet["instanceCount"] for packet in packets) != INSTANCE_TIERS:
-        raise SystemExit(f"expected one evidence packet per ordered LOD tier {INSTANCE_TIERS}")
+    packets = validated_run(completed.stdout, revision)
+    if (runner := os.environ.get("AEGIS_BENCHMARK_RUNNER_CLASS")) is not None:
+        if comparison_context(packets)["runner class"] != runner:
+            raise EvidenceError("capture runner class differs from the supplied environment")
     for packet in packets:
         negative_cases = [
             ("mismatched renderer", lambda candidate: candidate.__setitem__("rendererObservedTechniqueID", FULL_ID)),
@@ -476,6 +622,13 @@ if __name__ == "__main__":
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceValidationTests)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         raise SystemExit(0 if result.wasSuccessful() else 1)
+    if len(sys.argv) == 4 and sys.argv[1] == "--compare":
+        try:
+            raise SystemExit(compare_saved_runs(Path(sys.argv[2]), Path(sys.argv[3])))
+        except (OSError, ValueError) as error:
+            print(f"Cannot compare: {error}", file=sys.stderr)
+            raise SystemExit(2) from None
     if len(sys.argv) != 3:
-        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION | --self-test")
+        raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION"
+                         " | --compare BASELINE_LOG CANDIDATE_LOG | --self-test")
     raise SystemExit(run_benchmark(Path(sys.argv[1]), sys.argv[2]))

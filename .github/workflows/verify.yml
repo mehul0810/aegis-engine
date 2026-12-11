@@ -79,10 +79,11 @@ jobs:
             echo '::notice::MetalFX temporal scaler is explicitly unsupported on this hosted device; the renderer pilot did not run.'
           fi
       - name: Qualify selected generic scene LOD technique on Metal
-        run: >-
-          python3 Scripts/test-scene-snapshot-lod-technique-evidence.py
-          "$(swift build -c release --show-bin-path)/aegis-benchmark"
-          "$(git rev-parse HEAD)"
+        run: |
+          python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --self-test
+          AEGIS_BENCHMARK_RUNNER_CLASS="github-hosted:macos-26:$(uname -m)" \
+            python3 Scripts/test-scene-snapshot-lod-technique-evidence.py \
+            "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"
       - name: Compare generic scene frustum culling on Metal
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-culling-report

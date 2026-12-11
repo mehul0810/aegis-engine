@@ -47,6 +47,14 @@ For revision-bound timing pairs, run `python3 Scripts/test-scene-snapshot-lod-te
 
 For each metric the checker also reports paired p50 and how often LOD was faster in the 15 LOD-first pairs and the 15 full-detail-first pairs. It flags opposite median signs because the pooled result can hide a reversal between the two orders. Treat this split as a diagnostic for the run. It cannot isolate the effect of execution order from other changes during sampling.
 
+To compare two saved runs offline, first capture each built revision with `AEGIS_BENCHMARK_RUNNER_CLASS` set when invoking the checker. Use the same label for the same capture environment, for example `virtual:lab-arm64`. GitHub Actions labels its existing hosted runner with its image and architecture. Save each command's stdout or download the plain GitHub Actions job log. Then run:
+
+```sh
+python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --compare baseline.log candidate.log
+```
+
+The checker requires all three ordered tiers and matching fixture digests, resolution, submission counts, timing protocol, build configuration, runner class, Metal device label, and OS. It reports p50 and p95 for the same path and metric across both revisions only after both logs pass. A missing sample blocks the comparison. A measured zero CPU encode time is valid. The additive `timingEvidence` fields keep existing single-run evidence readable. Older packets without the timing protocol or capture-time runner label are ineligible for comparison. Runner labels describe the recorded environment, with no hardware attestation. Matching hosted logs support diagnostics for those runs. Physical performance still needs physical captures.
+
 Three release runs on 2026-12-01 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. The table shows the minimum–maximum p50 and p95 values across those runs; GPU p99 shows the full range. LOD submitted 256× fewer triangles at every tier. CPU encode p50 was higher for LOD in every paired run; GPU p50 and serial wall p50 were lower in every paired run, but p95 tails varied substantially:
 
 | Instances | Path | Submitted triangles/view | CPU encode p50 / p95 (ms), range | GPU p50 / p95 / p99 (ms), range | Serial wall p50 / p95 (ms), range |
