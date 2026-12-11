@@ -351,14 +351,21 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         }
         await fulfillment(of: [started], timeout: 3)
 
+        let clock = ContinuousClock()
         for _ in 0..<128 {
             let waiter = Task { await system.drain(timeout: 60) }
-            for _ in 0..<1_000 where system.pendingDrainWaiterCount == 0 { await Task.yield() }
-            XCTAssertEqual(system.pendingDrainWaiterCount, 1)
+            let admissionDeadline = clock.now.advanced(by: .seconds(3))
+            // Yielding does not guarantee another task runs. Observe its registration before canceling it.
+            while system.pendingDrainWaiterCount == 0 && clock.now < admissionDeadline {
+                await Task.yield()
+            }
+            let registered = system.pendingDrainWaiterCount
+            XCTAssertEqual(registered, 1)
             waiter.cancel()
             let result = await waiter.value
             XCTAssertEqual(result, .cancelled)
             XCTAssertEqual(system.pendingDrainWaiterCount, 0)
+            if registered != 1 { break }
         }
 
         await gate.release()
