@@ -115,7 +115,7 @@ final class ResourceResidencyBudgetTests: XCTestCase {
     func testSustainedRetirementPressureRejectsOvercommitAndRecoversAfterCompletion() throws {
         let budget = ResourceResidencyBudget(limits: try limits(resident: 64, retirement: 32,
                                                                 totalEstimated: 64, totalLogical: 64,
-                                                                maxLeases: 2))
+                                                                maxLeases: 3))
         let resource = try estimate(logical: 32, estimated: 32)
         let excess = try estimate(logical: 1, estimated: 1)
 
