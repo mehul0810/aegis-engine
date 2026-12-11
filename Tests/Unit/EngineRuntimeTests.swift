@@ -6,6 +6,26 @@ import simd
 final class EngineRuntimeTests: XCTestCase {
     private final class MarkerResource {}
 
+    // Access stays on the test's lifecycle caller, including synchronous subsystem hooks.
+    private final class StartupRegistration: @unchecked Sendable {
+        enum Failure: Error, Equatable { case unavailable }
+
+        weak var runtime: EngineRuntime?
+        private(set) weak var resource: MarkerResource?
+        private(set) var handles: [EngineResourceHandle<MarkerResource>] = []
+
+        func register() throws {
+            let runtime = try XCTUnwrap(self.runtime)
+            let marker = MarkerResource()
+            handles.append(try runtime.retainResource(marker))
+            resource = marker
+        }
+
+        func startDependent() throws {
+            if handles.count == 1 { throw Failure.unavailable }
+        }
+    }
+
     private final class LockedFlag: @unchecked Sendable {
         private let lock = NSLock()
         private var storage = false
@@ -146,6 +166,54 @@ final class EngineRuntimeTests: XCTestCase {
         XCTAssertNil(weakMarker)
         handle.release()
         XCTAssertNil(handle.resource)
+    }
+
+    func testRetryAfterStartupRollbackIsolatesStaleResourceHandles() throws {
+        let registration = StartupRegistration()
+        let runtime = try EngineRuntime(configuration: configuration(maximumOwnedResources: 1), subsystems: [
+            EngineSubsystem(identifier: "resource", start: { try registration.register() }, stop: {}),
+            EngineSubsystem(identifier: "dependent", dependencies: ["resource"],
+                            start: { try registration.startDependent() }, stop: {})
+        ])
+        registration.runtime = runtime
+
+        XCTAssertThrowsError(try runtime.start()) { error in
+            let failure = error as? EngineSubsystemStartFailure
+            XCTAssertEqual(failure?.subsystemIdentifier, "dependent")
+            XCTAssertEqual(failure?.underlyingError as? StartupRegistration.Failure, .unavailable)
+            XCTAssertEqual(failure?.rolledBackSubsystems, ["dependent", "resource"])
+        }
+        let stale = try XCTUnwrap(registration.handles.first)
+        let afterRollback = runtime.ownedResourceCount
+        XCTAssertEqual(runtime.state, .created)
+        XCTAssertEqual(afterRollback, 0)
+        XCTAssertNil(stale.resource)
+        XCTAssertNil(registration.resource, "Rollback must drop the registered object even if its handle survives.")
+
+        try runtime.start()
+        XCTAssertEqual(runtime.state, .running)
+        XCTAssertEqual(registration.handles.count, 2)
+        let current = try XCTUnwrap(registration.handles.last)
+        XCTAssertNil(stale.resource, "A failed startup handle must not resolve the new registration.")
+        stale.release()
+        let afterStaleRelease = runtime.ownedResourceCount
+        XCTAssertEqual(afterStaleRelease, 1)
+        XCTAssertNotNil(current.resource)
+        XCTAssertTrue(current.resource === registration.resource)
+        XCTAssertThrowsError(try runtime.retainResource(MarkerResource())) {
+            XCTAssertEqual($0 as? EngineRuntimeError, .ownedResourceLimitReached(limit: 1))
+        }
+
+        let shutdown = runtime.shutdown()
+        XCTAssertTrue(shutdown.completed)
+        XCTAssertEqual(shutdown.releasedResourceCount, 1)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(current.resource)
+        XCTAssertNil(registration.resource)
+        let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
+        print("Runtime startup retry: fixture=startup-resource-retry-v1 revision=\(revision) "
+              + "ownedAfterRollback=\(afterRollback) ownedAfterStaleRelease=\(afterStaleRelease) "
+              + "releasedOnShutdown=\(shutdown.releasedResourceCount) finalOwned=\(runtime.ownedResourceCount)")
     }
 
     func testReleasingAHandleDropsItsResourceBeforeSessionShutdown() throws {
