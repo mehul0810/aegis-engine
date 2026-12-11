@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import json
@@ -24,6 +25,7 @@ FULL_ID = "scene.snapshot.full-detail"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
 INSTANCE_TIERS = (256, 1024, 4096)
+TIMING_PATHS = ("fullDetail", "lod")
 TIMING_METRICS = ("cpuEncodeMs", "gpuMs", "serialWallMs")
 WARMUP_PAIRS = 5
 MEASURED_PAIRS = 30
@@ -184,7 +186,7 @@ def validate_timing_evidence(evidence: dict) -> None:
         if (not isinstance(pair, dict) or type(pair.get("pairIndex")) is not int
                 or pair["pairIndex"] != index or pair.get("firstPath") != first_path):
             raise EvidenceError(f"timing pair {index} has the wrong index or execution order")
-        for path in ("fullDetail", "lod"):
+        for path in TIMING_PATHS:
             sample = pair.get(path)
             if not isinstance(sample, dict):
                 raise EvidenceError(f"invalid timing sample for pair {index}, {path}")
@@ -297,11 +299,17 @@ def validate_comparability(baseline: list[dict], candidate: list[dict]) -> None:
                 raise EvidenceError(f"renderer workload differs at the {tier}-instance tier")
 
 
+def paired_sample_values(packet: dict) -> list[tuple]:
+    # Keep both paths in each tuple so sorting preserves the measurements made together.
+    return sorted(tuple(pair[path][metric] for path in TIMING_PATHS for metric in TIMING_METRICS)
+                  for pair in packet["timingEvidence"]["pairs"])
+
+
 def comparison_tiers(baseline: list[dict], candidate: list[dict]) -> list[dict]:
     tiers = []
     for before, after in zip(baseline, candidate):
         measurements = []
-        for path in ("fullDetail", "lod"):
+        for path in TIMING_PATHS:
             for metric in TIMING_METRICS:
                 base = timing_percentiles(sorted(
                     pair[path][metric] for pair in before["timingEvidence"]["pairs"]))
@@ -327,7 +335,8 @@ def write_comparison_receipt(file: Path, receipt: dict) -> None:
         os.link(staged, file)
 
 
-def compare_saved_runs(baseline_file: Path, candidate_file: Path, receipt_file: Path | None = None) -> int:
+def compare_saved_runs(baseline_file: Path, candidate_file: Path, receipt_file: Path | None = None,
+                       *, require_distinct_timings: bool = False) -> int:
     baseline, baseline_digest = read_saved_run(baseline_file)
     candidate, candidate_digest = read_saved_run(candidate_file)
     baseline_revision = baseline[0]["engineRevision"]
@@ -350,9 +359,20 @@ def compare_saved_runs(baseline_file: Path, candidate_file: Path, receipt_file: 
             write_comparison_receipt(receipt_file, receipt)
         raise
 
+    receipt["compatibility"] = {"verdict": "comparable"}
+    if require_distinct_timings:
+        identical_tiers = [before["instanceCount"] for before, after in zip(baseline, candidate)
+                           if paired_sample_values(before) == paired_sample_values(after)]
+        receipt["distinctTimingCheck"] = {"verdict": "rejected" if identical_tiers else "passed",
+                                          "identicalInstanceTiers": identical_tiers}
+        if identical_tiers:
+            if receipt_file is not None:
+                write_comparison_receipt(receipt_file, receipt)
+            tiers = ", ".join(map(str, identical_tiers))
+            raise EvidenceError(f"identical measured timing samples at instance tiers {tiers}")
+
     tiers = comparison_tiers(baseline, candidate)
     if receipt_file is not None:
-        receipt["compatibility"] = {"verdict": "comparable"}
         receipt["timingProtocol"] = TIMING_PROTOCOL
         receipt["measuredPairsPerTier"] = MEASURED_PAIRS
         receipt["tiers"] = tiers
@@ -695,6 +715,59 @@ class EvidenceValidationTests(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertEqual(paths[0].read_bytes(), original)
 
+    def test_distinct_timings_accepts_changed_samples_at_all_tiers(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        for packet in candidate:
+            packet["timingEvidence"]["pairs"][0]["lod"]["gpuMs"] += 0.5
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, baseline, candidate)
+            receipt_path = Path(directory, "receipt.json")
+            strict = self.compare_paths(paths, "--receipt-json", str(receipt_path), "--require-distinct-timings")
+            self.assertEqual(strict.returncode, 0, strict.stderr)
+            self.assertEqual(strict.stdout, self.compare_paths(paths).stdout)
+            receipt = json.loads(receipt_path.read_bytes())
+            self.assertEqual(receipt["distinctTimingCheck"], {"verdict": "passed", "identicalInstanceTiers": []})
+
+    def test_distinct_timings_rejects_repackaged_replay_without_changing_default(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        for packet in candidate:
+            pairs = packet["timingEvidence"]["pairs"]
+            for pair, source in zip(pairs, reversed(copy.deepcopy(pairs))):
+                for path in TIMING_PATHS:
+                    pair[path] = source[path]
+                pair["fullDetail"]["cpuEncodeMs"] = 2  # Numerically equal to the baseline's 2.0.
+                pair["captureNote"] = "repackaged"
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, baseline, candidate)
+            receipt_path = Path(directory, "receipt.json")
+            ordinary = self.compare_paths([paths[0], paths[0]])
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            self.assertIn("Offscreen timings", ordinary.stdout)
+            strict = self.compare_paths(paths, "--require-distinct-timings", "--receipt-json", str(receipt_path))
+            self.assertEqual(strict.returncode, 2, strict.stderr)
+            self.assertEqual(strict.stdout, "")
+            self.assertIn("identical measured timing samples at instance tiers 256, 1024, 4096", strict.stderr)
+            receipt = json.loads(receipt_path.read_bytes())
+            self.assertEqual(receipt["compatibility"], {"verdict": "comparable"})
+            self.assertEqual(receipt["distinctTimingCheck"], {"verdict": "rejected",
+                                                             "identicalInstanceTiers": [256, 1024, 4096]})
+            self.assertNotEqual(receipt["baseline"]["captureSHA256"], receipt["candidate"]["captureSHA256"])
+            self.assertNotIn("tiers", receipt)
+
+    def test_distinct_timings_rejects_one_identical_tier(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        for packet in (candidate[0], candidate[2]):
+            packet["timingEvidence"]["pairs"][0]["lod"]["gpuMs"] += 0.5
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, baseline, candidate)
+            strict = self.compare_paths(paths, "--require-distinct-timings")
+            self.assertEqual(strict.returncode, 2, strict.stderr)
+            self.assertEqual(strict.stdout, "")
+            self.assertTrue(strict.stderr.rstrip().endswith("identical measured timing samples at instance tiers 1024"))
+
 
 def run_benchmark(executable: Path, revision: str) -> str:
     if not REVISION.fullmatch(revision):
@@ -779,15 +852,16 @@ if __name__ == "__main__":
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         raise SystemExit(0 if result.wasSuccessful() else 1)
     if sys.argv[1:2] == ["--compare"]:
-        if len(sys.argv) == 4:
-            receipt_file = None
-        elif len(sys.argv) == 6 and sys.argv[4] == "--receipt-json":
-            receipt_file = Path(sys.argv[5])
-        else:
-            raise SystemExit(f"Usage: {Path(sys.argv[0]).name} --compare BASELINE_LOG CANDIDATE_LOG"
-                             " [--receipt-json FILE]")
+        parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} --compare", allow_abbrev=False)
+        parser.add_argument("baseline_log", type=Path)
+        parser.add_argument("candidate_log", type=Path)
+        parser.add_argument("--receipt-json", type=Path, metavar="FILE")
+        parser.add_argument("--require-distinct-timings", action="store_true",
+                            help="reject a matching set of measured pairs at any instance tier")
+        options = parser.parse_args(sys.argv[2:])
         try:
-            raise SystemExit(compare_saved_runs(Path(sys.argv[2]), Path(sys.argv[3]), receipt_file))
+            raise SystemExit(compare_saved_runs(options.baseline_log, options.candidate_log, options.receipt_json,
+                                                require_distinct_timings=options.require_distinct_timings))
         except (OSError, ValueError) as error:
             print(f"Cannot compare: {error}", file=sys.stderr)
             raise SystemExit(2) from None
@@ -799,6 +873,6 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if len(sys.argv) != 3:
         raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION"
-                         " | --compare BASELINE_LOG CANDIDATE_LOG [--receipt-json FILE]"
+                         " | --compare BASELINE_LOG CANDIDATE_LOG [--receipt-json FILE] [--require-distinct-timings]"
                          " | --verify-two-captures AEGIS_BENCHMARK ENGINE_REVISION | --self-test")
     run_benchmark(Path(sys.argv[1]), sys.argv[2])
