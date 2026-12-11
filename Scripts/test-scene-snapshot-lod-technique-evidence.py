@@ -251,13 +251,13 @@ def validated_run(log: str, expected_revision: str | None = None) -> list[dict]:
     return packets
 
 
-def read_saved_run(file: Path) -> list[dict]:
+def read_saved_run(file: Path) -> tuple[list[dict], str]:
     with file.open("rb") as handle:
         raw = handle.read(MAX_LOG_BYTES + 1)
     if len(raw) > MAX_LOG_BYTES:
         raise EvidenceError(f"{file}: benchmark log exceeds 2 MiB")
     try:
-        return validated_run(raw.decode("utf-8"))
+        return validated_run(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
     except ValueError as error:
         raise EvidenceError(f"{file}: {error}") from error
 
@@ -297,22 +297,74 @@ def validate_comparability(baseline: list[dict], candidate: list[dict]) -> None:
                 raise EvidenceError(f"renderer workload differs at the {tier}-instance tier")
 
 
-def compare_saved_runs(baseline_file: Path, candidate_file: Path) -> int:
-    baseline = read_saved_run(baseline_file)
-    candidate = read_saved_run(candidate_file)
-    validate_comparability(baseline, candidate)
-    print(f"Baseline {baseline[0]['engineRevision']} → candidate {candidate[0]['engineRevision']}")
-    print("Offscreen timings in milliseconds (baseline → candidate)")
+def comparison_tiers(baseline: list[dict], candidate: list[dict]) -> list[dict]:
+    tiers = []
     for before, after in zip(baseline, candidate):
-        print(f"{before['instanceCount']} instances")
+        measurements = []
         for path in ("fullDetail", "lod"):
             for metric in TIMING_METRICS:
-                base_p50, base_p95 = timing_percentiles(sorted(
+                base = timing_percentiles(sorted(
                     pair[path][metric] for pair in before["timingEvidence"]["pairs"]))
-                cand_p50, cand_p95 = timing_percentiles(sorted(
+                cand = timing_percentiles(sorted(
                     pair[path][metric] for pair in after["timingEvidence"]["pairs"]))
-                print(f"  {path} {metric}: p50 {base_p50:.4f} → {cand_p50:.4f}, "
-                      f"p95 {base_p95:.4f} → {cand_p95:.4f}")
+                measurements.append({
+                    "path": path,
+                    "metric": metric,
+                    **{name: {"baseline": first, "candidate": second, "delta": second - first}
+                       for name, first, second in zip(("p50", "p95"), base, cand)},
+                })
+        tiers.append({"instanceCount": before["instanceCount"], "resolution": before["resolution"],
+                      "fixtureSHA256": before["fixtureSHA256"], "measurements": measurements})
+    return tiers
+
+
+def write_comparison_receipt(file: Path, receipt: dict) -> None:
+    encoded = json.dumps(receipt, allow_nan=False, indent=2, sort_keys=True) + "\n"
+    # Place the completed file at its destination without replacing an existing path.
+    with tempfile.TemporaryDirectory(prefix=".aegis-lod-receipt-", dir=file.parent) as directory:
+        staged = Path(directory, "receipt.json")
+        staged.write_text(encoded, encoding="utf-8")
+        os.link(staged, file)
+
+
+def compare_saved_runs(baseline_file: Path, candidate_file: Path, receipt_file: Path | None = None) -> int:
+    baseline, baseline_digest = read_saved_run(baseline_file)
+    candidate, candidate_digest = read_saved_run(candidate_file)
+    baseline_revision = baseline[0]["engineRevision"]
+    candidate_revision = candidate[0]["engineRevision"]
+    receipt = {
+        "kind": "aegis-lod-comparison",
+        "schemaVersion": 1,
+        "workloadID": WORKLOAD_ID,
+        "unit": "milliseconds",
+        "percentileMethod": "nearest_rank",
+        "deltaConvention": "candidate_minus_baseline",
+        "baseline": {"engineRevision": baseline_revision, "captureSHA256": baseline_digest},
+        "candidate": {"engineRevision": candidate_revision, "captureSHA256": candidate_digest},
+    }
+    try:
+        validate_comparability(baseline, candidate)
+    except EvidenceError as error:
+        if receipt_file is not None:
+            receipt["compatibility"] = {"verdict": "incompatible", "reason": str(error)}
+            write_comparison_receipt(receipt_file, receipt)
+        raise
+
+    tiers = comparison_tiers(baseline, candidate)
+    if receipt_file is not None:
+        receipt["compatibility"] = {"verdict": "comparable"}
+        receipt["timingProtocol"] = TIMING_PROTOCOL
+        receipt["measuredPairsPerTier"] = MEASURED_PAIRS
+        receipt["tiers"] = tiers
+        write_comparison_receipt(receipt_file, receipt)
+    print(f"Baseline {baseline_revision} → candidate {candidate_revision}")
+    print("Offscreen timings in milliseconds (baseline → candidate)")
+    for tier in tiers:
+        print(f"{tier['instanceCount']} instances")
+        for row in tier["measurements"]:
+            p50, p95 = row["p50"], row["p95"]
+            print(f"  {row['path']} {row['metric']}: p50 {p50['baseline']:.4f} → {p50['candidate']:.4f}, "
+                  f"p95 {p95['baseline']:.4f} → {p95['candidate']:.4f}")
     return 0
 
 
@@ -527,13 +579,19 @@ class EvidenceValidationTests(unittest.TestCase):
             packet["instanceCount"] = tier
         return packets
 
+    def write_compare_logs(self, directory, baseline, candidate):
+        paths = [Path(directory, name) for name in ("baseline.log", "candidate.log")]
+        for file, packets, prefix in zip(paths, (baseline, candidate), ("", "2026-12-11T17:23:45.123Z ")):
+            file.write_bytes("\r\n".join(prefix + PREFIX + json.dumps(packet) for packet in packets).encode("utf-8"))
+        return paths
+
+    def compare_paths(self, paths, *options):
+        return subprocess.run([sys.executable, __file__, "--compare", *map(str, paths), *options],
+                              capture_output=True, text=True, check=False)
+
     def compare(self, baseline, candidate):
         with tempfile.TemporaryDirectory() as directory:
-            paths = [Path(directory, name) for name in ("baseline.log", "candidate.log")]
-            for file, packets, prefix in zip(paths, (baseline, candidate), ("", "2026-12-11T17:23:45.123Z ")):
-                file.write_text("\n".join(prefix + PREFIX + json.dumps(packet) for packet in packets), encoding="utf-8")
-            return subprocess.run([sys.executable, __file__, "--compare", *map(str, paths)],
-                                  capture_output=True, text=True, check=False)
+            return self.compare_paths(self.write_compare_logs(directory, baseline, candidate))
 
     def test_compares_matching_saved_runs_and_preserves_measured_zero(self):
         baseline = self.saved_run("a" * 40)
@@ -572,6 +630,70 @@ class EvidenceValidationTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_receipt_binds_exact_log_bytes_and_reports_signed_percentiles(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        for index, pair in enumerate(candidate[0]["timingEvidence"]["pairs"]):
+            pair["fullDetail"]["gpuMs"] += -1 if index < 28 else 2
+            pair["fullDetail"]["cpuEncodeMs"] = 0
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, baseline, candidate)
+            receipt_path = Path(directory, "receipt.json")
+            plain = self.compare_paths(paths)
+            self.assertFalse(receipt_path.exists())
+            result = self.compare_paths(paths, "--receipt-json", str(receipt_path))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, plain.stdout)
+            receipt = json.loads(receipt_path.read_bytes())
+            self.assertEqual(receipt["kind"], "aegis-lod-comparison")
+            self.assertEqual(receipt["schemaVersion"], 1)
+            self.assertEqual(receipt["compatibility"], {"verdict": "comparable"})
+            self.assertEqual(receipt["unit"], "milliseconds")
+            self.assertEqual(receipt["deltaConvention"], "candidate_minus_baseline")
+            self.assertEqual(receipt["percentileMethod"], "nearest_rank")
+            for role, path, revision in zip(("baseline", "candidate"), paths, ("a" * 40, "d" * 40)):
+                self.assertEqual(receipt[role], {"engineRevision": revision,
+                                                "captureSHA256": hashlib.sha256(path.read_bytes()).hexdigest()})
+            self.assertEqual([tier["instanceCount"] for tier in receipt["tiers"]], [256, 1024, 4096])
+            self.assertTrue(all(len(tier["measurements"]) == 6 for tier in receipt["tiers"]))
+            rows = {(row["path"], row["metric"]): row for row in receipt["tiers"][0]["measurements"]}
+            gpu = rows[("fullDetail", "gpuMs")]
+            self.assertEqual(gpu["p50"], {"baseline": 18, "candidate": 17, "delta": -1})
+            self.assertEqual(gpu["p95"], {"baseline": 32, "candidate": 34, "delta": 2})
+            self.assertEqual(rows[("fullDetail", "cpuEncodeMs")]["p50"]["candidate"], 0)
+
+    def test_incompatible_receipt_omits_measurements_and_invalid_input_omits_receipt(self):
+        baseline = self.saved_run("a" * 40)
+        candidate = self.saved_run("d" * 40)
+        candidate[0]["fixtureSHA256"] = "d" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, baseline, candidate)
+            receipt_path = Path(directory, "receipt.json")
+            result = self.compare_paths(paths, "--receipt-json", str(receipt_path))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+            receipt = json.loads(receipt_path.read_bytes())
+            self.assertEqual(receipt["compatibility"], {"verdict": "incompatible",
+                                                        "reason": "fixture digest differs at the 256-instance tier"})
+            self.assertNotIn("tiers", receipt)
+            self.assertEqual(receipt["candidate"]["captureSHA256"], hashlib.sha256(paths[1].read_bytes()).hexdigest())
+
+            paths[1].write_bytes(b"truncated capture\n")
+            invalid_path = Path(directory, "invalid.json")
+            result = self.compare_paths(paths, "--receipt-json", str(invalid_path))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertFalse(invalid_path.exists())
+
+    def test_receipt_cannot_overwrite_an_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_compare_logs(directory, self.saved_run("a" * 40), self.saved_run("d" * 40))
+            original = paths[0].read_bytes()
+            result = self.compare_paths(paths, "--receipt-json", str(paths[0]))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(paths[0].read_bytes(), original)
 
 
 def run_benchmark(executable: Path, revision: str) -> str:
@@ -628,7 +750,7 @@ def verify_two_captures(executable: Path, revision: str) -> None:
         for index, log in enumerate((baseline, candidate), start=1):
             print(f"Begin LOD capture {index}/2", flush=True)
             log.write_text(run_benchmark(executable, revision), encoding="utf-8")
-            packets = read_saved_run(log)
+            packets, _ = read_saved_run(log)
             digest = canonical_sha256({"timingPairsByTier": [p["timingEvidence"]["pairs"] for p in packets]})
             timing_digests.append(digest)
             print(f"LOD capture {index}/2 timing SHA-256: {digest}")
@@ -640,7 +762,7 @@ def verify_two_captures(executable: Path, revision: str) -> None:
         subprocess.run([*cli, str(candidate)], check=True)
         print("Independent LOD capture comparison accepted")
 
-        packets = read_saved_run(candidate)
+        packets, _ = read_saved_run(candidate)
         original = packets[0]["fixtureSHA256"]
         packets[0]["fixtureSHA256"] = ("1" if original[0] == "0" else "0") + original[1:]
         mismatched.write_text("".join(PREFIX + json.dumps(packet) + "\n" for packet in packets), encoding="utf-8")
@@ -656,9 +778,16 @@ if __name__ == "__main__":
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceValidationTests)
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         raise SystemExit(0 if result.wasSuccessful() else 1)
-    if len(sys.argv) == 4 and sys.argv[1] == "--compare":
+    if sys.argv[1:2] == ["--compare"]:
+        if len(sys.argv) == 4:
+            receipt_file = None
+        elif len(sys.argv) == 6 and sys.argv[4] == "--receipt-json":
+            receipt_file = Path(sys.argv[5])
+        else:
+            raise SystemExit(f"Usage: {Path(sys.argv[0]).name} --compare BASELINE_LOG CANDIDATE_LOG"
+                             " [--receipt-json FILE]")
         try:
-            raise SystemExit(compare_saved_runs(Path(sys.argv[2]), Path(sys.argv[3])))
+            raise SystemExit(compare_saved_runs(Path(sys.argv[2]), Path(sys.argv[3]), receipt_file))
         except (OSError, ValueError) as error:
             print(f"Cannot compare: {error}", file=sys.stderr)
             raise SystemExit(2) from None
@@ -670,6 +799,6 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if len(sys.argv) != 3:
         raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION"
-                         " | --compare BASELINE_LOG CANDIDATE_LOG"
+                         " | --compare BASELINE_LOG CANDIDATE_LOG [--receipt-json FILE]"
                          " | --verify-two-captures AEGIS_BENCHMARK ENGINE_REVISION | --self-test")
     run_benchmark(Path(sys.argv[1]), sys.argv[2])
