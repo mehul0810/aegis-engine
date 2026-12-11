@@ -43,6 +43,8 @@ Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-lod
 
 The hosted Metal workflow runs this report to catch image or submission regressions. Its timings are runner-specific and are not a reference Apple Silicon result. The fixture does not measure authored geometry, transition stability, display cadence, thermals, or production performance.
 
+For revision-bound timing pairs, run `python3 Scripts/test-scene-snapshot-lod-technique-evidence.py "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"` after building that revision. Each tier's JSON retains all 30 measured pairs in execution order, with the first path and both paths' CPU encode, GPU command-buffer, and serial wall times. The checker reports nearest-rank p50 and p95 of the per-pair LOD minus full-detail deltas, plus the number of pairs where LOD was faster. Negative deltas favor LOD. Use these to inspect within-run variation alongside the per-path percentiles. CI checks completeness, ordering, and valid measurements without gating on speed.
+
 Three release runs on 2026-12-01 passed the readback and submission checks on an Apple M1 Max with macOS 27.0.1. The table shows the minimum–maximum p50 and p95 values across those runs; GPU p99 shows the full range. LOD submitted 256× fewer triangles at every tier. CPU encode p50 was higher for LOD in every paired run; GPU p50 and serial wall p50 were lower in every paired run, but p95 tails varied substantially:
 
 | Instances | Path | Submitted triangles/view | CPU encode p50 / p95 (ms), range | GPU p50 / p95 / p99 (ms), range | Serial wall p50 / p95 (ms), range |

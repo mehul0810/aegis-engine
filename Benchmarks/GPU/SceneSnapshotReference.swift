@@ -301,7 +301,8 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
     }
 
     print("Generic scene snapshot LOD comparison (offscreen, synthetic)")
-    print("Device: \(device.name); OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+    let operatingSystem = ProcessInfo.processInfo.operatingSystemVersionString
+    print("Device: \(device.name); OS: \(operatingSystem)")
     if let engineRevision {
         guard engineRevision.count == 40,
               engineRevision.allSatisfy({ $0.isHexDigit }) else {
@@ -339,6 +340,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
             throw SceneSnapshotReferenceError.image("LOD tier \(instanceCount) changed pixels, layers, or submission counts")
         }
 
+        var evidencePacket: [String: Any]?
         if let engineRevision {
             let expectedFullTriangles = fullTriangleCount * visiblePerView
             let expectedCoarseTriangles = coarseTriangleCount * visiblePerView
@@ -513,7 +515,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                 geometricErrorMeters: geometricErrorMeters,
                 repeatedEvidenceFrameCount: repeatedEvidenceFrameCount
             )
-            let packet: [String: Any] = [
+            evidencePacket = [
                 "schemaVersion": 1,
                 "engineRevision": engineRevision,
                 "workloadID": "scene.snapshot.lod.synthetic.v1",
@@ -565,14 +567,10 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                 ],
                 "result": "passed"
             ]
-            let packetData = try JSONSerialization.data(withJSONObject: packet, options: [.sortedKeys])
-            print("Technique evidence: \(String(decoding: packetData, as: UTF8.self))")
         }
 
-        var fullSamples: [SceneSnapshotSample] = []
-        var lodSamples: [SceneSnapshotSample] = []
-        fullSamples.reserveCapacity(sampleCount)
-        lodSamples.reserveCapacity(sampleCount)
+        var measuredPairs: [(full: SceneSnapshotSample, lod: SceneSnapshotSample, fullFirst: Bool)] = []
+        measuredPairs.reserveCapacity(sampleCount)
         for pair in 0..<(warmupCount + sampleCount) {
             let measure = pair >= warmupCount
             let fullFirst = pair.isMultiple(of: 2)
@@ -602,15 +600,35 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                 throw SceneSnapshotReferenceError.image("LOD tier \(instanceCount) submission counts changed during measurement")
             }
             if measure {
-                fullSamples.append(fullSample)
-                lodSamples.append(lodSample)
+                measuredPairs.append((full: fullSample, lod: lodSample, fullFirst: fullFirst))
             }
         }
 
-        try printLODComparisonSamples("full", instanceCount: instanceCount, samples: fullSamples)
-        try printLODComparisonSamples("lod", instanceCount: instanceCount, samples: lodSamples)
+        try printLODComparisonSamples("full", instanceCount: instanceCount, samples: measuredPairs.map { $0.full })
+        try printLODComparisonSamples("lod", instanceCount: instanceCount, samples: measuredPairs.map { $0.lod })
+        if var packet = evidencePacket {
+            let timingPairs: [[String: Any]] = measuredPairs.enumerated().map { index, pair in
+                ["pairIndex": index,
+                 "firstPath": pair.fullFirst ? "fullDetail" : "lod",
+                 "fullDetail": lodTimingSample(pair.full),
+                 "lod": lodTimingSample(pair.lod)]
+            }
+            packet["timingEvidence"] = [
+                "operatingSystem": operatingSystem,
+                "warmupPairCount": warmupCount,
+                "pairs": timingPairs
+            ] as [String: Any]
+            let packetData = try JSONSerialization.data(withJSONObject: packet, options: [.sortedKeys])
+            print("Technique evidence: \(String(decoding: packetData, as: UTF8.self))")
+        }
     }
     print("Matched synthetic geometry and serial timing only; this does not establish authored-scene image quality, target-device speedup, display cadence, sustained thermals, or production performance.")
+}
+
+private func lodTimingSample(_ sample: SceneSnapshotSample) -> [String: Double] {
+    ["cpuEncodeMs": sample.encodeMilliseconds,
+     "gpuMs": sample.gpuMilliseconds,
+     "serialWallMs": sample.wallMilliseconds]
 }
 
 private func selectSyntheticLODTechnique(engineRevision: String, deviceName: String,

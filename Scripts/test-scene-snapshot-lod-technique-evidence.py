@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -19,6 +20,10 @@ LOD_ID = "scene.snapshot.lod.screen-space"
 FULL_ID = "scene.snapshot.full-detail"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
+INSTANCE_TIERS = (256, 1024, 4096)
+TIMING_METRICS = ("cpuEncodeMs", "gpuMs", "serialWallMs")
+WARMUP_PAIRS = 5
+MEASURED_PAIRS = 30
 
 
 class EvidenceError(ValueError):
@@ -32,6 +37,8 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("evidence revision does not match the tested checkout")
     if packet.get("workloadID") != WORKLOAD_ID or packet.get("fixtureID") != FIXTURE_ID:
         raise EvidenceError("unexpected workload or fixture identity")
+    if type(packet.get("instanceCount")) is not int or packet["instanceCount"] not in INSTANCE_TIERS:
+        raise EvidenceError("unexpected LOD instance tier")
     if not isinstance(packet.get("fixtureSHA256"), str) or not SHA256.fullmatch(packet["fixtureSHA256"]):
         raise EvidenceError("fixture digest is missing or malformed")
     if packet.get("qualification") != "qualified" or packet.get("result") != "passed":
@@ -151,6 +158,43 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("fallback renderer execution was not confirmed")
     if controls.get("recoveredRendererExecutionConfirmed") is not True:
         raise EvidenceError("recovered renderer execution was not confirmed")
+    validate_timing_evidence(packet.get("timingEvidence"))
+
+
+def validate_timing_evidence(evidence: dict) -> None:
+    if not isinstance(evidence, dict) or evidence.get("warmupPairCount") != WARMUP_PAIRS:
+        raise EvidenceError("timing evidence or warmup count is missing")
+    os_version = evidence.get("operatingSystem")
+    if not isinstance(os_version, str) or not os_version.strip():
+        raise EvidenceError("timing operating system is missing")
+    pairs = evidence.get("pairs")
+    if not isinstance(pairs, list) or len(pairs) != MEASURED_PAIRS:
+        raise EvidenceError("timing pair trace is incomplete")
+    for index, pair in enumerate(pairs):
+        first_path = "lod" if (index + WARMUP_PAIRS) % 2 else "fullDetail"
+        if (not isinstance(pair, dict) or type(pair.get("pairIndex")) is not int
+                or pair["pairIndex"] != index or pair.get("firstPath") != first_path):
+            raise EvidenceError(f"timing pair {index} has the wrong index or execution order")
+        for path in ("fullDetail", "lod"):
+            sample = pair.get(path)
+            if not isinstance(sample, dict):
+                raise EvidenceError(f"invalid timing sample for pair {index}, {path}")
+            for metric in TIMING_METRICS:
+                value = sample.get(metric)
+                if (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max
+                        or (metric != "cpuEncodeMs" and value == 0)):
+                    raise EvidenceError(f"invalid timing sample for pair {index}, {path}.{metric}")
+
+
+def paired_timing_summary(pairs: list) -> dict:
+    summary = {}
+    for metric in TIMING_METRICS:
+        deltas = sorted(pair["lod"][metric] - pair["fullDetail"][metric] for pair in pairs)
+        count = len(deltas)
+        summary[metric] = (deltas[math.ceil(count * 0.5) - 1],
+                           deltas[math.ceil(count * 0.95) - 1],
+                           sum(delta < 0 for delta in deltas))
+    return summary
 
 
 def canonical_sha256(packet: dict) -> str:
@@ -167,6 +211,7 @@ class EvidenceValidationTests(unittest.TestCase):
             "fixtureID": FIXTURE_ID,
             "fixtureSHA256": "b" * 64,
             "hardwareScopeID": "Synthetic Metal test device",
+            "instanceCount": 256,
             "resolution": {"width": 1280, "height": 720},
             "selectedTechniqueID": LOD_ID,
             "appliedTechniqueID": LOD_ID,
@@ -235,6 +280,20 @@ class EvidenceValidationTests(unittest.TestCase):
                 "fallbackRendererExecutionConfirmed": True,
                 "recoveredRendererExecutionConfirmed": True,
             },
+            "timingEvidence": {
+                "operatingSystem": "Synthetic OS",
+                "warmupPairCount": 5,
+                "pairs": [
+                    {
+                        "pairIndex": index,
+                        "firstPath": "lod" if index % 2 == 0 else "fullDetail",
+                        "fullDetail": {"cpuEncodeMs": 2.0, "gpuMs": 4.0 + index, "serialWallMs": 40.0 + index},
+                        "lod": {"cpuEncodeMs": 3.0, "gpuMs": (8.0 if index < 2 else 2.0) + index,
+                                "serialWallMs": 40.0 + index},
+                    }
+                    for index in range(30)
+                ],
+            },
             "result": "passed",
         }
 
@@ -242,6 +301,35 @@ class EvidenceValidationTests(unittest.TestCase):
         packet = self.packet()
         validate_packet(packet, "a" * 40)
         self.assertEqual(len(canonical_sha256(packet)), 64)
+
+    def test_reports_signed_pair_percentiles_and_lod_wins(self):
+        # Separate path percentiles imply a -2 ms GPU p95 change, hiding two slower pairs.
+        summary = paired_timing_summary(self.packet()["timingEvidence"]["pairs"])
+        self.assertEqual(summary, {
+            "cpuEncodeMs": (1.0, 1.0, 0),
+            "gpuMs": (-2.0, 4.0, 28),
+            "serialWallMs": (0.0, 0.0, 0),
+        })
+
+    def test_rejects_missing_duplicate_or_reordered_timing_pairs(self):
+        for corruption in (
+            lambda pairs: pairs.pop(),
+            lambda pairs: pairs.__setitem__(1, pairs[0]),
+            lambda pairs: pairs[1].__setitem__("firstPath", "lod"),
+        ):
+            with self.subTest(corruption=corruption):
+                packet = self.packet()
+                corruption(packet["timingEvidence"]["pairs"])
+                with self.assertRaisesRegex(EvidenceError, "timing pair"):
+                    validate_packet(packet, "a" * 40)
+
+    def test_rejects_nonfinite_and_nonnumeric_timing_samples(self):
+        for bad in (0, -1, float("nan"), float("inf"), True, "2.0"):
+            with self.subTest(bad=bad):
+                packet = self.packet()
+                packet["timingEvidence"]["pairs"][0]["lod"]["gpuMs"] = bad
+                with self.assertRaisesRegex(EvidenceError, "invalid timing sample"):
+                    validate_packet(packet, "a" * 40)
 
     def test_rejects_renderer_mismatch_negative_control(self):
         packet = self.packet()
@@ -308,16 +396,18 @@ def run_benchmark(executable: Path, revision: str) -> int:
     for line in completed.stdout.splitlines():
         if line.startswith(PREFIX):
             packets.append(json.loads(line[len(PREFIX):]))
-    if len(packets) != 3:
-        raise SystemExit(f"expected 3 tier evidence packets, got {len(packets)}")
     for packet in packets:
         validate_packet(packet, revision)
+    if tuple(packet["instanceCount"] for packet in packets) != INSTANCE_TIERS:
+        raise SystemExit(f"expected one evidence packet per ordered LOD tier {INSTANCE_TIERS}")
+    for packet in packets:
         negative_cases = [
             ("mismatched renderer", lambda candidate: candidate.__setitem__("rendererObservedTechniqueID", FULL_ID)),
             ("missing repeated frame", lambda candidate: candidate["repeatedFrameEvidence"]["frames"].pop()),
             ("incomplete repeated frame", lambda candidate: candidate["repeatedFrameEvidence"]["frames"][0].__setitem__("completionStatus", "failed")),
             ("mismatched repeated readback", lambda candidate: candidate["repeatedFrameEvidence"]["frames"][0].__setitem__("readbackSHA256", "d" * 64)),
             ("unreused target pool", lambda candidate: candidate["repeatedFrameEvidence"]["targetResourceEvidence"].__setitem__("sameTargetPoolReusedAcrossFrames", False)),
+            ("missing timing pair", lambda candidate: candidate["timingEvidence"]["pairs"].pop()),
         ]
         for label, corrupt in negative_cases:
             negative = copy.deepcopy(packet)
@@ -329,6 +419,10 @@ def run_benchmark(executable: Path, revision: str) -> int:
             else:
                 raise SystemExit(f"{label} fixture unexpectedly passed evidence validation")
         print(f"Validated technique evidence SHA-256: {canonical_sha256(packet)}")
+        print(f"{packet['instanceCount']} instances, paired LOD minus full-detail milliseconds:")
+        pairs = packet["timingEvidence"]["pairs"]
+        for metric, (p50, p95, wins) in paired_timing_summary(pairs).items():
+            print(f"  {metric}: p50 {p50:+.4f}, p95 {p95:+.4f}, LOD faster in {wins}/{len(pairs)} pairs")
     return 0
 
 
