@@ -55,6 +55,33 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         func attempts(_ id: Int) -> Int { calls.filter { $0 == id }.count }
     }
 
+    private actor ChurnLoader {
+        private let starts: [ExpectationSignal]
+        private var calls = 0
+        private var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+        private var cancellations: [Int: Bool] = [:]
+
+        init(starts: [ExpectationSignal]) { self.starts = starts }
+
+        func load(_ id: Int) async -> Int {
+            calls += 1
+            let attempt = calls
+            await withCheckedContinuation { continuation in
+                gates[attempt] = continuation
+                starts[attempt - 1].fulfill()
+            }
+            cancellations[attempt] = Task.isCancelled
+            return id * 100 + attempt
+        }
+
+        func release(_ attempt: Int) {
+            gates.removeValue(forKey: attempt)?.resume()
+        }
+
+        func attemptCount() -> Int { calls }
+        func wasCancelled(_ attempt: Int) -> Bool? { cancellations[attempt] }
+    }
+
     private func request(_ id: Int) throws -> Stream.Request {
         let origin = try XCTUnwrap(WorldPosition(meters: [1e12 + Double(id) * 100, 0, 0]))
         return .init(id: id, origin: origin, residentBytes: 100)
@@ -91,6 +118,75 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(settled.loadingBytes, 0)
         XCTAssertEqual(settled.residentBytes, 100)
         XCTAssertEqual(settled.residentCount, 1)
+    }
+
+    func testRepeatedCancellationEvictionAndReentryRecoversWithNoStalePayloadOrBytes() async throws {
+        let cycles = 24
+        let startExpectations = (1...(cycles * 2)).map { expectation(description: "load attempt \($0) started") }
+        let loader = ChurnLoader(starts: startExpectations.map(ExpectationSignal.init))
+        let stream = try XCTUnwrap(Stream(maximumSectors: 1, maximumSectorBytes: 100,
+                                         maximumResidentBytes: 100, maximumConcurrentLoads: 1) {
+            await loader.load($0.id)
+        })
+        let request = try request(7)
+        var attempt = 0
+
+        for cycle in 0..<cycles {
+            let staleAttempt = attempt + 1
+            try await stream.update([request])
+            await fulfillment(of: [startExpectations[attempt]], timeout: 3)
+            attempt += 1
+
+            try await stream.update([])
+            let evictedPending = await stream.usage
+            XCTAssertEqual(evictedPending.residentCount, 0)
+            XCTAssertEqual(evictedPending.residentBytes, 0)
+            XCTAssertEqual(evictedPending.loadingCount, 1)
+            XCTAssertEqual(evictedPending.loadingBytes, 100)
+
+            try await stream.update([request])
+            let attemptsBeforeStaleReturn = await loader.attemptCount()
+            XCTAssertEqual(attemptsBeforeStaleReturn, staleAttempt,
+                           "Reentry bypassed the still-running canceled load in cycle \(cycle)")
+            let beforeStaleReturn = await stream.payload(for: request)
+            XCTAssertNil(beforeStaleReturn, "Canceled payload became visible before completion")
+
+            await loader.release(staleAttempt)
+            await fulfillment(of: [startExpectations[attempt]], timeout: 3)
+            let staleWasCancelled = await loader.wasCancelled(staleAttempt)
+            XCTAssertEqual(staleWasCancelled, true)
+            let afterStaleReturn = await stream.payload(for: request)
+            XCTAssertNil(afterStaleReturn, "Stale completion was published in cycle \(cycle)")
+            let reloading = await stream.usage
+            XCTAssertEqual(reloading.residentCount, 0)
+            XCTAssertEqual(reloading.residentBytes, 0)
+            XCTAssertEqual(reloading.loadingCount, 1)
+            XCTAssertEqual(reloading.loadingBytes, 100)
+
+            attempt += 1
+            let currentAttempt = attempt
+            await loader.release(currentAttempt)
+            await stream.waitForLoads()
+            let visible = await stream.payload(for: request)
+            let settled = await stream.usage
+            XCTAssertEqual(visible, request.id * 100 + currentAttempt)
+            XCTAssertEqual(settled.residentCount, 1)
+            XCTAssertEqual(settled.residentBytes, 100)
+            XCTAssertEqual(settled.loadingCount, 0)
+            XCTAssertEqual(settled.loadingBytes, 0)
+
+            try await stream.update([])
+            let afterEviction = await stream.payload(for: request)
+            XCTAssertNil(afterEviction, "Evicted payload remained visible in cycle \(cycle)")
+            let drained = await stream.usage
+            XCTAssertEqual(drained.residentCount, 0)
+            XCTAssertEqual(drained.residentBytes, 0)
+            XCTAssertEqual(drained.loadingCount, 0)
+            XCTAssertEqual(drained.loadingBytes, 0)
+        }
+
+        let finalAttempts = await loader.attemptCount()
+        XCTAssertEqual(finalAttempts, cycles * 2)
     }
 
     func testFailedLoadCanRetryWithoutReloadingResidents() async throws {
