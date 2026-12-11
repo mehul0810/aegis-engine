@@ -197,6 +197,26 @@ def paired_timing_summary(pairs: list) -> dict:
     return summary
 
 
+def paired_timing_report(pairs: list) -> list[str]:
+    lod_first = [pair for pair in pairs if pair["firstPath"] == "lod"]
+    full_first = [pair for pair in pairs if pair["firstPath"] == "fullDetail"]
+    lod_first_summary = paired_timing_summary(lod_first)
+    full_first_summary = paired_timing_summary(full_first)
+    lines = []
+    for metric, (p50, p95, wins) in paired_timing_summary(pairs).items():
+        lines.append(f"  {metric}: p50 {p50:+.4f}, p95 {p95:+.4f}, LOD faster in {wins}/{len(pairs)} pairs")
+        lod_p50, _, lod_wins = lod_first_summary[metric]
+        full_p50, _, full_wins = full_first_summary[metric]
+        direction = ""
+        if lod_p50 < 0 < full_p50 or full_p50 < 0 < lod_p50:
+            direction = " (p50 direction reverses by order)"
+        lines.append(
+            f"    {metric} by execution order: LOD first p50 {lod_p50:+.4f}, LOD faster in {lod_wins}/{len(lod_first)}"
+            f" | full detail first p50 {full_p50:+.4f}, LOD faster in {full_wins}/{len(full_first)}{direction}"
+        )
+    return lines
+
+
 def canonical_sha256(packet: dict) -> str:
     encoded = json.dumps(packet, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -311,6 +331,31 @@ class EvidenceValidationTests(unittest.TestCase):
             "serialWallMs": (0.0, 0.0, 0),
         })
 
+    def test_order_split_surfaces_a_reversal_hidden_by_pooled_p50(self):
+        packet = self.packet()
+        pairs = packet["timingEvidence"]["pairs"]
+        for index, pair in enumerate(pairs):
+            pair["lod"]["gpuMs"] = pair["fullDetail"]["gpuMs"] + (-2 if index % 2 == 0 else 2)
+        validate_packet(packet, "a" * 40)
+        lines = paired_timing_report(pairs)
+        self.assertIn("  gpuMs: p50 -2.0000, p95 +2.0000, LOD faster in 15/30 pairs", lines)
+        self.assertIn("    gpuMs by execution order: LOD first p50 -2.0000, LOD faster in 15/15"
+                      " | full detail first p50 +2.0000, LOD faster in 0/15 (p50 direction reverses by order)", lines)
+
+    def test_order_split_does_not_flag_same_direction_or_zero_median(self):
+        packet = self.packet()
+        pairs = packet["timingEvidence"]["pairs"]
+        for index, pair in enumerate(pairs):
+            if index % 2 == 0:
+                pair["lod"]["serialWallMs"] += 1
+        validate_packet(packet, "a" * 40)
+        lines = paired_timing_report(pairs)
+        self.assertIn("    gpuMs by execution order: LOD first p50 -2.0000, LOD faster in 14/15"
+                      " | full detail first p50 -2.0000, LOD faster in 14/15", lines)
+        self.assertIn("    serialWallMs by execution order: LOD first p50 +1.0000, LOD faster in 0/15"
+                      " | full detail first p50 +0.0000, LOD faster in 0/15", lines)
+        self.assertFalse(any("direction reverses" in line for line in lines))
+
     def test_rejects_missing_duplicate_or_reordered_timing_pairs(self):
         for corruption in (
             lambda pairs: pairs.pop(),
@@ -421,8 +466,8 @@ def run_benchmark(executable: Path, revision: str) -> int:
         print(f"Validated technique evidence SHA-256: {canonical_sha256(packet)}")
         print(f"{packet['instanceCount']} instances, paired LOD minus full-detail milliseconds:")
         pairs = packet["timingEvidence"]["pairs"]
-        for metric, (p50, p95, wins) in paired_timing_summary(pairs).items():
-            print(f"  {metric}: p50 {p50:+.4f}, p95 {p95:+.4f}, LOD faster in {wins}/{len(pairs)} pairs")
+        for line in paired_timing_report(pairs):
+            print(line)
     return 0
 
 
