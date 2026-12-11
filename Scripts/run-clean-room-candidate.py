@@ -150,11 +150,55 @@ def validate_cooked_asset(report: dict, engine_revision: str, scene_sha256: str,
         raise ValueError("valid material control did not produce a distinct readback")
 
 
+def require_revision(declared: str, actual: str, source: str) -> None:
+    if re.fullmatch(r"[0-9a-f]{40}", declared) is None:
+        raise SystemExit("Declared engine revision must be a full 40-character lowercase Git commit.")
+    if declared != actual:
+        raise SystemExit(f"Declared engine revision {declared} does not match {source} {actual}.")
+
+
+def stage_exact_engine(directory: Path, revision: str) -> str:
+    archive = directory.parent / "engine-source.tar"
+    subprocess.run(["git", "archive", "--format=tar", f"--output={archive}", revision], cwd=ROOT, check=True)
+    with archive.open("rb") as data:
+        result = subprocess.run(["git", "get-tar-commit-id"], stdin=data, capture_output=True, check=True)
+    require_revision(revision, result.stdout.decode("ascii").strip(), "staged archive commit")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    directory.mkdir()
+    subprocess.run(["tar", "-xf", str(archive), "-C", str(directory)], check=True)
+    archive.unlink()
+    return digest
+
+
+def verify_resolved_engine(package: Path, directory: Path, disable_swiftpm_sandbox: bool,
+                           environment: dict) -> str:
+    command = ["swift", "package"]
+    if disable_swiftpm_sandbox:
+        command.append("--disable-sandbox")
+    command.extend(["--package-path", str(package), "show-dependencies", "--format", "json"])
+    result = subprocess.run(command, check=False, capture_output=True, text=True, env=environment)
+    if result.returncode != 0:
+        raise SystemExit(f"SwiftPM could not resolve the candidate consumer graph:\n{result.stderr.strip()}")
+    try:
+        graph = json.loads(result.stdout)
+        [engine] = graph["dependencies"]
+        if (Path(graph["path"]).resolve(strict=True) != package.resolve(strict=True)
+                or engine["name"] != "AegisEngine"
+                or engine["identity"] not in ("candidate-engine", "aegis-engine")
+                or Path(engine["path"]).resolve(strict=True) != directory.resolve(strict=True)):
+            raise ValueError("direct engine dependency does not resolve to the staged package")
+        return engine["identity"]
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        raise SystemExit(f"Candidate engine dependency was not verified: {error}") from error
+
+
 def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
-               environment: Optional[dict]) -> dict:
+               environment: dict, exact_revision: bool) -> dict:
     command = ["swift", "run"]
     if disable_swiftpm_sandbox:
         command.append("--disable-sandbox")
+    if exact_revision:
+        command.append("--force-resolved-versions")
     command.extend(["-c", "debug", "--package-path", str(package), target])
     result = subprocess.run(command, check=False, capture_output=True, text=True, env=environment)
     if result.returncode != 0:
@@ -185,49 +229,66 @@ def main() -> None:
         action="store_true",
         help="Fail if the candidate scene cannot complete its same-frame Metal readback.",
     )
+    parser.add_argument(
+        "--engine-revision",
+        metavar="FULL_COMMIT",
+        help="Verify and build committed engine source. GitHub Actions requires the workflow commit automatically.",
+    )
     args = parser.parse_args()
 
     engine_revision = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=ROOT, check=True, capture_output=True, text=True
     ).stdout.strip()
     if re.fullmatch(r"[0-9a-f]{40}", engine_revision) is None:
         raise SystemExit("Candidate engine revision must be a full lowercase SHA.")
-    fixture_spec = {
-        "fixtureID": CONSUMER_LOD_FIXTURE,
-        "sceneSHA256": hashlib.sha256(SCENE_PROBE_FIXTURE.read_bytes()).hexdigest(),
-        "meshSHA256": hashlib.sha256(SCENE_MESH_FIXTURE.read_bytes()).hexdigest(),
-        "fullMeshSubdivision": "triangle-midpoint-4",
-        "lodGeometricErrorMeters": 0.001,
-        "maximumProjectedErrorPixels": 64,
-        "resolution": [320, 180],
-    }
-    fixture_sha256 = hashlib.sha256(
-        json.dumps(fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    window_fixture_spec = {
-        "fixtureID": WINDOW_FIXTURE,
-        "sceneSHA256": fixture_spec["sceneSHA256"], "meshSHA256": fixture_spec["meshSHA256"],
-        "worldBaseXMeters": 1_000_000_000_000, "segmentLengthMeters": 128, "resolution": [320, 180],
-        "renderCases": WINDOW_RENDER_CASES,
-    }
-    window_fixture_sha256 = hashlib.sha256(
-        json.dumps(window_fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    cook_source = COOK_SOURCE.read_bytes()
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    if hosted:
+        require_revision(os.environ.get("GITHUB_SHA", ""), engine_revision, "checkout HEAD")
+    if args.engine_revision is not None:
+        require_revision(args.engine_revision, engine_revision, "checkout HEAD")
+    exact_revision = hosted or args.engine_revision is not None
 
     with tempfile.TemporaryDirectory(prefix="aegis-candidate-consumer-", dir="/private/tmp") as temporary:
         package = Path(temporary)
-        (package / "candidate-engine").symlink_to(ROOT, target_is_directory=True)
+        engine_directory = package / "candidate-engine"
+        if exact_revision:
+            archive_sha256 = stage_exact_engine(engine_directory, engine_revision)
+        else:
+            engine_directory.symlink_to(ROOT, target_is_directory=True)
+        fixture_files = {path: (engine_directory / path.relative_to(ROOT)).read_bytes()
+                         for path in (SOURCE, SCENE_PROBE_SOURCE, SCENE_PROBE_FIXTURE, SCENE_MESH_FIXTURE, COOK_SOURCE)}
+        cook_source = fixture_files[COOK_SOURCE]
+        fixture_spec = {
+            "fixtureID": CONSUMER_LOD_FIXTURE,
+            "sceneSHA256": hashlib.sha256(fixture_files[SCENE_PROBE_FIXTURE]).hexdigest(),
+            "meshSHA256": hashlib.sha256(fixture_files[SCENE_MESH_FIXTURE]).hexdigest(),
+            "fullMeshSubdivision": "triangle-midpoint-4",
+            "lodGeometricErrorMeters": 0.001,
+            "maximumProjectedErrorPixels": 64,
+            "resolution": [320, 180],
+        }
+        fixture_sha256 = hashlib.sha256(
+            json.dumps(fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        window_fixture_spec = {
+            "fixtureID": WINDOW_FIXTURE,
+            "sceneSHA256": fixture_spec["sceneSHA256"], "meshSHA256": fixture_spec["meshSHA256"],
+            "worldBaseXMeters": 1_000_000_000_000, "segmentLengthMeters": 128, "resolution": [320, 180],
+            "renderCases": WINDOW_RENDER_CASES,
+        }
+        window_fixture_sha256 = hashlib.sha256(
+            json.dumps(window_fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         sources = package / "Sources" / "CleanRoomGame"
         sources.mkdir(parents=True)
-        sources.joinpath("main.swift").write_bytes(SOURCE.read_bytes())
+        sources.joinpath("main.swift").write_bytes(fixture_files[SOURCE])
         scene_sources = package / "Sources" / "SceneDocumentConsumer"
         scene_sources.mkdir(parents=True)
         # Keep this @main source out of main.swift. Swift 6.1 treats executable
         # targets with generated resource accessors differently when both are present.
-        scene_sources.joinpath("SceneDocumentConsumer.swift").write_bytes(SCENE_PROBE_SOURCE.read_bytes())
-        scene_sources.joinpath("scene-v1.json").write_bytes(SCENE_PROBE_FIXTURE.read_bytes())
-        scene_sources.joinpath("mesh-9.json").write_bytes(SCENE_MESH_FIXTURE.read_bytes())
+        scene_sources.joinpath("SceneDocumentConsumer.swift").write_bytes(fixture_files[SCENE_PROBE_SOURCE])
+        scene_sources.joinpath("scene-v1.json").write_bytes(fixture_files[SCENE_PROBE_FIXTURE])
+        scene_sources.joinpath("mesh-9.json").write_bytes(fixture_files[SCENE_MESH_FIXTURE])
         scene_sources.joinpath(COOK_SOURCE.name).write_bytes(cook_source)
 
         package_manifest = f'''// swift-tools-version: 6.0
@@ -267,14 +328,20 @@ let package = Package(
             module_cache = package / "module-cache"
             module_cache.mkdir()
             environment["CLANG_MODULE_CACHE_PATH"] = str(module_cache)
-        report = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment)
+        if exact_revision:
+            identity = verify_resolved_engine(package, engine_directory, args.disable_swiftpm_sandbox, environment)
+            print(f"Candidate engine dependency verified: revision={engine_revision} identity={identity} "
+                  f"source=git-archive sha256={archive_sha256}", flush=True)
+        else:
+            print(f"Candidate engine dependency: source=working-tree checkoutHEAD={engine_revision}", flush=True)
+        report = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment, exact_revision)
         if report.get("schemaVersion") != 1 or report.get("status") != "completed" or report.get("goalReached") is not True:
             raise SystemExit(f"Candidate-checkout consumer route did not reach its goal: {report}")
         print(
             "Candidate-checkout consumer route passed: "
             f"steps={report['steps']} driving={report['driving']} goalReached={report['goalReached']}"
         )
-        scene_report = run_target(package, "SceneDocumentConsumer", args.disable_swiftpm_sandbox, environment)
+        scene_report = run_target(package, "SceneDocumentConsumer", args.disable_swiftpm_sandbox, environment, exact_revision)
         if (scene_report.get("schemaVersion") != 3
                 or scene_report.get("status") != "completed"
                 or scene_report.get("viewCount") != 1

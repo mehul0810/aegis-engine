@@ -18,6 +18,8 @@ On this Mac, run the full local consumer check with:
 python3 Scripts/run-clean-room-candidate.py --require-metal
 ```
 
+Add `--engine-revision "$(git rev-parse HEAD)"` for an exact-commit run, or supply a reviewed full commit that matches the checkout. GitHub Actions uses its workflow commit for this check. The runner verifies the Git archive’s recorded commit, stages the engine and fixtures from that archive, and checks that SwiftPM resolves the staged directory before starting either consumer. It logs the archive digest and runs both consumers with the resolved dependency versions. A local run without a declared revision uses the working tree. The reviewed remote pin in `CleanRoomGame` remains a separate check, and independent consumer qualification still requires a separately owned workload.
+
 The 2026-11-30 M1 Max candidate run completed a 320×180 frame with one instance and one draw, changed 1,485 pixels from the clear color, allocated 507,904 target bytes, and returned checksum `0bd9dbb6b9d56cf5`. This is a same-frame API integration check for the triangle fixture; it does not validate production materials, visible presentation, or photorealistic quality.
 
 The subsequent candidate run on this checkout passed the route, scene/asset load, and synthetic segment-window checks. Its process reported no Metal device, so the GPU frame was skipped; use `--require-metal` when a run must fail without a GPU readback.
