@@ -1167,6 +1167,77 @@ final class SceneSnapshotRendererTests: XCTestCase {
                        "Retry teardown must return to the same zero-reservation baseline.")
     }
 
+    func testSnapshotRendererRepeatedFramesCompleteWithOneResidentTarget() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for repeated headless frame validation.")
+        }
+        let frameCount = 24
+        let meshID = identifier(201)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))]
+        )
+        let views = [makeView(1, mask: 1)]
+        let instances = [makeInstance(202, mesh: meshID.rawValue, x: 0, mask: 1)]
+        let residencyBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        XCTAssertEqual(residencyBudget.reservedByteCount, 0)
+        var targets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: residencyBudget
+        )
+        let weakTargets = WeakTargetSetReference(targets)
+        let targetBytes = try XCTUnwrap(targets).allocatedByteCount
+        XCTAssertEqual(residencyBudget.reservedByteCount, targetBytes)
+        let rowBytes = 64 * 4
+        let readback = try XCTUnwrap(device.makeBuffer(length: rowBytes * 64, options: .storageModeShared))
+        var completedFrameCount = 0
+
+        for frameIndex in 0..<frameCount {
+            let snapshot = makeSnapshot(frameIdentifier: UInt64(10_000 + frameIndex),
+                                        views: views, instances: instances)
+            let frameTargets = try XCTUnwrap(targets)
+            let frame = try renderer.beginFrame()
+            _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                    renderTargets: frameTargets,
+                                    pass: frameTargets.makeRenderPassDescriptor(), frame: frame)
+            try frame.withBlitCommandEncoder { blit in
+                blit.copy(from: frameTargets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: 64, height: 64, depth: 1),
+                          to: readback, destinationOffset: 0,
+                          destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * 64)
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
+            completedFrameCount += 1
+
+            let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
+            let pixels = Array(UnsafeBufferPointer(start: bytes, count: rowBytes * 64))
+            XCTAssertGreaterThan(countDominant(pixels, size: 64, channel: 2, leftHalf: false), 20,
+                                 "Every completed frame must contain the synthetic red mesh.")
+            XCTAssertEqual(residencyBudget.reservedByteCount, targetBytes,
+                           "Repeated frames must reuse the same target reservation.")
+        }
+
+        XCTAssertEqual(completedFrameCount, frameCount, "Every submitted synthetic frame must complete.")
+        XCTAssertEqual(residencyBudget.peakReservedByteCount, targetBytes,
+                       "Repeated rendering must not grow graph target reservations.")
+        var retainedColorTexture: (any MTLTexture)? = targets?.colorTexture
+        targets = nil
+        XCTAssertNil(weakTargets.value, "The target set owner should be released after all frames complete.")
+        XCTAssertNotNil(retainedColorTexture)
+        XCTAssertEqual(residencyBudget.reservedByteCount, targetBytes,
+                       "The retained texture control must keep its target reservation alive.")
+        retainedColorTexture = nil
+        XCTAssertEqual(residencyBudget.reservedByteCount, 0,
+                       "The final frame target teardown must restore the empty baseline.")
+
+        let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
+        print("Synthetic frame lifecycle: fixture=scene-snapshot-repeated-frames-v1 revision=\(revision) device=\(device.name) resolution=64x64 frames=\(completedFrameCount) targetHeapBytes=\(targetBytes) peakReservedTargetBytes=\(residencyBudget.peakReservedByteCount) finalReservedTargetBytes=\(residencyBudget.reservedByteCount)")
+    }
+
     func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for scheduled graph encoding validation.")
@@ -1569,8 +1640,9 @@ final class SceneSnapshotRendererTests: XCTestCase {
         return pass
     }
 
-    private func makeSnapshot(views: [SceneRenderView], instances: [SceneRenderInstance]) -> RenderSceneSnapshot {
-        RenderSceneSnapshot(frameIdentifier: 42, interpolationAlpha: 0.25, views: views, instances: instances,
+    private func makeSnapshot(frameIdentifier: UInt64 = 42, views: [SceneRenderView],
+                              instances: [SceneRenderInstance]) -> RenderSceneSnapshot {
+        RenderSceneSnapshot(frameIdentifier: frameIdentifier, interpolationAlpha: 0.25, views: views, instances: instances,
                             budget: SceneRenderSnapshotBudget(maximumViews: 16, maximumInstances: 32,
                                                               maximumLogicalBytes: 1_048_576)!)!
     }
