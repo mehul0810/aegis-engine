@@ -673,12 +673,17 @@ class PhysicalMacReportTests(unittest.TestCase):
             self.assertEqual(run["verdict"], "pass")
             self.assertTrue(all(check["measured"] == check["threshold"] for check in run["checks"]))
 
-    def test_physical_profile_success_path_is_covered_with_synthetic_fixture_only(self) -> None:
+    def test_physical_profile_cannot_pass_a_legacy_bundle_without_producer_scope(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             root = Path(directory)
             bundle = make_bundle(root, "base_m1_8gb")
             for run_name in reporter.RUN_NAMES:
-                write_run_cadence(bundle / run_name, callback_fps=30, rendered_fps=30)
+                run_root = bundle / run_name
+                write_run_cadence(run_root, callback_fps=30, rendered_fps=30)
+                manifest_path = run_root / "run.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["machine"]["modelIdentifier"] = "MacBookAir10,1"
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             report = reporter.build_report(bundle)
             profile = make_profile(report, evidence_scope="physical")
             profile["budgets"]["minimumObservedPresentationFPS"] = 30.0  # type: ignore[index]
@@ -688,10 +693,23 @@ class PhysicalMacReportTests(unittest.TestCase):
             write_profile(profile_path, profile)
             result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
                                     capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 3, result.stderr)
         evaluation = json.loads(result.stdout)["qualification"]
-        self.assertEqual(evaluation["status"], "qualified")
-        self.assertTrue(all(run["verdict"] == "pass" for run in evaluation["runs"]))
+        self.assertEqual(evaluation["status"], "missing_evidence")
+        for run in evaluation["runs"]:
+            self.assertEqual(run["missingEvidence"], ["producer frame-ledger scope is required for a physical profile"])
+            self.assertTrue(run["checks"])
+            self.assertTrue(all(check["verdict"] == "pass" for check in run["checks"]))
+
+    def test_virtual_or_synthetic_model_conflicts_with_a_physical_producer_label(self) -> None:
+        profile = {"evidenceScope": "physical", "profileId": "base_m1_8gb", "frozenAtUTC": "2026-12-03T09:45:00Z"}
+        for model in ("VirtualMac2,1", "Synthetic-Mac1,1"):
+            with self.subTest(model=model):
+                run = {"capturedAtUTC": "2026-12-03T10:00:00Z", "machineModelIdentifier": model,
+                       "frameLedgerEvidence": {"evidenceScope": "physical"}}
+                evaluation = reporter._evaluate_run(Path("."), run, profile, [])
+                self.assertEqual(evaluation["verdict"], "invalid_evidence")
+                self.assertEqual(evaluation["reasons"], [f"machine model {model!r} identifies a virtual or synthetic host"])
 
     def test_qualification_gates_distinct_presented_frame_ids_not_callback_rate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
@@ -704,11 +722,11 @@ class PhysicalMacReportTests(unittest.TestCase):
             slow_run = report["runs"][1]
             self.assertGreater(slow_run["observedSampledPresentationFPS"], 59.9)
             self.assertLess(slow_run["observedDistinctPresentedFrameFPS"], 11)
-            profile = make_profile(report, evidence_scope="physical")
+            profile = make_profile(report)
             profile["budgets"]["minimumObservedPresentationFPS"] = 30.0  # type: ignore[index]
             refresh_profile_digest(profile)
             add_visual_reviews(bundle, report, profile)
-            profile_path = root / "synthetic-physical-profile.json"
+            profile_path = root / "synthetic-profile.json"
             write_profile(profile_path, profile)
             result = subprocess.run([sys.executable, str(TOOL), str(bundle), "--profile", str(profile_path)],
                                     capture_output=True, text=True, check=False)
@@ -1325,6 +1343,8 @@ class PhysicalMacReportTests(unittest.TestCase):
             add_frame_ledger(bundle)
             report = reporter.build_report(bundle)
             profile = make_profile(report, evidence_scope="physical")
+            profile["budgets"]["minimumObservedPresentationFPS"] = 60.0  # type: ignore[index]
+            refresh_profile_digest(profile)
             profile_path = root / "physical-profile.json"
             write_profile(profile_path, profile)
             for run_name in reporter.RUN_NAMES:
@@ -1336,8 +1356,9 @@ class PhysicalMacReportTests(unittest.TestCase):
                                     capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
         qualification = json.loads(result.stdout)["qualification"]
-        self.assertNotIn(qualification["status"], {"qualified", "synthetic_only", "diagnostic_only"})
-        self.assertNotIn('"status": "qualified"', result.stdout)
+        self.assertEqual(qualification["status"], "invalid_evidence")
+        self.assertIn("producer frame-ledger evidence is synthetic and cannot satisfy a physical profile",
+                      qualification["runs"][0]["reasons"])
 
     def test_incomplete_frame_ledger_sidecar_is_missing_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:

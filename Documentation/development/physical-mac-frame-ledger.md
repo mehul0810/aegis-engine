@@ -168,12 +168,12 @@ The collector and event sidecar retain `evidenceScope`, but structural
 completeness is not proof of physical provenance or a performance pass. When a
 run manifest sets `frameLedgerPath`, the physical bundle reporter consumes the
 producer sidecar and checks its identities, counts, output digests, and route
-frame joins against those files. A ledger-driven physical profile rejects a
-synthetic sidecar. These checks bind content and declarations; they do not
-independently attest the host, event source, or actual display presentation.
-Synthetic ledger output is diagnostic only and must not be presented as a
-physical capture. Legacy manifests without `frameLedgerPath` keep the earlier
-root-level CSV behavior. The capture-session adapter and native sample do not
+frame joins against those files. A physical profile requires a sidecar with
+physical scope for each run and rejects explicitly virtual or synthetic host
+models. These checks bind content and declarations. Independent verification
+of the host, event source, and display presentation remains separate.
+Synthetic ledger output and legacy manifests without `frameLedgerPath` can
+still produce diagnostic reports. The capture-session adapter and native sample do not
 yet supply adaptive policy or post-completion pixel samples; that host
 association remains a separate integration gate.
 

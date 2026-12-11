@@ -1693,10 +1693,15 @@ def _evaluate_run(run_root: Path, run: dict[str, Any], profile: dict[str, Any],
             reasons.append("capture began before the profile was frozen")
     except BundleError as error:
         reasons.append(f"capture/profile timestamps are invalid: {error}")
-    ledger_evidence = run.get("frameLedgerEvidence")
-    if (profile["evidenceScope"] == "physical" and isinstance(ledger_evidence, dict)
-            and ledger_evidence.get("evidenceScope") != "physical"):
-        reasons.append("producer frame-ledger evidence is synthetic and cannot satisfy a physical profile")
+    if profile["evidenceScope"] == "physical":
+        model = run["machineModelIdentifier"]
+        if model.strip().casefold().startswith(("virtualmac", "synthetic")):
+            reasons.append(f"machine model {model!r} identifies a virtual or synthetic host")
+        ledger_evidence = run.get("frameLedgerEvidence")
+        if ledger_evidence is None:
+            missing.append("producer frame-ledger scope is required for a physical profile")
+        elif ledger_evidence["evidenceScope"] != "physical":
+            reasons.append("producer frame-ledger evidence is synthetic and cannot satisfy a physical profile")
 
     if reasons:
         return {"runId": run.get("runId"), "runIndex": run.get("runIndex"), "tier": profile["profileId"],
