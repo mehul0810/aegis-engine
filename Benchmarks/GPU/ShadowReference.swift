@@ -16,7 +16,7 @@ private enum ShadowReferenceError: Error, CustomStringConvertible {
 }
 
 /// Synthetic offscreen tests of the renderer's actual directional depth and receiver paths.
-func runShadowReference(evidenceDirectory: URL? = nil) throws {
+func runShadowReference(evidenceDirectory: URL? = nil, qualityOnly: Bool = false) throws {
     let size = 256
     let motionNames = (0...16).flatMap { index in
         [String(format: "motion-%02d-hard.ppm", index), String(format: "motion-%02d-filtered.ppm", index)]
@@ -662,6 +662,46 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         print("Three queued \(name) shadow frames with moving casters match distinct serial controls.")
     }
 
+    func writeEvidence() throws {
+        guard let directory = evidenceDirectory else { return }
+        func writePPM(_ name: String, _ pixels: Data, side: Int) throws {
+            guard side == 256 || side == 512, pixels.count == side * side * 4 else { throw ShadowReferenceError.resource }
+            var output = Data("P6\n\(side) \(side)\n255\n".utf8)
+            output.reserveCapacity(output.count + side * side * 3)
+            for index in stride(from: 0, to: pixels.count, by: 4) {
+                output.append(pixels[index + 2]); output.append(pixels[index + 1]); output.append(pixels[index])
+            }
+            try output.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+        }
+        for (name, pixels, side) in [("edge-off.ppm", edgeOff, size), ("edge-hard.ppm", edgeHard, size),
+                                      ("edge-filtered.ppm", edgeFiltered, size),
+                                      ("tire-off.ppm", carOff, carSize), ("tire-hard.ppm", carHard, carSize),
+                                      ("tire-filtered.ppm", carFiltered, carSize),
+                                      ("doorway-off.ppm", doorOff, size), ("doorway-hard.ppm", doorHard, size),
+                                      ("doorway-filtered.ppm", doorSoft, size)] {
+            try writePPM(name, pixels, side: side)
+        }
+        for index in shifts.indices {
+            try writePPM(String(format: "motion-%02d-hard.ppm", index), hardFrames[index], side: size)
+            try writePPM(String(format: "motion-%02d-filtered.ppm", index), filteredFrames[index], side: size)
+        }
+        let manifest: [String: Any] = ["version": 1, "content": "original synthetic offscreen fixtures",
+            "pixelEncoding": "RGB8 sRGB PPM", "edgePixels": [size, size], "tirePixels": [carSize, carSize],
+            "doorwayPixels": [size, size], "shadowMap": [512, 512], "filteredMaximumRadiusTexels": 1,
+            "motionFrames": shifts.count, "motionPixels": [size, size], "motionStepMeters": 0.01,
+            "edgeRadiusMeters": 8, "edgeBiasMeters": 0.1, "tireRadiusMeters": 24,
+            "tireBiasMeters": carHardOptions.biasMeters, "doorwayRadiusMeters": 24,
+            "doorwayBiasMeters": doorHardOptions.biasMeters]
+        let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+        try json.write(to: directory.appendingPathComponent("manifest.json"), options: .withoutOverwriting)
+        print("Saved matched synthetic PPM evidence to \(directory.path).")
+    }
+    if qualityOnly {
+        try writeEvidence()
+        print("Shadow image quality checks passed. Synthetic offscreen only; timing sweeps were skipped.")
+        return
+    }
+
     func time(shadow: StreetDirectionalShadow?, width: Int = 1280, height: Int = 720) throws -> (FrameStatistics, FrameStatistics) {
         let warmup = 10, measured = 120
         let mesh = try makeMesh(casterDistance: 1.5, material: .mapped)
@@ -821,38 +861,6 @@ func runShadowReference(evidenceDirectory: URL? = nil) throws {
         report("CPU encode", pair.encode[0], pair.encode[1])
         report("CPU submission + GPU wait", pair.wall[0], pair.wall[1])
     }
-    if let directory = evidenceDirectory {
-        func writePPM(_ name: String, _ pixels: Data, side: Int) throws {
-            guard side == 256 || side == 512, pixels.count == side * side * 4 else { throw ShadowReferenceError.resource }
-            var output = Data("P6\n\(side) \(side)\n255\n".utf8)
-            output.reserveCapacity(output.count + side * side * 3)
-            for index in stride(from: 0, to: pixels.count, by: 4) {
-                output.append(pixels[index + 2]); output.append(pixels[index + 1]); output.append(pixels[index])
-            }
-            try output.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
-        }
-        for (name, pixels, side) in [("edge-off.ppm", edgeOff, size), ("edge-hard.ppm", edgeHard, size),
-                                      ("edge-filtered.ppm", edgeFiltered, size),
-                                      ("tire-off.ppm", carOff, carSize), ("tire-hard.ppm", carHard, carSize),
-                                      ("tire-filtered.ppm", carFiltered, carSize),
-                                      ("doorway-off.ppm", doorOff, size), ("doorway-hard.ppm", doorHard, size),
-                                      ("doorway-filtered.ppm", doorSoft, size)] {
-            try writePPM(name, pixels, side: side)
-        }
-        for index in shifts.indices {
-            try writePPM(String(format: "motion-%02d-hard.ppm", index), hardFrames[index], side: size)
-            try writePPM(String(format: "motion-%02d-filtered.ppm", index), filteredFrames[index], side: size)
-        }
-        let manifest: [String: Any] = ["version": 1, "content": "original synthetic offscreen fixtures",
-            "pixelEncoding": "RGB8 sRGB PPM", "edgePixels": [size, size], "tirePixels": [carSize, carSize],
-            "doorwayPixels": [size, size], "shadowMap": [512, 512], "filteredMaximumRadiusTexels": 1,
-            "motionFrames": shifts.count, "motionPixels": [size, size], "motionStepMeters": 0.01,
-            "edgeRadiusMeters": 8, "edgeBiasMeters": 0.1, "tireRadiusMeters": 24,
-            "tireBiasMeters": carHardOptions.biasMeters, "doorwayRadiusMeters": 24,
-            "doorwayBiasMeters": doorHardOptions.biasMeters]
-        let json = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
-        try json.write(to: directory.appendingPathComponent("manifest.json"), options: .withoutOverwriting)
-        print("Saved matched synthetic PPM evidence to \(directory.path).")
-    }
+    try writeEvidence()
     print("Shadow reference passed. Synthetic offscreen only; no display cadence or sustained 4K claim.")
 }

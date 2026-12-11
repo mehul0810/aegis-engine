@@ -51,6 +51,13 @@ jobs:
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources
         run: python3 Scripts/compile-metal-shaders.py
+      - name: Validate synthetic shadow image evidence controls
+        run: python3 Scripts/test-shadow-image-reference.py --self-test
+      - name: Check synthetic directional shadow image quality
+        run: >-
+          python3 Scripts/test-shadow-image-reference.py
+          "$(swift build -c release --show-bin-path)/aegis-benchmark"
+          "$(git rev-parse HEAD)"
       - name: Check arbitrary-HDR specular sampling against the independent oracle
         run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Check held-out HDR specular cases and candidate errors
