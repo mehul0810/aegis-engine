@@ -78,6 +78,35 @@ private struct SyntheticWorldReport: Encodable {
     let sectorUnloads: Int
     let adjacentActiveSectorsVerified: Bool
     let gameSelectedOriginsVerified: Bool
+    let windowRender: SyntheticWindowRenderReport?
+}
+
+private struct WindowFrameReport: Encodable {
+    let segmentCenter: Int64
+    let frustumCulling: Bool
+    let inputInstances: Int
+    let submittedInstances: Int
+    let drawCalls: Int
+    let geometryPixelCount: Int
+    let readbackSHA256: String
+}
+
+private struct SyntheticWindowRenderReport: Encodable {
+    let schemaVersion = 1
+    let fixtureID = "scene-document-rebased-window-v1"
+    let fixtureSHA256: String
+    let engineRevision: String
+    let device: String
+    let width: Int
+    let height: Int
+    let frames: [WindowFrameReport]
+}
+
+private struct SnapshotReadback {
+    let pixels: Data
+    let geometryPixelCount: Int
+    let statistics: SceneSnapshotRenderStatistics
+    let targetAllocatedBytes: Int
 }
 
 private struct LoadedSyntheticSector {
@@ -91,6 +120,7 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
     case budget
     case commandFailed(String)
     case invalidSyntheticWorld
+    case invalidWindowRender(String)
     case noVisibleGeometry
     case readback
     case invalidTechniqueEvidence
@@ -100,6 +130,7 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
         case .budget: "The bounded consumer render budget is invalid."
         case let .commandFailed(message): "The consumer Metal command did not complete: \(message)"
         case .invalidSyntheticWorld: "The bounded synthetic world consumer could not build a valid active snapshot."
+        case let .invalidWindowRender(message): "The rebased world window render is invalid: \(message)"
         case .noVisibleGeometry: "The consumer frame completed without visible geometry pixels."
         case .readback: "Metal could not allocate or encode the consumer pixel readback."
         case .invalidTechniqueEvidence: "The candidate consumer technique selection did not match its Metal readback."
@@ -109,6 +140,9 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
 
 @main
 enum SceneDocumentConsumer {
+    private static let renderWidth = 320
+    private static let renderHeight = 180
+
     static func main() {
         do {
             guard let source = Bundle.module.url(forResource: "scene-v1", withExtension: "json") else {
@@ -132,8 +166,9 @@ enum SceneDocumentConsumer {
                 throw SceneMeshAssetCatalogError.missingAsset(9)
             }
 
-            let syntheticWorld = try runSyntheticWorld()
-            let render = try renderFrame(snapshot: snapshot, renderMeshes: renderMeshes)
+            let device = MTLCreateSystemDefaultDevice()
+            let syntheticWorld = try runSyntheticWorld(device: device)
+            let render = try renderFrame(snapshot: snapshot, renderMeshes: renderMeshes, device: device)
             let report = SceneLoadReport(schemaVersion: 3,
                                          status: "completed",
                                          viewCount: snapshot.views.count,
@@ -151,12 +186,14 @@ enum SceneDocumentConsumer {
     }
 
     /// Game-owned policy fixture. Sector payloads are decoded on entry and released on exit.
-    private static func runSyntheticWorld() throws -> SyntheticWorldReport {
+    private static func runSyntheticWorld(device: (any MTLDevice)?) throws -> SyntheticWorldReport {
         let totalSegmentCount: Int64 = 1_000_000_000
         let segmentLengthMeters = 128.0
         let baseWorldXMeters = 1_000_000_000_000.0
         let visitedSegmentCenters: [Int64] = [0, 1, 2, 3, 50_000_000, 50_000_001,
                                              totalSegmentCount - 2, totalSegmentCount - 1]
+        let referenceCenter: Int64 = 1
+        let farCenter = totalSegmentCount - 2
         let maximumActiveSectors = 3
         let maximumPerSectorSourceBytes = 64 * 1_024
         let activeSourceByteBudget = maximumActiveSectors * maximumPerSectorSourceBytes
@@ -176,6 +213,8 @@ enum SceneDocumentConsumer {
         var sectorUnloads = 0
         var adjacentActiveSectorsVerified = true
         var gameSelectedOriginsVerified = true
+        var referencePixels: Data?
+        var windowFrames: [WindowFrameReport] = []
 
         for (frameIndex, centerSegment) in visitedSegmentCenters.enumerated() {
             let firstSegment = max(0, centerSegment - 1)
@@ -291,6 +330,36 @@ enum SceneDocumentConsumer {
                 }
             }
 
+            if let device, centerSegment == referenceCenter || centerSegment == farCenter {
+                guard let centerSector = activeSectors[centerSegment], snapshot.instances.count == maximumActiveSectors else {
+                    throw SceneConsumerError.invalidSyntheticWorld
+                }
+                let meshes = centerSector.assets.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
+                // The offscreen neighbors should still be submitted in the reference control.
+                let cullingModes = centerSegment == referenceCenter ? [false, true] : [true]
+                for culling in cullingModes {
+                    let capture = try captureSnapshot(snapshot, meshes: meshes, device: device, culling: culling)
+                    let expectedSubmissions = culling ? 1 : maximumActiveSectors
+                    let matchesReference = referencePixels == nil || referencePixels == capture.pixels
+                    guard capture.statistics.submittedInstances == expectedSubmissions,
+                          capture.statistics.drawCalls == 1, capture.geometryPixelCount > 0, matchesReference else {
+                        throw SceneConsumerError.invalidWindowRender(
+                            "segment \(centerSegment), culling \(culling), \(capture.statistics.submittedInstances) "
+                            + "of \(expectedSubmissions) expected submissions, \(capture.statistics.drawCalls) draws, "
+                            + "\(capture.geometryPixelCount) geometry pixels, reference match \(matchesReference)."
+                        )
+                    }
+                    if referencePixels == nil { referencePixels = capture.pixels }
+                    windowFrames.append(WindowFrameReport(
+                        segmentCenter: centerSegment, frustumCulling: culling,
+                        inputInstances: snapshot.instances.count,
+                        submittedInstances: capture.statistics.submittedInstances,
+                        drawCalls: capture.statistics.drawCalls, geometryPixelCount: capture.geometryPixelCount,
+                        readbackSHA256: SHA256.hash(data: capture.pixels).map { String(format: "%02x", $0) }.joined()
+                    ))
+                }
+            }
+
             let activeSourceBytes = activeSectors.values.reduce(0) { $0 + $1.sourceByteCount }
             let activeLogicalBytes = activeSectors.values.reduce(0) { $0 + $1.logicalByteCount }
             guard activeSourceBytes <= activeSourceByteBudget,
@@ -314,6 +383,20 @@ enum SceneDocumentConsumer {
         guard activeSectors.isEmpty, sectorLoads == sectorUnloads else {
             throw SceneConsumerError.invalidSyntheticWorld
         }
+        let windowRender: SyntheticWindowRenderReport?
+        if let device {
+            let environment = ProcessInfo.processInfo.environment
+            guard windowFrames.count == 3,
+                  let revision = environment["AEGIS_ENGINE_REVISION"],
+                  let fixtureSHA256 = environment["AEGIS_WORLD_WINDOW_FIXTURE_SHA256"] else {
+                throw SceneConsumerError.invalidWindowRender("missing checkpoints or fixture metadata.")
+            }
+            windowRender = SyntheticWindowRenderReport(fixtureSHA256: fixtureSHA256, engineRevision: revision,
+                                                       device: device.name, width: renderWidth, height: renderHeight,
+                                                       frames: windowFrames)
+        } else {
+            windowRender = nil
+        }
         return SyntheticWorldReport(
             totalSegmentCount: totalSegmentCount,
             segmentLengthMeters: segmentLengthMeters,
@@ -329,7 +412,8 @@ enum SceneDocumentConsumer {
             sectorLoads: sectorLoads,
             sectorUnloads: sectorUnloads,
             adjacentActiveSectorsVerified: adjacentActiveSectorsVerified,
-            gameSelectedOriginsVerified: gameSelectedOriginsVerified
+            gameSelectedOriginsVerified: gameSelectedOriginsVerified,
+            windowRender: windowRender
         )
     }
 
@@ -384,21 +468,20 @@ enum SceneDocumentConsumer {
                                      logicalByteCount: logicalBytes)
     }
 
-    private static func renderFrame(snapshot: RenderSceneSnapshot,
-                                    renderMeshes: [SceneRenderMesh]) throws -> FrameRenderReport {
-        guard let device = MTLCreateSystemDefaultDevice() else { return .unavailable() }
-        let width = 320
-        let height = 180
+    private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
+                                        device: any MTLDevice, culling: Bool = false) throws -> SnapshotReadback {
+        let width = renderWidth
+        let height = renderHeight
         let colorFormat: MTLPixelFormat = .bgra8Unorm_srgb
         let rendererBudget = SceneSnapshotRendererBudget(
-            maximumMeshes: renderMeshes.count,
+            maximumMeshes: meshes.count,
             maximumInstances: snapshot.instances.count,
             maximumResourceBytes: 4 * 1_024 * 1_024,
             maximumDrawCalls: 1
         )
         guard let rendererBudget else { throw SceneConsumerError.budget }
         let renderer = try SceneSnapshotRenderer(device: device, color: colorFormat,
-                                                 meshes: renderMeshes, budget: rendererBudget)
+                                                 meshes: meshes, budget: rendererBudget)
         let targetBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
         let targets = try SceneSnapshotRenderTargetSet(
             device: device, colorPixelFormat: colorFormat,
@@ -415,7 +498,7 @@ enum SceneDocumentConsumer {
         let statistics = try renderer.encode(snapshot: snapshot,
                                              viewIdentifier: snapshot.views[0].identifier,
                                              renderTargets: targets,
-                                             frame: frame)
+                                             frame: frame, cameraFrustumCullingEnabled: culling)
         try frame.withBlitCommandEncoder { blit in
             blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
                       sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -431,35 +514,43 @@ enum SceneDocumentConsumer {
 
         let pixels = readback.contents().bindMemory(to: UInt8.self, capacity: byteCount)
         var geometryPixelCount = 0
-        var checksum: UInt64 = 14_695_981_039_346_656_037
-        for byteIndex in 0..<byteCount {
-            checksum ^= UInt64(pixels[byteIndex])
-            checksum &*= 1_099_511_628_211
-        }
         for pixelIndex in stride(from: 0, to: byteCount, by: 4) {
             if pixels[pixelIndex] != 0 || pixels[pixelIndex + 1] != 0
                 || pixels[pixelIndex + 2] != 0 || pixels[pixelIndex + 3] != 255 {
                 geometryPixelCount += 1
             }
         }
-        guard geometryPixelCount > 0,
-              statistics.submittedInstances == snapshot.instances.count,
-              statistics.drawCalls == 1 else {
+        return SnapshotReadback(pixels: Data(bytes: pixels, count: byteCount),
+                                geometryPixelCount: geometryPixelCount, statistics: statistics,
+                                targetAllocatedBytes: targets.allocatedByteCount)
+    }
+
+    private static func renderFrame(snapshot: RenderSceneSnapshot, renderMeshes: [SceneRenderMesh],
+                                    device: (any MTLDevice)?) throws -> FrameRenderReport {
+        guard let device else { return .unavailable() }
+        let capture = try captureSnapshot(snapshot, meshes: renderMeshes, device: device)
+        guard capture.geometryPixelCount > 0,
+              capture.statistics.submittedInstances == snapshot.instances.count,
+              capture.statistics.drawCalls == 1 else {
             throw SceneConsumerError.noVisibleGeometry
+        }
+        var checksum: UInt64 = 14_695_981_039_346_656_037
+        for byte in capture.pixels {
+            checksum ^= UInt64(byte)
+            checksum &*= 1_099_511_628_211
         }
         let rawChecksum = String(checksum, radix: 16)
         let paddedChecksum = String(repeating: "0", count: max(0, 16 - rawChecksum.count)) + rawChecksum
         let techniqueEvidence = try renderTechniqueEvidence(snapshot: snapshot,
                                                              sourceMesh: renderMeshes[0].mesh,
                                                              device: device,
-                                                             width: width, height: height)
+                                                             width: renderWidth, height: renderHeight)
         return FrameRenderReport(available: true, commandCompleted: true, device: device.name,
-                                 width: width, height: height,
-                                 submittedInstances: statistics.submittedInstances,
-                                 drawCalls: statistics.drawCalls,
-                                 geometryPixelCount: geometryPixelCount,
-                                 imageChecksum: paddedChecksum,
-                                 targetAllocatedBytes: targets.allocatedByteCount,
+                                 width: renderWidth, height: renderHeight,
+                                 submittedInstances: capture.statistics.submittedInstances,
+                                 drawCalls: capture.statistics.drawCalls,
+                                 geometryPixelCount: capture.geometryPixelCount,
+                                 imageChecksum: paddedChecksum, targetAllocatedBytes: capture.targetAllocatedBytes,
                                  techniqueEvidence: techniqueEvidence)
     }
 

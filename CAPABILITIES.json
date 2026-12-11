@@ -384,7 +384,7 @@
       "id": "generic_world_streaming",
       "area": "world",
       "summary": "A Core window reconciles game-selected sectors with explicit floating-origin conversion. An opt-in asynchronous actor reserves bytes across pending and resident payloads, discards obsolete results and supports explicit retries. The versioned in-memory sector manifest tags renderer, collision and walkability values as one complete generation, declares bounded reciprocal seams, and lets callers stage replacements under the same budget.",
-      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route decodes bundled sector mesh packs on demand, validates their reservations, and uploads or evicts their GPU handles before changing the view. An eight-cycle offscreen report checks forward and reverse crossings, peak logical residency and byte-identical resets. The same report verifies a compiled storefront at the goal, tests its eviction with two submitted commands, and records physical footprint, Metal allocation and CPU update time by mutation. The new continuity contract has synthetic headless coverage only; it is not wired to renderer, collision, or navigation owners. Generic stream/window APIs preserve permissive validators for compatibility, so manifest consumers must use the validated factory or supply the matcher. Native traversal, physical residency and GPU upload hitches remain open.",
+      "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route decodes bundled sector mesh packs on demand, validates their reservations, and uploads or evicts their GPU handles before changing the view. An eight-cycle offscreen report checks forward and reverse crossings, peak logical residency and byte-identical resets. The same report verifies a compiled storefront at the goal, tests its eviction with two submitted commands, and records physical footprint, Metal allocation and CPU update time by mutation. The candidate consumer compares culled Metal readbacks from two distant active windows against full submission. The versioned asynchronous generation contract has synthetic headless coverage and still needs integration with rendering, collision, and navigation. Generic stream/window APIs preserve permissive validators for compatibility, so manifest consumers must use the validated factory or supply the matcher. Native traversal, physical residency and GPU upload hitches remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/WorldSectorWindow.swift",
@@ -396,12 +396,12 @@
         "Tests/Unit/WorldSectorStreamTests.swift",
         "Documentation/adr/0053-asynchronous-sector-loading.md",
         "Benchmarks/GPU/WorldCrossingReference.swift",
+        "Examples/SceneDocumentConsumer/main.swift",
         "Samples/NativeWindow/SectorRoute.swift",
         "Samples/NativeWindow/StreamedSectorReport.swift",
         "Sources/Platform/NativeStreetMeshStream.swift",
         "Tests/Rendering/NativeStreetMeshStreamTests.swift",
-        "Documentation/adr/0055-native-streamed-sector-meshes.md",
-        "Documentation/architecture/charter.md"
+        "Documentation/adr/0055-native-streamed-sector-meshes.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",

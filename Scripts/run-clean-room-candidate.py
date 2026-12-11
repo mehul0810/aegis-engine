@@ -22,6 +22,8 @@ CONSUMER_LOD_ID = "scene.snapshot.lod.screen-space"
 CONSUMER_FULL_ID = "scene.snapshot.full-detail"
 CONSUMER_LOD_WORKLOAD = "scene.document.consumer.lod.synthetic.v1"
 CONSUMER_LOD_FIXTURE = "scene-document-consumer-lod-v1"
+WINDOW_FIXTURE = "scene-document-rebased-window-v1"
+WINDOW_RENDER_CASES = ((1, False, 3), (1, True, 1), (999_999_998, True, 1))
 
 
 class TechniqueEvidenceError(ValueError):
@@ -80,6 +82,30 @@ def validate_technique_evidence(report: dict, engine_revision: str, fixture_sha2
         raise TechniqueEvidenceError("selected LOD and full-detail fallback readbacks are indistinguishable")
 
 
+def validate_window_render(report: dict, engine_revision: str, fixture_sha256: str, device: str) -> None:
+    if (not isinstance(report, dict) or report.get("schemaVersion") != 1
+            or report.get("engineRevision") != engine_revision or report.get("fixtureID") != WINDOW_FIXTURE
+            or report.get("fixtureSHA256") != fixture_sha256 or report.get("device") != device
+            or (report.get("width"), report.get("height")) != (320, 180)):
+        raise ValueError("world-window render identity is missing or does not match the candidate")
+    frames = report.get("frames")
+    if not isinstance(frames, list) or len(frames) != len(WINDOW_RENDER_CASES):
+        raise ValueError("world-window render is missing its checkpoints or readback control")
+    for frame, (segment, culling, submitted) in zip(frames, WINDOW_RENDER_CASES):
+        if (not isinstance(frame, dict) or frame.get("segmentCenter") != segment
+                or frame.get("frustumCulling") is not culling or frame.get("inputInstances") != 3
+                or type(frame.get("submittedInstances")) is not int or frame["submittedInstances"] != submitted
+                or frame.get("drawCalls") != 1):
+            raise ValueError("world-window render did not submit the expected active instances")
+        pixels = frame.get("geometryPixelCount")
+        digest = frame.get("readbackSHA256")
+        if (type(pixels) is not int or not 0 < pixels <= 320 * 180
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ValueError("world-window render did not prove a nonempty Metal image")
+        if (pixels, digest) != (frames[0]["geometryPixelCount"], frames[0]["readbackSHA256"]):
+            raise ValueError("rebased or culled window readback differs from the full-submission control")
+
+
 def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
                environment: Optional[dict]) -> dict:
     command = ["swift", "run"]
@@ -134,6 +160,15 @@ def main() -> None:
     fixture_sha256 = hashlib.sha256(
         json.dumps(fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    window_fixture_spec = {
+        "fixtureID": WINDOW_FIXTURE,
+        "sceneSHA256": fixture_spec["sceneSHA256"], "meshSHA256": fixture_spec["meshSHA256"],
+        "worldBaseXMeters": 1_000_000_000_000, "segmentLengthMeters": 128, "resolution": [320, 180],
+        "renderCases": WINDOW_RENDER_CASES,
+    }
+    window_fixture_sha256 = hashlib.sha256(
+        json.dumps(window_fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
     with tempfile.TemporaryDirectory(prefix="aegis-candidate-consumer-", dir="/private/tmp") as temporary:
         package = Path(temporary)
@@ -180,11 +215,11 @@ let package = Package(
         environment = os.environ.copy()
         environment["AEGIS_ENGINE_REVISION"] = engine_revision
         environment["AEGIS_CONSUMER_FIXTURE_SHA256"] = fixture_sha256
+        environment["AEGIS_WORLD_WINDOW_FIXTURE_SHA256"] = window_fixture_sha256
         if args.disable_swiftpm_sandbox:
             # Keep Clang module-cache writes inside the disposable candidate package.
             module_cache = package / "module-cache"
             module_cache.mkdir()
-            environment = os.environ.copy()
             environment["CLANG_MODULE_CACHE_PATH"] = str(module_cache)
         report = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment)
         if report.get("schemaVersion") != 1 or report.get("status") != "completed" or report.get("goalReached") is not True:
@@ -232,6 +267,7 @@ let package = Package(
         if args.require_metal and render.get("commandCompleted") is not True:
             raise SystemExit(f"Candidate-checkout Metal frame did not complete as required: {render}")
         if render.get("available"):
+            window_render = synthetic_world.get("windowRender")
             if (render.get("commandCompleted") is not True
                     or render.get("width") != 320
                     or render.get("height") != 180
@@ -246,6 +282,19 @@ let package = Package(
                     or not isinstance(render.get("targetAllocatedBytes"), int)
                     or render["targetAllocatedBytes"] <= 0):
                 raise SystemExit(f"Candidate-checkout Metal frame report is invalid: {render}")
+            try:
+                validate_window_render(window_render, engine_revision, window_fixture_sha256, render["device"])
+            except ValueError as error:
+                raise SystemExit(f"Candidate-checkout world window render is invalid: {error}") from error
+            negative_window = copy.deepcopy(window_render)
+            negative_window["frames"][-1]["submittedInstances"] = 3
+            try:
+                validate_window_render(negative_window, engine_revision, window_fixture_sha256, render["device"])
+            except ValueError:
+                print("Candidate-checkout world window unculled-submission control rejected.")
+            else:
+                raise SystemExit("Candidate-checkout world window accepted a missing culling effect.")
+            print(f"Candidate-checkout world window render passed: {json.dumps(window_render, sort_keys=True)}")
             technique_evidence = render.get("techniqueEvidence")
             try:
                 validate_technique_evidence(technique_evidence, engine_revision, fixture_sha256, render["device"])
