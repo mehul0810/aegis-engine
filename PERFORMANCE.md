@@ -190,12 +190,17 @@ reset steps, and the SHA-256 of its completed BGRA8 readback. Resource-only
 rows carry neither field. The synthetic route report exercises these identities
 across two runs in the hosted CLI checks.
 
-The report samples process physical footprint and Metal's device allocation
-counter before renderer creation and at the start, goal and reset captures.
-Keep these counters separate because they can overlap on unified memory.
-The logical mesh charge follows the registered assets independently. This
-serial offscreen report has no presentation intervals or steady-state
-thermal sampling.
+Every rendered checkpoint records the sorted `installedMeshHandles` from
+the live residency table and its logical mesh charge. The hosted check
+verifies actual handle changes at admission, eviction and reset across both
+runs. It rejects an evicted handle reported at the goal even when the mesh
+count is correct. The report samples process footprint and Metal's device
+allocation counter before renderer creation, at each checkpoint, and in
+`afterTeardown` once both the mesh stream and renderer have been released.
+That sample refers to the final render via `afterRouteFrameId`. Keep both
+counters separate because they can overlap on unified memory. Their values
+are aggregate diagnostics. This serial offscreen report has no presentation
+intervals or steady-state thermal sampling.
 
 To check the report schema and deterministic counts alongside the CLI tests,
 run `python3 Scripts/test-demo-arguments.py /path/to/aegis-demo --with-metal`.

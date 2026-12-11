@@ -277,8 +277,28 @@ final class SectorRoute {
         return candidate
     }
 
+    private enum StreamedReplay {
+        case checkpoints([Checkpoint])
+        case report(StreamedSectorReport, sampleTeardown: () throws -> StreamedSectorReport.Teardown)
+    }
+
     static func verifyStreamed(measure: Bool = false, mappedGoalPack: URL? = nil,
                                twoCellStorefront: Bool = false) async throws -> Data {
+        let replay = try await replayStreamed(measure: measure, mappedGoalPack: mappedGoalPack,
+                                              twoCellStorefront: twoCellStorefront)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        switch replay {
+        case .checkpoints(let checkpoints):
+            return try encoder.encode(checkpoints)
+        case .report(var report, let sampleTeardown):
+            report.afterTeardown = try sampleTeardown()
+            return try encoder.encode(report)
+        }
+    }
+
+    private static func replayStreamed(measure: Bool, mappedGoalPack: URL?,
+                                       twoCellStorefront: Bool) async throws -> StreamedReplay {
         guard !twoCellStorefront || (measure && mappedGoalPack != nil) else { throw RenderError.resources }
         do {
             _ = try loadPack(sector: 0, url: packURL(for: 0), reservedBytes: 1)
@@ -294,7 +314,7 @@ final class SectorRoute {
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
         var measurements = measure ? StreamedSectorMeasurements() : nil
-        measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedMeshes: 0)
+        measurements?.recordPhase("beforeRenderer", memory: .init(device: device), logicalMeshBytes: 0, installedHandles: [])
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
                                           meshTable: scene.meshTable.enablingOffscreenReplacement())
         let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: scene.meshTable,
@@ -354,7 +374,7 @@ final class SectorRoute {
             if let fence {
                 measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
                                           logicalMeshBytes: stream.logicalMeshBytesInUse(),
-                                          installedMeshes: stream.installedHandles.count)
+                                          installedHandles: stream.installedHandles)
                 fence.signaledValue = 1
             }
             command.waitUntilCompleted()
@@ -365,7 +385,7 @@ final class SectorRoute {
                 guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
                 measurements?.recordPhase(phase, memory: .init(device: device),
                                           logicalMeshBytes: stream.logicalMeshBytesInUse(),
-                                          installedMeshes: stream.installedHandles.count, gpuCommandMS: gpuMS,
+                                          installedHandles: stream.installedHandles, gpuCommandMS: gpuMS,
                                           routeFrameId: "route-\(submittedReplayStep)", readbackSHA256: digest(pixels))
             }
             return pixels
@@ -542,24 +562,32 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route did not restore its initial installed set and pixels")
             }
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         if let measurements {
             guard measurements.peakLogicalMeshBytes <= route.meshBudgetBytes else {
                 throw RenderError.badCommand("The streamed route exceeded its logical mesh budget")
             }
-            return try encoder.encode(measurements.report(device: device.name, width: plan.width, height: plan.height,
-                                                          cycles: cycles, budgetBytes: route.meshBudgetBytes,
-                                                          goalPackChangedPixels: goalPackChangedPixels,
-                                                          firstCellChangedPixels: firstCellChangedPixels,
-                                                          firstCellSHA: firstCellSHA, firstCellControlSHA: firstCellControlSHA,
-                                                          goalCellSHA: goalCellSHA, goalCellControlSHA: goalCellControlSHA,
-                                                          firstCellUnrelatedSHA: firstCellUnrelatedSHA,
-                                                          goalCellUnrelatedSHA: goalCellUnrelatedSHA,
-                                                          firstCellIsolatedSHA: firstCellIsolatedSHA,
-                                                          goalCellIsolatedSHA: goalCellIsolatedSHA))
+            guard let lastFrameID = measurements.phases.last?.routeFrameId else {
+                throw RenderError.badCommand("The measured route ended without a completed frame")
+            }
+            let report = measurements.report(device: device.name, width: plan.width, height: plan.height,
+                                             cycles: cycles, budgetBytes: route.meshBudgetBytes,
+                                             goalPackChangedPixels: goalPackChangedPixels,
+                                             firstCellChangedPixels: firstCellChangedPixels,
+                                             firstCellSHA: firstCellSHA, firstCellControlSHA: firstCellControlSHA,
+                                             goalCellSHA: goalCellSHA, goalCellControlSHA: goalCellControlSHA,
+                                             firstCellUnrelatedSHA: firstCellUnrelatedSHA,
+                                             goalCellUnrelatedSHA: goalCellUnrelatedSHA,
+                                             firstCellIsolatedSHA: firstCellIsolatedSHA,
+                                             goalCellIsolatedSHA: goalCellIsolatedSHA)
+            // The replay owns the GPU work. Sample only after returning from that owning scope.
+            return .report(report) { [weak renderer, weak stream] in
+                guard renderer == nil, stream == nil else {
+                    throw RenderError.badCommand("The streamed route still owns its renderer or mesh stream after teardown")
+                }
+                return .init(afterRouteFrameId: lastFrameID, memory: .init(device: device))
+            }
         }
-        return try encoder.encode([goal, route.checkpoint])
+        return .checkpoints([goal, route.checkpoint])
     }
 
     static func verifyAsync() async throws -> Data {

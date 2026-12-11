@@ -24,10 +24,17 @@ struct StreamedSectorReport: Encodable {
         let name: String
         let logicalMeshBytes: Int
         let installedMeshes: Int
+        let installedMeshHandles: [UInt16]
         let memory: MetalMemorySample
         let gpuCommandMS: Double?
         let routeFrameId: String?
         let readbackSHA256: String?
+    }
+
+    /// Emitted after the replay's mesh stream and renderer have both been released.
+    struct Teardown: Encodable {
+        let afterRouteFrameId: String
+        let memory: MetalMemorySample
     }
 
     let schemaVersion = 2
@@ -52,6 +59,7 @@ struct StreamedSectorReport: Encodable {
     let loadSettlementWall: Timing?
     let phases: [Phase]
     let resetRestoresPixels: Bool
+    var afterTeardown: Teardown?
 }
 
 struct StreamedSectorMeasurements {
@@ -74,9 +82,11 @@ struct StreamedSectorMeasurements {
 
     mutating func recordLoadSettlement(_ milliseconds: Double) { loadSettlements.append(milliseconds) }
 
-    mutating func recordPhase(_ name: String, memory: MetalMemorySample, logicalMeshBytes: Int, installedMeshes: Int,
+    mutating func recordPhase(_ name: String, memory: MetalMemorySample, logicalMeshBytes: Int,
+                              installedHandles: Set<SceneMeshResourceTable.Handle>,
                               gpuCommandMS: Double? = nil, routeFrameId: String? = nil, readbackSHA256: String? = nil) {
-        phases.append(.init(name: name, logicalMeshBytes: logicalMeshBytes, installedMeshes: installedMeshes,
+        phases.append(.init(name: name, logicalMeshBytes: logicalMeshBytes, installedMeshes: installedHandles.count,
+                            installedMeshHandles: installedHandles.map(\.rawValue).sorted(),
                             memory: memory, gpuCommandMS: gpuCommandMS,
                             routeFrameId: routeFrameId, readbackSHA256: readbackSHA256))
     }

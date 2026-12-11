@@ -39,6 +39,25 @@ def streamed_route_frames(report):
     return frames
 
 
+def streamed_route_census(report, frames):
+    # Each bundled sector has a distinct, permanent handle (1 through 3).
+    expected = {"start": [1, 2], "middle": [1, 2, 3], "goal": [2, 3],
+                "return": [1, 2, 3], "reset": [1, 2]}
+    baseline, *phases = report["phases"]
+    if baseline.get("installedMeshHandles") != [] or baseline.get("logicalMeshBytes") != 0:
+        raise ValueError("expected an empty mesh census before renderer creation")
+    census = []
+    for phase, (identity, _) in zip(phases, frames):
+        handles = phase.get("installedMeshHandles")
+        if handles != expected[phase["name"]] or len(handles) != phase["installedMeshes"]:
+            raise ValueError(f"incorrect installed mesh handles for {identity}")
+        census.append((identity, handles, phase["logicalMeshBytes"]))
+    teardown = report.get("afterTeardown", {})
+    if teardown.get("afterRouteFrameId") != frames[-1][0]:
+        raise ValueError("teardown is missing or does not follow the final route frame")
+    return census
+
+
 class DemoArgumentsTest(unittest.TestCase):
     def test_headless_hardware_report(self):
         result = subprocess.run([str(DEMO), "--hardware-report"], check=True,
@@ -122,8 +141,18 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertLessEqual(timing["medianMS"], timing["p95MS"])
             self.assertLessEqual(timing["p95MS"], timing["maximumMS"])
         frames = streamed_route_frames(report)
-        self.assertEqual(frames, streamed_route_frames(replay()))
+        repeated = replay()
+        repeated_frames = streamed_route_frames(repeated)
+        self.assertEqual(frames, repeated_frames)
         self.assertTrue(all(digest == frames[0][1] for _, digest in frames[4::4]))
+        census = streamed_route_census(report, frames)
+        self.assertEqual(census, streamed_route_census(repeated, repeated_frames))
+        for first in range(1, len(census), 4):
+            self.assertGreater(census[first][2], census[0][2])
+            self.assertGreater(census[first][2], census[first + 1][2])
+        teardown = report["afterTeardown"]["memory"]
+        self.assertGreater(teardown["processPhysicalFootprintBytes"], 0)
+        self.assertGreaterEqual(teardown["metalAllocatedBytes"], 0)
         absent = deepcopy(report)
         del absent["phases"][2]["routeFrameId"]
         with self.assertRaisesRegex(ValueError, "missing or misordered route frame identity"):
@@ -133,9 +162,23 @@ class DemoArgumentsTest(unittest.TestCase):
         middle["routeFrameId"], goal["routeFrameId"] = goal["routeFrameId"], middle["routeFrameId"]
         with self.assertRaisesRegex(ValueError, "missing or misordered route frame identity"):
             streamed_route_frames(misordered)
+        stale = deepcopy(report)
+        # Same count and charge, but claiming the starting mesh never left the table at goal.
+        stale["phases"][3]["installedMeshHandles"] = [1, 3]
+        with self.assertRaisesRegex(ValueError, "incorrect installed mesh handles for route-180"):
+            streamed_route_census(stale, frames)
+        misbound = deepcopy(report)
+        misbound["afterTeardown"]["afterRouteFrameId"] = frames[-2][0]
+        with self.assertRaisesRegex(ValueError, "teardown is missing or does not follow the final route frame"):
+            streamed_route_census(misbound, frames)
         print(f"Streamed sector replay: device={report['device']} scope={report['evidenceScope']} "
               f"frames={len(frames)} first={frames[0][0]} last={frames[-1][0]} "
               f"readbackSHA256={frames[0][1]} repeatedRuns=2 rejectedMissingAndMisorderedIdentities=true")
+        print(f"Streamed sector resource census: start={census[0]} middle={census[1]} goal={census[2]} "
+              f"afterTeardown={report['afterTeardown']['afterRouteFrameId']} "
+              f"metalAllocatedBytes={teardown['metalAllocatedBytes']} "
+              f"processPhysicalFootprintBytes={teardown['processPhysicalFootprintBytes']} "
+              "rejectedStaleHandleAndMisboundTeardown=true")
 
     def test_streamed_sector_rejects_invalid_goal_pack_before_metal(self):
         with tempfile.TemporaryDirectory() as directory:

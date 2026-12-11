@@ -224,9 +224,11 @@ buffer and actual drawable before commit, and
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 already gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted
-input steps using the ledger's `routeFrameId` field. The native drawable path
-still needs to carry those identities into the capture session on a fixed-time
-replay, with paired pixel samples after completion and route-timed resource rows. The
+input steps using the ledger's `routeFrameId` field. It also records installed
+mesh handles and logical charge at those steps, plus process and device
+readings after its renderer and mesh stream have been released. The native
+drawable path still needs to carry identities, paired pixel samples and
+route-timed resource rows into the capture session on a fixed-time replay. The
 [headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
 exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
 It emits a synthetic diagnostic receipt with no presentation callbacks.
