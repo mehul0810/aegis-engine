@@ -128,6 +128,12 @@ performance need representative gameplay and hardware trials.
 The regression creates equivalent original glTF and GLB fixtures, verifies
 the report schema and timing counts, and checks that the containers produce
 the same sizes and visible preview coverage.
+It also runs the same eight-vertex geometry with scalar materials and no
+texture. That asset must still change the preview and report geometry and
+material setup time, with zero registered texture requests, uploads, bytes,
+and setup time. The textured fixtures must report one 2 × 2 RGBA8 upload
+of 16 logical bytes and a positive CPU setup time. The check distinguishes
+an unused setup phase from one that did work without imposing a speed target.
 
 In one M1 Max release run, the equivalent tiny fixtures produced 859 bytes
 of V5 JSON, 506 binary bytes, 592 logical resource bytes, and 6,826 changed

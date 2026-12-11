@@ -1,4 +1,4 @@
-"""Run a matched bounded glTF/GLB benchmark on a host with a physical Metal device."""
+"""Run a matched bounded glTF/GLB benchmark on a host with Metal access."""
 
 import json
 from pathlib import Path
@@ -28,36 +28,53 @@ def check_memory(report):
             raise SystemExit(f"Invalid {field}: {report}")
 
 
+def check_tiny_asset(executable, source, *, textured):
+    result = subprocess.run([executable, "--asset-pipeline-report", source], capture_output=True,
+                            text=True, check=True, timeout=20)
+    report = json.loads(result.stdout)
+    if (report["schemaVersion"], report["sourceFormat"], report["vertices"], report["triangles"],
+            report["materials"]) != (1, source.suffix[1:], 8, 4, 2):
+        raise SystemExit(f"Unexpected fixture report: {report}")
+    if not 0 < report["binaryBytes"] < report["jsonBytes"] or report["visibleChangedPixels"] < 100:
+        raise SystemExit(f"Missing expected size or render evidence: {report}")
+    for phase in ("compileV5", "decodeV5", "decodeBinary", "previewGPUCommand", "previewCPUEncode"):
+        timing = report[phase]
+        if timing["samples"] != 12 or not 0 <= timing["medianMS"] <= timing["p95MS"]:
+            raise SystemExit(f"Invalid {phase} timing: {timing}")
+    setup = report["registeredMeshSetup"]
+    if set(setup) != {"geometryBuffersMS", "texturesMS", "materialPipelinesMS"}:
+        raise SystemExit(f"Invalid registered asset phase schema: {setup}")
+    if (any(type(value) not in (int, float) or not 0 <= value <= sys.float_info.max for value in setup.values())
+            or sum(setup.values()) > report["loadedRendererStartupMS"]):
+        raise SystemExit(f"Asset setup phases do not fit within measured startup: {report}")
+    if setup["geometryBuffersMS"] <= 0 or setup["materialPipelinesMS"] <= 0:
+        raise SystemExit(f"Missing registered geometry or material setup: {report}")
+    fields = ("textureRequests", "textureUploads", "logicalTextureUploadedBytes")
+    expected = (1, 1, 2 * 2 * 4) if textured else (0, 0, 0)
+    if (any(type(report.get(field)) is not int for field in fields)
+            or tuple(report[field] for field in fields) != expected):
+        raise SystemExit(f"Unexpected registered texture counts for {source.name}: {report}")
+    if (setup["texturesMS"] > 0) != textured:
+        raise SystemExit(f"Registered texture time does not match texture work for {source.name}: {setup}")
+    check_memory(report)
+    return report
+
+
 def check(executable, directory):
     fixture = runpy.run_path(Path(__file__).with_name("test-static-gltf-compiler.py"))
     gltf = directory / "fixture.gltf"
     glb = directory / "fixture.glb"
     gltf.write_text(json.dumps(fixture["textured_fixture"]()[0]), encoding="utf-8")
     glb.write_bytes(fixture["make_glb"](fixture["textured_fixture"]()[0]))
-    reports = []
-    for source in (gltf, glb):
-        result = subprocess.run([executable, "--asset-pipeline-report", source], capture_output=True,
-                                text=True, check=True, timeout=20)
-        report = json.loads(result.stdout)
-        if (report["schemaVersion"], report["sourceFormat"], report["vertices"], report["triangles"],
-                report["materials"]) != (1, source.suffix[1:], 8, 4, 2):
-            raise SystemExit(f"Unexpected fixture report: {report}")
-        if not 0 < report["binaryBytes"] < report["jsonBytes"] or report["visibleChangedPixels"] < 100:
-            raise SystemExit(f"Missing expected size or render evidence: {report}")
-        for phase in ("compileV5", "decodeV5", "decodeBinary", "previewGPUCommand", "previewCPUEncode"):
-            timing = report[phase]
-            if timing["samples"] != 12 or not 0 <= timing["medianMS"] <= timing["p95MS"]:
-                raise SystemExit(f"Invalid {phase} timing: {timing}")
-        setup = report["registeredMeshSetup"]
-        if set(setup) != {"geometryBuffersMS", "texturesMS", "materialPipelinesMS"}:
-            raise SystemExit(f"Invalid registered asset phase schema: {setup}")
-        if min(setup.values()) < 0 or sum(setup.values()) > report["loadedRendererStartupMS"]:
-            raise SystemExit(f"Asset setup phases do not fit within measured startup: {report}")
-        check_memory(report)
-        reports.append(report)
+    reports = [check_tiny_asset(executable, source, textured=True) for source in (gltf, glb)]
     exact = ("jsonBytes", "binaryBytes", "logicalMeshBytes", "visibleChangedPixels")
     if any(reports[0][field] != reports[1][field] for field in exact):
         raise SystemExit(f"The equivalent containers produced different assets: {reports}")
+
+    untextured = directory / "untextured.gltf"
+    untextured.write_text(json.dumps(fixture["fixture"]()), encoding="utf-8")
+    untextured_report = check_tiny_asset(executable, untextured, textured=False)
+
     repeated = fixture["textured_fixture"]()[0]
     material = repeated["materials"][1]["pbrMetallicRoughness"]
     material["baseColorTexture"] = {"index": 0, "texCoord": 0}
@@ -124,6 +141,7 @@ def check(executable, directory):
 
     for report in reports:
         print(json.dumps(report, sort_keys=True))
+    print("Untextured asset timing control passed: " + json.dumps(untextured_report, sort_keys=True))
 
 
 def main():
