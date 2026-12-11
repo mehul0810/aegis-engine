@@ -305,6 +305,7 @@ final class SectorRoute {
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
         let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
         let left = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
+        var replayStep: UInt64 = 0
 
         func advance(_ input: NativeStreetSceneInput) {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
@@ -312,6 +313,7 @@ final class SectorRoute {
             if measure {
                 let elapsed = StreamedSectorMeasurements.milliseconds(since: start)
                 measurements?.recordUpdate(elapsed, change: stream.lastChange, logicalMeshBytes: stream.logicalMeshBytesInUse())
+                replayStep += 1
             }
         }
 
@@ -338,8 +340,16 @@ final class SectorRoute {
             Data(bytes: bindings.readback.contents(), count: plan.readbackBytes)
         }
 
+        func digest(_ bytes: Data) -> String {
+            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        }
+
         func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil,
                      releasing fence: (any MTLSharedEvent)? = nil) throws -> Data {
+            guard phase == nil || snapshot == nil else {
+                throw RenderError.badCommand("A measured route phase must use the session snapshot")
+            }
+            let submittedReplayStep = replayStep
             let command = try submit(to: targets, snapshot: snapshot ?? session.snapshot)
             if let fence {
                 measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
@@ -349,14 +359,16 @@ final class SectorRoute {
             }
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
+            let pixels = read(targets)
             if measure, let phase {
                 let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
                 guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
                 measurements?.recordPhase(phase, memory: .init(device: device),
                                           logicalMeshBytes: stream.logicalMeshBytesInUse(),
-                                          installedMeshes: stream.installedHandles.count, gpuCommandMS: gpuMS)
+                                          installedMeshes: stream.installedHandles.count, gpuCommandMS: gpuMS,
+                                          routeFrameId: "route-\(submittedReplayStep)", readbackSHA256: digest(pixels))
             }
-            return read(targets)
+            return pixels
         }
 
         func reset(holding goalSnapshot: BoxSceneSnapshot, expectedGoalPixels: Data) async throws -> Data {
@@ -400,9 +412,6 @@ final class SectorRoute {
         var goalCellUnrelatedSHA: String?
         var firstCellIsolatedSHA: String?
         var goalCellIsolatedSHA: String?
-        func digest(_ bytes: Data) -> String {
-            SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        }
         func changedPixels(_ a: Data, _ b: Data) -> Int {
             stride(from: 0, to: a.count, by: 4).reduce(0) { count, pixel in
                 count + (a[pixel..<(pixel + 4)].elementsEqual(b[pixel..<(pixel + 4)]) ? 0 : 1)

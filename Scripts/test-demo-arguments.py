@@ -1,7 +1,10 @@
 """Check malformed demo arguments fail before a window is opened."""
 
+from copy import deepcopy
 from pathlib import Path
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +14,29 @@ DEMO = Path(sys.argv.pop(1)).resolve()
 WITH_METAL = "--with-metal" in sys.argv
 if WITH_METAL:
     sys.argv.remove("--with-metal")
+
+
+def streamed_route_frames(report):
+    # The fixed route settles each checkpoint for three steps, including at startup and after reset.
+    expected = [("start", 3)] + [(name, start + 274 * cycle)
+                                 for cycle in range(8)
+                                 for name, start in (("middle", 86), ("goal", 180), ("return", 273), ("reset", 277))]
+    if report.get("evidenceScope") != "synthetic" or report.get("cycles") != 8:
+        raise ValueError("expected the eight-cycle synthetic sector route")
+    phases = report["phases"]
+    if (len(phases) != 1 + len(expected) or phases[0]["name"] != "beforeRenderer"
+            or "routeFrameId" in phases[0] or "readbackSHA256" in phases[0]):
+        raise ValueError("expected one resource-only row followed by rendered route phases")
+    frames = []
+    for phase, (name, step) in zip(phases[1:], expected):
+        identity = phase.get("routeFrameId")
+        digest = phase.get("readbackSHA256")
+        if phase.get("name") != name or identity != f"route-{step}":
+            raise ValueError(f"missing or misordered route frame identity for {name}: expected route-{step}")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError(f"missing completed readback for {identity}")
+        frames.append((identity, digest))
+    return frames
 
 
 class DemoArgumentsTest(unittest.TestCase):
@@ -62,11 +88,14 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(steps[3]["distanceMeters"], 8.011)
         self.assertEqual(steps[-1], steps[0])
 
-    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
+    @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):
-        result = subprocess.run([str(DEMO), "--streamed-sector-route-report"], check=True,
-                                capture_output=True, text=True, timeout=10)
-        report = json.loads(result.stdout)
+        def replay():
+            result = subprocess.run([str(DEMO), "--streamed-sector-route-report"], check=True,
+                                    capture_output=True, text=True, timeout=10)
+            return json.loads(result.stdout)
+
+        report = replay()
         self.assertEqual((report["schemaVersion"], report["width"], report["height"]), (2, 128, 128))
         cycles = report["cycles"]
         self.assertEqual(cycles, 8)
@@ -92,6 +121,21 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreaterEqual(timing["medianMS"], 0)
             self.assertLessEqual(timing["medianMS"], timing["p95MS"])
             self.assertLessEqual(timing["p95MS"], timing["maximumMS"])
+        frames = streamed_route_frames(report)
+        self.assertEqual(frames, streamed_route_frames(replay()))
+        self.assertTrue(all(digest == frames[0][1] for _, digest in frames[4::4]))
+        absent = deepcopy(report)
+        del absent["phases"][2]["routeFrameId"]
+        with self.assertRaisesRegex(ValueError, "missing or misordered route frame identity"):
+            streamed_route_frames(absent)
+        misordered = deepcopy(report)
+        middle, goal = misordered["phases"][2:4]
+        middle["routeFrameId"], goal["routeFrameId"] = goal["routeFrameId"], middle["routeFrameId"]
+        with self.assertRaisesRegex(ValueError, "missing or misordered route frame identity"):
+            streamed_route_frames(misordered)
+        print(f"Streamed sector replay: device={report['device']} scope={report['evidenceScope']} "
+              f"frames={len(frames)} first={frames[0][0]} last={frames[-1][0]} "
+              f"readbackSHA256={frames[0][1]} repeatedRuns=2 rejectedMissingAndMisorderedIdentities=true")
 
     def test_streamed_sector_rejects_invalid_goal_pack_before_metal(self):
         with tempfile.TemporaryDirectory() as directory:

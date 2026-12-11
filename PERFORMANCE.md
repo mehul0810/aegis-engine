@@ -184,7 +184,11 @@ input and requires byte-identical reset at 128 × 128. It separates CPU
 update times by whether an upload, eviction or neither happened during
 the update. Load-settlement wall time includes request handling and
 waiting for the asynchronous loader. GPU command times include rendering
-and copying the three checkpoint images.
+and copying each checkpoint image. Each completed render row carries a
+`routeFrameId` from the scripted input step, including idle settlement and
+reset steps, and the SHA-256 of its completed BGRA8 readback. Resource-only
+rows carry neither field. The synthetic route report exercises these identities
+across two runs in the hosted CLI checks.
 
 The report samples process physical footprint and Metal's device allocation
 counter before renderer creation and at the start, goal and reset captures.

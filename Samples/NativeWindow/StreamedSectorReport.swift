@@ -26,9 +26,12 @@ struct StreamedSectorReport: Encodable {
         let installedMeshes: Int
         let memory: MetalMemorySample
         let gpuCommandMS: Double?
+        let routeFrameId: String?
+        let readbackSHA256: String?
     }
 
     let schemaVersion = 2
+    let evidenceScope = "synthetic"
     let device: String
     let width: Int
     let height: Int
@@ -72,9 +75,10 @@ struct StreamedSectorMeasurements {
     mutating func recordLoadSettlement(_ milliseconds: Double) { loadSettlements.append(milliseconds) }
 
     mutating func recordPhase(_ name: String, memory: MetalMemorySample, logicalMeshBytes: Int, installedMeshes: Int,
-                              gpuCommandMS: Double? = nil) {
+                              gpuCommandMS: Double? = nil, routeFrameId: String? = nil, readbackSHA256: String? = nil) {
         phases.append(.init(name: name, logicalMeshBytes: logicalMeshBytes, installedMeshes: installedMeshes,
-                            memory: memory, gpuCommandMS: gpuCommandMS))
+                            memory: memory, gpuCommandMS: gpuCommandMS,
+                            routeFrameId: routeFrameId, readbackSHA256: readbackSHA256))
     }
 
     func report(device: String, width: Int, height: Int, cycles: Int, budgetBytes: Int,
