@@ -1104,6 +1104,69 @@ final class SceneSnapshotRendererTests: XCTestCase {
         }
     }
 
+    func testGraphTargetResidencyPressureRejectsOvercommitAndRecoversAfterCleanup() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for graph target residency lifecycle validation.")
+        }
+
+        let probeBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+        XCTAssertEqual(probeBudget.reservedByteCount, 0, "The allocation probe starts at the empty baseline.")
+        var probe: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: probeBudget
+        )
+        let deviceReportedTargetBytes = try XCTUnwrap(probe).allocatedByteCount
+        XCTAssertGreaterThanOrEqual(deviceReportedTargetBytes, try XCTUnwrap(probe).logicalByteCount)
+        XCTAssertEqual(probeBudget.reservedByteCount, deviceReportedTargetBytes)
+        probe = nil
+        XCTAssertEqual(probeBudget.reservedByteCount, 0, "The probe target must return to the pre-allocation baseline.")
+
+        let constrainedBudget = try SceneSnapshotRenderTargetResidencyBudget(
+            maximumByteCount: deviceReportedTargetBytes
+        )
+        XCTAssertEqual(constrainedBudget.reservedByteCount, 0, "The constrained scenario starts at the empty baseline.")
+        var target: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: constrainedBudget
+        )
+        let chargedBytes = try XCTUnwrap(target).allocatedByteCount
+        XCTAssertEqual(chargedBytes, deviceReportedTargetBytes,
+                       "Repeat the same device, format, and extent used to measure the charge.")
+        XCTAssertEqual(constrainedBudget.reservedByteCount, chargedBytes)
+
+        var retainedColorTexture: (any MTLTexture)? = target?.colorTexture
+        target = nil
+        XCTAssertNotNil(retainedColorTexture)
+        XCTAssertEqual(constrainedBudget.reservedByteCount, chargedBytes,
+                       "Retaining a target texture must keep its heap reservation charged.")
+        XCTAssertThrowsError(try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: 1_048_576,
+            residencyBudget: constrainedBudget
+        )) { error in
+            XCTAssertEqual(error as? SceneSnapshotRenderTargetError,
+                           .residencyBudgetExceeded(limit: deviceReportedTargetBytes))
+        }
+        XCTAssertEqual(constrainedBudget.reservedByteCount, chargedBytes,
+                       "A refused allocation must leave the existing charge intact.")
+
+        retainedColorTexture = nil
+        XCTAssertEqual(constrainedBudget.reservedByteCount, 0,
+                       "Dropping the last retained target texture must restore the baseline.")
+        var retry: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576,
+            residencyBudget: constrainedBudget
+        )
+        XCTAssertEqual(try XCTUnwrap(retry).allocatedByteCount, chargedBytes)
+        XCTAssertEqual(constrainedBudget.reservedByteCount, chargedBytes)
+        retry = nil
+        XCTAssertEqual(constrainedBudget.reservedByteCount, 0,
+                       "Retry teardown must return to the same zero-reservation baseline.")
+    }
+
     func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for scheduled graph encoding validation.")
