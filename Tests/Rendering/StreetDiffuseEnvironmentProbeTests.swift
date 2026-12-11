@@ -74,14 +74,14 @@ final class StreetDiffuseEnvironmentProbeTests: XCTestCase {
         let firstReference = try StreetRenderer(device: device, color: format, layout: layout, diffuseProbe: first, meshTable: table)
         let middleReference = try StreetRenderer(device: device, color: format, layout: layout, diffuseProbe: oracle, meshTable: table)
         let disabled = try StreetRenderer(device: device, color: format, layout: layout, meshTable: table)
-        XCTAssertFalse(disabled.updateDiffuseProbe(second))
 
         let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
                                                     budgetBytes: 2 * 1024 * 1024))
-        func encode(_ renderer: StreetRenderer) throws -> (any MTLCommandBuffer, StreetOffscreenBindings) {
+        func encode(_ renderer: StreetRenderer,
+                    snapshot: BoxSceneSnapshot) throws -> (any MTLCommandBuffer, StreetOffscreenBindings) {
             let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
             let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
-            XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: targets.makeScenePass(), command: command))
+            XCTAssertTrue(renderer.encode(snapshot: snapshot, aspect: 1, pass: targets.makeScenePass(), command: command))
             try targets.encodeReadback(command)
             return (command, targets)
         }
@@ -92,14 +92,35 @@ final class StreetDiffuseEnvironmentProbeTests: XCTestCase {
             return Data(bytes: work.1.readback.contents(), count: plan.readbackBytes)
         }
 
-        let old = try encode(renderer)
+        let old = try encode(renderer, snapshot: scene)
         XCTAssertTrue(renderer.updateDiffuseProbe(midpoint))
-        let current = try encode(renderer)
+        let current = try encode(renderer, snapshot: scene)
         let oldPixels = finish(old)
         let currentPixels = finish(current)
         XCTAssertNotEqual(oldPixels, currentPixels)
-        XCTAssertEqual(oldPixels, finish(try encode(firstReference)))
-        XCTAssertEqual(currentPixels, finish(try encode(middleReference)))
+        XCTAssertEqual(oldPixels, finish(try encode(firstReference, snapshot: scene)))
+        XCTAssertEqual(currentPixels, finish(try encode(middleReference, snapshot: scene)))
+
+        let empty = try XCTUnwrap(BoxSceneSnapshot(eye: scene.eye, target: scene.target, boxes: [], meshPlacements: []))
+        let emptyPixels = finish(try encode(disabled, snapshot: empty))
+        let fallbackBefore = finish(try encode(disabled, snapshot: scene))
+        XCTAssertFalse(disabled.updateDiffuseProbe(midpoint))
+        let fallbackAfter = finish(try encode(disabled, snapshot: scene))
+        XCTAssertEqual(fallbackBefore, fallbackAfter, "A refused probe update must preserve the baseline lighting.")
+        XCTAssertNotEqual(fallbackAfter, currentPixels, "The fallback must differ from the applied probe update.")
+
+        func changedPixels(_ first: Data, _ second: Data) -> Int {
+            stride(from: 0, to: plan.readbackBytes, by: 4).reduce(into: 0) { count, offset in
+                if first[offset..<(offset + 4)] != second[offset..<(offset + 4)] { count += 1 }
+            }
+        }
+        let fallbackMeshPixels = changedPixels(fallbackAfter, emptyPixels)
+        XCTAssertGreaterThan(fallbackMeshPixels, 0, "The unchanged fallback must still draw the mesh.")
+        let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
+        print("Diffuse probe fallback fixture=diffuse-probe-update-fallback-v1 revision=\(revision) device=\(device.name) "
+              + "resolution=256x256 fallbackMeshPixels=\(fallbackMeshPixels) "
+              + "fallbackChangedPixels=\(changedPixels(fallbackBefore, fallbackAfter)) "
+              + "enabledChangedPixels=\(changedPixels(oldPixels, currentPixels))")
     }
 
     func testLowOrderDiffuseAgainstIndependentSphereIntegral() throws {

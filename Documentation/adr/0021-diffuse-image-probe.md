@@ -40,3 +40,10 @@ updated the probe between them, and compared each frame byte for byte
 to a separate constant-radiance control. This crossfade is global to the
 renderer. Local probe selection, specular blending and native gameplay
 timing are separate gates.
+
+The same offscreen fixture checks the renderer initialized without probe
+pipelines. It refuses the midpoint update and keeps byte-identical baseline
+lighting. An empty-scene control verifies the fallback still draws the
+mesh, and the probe-enabled renderer visibly responds to the same update.
+The hosted test exercises an initialization choice on Metal. Device capability
+selection and physical performance remain separate.
