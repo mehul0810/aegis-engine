@@ -49,8 +49,11 @@ Each `presented` event carries a callback ID, presentation token,
 callback observation index, and actual presentation timestamp. Tokens join
 requests to callbacks; frame IDs join callbacks to newly rendered output.
 Multiple presentation rows can reference one frame ID, which is how repeated
-frame content remains distinct from new renders. These frame-attached pixel
-digests belong to the fixed-mode v1 format.
+frame content remains distinct from new renders. In ledger mode, the bundle
+reporter checks that every rendered frame in a complete ledger appears in the
+presentation rows. Extra repeats cannot fill the gap for an unpresented render
+even when the totals agree. These frame-attached pixel digests belong to the
+fixed-mode v1 format.
 
 The final JSONL event must be a terminal summary of accepted submissions,
 rendered frames, presentation requests, callbacks received, excluded
@@ -216,19 +219,22 @@ complete. The admission lock is not held while Metal handlers are installed or
 callbacks run. Asynchronous GPU or presentation outcomes that have not reached
 the collector when finalization succeeds remain missing.
 
-The native sample is not wired to construct this session or emit these events.
 The engine-owned [`SectorRoute`](../../Samples/NativeWindow/SectorRoute.swift)
-through [`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) is a
-candidate for that integration. Its `.scene` submission has the command
-buffer and actual drawable before commit, and
+through [`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) can
+use this session once the native host accepts the fixed-time route replay as
+an input source. The current scene update consumes live input and exposes a
+snapshot. It needs to carry the replay step identity with that snapshot to
+the `.scene` submission, where the host has the matching command buffer and
+actual drawable before commit. The existing drawable inspection hook receives
+the drawable and render path. The route-owned session needs the submitted
+frame receipt to bind its callbacks there.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
-already gathers process footprint, Metal allocation, and thermal aggregates.
+gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted
 input steps using the ledger's `routeFrameId` field. It also records installed
 mesh handles and logical charge at those steps, plus process and device
 readings after its renderer and mesh stream have been released. The native
-drawable path still needs to carry identities, paired pixel samples and
-route-timed resource rows into the capture session on a fixed-time replay. The
+capture still needs paired pixel samples and route-timed resource rows. The
 [headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
 exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
 It emits a synthetic diagnostic receipt with no presentation callbacks.

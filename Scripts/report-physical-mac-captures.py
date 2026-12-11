@@ -1203,6 +1203,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if frame_ledger is not None:
         _validate_frame_ledger_rows(frame_ledger, evidence_counts, rendered, presented_rows,
                                     len(offscreen_rows), repeated_frame_presentations)
+        if unpresented_rendered_frames:
+            raise BundleError("complete producer frame-ledger has rendered frames without a presentation callback")
     offscreen_cpu = [_csv_number(row, "cpu_ms", "offscreen cpu_ms") for row in offscreen_rows]
     offscreen_gpu = [_csv_number(row, "gpu_ms", "offscreen gpu_ms") for row in offscreen_rows]
     offscreen_ids = [_csv_int(row, "sample_id", "offscreen sample_id", 1) for row in offscreen_rows]

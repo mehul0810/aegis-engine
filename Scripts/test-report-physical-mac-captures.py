@@ -964,6 +964,37 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertEqual(report["runs"][0]["frameLedgerEvidence"]["evidenceScope"], "physical")
         self.assertRegex(report["runs"][0]["frameLedgerEvidence"]["producerEvidenceSha256"], r"^[0-9a-f]{64}$")
 
+    def test_complete_ledger_requires_presentation_of_each_rendered_frame(self) -> None:
+        for second_frame in (2, 1):
+            with self.subTest(second_frame=second_frame), tempfile.TemporaryDirectory() as directory:
+                bundle = make_bundle(Path(directory))
+                run_root = bundle / "run-01"
+                _write_csv(run_root / "presentations.csv", reporter.CSV_HEADERS["presentations.csv"], [
+                    [1, 1, 60.05], [2, second_frame, 150.05], [3, 3, 239.95], [4, 3, 240.0],
+                ])
+                manifest_path = run_root / "run.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["captureEvidence"].update(acceptedSubmissions=4, callbacksReceived=4, presentationIntervals=3)
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+                if second_frame == 1:
+                    legacy = reporter.build_report(bundle)
+                    self.assertEqual(legacy["runs"][0]["unpresentedRenderedFrames"], 1)
+
+                add_frame_ledger(bundle, evidence_scope="synthetic")
+                result = subprocess.run([sys.executable, str(TOOL), str(bundle)], capture_output=True,
+                                        text=True, check=False)
+                if second_frame == 2:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["runs"][0]["repeatedFramePresentations"], 1)
+                    self.assertEqual(report["runs"][0]["unpresentedRenderedFrames"], 0)
+                    self.assertEqual(report["qualification"]["status"], "diagnostic_only")
+                else:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("complete producer frame-ledger has rendered frames without a presentation callback",
+                                  result.stderr)
+
     def test_actual_frame_ledger_producer_and_reporter_accept_zero_offscreen_samples(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             bundle = make_bundle(Path(directory))
