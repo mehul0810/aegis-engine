@@ -163,8 +163,10 @@ final class ProbeHarness {
             float alpha=roughness*roughness, a2=alpha*alpha;
             // V=N=(0,0,1): GGX NDF importance sampling, with the same
             // correlated visibility and Schlick Fresnel used by material_direct.
-            for (uint i=0;i<64;++i) {
-                float2 xi=ibl_sequence(i,64); float phi=tau*xi.y;
+            // 64 deterministic samples alias the held-out multi-lobe rough-metal
+            // fixture; 128 resolves it without relaxing the image oracle.
+            for (uint i=0;i<128;++i) {
+                float2 xi=ibl_sequence(i,128); float phi=tau*xi.y;
                 float ch=sqrt((1.0f-xi.x)/(1.0f+(a2-1.0f)*xi.x));
                 float sh=sqrt(max(0.0f,1.0f-ch*ch)); float3 h=float3(sh*cos(phi),sh*sin(phi),ch);
                 float3 l=2.0f*ch*h-float3(0,0,1); float nl=l.z;
@@ -177,7 +179,7 @@ final class ProbeHarness {
             // The normal is fixed for these swatches. Its cosine-weighted
             // irradiance is precomputed once, not a general diffuse probe map.
             float3 diffuse=settings.diffuse.rgb*(1.0f-f0)*base*(1.0f-metallic);
-            return float4(sum/64.0f+diffuse,1);
+            return float4(sum/128.0f+diffuse,1);
         }
         """
         let library = try device.makeLibrary(source: source, options: nil)
@@ -376,7 +378,7 @@ func runProbeReference(evidenceDirectory: URL? = nil) throws {
     }
     print("Device \(device.name). Each 128x64 RGBA16Float probe is \(probeBytes) logical bytes; three test probes use \(3*probeBytes), excluding driver alignment and color targets.")
     print(String(format:"Precomputing three fixed-normal 8,192-sample diffuse irradiance values took %.3f ms CPU; one mean/base/diffuse uniform is 48 bytes.",bakeMS))
-    print("Image candidate uses 64 GGX specular samples per fragment and fixed-normal precomputed diffuse; no mip hierarchy or temporal filtering.")
+    print("Image candidate uses 128 GGX specular samples per fragment and fixed-normal precomputed diffuse; no mip hierarchy or temporal filtering.")
     guard let forward=textures[.forward] else { throw ProbeError.failure("forward texture") }
     guard let forwardDiffuse=irradiance[.forward] else { throw ProbeError.failure("forward irradiance") }
     try probeTiming(device,forward,diffuse:forwardDiffuse,width:1280,height:720)
