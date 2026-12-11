@@ -56,6 +56,64 @@ final class ToneMapPassTests: XCTestCase {
         }
     }
 
+    func testReferenceReinhardMatchesSRGBTransferKneeAndExposureControl() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        // Invert Reinhard to place two readbacks on opposite sides of the sRGB
+        // linear-light transfer knee, plus neutral, saturated, and HDR samples.
+        func reinhardInput(_ output: Double) -> Float16 { Float16(output / (1 - output)) }
+        let swatches: [SIMD4<Float16>] = [
+            [reinhardInput(0.0029), reinhardInput(0.0029), reinhardInput(0.0029), 1],
+            [reinhardInput(0.0034), reinhardInput(0.0034), reinhardInput(0.0034), 1],
+            [reinhardInput(0.18), reinhardInput(0.18), reinhardInput(0.18), 1],
+            [2, 0.5, 0.1, 1], [0, 0, 2, 1], [24, 6, 0.5, 1], [65504, 0, 0, 1],
+        ]
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                   width: swatches.count, height: 1, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let source = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        swatches.withUnsafeBytes { bytes in
+            source.replace(region: MTLRegionMake2D(0, 0, swatches.count, 1), mipmapLevel: 0,
+                           withBytes: bytes.baseAddress!, bytesPerRow: bytes.count)
+        }
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: swatches.count, height: 1,
+                                                   maximumBufferBytes: device.maxBufferLength, budgetBytes: 4096))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let pass = try ToneMapPass(device: device, style: .reference)
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertTrue(pass.encode(source: source, output: targets.output, command: command))
+        try targets.encodeReadback(command)
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+
+        let pixels = targets.readback.contents().assumingMemoryBound(to: UInt8.self)
+        for (index, swatch) in swatches.enumerated() {
+            let expected = expectedReferenceSRGB(swatch)
+            let actual = [pixels[index * 4 + 2], pixels[index * 4 + 1], pixels[index * 4]]
+            for (value, reference) in zip(actual, expected) {
+                XCTAssertLessThanOrEqual(abs(Int(value) - reference), 1, "Reference swatch \(index)")
+            }
+            XCTAssertEqual(pixels[index * 4 + 3], 255)
+        }
+
+        // These controls show the reference swatches would reject linear output
+        // without the attachment transfer and a material exposure shift.
+        let belowKnee = expectedReferenceSRGB(swatches[0])
+        let untransferred = (0..<3).map { index -> Int in
+            let radiance = max(0, Double(swatches[0][index]))
+            let value = radiance / (1 + radiance)
+            return Int((255 * value).rounded())
+        }
+        XCTAssertGreaterThan(maximumChannelDelta(belowKnee, untransferred), 3,
+                             "A missing sRGB transfer must be distinguishable at low radiance")
+        let correctExposure = expectedReferenceSRGB(swatches[3])
+        let oneStopHigh = expectedReferenceSRGB(swatches[3], stops: 1)
+        XCTAssertGreaterThan(maximumChannelDelta(correctExposure, oneStopHigh), 3,
+                             "The HDR highlight must reject a one-stop exposure error")
+    }
+
     func testMeterReadsRec709AndRejectsPendingOrInvalidSamples() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
@@ -116,5 +174,19 @@ final class ToneMapPassTests: XCTestCase {
             let sw = $0 <= 0.0031308 ? 12.92 * $0 : 1.055 * pow($0, 1 / 2.4) - 0.055
             return Int((255 * sw).rounded())
         }
+    }
+
+    private func expectedReferenceSRGB(_ swatch: SIMD4<Float16>, stops: Double = 0) -> [Int] {
+        (0..<3).map { index in
+            let radiance = Double(swatch[index])
+            let finite = radiance.isFinite ? max(0, radiance) : 0
+            let linear = finite * pow(2, stops) / (1 + finite * pow(2, stops))
+            let encoded = linear <= 0.0031308 ? 12.92 * linear : 1.055 * pow(linear, 1 / 2.4) - 0.055
+            return Int((255 * encoded).rounded())
+        }
+    }
+
+    private func maximumChannelDelta(_ lhs: [Int], _ rhs: [Int]) -> Int {
+        zip(lhs, rhs).map { abs($0 - $1) }.max() ?? 0
     }
 }
