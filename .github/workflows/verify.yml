@@ -80,10 +80,17 @@ jobs:
           fi
       - name: Qualify selected generic scene LOD technique on Metal
         run: |
-          python3 Scripts/test-scene-snapshot-lod-technique-evidence.py --self-test
-          AEGIS_BENCHMARK_RUNNER_CLASS="github-hosted:macos-26:$(uname -m)" \
-            python3 Scripts/test-scene-snapshot-lod-technique-evidence.py \
-            "$(swift build -c release --show-bin-path)/aegis-benchmark" "$(git rev-parse HEAD)"
+          checker=Scripts/test-scene-snapshot-lod-technique-evidence.py
+          python3 "$checker" --self-test
+          export AEGIS_BENCHMARK_RUNNER_CLASS="github-hosted:macos-26:$(uname -m)"
+          benchmark="$(swift build -c release --show-bin-path)/aegis-benchmark"
+          revision="$(git rev-parse HEAD)"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/mg/issue-132-lod-renderer-evidence ] &&
+             [ "$(git show -s --format='%(trailers:key=AEGIS-LOD-Repeat,valueonly)' HEAD)" = yes ]; then
+            python3 "$checker" --verify-two-captures "$benchmark" "$revision"
+          else
+            python3 "$checker" "$benchmark" "$revision"
+          fi
       - name: Compare generic scene frustum culling on Metal
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --scene-snapshot-culling-report

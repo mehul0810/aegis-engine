@@ -574,7 +574,7 @@ class EvidenceValidationTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
 
-def run_benchmark(executable: Path, revision: str) -> int:
+def run_benchmark(executable: Path, revision: str) -> str:
     if not REVISION.fullmatch(revision):
         raise SystemExit("engine revision must be a 40-character lowercase SHA")
     completed = subprocess.run(
@@ -614,7 +614,41 @@ def run_benchmark(executable: Path, revision: str) -> int:
         pairs = packet["timingEvidence"]["pairs"]
         for line in paired_timing_report(pairs):
             print(line)
-    return 0
+    return completed.stdout
+
+
+def verify_two_captures(executable: Path, revision: str) -> None:
+    if not RUNNER_CLASS.fullmatch(os.environ.get("AEGIS_BENCHMARK_RUNNER_CLASS", "")):
+        raise EvidenceError("set AEGIS_BENCHMARK_RUNNER_CLASS before capturing the two runs")
+
+    with tempfile.TemporaryDirectory(prefix="aegis-lod-repeat-") as directory:
+        baseline, candidate, mismatched = [Path(directory, name) for name in
+                                           ("baseline.log", "candidate.log", "mismatched.log")]
+        timing_digests = []
+        for index, log in enumerate((baseline, candidate), start=1):
+            print(f"Begin LOD capture {index}/2", flush=True)
+            log.write_text(run_benchmark(executable, revision), encoding="utf-8")
+            packets = read_saved_run(log)
+            digest = canonical_sha256({"timingPairsByTier": [p["timingEvidence"]["pairs"] for p in packets]})
+            timing_digests.append(digest)
+            print(f"LOD capture {index}/2 timing SHA-256: {digest}")
+            print(f"End LOD capture {index}/2", flush=True)
+        if timing_digests[0] == timing_digests[1]:
+            raise EvidenceError("capture timing samples are identical")
+
+        cli = [sys.executable, __file__, "--compare", str(baseline)]
+        subprocess.run([*cli, str(candidate)], check=True)
+        print("Independent LOD capture comparison accepted")
+
+        packets = read_saved_run(candidate)
+        original = packets[0]["fixtureSHA256"]
+        packets[0]["fixtureSHA256"] = ("1" if original[0] == "0" else "0") + original[1:]
+        mismatched.write_text("".join(PREFIX + json.dumps(packet) + "\n" for packet in packets), encoding="utf-8")
+        rejected = subprocess.run([*cli, str(mismatched)], capture_output=True, text=True, check=False)
+        if (rejected.returncode != 2 or rejected.stdout
+                or "fixture digest differs at the 256-instance tier" not in rejected.stderr):
+            raise EvidenceError("comparison failed to reject the mismatched fixture without timing output")
+        print(f"LOD mismatched capture rejected with no timing output: {rejected.stderr.strip()}")
 
 
 if __name__ == "__main__":
@@ -628,7 +662,14 @@ if __name__ == "__main__":
         except (OSError, ValueError) as error:
             print(f"Cannot compare: {error}", file=sys.stderr)
             raise SystemExit(2) from None
+    if len(sys.argv) == 4 and sys.argv[1] == "--verify-two-captures":
+        try:
+            verify_two_captures(Path(sys.argv[2]), sys.argv[3])
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from None
+        raise SystemExit(0)
     if len(sys.argv) != 3:
         raise SystemExit(f"Usage: {Path(sys.argv[0]).name} AEGIS_BENCHMARK ENGINE_REVISION"
-                         " | --compare BASELINE_LOG CANDIDATE_LOG | --self-test")
-    raise SystemExit(run_benchmark(Path(sys.argv[1]), sys.argv[2]))
+                         " | --compare BASELINE_LOG CANDIDATE_LOG"
+                         " | --verify-two-captures AEGIS_BENCHMARK ENGINE_REVISION | --self-test")
+    run_benchmark(Path(sys.argv[1]), sys.argv[2])
