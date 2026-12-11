@@ -58,8 +58,61 @@ private struct SceneLoadReport: Encodable {
     let meshIdentifiers: [UInt64]
     let renderMeshCount: Int
     let vertexCounts: [Int]
+    let cookedAsset: CookedAssetReport
     let syntheticWorld: SyntheticWorldReport
     let render: FrameRenderReport
+}
+
+private struct PackEvidence: Encodable {
+    let bytes: Int
+    let sha256: String
+
+    init(_ data: Data) {
+        bytes = data.count
+        sha256 = sha256Hex(data)
+    }
+}
+
+private struct CookedAssetReport: Encodable {
+    let schemaVersion = 1
+    let fixtureID = "scene-document-room-corner-cook-v1"
+    let engineRevision: String
+    let source: PackEvidence
+    let sceneSHA256: String
+    let v5: PackEvidence
+    let binary: PackEvidence
+    let materialControl: PackEvidence
+    let vertices: Int
+    let triangles: Int
+    let materialMap: [UInt16]
+    let logicalBytes: Int
+    let render: CookedAssetRenderReport?
+}
+
+private struct CookedAssetRenderReport: Encodable {
+    let device: String
+    let width: Int
+    let height: Int
+    let v5: CookedAssetFrame
+    let binary: CookedAssetFrame
+    let materialControl: CookedAssetFrame
+    let controlChangedPixels: Int
+}
+
+private struct CookedAssetFrame: Encodable {
+    let drawCalls: Int
+    let geometryPixelCount: Int
+    let readbackSHA256: String
+
+    init(_ capture: SnapshotReadback) {
+        drawCalls = capture.statistics.drawCalls
+        geometryPixelCount = capture.geometryPixelCount
+        readbackSHA256 = sha256Hex(capture.pixels)
+    }
+}
+
+private func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
 private struct SyntheticWorldReport: Encodable {
@@ -119,6 +172,7 @@ private struct LoadedSyntheticSector {
 private enum SceneConsumerError: Error, CustomStringConvertible {
     case budget
     case commandFailed(String)
+    case cookedAssetMismatch(String)
     case invalidSyntheticWorld
     case invalidWindowRender(String)
     case noVisibleGeometry
@@ -129,6 +183,7 @@ private enum SceneConsumerError: Error, CustomStringConvertible {
         switch self {
         case .budget: "The bounded consumer render budget is invalid."
         case let .commandFailed(message): "The consumer Metal command did not complete: \(message)"
+        case let .cookedAssetMismatch(message): "The cooked asset check failed: \(message)"
         case .invalidSyntheticWorld: "The bounded synthetic world consumer could not build a valid active snapshot."
         case let .invalidWindowRender(message): "The rebased world window render is invalid: \(message)"
         case .noVisibleGeometry: "The consumer frame completed without visible geometry pixels."
@@ -148,7 +203,8 @@ enum SceneDocumentConsumer {
             guard let source = Bundle.module.url(forResource: "scene-v1", withExtension: "json") else {
                 throw SceneDocumentError.malformed
             }
-            let document = try SceneDocument.decode(Data(contentsOf: source))
+            let sceneBytes = try Data(contentsOf: source)
+            let document = try SceneDocument.decode(sceneBytes)
             let catalog = try SceneMeshAssetCatalog.load(for: document, resolveURL: { identifier in
                 guard identifier.rawValue == 9 else { return nil }
                 return Bundle.module.url(forResource: "mesh-9", withExtension: "json")
@@ -167,6 +223,8 @@ enum SceneDocumentConsumer {
             }
 
             let device = MTLCreateSystemDefaultDevice()
+            let cookedAsset = try checkCookedAsset(document: document, sceneBytes: sceneBytes,
+                                                   snapshot: snapshot, device: device)
             let syntheticWorld = try runSyntheticWorld(device: device)
             let render = try renderFrame(snapshot: snapshot, renderMeshes: renderMeshes, device: device)
             let report = SceneLoadReport(schemaVersion: 3,
@@ -176,6 +234,7 @@ enum SceneDocumentConsumer {
                                          meshIdentifiers: catalog.assets.map { $0.identifier.rawValue },
                                          renderMeshCount: renderMeshes.count,
                                          vertexCounts: renderMeshes.map { $0.mesh.vertices.count },
+                                         cookedAsset: cookedAsset,
                                          syntheticWorld: syntheticWorld,
                                          render: render)
             print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
@@ -468,8 +527,114 @@ enum SceneDocumentConsumer {
                                      logicalByteCount: logicalBytes)
     }
 
+    private static func checkCookedAsset(document: SceneDocument, sceneBytes: Data, snapshot: RenderSceneSnapshot,
+                                         device: (any MTLDevice)?) throws -> CookedAssetReport {
+        let limit = 64 * 1_024
+        guard let sourceURL = Bundle.module.url(forResource: "room-corner", withExtension: "gltf"),
+              let revision = ProcessInfo.processInfo.environment["AEGIS_ENGINE_REVISION"],
+              let budget = SceneMeshAssetCatalogBudget(maximumUniqueMeshes: 1, maximumAggregateSourceBytes: limit,
+                                                      maximumAggregateLogicalBytes: limit) else {
+            throw SceneConsumerError.cookedAssetMismatch("missing fixture or candidate metadata")
+        }
+        let source = try Data(contentsOf: sourceURL)
+        guard source.count <= limit else { throw SceneConsumerError.budget }
+        let v5 = try GLTFStaticMeshCompiler.compile(source)
+        let binary = try GLTFStaticMeshCompiler.compileBinary(source)
+
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent("aegis-cooked-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+
+        func load(_ pack: Data, named name: String) throws -> SceneMeshAssetCatalog {
+            let url = directory.appendingPathComponent(name)
+            try pack.write(to: url, options: .withoutOverwriting)
+            let catalog = try SceneMeshAssetCatalog.load(for: document, budget: budget) { identifier in
+                identifier.rawValue == 9 ? url : nil
+            }
+            guard catalog.assets.count == 1, catalog.assets[0].identifier.rawValue == 9,
+                  catalog.sourceByteCount == pack.count else {
+                throw SceneConsumerError.cookedAssetMismatch("catalog did not resolve the expected pack")
+            }
+            return catalog
+        }
+
+        let reference = try load(v5, named: "room-corner.mesh.json")
+        let cooked = try load(binary, named: "room-corner.agmesh")
+        let mesh = reference.assets[0].mesh
+        let materialMap = mesh.submeshes.map(\.material.rawValue)
+        guard mesh.vertices.count == 12, mesh.indices.count == 18, mesh.materials.count == 2,
+              materialMap == [0, 0, 1], mesh.submeshes.map(\.indexRange.count) == [6, 6, 6],
+              let texture = mesh.materials[0].baseColor, mesh.materials[1].baseColor == texture,
+              mesh.materials[0].linearColor != mesh.materials[1].linearColor else {
+            throw SceneConsumerError.cookedAssetMismatch("source import lost the expected geometry or material mapping")
+        }
+        guard cooked.assets == reference.assets, cooked.logicalByteCount == reference.logicalByteCount else {
+            throw SceneConsumerError.cookedAssetMismatch("binary catalog content differs from the V5 source import")
+        }
+
+        var materials = mesh.materials
+        let original = materials[0]
+        guard let recolored = SceneMesh.Material(handle: original.handle, linearColor: [1, 0, 1],
+                                                  baseColor: original.baseColor,
+                                                  metallicRoughness: original.metallicRoughness,
+                                                  metallicRoughnessMap: original.metallicRoughnessMap,
+                                                  normalMap: original.normalMap) else {
+            throw SceneConsumerError.cookedAssetMismatch("invalid material control")
+        }
+        materials[0] = recolored
+        guard let controlMesh = SceneMesh(vertices: mesh.vertices, indices: mesh.indices, materials: materials,
+                                          submeshes: mesh.submeshes) else {
+            throw SceneConsumerError.cookedAssetMismatch("invalid material control mesh")
+        }
+        let controlPack = try StaticMeshPack.encodeBinary(controlMesh)
+        let control = try load(controlPack, named: "room-corner-material-control.agmesh")
+        guard control.assets[0].mesh == controlMesh, control.assets != reference.assets else {
+            throw SceneConsumerError.cookedAssetMismatch("valid binary material control did not differ in the catalog")
+        }
+
+        let render = try device.map { device in
+            try renderCookedAsset(snapshot: snapshot, device: device, reference: reference, cooked: cooked, control: control)
+        }
+        return CookedAssetReport(engineRevision: revision, source: PackEvidence(source), sceneSHA256: sha256Hex(sceneBytes),
+                                 v5: PackEvidence(v5), binary: PackEvidence(binary), materialControl: PackEvidence(controlPack),
+                                 vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
+                                 materialMap: materialMap, logicalBytes: cooked.logicalByteCount, render: render)
+    }
+
+    private static func renderCookedAsset(snapshot: RenderSceneSnapshot, device: any MTLDevice,
+                                          reference: SceneMeshAssetCatalog, cooked: SceneMeshAssetCatalog,
+                                          control: SceneMeshAssetCatalog) throws -> CookedAssetRenderReport {
+        func capture(_ catalog: SceneMeshAssetCatalog) throws -> SnapshotReadback {
+            let meshes = catalog.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
+            let result = try captureSnapshot(snapshot, meshes: meshes, device: device, maximumDrawCalls: 3)
+            guard result.statistics.drawCalls == 3, result.statistics.submittedInstances == 1,
+                  result.geometryPixelCount > 0 else {
+                throw SceneConsumerError.cookedAssetMismatch("expected three submitted submeshes and a nonempty readback")
+            }
+            return result
+        }
+        let v5Frame = try capture(reference)
+        let binaryFrame = try capture(cooked)
+        let controlFrame = try capture(control)
+        guard v5Frame.pixels == binaryFrame.pixels else {
+            throw SceneConsumerError.cookedAssetMismatch("binary and V5 readbacks differ")
+        }
+        let changedPixels = stride(from: 0, to: v5Frame.pixels.count, by: 4).reduce(into: 0) { count, offset in
+            let pixel = offset..<(offset + 4)
+            if v5Frame.pixels[pixel] != controlFrame.pixels[pixel] { count += 1 }
+        }
+        guard changedPixels > 100 else {
+            throw SceneConsumerError.cookedAssetMismatch("the material control changed only \(changedPixels) pixels")
+        }
+        return CookedAssetRenderReport(device: device.name, width: renderWidth, height: renderHeight,
+                                       v5: CookedAssetFrame(v5Frame), binary: CookedAssetFrame(binaryFrame),
+                                       materialControl: CookedAssetFrame(controlFrame), controlChangedPixels: changedPixels)
+    }
+
     private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
-                                        device: any MTLDevice, culling: Bool = false) throws -> SnapshotReadback {
+                                        device: any MTLDevice, culling: Bool = false,
+                                        maximumDrawCalls: Int = 1) throws -> SnapshotReadback {
         let width = renderWidth
         let height = renderHeight
         let colorFormat: MTLPixelFormat = .bgra8Unorm_srgb
@@ -477,7 +642,7 @@ enum SceneDocumentConsumer {
             maximumMeshes: meshes.count,
             maximumInstances: snapshot.instances.count,
             maximumResourceBytes: 4 * 1_024 * 1_024,
-            maximumDrawCalls: 1
+            maximumDrawCalls: maximumDrawCalls
         )
         guard let rendererBudget else { throw SceneConsumerError.budget }
         let renderer = try SceneSnapshotRenderer(device: device, color: colorFormat,

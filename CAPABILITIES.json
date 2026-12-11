@@ -264,6 +264,7 @@
         "Scripts/test-static-gltf-compiler.py",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
         "Scripts/test-asset-material-dedup.py",
+        "Examples/SceneDocumentConsumer/main.swift",
         "Documentation/development/static-mesh.md"
       ],
       "maturityLevel": 2,

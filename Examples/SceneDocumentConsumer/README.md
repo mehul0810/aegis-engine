@@ -10,6 +10,8 @@ The same consumer runs a synthetic, game-owned segment lifecycle check. It visit
 
 With Metal available, the consumer also renders the loaded windows at centers 1 and 999,999,998 at 320×180. The near full-submission control submits all three instances. Frustum culling at both centers must submit one instance and produce the same nonempty image byte for byte. The candidate checker validates the revision, fixture digest, device and per-frame readback digests, then rejects a receipt in which the distant frame still submits three instances. This exercises the consumer’s synchronous window snapshots. Versioned asynchronous generations, native traversal and physical memory performance have separate qualification requirements.
 
+The cooked-asset check reuses the textured `AssetMaterialDedupV1/room-corner.gltf` fixture. It cooks V5 and binary packs into temporary files, loads both through `SceneMeshAssetCatalog` for the same scene ID, and checks that geometry, texture bytes, material values, and submesh assignments match. On Metal, both packs must produce the same nonempty 320×180 readback. A valid binary with only one material tint changed must load and produce a visibly different readback. The receipt binds the scene, glTF source, emitted packs, and available readbacks to the candidate revision. It covers this synthetic asset and public load path. Upload performance and physical-device validation remain separate gates.
+
 On this Mac, run the full local consumer check with:
 
 ```sh

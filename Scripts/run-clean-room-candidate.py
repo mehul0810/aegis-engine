@@ -18,6 +18,8 @@ SOURCE = ROOT / "Examples" / "CleanRoomGame" / "Sources" / "CleanRoomGame" / "ma
 SCENE_PROBE_SOURCE = ROOT / "Examples" / "SceneDocumentConsumer" / "main.swift"
 SCENE_PROBE_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "scene-v1.json"
 SCENE_MESH_FIXTURE = ROOT / "Examples" / "SceneDocumentConsumer" / "mesh-9.json"
+COOK_SOURCE = ROOT / "Tests" / "Fixtures" / "AssetMaterialDedupV1" / "room-corner.gltf"
+COOK_FIXTURE = "scene-document-room-corner-cook-v1"
 CONSUMER_LOD_ID = "scene.snapshot.lod.screen-space"
 CONSUMER_FULL_ID = "scene.snapshot.full-detail"
 CONSUMER_LOD_WORKLOAD = "scene.document.consumer.lod.synthetic.v1"
@@ -106,6 +108,48 @@ def validate_window_render(report: dict, engine_revision: str, fixture_sha256: s
             raise ValueError("rebased or culled window readback differs from the full-submission control")
 
 
+def validate_cooked_asset(report: dict, engine_revision: str, scene_sha256: str, source: bytes,
+                          device: Optional[str]) -> None:
+    if (not isinstance(report, dict) or report.get("schemaVersion") != 1 or report.get("fixtureID") != COOK_FIXTURE
+            or report.get("engineRevision") != engine_revision or report.get("sceneSHA256") != scene_sha256
+            or report.get("source") != {"bytes": len(source), "sha256": hashlib.sha256(source).hexdigest()}):
+        raise ValueError("cooked asset fixture or revision does not match the candidate")
+    if (report.get("vertices") != 12 or report.get("triangles") != 6 or report.get("materialMap") != [0, 0, 1]
+            or type(report.get("logicalBytes")) is not int or not 0 < report["logicalBytes"] <= 65_536):
+        raise ValueError("cooked asset did not retain the expected geometry and material mapping")
+
+    variants = ("v5", "binary", "materialControl")
+    pack_digests = []
+    for variant in variants:
+        pack = report.get(variant)
+        if (not isinstance(pack, dict) or type(pack.get("bytes")) is not int or not 0 < pack["bytes"] <= 65_536
+                or not isinstance(pack.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", pack["sha256"]) is None):
+            raise ValueError(f"missing cooked artifact identity for {variant}")
+        pack_digests.append(pack["sha256"])
+    if len(set(pack_digests)) != len(variants):
+        raise ValueError("the source import, binary cook and material control must identify distinct artifacts")
+
+    render = report.get("render")
+    if device is None and render is None:
+        return
+    if (not isinstance(render, dict) or not device or render.get("device") != device
+            or (render.get("width"), render.get("height")) != (320, 180)):
+        raise ValueError("cooked asset readback does not match the candidate Metal device and extent")
+    for variant in variants:
+        frame = render.get(variant)
+        if (not isinstance(frame, dict) or frame.get("drawCalls") != 3
+                or type(frame.get("geometryPixelCount")) is not int or not 0 < frame["geometryPixelCount"] <= 320 * 180
+                or not isinstance(frame.get("readbackSHA256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", frame["readbackSHA256"]) is None):
+            raise ValueError(f"missing nonempty readback for {variant}")
+    if render["v5"] != render["binary"]:
+        raise ValueError("cooked binary did not match the V5 readback")
+    changed = render.get("controlChangedPixels")
+    if (type(changed) is not int or not 100 < changed <= 320 * 180
+            or render["v5"]["readbackSHA256"] == render["materialControl"]["readbackSHA256"]):
+        raise ValueError("valid material control did not produce a distinct readback")
+
+
 def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
                environment: Optional[dict]) -> dict:
     command = ["swift", "run"]
@@ -169,6 +213,7 @@ def main() -> None:
     window_fixture_sha256 = hashlib.sha256(
         json.dumps(window_fixture_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    cook_source = COOK_SOURCE.read_bytes()
 
     with tempfile.TemporaryDirectory(prefix="aegis-candidate-consumer-", dir="/private/tmp") as temporary:
         package = Path(temporary)
@@ -183,6 +228,7 @@ def main() -> None:
         scene_sources.joinpath("SceneDocumentConsumer.swift").write_bytes(SCENE_PROBE_SOURCE.read_bytes())
         scene_sources.joinpath("scene-v1.json").write_bytes(SCENE_PROBE_FIXTURE.read_bytes())
         scene_sources.joinpath("mesh-9.json").write_bytes(SCENE_MESH_FIXTURE.read_bytes())
+        scene_sources.joinpath(COOK_SOURCE.name).write_bytes(cook_source)
 
         package_manifest = f'''// swift-tools-version: 6.0
 import PackageDescription
@@ -205,7 +251,7 @@ let package = Package(
                 .product(name: "AegisAssets", package: "aegis-engine"),
                 .product(name: "AegisMetal", package: "aegis-engine")
             ],
-            resources: [.copy("scene-v1.json"), .copy("mesh-9.json")]
+            resources: [.copy("scene-v1.json"), .copy("mesh-9.json"), .copy("room-corner.gltf")]
         )
     ]
 )
@@ -240,6 +286,13 @@ let package = Package(
         render = scene_report.get("render")
         if not isinstance(render, dict) or not isinstance(render.get("available"), bool):
             raise SystemExit(f"Candidate-checkout scene document did not return a render report: {scene_report}")
+        cooked_asset = scene_report.get("cookedAsset")
+        try:
+            validate_cooked_asset(cooked_asset, engine_revision, fixture_spec["sceneSHA256"], cook_source,
+                                  render.get("device") if render["available"] else None)
+        except ValueError as error:
+            raise SystemExit(f"Candidate-checkout cooked asset evidence failed: {error}") from error
+        print(f"Candidate-checkout cooked asset parity: {json.dumps(cooked_asset, sort_keys=True)}")
         synthetic_world = scene_report.get("syntheticWorld")
         expected_centers = [0, 1, 2, 3, 50_000_000, 50_000_001, 999_999_998, 999_999_999]
         if (not isinstance(synthetic_world, dict)
