@@ -140,6 +140,22 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    private actor ReplacementRecoveryLoader {
+        private var replacementAttempts = 0
+
+        func load(_ request: Stream.Request) async throws -> Generation {
+            if request.generationID == 2 {
+                replacementAttempts += 1
+                if replacementAttempts == 1 { throw FixtureFailure.unavailable }
+            }
+            return try FixtureFactory.generation(index: Int(request.id), count: 5,
+                                                 generationID: request.generationID,
+                                                 residentBytes: request.residentBytes)
+        }
+
+        func attempts() -> Int { replacementAttempts }
+    }
+
     private actor PendingReplacementLoader {
         private var oldContinuation: CheckedContinuation<Void, Never>?
         private var oldReleased = false
@@ -459,6 +475,73 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(usage.residentCount, 1)
         XCTAssertEqual(usage.residentBytes, 64)
         XCTAssertEqual(usage.loadingCount, 0)
+    }
+
+    func testFailedReplacementKeepsVisibleGenerationAndRecoversOnExplicitRetry() async throws {
+        let loader = ReplacementRecoveryLoader()
+        let stream = try XCTUnwrap(Generation.makeValidatedStream(maximumSectors: 2, maximumSectorBytes: 64,
+                                                                   maximumResidentBytes: 128,
+                                                                   maximumConcurrentLoads: 2) {
+            try await loader.load($0)
+        })
+        let old = try FixtureFactory.request(index: 1, count: 5, generationID: 1)
+        let replacement = try FixtureFactory.request(index: 1, count: 5, generationID: 2)
+
+        try await stream.update([old])
+        await stream.waitForLoads()
+        let originalPayload = await stream.payload(for: old)
+        let original = try XCTUnwrap(originalPayload)
+        let originalRevision = WorldSectorComponentRevision(manifest: original.manifest)
+        XCTAssertEqual(original.render.revision, originalRevision)
+        XCTAssertEqual(original.collision.revision, originalRevision)
+        XCTAssertEqual(original.walkability.revision, originalRevision)
+
+        try await stream.update([old, replacement])
+        await stream.waitForLoads()
+
+        let afterFailure = await stream.payload(for: old)
+        let failedReplacement = await stream.payload(for: replacement)
+        let failure = await stream.loadError(for: replacement)
+        let failedUsage = await stream.usage
+        XCTAssertEqual(afterFailure?.manifest.generationID, 1,
+                       "A failed replacement discarded the last visible generation")
+        XCTAssertEqual(afterFailure?.render.revision, originalRevision)
+        XCTAssertEqual(afterFailure?.collision.revision, originalRevision)
+        XCTAssertEqual(afterFailure?.walkability.revision, originalRevision)
+        XCTAssertNil(failedReplacement, "A failed generation became visible")
+        XCTAssertEqual(failure as? FixtureFailure, .unavailable)
+        XCTAssertEqual(failedUsage.residentCount, 1)
+        XCTAssertEqual(failedUsage.residentBytes, 64)
+        XCTAssertEqual(failedUsage.loadingCount, 0)
+        XCTAssertEqual(failedUsage.loadingBytes, 0)
+
+        try await stream.update([old, replacement], retryFailedLoads: true)
+        await stream.waitForLoads()
+        let recoveredPayload = await stream.payload(for: replacement)
+        let recovered = try XCTUnwrap(recoveredPayload)
+        let recoveredUsage = await stream.usage
+        let replacementAttempts = await loader.attempts()
+        XCTAssertEqual(replacementAttempts, 2)
+        XCTAssertEqual(recovered.manifest.generationID, 2)
+        let recoveredRevision = WorldSectorComponentRevision(manifest: recovered.manifest)
+        XCTAssertEqual(recovered.render.revision, recoveredRevision)
+        XCTAssertEqual(recovered.collision.revision, recoveredRevision)
+        XCTAssertEqual(recovered.walkability.revision, recoveredRevision)
+        XCTAssertEqual(recoveredUsage.residentCount, 2)
+        XCTAssertEqual(recoveredUsage.residentBytes, 128)
+        XCTAssertEqual(recoveredUsage.loadingCount, 0)
+        XCTAssertEqual(recoveredUsage.loadingBytes, 0)
+
+        try await stream.update([replacement])
+        let committed = await stream.payload(for: replacement)
+        let retired = await stream.payload(for: old)
+        let finalUsage = await stream.usage
+        XCTAssertEqual(committed?.manifest.generationID, 2)
+        XCTAssertNil(retired)
+        XCTAssertEqual(finalUsage.residentCount, 1)
+        XCTAssertEqual(finalUsage.residentBytes, 64)
+        XCTAssertEqual(finalUsage.loadingCount, 0)
+        XCTAssertEqual(finalUsage.loadingBytes, 0)
     }
 
     func testNewGenerationSupersedesAPendingLoadForTheSameSectorID() async throws {
