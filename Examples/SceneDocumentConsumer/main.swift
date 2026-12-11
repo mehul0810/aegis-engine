@@ -97,6 +97,25 @@ private struct CookedAssetRenderReport: Encodable {
     let binary: CookedAssetFrame
     let materialControl: CookedAssetFrame
     let controlChangedPixels: Int
+    let resize: CookedAssetResizeReport
+}
+
+private struct CookedAssetResizeReport: Encodable {
+    let width: Int
+    let height: Int
+    let v5: CookedAssetResizeRun
+    let binary: CookedAssetResizeRun
+}
+
+private struct CookedAssetResizeRun: Encodable {
+    let residentMeshLogicalBytes: Int
+    let originalTargetHeapBytes: Int
+    let resizedTargetHeapBytes: Int
+    let overlapReservedTargetHeapBytes: Int
+    let finalMeshLogicalBytes: Int
+    let finalMeshLeaseCount: Int
+    let finalReservedTargetHeapBytes: Int
+    let frame: CookedAssetFrame
 }
 
 private struct CookedAssetFrame: Encodable {
@@ -605,20 +624,99 @@ enum SceneDocumentConsumer {
     private static func renderCookedAsset(snapshot: RenderSceneSnapshot, device: any MTLDevice,
                                           reference: SceneMeshAssetCatalog, cooked: SceneMeshAssetCatalog,
                                           control: SceneMeshAssetCatalog) throws -> CookedAssetRenderReport {
-        func capture(_ catalog: SceneMeshAssetCatalog) throws -> SnapshotReadback {
-            let meshes = catalog.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
-            let result = try captureSnapshot(snapshot, meshes: meshes, device: device, maximumDrawCalls: 3)
+        let meshLogicalBytes = reference.logicalByteCount
+        guard let limits = ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: meshLogicalBytes, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: meshLogicalBytes, maximumTotalLogicalBytes: meshLogicalBytes,
+            maximumLiveLeaseCount: 1
+        ) else { throw SceneConsumerError.budget }
+        let meshBudget = ResourceResidencyBudget(limits: limits)
+        let targetBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
+        let resizedWidth = 256
+        let resizedHeight = 144
+
+        func validateFrame(_ result: SnapshotReadback) throws {
             guard result.statistics.drawCalls == 3, result.statistics.submittedInstances == 1,
                   result.geometryPixelCount > 0 else {
                 throw SceneConsumerError.cookedAssetMismatch("expected three submitted submeshes and a nonempty readback")
             }
-            return result
         }
-        let v5Frame = try capture(reference)
-        let binaryFrame = try capture(cooked)
-        let controlFrame = try capture(control)
+
+        func renderAndResize(_ catalog: SceneMeshAssetCatalog) throws
+        -> (original: SnapshotReadback, resized: SnapshotReadback, evidence: CookedAssetResizeRun) {
+            guard meshBudget.snapshot.liveLeaseCount == 0, targetBudget.reservedByteCount == 0,
+                  let estimate = ResourceResidencyEstimate(logicalByteCount: catalog.logicalByteCount,
+                                                          estimatedByteCount: catalog.logicalByteCount) else {
+                throw SceneConsumerError.cookedAssetMismatch("renderer session did not start from an empty budget")
+            }
+            // Charge the catalog's logical payload for this renderer registration, not device memory.
+            let lease = try meshBudget.admit(estimate, to: .resident)
+            weak var rendererOwner: SceneSnapshotRenderer? = nil
+            let (original, resized, overlap) = try autoreleasepool {
+                let meshes = catalog.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
+                let renderer = try makeSnapshotRenderer(snapshot, meshes: meshes, device: device, maximumDrawCalls: 3)
+                rendererOwner = renderer
+                var targets = try autoreleasepool {
+                    try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                    width: renderWidth, height: renderHeight,
+                                                    allocationBudgetBytes: targetBudget.maximumByteCount,
+                                                    residencyBudget: targetBudget)
+                }
+                let original = try autoreleasepool {
+                    try captureSnapshot(snapshot, renderer: renderer, targets: targets)
+                }
+                guard targetBudget.reservedByteCount == original.targetAllocatedBytes else {
+                    throw SceneConsumerError.cookedAssetMismatch("original render target reservation is inconsistent")
+                }
+                let smaller = try autoreleasepool { try targets.resized(width: resizedWidth, height: resizedHeight) }
+                let overlap = targetBudget.reservedByteCount
+                guard overlap == original.targetAllocatedBytes + smaller.allocatedByteCount else {
+                    throw SceneConsumerError.cookedAssetMismatch("resize overlap did not charge both target generations")
+                }
+                targets = smaller
+                guard targetBudget.reservedByteCount == smaller.allocatedByteCount else {
+                    throw SceneConsumerError.cookedAssetMismatch("released original target remains reserved after resize")
+                }
+                let resized = try autoreleasepool {
+                    try captureSnapshot(snapshot, renderer: renderer, targets: targets)
+                }
+                return (original, resized, overlap)
+            }
+            try validateFrame(original)
+            try validateFrame(resized)
+            let residentBytes = meshBudget.snapshot.resident.logicalByteCount
+            guard rendererOwner == nil, residentBytes == catalog.logicalByteCount, meshBudget.release(lease) else {
+                throw SceneConsumerError.cookedAssetMismatch("renderer owner or mesh lease did not retire in order")
+            }
+            let finalMesh = meshBudget.snapshot
+            let finalTargetBytes = targetBudget.reservedByteCount
+            guard finalMesh.currentLogicalByteCount == 0, finalMesh.liveLeaseCount == 0, finalTargetBytes == 0 else {
+                throw SceneConsumerError.cookedAssetMismatch("renderer teardown left a mesh or target reservation")
+            }
+            let evidence = CookedAssetResizeRun(residentMeshLogicalBytes: residentBytes,
+                                                 originalTargetHeapBytes: original.targetAllocatedBytes,
+                                                 resizedTargetHeapBytes: resized.targetAllocatedBytes,
+                                                 overlapReservedTargetHeapBytes: overlap,
+                                                 finalMeshLogicalBytes: finalMesh.currentLogicalByteCount,
+                                                 finalMeshLeaseCount: finalMesh.liveLeaseCount,
+                                                 finalReservedTargetHeapBytes: finalTargetBytes,
+                                                 frame: CookedAssetFrame(resized))
+            return (original, resized, evidence)
+        }
+
+        let v5Run = try renderAndResize(reference)
+        let binaryRun = try renderAndResize(cooked)
+        let v5Frame = v5Run.original
+        let binaryFrame = binaryRun.original
+        let controlMeshes = control.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
+        let controlFrame = try captureSnapshot(snapshot, meshes: controlMeshes, device: device, maximumDrawCalls: 3)
+        try validateFrame(controlFrame)
         guard v5Frame.pixels == binaryFrame.pixels else {
             throw SceneConsumerError.cookedAssetMismatch("binary and V5 readbacks differ")
+        }
+        guard v5Run.resized.pixels == binaryRun.resized.pixels else {
+            throw SceneConsumerError.cookedAssetMismatch("resized binary and V5 readbacks differ")
         }
         let changedPixels = stride(from: 0, to: v5Frame.pixels.count, by: 4).reduce(into: 0) { count, offset in
             let pixel = offset..<(offset + 4)
@@ -629,15 +727,13 @@ enum SceneDocumentConsumer {
         }
         return CookedAssetRenderReport(device: device.name, width: renderWidth, height: renderHeight,
                                        v5: CookedAssetFrame(v5Frame), binary: CookedAssetFrame(binaryFrame),
-                                       materialControl: CookedAssetFrame(controlFrame), controlChangedPixels: changedPixels)
+                                       materialControl: CookedAssetFrame(controlFrame), controlChangedPixels: changedPixels,
+                                       resize: CookedAssetResizeReport(width: resizedWidth, height: resizedHeight,
+                                                                       v5: v5Run.evidence, binary: binaryRun.evidence))
     }
 
-    private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
-                                        device: any MTLDevice, culling: Bool = false,
-                                        maximumDrawCalls: Int = 1) throws -> SnapshotReadback {
-        let width = renderWidth
-        let height = renderHeight
-        let colorFormat: MTLPixelFormat = .bgra8Unorm_srgb
+    private static func makeSnapshotRenderer(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
+                                             device: any MTLDevice, maximumDrawCalls: Int) throws -> SceneSnapshotRenderer {
         let rendererBudget = SceneSnapshotRendererBudget(
             maximumMeshes: meshes.count,
             maximumInstances: snapshot.instances.count,
@@ -645,18 +741,31 @@ enum SceneDocumentConsumer {
             maximumDrawCalls: maximumDrawCalls
         )
         guard let rendererBudget else { throw SceneConsumerError.budget }
-        let renderer = try SceneSnapshotRenderer(device: device, color: colorFormat,
-                                                 meshes: meshes, budget: rendererBudget)
+        return try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                         meshes: meshes, budget: rendererBudget)
+    }
+
+    private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
+                                        device: any MTLDevice, culling: Bool = false,
+                                        maximumDrawCalls: Int = 1) throws -> SnapshotReadback {
+        let renderer = try makeSnapshotRenderer(snapshot, meshes: meshes, device: device, maximumDrawCalls: maximumDrawCalls)
         let targetBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
         let targets = try SceneSnapshotRenderTargetSet(
-            device: device, colorPixelFormat: colorFormat,
-            width: width, height: height,
+            device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: renderWidth, height: renderHeight,
             allocationBudgetBytes: 4 * 1_024 * 1_024,
             residencyBudget: targetBudget
         )
+        return try captureSnapshot(snapshot, renderer: renderer, targets: targets, culling: culling)
+    }
+
+    private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
+                                        targets: SceneSnapshotRenderTargetSet, culling: Bool = false) throws -> SnapshotReadback {
+        let width = targets.width
+        let height = targets.height
         let bytesPerRow = width * MemoryLayout<UInt32>.stride
         let byteCount = bytesPerRow * height
-        guard let readback = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+        guard let readback = targets.device.makeBuffer(length: byteCount, options: .storageModeShared) else {
             throw SceneConsumerError.readback
         }
         let frame = try renderer.beginFrame()

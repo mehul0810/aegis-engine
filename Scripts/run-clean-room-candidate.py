@@ -108,6 +108,14 @@ def validate_window_render(report: dict, engine_revision: str, fixture_sha256: s
             raise ValueError("rebased or culled window readback differs from the full-submission control")
 
 
+def validate_cooked_frame(frame: dict, max_pixels: int, label: str) -> None:
+    if (not isinstance(frame, dict) or frame.get("drawCalls") != 3
+            or type(frame.get("geometryPixelCount")) is not int or not 0 < frame["geometryPixelCount"] <= max_pixels
+            or not isinstance(frame.get("readbackSHA256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", frame["readbackSHA256"]) is None):
+        raise ValueError(f"missing nonempty readback for {label}")
+
+
 def validate_cooked_asset(report: dict, engine_revision: str, scene_sha256: str, source: bytes,
                           device: Optional[str]) -> None:
     if (not isinstance(report, dict) or report.get("schemaVersion") != 1 or report.get("fixtureID") != COOK_FIXTURE
@@ -136,18 +144,31 @@ def validate_cooked_asset(report: dict, engine_revision: str, scene_sha256: str,
             or (render.get("width"), render.get("height")) != (320, 180)):
         raise ValueError("cooked asset readback does not match the candidate Metal device and extent")
     for variant in variants:
-        frame = render.get(variant)
-        if (not isinstance(frame, dict) or frame.get("drawCalls") != 3
-                or type(frame.get("geometryPixelCount")) is not int or not 0 < frame["geometryPixelCount"] <= 320 * 180
-                or not isinstance(frame.get("readbackSHA256"), str)
-                or re.fullmatch(r"[0-9a-f]{64}", frame["readbackSHA256"]) is None):
-            raise ValueError(f"missing nonempty readback for {variant}")
+        validate_cooked_frame(render.get(variant), 320 * 180, variant)
     if render["v5"] != render["binary"]:
         raise ValueError("cooked binary did not match the V5 readback")
     changed = render.get("controlChangedPixels")
     if (type(changed) is not int or not 100 < changed <= 320 * 180
             or render["v5"]["readbackSHA256"] == render["materialControl"]["readbackSHA256"]):
         raise ValueError("valid material control did not produce a distinct readback")
+    resize = render.get("resize")
+    if not isinstance(resize, dict) or (resize.get("width"), resize.get("height")) != (256, 144):
+        raise ValueError("cooked renderer did not report the expected resize")
+    for variant in ("v5", "binary"):
+        run = resize.get(variant)
+        if not isinstance(run, dict) or run.get("residentMeshLogicalBytes") != report["logicalBytes"]:
+            raise ValueError(f"{variant} resize run did not account for the admitted mesh")
+        original = run.get("originalTargetHeapBytes")
+        resized = run.get("resizedTargetHeapBytes")
+        if (type(original) is not int or type(resized) is not int or min(original, resized) <= 0
+                or run.get("overlapReservedTargetHeapBytes") != original + resized or original + resized > 4 * 1_024**2):
+            raise ValueError(f"{variant} resize run did not account for the target generation overlap")
+        if any(type(run.get(key)) is not int or run[key] != 0 for key in
+               ("finalMeshLogicalBytes", "finalMeshLeaseCount", "finalReservedTargetHeapBytes")):
+            raise ValueError(f"{variant} resize run retained resources after teardown")
+        validate_cooked_frame(run.get("frame"), 256 * 144, f"resized {variant}")
+    if resize["v5"]["frame"] != resize["binary"]["frame"]:
+        raise ValueError("cooked binary did not match the resized V5 readback")
 
 
 def require_revision(declared: str, actual: str, source: str) -> None:

@@ -12,6 +12,8 @@ With Metal available, the consumer also renders the loaded windows at centers 1 
 
 The cooked-asset check reuses the textured `AssetMaterialDedupV1/room-corner.gltf` fixture. It cooks V5 and binary packs into temporary files, loads both through `SceneMeshAssetCatalog` for the same scene ID, and checks that geometry, texture bytes, material values, and submesh assignments match. On Metal, both packs must produce the same nonempty 320×180 readback. A valid binary with only one material tint changed must load and produce a visibly different readback. The receipt binds the scene, glTF source, emitted packs, and available readbacks to the candidate revision. It covers this synthetic asset and public load path. Upload performance and physical-device validation remain separate gates.
 
+The V5 and binary sessions also resize the completed offscreen target to 256×144 and compare the second pair of readbacks. Each session charges the catalog’s logical mesh bytes while the renderer is live, observes both target heap reservations during resize, and requires the prior target to retire before rendering at the smaller extent. After each renderer retires, both reservations must return to zero before the next session starts. The logical mesh lease and device-reported target heap reservations account for different resources. Neither records total device or process memory.
+
 On this Mac, run the full local consumer check with:
 
 ```sh
