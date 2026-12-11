@@ -105,6 +105,24 @@ private struct CookedAssetResizeReport: Encodable {
     let height: Int
     let v5: CookedAssetResizeRun
     let binary: CookedAssetResizeRun
+    let offscreen: CookedAssetOffscreenReport
+}
+
+private struct CookedAssetOffscreenReport: Encodable {
+    let evidenceScope = "synthetic"
+    let physicalQualificationEligible = false
+    let frames: [CookedAssetOffscreenFrame]
+}
+
+private struct CookedAssetOffscreenFrame: Encodable {
+    let sequence: Int
+    let width: Int
+    let height: Int
+    let cpuEncodeAndSubmitMilliseconds: Double
+    let gpuCommandMilliseconds: Double
+    let bgra8SHA256: String
+    let rgba8SHA256: String
+    let metalDeviceAllocatedBytesAfterCompletion: Int
 }
 
 private struct CookedAssetResizeRun: Encodable {
@@ -132,6 +150,19 @@ private struct CookedAssetFrame: Encodable {
 
 private func sha256Hex(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+private func rgba8SHA256(fromBGRA8 pixels: Data) -> String {
+    var rgba = pixels
+    rgba.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+        let channels = bytes.bindMemory(to: UInt8.self)
+        for offset in stride(from: 0, to: channels.count, by: 4) {
+            let blue = channels[offset]
+            channels[offset] = channels[offset + 2]
+            channels[offset + 2] = blue
+        }
+    }
+    return sha256Hex(rgba)
 }
 
 private struct SyntheticWorldReport: Encodable {
@@ -179,6 +210,7 @@ private struct SnapshotReadback {
     let geometryPixelCount: Int
     let statistics: SceneSnapshotRenderStatistics
     let targetAllocatedBytes: Int
+    let offscreen: CookedAssetOffscreenFrame?
 }
 
 private struct LoadedSyntheticSector {
@@ -643,7 +675,7 @@ enum SceneDocumentConsumer {
             }
         }
 
-        func renderAndResize(_ catalog: SceneMeshAssetCatalog) throws
+        func renderAndResize(_ catalog: SceneMeshAssetCatalog, measureOffscreen: Bool = false) throws
         -> (original: SnapshotReadback, resized: SnapshotReadback, evidence: CookedAssetResizeRun) {
             guard meshBudget.snapshot.liveLeaseCount == 0, targetBudget.reservedByteCount == 0,
                   let estimate = ResourceResidencyEstimate(logicalByteCount: catalog.logicalByteCount,
@@ -664,7 +696,8 @@ enum SceneDocumentConsumer {
                                                     residencyBudget: targetBudget)
                 }
                 let original = try autoreleasepool {
-                    try captureSnapshot(snapshot, renderer: renderer, targets: targets)
+                    try captureSnapshot(snapshot, renderer: renderer, targets: targets,
+                                        diagnosticSequence: measureOffscreen ? 1 : nil)
                 }
                 guard targetBudget.reservedByteCount == original.targetAllocatedBytes else {
                     throw SceneConsumerError.cookedAssetMismatch("original render target reservation is inconsistent")
@@ -679,7 +712,8 @@ enum SceneDocumentConsumer {
                     throw SceneConsumerError.cookedAssetMismatch("released original target remains reserved after resize")
                 }
                 let resized = try autoreleasepool {
-                    try captureSnapshot(snapshot, renderer: renderer, targets: targets)
+                    try captureSnapshot(snapshot, renderer: renderer, targets: targets,
+                                        diagnosticSequence: measureOffscreen ? 2 : nil)
                 }
                 return (original, resized, overlap)
             }
@@ -706,7 +740,7 @@ enum SceneDocumentConsumer {
         }
 
         let v5Run = try renderAndResize(reference)
-        let binaryRun = try renderAndResize(cooked)
+        let binaryRun = try renderAndResize(cooked, measureOffscreen: true)
         let v5Frame = v5Run.original
         let binaryFrame = binaryRun.original
         let controlMeshes = control.assets.map { SceneRenderMesh(identifier: $0.identifier, mesh: $0.mesh) }
@@ -718,6 +752,9 @@ enum SceneDocumentConsumer {
         guard v5Run.resized.pixels == binaryRun.resized.pixels else {
             throw SceneConsumerError.cookedAssetMismatch("resized binary and V5 readbacks differ")
         }
+        guard let originalObservation = binaryFrame.offscreen, let resizedObservation = binaryRun.resized.offscreen else {
+            throw SceneConsumerError.cookedAssetMismatch("binary renderer did not record its offscreen frame sequence")
+        }
         let changedPixels = stride(from: 0, to: v5Frame.pixels.count, by: 4).reduce(into: 0) { count, offset in
             let pixel = offset..<(offset + 4)
             if v5Frame.pixels[pixel] != controlFrame.pixels[pixel] { count += 1 }
@@ -725,11 +762,13 @@ enum SceneDocumentConsumer {
         guard changedPixels > 100 else {
             throw SceneConsumerError.cookedAssetMismatch("the material control changed only \(changedPixels) pixels")
         }
+        let offscreen = CookedAssetOffscreenReport(frames: [originalObservation, resizedObservation])
         return CookedAssetRenderReport(device: device.name, width: renderWidth, height: renderHeight,
                                        v5: CookedAssetFrame(v5Frame), binary: CookedAssetFrame(binaryFrame),
                                        materialControl: CookedAssetFrame(controlFrame), controlChangedPixels: changedPixels,
                                        resize: CookedAssetResizeReport(width: resizedWidth, height: resizedHeight,
-                                                                       v5: v5Run.evidence, binary: binaryRun.evidence))
+                                                                       v5: v5Run.evidence, binary: binaryRun.evidence,
+                                                                       offscreen: offscreen))
     }
 
     private static func makeSnapshotRenderer(_ snapshot: RenderSceneSnapshot, meshes: [SceneRenderMesh],
@@ -760,7 +799,8 @@ enum SceneDocumentConsumer {
     }
 
     private static func captureSnapshot(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
-                                        targets: SceneSnapshotRenderTargetSet, culling: Bool = false) throws -> SnapshotReadback {
+                                        targets: SceneSnapshotRenderTargetSet, culling: Bool = false,
+                                        diagnosticSequence: Int? = nil) throws -> SnapshotReadback {
         let width = targets.width
         let height = targets.height
         let bytesPerRow = width * MemoryLayout<UInt32>.stride
@@ -768,6 +808,7 @@ enum SceneDocumentConsumer {
         guard let readback = targets.device.makeBuffer(length: byteCount, options: .storageModeShared) else {
             throw SceneConsumerError.readback
         }
+        let started = diagnosticSequence.map { _ in ProcessInfo.processInfo.systemUptime }
         let frame = try renderer.beginFrame()
         let statistics = try renderer.encode(snapshot: snapshot,
                                              viewIdentifier: snapshot.views[0].identifier,
@@ -781,12 +822,30 @@ enum SceneDocumentConsumer {
                       destinationBytesPerRow: bytesPerRow, destinationBytesPerImage: byteCount)
         }
         try frame.submit()
+        let submitted = started.map { _ in ProcessInfo.processInfo.systemUptime }
         try frame.waitUntilCompleted()
         guard frame.status == .completed else {
             throw SceneConsumerError.commandFailed(frame.error?.localizedDescription ?? "unknown Metal error")
         }
 
         let pixels = readback.contents().bindMemory(to: UInt8.self, capacity: byteCount)
+        let image = Data(bytes: pixels, count: byteCount)
+        let offscreen: CookedAssetOffscreenFrame?
+        if let diagnosticSequence, let started, let submitted {
+            let gpuStart = frame.gpuStartTime
+            let gpuEnd = frame.gpuEndTime
+            guard submitted > started, gpuStart.isFinite, gpuEnd.isFinite, gpuStart > 0, gpuEnd > gpuStart else {
+                throw SceneConsumerError.cookedAssetMismatch("offscreen command timing is unavailable")
+            }
+            let metalBytes = targets.device.currentAllocatedSize
+            offscreen = CookedAssetOffscreenFrame(sequence: diagnosticSequence, width: width, height: height,
+                                                  cpuEncodeAndSubmitMilliseconds: (submitted - started) * 1_000,
+                                                  gpuCommandMilliseconds: (gpuEnd - gpuStart) * 1_000,
+                                                  bgra8SHA256: sha256Hex(image), rgba8SHA256: rgba8SHA256(fromBGRA8: image),
+                                                  metalDeviceAllocatedBytesAfterCompletion: metalBytes)
+        } else {
+            offscreen = nil
+        }
         var geometryPixelCount = 0
         for pixelIndex in stride(from: 0, to: byteCount, by: 4) {
             if pixels[pixelIndex] != 0 || pixels[pixelIndex + 1] != 0
@@ -794,9 +853,9 @@ enum SceneDocumentConsumer {
                 geometryPixelCount += 1
             }
         }
-        return SnapshotReadback(pixels: Data(bytes: pixels, count: byteCount),
+        return SnapshotReadback(pixels: image,
                                 geometryPixelCount: geometryPixelCount, statistics: statistics,
-                                targetAllocatedBytes: targets.allocatedByteCount)
+                                targetAllocatedBytes: targets.allocatedByteCount, offscreen: offscreen)
     }
 
     private static func renderFrame(snapshot: RenderSceneSnapshot, renderMeshes: [SceneRenderMesh],

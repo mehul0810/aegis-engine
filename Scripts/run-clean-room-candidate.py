@@ -169,6 +169,28 @@ def validate_cooked_asset(report: dict, engine_revision: str, scene_sha256: str,
         validate_cooked_frame(run.get("frame"), 256 * 144, f"resized {variant}")
     if resize["v5"]["frame"] != resize["binary"]["frame"]:
         raise ValueError("cooked binary did not match the resized V5 readback")
+    offscreen = resize.get("offscreen")
+    if (not isinstance(offscreen, dict) or offscreen.get("evidenceScope") != "synthetic"
+            or offscreen.get("physicalQualificationEligible") is not False):
+        raise ValueError("offscreen frame measurements must stay synthetic and ineligible for physical qualification")
+    frames = offscreen.get("frames")
+    if not isinstance(frames, list) or len(frames) != 2:
+        raise ValueError("missing offscreen frame measurements")
+    expected = ((320, 180, render["binary"]), (256, 144, resize["binary"]["frame"]))
+    for sequence, (frame, (width, height, pixels)) in enumerate(zip(frames, expected), start=1):
+        if (not isinstance(frame, dict) or type(frame.get("sequence")) is not int or frame["sequence"] != sequence
+                or (frame.get("width"), frame.get("height")) != (width, height)
+                or frame.get("bgra8SHA256") != pixels["readbackSHA256"]
+                or not isinstance(frame.get("rgba8SHA256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", frame["rgba8SHA256"]) is None):
+            raise ValueError("offscreen timing does not match the expected binary readback")
+        for key in ("cpuEncodeAndSubmitMilliseconds", "gpuCommandMilliseconds"):
+            value = frame.get(key)
+            if type(value) not in (float, int) or not 0 < value < float("inf"):
+                raise ValueError(f"missing or invalid offscreen {key}")
+        metal_bytes = frame.get("metalDeviceAllocatedBytesAfterCompletion")
+        if type(metal_bytes) is not int or metal_bytes < 0:
+            raise ValueError("missing or invalid offscreen Metal device allocation reading")
 
 
 def require_revision(declared: str, actual: str, source: str) -> None:

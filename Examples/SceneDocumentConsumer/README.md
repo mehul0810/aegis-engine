@@ -14,6 +14,8 @@ The cooked-asset check reuses the textured `AssetMaterialDedupV1/room-corner.glt
 
 The V5 and binary sessions also resize the completed offscreen target to 256×144 and compare the second pair of readbacks. Each session charges the catalog’s logical mesh bytes while the renderer is live, observes both target heap reservations during resize, and requires the prior target to retire before rendering at the smaller extent. After each renderer retires, both reservations must return to zero before the next session starts. The logical mesh lease and device-reported target heap reservations account for different resources. Neither records total device or process memory.
 
+The binary session records CPU encode and submit time, Metal command duration, and device-wide allocation immediately after completion for its two existing offscreen frames. The GPU duration includes the readback copy. Each observation includes the original BGRA8 digest and the digest after conversion to the ledger’s decoded RGBA8 channel order. The receipt labels these observations synthetic and ineligible for physical qualification. It carries no presentation events.
+
 On this Mac, run the full local consumer check with:
 
 ```sh

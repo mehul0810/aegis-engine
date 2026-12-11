@@ -217,6 +217,18 @@ callbacks run. Asynchronous GPU or presentation outcomes that have not reached
 the collector when finalization succeeds remain missing.
 
 The native sample is not wired to construct this session or emit these events.
+The engine-owned [`SectorRoute`](../../Samples/NativeWindow/SectorRoute.swift)
+through [`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) is a
+candidate for that integration. Its `.scene` submission has the command
+buffer and actual drawable before commit, and
+[`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
+already gathers process footprint, Metal allocation, and thermal aggregates.
+The route still needs capture-local frame identities on a fixed-time replay,
+paired pixel samples after completion, and route-timed resource rows. The
+[headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
+exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
+It emits a synthetic diagnostic receipt with no presentation callbacks.
+
 No current public route provides the complete rights-cleared route/workload
 inputs, source/build identity, captured hardware report, paired internal and
 output pixel digests, and sustained Metal callback stream together. The
