@@ -21,6 +21,8 @@ private enum SceneSnapshotReferenceError: Error, CustomStringConvertible {
 }
 
 private struct SceneSnapshotSample {
+    let frameIdentifier: UInt64
+    let completed: Bool
     let commandAndEncodeMilliseconds: Double
     let encodeMilliseconds: Double
     let wallMilliseconds: Double
@@ -228,6 +230,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
     let height = 720
     let warmupCount = 5
     let sampleCount = 30
+    let repeatedEvidenceFrameCount = 4
     let instanceTiers = [256, 1_024, 4_096]
     let subdivisions = 16
     let projectedErrorBudget: Float = 0.5
@@ -366,6 +369,9 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                                 pixelBytesPerView: pixelBytesPerView) else {
                 throw SceneSnapshotReferenceError.image("selected LOD technique did not drive the expected renderer submissions and readback")
             }
+            guard let selectedPixels = selectedImage.pixels else {
+                throw SceneSnapshotReferenceError.image("selected LOD readback was unavailable")
+            }
             try validateTechniqueExecution(selectedID: selectedID, rendererObservedID: rendererObservedID)
             let residentBytesDuringSelectedRender = residency.budget.snapshot.currentEstimatedByteCount
             guard residentBytesDuringSelectedRender == residency.estimate.estimatedByteCount else {
@@ -430,6 +436,43 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                   residency.budget.snapshot.currentEstimatedByteCount == 0 else {
                 throw SceneSnapshotReferenceError.image("recovered LOD residency lease was not released")
             }
+
+            // Reuse the existing 1280x720 two-view scene, target pair, and readback buffer
+            // for a small revision-bound frame trace. submit() waits for completion before
+            // the shared readback is inspected, so every trace row corresponds to one frame.
+            var repeatedFrameTrace: [[String: Any]] = []
+            repeatedFrameTrace.reserveCapacity(repeatedEvidenceFrameCount)
+            for frameIndex in 0..<repeatedEvidenceFrameCount {
+                let frameIdentifier = UInt64(40_000 + tierIndex * repeatedEvidenceFrameCount + frameIndex)
+                let evidenceSnapshot = try makeSnapshot(frameIdentifier: frameIdentifier,
+                                                        instanceCount: instanceCount, views: views)
+                let frame = try submit(evidenceSnapshot, renderer: renderer, colors: colors, depths: depths,
+                                       passes: passes, readback: readback, capturePixels: true,
+                                       width: width, height: height,
+                                       maximumProjectedErrorPixels: projectedErrorBudget)
+                guard let framePixels = frame.pixels,
+                      frame.frameIdentifier == frameIdentifier, frame.completed,
+                      observedLODTechnique(frame, fullTriangles: expectedFullTriangles,
+                                           coarseTriangles: expectedCoarseTriangles) == selectedID,
+                      framePixels == selectedPixels,
+                      validLODImage(frame, instanceCount: instanceCount,
+                                    expectedTriangles: expectedCoarseTriangles,
+                                    pixelBytesPerView: pixelBytesPerView) else {
+                    throw SceneSnapshotReferenceError.image("repeated frame \(frameIdentifier) did not complete with selected LOD submissions and matching readback")
+                }
+                repeatedFrameTrace.append([
+                    "frameIdentifier": frame.frameIdentifier,
+                    "completionStatus": "completed",
+                    "selectedTechniqueID": selectedID,
+                    "rendererObservedTechniqueID": observedLODTechnique(
+                        frame, fullTriangles: expectedFullTriangles,
+                        coarseTriangles: expectedCoarseTriangles
+                    )!,
+                    "submittedTrianglesPerView": frame.redStatistics.submittedTriangles,
+                    "readbackSHA256": sceneSnapshotSHA256(Data(framePixels)),
+                    "matchesSelectedReadback": framePixels == selectedPixels
+                ])
+            }
             let residencyPacket: [String: Any] = [
                 "accountingKind": "caller_estimated_synthetic_index_bytes",
                 "residentEstimateBytes": residency.estimate.estimatedByteCount,
@@ -458,8 +501,7 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
             let mismatchedExecutionRejected = verifyMismatchedLODExecutionRejection(
                 selectedID: selectedID, fallbackID: "scene.snapshot.full-detail"
             )
-            guard unqualifiedRejected, mismatchedExecutionRejected,
-                  let selectedPixels = selectedImage.pixels else {
+            guard unqualifiedRejected, mismatchedExecutionRejected else {
                 throw SceneSnapshotReferenceError.image("LOD positive or negative technique control failed")
             }
 
@@ -468,7 +510,8 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                 subdivisions: subdivisions, fullTriangles: fullTriangleCount,
                 coarseTriangles: coarseTriangleCount,
                 projectedErrorBudget: projectedErrorBudget,
-                geometricErrorMeters: geometricErrorMeters
+                geometricErrorMeters: geometricErrorMeters,
+                repeatedEvidenceFrameCount: repeatedEvidenceFrameCount
             )
             let packet: [String: Any] = [
                 "schemaVersion": 1,
@@ -501,6 +544,17 @@ func runSceneSnapshotLODReport(engineRevision: String? = nil) throws {
                     "fullDetailSubmittedTrianglesPerView": fullImage.redStatistics.submittedTriangles,
                     "selectedSubmittedTrianglesPerView": selectedImage.redStatistics.submittedTriangles,
                     "drawCallsPerView": selectedImage.redStatistics.drawCalls
+                ],
+                "repeatedFrameEvidence": [
+                    "sampleCount": repeatedEvidenceFrameCount,
+                    "submissionMode": "serial_wait_and_readback",
+                    "targetResourceEvidence": [
+                        "targetKind": "two_color_two_depth_metal_textures",
+                        "accountingKind": "metal_texture_allocated_size",
+                        "allocatedBytes": targetAllocatedBytes,
+                        "sameTargetPoolReusedAcrossFrames": true
+                    ],
+                    "frames": repeatedFrameTrace
                 ],
                 "negativeControls": [
                     "unqualifiedTechniqueFellBack": unqualifiedRejected,
@@ -725,7 +779,8 @@ private func verifyMismatchedLODExecutionRejection(selectedID: String, fallbackI
 private func sceneSnapshotLODFixtureDigest(width: Int, height: Int, instanceCount: Int,
                                            subdivisions: Int, fullTriangles: Int,
                                            coarseTriangles: Int, projectedErrorBudget: Float,
-                                           geometricErrorMeters: Float) throws -> String {
+                                           geometricErrorMeters: Float,
+                                           repeatedEvidenceFrameCount: Int) throws -> String {
     let fixture: [String: Any] = [
         "fixtureID": "scene-snapshot-lod-synthetic-v1",
         "width": width,
@@ -736,6 +791,7 @@ private func sceneSnapshotLODFixtureDigest(width: Int, height: Int, instanceCoun
         "coarseTrianglesPerMesh": coarseTriangles,
         "projectedErrorBudgetPixels": projectedErrorBudget,
         "geometricErrorMeters": geometricErrorMeters,
+        "repeatedEvidenceFrameCount": repeatedEvidenceFrameCount,
         "surfaceColors": [[0.95, 0.04, 0.03], [0.03, 0.9, 0.06]],
         "projection": ["verticalFieldOfViewRadians": Double(Float.pi / 3),
                        "nearPlaneMeters": 0.1, "farPlaneMeters": 100.0],
@@ -1053,7 +1109,8 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
         let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
         pixels = Array(UnsafeBufferPointer(start: bytes, count: width * height * 8))
     }
-    return SceneSnapshotSample(commandAndEncodeMilliseconds: (encoded - start) * 1000,
+    return SceneSnapshotSample(frameIdentifier: snapshot.frameIdentifier, completed: true,
+                               commandAndEncodeMilliseconds: (encoded - start) * 1000,
                                encodeMilliseconds: (encoded - encodeStart) * 1000,
                                wallMilliseconds: (finished - start) * 1000,
                                gpuMilliseconds: (frame.gpuEndTime - frame.gpuStartTime) * 1000,
@@ -1097,7 +1154,8 @@ private func submitGraph(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapsho
         let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
         pixels = Array(UnsafeBufferPointer(start: bytes, count: width * height * 8))
     }
-    return SceneSnapshotSample(commandAndEncodeMilliseconds: (encoded - start) * 1000,
+    return SceneSnapshotSample(frameIdentifier: snapshot.frameIdentifier, completed: true,
+                               commandAndEncodeMilliseconds: (encoded - start) * 1000,
                                encodeMilliseconds: (encoded - encodeStart) * 1000,
                                wallMilliseconds: (finished - start) * 1000,
                                gpuMilliseconds: (frame.gpuEndTime - frame.gpuStartTime) * 1000,

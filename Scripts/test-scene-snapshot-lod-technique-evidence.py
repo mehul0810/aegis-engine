@@ -64,6 +64,46 @@ def validate_packet(packet: dict, expected_revision: str) -> None:
         raise EvidenceError("renderer submissions did not demonstrate LOD reduction")
     if evidence.get("drawCallsPerView") != 1:
         raise EvidenceError("unexpected draw count")
+    repeated = packet.get("repeatedFrameEvidence")
+    if not isinstance(repeated, dict) or repeated.get("submissionMode") != "serial_wait_and_readback":
+        raise EvidenceError("repeated-frame submission mode is missing")
+    if repeated.get("sampleCount") != 4:
+        raise EvidenceError("repeated-frame sample count is missing or unexpected")
+    target_resources = repeated.get("targetResourceEvidence")
+    if not isinstance(target_resources, dict):
+        raise EvidenceError("repeated-frame target resource evidence is missing")
+    if target_resources.get("targetKind") != "two_color_two_depth_metal_textures":
+        raise EvidenceError("repeated-frame target fixture is unexpected")
+    if target_resources.get("accountingKind") != "metal_texture_allocated_size":
+        raise EvidenceError("repeated-frame target accounting scope is missing")
+    allocated_bytes = target_resources.get("allocatedBytes")
+    if type(allocated_bytes) is not int or allocated_bytes <= 0:
+        raise EvidenceError("repeated-frame target allocation observation is missing")
+    if target_resources.get("sameTargetPoolReusedAcrossFrames") is not True:
+        raise EvidenceError("repeated frames did not reuse the same target pool")
+    frames = repeated.get("frames")
+    if not isinstance(frames, list) or len(frames) != 4:
+        raise EvidenceError("repeated-frame trace is incomplete")
+    identifiers = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            raise EvidenceError("repeated-frame trace row is malformed")
+        frame_id = frame.get("frameIdentifier")
+        if type(frame_id) is not int or frame_id < 0:
+            raise EvidenceError("repeated-frame identifier is missing")
+        identifiers.append(frame_id)
+        if frame.get("completionStatus") != "completed":
+            raise EvidenceError("repeated renderer frame did not complete")
+        if frame.get("selectedTechniqueID") != LOD_ID or frame.get("rendererObservedTechniqueID") != LOD_ID:
+            raise EvidenceError("repeated renderer frame did not execute the selected LOD path")
+        if frame.get("submittedTrianglesPerView") != selected:
+            raise EvidenceError("repeated-frame renderer submissions differ from selected LOD")
+        if not isinstance(frame.get("readbackSHA256"), str) or not SHA256.fullmatch(frame["readbackSHA256"]):
+            raise EvidenceError("repeated-frame readback digest is missing or malformed")
+        if frame.get("readbackSHA256") != evidence["readbackSHA256"] or frame.get("matchesSelectedReadback") is not True:
+            raise EvidenceError("repeated-frame output differs from the selected reference")
+    if identifiers != sorted(set(identifiers)):
+        raise EvidenceError("repeated-frame identifiers are not unique and ordered")
     measurement = packet.get("qualificationEvidence")
     if not isinstance(measurement, dict) or measurement.get("unit") != "submitted_triangles_per_view":
         raise EvidenceError("selector evidence does not name the renderer measurement")
@@ -166,6 +206,28 @@ class EvidenceValidationTests(unittest.TestCase):
                 "selectedSubmittedTrianglesPerView": 2,
                 "drawCallsPerView": 1,
             },
+            "repeatedFrameEvidence": {
+                "sampleCount": 4,
+                "submissionMode": "serial_wait_and_readback",
+                "targetResourceEvidence": {
+                    "targetKind": "two_color_two_depth_metal_textures",
+                    "accountingKind": "metal_texture_allocated_size",
+                    "allocatedBytes": 1024,
+                    "sameTargetPoolReusedAcrossFrames": True,
+                },
+                "frames": [
+                    {
+                        "frameIdentifier": 40000 + index,
+                        "completionStatus": "completed",
+                        "selectedTechniqueID": LOD_ID,
+                        "rendererObservedTechniqueID": LOD_ID,
+                        "submittedTrianglesPerView": 2,
+                        "readbackSHA256": "c" * 64,
+                        "matchesSelectedReadback": True,
+                    }
+                    for index in range(4)
+                ],
+            },
             "negativeControls": {
                 "unqualifiedTechniqueFellBack": True,
                 "selectedRendererMismatchRejected": True,
@@ -208,6 +270,26 @@ class EvidenceValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "was not observed"):
             validate_packet(packet, "a" * 40)
 
+    def test_rejects_incomplete_or_uncompleted_repeated_frame_trace(self):
+        packet = self.packet()
+        packet["repeatedFrameEvidence"]["frames"].pop()
+        with self.assertRaisesRegex(EvidenceError, "trace is incomplete"):
+            validate_packet(packet, "a" * 40)
+        packet = self.packet()
+        packet["repeatedFrameEvidence"]["frames"][1]["completionStatus"] = "error"
+        with self.assertRaisesRegex(EvidenceError, "did not complete"):
+            validate_packet(packet, "a" * 40)
+
+    def test_rejects_wrong_repeated_frame_readback_or_target_reuse(self):
+        packet = self.packet()
+        packet["repeatedFrameEvidence"]["frames"][0]["readbackSHA256"] = "d" * 64
+        with self.assertRaisesRegex(EvidenceError, "differs from the selected"):
+            validate_packet(packet, "a" * 40)
+        packet = self.packet()
+        packet["repeatedFrameEvidence"]["targetResourceEvidence"]["sameTargetPoolReusedAcrossFrames"] = False
+        with self.assertRaisesRegex(EvidenceError, "did not reuse"):
+            validate_packet(packet, "a" * 40)
+
 
 def run_benchmark(executable: Path, revision: str) -> int:
     if not REVISION.fullmatch(revision):
@@ -230,14 +312,22 @@ def run_benchmark(executable: Path, revision: str) -> int:
         raise SystemExit(f"expected 3 tier evidence packets, got {len(packets)}")
     for packet in packets:
         validate_packet(packet, revision)
-        negative = copy.deepcopy(packet)
-        negative["rendererObservedTechniqueID"] = FULL_ID
-        try:
-            validate_packet(negative, revision)
-        except EvidenceError:
-            pass
-        else:
-            raise SystemExit("mismatched renderer fixture unexpectedly passed evidence validation")
+        negative_cases = [
+            ("mismatched renderer", lambda candidate: candidate.__setitem__("rendererObservedTechniqueID", FULL_ID)),
+            ("missing repeated frame", lambda candidate: candidate["repeatedFrameEvidence"]["frames"].pop()),
+            ("incomplete repeated frame", lambda candidate: candidate["repeatedFrameEvidence"]["frames"][0].__setitem__("completionStatus", "failed")),
+            ("mismatched repeated readback", lambda candidate: candidate["repeatedFrameEvidence"]["frames"][0].__setitem__("readbackSHA256", "d" * 64)),
+            ("unreused target pool", lambda candidate: candidate["repeatedFrameEvidence"]["targetResourceEvidence"].__setitem__("sameTargetPoolReusedAcrossFrames", False)),
+        ]
+        for label, corrupt in negative_cases:
+            negative = copy.deepcopy(packet)
+            corrupt(negative)
+            try:
+                validate_packet(negative, revision)
+            except EvidenceError:
+                pass
+            else:
+                raise SystemExit(f"{label} fixture unexpectedly passed evidence validation")
         print(f"Validated technique evidence SHA-256: {canonical_sha256(packet)}")
     return 0
 
