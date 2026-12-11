@@ -637,6 +637,9 @@ private func runFXPilotImpl(evidence: FXEvidence?) throws {
         if capture {
             guard good.source.color==bad.source.color,good.source.depth==bad.source.depth,good.motion==bad.motion,
                   good.reactive==bad.reactive else { throw FXError.failed("jitter sign control input mismatch") }
+            guard good.upscaled != bad.upscaled else {
+                throw FXError.failed("inverted jitter sign did not change the matched-input MetalFX output")
+            }
             correct.append(try fxCompare(good,native:nativeStill,width:width,height:height))
             incorrect.append(try fxCompare(bad,native:nativeStill,width:width,height:height))
         }
