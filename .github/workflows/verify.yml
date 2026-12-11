@@ -55,6 +55,9 @@ jobs:
         run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Check held-out HDR specular cases and candidate errors
         run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
+      - name: Check off-axis HDR material response against CPU integration
+        run: >-
+          "$(swift build -c release --show-bin-path)/aegis-benchmark" --ibl-probe-check
       - name: Validate synthetic MetalFX motion history and reset controls
         run: |
           benchmark="$(swift build -c release --show-bin-path)/aegis-benchmark"
