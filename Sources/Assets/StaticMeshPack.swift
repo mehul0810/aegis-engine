@@ -105,22 +105,39 @@ public enum StaticMeshPack {
             throw StaticMeshPackReadError(actualBytes: fileSize)
         }
 
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
-        while data.count <= readLimit {
-            let requested = min(buffer.count, readLimit + 1 - data.count)
-            let count = buffer.withUnsafeMutableBufferPointer { bytes in
-                Darwin.read(descriptor, bytes.baseAddress, requested)
+        return try readPayload(descriptor, fileSize: fileSize, readLimit: readLimit)
+    }
+
+    // Allocate once after both limits pass. Repeatedly growing Data while loading
+    // large meshes can leave substantial process footprint after eviction.
+    static func readPayload(_ descriptor: Int32, fileSize: Int, readLimit: Int) throws -> Data {
+        guard (0...maximumInputBytes).contains(readLimit), (0...readLimit).contains(fileSize)
+        else { throw StaticMeshPackError.tooLarge }
+        var data = Data(count: fileSize)
+        try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            var offset = 0
+            while offset < fileSize {
+                let count = Darwin.pread(descriptor, bytes.baseAddress?.advanced(by: offset),
+                                         fileSize - offset, off_t(offset))
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                guard count > 0 else { throw StaticMeshPackError.malformed }
+                offset += count
             }
+        }
+        // Never accept a valid prefix if the file grew after fstat.
+        var extra: UInt8 = 0
+        while true {
+            let count = Darwin.pread(descriptor, &extra, 1, off_t(fileSize))
             if count < 0 {
                 if errno == EINTR { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            guard count > 0 else { break }
-            data.append(contentsOf: buffer.prefix(count))
-        }
-        guard data.count <= readLimit else {
-            throw StaticMeshPackReadError(actualBytes: data.count)
+            if count == 0 { break }
+            if fileSize == readLimit { throw StaticMeshPackReadError(actualBytes: fileSize + 1) }
+            throw StaticMeshPackError.malformed
         }
         return data
     }

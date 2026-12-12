@@ -1,9 +1,32 @@
-import AegisAssets
+@testable import AegisAssets
 import AegisCore
 import Foundation
 import XCTest
 
 final class StaticMeshPackTests: XCTestCase {
+    func testPayloadRejectsSizeChangesAfterPreflight() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bytes = Data(repeating: 42, count: 131_073)
+        try bytes.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        func read(_ size: Int, _ limit: Int) throws -> Data {
+            try StaticMeshPack.readPayload(file.fileDescriptor, fileSize: size, readLimit: limit)
+        }
+        XCTAssertEqual(try read(bytes.count, bytes.count), bytes)
+        XCTAssertThrowsError(try read(bytes.count + 1, bytes.count + 1)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+        XCTAssertThrowsError(try read(bytes.count - 1, bytes.count)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+        XCTAssertThrowsError(try read(bytes.count - 1, bytes.count - 1)) {
+            XCTAssertEqual(($0 as? StaticMeshPackReadError)?.actualBytes, bytes.count)
+        }
+        XCTAssertThrowsError(try read(Int.max, Int.max))
+    }
+
     func testBudgetedFileDecodeRejectsBeforeOpenAndReleasesOnAllPaths() throws {
         let budget = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
             maximumDecodePeakEstimatedBytes: 128, maximumStagingEstimatedBytes: 0,
