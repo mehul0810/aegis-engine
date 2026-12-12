@@ -159,12 +159,38 @@ private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan
         throw RenderError.badCommand("Mesh replacement: expected distinct captures and only the new charge after completion")
     }
     if singleEntry {
-        try session.evictMesh(handle)
-        guard session.logicalBytesInUse() == SceneMeshResourceTable.logicalBytes(for: stable.mesh) else {
+        // Keep the stable placement drawable while optional detail is shed and restored.
+        guard let reduced = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: [],
+                                              meshPlacements: [stablePlacement]),
+              let details = SceneMeshResourceTable([replacementEntry, stable]),
+              let thresholds = ResourcePressurePolicy.ByteThresholds(
+                lowWaterBytes: UInt64(stagedBytes), warningBytes: UInt64(budget - 1), criticalBytes: UInt64(budget)),
+              let configuration = ResourcePressurePolicy.Configuration(
+                budgetLimits: limits, engineEstimateThresholds: thresholds,
+                maximumOptionalAdmissionEstimatedBytes: UInt64(stagedBytes),
+                maximumResidencyReductionEstimatedBytes: UInt64(stagedBytes),
+                minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10) else { throw RenderError.resources }
+        var policy = ResourcePressurePolicy(configuration: configuration)
+        func adjust(_ level: ResourcePressurePolicy.SystemPressure, at time: UInt64) throws
+            -> StreetMeshReplacementSession.OptionalChange {
+            let pressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: level,
+                                                 monotonicTimeNanoseconds: time))
+            return try session.adjustOptionalMeshes(details, protecting: reduced, pressure: pressure)
+        }
+        guard try adjust(.critical, at: 0) == .evicted(handle),
+              session.logicalBytesInUse() == SceneMeshResourceTable.logicalBytes(for: stable.mesh) else {
             throw RenderError.badCommand("Mesh eviction: the untouched mesh must remain charged")
         }
-        try session.addMesh(replacementEntry)
-        guard let restored = session.makeCommandBuffer() else { throw RenderError.resources }
+        guard let limited = session.makeCommandBuffer() else { throw RenderError.resources }
+        try session.submit(reduced, to: nextTargets, command: limited)
+        limited.waitUntilCompleted()
+        guard limited.status == .completed,
+              Data(bytes: nextTargets.readback.contents(), count: plan.readbackBytes) != newPixels,
+              try adjust(.normal, at: 5) == .unchanged,
+              try adjust(.normal, at: 10) == .restored(handle),
+              let restored = session.makeCommandBuffer() else {
+            throw RenderError.badCommand("Optional mesh did not recover after two low-water samples")
+        }
         try session.submit(snapshot, to: nextTargets, command: restored)
         restored.waitUntilCompleted()
         guard restored.status == .completed,

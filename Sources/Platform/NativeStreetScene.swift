@@ -83,6 +83,7 @@ public struct NativeStreetScene: Sendable {
         package enum Change: Sendable {
             case add(SceneMeshResourceTable.Entry)
             case evict(SceneMeshResourceTable.Handle)
+            case optionalDetails(SceneMeshResourceTable, ResourcePressurePolicy.Decision)
         }
 
         let budgetBytes: Int

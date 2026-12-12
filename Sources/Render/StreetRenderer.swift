@@ -342,12 +342,23 @@ public final class StreetRenderer {
         } else {
             frontage = nil
         }
+        let uploadBudget = meshTable?.uploadBudget
         let uploadTimer = meshTable?.measureUploadTiming == true ? SceneMeshUploadTimer() : nil
         var registeredTextureUploads = SceneMeshTextureUploads(shareIdentical: meshTable?.shareIdenticalTextures == true)
         var registeredPipelines = SceneMeshPipelineCache(share: meshTable?.shareMaterialPipelines == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
                         textureUploads: inout SceneMeshTextureUploads, registered: Bool = false,
                         timer: SceneMeshUploadTimer? = nil) throws -> Decoration {
+            let staging: ResourceResidencyLease?
+            if registered, let uploadBudget {
+                let bytes = SceneMeshResourceTable.estimatedUploadBytes(for: meshData)
+                guard let estimate = ResourceResidencyEstimate(logicalByteCount: 0, estimatedByteCount: bytes)
+                else { throw RenderError.resources }
+                staging = try uploadBudget.admit(estimate, to: .staging)
+            } else {
+                staging = nil
+            }
+            defer { if let staging { _ = uploadBudget?.release(staging) } }
             func measure<Value>(_ stage: WritableKeyPath<SceneMeshUploadTiming, Double>,
                                 _ operation: () throws -> Value) rethrows -> Value {
                 if let timer { return try timer.measure(stage, operation) }

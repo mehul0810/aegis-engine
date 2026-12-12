@@ -28,6 +28,23 @@ public struct SceneMeshResourceTable: Sendable {
     public let shareMaterialPipelines: Bool
     public let measureUploadTiming: Bool
     package private(set) var allowsOffscreenReplacement = false
+    private(set) var uploadBudget: ResourceResidencyBudget?
+
+    /// Charge temporary registered mesh upload work, including later per-handle
+    /// mutations. Each renderer uses the budget of the table it was created with.
+    public func withUploadBudget(_ budget: ResourceResidencyBudget) -> Self {
+        var copy = self
+        copy.uploadBudget = budget
+        return copy
+    }
+
+    package static let mipLookupBytes = 256 * MemoryLayout<Double>.stride
+
+    /// Estimate packed geometry, mip payloads and the mip conversion lookup table.
+    /// Excludes allocator overhead, driver storage and pipeline compilation.
+    public static func estimatedUploadBytes(for mesh: SceneMesh) -> Int {
+        logicalBytes(for: mesh) + mipLookupBytes
+    }
 
     /// Counts vertices, indices, tangent storage, textures and a conservative mip allowance.
     /// Driver alignment, pipeline state and the legacy decoration are outside this table's budget.

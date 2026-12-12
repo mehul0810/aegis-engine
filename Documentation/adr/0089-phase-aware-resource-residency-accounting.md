@@ -47,3 +47,4 @@ Integrate the ledger with one concrete runtime owner and prove admission, cancel
 
 [ADR 0146](0146-shared-sector-reservations.md) connects the ledger to staging and resident payloads in asynchronous sector streams.
 [ADR 0147](0147-mesh-residency-through-completion.md) tracks registered meshes across replacement and Metal completion.
+[ADR 0150](0150-mesh-pressure-and-transient-charges.md) covers decode and upload estimates, optional GPU detail and resize recovery.

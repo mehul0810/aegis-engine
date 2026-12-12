@@ -137,6 +137,34 @@ package final class StreetMeshReplacementSession {
         meshCharges = Self.charges(for: table)
     }
 
+    package enum OptionalChange: Equatable {
+        case unchanged
+        case evicted(SceneMeshResourceTable.Handle)
+        case restored(SceneMeshResourceTable.Handle)
+    }
+
+    /// Entries are caller-authorized optional details, most important first.
+    /// Pass the retained view that must remain drawable. Change at most one mesh
+    /// per decision, and keep the same handle-to-payload mapping during recovery.
+    package func adjustOptionalMeshes(_ details: SceneMeshResourceTable, protecting view: BoxSceneSnapshot,
+                                      pressure: ResourcePressurePolicy.Decision) throws -> OptionalChange {
+        if case let .request(limit) = pressure.residencyReduction {
+            for entry in details.entries.reversed() {
+                guard let bytes = meshCharges[entry.handle], UInt64(bytes) <= limit,
+                      view.meshPlacements?.contains(where: { $0.resource == entry.handle }) != true else { continue }
+                try evictMesh(entry.handle)
+                return .evicted(entry.handle)
+            }
+        } else if case let .allow(limit) = pressure.optionalAdmission {
+            for entry in details.entries where meshCharges[entry.handle] == nil {
+                guard UInt64(SceneMeshResourceTable.logicalBytes(for: entry.mesh)) <= limit else { continue }
+                try addMesh(entry)
+                return .restored(entry.handle)
+            }
+        }
+        return .unchanged
+    }
+
     /// Install a new handle. The charge must fit alongside all active and retired resources.
     package func addMesh(_ entry: SceneMeshResourceTable.Entry) throws {
         collectFinishedCommands()

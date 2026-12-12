@@ -60,6 +60,91 @@ final class SceneMeshResourceTableTests: XCTestCase {
             maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 16)))
     }
 
+    func testUploadPressureRollsBackBeforeMutationAndReturnsStaging() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let entry = SceneMeshResourceTable.Entry(handle: .init(rawValue: 1), mesh: mesh)
+        let table = try XCTUnwrap(SceneMeshResourceTable([entry]))
+        let cost = table.estimatedLogicalBytes
+        let scratch = SceneMeshResourceTable.estimatedUploadBytes(for: mesh)
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: scratch,
+            maximumResidentEstimatedBytes: 2 * cost, maximumInFlightRetirementEstimatedBytes: cost,
+            maximumTotalEstimatedBytes: 2 * cost + scratch, maximumTotalLogicalBytes: 2 * cost,
+            maximumLiveLeaseCount: 4)))
+        let charged = table.withUploadBudget(ledger)
+        let held = try ledger.admit(try XCTUnwrap(.init(logicalByteCount: 0, estimatedByteCount: 1)), to: .staging)
+        XCTAssertThrowsError(try StreetMeshReplacementSession(device: device, layout: .testStreet, table: charged,
+                                                              budgetBytes: 2 * cost, residencyBudget: ledger)) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .staging, requiredEstimatedByteCount: scratch + 1,
+                                                limit: scratch))
+        }
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 1)
+        XCTAssertTrue(ledger.release(held))
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: charged,
+                                                       budgetBytes: 2 * cost, residencyBudget: ledger)
+        XCTAssertEqual(ledger.snapshot.staging.peakEstimatedByteCount, scratch)
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, cost)
+        let block = try ledger.admit(try XCTUnwrap(.init(logicalByteCount: 0, estimatedByteCount: 1)), to: .staging)
+        let extra = SceneMeshResourceTable.Entry(handle: .init(rawValue: 2), mesh: mesh)
+        XCTAssertThrowsError(try session.addMesh(extra))
+        XCTAssertThrowsError(try session.replaceMesh(with: entry))
+        XCTAssertEqual(session.installedHandles, [entry.handle])
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, cost + 1)
+        XCTAssertTrue(ledger.release(block))
+        try session.addMesh(extra)
+        XCTAssertEqual(ledger.snapshot.peakEstimatedByteCount, 2 * cost + scratch)
+        XCTAssertEqual(ledger.snapshot.staging.estimatedByteCount, 0)
+        XCTAssertEqual(session.installedHandles, [entry.handle, extra.handle])
+    }
+
+    func testOptionalDetailProtectsActiveViewAndRetiresPendingCharge() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let entries = (1...3).map { SceneMeshResourceTable.Entry(handle: .init(rawValue: $0), mesh: mesh) }
+        let table = try XCTUnwrap(SceneMeshResourceTable(entries))
+        let cost = SceneMeshResourceTable.logicalBytes(for: mesh)
+        let ledger = try meshBudget(cost * 4)
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table,
+                                                        budgetBytes: cost * 4, residencyBudget: ledger)
+        let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: entries[2].handle))
+        let view = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8], boxes: [],
+                                                  meshPlacements: [placement]))
+        var policy = ResourcePressurePolicy(configuration: try XCTUnwrap(.init(
+            budgetLimits: ledger.limits, engineEstimateThresholds: try XCTUnwrap(.init(
+                lowWaterBytes: UInt64(cost * 2), warningBytes: UInt64(cost * 4 - 1), criticalBytes: UInt64(cost * 4))),
+            maximumOptionalAdmissionEstimatedBytes: UInt64(cost), maximumResidencyReductionEstimatedBytes: UInt64(cost),
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10)))
+        func adjust(_ level: ResourcePressurePolicy.SystemPressure?, _ time: UInt64) throws
+            -> StreetMeshReplacementSession.OptionalChange {
+            let decision = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: level,
+                                                 monotonicTimeNanoseconds: time))
+            return try session.adjustOptionalMeshes(table, protecting: view, pressure: decision)
+        }
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        let pending = try XCTUnwrap(session.makeCommandBuffer())
+        pending.encodeWaitForEvent(gate, value: 1)
+        try session.trackSubmission(pending)
+        pending.commit()
+        XCTAssertEqual(try adjust(.critical, 0), .evicted(entries[1].handle))
+        XCTAssertEqual(session.installedHandles, [entries[0].handle, entries[2].handle])
+        XCTAssertEqual(ledger.snapshot.inFlightRetirement.logicalByteCount, cost)
+        XCTAssertThrowsError(try adjust(.warning, 1)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .retiredGenerationBusy)
+        }
+        gate.signaledValue = 1
+        pending.waitUntilCompleted()
+        XCTAssertEqual(pending.status, .completed)
+        XCTAssertEqual(session.logicalBytesInUse(), 2 * cost)
+        XCTAssertEqual(try adjust(nil, 2), .unchanged)
+        XCTAssertEqual(try adjust(.normal, 5), .unchanged)
+        XCTAssertEqual(try adjust(.normal, 10), .restored(entries[1].handle))
+        XCTAssertEqual(ledger.snapshot.resident.logicalByteCount, 3 * cost)
+        XCTAssertEqual(try adjust(.normal, 11), .unchanged)
+    }
+
     func testSharedBudgetRejectsPartialTableAndRecoversWhenOtherOwnerReleases() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))

@@ -4,6 +4,45 @@ import Foundation
 import XCTest
 
 final class StaticMeshPackTests: XCTestCase {
+    func testBudgetedFileDecodeRejectsBeforeOpenAndReleasesOnAllPaths() throws {
+        let budget = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: 128, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 0, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: 128, maximumTotalLogicalBytes: 0, maximumLiveLeaseCount: 2)))
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aegis-budgeted-decode-\(UUID().uuidString).mesh")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let retained = try budget.admit(try XCTUnwrap(.init(logicalByteCount: 0, estimatedByteCount: 80)),
+                                        to: .decodePeak)
+        XCTAssertThrowsError(try StaticMeshPack.read(from: file, decodeBudget: budget,
+                                                      estimatedDecodePeakBytes: 64)) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .decodePeak, requiredEstimatedByteCount: 144, limit: 128))
+        }
+        XCTAssertEqual(budget.snapshot.decodePeak.estimatedByteCount, 80)
+        XCTAssertTrue(budget.release(retained))
+
+        XCTAssertThrowsError(try StaticMeshPack.read(from: file, decodeBudget: budget,
+                                                      estimatedDecodePeakBytes: 0)) {
+            XCTAssertEqual($0 as? StaticMeshPackDecodeBudgetError, .invalidEstimate)
+        }
+        XCTAssertThrowsError(try StaticMeshPack.read(from: file, decodeBudget: budget,
+                                                      estimatedDecodePeakBytes: 64))
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        try Data("malformed".utf8).write(to: file)
+        XCTAssertThrowsError(try StaticMeshPack.read(from: file, decodeBudget: budget,
+                                                      estimatedDecodePeakBytes: 64)) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        try bytes().write(to: file)
+        let mesh = try StaticMeshPack.read(from: file, decodeBudget: budget, estimatedDecodePeakBytes: 64)
+        XCTAssertEqual(mesh.vertices.count, 3)
+        XCTAssertEqual(budget.snapshot.decodePeak.peakEstimatedByteCount, 80)
+        XCTAssertEqual(budget.snapshot.currentEstimatedByteCount, 0)
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+    }
+
     func testRejectsEveryTruncatedPrefixOfValidVersionedJSONMesh() throws {
         let valid = try bytes()
         XCTAssertLessThanOrEqual(valid.count, StaticMeshPack.maximumBytes)

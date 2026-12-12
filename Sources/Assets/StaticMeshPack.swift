@@ -6,6 +6,10 @@ public enum StaticMeshPackError: Error, Equatable {
     case tooLarge, malformed, unsupportedVersion(Int), invalidMesh
 }
 
+public enum StaticMeshPackDecodeBudgetError: Error, Equatable {
+    case invalidEstimate
+}
+
 struct StaticMeshPackReadError: Error {
     let actualBytes: Int
 }
@@ -23,6 +27,21 @@ public enum StaticMeshPack {
         } catch is StaticMeshPackReadError {
             throw StaticMeshPackError.tooLarge
         }
+    }
+
+    /// Reserve the caller's estimate for temporary read and decode work before opening the file.
+    /// The estimate is not a measurement or a hard allocation limit. The caller must separately
+    /// account for the returned mesh for as long as it remains resident.
+    public static func read(from url: URL, decodeBudget: ResourceResidencyBudget,
+                            estimatedDecodePeakBytes: Int) throws -> SceneMesh {
+        guard estimatedDecodePeakBytes > 0,
+              let estimate = ResourceResidencyEstimate(logicalByteCount: 0,
+                                                        estimatedByteCount: estimatedDecodePeakBytes) else {
+            throw StaticMeshPackDecodeBudgetError.invalidEstimate
+        }
+        let reservation = try decodeBudget.admit(estimate, to: .decodePeak)
+        defer { _ = decodeBudget.release(reservation) }
+        return try read(from: url)
     }
 
     static func readData(from url: URL, maximumBytes: Int) throws -> Data {

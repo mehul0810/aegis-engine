@@ -18,6 +18,8 @@ final class SectorRoute {
     private static let handleBytes = MemoryLayout<SceneMeshResourceTable.Handle>.stride
     private static let tileReservationBytes = 512
     private static let mappedSectorReservationBytes = 320 * 1024
+    // A caller estimate for each read and decode. This does not measure or cap allocations.
+    private nonisolated static let estimatedDecodePeakBytes = 64 * 1024 * 1024
     private nonisolated static let sectorWidth = 8.0
     private nonisolated static let collisionLimit = 21.5
 
@@ -94,9 +96,16 @@ final class SectorRoute {
         case missingPack(Int), reservationExceeded(Int)
     }
 
-    private nonisolated static func loadPack(sector: Int, url: URL?, reservedBytes: Int) throws -> SceneMesh {
+    private nonisolated static func loadPack(sector: Int, url: URL?, reservedBytes: Int,
+                                             decodeBudget: ResourceResidencyBudget? = nil) throws -> SceneMesh {
         guard let url else { throw SectorAssetError.missingPack(sector) }
-        let mesh = try StaticMeshPack.read(from: url)
+        let mesh: SceneMesh
+        if let decodeBudget {
+            mesh = try StaticMeshPack.read(from: url, decodeBudget: decodeBudget,
+                                           estimatedDecodePeakBytes: estimatedDecodePeakBytes)
+        } else {
+            mesh = try StaticMeshPack.read(from: url)
+        }
         guard SceneMeshResourceTable.logicalBytes(for: mesh) <= reservedBytes else {
             throw SectorAssetError.reservationExceeded(sector)
         }
@@ -110,11 +119,26 @@ final class SectorRoute {
     static func asyncRoute(streamedGeometry: Bool = false, mappedGoalPack: URL? = nil,
                            twoCellStorefront: Bool = false) throws -> SectorRoute {
         let tile = Self.tile
+        // Two concurrent loader jobs share a separate budget for temporary decode work.
+        // Sector window reservations continue to own the returned resident payloads.
+        let decodeBudget: ResourceResidencyBudget?
+        if streamedGeometry {
+            guard let limits = ResourceResidencyBudgetLimits(
+                maximumDecodePeakEstimatedBytes: 2 * estimatedDecodePeakBytes,
+                maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 0,
+                maximumInFlightRetirementEstimatedBytes: 0,
+                maximumTotalEstimatedBytes: 2 * estimatedDecodePeakBytes,
+                maximumTotalLogicalBytes: 0, maximumLiveLeaseCount: 2) else { throw RenderError.resources }
+            decodeBudget = ResourceResidencyBudget(limits: limits)
+        } else {
+            decodeBudget = nil
+        }
         var sectorFiles = streamedGeometry ? (0...2).map { packURL(for: $0) } : []
         if let mappedGoalPack {
             guard streamedGeometry else { throw RenderError.resources }
             do {
-                _ = try loadPack(sector: 2, url: mappedGoalPack, reservedBytes: mappedSectorReservationBytes)
+                _ = try loadPack(sector: 2, url: mappedGoalPack, reservedBytes: mappedSectorReservationBytes,
+                                 decodeBudget: decodeBudget)
             } catch {
                 throw RenderError.badCommand("Invalid goal sector pack: \(error)")
             }
@@ -123,12 +147,14 @@ final class SectorRoute {
         }
         let files = sectorFiles
         let bootMesh = streamedGeometry ? try loadPack(sector: 0, url: files[0],
-                                                       reservedBytes: Self.tileReservationBytes) : nil
+                                                       reservedBytes: Self.tileReservationBytes,
+                                                       decodeBudget: decodeBudget) : nil
         let route = try SectorRoute(bootMesh: bootMesh, mappedGoalSector: mappedGoalPack != nil,
                                     twoCellStorefront: twoCellStorefront) { request in
             guard streamedGeometry else { return SectorRouteMesh(handle: tile) }
             guard files.indices.contains(request.id) else { throw SectorAssetError.missingPack(request.id) }
-            let mesh = try Self.loadPack(sector: request.id, url: files[request.id], reservedBytes: request.residentBytes)
+            let mesh = try Self.loadPack(sector: request.id, url: files[request.id],
+                                         reservedBytes: request.residentBytes, decodeBudget: decodeBudget)
             return try Self.loadedLane(request, mesh: mesh)
         }
         guard let initial = try route.requests(around: route.sector).first else { throw RenderError.resources }
@@ -269,19 +295,21 @@ final class SectorRoute {
             }
         } else {
             // Mesh registrations and decoded sector windows have different lifetimes.
-            // Two bounded tables cover the current and retiring generations.
+            // One synchronous upload can overlap the current and retiring generations.
+            let stagingBytes = sectorBytes + SceneMeshResourceTable.mipLookupBytes
             guard let limits = ResourceResidencyBudgetLimits(
-                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: stagingBytes,
                 maximumResidentEstimatedBytes: meshBudgetBytes,
                 maximumInFlightRetirementEstimatedBytes: meshBudgetBytes,
-                maximumTotalEstimatedBytes: meshBudgetBytes, maximumTotalLogicalBytes: meshBudgetBytes,
-                maximumLiveLeaseCount: 2 * SceneMeshResourceTable.maximumEntries) else { throw RenderError.resources }
+                maximumTotalEstimatedBytes: meshBudgetBytes + stagingBytes, maximumTotalLogicalBytes: meshBudgetBytes,
+                maximumLiveLeaseCount: 2 * SceneMeshResourceTable.maximumEntries + 1) else { throw RenderError.resources }
+            let budget = ResourceResidencyBudget(limits: limits)
             let streaming = NativeStreetScene.MeshStreaming(
-                budgetBytes: meshBudgetBytes, residencyBudget: ResourceResidencyBudget(limits: limits)
+                budgetBytes: meshBudgetBytes, residencyBudget: budget
             ) { [self] installed, snapshot in
                 nextMeshChange(installed: installed, snapshot: snapshot)
             }
-            scene = NativeStreetScene(meshTable: table, snapshot: initial, sectorStreaming: streaming) { [self] input in
+            scene = NativeStreetScene(meshTable: table.withUploadBudget(budget), snapshot: initial, sectorStreaming: streaming) { [self] input in
                 guard let step = propose(input), let staged = try? prepareSector(at: step.distance) else { return nil }
                 let start = Double(staged.generation.manifest.sectorID) * Self.sectorWidth
                 let local = step.distance - start
@@ -690,6 +718,7 @@ final class SectorRoute {
                 let logicalBytes = stream.logicalMeshBytesInUse()
                 let charges = meshBudget.snapshot
                 guard charges.currentLogicalByteCount == logicalBytes,
+                      charges.staging.estimatedByteCount == 0, charges.staging.peakEstimatedByteCount > 0,
                       charges.inFlightRetirement.logicalByteCount == 0,
                       charges.liveLeaseCount == stream.installedHandles.count else {
                     throw RenderError.badCommand("Completed route frame has inconsistent mesh charges")

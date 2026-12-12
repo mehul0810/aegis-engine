@@ -44,15 +44,16 @@ package final class NativeStreetMeshStream {
     }
 
     package func advance(_ scene: NativeStreetSceneSession, input: NativeStreetSceneInput) -> NativeStreetSceneSession.AdvanceResult {
-        if let streaming {
-            lastChange = apply(streaming.nextChange(residency.installedHandles, scene.snapshot), holding: scene.snapshot)
-        } else {
-            lastChange = .unchanged
-        }
+        let change = streaming?.nextChange(residency.installedHandles, scene.snapshot)
+        lastChange = apply(change, holding: scene.snapshot)
         let failed: Bool
         switch lastChange {
         case .unchanged, .added, .evicted: failed = false
-        case .stillReferenced, .uploadFailed, .rejected: failed = true
+        case .stillReferenced, .uploadFailed, .rejected:
+            // Preserve optional backpressure for diagnostics. The proposed scene
+            // still has to validate every placement against installed handles.
+            if case .optionalDetails = change { failed = false }
+            else { failed = true }
         }
         return scene.advance(input, installedMeshes: residency.installedHandles, admissionFailed: failed)
     }
@@ -131,6 +132,12 @@ package final class NativeStreetMeshStream {
             case let .add(entry):
                 try residency.addMesh(entry)
                 return .added
+            case let .optionalDetails(details, pressure):
+                switch try residency.adjustOptionalMeshes(details, protecting: snapshot, pressure: pressure) {
+                case .evicted: return .evicted
+                case .restored: return .added
+                case .unchanged: return .unchanged
+                }
             case let .evict(handle):
                 if snapshot.meshPlacements?.contains(where: { $0.resource == handle }) == true {
                     return .stillReferenced

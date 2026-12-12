@@ -257,6 +257,25 @@ final class NativeStreetMeshStreamTests: XCTestCase {
         XCTAssertNotEqual(old.status, .completed)
         XCTAssertEqual(stream.logicalMeshBytesInUse(), 2 * cost)
 
+        // The held first draw leaves no space for optional detail. The active
+        // sector must still advance normally and report the optional rejection.
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 3 * cost, maximumInFlightRetirementEstimatedBytes: cost,
+            maximumTotalEstimatedBytes: 3 * cost, maximumTotalLogicalBytes: 3 * cost, maximumLiveLeaseCount: 3))
+        var policy = ResourcePressurePolicy(configuration: try XCTUnwrap(.init(
+            budgetLimits: limits, engineEstimateThresholds: try XCTUnwrap(.init(
+                lowWaterBytes: 0, warningBytes: UInt64(cost), criticalBytes: UInt64(2 * cost))),
+            maximumOptionalAdmissionEstimatedBytes: UInt64(cost), maximumResidencyReductionEstimatedBytes: UInt64(cost),
+            minimumRecoverySamples: 1, recoveryCooldownNanoseconds: 0)))
+        let pressure = policy.evaluate(.init(residency: ResourceResidencyBudget(limits: limits).snapshot,
+                                             systemPressure: .normal, monotonicTimeNanoseconds: 1))
+        let details = try XCTUnwrap(SceneMeshResourceTable([.init(handle: spare, mesh: red)]))
+        source.change = .optionalDetails(details, pressure)
+        _ = try advance(.unchanged, expecting: 2)
+        XCTAssertEqual(stream.lastChange, .rejected(.meshBudgetExceeded))
+        XCTAssertEqual(stream.installedHandles, [second])
+
         source.proposed = try prepare(3, third)
         source.change = .add(.init(handle: third, mesh: green))
         _ = try advance(.rejectedResource, expecting: 2)
