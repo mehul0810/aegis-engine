@@ -87,7 +87,7 @@ final class AsyncSectorRouteLoads {
         await work?.value
         let usage = await stream.usage
         let snapshot = budget.snapshot
-        guard usage.loadingCount == 0, usage.residentCount == requests.count,
+        guard usage.loadingCount == 0, usage.deferredCount == 0, usage.residentCount == requests.count,
               snapshot.staging.estimatedByteCount == 0, snapshot.liveLeaseCount == usage.residentCount,
               snapshot.resident.estimatedByteCount == usage.residentBytes else {
             throw RenderError.badCommand("Sector reservations did not settle to the requested window")
@@ -99,7 +99,8 @@ final class AsyncSectorRouteLoads {
     private func refresh() async {
         defer { work = nil }
         let requests = desired
-        if applied != requests {
+        let previousUsage = await stream.usage
+        if applied != requests || previousUsage.deferredCount > 0 {
             do {
                 try await stream.update(requests)
                 applied = requests
@@ -119,7 +120,7 @@ final class AsyncSectorRouteLoads {
         }
         guard desired == requests else { return }
         updateReady(available)
-        settled = usage.loadingCount == 0
+        settled = usage.loadingCount == 0 && usage.deferredCount == 0
     }
 
     private func updateReady(_ available: [Int: SectorRouteMesh]) {

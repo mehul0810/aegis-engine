@@ -37,6 +37,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         public let residentBytes: Int
         public let loadingCount: Int
         public let loadingBytes: Int
+        /// Requested generations waiting after scheduler queue saturation. These hold no lease.
+        public let deferredCount: Int
     }
 
     private struct Key: Hashable, Sendable {
@@ -73,6 +75,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private var jobs: [Key: Job] = [:]
     private var reservedBytes = 0
     private var failures: [Key: (request: Request, error: any Error)] = [:]
+    private var deferred: [Key: Request] = [:]
 
     public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
                  maximumConcurrentLoads: Int, jobSystem: EngineJobSystem? = nil,
@@ -163,7 +166,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     public var usage: Usage {
         Usage(residentCount: window.residentCount, residentBytes: window.residentBytes,
-              loadingCount: jobs.count, loadingBytes: reservedBytes)
+              loadingCount: jobs.count, loadingBytes: reservedBytes, deferredCount: deferred.count)
     }
 
     /// Returns the payload only when exactly one generation for `id` is currently requested.
@@ -224,6 +227,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         }
         // The displaced window must have dropped its payloads before reusing any charge.
         releaseEvictedLeases()
+        deferred = deferred.filter { requestedByKey[$0.key] == $0.value }
         for (key, job) in jobs where !job.obsolete && requestedByKey[key] != job.request {
             jobs[key]?.obsolete = true
             job.cancel(in: residencyBudget)
@@ -348,7 +352,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     }
 
     /// For deterministic checks or shutdown. Call after the final update; this waits
-    /// for remaining loader calls to return, including canceled work.
+    /// for remaining loader calls to return, including canceled work. Queue-deferred
+    /// requests have no running job. Resubmit the desired window to retry them.
     public func waitForLoads() async {
         while let task = jobs.values.first?.completion {
             await task.value
@@ -368,15 +373,22 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     }
 
     private func schedule() {
-        for request in requested {
+        for (index, request) in requested.enumerated() {
             let key = Key(id: request.id, generationID: request.generationID)
             guard jobs.count < maximumLoads else { return }
             guard !window.contains(request.id, generationID: request.generationID),
                   jobs[key] == nil, failures[key] == nil else { continue }
             let remaining = maximumResidentBytes - window.residentBytes - reservedBytes
             guard request.residentBytes <= remaining else { return }
+            let lease: ResourceResidencyLease?
             do {
-                let lease = try residencyBudget?.admit(estimate(for: request), to: .staging)
+                lease = try residencyBudget?.admit(estimate(for: request), to: .staging)
+            } catch {
+                deferred.removeValue(forKey: key)
+                failures[key] = (request, error)
+                continue
+            }
+            do {
                 let state = SectorCompletionState<Payload>()
                 let retirement = SectorRetirementLatch()
                 // Jobs return Void. Only the stream takes ownership of the staged value.
@@ -407,7 +419,21 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
                 }
                 jobs[key] = Job(request: request, handle: handle, completion: completion, lease: lease)
                 reservedBytes += request.residentBytes
+                deferred.removeValue(forKey: key)
             } catch {
+                if let lease { _ = residencyBudget?.release(lease) }
+                if case EngineJobSystemError.queueFull = error {
+                    // Preserve caller priority and make one failed submission per scheduling pass.
+                    for waiting in requested[index...] {
+                        let waitingKey = Key(id: waiting.id, generationID: waiting.generationID)
+                        if !window.contains(waiting.id, generationID: waiting.generationID),
+                           jobs[waitingKey] == nil, failures[waitingKey] == nil {
+                            deferred[waitingKey] = waiting
+                        }
+                    }
+                    return
+                }
+                deferred.removeValue(forKey: key)
                 failures[key] = (request, error)
             }
         }
@@ -473,6 +499,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         requestedByKey.removeAll(keepingCapacity: false)
         requestedGenerationsByID.removeAll(keepingCapacity: false)
         failures.removeAll(keepingCapacity: false)
+        deferred.removeAll(keepingCapacity: false)
         for (key, job) in Array(jobs) where !job.obsolete {
             jobs[key]?.obsolete = true
             job.cancel(in: residencyBudget)

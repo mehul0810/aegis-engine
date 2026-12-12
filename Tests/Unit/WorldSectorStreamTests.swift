@@ -82,6 +82,19 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         func wasCancelled(_ attempt: Int) -> Bool? { cancellations[attempt] }
     }
 
+    private actor QueueErrorLoader {
+        private var calls: [Int] = []
+        func load(_ id: Int) throws -> Int {
+            calls.append(id)
+            if id == 2 && calls.filter({ $0 == id }).count == 1 {
+                // The same error from a loader is a genuine load failure, not a submit rejection.
+                throw EngineJobSystemError.queueFull(limit: 42)
+            }
+            return id
+        }
+        func recordedCalls() -> [Int] { calls }
+    }
+
     private func request(_ id: Int) throws -> Stream.Request {
         let origin = try XCTUnwrap(WorldPosition(meters: [1e12 + Double(id) * 100, 0, 0]))
         return .init(id: id, origin: origin, residentBytes: 100)
@@ -390,6 +403,133 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(invalidError as? Stream.Failure, .payloadDoesNotMatchRequest)
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
         XCTAssertEqual(shared.snapshot.resident.peakEstimatedByteCount, 0)
+    }
+
+    func testQueueBackpressureRetriesInOrderAndReleasesReservations() async throws {
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: 1_000))
+        let scheduler = EngineJobSystem(configuration: configuration)
+        let gate = Loader()
+        let started = expectation(description: "Block the sole running job")
+        let running = try scheduler.submit(estimatedMemoryBytes: 1) {
+            try await gate.load(1, start: started)
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = try scheduler.submit(estimatedMemoryBytes: 1) { 0 }
+        let shared = try budget(total: 300, resident: 300)
+        let loader = QueueErrorLoader()
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+            maximumResidentBytes: 300, maximumConcurrentLoads: 1,
+            jobSystem: scheduler, residencyBudget: shared) { try await loader.load($0.id) })
+        let requests = try [request(1), request(2), request(3)]
+        try await stream.update(requests)
+        var usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 3)
+        XCTAssertEqual(usage.loadingCount, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 0)
+        let firstError = await stream.loadError(for: 1)
+        XCTAssertNil(firstError)
+        let rejected = scheduler.metrics.rejectedCount
+        try await stream.update(requests)
+        XCTAssertEqual(scheduler.metrics.rejectedCount, rejected + 1, "Only one admission attempt per update")
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+
+        try await stream.update([requests[2], requests[0]])
+        usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 2)
+        try await stream.update([])
+        usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        try await stream.update(requests)
+
+        await gate.release()
+        _ = try await running.value()
+        _ = try await queued.value()
+        try await stream.update(requests)
+        await stream.waitForLoads()
+        usage = await stream.usage
+        let calls = await loader.recordedCalls()
+        XCTAssertEqual(calls, [1, 2, 3])
+        XCTAssertEqual(usage.deferredCount, 0)
+        XCTAssertEqual(usage.residentCount, 2)
+        XCTAssertEqual(usage.loadingCount, 0)
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 200)
+        let genuineError = await stream.loadError(for: 2)
+        XCTAssertEqual(genuineError as? EngineJobSystemError, .queueFull(limit: 42))
+
+        try await stream.update(requests)
+        await stream.waitForLoads()
+        let unchangedCalls = await loader.recordedCalls()
+        XCTAssertEqual(unchangedCalls, [1, 2, 3], "Loader failures remain sticky")
+        try await stream.update(requests, retryFailedLoads: true)
+        await stream.waitForLoads()
+        let retriedCalls = await loader.recordedCalls()
+        XCTAssertEqual(retriedCalls, [1, 2, 3, 2])
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 300)
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        await scheduler.shutdown()
+    }
+
+    func testRuntimeQueueDeferralRecoversAndShutdownClearsDeferredState() async throws {
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: 1_000))
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        try runtime.start()
+        let gate = Loader()
+        let started = expectation(description: "Block runtime executor")
+        let running = try runtime.submitJob(estimatedMemoryBytes: 1) {
+            try await gate.load(1, start: started)
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = try runtime.submitJob(estimatedMemoryBytes: 1) { 0 }
+        let shared = try budget(total: 200, resident: 200)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+            maximumResidentBytes: 200, maximumConcurrentLoads: 1,
+            runtime: runtime, residencyBudget: shared) { $0.id })
+        let first = try request(1)
+        try await stream.update([first])
+        var usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 1)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        await gate.release()
+        _ = try await running.value()
+        _ = try await queued.value()
+        try await stream.update([first])
+        await stream.waitForLoads()
+        usage = await stream.usage
+        XCTAssertEqual(usage.residentCount, 1)
+        XCTAssertEqual(usage.deferredCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 100)
+
+        let gateAgain = Loader()
+        let startedAgain = expectation(description: "Block runtime executor before shutdown")
+        _ = try runtime.submitJob(estimatedMemoryBytes: 1) {
+            try await gateAgain.load(1, start: startedAgain)
+        }
+        await fulfillment(of: [startedAgain], timeout: 3)
+        _ = try runtime.submitJob(estimatedMemoryBytes: 1) { 0 }
+        try await stream.update([request(2)])
+        usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 1)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        runtime.stopAdmission()
+        do {
+            try await stream.update([request(2)])
+            XCTFail("Stopped runtime accepted sector update")
+        } catch let error as WorldSectorStreamError {
+            XCTAssertEqual(error, .stopped)
+        }
+        usage = await stream.usage
+        XCTAssertEqual(usage.deferredCount, 0)
+        await gateAgain.release()
+        let drained = await runtime.shutdownAndDrain(timeout: 3)
+        XCTAssertEqual(drained, .drained)
+        _ = runtime.shutdown()
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
     func testCanceledLoaderKeepsBudgetAndItsResultIsNeverAdmitted() async throws {
