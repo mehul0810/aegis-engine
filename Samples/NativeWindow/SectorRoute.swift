@@ -238,13 +238,19 @@ final class SectorRoute {
         return try scene().replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
     }
 
-    func captureStreamedReplay(
-        _ inputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+    static func captureStreamedReplay(
+        metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval
     ) async throws -> NativeReplayCaptureCloseout {
-        try await prepareAsync()
+        guard frameRate.rawValue == SectorRouteReplayTrace.framesPerSecond,
+              metadata.target.targetFPS == frameRate.rawValue
+        else { throw RenderError.badCommand("The bundled SectorRoute replay requires a 60 FPS target") }
+        let trace = try SectorRouteReplayTrace()
+        try trace.validate(expectedSHA256: metadata.routeSHA256)
+        let route = try asyncRoute(streamedGeometry: true)
+        try await route.prepareAsync()
         return try NativeStreetApp.captureReplayWindow(layout: Self.layout, title: "AEGIS · Streamed sector capture",
-                                                       scene: scene(), replayInputs: inputs, metadata: metadata,
+                                                       scene: route.scene(), replayInputs: trace.inputs, metadata: metadata,
                                                        frameRate: frameRate, drainTimeout: drainTimeout)
     }
 
@@ -339,8 +345,9 @@ final class SectorRoute {
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         let heldTargets = try mappedGoalPack.map { _ in try StreetOffscreenBindings.allocate(plan: plan, device: device) }
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
-        let right = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
-        let left = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
+        let stepSeconds = 1.0 / Double(SectorRouteReplayTrace.framesPerSecond)
+        let right = NativeStreetSceneInput(elapsedSeconds: stepSeconds, horizontal: 1)
+        let left = NativeStreetSceneInput(elapsedSeconds: stepSeconds, horizontal: -1)
         var replayStep: UInt64 = 0
 
         func advance(_ input: NativeStreetSceneInput) {
@@ -357,7 +364,7 @@ final class SectorRoute {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
             await loads.drain(try route.requests(around: sector))
             measurements?.recordLoadSettlement(StreamedSectorMeasurements.milliseconds(since: start))
-            for _ in 0..<3 { advance(idle) }
+            for _ in 0..<SectorRouteReplayTrace.settleSteps { advance(idle) }
         }
 
         func submit(to bindings: StreetOffscreenBindings, snapshot: BoxSceneSnapshot,
@@ -454,7 +461,7 @@ final class SectorRoute {
             }
         }
         for _ in 0..<cycles {
-            for _ in 0..<80 { advance(right) }
+            for _ in 0..<SectorRouteReplayTrace.stepsToMiddle { advance(right) }
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not reach its three-mesh window")
@@ -500,7 +507,7 @@ final class SectorRoute {
                 }
                 firstCellIsolatedSHA = isolatedSHA
             }
-            for _ in 0..<90 { advance(right) }
+            for _ in 0..<SectorRouteReplayTrace.stepsFromMiddleToGoal { advance(right) }
             try await settle(around: 2)
             advance(.init(elapsedSeconds: 0, action: true))
             goal = route.checkpoint
@@ -565,7 +572,7 @@ final class SectorRoute {
                     goalCellIsolatedSHA = isolatedSHA
                 }
             }
-            for _ in 0..<90 { advance(left) }
+            for _ in 0..<SectorRouteReplayTrace.stepsFromGoalToMiddle { advance(left) }
             try await settle(around: 1)
             guard route.checkpoint.sector == 1, stream.installedHandles.count == 3 else {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")

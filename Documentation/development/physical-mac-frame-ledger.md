@@ -260,14 +260,25 @@ waits until the session's monotonic route clock reaches 240 seconds. An early
 wake leaves frame admission open. At route end it closes admission and pauses
 the view, retains the renderer and window through the callback drain, then
 releases the host resources. Completion requires the finalized report's
-evidence to be complete. The package-only `SectorRoute.captureStreamedReplay`
-passes prepared inputs and capture metadata to `NativeStreetApp.captureReplayWindow`.
+evidence to be complete. The sample's `SectorRoute.captureStreamedReplay`
+derives the input sequence from the bundled streamed sector fixture and checks
+the 60 FPS target and route SHA-256 before preparing the scene or opening a
+window. It passes the validated inputs and capture metadata to
+`NativeStreetApp.captureReplayWindow`.
 That entry point creates the capture clock and session, owns the window loop,
 and returns the route-end closeout. Closing the window or requesting quit
 before closeout interrupts the run and returns incomplete evidence. A late
-closeout cannot replace that result. A runnable full-window fixture still
-needs a caller to supply the measured-period input trace, build and hardware
-metadata, and actual pixel and resource samples.
+closeout cannot replace that result.
+
+Run `aegis-demo --streamed-sector-replay-trace > route.json` to write the
+existing v1 route format without opening a window. Hash those exact bytes
+with `shasum -a 256 route.json`. The same command with
+`--expect-sha256 SHA256` checks the declared digest before emitting any bytes.
+The fixture schedules 3,600 warm-up steps and 10,800 measured steps at a
+nominal 60 Hz, with whole out-and-back cycles in each period. The host
+currently consumes one step per draw. A repeatable live capture still needs
+to verify the input-to-wall-clock alignment, bind the source and hardware
+metadata, and collect genuine pixel and resource samples.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

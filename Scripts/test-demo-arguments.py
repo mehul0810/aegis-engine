@@ -1,6 +1,7 @@
 """Check malformed demo arguments fail before a window is opened."""
 
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 import json
 import os
@@ -106,6 +107,53 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(steps[3]["distanceMeters"], 8)
         self.assertLessEqual(steps[3]["distanceMeters"], 8.011)
         self.assertEqual(steps[-1], steps[0])
+
+    def test_streamed_sector_replay_trace_covers_warmup_and_measurement(self):
+        command = [str(DEMO), "--streamed-sector-replay-trace"]
+        route_bytes = subprocess.run(command, check=True, capture_output=True, timeout=5).stdout
+        route = json.loads(route_bytes)
+        self.assertEqual(set(route), {"schemaVersion", "routeId", "inputSource", "durationSeconds", "events"})
+        self.assertEqual((route["schemaVersion"], route["routeId"], route["inputSource"], route["durationSeconds"]),
+                         (1, "streamed-sector-replay-60hz-v1", "fixed-time-trace", 240))
+        steps = []
+        buttons = []
+        previous_step = 0
+        events = route["events"]
+        self.assertEqual(events[0], {"atSeconds": 0, "buttons": []})
+        self.assertEqual(events[-1], {"atSeconds": 240, "buttons": []})
+        self.assertEqual(len(events), 470)
+        for index, event in enumerate(events):
+            self.assertEqual(set(event), {"atSeconds", "buttons"})
+            timestamp_steps = event["atSeconds"] * 60
+            step = round(timestamp_steps)
+            self.assertAlmostEqual(timestamp_steps, step, places=8)
+            if index > 0:
+                self.assertGreater(step, previous_step)
+            self.assertIn(event["buttons"], [[], ["d"], ["a"], ["e"], ["r"]])
+            steps.extend(["".join(buttons) or "."] * (step - previous_step))
+            previous_step = step
+            buttons = event["buttons"]
+
+        # The original route visits the middle and goal, acts there, returns, and resets.
+        cycle = "d" * 80 + "..." + "d" * 90 + "...e" + "a" * 90 + "...r..."
+        warmup = "".join(steps[:3600])
+        measured = "".join(steps[3600:])
+        self.assertEqual(warmup, "..." + cycle * 13 + "." * 35)
+        self.assertEqual(measured, "..." + cycle * 39 + "." * 111)
+
+        digest = sha256(route_bytes).hexdigest()
+        verified = subprocess.run(command + ["--expect-sha256", digest], check=True, capture_output=True, timeout=5)
+        self.assertEqual(verified.stdout, route_bytes)
+        actions = list(re.finditer(rb'"buttons":\["e"\]', route_bytes))
+        first_measured_action = actions[warmup.count("e")]
+        edited = route_bytes[:first_measured_action.start()] + b'"buttons":[]' + route_bytes[first_measured_action.end():]
+        rejected = subprocess.run(command + ["--expect-sha256", sha256(edited).hexdigest()],
+                                  capture_output=True, timeout=5)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(rejected.stdout, b"")
+        self.assertIn(b"SectorRoute replay SHA-256 does not match", rejected.stderr)
+        print(f"SectorRoute trace {digest}: {len(warmup)} warm-up and {len(measured)} measured input steps; "
+              "edited measurement trace rejected.")
 
     @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "requires a Metal device")
     def test_streamed_sector_measurement_schema(self):
