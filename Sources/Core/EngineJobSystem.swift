@@ -32,6 +32,8 @@ public struct EngineJobSystemConfiguration: Sendable, Equatable {
     public let maximumQueuedJobs: Int
     /// Caller-estimated working-set budget for queued and running operations combined.
     public let maximumOutstandingMemoryBytes: Int
+    /// Enable before constructing the scheduler to time dispatched operations.
+    public var measuresExecutionTime = false
 
     public init?(maximumConcurrentJobs: Int, maximumQueuedJobs: Int,
                  maximumOutstandingMemoryBytes: Int = 256 * 1_024 * 1_024,
@@ -82,6 +84,14 @@ public struct EngineJobSystemMetrics: Equatable, Sendable {
     public let peakQueueDepth: Int
     public let cumulativeQueueWaitNanoseconds: UInt64
     public let maximumQueueWaitNanoseconds: UInt64
+    /// Zero unless execution timing is enabled. Counts dispatched operations with a recorded outcome. Jobs canceled or failed
+    /// while still queued are excluded. Running jobs are included only after completion.
+    public let measuredExecutionCount: UInt64
+    /// Elapsed wall time from task entry through operation completion, including async
+    /// suspension and cancellation checks. Queue wait and completion callbacks are excluded.
+    /// Counts and durations saturate at UInt64.max and do not measure CPU time.
+    public let cumulativeExecutionNanoseconds: UInt64
+    public let maximumExecutionNanoseconds: UInt64
     public let reservedMemoryBytes: Int
     public let peakReservedMemoryBytes: Int
 }
@@ -173,6 +183,9 @@ public final class EngineJobSystem: @unchecked Sendable {
     private var peakQueueDepth = 0
     private var cumulativeQueueWaitNanoseconds: UInt64 = 0
     private var maximumQueueWaitNanoseconds: UInt64 = 0
+    private var measuredExecutionCount: UInt64 = 0
+    private var cumulativeExecutionNanoseconds: UInt64 = 0
+    private var maximumExecutionNanoseconds: UInt64 = 0
     private var reservedMemoryBytes = 0
     private var peakReservedMemoryBytes = 0
 
@@ -188,6 +201,9 @@ public final class EngineJobSystem: @unchecked Sendable {
                                   rejectedCount: rejectedCount, peakQueueDepth: peakQueueDepth,
                                   cumulativeQueueWaitNanoseconds: cumulativeQueueWaitNanoseconds,
                                   maximumQueueWaitNanoseconds: maximumQueueWaitNanoseconds,
+                                  measuredExecutionCount: measuredExecutionCount,
+                                  cumulativeExecutionNanoseconds: cumulativeExecutionNanoseconds,
+                                  maximumExecutionNanoseconds: maximumExecutionNanoseconds,
                                   reservedMemoryBytes: reservedMemoryBytes,
                                   peakReservedMemoryBytes: peakReservedMemoryBytes)
         }
@@ -493,7 +509,9 @@ public final class EngineJobSystem: @unchecked Sendable {
             maximumQueueWaitNanoseconds = max(maximumQueueWaitNanoseconds, queueWait)
             runningCompletionGroup.enter()
             let completionGroup = runningCompletionGroup
+            let timed = configuration.measuresExecutionTime
             let task = Task.detached(priority: job.qos.taskPriority) { [weak self] in
+                let startedAt = timed ? ContinuousClock.now : nil
                 let outcome: Result<any Sendable, any Error>
                 do {
                     try Task.checkCancellation()
@@ -503,8 +521,9 @@ public final class EngineJobSystem: @unchecked Sendable {
                 } catch {
                     outcome = .failure(error)
                 }
+                let executionDuration = startedAt?.duration(to: .now)
                 await job.onCompletion(outcome)
-                if let self { self.finish(job, outcome: outcome) }
+                if let self { self.finish(job, outcome: outcome, executionDuration: executionDuration) }
                 else { job.resolve(outcome) }
                 await job.didRetire(outcome)
                 completionGroup.leave()
@@ -514,10 +533,16 @@ public final class EngineJobSystem: @unchecked Sendable {
         }
     }
 
-    private func finish(_ job: Job, outcome: Result<any Sendable, any Error>) {
+    private func finish(_ job: Job, outcome: Result<any Sendable, any Error>, executionDuration: Duration?) {
         var removed: [Job] = []
         synchronized {
             let identifier = job.identifier
+            if let executionDuration {
+                let elapsed = nanoseconds(executionDuration)
+                increment(&measuredExecutionCount)
+                cumulativeExecutionNanoseconds = saturatedAdd(cumulativeExecutionNanoseconds, elapsed)
+                maximumExecutionNanoseconds = max(maximumExecutionNanoseconds, elapsed)
+            }
             job.resolve(outcome)
             running.removeValue(forKey: identifier)
             if let jobMemory = runningMemory.removeValue(forKey: identifier) {

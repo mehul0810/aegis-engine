@@ -49,6 +49,9 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         let queuedValue = try await queued.value()
         XCTAssertEqual(firstValue, 1)
         XCTAssertEqual(queuedValue, 2)
+        XCTAssertEqual(system.metrics.measuredExecutionCount, 0)
+        XCTAssertEqual(system.metrics.cumulativeExecutionNanoseconds, 0)
+        XCTAssertEqual(system.metrics.maximumExecutionNanoseconds, 0)
         XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
     }
 
@@ -151,6 +154,79 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(completedMetrics.runningJobCount, 0)
         XCTAssertGreaterThanOrEqual(completedMetrics.cumulativeQueueWaitNanoseconds,
                                     completedMetrics.maximumQueueWaitNanoseconds)
+    }
+
+    func testExecutionMetricsCountOnlyDispatchedJobsAcrossAllOutcomes() async throws {
+        var configuration = try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 4,
+                                         activeProcessorCount: 1))
+        configuration.measuresExecutionTime = true
+        let system = EngineJobSystem(configuration: configuration)
+        let gate = JobGate()
+        let started = expectation(description: "running work entered its operation")
+        let running = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            return 1
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let removed = try system.submit(estimatedMemoryBytes: 1) { 2 }
+        let failure = try system.submit(estimatedMemoryBytes: 1) { () throws -> Int in
+            throw FixtureError.expected
+        }
+        let dependent = try system.submit(dependencies: [failure.dependency], estimatedMemoryBytes: 1) { 3 }
+        removed.cancel()
+        XCTAssertEqual(system.metrics.measuredExecutionCount, 0)
+        await gate.release()
+        let value = try await running.value()
+        XCTAssertEqual(value, 1)
+        do { _ = try await failure.value(); XCTFail("failure unexpectedly succeeded") }
+        catch { XCTAssertEqual(error as? FixtureError, .expected) }
+        do { _ = try await dependent.value(); XCTFail("dependent unexpectedly ran") }
+        catch { XCTAssertEqual(error as? EngineJobSystemError, .dependencyFailed(jobIdentifier: failure.identifier)) }
+        do { _ = try await removed.value(); XCTFail("removed job unexpectedly ran") }
+        catch is CancellationError {}
+
+        let cancellationGate = JobGate()
+        let cancellationStarted = expectation(description: "cancelled work entered its operation")
+        let cancelled = try system.submit(estimatedMemoryBytes: 1) {
+            cancellationStarted.fulfill()
+            await cancellationGate.pause()
+        }
+        await fulfillment(of: [cancellationStarted], timeout: 3)
+        cancelled.cancel()
+        XCTAssertEqual(system.metrics.measuredExecutionCount, 2)
+        await cancellationGate.release()
+        do { try await cancelled.value(); XCTFail("running cancellation was not observed") }
+        catch is CancellationError {}
+        await system.shutdown()
+        let metrics = system.metrics
+        XCTAssertEqual(metrics.measuredExecutionCount, 3)
+        XCTAssertEqual(metrics.succeededCount, 1)
+        XCTAssertEqual(metrics.failedCount, 2)
+        XCTAssertEqual(metrics.cancelledCount, 2)
+        XCTAssertGreaterThanOrEqual(metrics.cumulativeExecutionNanoseconds, metrics.maximumExecutionNanoseconds)
+    }
+
+    func testExecutionMetricIsPublishedAfterCompletionCallbackFinishes() async throws {
+        var configuration = try XCTUnwrap(
+            EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 1,
+                                         activeProcessorCount: 1))
+        configuration.measuresExecutionTime = true
+        let system = EngineJobSystem(configuration: configuration)
+        let callbackGate = JobGate()
+        let callbackStarted = expectation(description: "completion callback entered")
+        let handle = try system.submit(estimatedMemoryBytes: 1, operation: { 42 }, onCompletion: { _ in
+            callbackStarted.fulfill()
+            await callbackGate.pause()
+        })
+        await fulfillment(of: [callbackStarted], timeout: 3)
+        XCTAssertEqual(system.metrics.measuredExecutionCount, 0)
+        await callbackGate.release()
+        let value = try await handle.value()
+        XCTAssertEqual(value, 42)
+        XCTAssertEqual(system.metrics.measuredExecutionCount, 1)
+        await system.shutdown()
     }
 
     func testDependenciesWaitForSuccessAndPropagateFailure() async throws {

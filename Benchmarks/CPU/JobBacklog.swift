@@ -28,7 +28,7 @@ private func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
 @main struct JobBacklog {
     static func main() async throws {
-        print("scenario,size,repeat,success,cancelled,checksum,submit_p50,submit_p95,submit_p99,lock_p50,lock_p95,lock_p99,ready_p50,ready_p95,ready_p99,cancel_total,drain_total")
+        print("scenario,size,repeat,success,cancelled,checksum,submit_p50,submit_p95,submit_p99,lock_p50,lock_p95,lock_p99,ready_p50,ready_p95,ready_p99,cancel_total,drain_total,execution_count,execution_sum,execution_max")
         for size in [64, 1024, 4096] {
             for scenario in ["blocked", "fanout", "cancel", "mixed"] {
                 for trial in 1...5 {
@@ -39,8 +39,10 @@ private func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
     }
 
     static func run(size: Int, scenario: String, trial: Int) async throws {
-        let system = EngineJobSystem(configuration: EngineJobSystemConfiguration(
-            maximumConcurrentJobs: 2, maximumQueuedJobs: size + 32)!)
+        var configuration = EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 2, maximumQueuedJobs: size + 32)!
+        configuration.measuresExecutionTime = ProcessInfo.processInfo.environment["AEGIS_JOB_TIMING"] == "1"
+        let system = EngineJobSystem(configuration: configuration)
         let gate = Gate()
         let root = try system.submit(estimatedMemoryBytes: 1) { await gate.wait() }
         var blocked = [EngineJobHandle<Int>]()
@@ -83,8 +85,11 @@ private func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
         precondition(checksum == 496 + size * (size + 1) / 2 - cancelled * cancelled)
         precondition(metrics.succeededCount == UInt64(size + 33 - cancelled))
         precondition(metrics.cancelledCount == UInt64(cancelled) && metrics.reservedMemoryBytes == 0)
+        precondition(metrics.measuredExecutionCount == (configuration.measuresExecutionTime ? metrics.succeededCount : 0))
+        precondition(metrics.cumulativeExecutionNanoseconds >= metrics.maximumExecutionNanoseconds)
         let times = distribution(submit) + distribution(lock) + distribution(ready) + [cancelNS, drainNS]
         print("\(scenario),\(size),\(trial),\(metrics.succeededCount),\(cancelled),\(checksum)," +
-              times.map(String.init).joined(separator: ","))
+              times.map(String.init).joined(separator: ",") +
+              ",\(metrics.measuredExecutionCount),\(metrics.cumulativeExecutionNanoseconds),\(metrics.maximumExecutionNanoseconds)")
     }
 }
