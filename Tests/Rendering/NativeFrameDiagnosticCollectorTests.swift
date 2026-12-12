@@ -927,6 +927,90 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     @MainActor
+    func testReplayDrawDiagnosticsSeparateClockDriftFromMissingPresentations() throws {
+        let start = 5_000.0
+        let metadata = sessionMetadata(targetFPS: 60)
+        let fixedCapture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: start)
+        let irregularCapture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: start)
+        let fixture = try replayWindowTestScene()
+        let scene = try XCTUnwrap(NativeStreetScene(meshTable: fixture.meshTable, snapshot: fixture.snapshot) { frame, input in
+            guard input.action else { return nil }
+            return BoxSceneSnapshot(eye: frame.eye + [1, 0, 0], target: frame.target, boxes: frame.boxes)
+        })
+        let idle = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60)
+        var inputs = Array(repeating: idle, count: 14_400)
+        inputs[3_605] = .init(elapsedSeconds: 0, action: true)
+        let fixed = try NativeStreetSceneSession(scene: scene.replayingForWindowProbe(inputs, capture: fixedCapture))
+        let irregular = try NativeStreetSceneSession(scene: scene.replayingForWindowProbe(inputs, capture: irregularCapture))
+
+        for session in [fixed, irregular] {
+            for index in 0..<3_600 {
+                let draw = session.advanceFrame(liveInput: idle)
+                session.recordReplayDraw(atHostTime: start + (Double(index) + 0.5) / 60,
+                                         submittedTaggedFrame: draw.frame.routeFrameID != nil)
+            }
+            XCTAssertEqual(session.replayDrawDiagnostics?.measuredDraws, 0)
+            XCTAssertEqual(session.replayDrawDiagnostics?.consumedSteps, 3_600)
+        }
+
+        var fixedIDs: [UInt64] = []
+        for index in 0..<7 {
+            let draw = fixed.advanceFrame(liveInput: idle)
+            fixedIDs.append(try XCTUnwrap(draw.frame.routeFrameID))
+            fixed.recordReplayDraw(atHostTime: start + 60 + (Double(index) + 0.5) / 60, submittedTaggedFrame: true)
+        }
+        XCTAssertEqual(fixedIDs, [3_601, 3_602, 3_603, 3_604, 3_605, 3_606, 3_607])
+        XCTAssertEqual(fixed.replayDrawDiagnostics?.maximumLeadSteps, 0)
+        XCTAssertEqual(fixed.replayDrawDiagnostics?.maximumLagSteps, 0)
+        XCTAssertEqual(fixed.snapshot.eye, fixture.snapshot.eye + [1, 0, 0])
+
+        enum DrawableOutcome: Equatable { case presented, unavailable, dropped }
+        // Times are in ticks from the measured-window start. Two draws share tick 1,
+        // ticks 2/3/5 have no draw, and the unavailable drawable still consumes one input.
+        let schedule: [(Double, DrawableOutcome)] = [
+            (0.5, .presented), (1.5, .unavailable), (1.75, .presented), (4.5, .presented), (6.5, .dropped)
+        ]
+        var irregularIDs: [UInt64] = []
+        for (tick, outcome) in schedule {
+            let hostTime = start + 60 + tick / 60
+            let draw = irregular.advanceFrame(liveInput: idle)
+            let step = try XCTUnwrap(draw.frame.routeFrameID)
+            irregularIDs.append(step)
+            irregular.recordReplayDraw(atHostTime: hostTime, submittedTaggedFrame: outcome != .unavailable)
+            guard outcome != .unavailable else { continue }
+            let receipt = try XCTUnwrap(irregularCapture.recordFreshFrame(
+                sessionFrame(routeFrameID: step, hostTime: hostTime, cpuStart: hostTime)))
+            XCTAssertEqual(irregularCapture.registerFreshCallbacks(for: receipt, installGPU: {}, installPresentation: {}),
+                           .registered)
+            XCTAssertEqual(irregularCapture.bridge.recordGPUCompletion(status: .completed, startSeconds: 20,
+                                                                       endSeconds: 20.004, for: receipt.value.frame), .recorded)
+            let presentation = irregularCapture.bridge.recordPresentationTime(
+                outcome == .dropped ? 0 : hostTime + 0.005, for: receipt.value.presentationToken)
+            XCTAssertEqual(presentation, outcome == .dropped ? .rejected(.drawableNotPresentedOrDropped) : .recorded)
+        }
+        XCTAssertEqual(irregularIDs, [3_601, 3_602, 3_603, 3_604, 3_605])
+        XCTAssertEqual(irregular.snapshot.eye, fixture.snapshot.eye, "The route's action remains pending")
+        let timing = try XCTUnwrap(irregular.replayDrawDiagnostics)
+        XCTAssertEqual(timing.measuredDraws, 5)
+        XCTAssertEqual(timing.maximumLeadSteps, 1)
+        XCTAssertEqual(timing.maximumLagSteps, 2)
+        XCTAssertEqual(timing.drawsWithoutTaggedSubmission, 1)
+        XCTAssertEqual(timing.plannedSteps, 14_400)
+        XCTAssertEqual(timing.consumedSteps, 3_605)
+
+        let report = try XCTUnwrap(finalizedReport(irregularCapture.finish()))
+        XCTAssertEqual(report.acceptedSubmissions, 4)
+        XCTAssertEqual(report.presentationRequests, 4)
+        XCTAssertEqual(report.callbacksReceived, 3)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        print("Synthetic 60 Hz replay draw schedule: fixed steps \(fixedIDs), irregular steps \(irregularIDs), "
+              + "peakLead=\(timing.maximumLeadSteps) peakLag=\(timing.maximumLagSteps) "
+              + "drawsWithoutSubmission=\(timing.drawsWithoutTaggedSubmission) "
+              + "missingPresentationCallbacks=\(report.missingPresentationCallbacks).")
+    }
+
+    @MainActor
     func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         enum LastPresentation { case presented, dropped, pending }
@@ -1286,7 +1370,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                             outputWidth: 1920, outputHeight: 1080))
     }
 
-    private func sessionMetadata() -> NativeFrameDiagnosticCaptureSession.Metadata {
+    private func sessionMetadata(targetFPS: Int = 30) -> NativeFrameDiagnosticCaptureSession.Metadata {
         .init(evidenceScope: .synthetic, hostProfile: .synthetic,
               source: .init(commit: String(repeating: "a", count: 40),
                             buildID: "synthetic-native-capture-session-v1",
@@ -1295,7 +1379,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
               hardwareReportSHA256: String(repeating: "c", count: 64),
               routeSHA256: String(repeating: "d", count: 64),
               workloadSHA256: String(repeating: "e", count: 64),
-              target: .init(targetFPS: 30, outputMode: .reconstructed,
+              target: .init(targetFPS: targetFPS, outputMode: .reconstructed,
                             internalWidth: 1280, internalHeight: 720,
                             outputWidth: 1920, outputHeight: 1080))
     }

@@ -480,6 +480,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     // Kept module-internal for deterministic tests; hosts register callbacks through this session.
     let bridge: NativeFrameDiagnosticMetalBridge
     private let routeStartHostTime: CFTimeInterval
+    private let replayTargetFPS: Int
 
     /// Calls after `finish()` closes admission are counted separately from its frozen report.
     public var postCutoffRejections: UInt64 {
@@ -509,6 +510,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             throw InitializationError.invalidMetadataOrLimits
         }
         self.routeStartHostTime = routeStartHostTime
+        replayTargetFPS = metadata.target.targetFPS
     }
 
     /// Records only values supplied by the route. Missing dimensions or pixel digests remain
@@ -665,6 +667,10 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         let elapsed = now - routeStartHostTime
         guard elapsed.isFinite, elapsed >= 0 else { return nil }
         return max(0, NativeFrameDiagnosticCollector.measuredWindowEnd - elapsed)
+    }
+
+    func makeReplayDrawDiagnostics(inputCount: Int) -> NativeReplayDrawDiagnostics? {
+        .init(routeStartHostTime: routeStartHostTime, stepsPerSecond: replayTargetFPS, inputCount: inputCount)
     }
 
     /// After stopping the native host's submissions, give registered Metal callbacks until the

@@ -169,6 +169,38 @@ public struct NativeStreetScene: Sendable {
     }
 }
 
+/// Compares consumed input steps with their nominal clock positions during opt-in capture.
+/// Submission counts are distinct from the collector's actual presentation callbacks.
+struct NativeReplayDrawDiagnostics {
+    private let routeStartHostTime: Double
+    private let stepsPerSecond: Int
+    let plannedSteps: Int
+    private(set) var consumedSteps = 0
+    private(set) var measuredDraws = 0
+    private(set) var maximumLeadSteps = 0
+    private(set) var maximumLagSteps = 0
+    private(set) var drawsWithoutTaggedSubmission = 0
+
+    init?(routeStartHostTime: Double, stepsPerSecond: Int, inputCount: Int) {
+        guard inputCount == Int(NativeFrameDiagnosticCollector.measuredWindowEnd) * stepsPerSecond else { return nil }
+        self.routeStartHostTime = routeStartHostTime
+        self.stepsPerSecond = stepsPerSecond
+        plannedSteps = inputCount
+    }
+
+    mutating func recordDraw(atHostTime now: Double, consumedSteps: Int, submittedTaggedFrame: Bool) {
+        self.consumedSteps = consumedSteps
+        let elapsed = now - routeStartHostTime
+        guard NativeFrameDiagnosticCollector.validRouteTime(elapsed) else { return }
+        // The first step is due at route time zero. The endpoint adds no new step.
+        let expectedStep = min(plannedSteps, Int(elapsed * Double(stepsPerSecond)) + 1)
+        maximumLeadSteps = max(maximumLeadSteps, consumedSteps - expectedStep)
+        maximumLagSteps = max(maximumLagSteps, expectedStep - consumedSteps)
+        measuredDraws += 1
+        if !submittedTaggedFrame { drawsWithoutTaggedSubmission += 1 }
+    }
+}
+
 /// Runs the same game-owned reducer for native input and headless tests. A rejected
 /// update leaves the last accepted snapshot available for rendering.
 @MainActor
@@ -180,6 +212,7 @@ public final class NativeStreetSceneSession {
     private let scene: NativeStreetScene
     private var updating = false
     private var nextReplayIndex = 0
+    private(set) var replayDrawDiagnostics: NativeReplayDrawDiagnostics?
     public private(set) var snapshot: BoxSceneSnapshot
     public private(set) var pose: Skeleton.Pose?
 
@@ -187,6 +220,14 @@ public final class NativeStreetSceneSession {
         self.scene = scene
         snapshot = scene.snapshot
         pose = scene.initialPose
+        if let replay = scene.diagnosticReplay {
+            replayDrawDiagnostics = scene.diagnosticCapture?.makeReplayDrawDiagnostics(inputCount: replay.count)
+        }
+    }
+
+    func recordReplayDraw(atHostTime now: Double, submittedTaggedFrame: Bool) {
+        replayDrawDiagnostics?.recordDraw(atHostTime: now, consumedSteps: nextReplayIndex,
+                                          submittedTaggedFrame: submittedTaggedFrame)
     }
 
     @discardableResult

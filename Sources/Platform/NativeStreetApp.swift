@@ -131,6 +131,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 
     var renderer: StreetRenderer? { rendererHandle.resource }
+    var replayDrawDiagnostics: NativeReplayDrawDiagnostics? { explicitSession?.replayDrawDiagnostics }
 
     func closeFrameAdmission() { submissions.close() }
 
@@ -203,6 +204,12 @@ private final class Driver: NSObject, MTKViewDelegate {
         var rendered = false
         defer { if !rendered { passEncoder.resetTemporalHistory() } }
         guard let input = frameInput(for: view) else { return }
+        defer {
+            if let captureCPUStart {
+                explicitSession?.recordReplayDraw(atHostTime: captureCPUStart,
+                                                  submittedTaggedFrame: rendered && input.routeFrameID != nil)
+            }
+        }
         let drawableSize = view.drawableSize
         guard drawableSize.width.isFinite, drawableSize.height.isFinite,
               drawableSize.width > 0, drawableSize.height > 0 else { probe?.record(.invalidSize); return }
@@ -673,7 +680,20 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stopSession()
         }
 
-        guard case .finalized(let report)? = await drain(capture, .now() + drainTimeout) else { return .incomplete(nil) }
+        let drained = await drain(capture, .now() + drainTimeout)
+        if let timing = driver.replayDrawDiagnostics {
+            let missingCallbacks: String
+            if case .finalized(let report)? = drained {
+                missingCallbacks = String(report.missingPresentationCallbacks)
+            } else {
+                missingCallbacks = "unavailable"
+            }
+            print("Native replay draw timing: plannedSteps=\(timing.plannedSteps) consumedSteps=\(timing.consumedSteps) "
+                  + "measuredDraws=\(timing.measuredDraws) leadSteps=\(timing.maximumLeadSteps) "
+                  + "lagSteps=\(timing.maximumLagSteps) drawsWithoutTaggedSubmission=\(timing.drawsWithoutTaggedSubmission) "
+                  + "missingPresentationCallbacks=\(missingCallbacks)")
+        }
+        guard case .finalized(let report)? = drained else { return .incomplete(nil) }
         return report.captureEvidenceComplete ? .complete(report) : .incomplete(report)
     }
 

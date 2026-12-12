@@ -276,9 +276,18 @@ with `shasum -a 256 route.json`. The same command with
 `--expect-sha256 SHA256` checks the declared digest before emitting any bytes.
 The fixture schedules 3,600 warm-up steps and 10,800 measured steps at a
 nominal 60 Hz, with whole out-and-back cycles in each period. The host
-currently consumes one step per draw. A repeatable live capture still needs
-to verify the input-to-wall-clock alignment, bind the source and hardware
-metadata, and collect genuine pixel and resource samples.
+consumes one step per draw. For a full-length replay, the native closeout
+reports how many steps were consumed and the peak lead and lag at measured
+draw starts. The reference assigns step 1 to route time zero and caps the
+expected step at the last planned input. The diagnostic counts draws that
+did not submit a tagged frame separately from submitted presentation requests
+without a recorded callback. These are advisory counts and add no ledger events.
+An irregular synthetic draw schedule exercises both lead and lag. Bounded
+catch-up could preserve action and reset inputs at the cost of processing
+multiple updates per draw. Skipping inputs could align step IDs more quickly
+while changing the scene. A live capture still needs a scheduling policy,
+observed wall-clock alignment, bound source and hardware metadata, and genuine
+pixel and resource samples.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted
