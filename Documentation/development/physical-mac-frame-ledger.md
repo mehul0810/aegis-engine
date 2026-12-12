@@ -337,6 +337,37 @@ unsettled submission blocks export. The first and last readings must be within
 one second of the endpoints, with no gap over two seconds. The resource check
 cannot satisfy missing pixel or presentation requirements.
 
+### Combined offscreen replay check
+
+On a Metal host, run the opt-in check from a clean checkout with its matching
+release build. It uses the bundled sector packs and opens no window.
+
+```sh
+swift build -c release --product aegis-demo
+python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo" \
+  --full-replay DemoArgumentsTest.test_combined_streamed_sector_replay
+```
+
+The check advances the 3,600 warm-up inputs without rendering, then submits
+all 10,800 measured inputs at 128×128 in trace order. It settles asynchronous
+loads at sector transitions and waits for each GPU completion and digest
+before the next submission. The v1 clock starts at the 60-second offset
+after input warm-up. CPU intervals, resource readings and elapsed time use
+the unscaled host clock from that point. The nominal 180 seconds of inputs
+can finish in much less wall time. The check reports actual frame and
+resource coverage separately. It cannot establish sustained 60 Hz.
+
+The script passes checkout HEAD and the toolchain to the release CLI,
+checks the executable and route hashes, then joins the returned v1 render
+rows to the first admitted frame in each observed host second. It verifies
+both pixel hashes, checks 39 return cycles and rejects a crossed resource
+identity. Raw diagnostics stay local. No drawable callbacks are supplied,
+so the synthetic capture must remain incomplete. On the approved evidence
+branch the existing demo test runs this longer check only for pushes with
+the commit trailer `AEGIS-Sector-Replay: yes`.
+
+### Fixed-step route and draw diagnostics
+
 Run `aegis-demo --streamed-sector-replay-trace > route.json` to write the
 existing v1 route format without opening a window. Hash those exact bytes
 with `shasum -a 256 route.json`. The same command with

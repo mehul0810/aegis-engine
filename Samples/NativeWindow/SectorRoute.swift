@@ -6,6 +6,7 @@ import CryptoKit
 import Dispatch
 import Foundation
 import Metal
+import QuartzCore
 
 /// A synthetic one-lane route. Collision and objective rules belong to this sample.
 @MainActor
@@ -257,6 +258,110 @@ final class SectorRoute {
                                                        observingDirectSDRFrame: observingDirectSDRFrame,
                                                        samplingReplayResources: samplingReplayResources,
                                                        captureAllDirectSDRFrames: captureAllDirectSDRFrames)
+    }
+
+    /// Opt-in serial integrity check. Retain the original v1 ledger and the resource rows
+    /// together in memory so the caller can independently join their frame and route IDs.
+    static func checkReplay(revision: String, toolchain: String) async throws -> Data {
+        typealias Capture = NativeFrameDiagnosticCaptureSession
+        struct Observation: Encodable {
+            let device: String
+            let measuredStart: Double
+            let wallSeconds: Double
+            let ledgerJSONL: String
+            let resources: [Capture.FrameResources]
+            let resourceWindowCovered: Bool
+            let frameWindowCovered: Bool
+            let captureEvidenceComplete: Bool
+            let stagingBytes: Int
+            let missingPresentationCallbacks: Int
+        }
+        let trace = try SectorRouteReplayTrace()
+        let warmup = SectorRouteReplayTrace.warmupSteps
+        let count = trace.inputs.count - warmup
+        let side = 128
+        guard let device = MTLCreateSystemDefaultDevice(), let binary = Bundle.main.executableURL,
+              let plan = OffscreenFramePlan(width: side, height: side, maximumBufferBytes: device.maxBufferLength,
+                                            budgetBytes: 1024 * 1024) else { throw RenderError.resources }
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        let json = JSONEncoder()
+        json.outputFormatting = [.sortedKeys]
+        let hardware = try json.encode(NativeHardwareReport(device: device, screen: nil))
+        let packs = try (0...2).map { sector in
+            guard let url = packURL(for: sector) else { throw RenderError.resources }
+            return digest(try Data(contentsOf: url))
+        }
+        let build = "streamed-sector-serial-sdr-v1"
+        let metadata = Capture.Metadata(
+            evidenceScope: .synthetic, hostProfile: .synthetic,
+            source: .init(commit: revision, buildID: build,
+                          binarySHA256: digest(try Data(contentsOf: binary, options: .mappedIfSafe)), toolchain: toolchain),
+            hardwareReportSHA256: digest(hardware), routeSHA256: trace.sha256,
+            workloadSHA256: digest(Data(([build, String(side)] + packs).joined(separator: "\n").utf8)),
+            target: .init(targetFPS: SectorRouteReplayTrace.framesPerSecond, outputMode: .native,
+                          internalWidth: side, internalHeight: side, outputWidth: side, outputHeight: side))
+        let route = try asyncRoute(streamedGeometry: true)
+        try await route.prepareAsync()
+        let scene = try route.scene().replayingForWindowProbe(trace.inputs)
+        guard let streaming = scene.meshStreaming else { throw RenderError.resources }
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
+                                          meshTable: scene.meshTable.enablingOffscreenReplacement())
+        let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: scene.meshTable,
+                                                streaming: streaming)
+        let replay = NativeStreetSceneSession(scene: scene)
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device, queue: renderer.queue)
+
+        @MainActor func run(_ ticks: Range<Int>, capture: Capture.SerialReplayCheck?) async throws {
+            for tick in ticks {
+                let previous = route.sector
+                try autoreleasepool {
+                    let start = CACurrentMediaTime()
+                    let input = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0), meshStream: stream).frame
+                    guard case let .explicit(_, step) = input, step == UInt64(tick + 1),
+                          !trace.inputs[tick].action || route.complete,
+                          !trace.inputs[tick].reset || (!route.complete && route.sector == 0)
+                    else { throw RenderError.badCommand("Streamed replay diverged at input \(tick + 1)") }
+                    guard let capture else { return }
+                    guard let command = renderer.queue.makeCommandBuffer(),
+                          let frame = NativeStreetFrameAttachments(pass: targets.makeScenePass(),
+                                                                   drawableTexture: targets.output, device: device),
+                          encoder.encode(renderer: renderer, input: input, frame: frame, slot: 0,
+                                         command: command, elapsed: nil) == .scene else { throw RenderError.resources }
+                    try stream.trackSubmission(command)
+                    guard capture.submit(input, cpuStart: start, command: command, output: targets.output)
+                    else { throw RenderError.badCommand("Offscreen replay failed at input \(tick + 1)") }
+                }
+                // Let the fixture's real asynchronous loads settle between sectors, without adding input ticks.
+                if route.sector != previous { try await route.prepareAsync() }
+            }
+        }
+        try await run(0..<warmup, capture: nil)
+        let check = try Capture.SerialReplayCheck(metadata: metadata, expectedFrames: count)
+        try await run(warmup..<trace.inputs.count, capture: check)
+        let duration = CACurrentMediaTime() - check.measuredStart
+        guard case .finalized(let report) = check.finish(),
+              let pixels = report.pixelWindow, let resources = report.resourceWindow else {
+            throw RenderError.badCommand("Serial replay failed to finalize")
+        }
+        guard let ledger = report.ledgerJSONL, !resources.rows.isEmpty,
+              pixels.valid, pixels.attached == count, pixels.bufferCount == 1, pixels.stagingBytes == plan.readbackBytes,
+              report.renderedFrames == count, report.missingGPUCompletions == 0, report.missingPixelDigests == 0,
+              report.droppedEvents == 0, report.invalidFrameRecords == 0, report.callbacksReceived == 0,
+              report.missingPresentationCallbacks == count, !report.captureEvidenceComplete
+        else {
+            throw RenderError.badCommand("Serial replay incomplete after \(duration)s: rendered=\(report.renderedFrames) "
+                + "missingGPU=\(report.missingGPUCompletions) attached=\(pixels.attached) drops=\(report.droppedEvents) "
+                + "resources=\(resources.rows.count) callbacks=\(report.callbacksReceived)")
+        }
+        return try json.encode(Observation(
+            device: device.name, measuredStart: check.measuredStart, wallSeconds: duration,
+            ledgerJSONL: String(decoding: ledger, as: UTF8.self), resources: resources.rows,
+            resourceWindowCovered: resources.covered, frameWindowCovered: report.frameWindowCovered,
+            captureEvidenceComplete: report.captureEvidenceComplete, stagingBytes: pixels.stagingBytes,
+            missingPresentationCallbacks: report.missingPresentationCallbacks))
     }
 
     private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {

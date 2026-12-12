@@ -235,7 +235,7 @@ public final class NativeStreetSceneSession {
         advance(input, installedMeshes: nil)
     }
 
-    func advanceFrame(liveInput: NativeStreetSceneInput, meshStream: NativeStreetMeshStream? = nil)
+    package func advanceFrame(liveInput: NativeStreetSceneInput, meshStream: NativeStreetMeshStream? = nil)
         -> (frame: NativeStreetFrameInput, result: AdvanceResult) {
         let input: NativeStreetSceneInput
         let step: UInt64?

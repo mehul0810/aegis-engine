@@ -15,6 +15,39 @@ DEMO = Path(sys.argv.pop(1)).resolve()
 WITH_METAL = "--with-metal" in sys.argv
 if WITH_METAL:
     sys.argv.remove("--with-metal")
+FULL_REPLAY = "--full-replay" in sys.argv
+if FULL_REPLAY:
+    sys.argv.remove("--full-replay")
+elif (os.environ.get("GITHUB_EVENT_NAME") == "push" and
+      os.environ.get("GITHUB_REF") == "refs/heads/mg/issue-132-lod-renderer-evidence"):
+    # Match the existing opt-in repeat benchmark convention. No extra render work on ordinary pushes or PRs.
+    FULL_REPLAY = subprocess.check_output(
+        ["git", "show", "-s", "--format=%(trailers:key=AEGIS-Sector-Replay,valueonly)", "HEAD"], text=True
+    ).strip() == "yes"
+
+
+def replay_resource_coverage(frames, samples, measured_start):
+    # The producer selects the first admission in each occupied host second, never by nominal tick.
+    first = {}
+    for frame in frames:
+        first.setdefault(int(frame["elapsedSeconds"]), frame)
+    if not samples or len(samples) != len(first):
+        raise ValueError("missing or duplicate replay resource sample")
+    times = []
+    for frame, sample in zip(first.values(), samples):
+        if (sample["frameID"] != frame["frameId"]
+                or f'route-{sample["routeFrameID"]}' != frame["routeFrameId"]):
+            raise ValueError("resource sample joined to another submission")
+        elapsed = sample["elapsedSeconds"]
+        host = (measured_start - 60) + elapsed
+        if not (frame["elapsedSeconds"] <= elapsed <= 240
+                and frame["cpuStartSeconds"] <= host <= frame["cpuEndSeconds"]):
+            raise ValueError("resource sample outside its CPU interval")
+        if not (sample["processBytes"] > 0 and sample["metalBytes"] >= 0
+                and sample["thermalState"] in ("nominal", "fair", "serious", "critical")):
+            raise ValueError("invalid resource reading")
+        times.append(elapsed)
+    return times[0] <= 61 and times[-1] >= 239 and all(0 < b - a <= 2 for a, b in zip(times, times[1:]))
 
 
 def streamed_route_frames(report):
@@ -60,6 +93,83 @@ def streamed_route_census(report, frames):
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def test_replay_resource_join_rejects_missed_crossed_and_late_readings(self):
+        frames = [dict(frameId=i + 1, routeFrameId=f"route-{3601 + i}", elapsedSeconds=60 + offset,
+                       cpuStartSeconds=100 + offset, cpuEndSeconds=100.01 + offset)
+                  for i, offset in enumerate((0, .5, 1))]
+        rows = [dict(frameID=i + 1, routeFrameID=3601 + i, elapsedSeconds=frames[i]["elapsedSeconds"] + .005,
+                     processBytes=1024, metalBytes=0, thermalState="nominal") for i in (0, 2)]
+        self.assertFalse(replay_resource_coverage(frames, rows, 100))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            replay_resource_coverage(frames, rows[:1], 100)
+        for edit in (dict(frameID=2), dict(routeFrameID=3602), dict(elapsedSeconds=60.5)):
+            with self.assertRaises(ValueError):
+                replay_resource_coverage(frames, [rows[0] | edit, rows[1]], 100)
+
+    @unittest.skipUnless(FULL_REPLAY, "opt-in full offscreen replay")
+    def test_combined_streamed_sector_replay(self):
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertEqual(revision, os.environ["GITHUB_SHA"])
+        toolchain = subprocess.check_output(["swift", "--version"], text=True).splitlines()[0]
+        route = subprocess.check_output([str(DEMO), "--streamed-sector-replay-trace"], timeout=5)
+        check = json.loads(subprocess.check_output(
+            [str(DEMO), "--streamed-sector-replay-check", revision, toolchain], timeout=120))
+        header, *frames, summary = map(json.loads, check["ledgerJSONL"].splitlines())
+        self.assertEqual((header["evidenceScope"], header["hostProfile"]), ("synthetic", "synthetic"))
+        self.assertEqual(header["routeSha256"], sha256(route).hexdigest())
+        fixtures = Path(__file__).resolve().parents[1] / "Samples" / "NativeWindow" / "SectorFixtures"
+        packs = [sha256((fixtures / f"sector-{i}.mesh.json").read_bytes()).hexdigest() for i in range(3)]
+        workload = "\n".join(["streamed-sector-serial-sdr-v1", "128", *packs])
+        self.assertEqual(header["workloadSha256"], sha256(workload.encode()).hexdigest())
+        self.assertEqual(header["source"]["commit"], revision)
+        self.assertEqual(header["source"]["binarySha256"], sha256(DEMO.read_bytes()).hexdigest())
+        self.assertEqual(header["source"]["toolchain"], toolchain)
+        self.assertEqual(len(frames), 10_800)
+        self.assertEqual(header["target"]["targetFPS"], 60)
+        self.assertEqual(summary["type"], "summary")
+        for key in ("presentationRequests", "acceptedSubmissions", "renderedFrames"):
+            self.assertEqual(summary[key], len(frames))
+        for key in ("callbacksReceived", "excludedSubmissions", "invalidTimestamps", "invalidPairs", "segmentBreaks"):
+            self.assertEqual(summary[key], 0)
+        self.assertEqual(check["missingPresentationCallbacks"], len(frames))
+        self.assertFalse(check["captureEvidenceComplete"])
+        self.assertEqual(check["stagingBytes"], 128 * 128 * 4)
+        digests = []
+        start = check["measuredStart"]
+        end = start + check["wallSeconds"]
+        for i, row in enumerate(frames, 1):
+            self.assertEqual((row["type"], row["frameId"], row["routeFrameId"]), ("render", i, f"route-{3600+i}"))
+            self.assertEqual((row["internalWidth"], row["internalHeight"], row["outputWidth"], row["outputHeight"]),
+                             (128, 128, 128, 128))
+            self.assertTrue(60 <= row["elapsedSeconds"] <= 240)
+            admission = start - 60 + row["elapsedSeconds"]
+            self.assertTrue(start <= row["cpuStartSeconds"] <= admission <= row["cpuEndSeconds"] <= end)
+            self.assertLess(row["cpuStartSeconds"], row["cpuEndSeconds"])
+            self.assertTrue(0 < row["gpuStartSeconds"] < row["gpuEndSeconds"])
+            self.assertEqual(row["internalPixelSha256"], row["outputPixelSha256"])
+            self.assertRegex(row["outputPixelSha256"], r"^[0-9a-f]{64}$")
+            digests.append(row["outputPixelSha256"])
+        for cycle in range(39):
+            self.assertNotEqual(digests[179 + 274 * cycle], digests[2])
+            self.assertEqual(digests[276 + 274 * cycle], digests[2])
+        resources = check["resources"]
+        covered = replay_resource_coverage(frames, resources, start)
+        self.assertEqual(check["resourceWindowCovered"], covered)
+        self.assertEqual(check["frameWindowCovered"],
+                         frames[0]["elapsedSeconds"] <= 61 and frames[-1]["elapsedSeconds"] >= 239)
+        with self.assertRaisesRegex(ValueError, "another submission"):
+            replay_resource_coverage(frames, [resources[0] | {"routeFrameID": 3602}, *resources[1:]], start)
+        print(f"SectorRoute serial replay {revision} device={check['device']} route={header['routeSha256']} "
+              f"warmupInputs=3600 submitted={len(frames)} distinctPixels={len(set(digests))} resets=39 "
+              f"wallSeconds={check['wallSeconds']:.6f} resources={len(resources)} "
+              f"resourceSpanSeconds={resources[-1]['elapsedSeconds'] - resources[0]['elapsedSeconds']:.6f} "
+              f"frameCovered={check['frameWindowCovered']} resourceCovered={covered} stagingBytes={check['stagingBytes']} "
+              f"callbacks={summary['callbacksReceived']} complete={check['captureEvidenceComplete']} crossedRejected=yes")
+        print(f"SectorRoute telemetry firstStep={resources[0]['routeFrameID']} lastStep={resources[-1]['routeFrameID']} "
+              f"peakSampledProcessBytes={max(row['processBytes'] for row in resources)} "
+              f"peakSampledMetalBytes={max(row['metalBytes'] for row in resources)}")
+
     def test_headless_hardware_report(self):
         result = subprocess.run([str(DEMO), "--hardware-report"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -419,6 +529,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--async-sector-route", "--mesh-gallery"], ["--streamed-sector-route-check", "--window-smoke"],
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack"],
+                 ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],
                  ["--streamed-sector-route-report", "--goal-pack", "--window-smoke"],
                  ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"],
                  ["--temporal-residency-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],

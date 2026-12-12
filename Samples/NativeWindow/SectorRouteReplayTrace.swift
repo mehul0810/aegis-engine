@@ -14,6 +14,7 @@ struct SectorRouteReplayTrace {
 
     private static let warmupSeconds = 60
     private static let measuredSeconds = 180
+    static let warmupSteps = warmupSeconds * framesPerSecond
 
     private enum Control: String {
         case idle = "", right = "d", left = "a", action = "e", reset = "r"
@@ -59,7 +60,7 @@ struct SectorRouteReplayTrace {
         let cycle = phases.flatMap { $0 }
         let warmup = Self.period(seconds: Self.warmupSeconds, settled: settled, cycle: cycle)
         let measured = Self.period(seconds: Self.measuredSeconds, settled: settled, cycle: cycle)
-        guard warmup.count == Self.warmupSeconds * Self.framesPerSecond,
+        guard warmup.count == Self.warmupSteps,
               measured.count == Self.measuredSeconds * Self.framesPerSecond
         else { throw RenderError.badCommand("SectorRoute replay input count does not match the capture window") }
 

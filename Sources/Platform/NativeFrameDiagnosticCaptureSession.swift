@@ -444,7 +444,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     }
 
     /// A single resource observation associated with a fixed ledger row.
-    package struct FrameResources: Equatable, Sendable {
+    package struct FrameResources: Equatable, Sendable, Encodable {
         package let frameID: UInt64
         package let routeFrameID: UInt64
         package let elapsedSeconds: Double
@@ -478,6 +478,46 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         package let bufferCount: Int
         package let stagingBytes: Int
         package let valid: Bool
+    }
+
+    /// Serial offscreen audit only. The sample has already consumed the warm-up inputs.
+    /// Offset the host origin once for the v1 measurement window. Never scale its clock.
+    @MainActor
+    package final class SerialReplayCheck {
+        private let session: NativeFrameDiagnosticCaptureSession
+        package let measuredStart: CFTimeInterval
+
+        package init(metadata: Metadata, expectedFrames: Int) throws {
+            guard metadata.evidenceScope == .synthetic, metadata.hostProfile == .synthetic else {
+                throw InitializationError.invalidMetadataOrLimits
+            }
+            measuredStart = CACurrentMediaTime()
+            session = try NativeFrameDiagnosticCaptureSession(
+                metadata: metadata, routeStartHostTime: measuredStart - NativeFrameDiagnosticCollector.measuredWindowStart,
+                maximumRequests: expectedFrames, observingDirectSDRFrame: nil,
+                samplingReplayResources: true, captureAllDirectSDRFrames: true)
+        }
+
+        package func submit(_ input: NativeStreetFrameInput, cpuStart: CFTimeInterval,
+                            command: any MTLCommandBuffer, output: any MTLTexture) -> Bool {
+            guard let step = input.routeFrameID else { return false }
+            let size = Dimensions(width: output.width, height: output.height)
+            _ = session.submitReplayFrame(routeFrameID: step, cpuStartSeconds: cpuStart, drawableSize: size,
+                                          now: CACurrentMediaTime, register: { receipt in
+                session.registerFreshCallbacks(for: receipt, installGPU: {
+                    session.installGPUObservation(command, frame: receipt, output: output)
+                }, installPresentation: {}) // No drawable. Leave every presentation request unanswered.
+            }, commit: {
+                let time = CACurrentMediaTime()
+                command.commit()
+                return time
+            })
+            command.waitUntilCompleted()
+            return command.status == .completed
+                && session.pixelStream?.waitForPending(until: .now() + .seconds(5)) == true
+        }
+
+        package func finish() -> FinalizationResult { session.finish() }
     }
 
     public struct Report: Sendable {
