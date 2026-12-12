@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 @testable import AegisPlatform
+import AppKit
 import CryptoKit
 import Dispatch
 import Foundation
@@ -1551,8 +1552,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     @MainActor
     func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        enum LastPresentation { case presented, dropped, pending }
-        let cases: [LastPresentation] = [.presented, .dropped, .pending]
+        enum LastPresentation { case presented, minimizedWhilePending, dropped, pending }
+        let cases: [LastPresentation] = [.presented, .minimizedWhilePending, .dropped, .pending]
         let fixture = try replayWindowTestScene()
 
         for lastPresentation in cases {
@@ -1586,7 +1587,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(capture.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
 
-            var hostTime: Double = 5_239.5
+            var hostTime: Double = 5_239.875
             var loopStops = 0
             let run = NativeReplayCaptureRun {
                 loopStops += 1
@@ -1595,7 +1596,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             await run.closeWith {
                 await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime },
                     wait: { remaining in
-                        XCTAssertEqual(remaining, 0.5)
+                        XCTAssertEqual(remaining, 0.125)
+                        if lastPresentation == .minimizedWhilePending {
+                            host.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification))
+                        }
                         hostTime += remaining
                     }) { ownedSession, deadline in
                     XCTAssertEqual(hostTime, 5_240)
@@ -1608,7 +1612,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                     host.stopSession()
                     XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
                     switch lastPresentation {
-                    case .presented:
+                    case .presented, .minimizedWhilePending:
                         XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
                                        .recorded)
                     case .dropped:
@@ -1624,9 +1628,21 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?):
-                XCTAssertTrue(report.captureEvidenceComplete)
+            case (.presented, .complete(let report)?), (.minimizedWhilePending, .incomplete(let report?)?):
+                let interrupted = lastPresentation == .minimizedWhilePending
+                XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
+                XCTAssertEqual(report.segmentBreaks, interrupted ? 1 : 0)
                 XCTAssertEqual(report.callbacksReceived, 2)
+                XCTAssertEqual(report.missingPresentationCallbacks, 0)
+                XCTAssertEqual(report.missingGPUCompletions, 0)
+                let produced = try runLedger(report.ledgerJSONL)
+                XCTAssertEqual(produced.exitCode, interrupted ? 2 : 0, produced.stderr)
+                XCTAssertEqual(produced.evidence["captureEvidenceComplete"] as? Bool, !interrupted)
+                let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+                XCTAssertEqual(diagnostics.compactMap { $0["code"] as? String },
+                               interrupted ? ["terminal_summary_segmentbreaks_nonzero"] : [])
+                print("Synthetic replay closeout: \(lastPresentation) callbacks=\(report.callbacksReceived) "
+                      + "breaks=\(report.segmentBreaks) ledgerExit=\(produced.exitCode)")
             case (.dropped, .incomplete(let report?)?):
                 XCTAssertFalse(report.captureEvidenceComplete)
                 XCTAssertEqual(report.missingPresentationCallbacks, 1)

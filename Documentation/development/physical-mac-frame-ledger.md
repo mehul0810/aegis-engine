@@ -277,7 +277,9 @@ window. It passes the validated inputs and capture metadata to
 That entry point creates the capture clock and session, owns the window loop,
 and returns the route-end closeout. Closing the window or requesting quit
 before closeout interrupts the run and returns incomplete evidence. A late
-closeout cannot replace that result.
+closeout cannot replace that result. Minimizing the replay window while
+admission is open records a segment break. Pending callbacks still drain,
+but even a full set of presentation timestamps leaves that run incomplete.
 
 The package sample can pass `observingDirectSDRFrame: 7201` to
 `SectorRoute.captureStreamedReplay` to request one measured step by its
