@@ -9,6 +9,7 @@ On Apple Silicon, use Xcode with Swift 6 and run:
     python3 Scripts/test-analyze-frame-intervals.py
     python3 Scripts/test-physical-mac-frame-ledger.py
     python3 Scripts/test-report-physical-mac-captures.py
+    swift run -c release aegis-benchmark --scene-environment-check
     swift run -c release aegis-demo --adaptive-report
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-demo --window-smoke

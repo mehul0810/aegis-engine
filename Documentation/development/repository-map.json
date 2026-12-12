@@ -17,6 +17,30 @@
   },
   "workflows": [
     {
+      "topic": "Core job backlog benchmark",
+      "status": "Implemented",
+      "entry": "Benchmarks/CPU/job-backlog.py",
+      "tests": "Tests/Unit/EngineJobSystemTests.swift",
+      "docs": "Documentation/adr/0145-index-pending-engine-jobs.md",
+      "scope": "Measures the bounded job scheduler in an optimized temporary probe."
+    },
+    {
+      "topic": "Generic terrain, local lights and weather",
+      "status": "Implemented",
+      "entry": "Samples/NativeWindow/SnapshotLabScene.swift",
+      "tests": "Tests/Rendering/SceneEnvironmentTests.swift",
+      "docs": "Documentation/development/snapshot-weather-evidence.md",
+      "scope": "The optional weather lab exercises bounded heightfield geometry, per-view lighting and atmosphere. Production content and presented frame delivery remain unverified."
+    },
+    {
+      "topic": "Snapshot working-set accounting",
+      "status": "Implemented",
+      "entry": "Sources/Platform/NativeSceneSnapshotApp.swift",
+      "tests": "Tests/Rendering/NativeSnapshotWorkingSetTests.swift",
+      "docs": "Documentation/adr/0154-generic-host-working-set.md",
+      "scope": "Shares renderer and target reservations across in-flight work and resize. The ledger covers declared estimates only."
+    },
+    {
       "topic": "Input and action mapping",
       "status": "Implemented",
       "entry": "Sources/Core/ActionInput.swift",
@@ -201,11 +225,6 @@
       "entry": "Samples/NativeWindow/main.swift",
       "roadmap": "ROADMAP.md#pending-production-work",
       "notes": "The native demo has opt-in sector traversal routes; this placeholder is not a separate streaming sample and the route remains experimental."
-    },
-    "Benchmarks/CPU": {
-      "status": "Implemented elsewhere",
-      "entry": "Benchmarks/GPU/main.swift",
-      "notes": "The aegis-benchmark executable reports CPU timing for selected offscreen workloads; it is not a dedicated CPU benchmark target."
     },
     "Benchmarks/Memory": {
       "status": "Implemented elsewhere",

@@ -72,7 +72,7 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "Core has an experimental EngineRuntime for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The generic snapshot host closes frame admission and waits for committed Metal commands and runtime jobs before releasing resources.",
+      "summary": "Core has an experimental EngineRuntime for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The generic snapshot host closes frame admission and waits for committed Metal commands and runtime jobs before releasing resources. The generic host can hold the renderer and submitted frames against a shared residency budget through retirement.",
       "limitations": "Subsystem hooks remain synchronous on the lifecycle caller's executor; hooks must not reenter lifecycle methods. Timed drain reports unfinished jobs and retains owners. Synthetic startup, retirement, and repeated-session tests pass on the tested revision. Copy-on-write sector-state staging has not been benchmarked against a representative streaming workload; visible native-window teardown, resize/close/reopen behavior, long-duration process-footprint stability, and warmed live-resource stability remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
@@ -89,7 +89,8 @@
         "Documentation/adr/0096-native-host-session-shutdown.md",
         "Sources/Platform/NativeHostLifecycle.swift",
         "Tests/Rendering/NativeHostLifecycleTests.swift",
-        "Package.swift"
+        "Package.swift",
+        "Tests/Rendering/NativeSnapshotWorkingSetTests.swift"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -100,7 +101,7 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Selected asset inputs and renderer allocations have limits. Core provides an experimental phase-aware ledger for caller-estimated decode, staging, resident, and in-flight retirement charges, with independent logical-byte and live-lease limits plus aggregate OS/Metal measurements. Asynchronous sector streams can share staging and resident reservations. Opt-in mesh paths charge file decode and registered uploads, track retained resources through Metal completion and shed or restore caller-selected optional detail. A platform-neutral policy produces bounded optional-admission and noncritical-residency recommendations from injected ledger, process-footprint, Metal-allocation, and system-pressure signals. An opt-in macOS monitor combines Dispatch pressure events with a ledger snapshot when the host samples it. The street host exposes opt-in manual single-mesh preview with bounded logical overlap and last-good retention, plus bounded request-to-first-drawable receipts when usable Metal timing is available. The generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget.",
+      "summary": "Selected asset inputs and renderer allocations have limits. Core provides an experimental phase-aware ledger for caller-estimated decode, staging, resident, and in-flight retirement charges, with independent logical-byte and live-lease limits plus aggregate OS/Metal measurements. Asynchronous sector streams can share staging and resident reservations. Opt-in mesh paths charge file decode and registered uploads, track retained resources through Metal completion and shed or restore caller-selected optional detail. A platform-neutral policy produces bounded optional-admission and noncritical-residency recommendations from injected ledger, process-footprint, Metal-allocation, and system-pressure signals. An opt-in macOS monitor combines Dispatch pressure events with a ledger snapshot when the host samples it. The street host exposes opt-in manual single-mesh preview with bounded logical overlap and last-good retention, plus bounded request-to-first-drawable receipts when usable Metal timing is available. The generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget. Generic renderers can now reserve planned bytes alongside the target heaps in one residency ledger.",
       "limitations": "Stream charges cover declared payloads only. Unbudgeted loader scratch, external copies, untracked GPU work and other renderer allocations need separate accounting. The host supplies fresh pressure decisions and identifies optional work. A device monitor can sample process and Metal counters. Each owner must apply its share of a decision only once. System pressure is unknown until the first event. Actual OS pressure delivery, recovery under system load and game-level GPU degradation remain unverified. Caller estimates do not measure allocations; OS process footprint and Metal device allocation remain aggregate readings that may overlap on unified memory and are never summed. Manual preview remains experimental and has no pinned standalone consumer yet; its receipt starts at the preview request, excludes cooking completed earlier, and does not establish cook-to-visible latency or physical residency. The logical overlap cap excludes decode allocations and driver overhead, and staging/upload is synchronous. Complete charge/release integration and physical-device high-water/recovery traces remain open. Existing target counters only cover heaps sharing that budget.",
       "evidence": [
         "Sources/Platform/NativeStreetScene.swift",
@@ -500,10 +501,12 @@
       "id": "heightfield_normal",
       "area": "geometry",
       "summary": "Core computes an upward-facing heightfield normal from four opposite height samples and caller-specified axis spacing.",
-      "limitations": "The caller supplies world-consistent neighbor heights and handles terrain boundaries, sampling policy and mesh integration. Invalid and non-finite inputs are rejected.",
+      "limitations": "The caller supplies world-consistent neighbor heights and handles terrain boundaries. HeightfieldTile applies the helper to a bounded sample grid. Inconsistent neighboring halos can produce seams.",
       "evidence": [
         "Sources/Core/HeightfieldNormal.swift",
-        "Tests/Unit/HeightfieldNormalTests.swift"
+        "Tests/Unit/HeightfieldNormalTests.swift",
+        "Sources/Core/HeightfieldTile.swift",
+        "Tests/Unit/HeightfieldTileTests.swift"
       ],
       "maturityLevel": 2,
       "maturity": "integrated",
@@ -629,8 +632,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs.",
-      "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic culling scans layer-visible instances on the CPU using conservative registered-mesh bounds and is disabled by default; generic LOD is a flat per-mesh group policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Spatial hierarchy, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, dynamic lighting and shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
+      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness.",
+      "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic culling scans layer-visible instances on the CPU using conservative registered-mesh bounds and is disabled by default; generic LOD is a flat per-mesh group policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Spatial hierarchy, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, clustered lighting and local shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Sources/Render/SceneMeshResourceTable.swift",
@@ -857,14 +860,98 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness.",
-      "limitations": "The fixture has no live renderer, gameplay, water or audio consumer. Visual continuity, performance cost and hardware parity remain unverified.",
+      "limitations": "The weather sample drives generic haze and wetness. Wind, audio, water, gameplay, and continuous interior transitions still need consumer integration. Visual continuity and hardware parity remain unverified.",
       "evidence": [
         "Sources/Core/EnvironmentTransition.swift",
         "Tests/Unit/EnvironmentTransitionTests.swift",
         "Sources/Render/StreetEnvironment.swift",
-        "Documentation/architecture/runtime-plan.md"
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Core/SceneAtmosphere.swift",
+        "Samples/NativeWindow/SnapshotLabScene.swift",
+        "Tests/Unit/SceneAtmosphereTests.swift"
       ],
       "dependencies": []
+    },
+    {
+      "id": "snapshot_working_set",
+      "area": "platform",
+      "summary": "The generic macOS host accepts explicit renderer and target limits. Callers can share one Core ledger across the renderer, in-flight frames and overlapping target generations.",
+      "limitations": "Charges count planned renderer bytes and device heap estimates. Driver overhead, other allocations, physical memory pressure and visible resize recovery require separate measurement.",
+      "evidence": [
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Sources/Render/SceneSnapshotRenderer.swift",
+        "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
+        "Tests/Rendering/NativeSnapshotWorkingSetTests.swift",
+        "Documentation/adr/0154-generic-host-working-set.md",
+        "Documentation/development/snapshot-weather-evidence.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "resource_accounting_and_residency",
+        "generic_scene_render_snapshots"
+      ]
+    },
+    {
+      "id": "heightfield_tiles",
+      "area": "geometry",
+      "summary": "A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles.",
+      "limitations": "Neighbor spacing, shared samples, origins, streaming, mixed-resolution seams and physics ownership remain game concerns.",
+      "evidence": [
+        "Sources/Core/HeightfieldTile.swift",
+        "Tests/Unit/HeightfieldTileTests.swift",
+        "Documentation/adr/0155-heightfield-tiles.md",
+        "Documentation/development/snapshot-weather-evidence.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "heightfield_normal"
+      ]
+    },
+    {
+      "id": "snapshot_local_lights",
+      "area": "lighting",
+      "summary": "Generic scene snapshots select up to 32 unshadowed point and spot lights per view from 256 candidates. Metal evaluates the selected lights in view-relative coordinates.",
+      "limitations": "Layer selection rejects overflow. The shader evaluates each submitted emitter per fragment. Dense-scene cost, clustered culling, local shadows and authored interior quality remain open.",
+      "evidence": [
+        "Sources/Core/SceneLocalLight.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotEnvironment.swift",
+        "Shaders/Geometry/Street.metal",
+        "Tests/Unit/SceneLocalLightTests.swift",
+        "Tests/Rendering/SceneEnvironmentTests.swift",
+        "Benchmarks/GPU/SceneEnvironmentReference.swift",
+        "Documentation/adr/0157-snapshot-environment.md",
+        "Documentation/development/snapshot-weather-evidence.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "generic_scene_render_snapshots"
+      ]
+    },
+    {
+      "id": "snapshot_atmosphere",
+      "area": "atmosphere",
+      "summary": "Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading.",
+      "limitations": "One homogeneous setting applies to the entire view. There is no spatial shelter model, precipitation, sky scattering or validated art direction.",
+      "evidence": [
+        "Sources/Core/SceneAtmosphere.swift",
+        "Tests/Unit/SceneAtmosphereTests.swift",
+        "Sources/Render/SceneSnapshotEnvironment.swift",
+        "Tests/Rendering/SceneEnvironmentTests.swift",
+        "Samples/NativeWindow/SnapshotLabScene.swift",
+        "Documentation/adr/0156-scene-atmosphere-reference.md",
+        "Documentation/adr/0157-snapshot-environment.md",
+        "Documentation/development/snapshot-weather-evidence.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "environment_simulation"
+      ]
     },
     {
       "id": "gameplay_sdk_and_audio",
@@ -970,7 +1057,8 @@
         "engine_lifecycle",
         "resource_accounting_and_residency",
         "job_system",
-        "core_math"
+        "core_math",
+        "snapshot_working_set"
       ],
       "nextGate": "Measure startup, in-flight work, and teardown in the native lab. Define resource lifetime contracts for generic scene and pass submission using the bounded native frame slots as a consumer reference. Preservation-branch evidence and remaining work: Add dependency-ordered system startup and rollback when a second real subsystem consumes the contract; record phase-level setup/shutdown cost and verify repeated native init/shutdown resource return on physical Apple Silicon before promoting lifecycle maturity.",
       "technicalDebt": "One Core contract owns the street driver; multiple subsystem ordering, resource budgets, and asynchronous teardown policy remain open. Preservation-branch evidence and remaining work: The runtime owns the fixed-step policy and registered object references, but AppKit window setup remains in the sample and no general dependency ordering or partial-start rollback exists.",
@@ -1053,7 +1141,9 @@
         "pbr_materials_and_hdr",
         "directional_shadows",
         "diffuse_image_based_lighting",
-        "specular_image_lighting_and_reflections"
+        "specular_image_lighting_and_reflections",
+        "snapshot_atmosphere",
+        "snapshot_local_lights"
       ],
       "nextGate": "Find a specular candidate that passes the frozen 48-case arbitrary-HDR smooth-metal oracle at a plausible per-pixel budget, then implement GPU proposal generation, compare matched full-path GPU costs in a representative combined scene, produce reference images, and inspect the native sample before considering renderer integration.",
       "technicalDebt": "Current lighting and material paths are opt-in lab references. The frozen issue #7 oracle converges on 48 synthetic cases, but NDF-GGX and visible-normal MIS retain 15/384 and 9/384 shifted misses at 1,024 samples per proposal. The optional M1 Max Metal profile evaluates CPU-precomputed samples only; it is not a GPU proposal or runtime implementation. Authored panorama validation, specular probe residency/blending, representative automatic exposure, and calibrated production color remain open.",
@@ -1112,7 +1202,8 @@
         "generic_world_streaming",
         "job_system",
         "entity_component_system",
-        "resource_accounting_and_residency"
+        "resource_accounting_and_residency",
+        "heightfield_tiles"
       ],
       "nextGate": "Observe the distinct-mesh route in visible play and capture physical residency and hitches. Use representative content to validate staged uploads and multiple frame submissions. Preservation-branch evidence and remaining work: Replace the repeated bundled scene template with an adversarially tested, versioned sector source and bounded cancellation/streaming lifecycle. Verify connected traversal, collision/navigation continuity, and physical residency while total world extent grows and the active window stays fixed.",
       "technicalDebt": "The synchronous window uses WorldPosition. The street fixture still owns local bounds and fixed procedural road assumptions. Preservation-branch evidence and remaining work: The consumer synchronously decodes one bundled scene template and mesh pack per active segment. WorldPosition is not integrated with simulation, general sector archives, collision, navigation, or an asynchronous streaming lifecycle. StreetPack contains small lab-only bounds and fixed procedural road assumptions.",

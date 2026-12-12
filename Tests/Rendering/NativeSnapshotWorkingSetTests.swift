@@ -109,7 +109,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         var renderer: SceneSnapshotRenderer? = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
                                                                          meshes: [resource], budget: rendererBudget(),
                                                                          sharedBudget: shared)
-        weak var witness = renderer
+        let rendererWasReleased = { [weak renderer] in renderer == nil }
         let targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
                                                        width: 32, height: 32, allocationBudgetBytes: 262_144)
         let frame = try XCTUnwrap(renderer).beginFrame()
@@ -118,7 +118,7 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
                                             renderTargets: targets, frame: frame)
         try frame.submit()
         renderer = nil
-        XCTAssertNil(witness)
+        XCTAssertTrue(rendererWasReleased())
         XCTAssertEqual(shared.snapshot.resident.logicalByteCount, planned)
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
         XCTAssertThrowsError(try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,

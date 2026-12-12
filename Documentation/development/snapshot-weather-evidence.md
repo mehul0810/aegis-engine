@@ -1,0 +1,85 @@
+# Generic snapshot weather and working-set evidence
+
+The tested implementation is `5956e24568181392a9f233f1a014609b305717a0`. The release checks ran on an Apple M1 Max with 32 GiB unified memory and macOS 27.0.1 (26A434). The active display reported 3456×2234 at 120 Hz. All rendering checks below used offscreen targets. The default renderer, macOS deployment floor and existing sample entry points remain available.
+
+## What a consumer supplies
+
+| Subsystem | Implemented behavior | Remaining production evidence |
+| --- | --- | --- |
+| Core | [Snapshots](../../Sources/Core/RenderSceneSnapshot.swift) select layer-visible lights per view in stable ID order and account for retained payload. | Representative simulation and submission costs, including rejection and recovery in an independently maintained game. |
+| Platform | [The native host](../../Sources/Platform/NativeSceneSnapshotApp.swift) accepts a shared working set alongside its cadence policy. | Visible resize, close, relaunch and display changes on the declared host. |
+| Memory | [Renderer and target leases](../adr/0154-generic-host-working-set.md) survive in-flight use, failed replacement and retained target handles. | Process and Metal high-water measurements under sustained real pressure, including other game resources and recovery. |
+| Rendering | [Generic opaque passes](../adr/0157-snapshot-environment.md) share the same per-view inputs across supported material paths. | Presented image parity, frame delivery and GPU traffic for a pinned game scene. |
+| Geometry | [Heightfield tiles](../adr/0155-heightfield-tiles.md) use matching halo samples for shared edge normals. Surface queries evaluate the rendered triangle planes. | Streaming, mixed-resolution joins, physics and navigation with representative data. |
+| Lighting | Up to 32 unshadowed point or spot lights per view, with filtered layers and origin-relative positions. | Dense scenes, occlusion and local shadow quality, stability and cost. |
+| Atmosphere | [A homogeneous atmosphere](../adr/0156-scene-atmosphere-reference.md) uses caller-controlled daylight and exposure. Independent rain and wetness inputs change haze and surfaces. | Authored outdoor-to-interior and day-to-night transitions. The lab has no precipitation, volumetric sky or local shelter simulation. |
+
+## Reproduce the implementation checks
+
+Run from the engine root on a Mac with Metal and the Metal toolchain.
+
+```sh
+AEGIS_TEST_NATIVE_PROBE=1 AEGIS_TEST_WARMED_LIFECYCLE=1 AEGIS_TEST_MEASURED_PRESSURE=1 swift test
+swift build -c release
+python3 Scripts/compile-metal-shaders.py
+python3 Scripts/test-snapshot-metallib.py
+python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal --full-replay
+.build/release/aegis-demo --adaptive-report
+.build/release/aegis-benchmark --scene-environment-check
+.build/release/aegis-benchmark --scene-snapshot-check
+.build/release/aegis-benchmark 3840 2160 240
+```
+
+The Swift suites passed 745 tests. The CLI suite passed 20 tests with the full replay. Five Metal shader sources compiled. The warmed lifecycle test retired 64 commands over 32 measured sessions after four warmups. It ended with zero live tracked resources and zero reserved target bytes. The independent pressure replay completed a single cycle with zero leases left. Neither run induced real OS memory pressure.
+
+The [working-set tests](../../Tests/Rendering/NativeSnapshotWorkingSetTests.swift) block a submitted frame on a shared event and drop its renderer. The charge persists until completion. They also check allocation denial, rollback, retry, retained textures, abandonment and session drain. Driver allocations and process footprint are outside the shared estimate.
+
+## Pixel and timing controls
+
+The [environment benchmark](../../Benchmarks/GPU/SceneEnvironmentReference.swift) uses one flat 16×16-cell tile at 320×180. Dry, point, spot, wet-only and storm controls produced distinct pixel buffers. The explicit neutral interior matched the dry control exactly. This short range stays inside the legacy fog onset. The renderer charged 17,088 planned bytes and the target heap 507,904 bytes. Both leases retired. [Linear HDR readback tests](../../Tests/Rendering/SceneEnvironmentTests.swift) separately exercise falloff, cone cutoff, masks, shifted origins and transmittance.
+
+Each row uses five warmups and 30 serial samples. Times are milliseconds. CPU time covers frame creation through submission. The GPU interval excludes the separate pixel checks.
+
+| Scenario | CPU p50 | CPU p95 | GPU p50 | GPU p95 | GPU p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Dry, no emitters | 0.0167 | 0.0203 | 0.0612 | 0.0729 | 0.0769 |
+| One point | 0.0165 | 0.0199 | 0.0497 | 0.0534 | 0.0663 |
+| Eight points | 0.0164 | 0.0205 | 0.0579 | 0.0881 | 0.0956 |
+| 32 points | 0.0167 | 0.0191 | 0.1369 | 0.1435 | 0.1442 |
+| One spot | 0.0165 | 0.0239 | 0.0364 | 0.0438 | 0.0453 |
+| Storm, eight points | 0.0166 | 0.0191 | 0.0620 | 0.0654 | 0.0676 |
+
+A disposable SwiftPM consumer resolved the exact local engine commit and used the [weather lab](../../Samples/NativeWindow/SnapshotLabScene.swift) builders. It rendered three instances with two local lights at 960×540 and copied BGRA8 sRGB pixels with the native host clear color. Source and verified ABI 4 bundled shader selections matched byte-for-byte. The 16-second cycle closed exactly. Each digest below covers uncompressed pixels.
+
+| Elapsed seconds | SHA-256 |
+| --- | --- |
+| 0 and 16 | `6f0e9fb7ffcd060324fcb14fbcd3d63c3509438bae7da8e070788d7fe87989ab` |
+| 4 and 12 | `02152e81f4ccde18944dc95761589c0455150e108da1ffdc807a379b49baa0da` |
+| 8 | `a9330a95c4063bd3de66a8c9dd130157440fcabced0bbc08d0c90ca8df17cbd0` |
+
+A separate game source snapshot built and passed its existing offscreen smoke route using a disposable dependency pin. The game used its existing street rendering path. The weather lab remains a synthetic fixture.
+
+## Sustained weather check
+
+The same temporary package used a single 3840×2160 BGRA8 sRGB target with depth. It sampled the weather lab at 60 simulation steps per second. Each iteration created the snapshot, encoded three instances and two local lights, submitted one Metal command and waited for completion. A monotonic timer paced submission. There was no drawable, image copy or readback in the timing loop.
+
+The predeclared engineering checks required 3,600 warmup frames, 10,800 measured frames, a GPU and serial wall p95 at or below 16.667 ms, two stable leases throughout and no leases after teardown. The single run passed those checks. Timestamps covered approximately 60 to 240 seconds. Nearest-rank timings are in milliseconds.
+
+| Interval | p50 | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Snapshot creation through CPU submission | 0.193 | 0.540 | 1.426 | 9.558 |
+| GPU command | 1.253 | 1.279 | 1.295 | 1.440 |
+| Snapshot creation through completion | 2.254 | 3.600 | 5.831 | 17.083 |
+| Start lateness relative to requested time | 3.987 | 6.551 | 7.646 | 13.145 |
+
+One measured frame exceeded 16.667 ms through completion. One completion fell after the next requested start time. The ledger stayed at 67,948,164 bytes across the run, including 52,868 renderer bytes and a 67,895,296-byte target heap. Metal device allocation was 68,665,344 bytes at each of four minute checkpoints. These counters overlap. The ledger ended at zero and the OS reported nominal thermal state before and after. The raw CSV stayed local with SHA-256 `c0ac09a0968d684544240722ba76a49cf2f6a87ec51789095fd08a5670a6c20b`.
+
+## Unchanged workload comparisons
+
+The two-view 1280×720 benchmark used 10 warmups and 120 serial samples per size. At 1,024 instances, 512 visible per view, GPU p95 moved from 0.1170 ms on `619ba78` to 0.1176 ms. Serial wall p95 rose from 0.4984 to 1.0287 ms. Three additional runs of the new revision measured 1.0012, 0.4391 and 0.4620 ms. The tail varied enough to warrant a longer alternating comparison before attributing a change to the implementation.
+
+On the separate 240-frame direct SDR street route at 3840×2160, GPU p95 measured 0.54 ms before and 0.46 ms after. Serial wall p95 measured 1.20 and 1.08 ms respectively. Both runs passed the walk, enter, drive and goal checks. Neither short comparison establishes a speedup or a display rate.
+
+## Qualification boundary
+
+The [Level 3 record](capability-qualification-v1.md) needs a frozen budget, independently pinned representative workload, per-tier physical evidence, failure and recovery results, and review. No subsystem promotion follows from these checks alone. The [physical capture contract](physical-mac-performance-capture.md) accepts a supported profile on the available device. Neither a specific older OS installation nor a different chip model is a prerequisite for work on the current device.
