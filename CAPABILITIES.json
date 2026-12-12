@@ -170,11 +170,13 @@
     {
       "id": "core_math",
       "area": "core",
-      "summary": "The lab uses Swift SIMD vectors and includes a finite Double world-position value with relative Float conversion.",
-      "limitations": "There is no general transform/matrix/quaternion/spatial-query library, and existing simulation and rendering paths are not integrated with WorldPosition.",
+      "summary": "WorldPosition stores finite Double coordinates. Sector windows and render snapshots convert them to local Float coordinates within a caller-selected range. Snapshot poses interpolate in world space before per-view conversion.",
+      "limitations": "The street simulation still uses local coordinates. End-to-end continuity across game-defined origin changes needs consumer validation. The scene-specific math does not provide a general spatial-query library.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Sources/Core/WorldPosition.swift",
+        "Sources/Core/WorldSectorWindow.swift",
+        "Tests/Unit/RenderSceneSnapshotTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RenderSceneSnapshot.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift"
