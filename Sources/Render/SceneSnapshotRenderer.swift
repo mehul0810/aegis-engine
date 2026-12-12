@@ -939,6 +939,14 @@ public final class SceneSnapshotFrame {
         try withCommandEncoding { $0.encodeWaitForEvent(event, value: value) }
     }
 
+    /// Keep the tick's complete sector alive through submission using the frame's bounded
+    /// retention slots. Abandonment or Metal completion releases the reference.
+    package func retainSector<R: Sendable, C: Sendable, W: Sendable>(
+        _ snapshot: WorldSectorActivation<R, C, W>.Snapshot
+    ) throws {
+        _ = try retainUntilCompleted(snapshot)
+    }
+
     /// Presents a drawable after the frame's render and blit encoders.
     public func present(_ drawable: any MTLDrawable) throws {
         try withCommandEncoding { $0.present(drawable) }

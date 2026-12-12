@@ -48,6 +48,16 @@ the seam or applies the requested relocation/replacement. Replacement requires a
 content generation of the same sector; consumers request teleport separately. Consumers still own the actual player,
 camera, renderer, collision, and navigation state changes.
 
+### Opt-in tick activation
+
+Within the package, use one `WorldSectorActivation` per visible sector. The first resolved request
+for a tick fixes a complete snapshot for that tick. A missing or mismatched payload or an
+unrepresentable local origin retains the previous snapshot, including its frame origin. A retry
+requires a later tick. Stop the owner when the sector leaves the active set. Submitted frames
+use the existing [bounded frame lifetime](0136-generic-scene-frame-lifetime.md) to hold a snapshot
+across window eviction. This keeps platform types out of Core and leaves the public stream API
+unchanged. Consumers still own stream requests and resource budgeting beyond the window.
+
 ## Alternatives
 
 - An unversioned tuple does not reject stale collision or walkability data paired with new render

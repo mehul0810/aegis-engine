@@ -46,6 +46,7 @@ private final class SectorCollisionFixture: Sendable {
 
 private typealias QueryGeneration = WorldSectorGeneration<SceneMesh, SectorCollisionFixture, WalkabilityTile>
 private typealias QueryStream = WorldSectorStream<UInt64, QueryGeneration>
+private typealias QueryActivation = WorldSectorActivation<SceneMesh, SectorCollisionFixture, WalkabilityTile>
 
 private actor SectorQueryLoader {
     enum Failure: Error, Equatable { case unavailable }
@@ -1546,7 +1547,11 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for streamed-sector readback.")
         }
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        gate.signaledValue = 0
+        defer { gate.signaledValue = 1 }
         let origin = try XCTUnwrap(WorldPosition(meters: [1_000_000_000_000, 0, 0]))
+        let shifted = try XCTUnwrap(origin.offset(by: [-4, 0, 0]))
         let original = QueryStream.Request(id: 1, origin: origin, residentBytes: 64, generationID: 1)
         let replacement = QueryStream.Request(id: 1, origin: origin, residentBytes: 64, generationID: 2)
         let retryPrepared = expectation(description: "replacement components prepared before admission")
@@ -1562,8 +1567,12 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                                   retryPrepared: retryPrepared, originalRetired: originalRetired)
         })
 
+        let owner = QueryActivation(stream: stream, sectorID: original.id)
         try await stream.update([original])
         await stream.waitForLoads()
+        let initialID = await owner.beginTick(0, requesting: original, relativeTo: origin,
+                                              maximumAxisOffsetMeters: 4)?.generation.manifest.generationID
+        XCTAssertEqual(initialID, 1)
         try await stream.update([original, replacement])
         await stream.waitForLoads()
         let failure = await stream.loadError(for: replacement)
@@ -1576,8 +1585,13 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let pausedUsage = await stream.usage
         XCTAssertEqual(pausedUsage.residentBytes, 64)
         XCTAssertEqual(pausedUsage.loadingBytes, 64)
-        let paused = try await observeOriginalSector(stream, request: original, device: device)
-        XCTAssertGreaterThan(Int(paused.rgb.x), Int(paused.rgb.y) + 20)
+        let paused = try submitSector(await owner.beginTick(1, requesting: replacement, relativeTo: shifted,
+                                                           maximumAxisOffsetMeters: 4),
+                                      tick: 1, device: device)
+        let pausedRGB = try paused.readRGB()
+        XCTAssertEqual(paused.consumerIDs, [1, 1, 1])
+        XCTAssertEqual(paused.frameOrigin, origin)
+        XCTAssertGreaterThan(Int(pausedRGB.x), Int(pausedRGB.y) + 20)
         XCTAssertNil(paused.hit)
         XCTAssertEqual(paused.route, .path([[0, 0], [1, 0], [2, 0]]))
 
@@ -1589,12 +1603,34 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let ambiguous = await stream.payload(for: original.id)
         XCTAssertNil(ambiguous, "An unqualified sector lookup must never choose between two generations.")
 
+        // Both generations are resident. Only the local-frame limit changes on retry.
+        weak var held = await owner.beginTick(2, requesting: replacement, relativeTo: shifted,
+                                              maximumAxisOffsetMeters: 3)
+        let rejected = try submitSector(held, tick: 2, device: device, waitFor: gate)
+        XCTAssertEqual(rejected.consumerIDs, [1, 1, 1])
+        XCTAssertEqual(rejected.frameOrigin, origin)
+        XCTAssertNil(rejected.hit)
+        XCTAssertEqual(rejected.route, paused.route)
+
+        let next = await owner.beginTick(3, requesting: replacement, relativeTo: shifted,
+                                         maximumAxisOffsetMeters: 4)
+        XCTAssertEqual(next?.generation.manifest.generationID, 2)
+        XCTAssertEqual(next?.frameOrigin, shifted)
+        XCTAssertEqual(next?.localOrigin, [4, 0, 0])
         try await stream.update([replacement])
+        XCTAssertNotEqual(rejected.frame.status, .completed)
+        XCTAssertNotNil(held, "Eviction released the generation used by a pending frame")
+        gate.signaledValue = 1
+        let rejectedRGB = try rejected.readRGB()
+        XCTAssertEqual(rejectedRGB, pausedRGB)
         await fulfillment(of: [originalRetired], timeout: 10)
+        XCTAssertNil(held, "A retired frame kept the old generation alive")
         let retired = await stream.payload(for: original)
         XCTAssertNil(retired)
-        let committed = try observeSector(await stream.payload(for: original.id), generation: 2, device: device)
-        XCTAssertGreaterThan(Int(committed.rgb.y), Int(committed.rgb.x) + 20)
+        let committed = try submitSector(next, tick: 3, device: device)
+        XCTAssertEqual(committed.consumerIDs, [2, 2, 2])
+        let committedRGB = try committed.readRGB()
+        XCTAssertGreaterThan(Int(committedRGB.y), Int(committedRGB.x) + 20)
         let hit = try XCTUnwrap(committed.hit)
         XCTAssertEqual(hit.fraction, 0.25, accuracy: 0.03)
         XCTAssertLessThan(hit.normal.x, -0.9)
@@ -1602,46 +1638,66 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         let committedUsage = await stream.usage
         XCTAssertEqual(committedUsage.residentBytes, 64)
         XCTAssertEqual(committedUsage.loadingBytes, 0)
+        await owner.stop()
         try await stream.update([])
         let finalUsage = await stream.usage
         XCTAssertEqual(finalUsage.residentBytes, 0)
         XCTAssertEqual(finalUsage.loadingBytes, 0)
 
         let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
-        print("Streamed sector observers: fixture=sector-retry-observers-v1 revision=\(revision) "
-              + "device=\(device.name) pausedRGB=\(paused.rgb) pausedRoute=\(paused.route) pausedHit=\(paused.hit != nil) "
-              + "committedRGB=\(committed.rgb) committedRoute=\(committed.route) committedHitFraction=\(hit.fraction) "
+        let observations = [paused, rejected, committed]
+        let ids = observations.map { $0.consumerIDs.map { String($0) }.joined(separator: "/") }
+        let origins = observations.map { String($0.frameOrigin.meters.x) }
+        print("Streamed sector observers: fixture=sector-retry-observers-v2 revision=\(revision) "
+              + "device=\(device.name) consumerIDs=\(ids.joined(separator: ",")) originX=\(origins.joined(separator: ",")) "
+              + "pausedRGB=\(pausedRGB) pausedRoute=\(paused.route) pausedHit=\(paused.hit != nil) "
+              + "rejectedRGB=\(rejectedRGB) rejectedRoute=\(rejected.route) rejectedHit=\(rejected.hit != nil) "
+              + "committedRGB=\(committedRGB) committedRoute=\(committed.route) committedHitFraction=\(hit.fraction) "
               + "reservedBytes=\(pausedUsage.residentBytes + pausedUsage.loadingBytes),\(overlapUsage.residentBytes),"
               + "\(committedUsage.residentBytes),\(finalUsage.residentBytes)")
     }
 
-    // Keep the old payload's strong reference scoped to this readback and query.
-    private func observeOriginalSector(_ stream: QueryStream, request: QueryStream.Request,
-                                       device: any MTLDevice) async throws
-    -> (rgb: SIMD3<UInt8>, hit: PhysicsHit?, route: WalkabilityTile.QueryResult) {
-        try observeSector(await stream.payload(for: request), generation: request.generationID, device: device)
+    private struct SectorObservation {
+        let consumerIDs: [UInt64]
+        let frameOrigin: WorldPosition
+        let frame: SceneSnapshotFrame
+        let readback: any MTLBuffer
+        let hit: PhysicsHit?
+        let route: WalkabilityTile.QueryResult
+
+        func readRGB() throws -> SIMD3<UInt8> {
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
+            let pixels = readback.contents().assumingMemoryBound(to: UInt8.self)
+            let center = (32 * 64 + 32) * 4
+            return SIMD3(pixels[center + 2], pixels[center + 1], pixels[center])
+        }
     }
 
-    private func observeSector(_ payload: QueryGeneration?, generation: UInt64, device: any MTLDevice) throws
-    -> (rgb: SIMD3<UInt8>, hit: PhysicsHit?, route: WalkabilityTile.QueryResult) {
-        let sector = try XCTUnwrap(payload)
-        XCTAssertEqual(sector.manifest.generationID, generation)
-        let view = makeView(1, origin: sector.manifest.origin)
+    private func submitSector(_ active: QueryActivation.Snapshot?, tick: UInt64, device: any MTLDevice,
+                              waitFor gate: (any MTLEvent)? = nil) throws -> SectorObservation {
+        let active = try XCTUnwrap(active)
+        let sector = active.generation
+        let view = makeView(1, origin: active.frameOrigin, cameraX: Double(active.localOrigin.x))
         let instance = makeInstance(2, mesh: 3, x: sector.manifest.origin.meters.x, mask: 1, z: -3)
-        let snapshot = makeSnapshot(frameIdentifier: generation, views: [view], instances: [instance])
+        let snapshot = makeSnapshot(frameIdentifier: tick, views: [view], instances: [instance])
         let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
                                                  meshes: [.init(identifier: identifier(3), mesh: sector.render.payload)])
-        let size = 64
-        let frame = try render(renderer, snapshot: snapshot, view: view.identifier, layerMask: 1, device: device, size: size)
+        let frame = try submitReadback(renderer, snapshot: snapshot, view: view.identifier,
+                                       layerMask: 1, device: device, size: 64) { frame in
+            try frame.retainSector(active)
+            if let gate { try frame.wait(for: gate, value: 1) }
+        }
         XCTAssertEqual(frame.statistics.submittedInstances, 1)
         XCTAssertEqual(frame.statistics.drawCalls, 1)
-        let center = (size / 2 * size + size / 2) * 4
-        let rgb = SIMD3(frame.pixels[center + 2], frame.pixels[center + 1], frame.pixels[center])
         let collision = sector.collision.payload
         let hit = try collision.world.castDynamic(collision.probe, displacement: [4, 0, 0])
         if let hit { XCTAssertEqual(hit.body, collision.obstacle) }
         let route = sector.walkability.payload.route(from: [0, 0], to: [2, 0], maximumExpansions: 3)
-        return (rgb, hit, route)
+        let ids = [sector.render.revision.generationID, sector.collision.revision.generationID,
+                   sector.walkability.revision.generationID]
+        return SectorObservation(consumerIDs: ids, frameOrigin: active.frameOrigin, frame: frame.frame,
+                                 readback: frame.readback, hit: hit, route: route)
     }
 
     func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
@@ -1893,6 +1949,21 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                         view: SceneRenderIdentifier, layerMask: UInt64,
                         device: any MTLDevice, size: Int,
                         maximumProjectedErrorPixels: Float? = nil) throws -> (pixels: [UInt8], statistics: SceneSnapshotRenderStatistics) {
+        let (frame, readback, statistics) = try submitReadback(
+            renderer, snapshot: snapshot, view: view, layerMask: layerMask, device: device, size: size,
+            maximumProjectedErrorPixels: maximumProjectedErrorPixels
+        )
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
+        let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
+        return (Array(UnsafeBufferPointer(start: bytes, count: size * 4 * size)), statistics)
+    }
+
+    private func submitReadback(_ renderer: SceneSnapshotRenderer, snapshot: RenderSceneSnapshot,
+                                view: SceneRenderIdentifier, layerMask: UInt64, device: any MTLDevice,
+                                size: Int, maximumProjectedErrorPixels: Float? = nil,
+                                prepare: (SceneSnapshotFrame) throws -> Void = { _ in }) throws
+    -> (frame: SceneSnapshotFrame, readback: any MTLBuffer, statistics: SceneSnapshotRenderStatistics) {
         let rowBytes = size * 4
         guard let color = makeTarget(device: device, format: .bgra8Unorm_srgb, size: size),
               let depth = makeTarget(device: device, format: StreetRenderer.depthFormat, size: size),
@@ -1901,6 +1972,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
         let pass = makePass(color: color, depth: depth)
         let frame = try renderer.beginFrame()
+        try prepare(frame)
         let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: view,
                                              layerMask: layerMask, pass: pass, frame: frame,
                                              maximumProjectedErrorPixels: maximumProjectedErrorPixels)
@@ -1912,10 +1984,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                       destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size)
         }
         try frame.submit()
-        try frame.waitUntilCompleted()
-        XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
-        let bytes = readback.contents().assumingMemoryBound(to: UInt8.self)
-        return (Array(UnsafeBufferPointer(start: bytes, count: rowBytes * size)), statistics)
+        return (frame, readback, statistics)
     }
 
     private func countDominant(_ pixels: [UInt8], size: Int, channel: Int, leftHalf: Bool) -> Int {

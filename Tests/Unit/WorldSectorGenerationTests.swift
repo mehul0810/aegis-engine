@@ -477,6 +477,60 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(usage.loadingCount, 0)
     }
 
+    func testSectorActivationKeepsOneGenerationAndOriginUntilNextValidTick() async throws {
+        let loader = ReplacementRecoveryLoader()
+        let stream = try XCTUnwrap(Generation.makeValidatedStream(
+            maximumSectors: 2, maximumSectorBytes: 64, maximumResidentBytes: 128, maximumConcurrentLoads: 1
+        ) { try await loader.load($0) })
+        let old = try FixtureFactory.request(index: 1, count: 5)
+        let next = try FixtureFactory.request(index: 1, count: 5, generationID: 2)
+        let owner = WorldSectorActivation(stream: stream, sectorID: old.id)
+        let shifted = try XCTUnwrap(old.origin.offset(by: [-4, 0, 0]))
+
+        try await stream.update([old])
+        await stream.waitForLoads()
+        let first = await owner.beginTick(0, requesting: old, relativeTo: old.origin, maximumAxisOffsetMeters: 4)
+        let original = try XCTUnwrap(first)
+        XCTAssertEqual(original.generation.manifest.generationID, 1)
+        XCTAssertEqual(original.localOrigin, .zero)
+        try await stream.update([old, next])
+        await stream.waitForLoads()
+        let failed = await owner.beginTick(1, requesting: next, relativeTo: shifted, maximumAxisOffsetMeters: 4)
+        XCTAssertTrue(failed === original)
+
+        try await stream.update([old, next], retryFailedLoads: true)
+        await stream.waitForLoads()
+        let usage = await stream.usage
+        XCTAssertEqual(usage.residentBytes, 128)
+        // A qualified lookup uses ID and generation. A stale request must still fail manifest validation.
+        let stale = Stream.Request(id: next.id, origin: shifted, residentBytes: 64, generationID: 2)
+        let mismatched = await owner.beginTick(2, requesting: stale, relativeTo: shifted, maximumAxisOffsetMeters: 4)
+        XCTAssertTrue(mismatched === original)
+        let rejected = await owner.beginTick(3, requesting: next, relativeTo: shifted, maximumAxisOffsetMeters: 3)
+        XCTAssertTrue(rejected === original)
+        let sameTick = await owner.beginTick(3, requesting: next, relativeTo: shifted, maximumAxisOffsetMeters: 4)
+        XCTAssertTrue(sameTick === original)
+
+        let retry = await owner.beginTick(4, requesting: next, relativeTo: shifted, maximumAxisOffsetMeters: 4)
+        let activated = try XCTUnwrap(retry)
+        XCTAssertEqual(activated.frameOrigin, shifted)
+        XCTAssertEqual(activated.localOrigin, [4, 0, 0])
+        let expected = WorldSectorComponentRevision(manifest: try FixtureFactory.manifest(
+            index: 1, count: 5, generationID: 2
+        ))
+        XCTAssertEqual(activated.generation.render.revision, expected)
+        XCTAssertEqual(activated.generation.collision.revision, expected)
+        XCTAssertEqual(activated.generation.walkability.revision, expected)
+        let late = await owner.beginTick(2, requesting: old, relativeTo: old.origin, maximumAxisOffsetMeters: 4)
+        XCTAssertNil(late)
+        let frozen = await owner.beginTick(4, requesting: old, relativeTo: old.origin, maximumAxisOffsetMeters: 4)
+        XCTAssertTrue(frozen === activated)
+        await owner.stop()
+        let stopped = await owner.beginTick(5, requesting: next, relativeTo: shifted, maximumAxisOffsetMeters: 4)
+        XCTAssertNil(stopped)
+        try await stream.update([])
+    }
+
     func testFailedReplacementKeepsVisibleGenerationAndRecoversOnExplicitRetry() async throws {
         let loader = ReplacementRecoveryLoader()
         let stream = try XCTUnwrap(Generation.makeValidatedStream(maximumSectors: 2, maximumSectorBytes: 64,

@@ -247,3 +247,66 @@ public struct WorldSectorGeneration<Render: Sendable, Collision: Sendable, Walka
                                         load: load)
     }
 }
+
+/// One activation owner per visible sector. Keep both requests in the stream until the
+/// replacement is visible. Submitted frames can retain the old snapshot beyond window eviction.
+package actor WorldSectorActivation<Render: Sendable, Collision: Sendable, Walkability: Sendable> {
+    package typealias Generation = WorldSectorGeneration<Render, Collision, Walkability>
+    package typealias Stream = WorldSectorStream<UInt64, Generation>
+
+    package final class Snapshot: Sendable {
+        package let generation: Generation
+        package let frameOrigin: WorldPosition
+        package let localOrigin: SIMD3<Float>
+
+        fileprivate init(generation: Generation, frameOrigin: WorldPosition, localOrigin: SIMD3<Float>) {
+            self.generation = generation
+            self.frameOrigin = frameOrigin
+            self.localOrigin = localOrigin
+        }
+    }
+
+    private let stream: Stream
+    private let sectorID: UInt64
+    private var lastTick: UInt64?
+    private var visible: Snapshot?
+    private var stopped = false
+
+    package init(stream: Stream, sectorID: UInt64) {
+        self.stream = stream
+        self.sectorID = sectorID
+    }
+
+    /// Pass the returned value to all three consumers. A failed activation freezes the
+    /// previous local frame as well as the content. Retry on a later tick.
+    package func beginTick(_ tick: UInt64, requesting request: Stream.Request,
+                           relativeTo origin: WorldPosition, maximumAxisOffsetMeters: Double) async -> Snapshot? {
+        guard !stopped, request.id == sectorID else { return nil }
+        let candidate = await stream.payload(for: request)
+        // The stream lookup can suspend. Never publish over a newer tick or after shutdown.
+        guard !stopped else { return nil }
+        if let lastTick, tick <= lastTick { return tick == lastTick ? visible : nil }
+        lastTick = tick
+
+        guard let candidate, Generation.matches(request: request, payload: candidate),
+              let local = candidate.manifest.localOrigin(relativeTo: origin,
+                                                         maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+        else { return visible }
+        if let visible {
+            let active = visible.generation.manifest
+            if active == candidate.manifest {
+                if visible.frameOrigin == origin { return visible }
+            } else if active.transitionDecision(to: candidate.manifest, intent: .generationReplacement,
+                                                destinationReady: true) != .replaceGeneration {
+                return visible
+            }
+        }
+        visible = Snapshot(generation: candidate, frameOrigin: origin, localOrigin: local)
+        return visible
+    }
+
+    package func stop() {
+        stopped = true
+        visible = nil
+    }
+}
