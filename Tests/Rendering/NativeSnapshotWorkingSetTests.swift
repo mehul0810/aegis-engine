@@ -138,6 +138,83 @@ final class NativeSnapshotWorkingSetTests: XCTestCase {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+    func testDrainedResizeRecoversFromOverlapAndPreservesImpossibleRequest() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device is required") }
+        let allocationLimit = 1_048_576
+        // Ask the real graph to report planning and reconciliation for both extents.
+        func actual(_ side: Int) throws -> (planned: Int, allocated: Int) {
+            let initial = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                width: 16, height: 16, allocationBudgetBytes: allocationLimit)
+            var observed: [Int] = []
+            let temporary = try initial.resized(width: side, height: side, observingHeapBytes: { observed.append($0) })
+            XCTAssertEqual(observed.first, temporary.plannedHeapByteCount)
+            XCTAssertEqual(observed.max(), max(temporary.plannedHeapByteCount, temporary.allocatedByteCount))
+            return (temporary.plannedHeapByteCount, temporary.allocatedByteCount)
+        }
+        let small = try actual(32)
+        let large = try actual(64)
+        let cap = max(small.allocated, large.allocated)
+        let shared = try budget(cap)
+        let workingSet = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+            maximumTargetAllocationBytes: cap, maximumTargetResidencyBytes: cap, sharedBudget: shared)
+        var current: SceneSnapshotRenderTargetSet? = try .init(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: cap, residencyBudget: workingSet.targetBudget)
+        func advance(_ width: Int, _ height: Int, _ drained: Bool) throws {
+            let next = try SnapshotTargetRecovery.resize(current: &current, width: width, height: height,
+                                                          device: device, workingSet: workingSet,
+                                                          submissionsDrained: drained)
+            current = next
+        }
+        let firstBytes = try XCTUnwrap(current).allocatedByteCount
+        var failedSizes: [Int] = []
+        XCTAssertThrowsError(try XCTUnwrap(current).resized(width: 64, height: 64,
+                                                            observingHeapBytes: { failedSizes.append($0) }))
+        XCTAssertEqual(failedSizes.first, large.planned)
+        XCTAssertEqual(failedSizes.max(), failedSizes.last)
+        XCTAssertThrowsError(try advance(64, 64, false))
+        XCTAssertEqual(current?.width, 32)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, firstBytes)
+        do {
+            let retained = try XCTUnwrap(current)
+            XCTAssertThrowsError(try advance(64, 64, true))
+            XCTAssertTrue(current === retained)
+            XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, firstBytes)
+        }
+        try advance(64, 64, true)
+        let secondBytes = try XCTUnwrap(current).allocatedByteCount
+        XCTAssertEqual(current?.width, 64)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, secondBytes)
+        try advance(32, 32, true)
+        XCTAssertEqual(current?.width, 32)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, firstBytes)
+        XCTAssertThrowsError(try advance(16_384, 16_384, true))
+        XCTAssertEqual(current?.width, 32)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, firstBytes)
+        current = nil
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testExternalTextureRemainsChargedDuringResizeRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device is required") }
+        let probe = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                     width: 64, height: 64, allocationBudgetBytes: 1_048_576)
+        let cap = probe.allocatedByteCount
+        let shared = try budget(cap)
+        let workingSet = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+            maximumTargetAllocationBytes: cap, maximumTargetResidencyBytes: cap, sharedBudget: shared)
+        var current: SceneSnapshotRenderTargetSet? = try .init(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 64, height: 64, allocationBudgetBytes: cap, residencyBudget: workingSet.targetBudget)
+        var texture: (any MTLTexture)? = try XCTUnwrap(current).colorTexture
+        XCTAssertThrowsError(try SnapshotTargetRecovery.resize(current: &current, width: 32, height: 32,
+                                                               device: device, workingSet: workingSet,
+                                                               submissionsDrained: true))
+        XCTAssertNotNil(texture)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, cap)
+        texture = nil
+        current = nil
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
     func testRendererAndResizedTargetRetireWithNativeHost() async throws {
         guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
             throw XCTSkip("Metal and shared events are required")

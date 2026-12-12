@@ -38,10 +38,18 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     private let allocation: RenderGraphTextureAllocation
     private let residencyReservation: SceneSnapshotRenderTargetResidencyBudget.Reservation
 
-    public init(device: any MTLDevice, colorPixelFormat: MTLPixelFormat,
-                width: Int, height: Int,
-                allocationBudgetBytes: Int = SceneSnapshotRenderTargetSet.defaultAllocationBudgetBytes,
-                residencyBudget: SceneSnapshotRenderTargetResidencyBudget? = nil) throws {
+    public convenience init(device: any MTLDevice, colorPixelFormat: MTLPixelFormat,
+                            width: Int, height: Int,
+                            allocationBudgetBytes: Int = SceneSnapshotRenderTargetSet.defaultAllocationBudgetBytes,
+                            residencyBudget: SceneSnapshotRenderTargetResidencyBudget? = nil) throws {
+        try self.init(device: device, colorPixelFormat: colorPixelFormat, width: width, height: height,
+                      allocationBudgetBytes: allocationBudgetBytes, residencyBudget: residencyBudget,
+                      observingHeapBytes: { _ in })
+    }
+
+    private init(device: any MTLDevice, colorPixelFormat: MTLPixelFormat, width: Int, height: Int,
+                 allocationBudgetBytes: Int, residencyBudget: SceneSnapshotRenderTargetResidencyBudget?,
+                 observingHeapBytes: (Int) -> Void) throws {
         guard (1...RenderGraphTextureDescriptor.maximumDimension).contains(width),
               (1...RenderGraphTextureDescriptor.maximumDimension).contains(height) else {
             throw SceneSnapshotRenderTargetError.invalidDimensions
@@ -106,8 +114,10 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
         var reservation: SceneSnapshotRenderTargetResidencyBudget.Reservation?
         do {
             guard let value = try plan.allocateTextures(device: device, reserveBeforeAllocation: { bytes in
+                observingHeapBytes(bytes)
                 reservation = try selectedResidencyBudget.reserve(bytes)
             }, reconcileHeapBytes: { bytes in
+                observingHeapBytes(bytes)
                 guard let reservation else { throw SceneSnapshotRenderTargetError.allocationFailed }
                 try reservation.resize(to: bytes)
             }) else {
@@ -150,11 +160,22 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     /// Returns this generation when the extent is unchanged, otherwise allocates a new one.
     /// Both generations can coexist while commands using the old generation complete.
     public func resized(width: Int, height: Int) throws -> SceneSnapshotRenderTargetSet {
-        guard width != self.width || height != self.height else { return self }
+        try resized(width: width, height: height, observingHeapBytes: { _ in })
+    }
+
+    /// Reports the graph's actual planned and reconciled requirements before each
+    /// reservation. The observer is synchronous and cannot change admission.
+    package func resized(width: Int, height: Int, observingHeapBytes: (Int) -> Void) throws
+        -> SceneSnapshotRenderTargetSet {
+        guard width != self.width || height != self.height else {
+            observingHeapBytes(max(plannedHeapByteCount, allocatedByteCount))
+            return self
+        }
         return try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: colorPixelFormat,
                                                width: width, height: height,
                                                allocationBudgetBytes: allocationBudgetBytes,
-                                               residencyBudget: residencyBudget)
+                                               residencyBudget: residencyBudget,
+                                               observingHeapBytes: observingHeapBytes)
     }
 
     public func makeRenderPassDescriptor(clearColor: MTLClearColor = MTLClearColorMake(0, 0, 0, 1))

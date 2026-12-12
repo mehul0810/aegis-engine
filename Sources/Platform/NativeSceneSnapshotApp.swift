@@ -148,6 +148,71 @@ struct SnapshotTargetResizeRetryGate {
     }
 }
 
+/// A drained, explicitly budgeted host can release its own old generation after
+/// an overlap denial. The ledger stays authoritative for all other owners.
+enum SnapshotTargetRecovery {
+    static func resize(current: inout SceneSnapshotRenderTargetSet?, width: Int, height: Int,
+                       device: any MTLDevice, workingSet: NativeSceneSnapshotWorkingSet?,
+                       submissionsDrained: Bool) throws -> SceneSnapshotRenderTargetSet {
+        func allocate(_ width: Int, _ height: Int) throws -> SceneSnapshotRenderTargetSet {
+            try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                width: width, height: height,
+                allocationBudgetBytes: workingSet?.maximumTargetAllocationBytes
+                    ?? SceneSnapshotRenderTargetSet.defaultAllocationBudgetBytes,
+                residencyBudget: workingSet?.targetBudget)
+        }
+        var observedBytes = 0
+        do {
+            return try current?.resized(width: width, height: height, observingHeapBytes: {
+                observedBytes = max(observedBytes, $0)
+            }) ?? allocate(width, height)
+        } catch let failure as SceneSnapshotRenderTargetError {
+            switch failure {
+            case .residencyBudgetExceeded, .sharedResidencyBudgetExceeded: break
+            default: throw failure
+            }
+            guard let workingSet, submissionsDrained, current != nil,
+                  current?.residencyBudget === workingSet.targetBudget,
+                  isKnownUniquelyReferenced(&current) else { throw failure }
+            let oldWidth = current!.width
+            let oldHeight = current!.height
+            let oldBytes = current!.allocatedByteCount
+            guard observedBytes > 0 else { throw failure }
+            let planned = observedBytes
+            let targets = workingSet.targetBudget.reservedByteCount
+            let snapshot = workingSet.sharedBudget.snapshot
+            let limits = workingSet.sharedBudget.limits
+            // Check all counters before subtraction. Shared changes can race this
+            // observation, so the eventual reservation still decides admission.
+            guard targets >= oldBytes, snapshot.resident.estimatedByteCount >= oldBytes,
+                  snapshot.currentEstimatedByteCount >= oldBytes, snapshot.liveLeaseCount > 0,
+                  targets - oldBytes <= workingSet.targetBudget.maximumByteCount,
+                  planned <= workingSet.targetBudget.maximumByteCount - (targets - oldBytes),
+                  snapshot.resident.estimatedByteCount - oldBytes <= limits.maximumResidentEstimatedBytes,
+                  planned <= limits.maximumResidentEstimatedBytes - (snapshot.resident.estimatedByteCount - oldBytes),
+                  snapshot.currentEstimatedByteCount - oldBytes <= limits.maximumTotalEstimatedBytes,
+                  planned <= limits.maximumTotalEstimatedBytes - (snapshot.currentEstimatedByteCount - oldBytes),
+                  snapshot.liveLeaseCount - 1 < limits.maximumLiveLeaseCount else { throw failure }
+
+            let oldTarget = { [weak current] in current }
+            current = nil
+            if let retained = oldTarget() {
+                current = retained
+                throw failure
+            }
+            do {
+                return try allocate(width, height)
+            } catch {
+                // Recreate the previous extent if capacity and allocation permit.
+                // External textures and heaps retain their original charge and can
+                // prevent either allocation. Never bypass those reservations.
+                current = try? allocate(oldWidth, oldHeight)
+                throw error
+            }
+        }
+    }
+}
+
 struct SnapshotTargetResizeTiming {
     private struct Extent: Equatable {
         let width: Int
@@ -501,7 +566,7 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
 
     private func targetSet(width: Int, height: Int, device: any MTLDevice)
         -> SceneSnapshotRenderTargetSet? {
-        if let targets, targets.width == width, targets.height == height {
+        if targets?.width == width, targets?.height == height {
             resizeTiming.clear()
             return targets
         }
@@ -515,12 +580,9 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
 
         let allocationStart = ProcessInfo.processInfo.systemUptime
         do {
-            let next = try targets?.resized(width: width, height: height)
-                ?? SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
-                                                width: width, height: height,
-                                                allocationBudgetBytes: workingSet?.maximumTargetAllocationBytes
-                                                    ?? SceneSnapshotRenderTargetSet.defaultAllocationBudgetBytes,
-                                                residencyBudget: workingSet?.targetBudget)
+            let next = try SnapshotTargetRecovery.resize(current: &targets, width: width, height: height,
+                                                         device: device, workingSet: workingSet,
+                                                         submissionsDrained: submissions.canReplaceTargetGeneration)
             self.targets = next
             resizeRetryGate.recordSuccess()
             let now = ProcessInfo.processInfo.systemUptime
