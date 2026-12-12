@@ -154,14 +154,20 @@
     {
       "id": "entity_component_system",
       "area": "simulation",
-      "summary": "Core includes an internal generational entity identity registry with bounded capacity and stale-handle rejection.",
-      "limitations": "No public data-oriented component storage, archetype/chunk layout, query system, or deferred structural-change pipeline is implemented. The street lab still uses direct simulation state and fixed scene structures; it does not expose a scalable ECS.",
+      "summary": "EntitySimulation exposes a bounded, single-owner store with generation-checked handles, absolute poses, cell membership and activation. Fixed ticks query selected cells in caller order, sort by slot, rebase local positions and validate mutations before committing. The interaction lab transfers a simulated body across cells.",
+      "limitations": "Each store allows up to 10,000 registered entities. Games choose cell boundaries, clocks and inter-store identities. Candidate work includes dormant members of selected cells. There are no arbitrary component queries, persistent handles, parallel system scheduling or transactions across physics and streaming.",
       "evidence": [
         "Sources/Core/Simulation.swift",
-        "Documentation/architecture/runtime-plan.md"
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Core/EntitySimulation.swift",
+        "Sources/Core/EntityRegistry.swift",
+        "Tests/Unit/EntitySimulationTests.swift",
+        "Samples/NativeWindow/InteractionSimulation.swift",
+        "Documentation/adr/0163-active-cell-simulation-ticks.md",
+        "Documentation/development/interaction-lab.md"
       ],
-      "maturityLevel": 0,
-      "maturity": "planned",
+      "maturityLevel": 1,
+      "maturity": "experimental",
       "dependencies": [
         "core_math",
         "engine_lifecycle",
@@ -390,7 +396,7 @@
     {
       "id": "generic_world_streaming",
       "area": "world",
-      "summary": "A Core window reconciles game-selected sectors with explicit floating-origin conversion. An opt-in asynchronous actor reserves pending and resident payloads against local limits and an optional shared ledger, discards obsolete results and supports explicit retries. A pressure-aware update can defer, cancel and evict caller-designated optional sector generations within policy limits. The versioned in-memory sector manifest tags renderer, collision and walkability values as one complete generation, declares bounded reciprocal seams, and lets callers stage replacements under the same budget.",
+      "summary": "A Core window reconciles game-selected sectors with explicit floating-origin conversion. An opt-in asynchronous actor reserves pending and resident payloads against local limits and an optional shared ledger, discards obsolete results and supports explicit retries. A pressure-aware update can defer, cancel and evict caller-designated optional sector generations within policy limits. The versioned in-memory sector manifest tags renderer, collision and walkability values as one complete generation, declares bounded reciprocal seams, and lets callers stage replacements under the same budget. Synchronous queue saturation defers unscheduled requests without holding staging leases. A later update or load retirement retries in caller order. Loader errors and rejected memory admissions still require an explicit retry.",
       "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route decodes bundled sector mesh packs on demand, validates their reservations, and uploads or evicts their GPU handles before changing the view. An eight-cycle offscreen report checks forward and reverse crossings, peak logical residency and byte-identical resets. The same report verifies a compiled storefront at the goal, tests its eviction with two submitted commands, and records physical footprint, Metal allocation and CPU update time by mutation. The candidate consumer compares culled Metal readbacks from two distant active windows against full submission. The package-only activation owner binds one generation and origin per tick. A synthetic offscreen fixture checks Metal readback, Jolt sweep, tile route and pending-frame retention across a failed activation and retry. The native streamed sample stages one handle, lane interval and reference tile for the current sector. The scene session validates installed handles before committing all three. A separate native-session fixture exercises a Jolt sweep, tile query and Metal readbacks across rejection and retry. The sample uses fixed bundled content and has no general collision or navigation loader. Generic stream/window APIs preserve permissive validators for compatibility, so manifest consumers must use the validated factory or supply the matcher. Native traversal, physical residency and GPU upload hitches remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
@@ -558,7 +564,7 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries.",
+      "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries. Box creation accepts bounded friction and restitution and preserves both when cloning a world. The snapshot interaction lab replays dynamic box contacts and cell transfers.",
       "limitations": "The Jolt bridge is not production validated. Swift serializes individual operations per world and synchronously hands off one fixed step at a time; callers own thread scheduling and must order a whole multi-call tick themselves. A process-wide cap of eight active worlds bounds the fixed 16 MiB scratch-buffer reservation per world (128 MiB at the cap), and world creation/cloning fail with capacityReached at admission limits. This does not account for all Jolt world/body memory or unqualified low-level allocator failures, and the scratch allocator still aborts if a single update exceeds its buffer. Process-global factory coexistence is unresolved. Virtual controllers are limited to 16 per world, world-Y gravity, and non-clonable characters. Vehicle traction, dense-contact recovery, game animation integration, and route performance remain open.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
@@ -570,7 +576,10 @@
         "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
         "Tests/Physics/PhysicsWorldTests.swift",
         "Documentation/adr/0086-jolt-experimental-evaluation.md",
-        "Documentation/adr/0090-physics-world-lifecycle-budget.md"
+        "Documentation/adr/0090-physics-world-lifecycle-budget.md",
+        "Documentation/adr/0162-box-contact-surfaces.md",
+        "Samples/NativeWindow/InteractionSimulation.swift",
+        "Documentation/development/interaction-lab.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -633,7 +642,7 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness.",
-      "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic culling scans layer-visible instances on the CPU using conservative registered-mesh bounds and is disabled by default; generic LOD is a flat per-mesh group policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Spatial hierarchy, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, clustered lighting and local shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
+      "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic camera culling is disabled by default. Direct and scheduled passes can use a static CPU index for matching instance sets. Generic LOD remains a flat per-mesh policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Dynamic hierarchy updates, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, clustered lighting and local shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
         "Sources/Render/SceneMeshResourceTable.swift",
@@ -735,8 +744,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy.",
-      "limitations": "Generic camera-frustum culling and LOD selection are opt-in CPU paths that scan bounded submissions; there is no GPU visibility buffer, spatial hierarchy, occlusion, indirect rendering, generated LODs, transition fades, or production-scene acceptance. Street shadow-caster selection remains independent from camera visibility.",
+      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
+      "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No GPU visibility, occlusion, indirect rendering, automatic LOD generation, integrated hysteresis or production workload qualification. Shadow selection remains independent.",
       "evidence": [
         "Sources/Render/StreetFrustum.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift",
@@ -745,7 +754,13 @@
         "Documentation/adr/0008-cpu-frustum-visibility-reference.md",
         "Documentation/adr/0073-opt-in-screen-space-scene-lod.md",
         "Documentation/adr/0074-opt-in-generic-scene-frustum-culling.md",
-        "Documentation/architecture/render-roadmap.md"
+        "Documentation/architecture/render-roadmap.md",
+        "Sources/Render/SceneSnapshotCameraIndex.swift",
+        "Sources/Render/SceneSnapshotVisibilityIndex.swift",
+        "Benchmarks/GPU/SceneSnapshotReference.swift",
+        "Samples/NativeWindow/InteractionMetalCheck.swift",
+        "Documentation/adr/0165-snapshot-camera-index.md",
+        "Documentation/development/interaction-lab.md"
       ],
       "dependencies": [
         "generic_scene_render_snapshots",
@@ -972,16 +987,60 @@
       ]
     },
     {
+      "id": "native_snapshot_input",
+      "area": "input",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The generic snapshot host optionally collects keyboard and extended gamepad transitions for game-owned action bindings. The interaction lab consumes taps, remaps its launch controls and pauses on focus loss or disconnect.",
+      "limitations": "Up to four extended controllers and 256 queued events per drain. Overflow discards the partial batch and resets held state. The host temporarily owns element handlers. Synthetic replay and AppKit event injection do not verify physical controllers, reconnect behavior, sleep recovery or end-to-end latency.",
+      "evidence": [
+        "Sources/Core/ActionInput.swift",
+        "Sources/Platform/NativeSceneInput.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Samples/NativeWindow/SnapshotInteractionLab.swift",
+        "Tests/Unit/ActionInputTests.swift",
+        "Tests/Rendering/NativeSceneInputTests.swift",
+        "Scripts/test-demo-arguments.py",
+        "Documentation/adr/0164-native-scene-input.md",
+        "Documentation/development/interaction-lab.md"
+      ],
+      "dependencies": [
+        "engine_lifecycle"
+      ]
+    },
+    {
+      "id": "native_snapshot_overlay",
+      "area": "ui",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The opt-in AppKit snapshot overlay supports bounded HUD and menu text, named buttons, selection restoration, paging and high contrast. The interaction lab supplies pause, settings, control hints, remapping presets and timed crossing captions.",
+      "limitations": "The menu stack supports eight levels with twelve rows per page and text scaling up to 150%. Captions, bindings and persistence are game-owned. AppKit output is separate from Metal capture. Offscreen checks do not establish visible native presentation, physical input latency or production accessibility.",
+      "evidence": [
+        "Sources/Platform/NativeSceneOverlay.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Samples/NativeWindow/SnapshotInteractionLab.swift",
+        "Tests/Rendering/NativeSceneOverlayTests.swift",
+        "Scripts/test-demo-arguments.py",
+        "Documentation/adr/0166-snapshot-interaction.md",
+        "Documentation/development/interaction-lab.md"
+      ],
+      "dependencies": [
+        "engine_lifecycle"
+      ]
+    },
+    {
       "id": "gameplay_sdk_and_audio",
       "area": "gameplay",
       "maturityLevel": 0,
       "maturity": "planned",
-      "summary": "The current repository contains a single-purpose street lab and basic controls.",
-      "limitations": "No reusable genre-neutral character, vehicle, interaction, mission, save, UI, accessibility, audio, or multiplayer SDK is available.",
+      "summary": "The street lab has its own basic controls. The snapshot interaction lab uses game-owned actions, native menu navigation and fixed-step physics.",
+      "limitations": "The lab supplies an example interaction. No complete character, vehicle, mission, save, audio, multiplayer or general gameplay SDK is available.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Sources/Platform/NativeStreetApp.swift",
-        "Documentation/architecture/runtime-plan.md"
+        "Documentation/architecture/runtime-plan.md",
+        "Samples/NativeWindow/SnapshotInteractionLab.swift",
+        "Documentation/development/interaction-lab.md"
       ],
       "dependencies": [
         "engine_lifecycle",

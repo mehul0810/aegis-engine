@@ -12,6 +12,18 @@ Build narrow components around the same first authored route. Do not start a gen
 | Skeletal animation | Provide a generic consumer hook for an original game-supplied rigged player, without engine-owned or private game assets. Core now validates skeleton identity, joint order, transforms, and bounded skin influences and evaluates bind-relative palettes. GPU deformation, pose update ownership, and reset still need runtime integration. | Use a public synthetic rig and a non-box test actor. Validate malformed rigs and weight bounds, animated silhouette and motion in the renderer, camera/collision separation, lifecycle reset, and a visible native small-route run. Until then the box player is a lab placeholder and no rigged-player API is considered available. |
 | Math | SIMD vectors/matrices, transforms, quaternions, bounds, ray tests, interpolation and conversions as needed. A bounded `WorldPosition` foundation now stores finite absolute metres in Double precision and converts relative to a nearby origin into caller-budgeted Float coordinates. | Check conventions, precision loss and invalid/boundary inputs. The sector window uses game-defined origins to verify local placement. The generic scene uses per-view origins; validate simulation, asset placement and renderer continuity across sector boundaries. |
 
+## Game-owned interaction ticks
+
+The [interaction lab](../development/interaction-lab.md) maps window and
+controller events to game actions. It pauses the clock on focus loss, advances
+Jolt and commits bounded [entity changes](../../Sources/Core/EntitySimulation.swift)
+before presenting the resulting snapshot. The store owns transform, cell and
+activation data. It has no general archetype queries or persistent identities.
+A streaming consumer keeps the old generation visible until replacement
+admission succeeds. When the shared queue is full, resubmit the desired
+window on later ticks while `usage.deferredCount` is nonzero. See
+[ADR 0167](../adr/0167-deferred-sector-queue-admission.md).
+
 ## Session and scheduler diagnostics
 
 Run `AEGIS_TEST_WARMED_LIFECYCLE=1 swift test --filter testWarmedGenericHostSessionRetirementAndResize`

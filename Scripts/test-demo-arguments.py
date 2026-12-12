@@ -278,6 +278,17 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
+    def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):
+        result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,
+                                capture_output=True, text=True, timeout=20)
+        self.assertIn("Snapshot interaction check passed.", result.stdout)
+
+    @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
+    def test_snapshot_interaction_frame_changes(self):
+        result = subprocess.run([str(DEMO), "--snapshot-interaction-metal-check"], check=True,
+                                capture_output=True, text=True, timeout=30)
+        self.assertIn("Snapshot interaction Metal check passed.", result.stdout)
+
     def test_reference_walk_replays_curb_threshold_and_return(self):
         def replay():
             result = subprocess.run([str(DEMO), "--reference-walk-check"], check=True,
@@ -607,6 +618,7 @@ class DemoArgumentsTest(unittest.TestCase):
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
+                 ["--snapshot-interaction-lab", "--snapshot-lab"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
                  ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
                  ["--snapshot-weather-lab", "--record-presentation", "unused"],

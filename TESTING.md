@@ -10,10 +10,15 @@ On Apple Silicon, use Xcode with Swift 6 and run:
     python3 Scripts/test-physical-mac-frame-ledger.py
     python3 Scripts/test-report-physical-mac-captures.py
     swift run -c release aegis-benchmark --scene-environment-check
+    swift run -c release aegis-demo --snapshot-interaction-check
+    swift run -c release aegis-demo --snapshot-interaction-metal-check
+    swift run -c release aegis-benchmark --scene-snapshot-culling-report
     swift run -c release aegis-demo --adaptive-report
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-demo --window-smoke
     swift run -c release aegis-demo
+
+The [snapshot interaction lab](Documentation/development/interaction-lab.md) documents controls, failure cases, matching visibility checks and the limits of the offscreen evidence.
 
 Unit tests cover core behavior; security tests exercise bounded asset and scene-pack validation. GitHub Actions requires the regular SwiftPM test suite and an AddressSanitizer run of `AegisCoreTests` and `AegisPhysicsTests` on its macOS runner, covering asset input paths and the Swift-to-C++ Jolt bridge. The Metal benchmark needs a real device; it is offscreen and does not establish frame pacing or visual correctness. In the native sample, test walking, vehicle entry and exit, goal feedback, replay, and focus loss.
 

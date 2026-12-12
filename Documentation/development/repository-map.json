@@ -46,7 +46,32 @@
       "entry": "Sources/Core/ActionInput.swift",
       "tests": "Tests/Unit/ActionInputTests.swift",
       "docs": "Documentation/adr/0134-per-tick-action-input.md",
-      "scope": "Maps bounded key and controller events to game-defined actions on fixed simulation ticks. NativeStreetApp still handles its lab controls separately; it does not yet adapt native events to ActionInput."
+      "scope": "Maps bounded key and controller events to game-defined actions. The generic host can collect AppKit and extended gamepad events. Street controls remain separate."
+    },
+    {
+      "topic": "Snapshot input and menus",
+      "status": "Implemented",
+      "entry": "Samples/NativeWindow/SnapshotInteractionLab.swift",
+      "command": "swift run -c release aegis-demo --snapshot-interaction-check",
+      "tests": "Tests/Rendering/NativeSceneOverlayTests.swift",
+      "docs": "Documentation/development/interaction-lab.md",
+      "scope": "Windowless keyboard and controller event replay, session remapping, pause, captions and simulation recovery. Physical input and presentation need separate checks."
+    },
+    {
+      "topic": "Active cell simulation",
+      "status": "Implemented",
+      "entry": "Sources/Core/EntitySimulation.swift",
+      "tests": "Tests/Unit/EntitySimulationTests.swift",
+      "docs": "Documentation/adr/0163-active-cell-simulation-ticks.md",
+      "scope": "Synchronous game-selected cells, transforms, activation, deferred destruction and bounded updates per store."
+    },
+    {
+      "topic": "Snapshot camera index",
+      "status": "Implemented",
+      "entry": "Sources/Render/SceneSnapshotCameraIndex.swift",
+      "tests": "Tests/Rendering/SceneSnapshotRendererTests.swift",
+      "docs": "Documentation/adr/0165-snapshot-camera-index.md",
+      "scope": "Opt-in CPU index for unchanged instance sets with scan fallback after motion or rebasing."
     },
     {
       "topic": "Tile-local pathfinding reference",
@@ -69,7 +94,7 @@
       "entry": "Sources/Physics/Swift/PhysicsWorld.swift",
       "tests": "Tests/Physics/PhysicsWorldTests.swift",
       "docs": "Documentation/adr/0090-physics-world-lifecycle-budget.md",
-      "scope": "Experimental bounded Jolt box worlds and virtual capsule controllers; this is not a production vehicle or character-physics stack."
+      "scope": "Bounded Jolt box worlds with configurable contact surfaces and virtual capsule controllers. Production vehicle and character behavior remain open."
     },
     {
       "topic": "World streaming",
@@ -77,7 +102,7 @@
       "entry": "Sources/Core/WorldSectorStream.swift",
       "tests": "Tests/Unit/WorldSectorStreamTests.swift",
       "docs": "Documentation/adr/0088-bounded-engine-job-system.md",
-      "scope": "Experimental asynchronous sector loading with bounded admission and resident payload accounting. Games still choose world extent, partitioning, and loaders."
+      "scope": "Asynchronous sectors retry queue saturation on later updates. Payload failures need explicit retry. Games choose world extent, partitioning and loaders."
     },
     {
       "topic": "Static asset cooking",
@@ -117,7 +142,7 @@
     "Sources/Input": {
       "status": "Implemented elsewhere",
       "entry": "Sources/Core/ActionInput.swift",
-      "notes": "Action input types are owned by AegisCore; this placeholder is not a SwiftPM target."
+      "notes": "AegisCore owns action mapping and AegisPlatform collects keyboard and controller events."
     },
     "Sources/Navigation": {
       "status": "Implemented elsewhere",
@@ -142,8 +167,8 @@
     },
     "Sources/ECS": {
       "status": "Implemented elsewhere",
-      "entry": "Sources/Core/EntityRegistry.swift",
-      "notes": "Core has a bounded generational entity registry. Component storage and general ECS queries are not implemented."
+      "entry": "Sources/Core/EntitySimulation.swift",
+      "notes": "Core has a generational registry and bounded active-cell ticks. General component queries remain open."
     },
     "Sources/Geometry": {
       "status": "Implemented elsewhere",
@@ -287,6 +312,11 @@
       "status": "Reserved",
       "entry": "ROADMAP.md#pending-production-work",
       "notes": "There is no stable SDK layer; use the current SwiftPM products and the game-consumer gate."
+    },
+    "Sources/UI": {
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Platform/NativeSceneOverlay.swift",
+      "notes": "AegisPlatform owns a bounded snapshot HUD and menu overlay. The sample owns text and commands."
     }
   }
 }

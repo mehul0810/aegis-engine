@@ -9,7 +9,7 @@ enum SnapshotLabSceneError: Error {
 
 @MainActor
 enum SnapshotLabScene {
-    private static let viewID = SceneRenderIdentifier(rawValue: 1)!
+    static let viewID = SceneRenderIdentifier(rawValue: 1)!
     private static let floorMeshID = SceneRenderIdentifier(rawValue: 2)!
     private static let sphereMeshID = SceneRenderIdentifier(rawValue: 3)!
     private static let boxMeshID = SceneRenderIdentifier(rawValue: 4)!
@@ -37,7 +37,8 @@ enum SnapshotLabScene {
     }
 
     static func makeSnapshot(aspectRatio: Float, frameIdentifier: UInt64,
-                             elapsedSeconds: Double, weather: Bool = false) -> RenderSceneSnapshot? {
+                             elapsedSeconds: Double, weather: Bool = false,
+                             interactivePose: SceneRenderPose? = nil) -> RenderSceneSnapshot? {
         guard !weather || (elapsedSeconds.isFinite && elapsedSeconds >= 0) else { return nil }
         let origin = WorldPosition(meters: .zero)!
         let halfPitch = -0.065
@@ -61,7 +62,7 @@ enum SnapshotLabScene {
             position: WorldPosition(meters: [-1.25, 0.05, -5.5])!,
             orientation: orientationY(spin), scale: SIMD3(repeating: 1.25)
         )!
-        let boxPose = SceneRenderPose(
+        let boxPose = interactivePose ?? SceneRenderPose(
             position: WorldPosition(meters: [1.35, -0.35, -5.7])!,
             orientation: orientationY(-spin * 0.55), scale: SIMD3(repeating: 0.86)
         )!
