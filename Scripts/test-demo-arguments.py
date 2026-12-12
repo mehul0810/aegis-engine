@@ -9,21 +9,53 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 DEMO = Path(sys.argv.pop(1)).resolve()
 WITH_METAL = "--with-metal" in sys.argv
 if WITH_METAL:
     sys.argv.remove("--with-metal")
-FULL_REPLAY = "--full-replay" in sys.argv
-if FULL_REPLAY:
+PACED_TIMEOUT = 205
+REPLAY_MODE = None
+if "--paced-replay" in sys.argv:
+    sys.argv.remove("--paced-replay")
+    REPLAY_MODE = "paced"
+elif "--full-replay" in sys.argv:
     sys.argv.remove("--full-replay")
+    REPLAY_MODE = "yes"
 elif (os.environ.get("GITHUB_EVENT_NAME") == "push" and
       os.environ.get("GITHUB_REF") == "refs/heads/mg/issue-132-lod-renderer-evidence"):
     # Match the existing opt-in repeat benchmark convention. No extra render work on ordinary pushes or PRs.
-    FULL_REPLAY = subprocess.check_output(
+    REPLAY_MODE = subprocess.check_output(
         ["git", "show", "-s", "--format=%(trailers:key=AEGIS-Sector-Replay,valueonly)", "HEAD"], text=True
-    ).strip() == "yes"
+    ).strip()
+
+
+def pacing_budget_available(commit_age):
+    # For immediate pushes, commit age also charges the queue and checkout against verify.yml's
+    # 15-minute job. Keep 30 seconds for the remaining CLI checks and cleanup.
+    return 0 <= commit_age <= 15 * 60 - PACED_TIMEOUT - 30
+
+
+def replay_deadlines(frames, settled, start, end):
+    if not frames or len(settled) != len(frames):
+        raise ValueError("missing replay completion")
+    late_starts = late_commits = late_readbacks = 0
+    worst = 0
+    previous = start
+    for i, (row, ready) in enumerate(zip(frames, settled)):
+        due = start + i / 60
+        deadline = start + (i + 1) / 60
+        began, committed = row["cpuStartSeconds"], row["cpuEndSeconds"]
+        if not (max(due, previous) <= began < committed <= ready <= end):
+            raise ValueError("early or misordered paced replay")
+        late_starts += began >= deadline
+        late_commits += committed > deadline
+        late_readbacks += ready > deadline
+        worst = max(worst, ready - deadline)
+        previous = ready
+    return late_starts, late_commits, late_readbacks, worst * 1000
 
 
 def replay_resource_coverage(frames, samples, measured_start):
@@ -106,26 +138,56 @@ class DemoArgumentsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay_resource_coverage(frames, [rows[0] | edit, rows[1]], 100)
 
-    @unittest.skipUnless(FULL_REPLAY, "opt-in full offscreen replay")
+    def test_paced_replay_absolute_deadlines_and_budget(self):
+        self.assertTrue(pacing_budget_available(530))
+        self.assertFalse(pacing_budget_available(726))
+        self.assertFalse(pacing_budget_available(-1))
+        frames = [dict(cpuStartSeconds=10, cpuEndSeconds=10.001),
+                  dict(cpuStartSeconds=10.04, cpuEndSeconds=10.041),
+                  dict(cpuStartSeconds=10.043, cpuEndSeconds=10.044)]
+        # A delayed readback misses the next slot too. The third deadline stays at 10.05.
+        settled = [10.04, 10.042, 10.05]
+        starts, commits, readbacks, worst = replay_deadlines(frames, settled, 10, 10.05)
+        self.assertEqual((starts, commits, readbacks), (1, 1, 2))
+        self.assertAlmostEqual(worst, 40 - 1000 / 60)
+        with self.assertRaisesRegex(ValueError, "early"):
+            replay_deadlines([frames[0], dict(cpuStartSeconds=10.003, cpuEndSeconds=10.004)],
+                             [10.002, 10.005], 10, 10.05)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            replay_deadlines(frames, settled[:-1], 10, 10.05)
+
+    @unittest.skipUnless(REPLAY_MODE in ("yes", "paced"), "opt-in full offscreen replay")
     def test_combined_streamed_sector_replay(self):
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        paced = REPLAY_MODE == "paced"
         if os.environ.get("GITHUB_ACTIONS") == "true":
             self.assertEqual(revision, os.environ["GITHUB_SHA"])
+            if paced:
+                age = time.time() - int(subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"]))
+                if not pacing_budget_available(age):
+                    print(f"::notice::SectorRoute paced replay NOT RUN, commit age {age:.1f}s outside CI budget")
+                    self.skipTest("insufficient time reserved for a complete paced replay")
         toolchain = subprocess.check_output(["swift", "--version"], text=True).splitlines()[0]
         route = subprocess.check_output([str(DEMO), "--streamed-sector-replay-trace"], timeout=5)
-        check = json.loads(subprocess.check_output(
-            [str(DEMO), "--streamed-sector-replay-check", revision, toolchain], timeout=120))
+        command = [str(DEMO), "--streamed-sector-replay-check", revision, toolchain]
+        if paced:
+            command.append("--paced")
+        before = time.monotonic()
+        output = subprocess.check_output(command, timeout=PACED_TIMEOUT if paced else 120)
+        external_seconds = time.monotonic() - before
+        check = json.loads(output)
         header, *frames, summary = map(json.loads, check["ledgerJSONL"].splitlines())
         self.assertEqual((header["evidenceScope"], header["hostProfile"]), ("synthetic", "synthetic"))
         self.assertEqual(header["routeSha256"], sha256(route).hexdigest())
         fixtures = Path(__file__).resolve().parents[1] / "Samples" / "NativeWindow" / "SectorFixtures"
         packs = [sha256((fixtures / f"sector-{i}.mesh.json").read_bytes()).hexdigest() for i in range(3)]
-        workload = "\n".join(["streamed-sector-serial-sdr-v1", "128", *packs])
+        build = "streamed-sector-paced-serial-sdr-v1" if paced else "streamed-sector-serial-sdr-v1"
+        self.assertEqual(header["source"]["buildId"], build)
+        workload = "\n".join([build, "128", *packs])
         self.assertEqual(header["workloadSha256"], sha256(workload.encode()).hexdigest())
         self.assertEqual(header["source"]["commit"], revision)
         self.assertEqual(header["source"]["binarySha256"], sha256(DEMO.read_bytes()).hexdigest())
         self.assertEqual(header["source"]["toolchain"], toolchain)
-        self.assertEqual(len(frames), 10_800)
         self.assertEqual(header["target"]["targetFPS"], 60)
         self.assertEqual(summary["type"], "summary")
         for key in ("presentationRequests", "acceptedSubmissions", "renderedFrames"):
@@ -150,9 +212,6 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(row["internalPixelSha256"], row["outputPixelSha256"])
             self.assertRegex(row["outputPixelSha256"], r"^[0-9a-f]{64}$")
             digests.append(row["outputPixelSha256"])
-        for cycle in range(39):
-            self.assertNotEqual(digests[179 + 274 * cycle], digests[2])
-            self.assertEqual(digests[276 + 274 * cycle], digests[2])
         resources = check["resources"]
         covered = replay_resource_coverage(frames, resources, start)
         self.assertEqual(check["resourceWindowCovered"], covered)
@@ -160,6 +219,28 @@ class DemoArgumentsTest(unittest.TestCase):
                          frames[0]["elapsedSeconds"] <= 61 and frames[-1]["elapsedSeconds"] >= 239)
         with self.assertRaisesRegex(ValueError, "another submission"):
             replay_resource_coverage(frames, [resources[0] | {"routeFrameID": 3602}, *resources[1:]], start)
+        if paced:
+            starts, commits, readbacks, worst = replay_deadlines(frames, check["settledHostTimes"], start, end)
+            times = [r["elapsedSeconds"] for r in resources]
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            missing = set(range(60, 240)) - {int(row["elapsedSeconds"]) for row in frames}
+            print(f"SectorRoute paced submitted={len(frames)} missingSteps={10800-len(frames)} "
+                  f"wallSeconds={check['wallSeconds']:.6f} externalSeconds={external_seconds:.6f} "
+                  f"lateStarts={starts} lateCommits={commits} lateReadbacks={readbacks} worstLateMS={worst:.3f}")
+            print(f"SectorRoute paced readings={len(times)} emptySeconds={len(missing)} "
+                  f"maxGapSeconds={max(gaps, default=0):.6f} gapsOverTwoSeconds={sum(g > 2 for g in gaps)} "
+                  f"firstOffsetSeconds={times[0]-60:.6f} lastOffsetSeconds={240-times[-1]:.6f} "
+                  f"frameCovered={check['frameWindowCovered']} resourceCovered={covered} "
+                  f"callbacks={summary['callbacksReceived']} complete={check['captureEvidenceComplete']}")
+            self.assertGreaterEqual(external_seconds, 180)
+            self.assertGreaterEqual(check["wallSeconds"], 180)
+            self.assertTrue(check["frameWindowCovered"] and covered)
+        else:
+            self.assertNotIn("settledHostTimes", check)
+        self.assertEqual(len(frames), 10_800)
+        for cycle in range(39):
+            self.assertNotEqual(digests[179 + 274 * cycle], digests[2])
+            self.assertEqual(digests[276 + 274 * cycle], digests[2])
         print(f"SectorRoute serial replay {revision} device={check['device']} route={header['routeSha256']} "
               f"warmupInputs=3600 submitted={len(frames)} distinctPixels={len(set(digests))} resets=39 "
               f"wallSeconds={check['wallSeconds']:.6f} resources={len(resources)} "
@@ -530,6 +611,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--streamed-sector-route", "--mesh-gallery"], ["--streamed-sector-route-report", "--window-smoke"], ["--exposure-transition-check", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack"],
                  ["--streamed-sector-replay-check"], ["--streamed-sector-replay-check", "HEAD", "swift"],
+                 ["--streamed-sector-replay-check", "a" * 40, "swift", "--window-smoke"],
                  ["--streamed-sector-route-report", "--goal-pack", "--window-smoke"],
                  ["--temporal-lab-check", "--window-smoke"], ["--temporal-lab-report", "--window-smoke"],
                  ["--temporal-residency-report", "--window-smoke"], ["--temporal-lab", "--hdr-resolve"],

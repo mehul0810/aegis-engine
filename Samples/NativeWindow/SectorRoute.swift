@@ -262,12 +262,13 @@ final class SectorRoute {
 
     /// Opt-in serial integrity check. Retain the original v1 ledger and the resource rows
     /// together in memory so the caller can independently join their frame and route IDs.
-    static func checkReplay(revision: String, toolchain: String) async throws -> Data {
+    static func checkReplay(revision: String, toolchain: String, paced: Bool) async throws -> Data {
         typealias Capture = NativeFrameDiagnosticCaptureSession
         struct Observation: Encodable {
             let device: String
             let measuredStart: Double
             let wallSeconds: Double
+            let settledHostTimes: [Double]?
             let ledgerJSONL: String
             let resources: [Capture.FrameResources]
             let resourceWindowCovered: Bool
@@ -293,7 +294,7 @@ final class SectorRoute {
             guard let url = packURL(for: sector) else { throw RenderError.resources }
             return digest(try Data(contentsOf: url))
         }
-        let build = "streamed-sector-serial-sdr-v1"
+        let build = paced ? "streamed-sector-paced-serial-sdr-v1" : "streamed-sector-serial-sdr-v1"
         let metadata = Capture.Metadata(
             evidenceScope: .synthetic, hostProfile: .synthetic,
             source: .init(commit: revision, buildID: build,
@@ -314,8 +315,24 @@ final class SectorRoute {
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device, queue: renderer.queue)
 
+        let rate = Double(SectorRouteReplayTrace.framesPerSecond)
+        var settled: [Double] = []
+        if paced { settled.reserveCapacity(count) }
+        @MainActor func waitUntil(_ target: Double) async throws {
+            while true {
+                let remaining = target - CACurrentMediaTime()
+                guard remaining > 0 else { return }
+                try await Task.sleep(for: .seconds(remaining))
+            }
+        }
+
         @MainActor func run(_ ticks: Range<Int>, capture: Capture.SerialReplayCheck?) async throws {
             for tick in ticks {
+                if paced, let capture {
+                    // Keep the absolute schedule after a stall. Never discard or relabel a late input.
+                    try await waitUntil(capture.measuredStart + Double(tick - warmup) / rate)
+                    if CACurrentMediaTime() >= capture.measuredStart + Double(count) / rate { break }
+                }
                 let previous = route.sector
                 try autoreleasepool {
                     let start = CACurrentMediaTime()
@@ -333,6 +350,8 @@ final class SectorRoute {
                     try stream.trackSubmission(command)
                     guard capture.submit(input, cpuStart: start, command: command, output: targets.output)
                     else { throw RenderError.badCommand("Offscreen replay failed at input \(tick + 1)") }
+                    // Host observation after GPU completion and digest drain. No drawable exists.
+                    if paced { settled.append(CACurrentMediaTime()) }
                 }
                 // Let the fixture's real asynchronous loads settle between sectors, without adding input ticks.
                 if route.sector != previous { try await route.prepareAsync() }
@@ -341,16 +360,19 @@ final class SectorRoute {
         try await run(0..<warmup, capture: nil)
         let check = try Capture.SerialReplayCheck(metadata: metadata, expectedFrames: count)
         try await run(warmup..<trace.inputs.count, capture: check)
+        // Include the last tick's interval. Window coverage still uses actual admissions and readings.
+        if paced { try await waitUntil(check.measuredStart + Double(count) / rate) }
         let duration = CACurrentMediaTime() - check.measuredStart
         guard case .finalized(let report) = check.finish(),
               let pixels = report.pixelWindow, let resources = report.resourceWindow else {
             throw RenderError.badCommand("Serial replay failed to finalize")
         }
+        let submitted = paced ? settled.count : count
         guard let ledger = report.ledgerJSONL, !resources.rows.isEmpty,
-              pixels.valid, pixels.attached == count, pixels.bufferCount == 1, pixels.stagingBytes == plan.readbackBytes,
-              report.renderedFrames == count, report.missingGPUCompletions == 0, report.missingPixelDigests == 0,
+              pixels.valid, pixels.attached == submitted, pixels.bufferCount == 1, pixels.stagingBytes == plan.readbackBytes,
+              report.renderedFrames == submitted, report.missingGPUCompletions == 0, report.missingPixelDigests == 0,
               report.droppedEvents == 0, report.invalidFrameRecords == 0, report.callbacksReceived == 0,
-              report.missingPresentationCallbacks == count, !report.captureEvidenceComplete
+              report.missingPresentationCallbacks == submitted, !report.captureEvidenceComplete
         else {
             throw RenderError.badCommand("Serial replay incomplete after \(duration)s: rendered=\(report.renderedFrames) "
                 + "missingGPU=\(report.missingGPUCompletions) attached=\(pixels.attached) drops=\(report.droppedEvents) "
@@ -358,6 +380,7 @@ final class SectorRoute {
         }
         return try json.encode(Observation(
             device: device.name, measuredStart: check.measuredStart, wallSeconds: duration,
+            settledHostTimes: paced ? settled : nil,
             ledgerJSONL: String(decoding: ledger, as: UTF8.self), resources: resources.rows,
             resourceWindowCovered: resources.covered, frameWindowCovered: report.frameWindowCovered,
             captureEvidenceComplete: report.captureEvidenceComplete, stagingBytes: pixels.stagingBytes,

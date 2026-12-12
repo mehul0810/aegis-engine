@@ -362,9 +362,37 @@ checks the executable and route hashes, then joins the returned v1 render
 rows to the first admitted frame in each observed host second. It verifies
 both pixel hashes, checks 39 return cycles and rejects a crossed resource
 identity. Raw diagnostics stay local. No drawable callbacks are supplied,
-so the synthetic capture must remain incomplete. On the approved evidence
-branch the existing demo test runs this longer check only for pushes with
-the commit trailer `AEGIS-Sector-Replay: yes`.
+so the synthetic capture must remain incomplete.
+
+To pace the measured interval on the same release build, use this separate
+opt-in. The wrapper passes `--paced` to the demo and limits the process to
+205 seconds.
+
+```sh
+python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo" \
+  --paced-replay DemoArgumentsTest.test_combined_streamed_sector_replay
+```
+
+Warm-up still advances 3,600 inputs without rendering or pacing. From the
+measured host start, zero-based tick `i` waits until `i / 60` seconds and has
+a deadline of `(i + 1) / 60` seconds. A late tick keeps its identity and the
+following deadlines stay fixed. No new tick starts once the window expires.
+The clock runs through the last tick's interval. The script checks both the
+external duration and actual frame and resource coverage, and requires all
+10,800 rows. It counts starts at or beyond the deadline, CPU commit returns
+after it, and host observations of completed readback and hashing after it.
+These counts overlap. They describe this serial diagnostic only. Sampling
+gaps use real reading timestamps, while empty seconds count whole measured
+seconds without an admission. No deadline count implies a presentation.
+
+The existing demo test on the evidence branch accepts the push trailer
+`AEGIS-Sector-Replay: yes` for accelerated mode or
+`AEGIS-Sector-Replay: paced` for the paced run. They have different workload
+digests. On immediate hosted pushes, the paced check uses commit age as a
+conservative estimate including queue time. It reports an explicit skip if
+the age is negative or exceeds 665 seconds, leaving the process timeout and
+30 seconds for other checks within the 15-minute job. A skip supplies no
+pacing result.
 
 ### Fixed-step route and draw diagnostics
 
