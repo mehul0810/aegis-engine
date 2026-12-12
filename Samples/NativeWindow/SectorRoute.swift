@@ -646,7 +646,6 @@ final class SectorRoute {
 
         func finishCapture(_ pending: PendingCapture) throws -> Data {
             let (command, submittedReplayStep, phase) = pending
-            command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
             let pixels = read(targets)
             if measure, let phase {
@@ -661,7 +660,9 @@ final class SectorRoute {
         }
 
         func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil) throws -> Data {
-            try finishCapture(beginCapture(phase, snapshot: snapshot))
+            let pending = try beginCapture(phase, snapshot: snapshot)
+            pending.command.waitUntilCompleted()
+            return try finishCapture(pending)
         }
 
         @MainActor func reset(
@@ -704,13 +705,14 @@ final class SectorRoute {
             measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
                                       logicalMeshBytes: stream.logicalMeshBytesInUse(),
                                       installedHandles: stream.installedHandles)
-            // Inspect both commands in this task while the successor is still blocked.
+            // Suspend until the saved frame retires while the reset command remains gated.
             fence.signaledValue = 1
-            held.waitUntilCompleted()
+            await held.completed()
             if held.status == .completed, resetCommand.status != .completed, resetCommand.status != .error {
                 retiredOwners = [goalOwner.value != nil, returning.value != nil]
             }
             successor.signaledValue = 1
+            await resetCommand.completed()
             let pixels = try finishCapture(pendingReset)
             guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
                   stream.logicalMeshBytesInUse() < chargedBeforeReset else {
