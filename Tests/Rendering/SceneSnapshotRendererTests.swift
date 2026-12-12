@@ -1356,6 +1356,134 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         print("Resize budget replay device=\(device.name) seconds=\(ProcessInfo.processInfo.systemUptime - started) cycles=\(cycles) delayedReleases=\(delayedReleases) maxWaitMS=\(longestObservedWait * 1000) reservationPeak=\(budget.peakReservedByteCount) reservationEnd=\(budget.reservedByteCount) metalBefore=\(before.metalAllocatedBytes) metalPeak=\(peakMetalBytes) metalEnd=\(after.metalAllocatedBytes) processBefore=\(before.processPhysicalFootprintBytes.map(String.init) ?? "unavailable") processPeak=\(peakProcessBytes) processEnd=\(after.processPhysicalFootprintBytes.map(String.init) ?? "unavailable")")
     }
 
+    /// Windowless lifecycle diagnostic. Set AEGIS_TEST_WARMED_LIFECYCLE=1 to run
+    /// four warm-up sessions and 32 measured sessions on a physical Metal device.
+    @MainActor
+    func testWarmedGenericHostSessionRetirementAndResize() async throws {
+        guard ProcessInfo.processInfo.environment["AEGIS_TEST_WARMED_LIFECYCLE"] == "1" else {
+            throw XCTSkip("Set AEGIS_TEST_WARMED_LIFECYCLE=1 for the warmed Metal lifecycle diagnostic.")
+        }
+        guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
+            throw XCTSkip("Metal and shared events are required for the lifecycle diagnostic.")
+        }
+        let meshID = identifier(7)
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
+                                    instances: [makeInstance(20, mesh: meshID.rawValue, x: 0, mask: 1)])
+        var gateValue: UInt64 = 0
+        var totalRetired: UInt64 = 0
+        var maximumPending = 0
+        let warmups = 4
+        let measuredSessions = 32
+        var baseline: MetalMemorySample?
+        var last: MetalMemorySample?
+        var peakMetal = 0
+        var peakProcess: UInt64 = 0
+        weak var lastRenderer: SceneSnapshotRenderer?
+        func runSession() async throws -> (SceneSnapshotRenderTargetResidencyBudget, NativeFrameSubmissionMetrics) {
+            let runtime = try makeNativeSnapshotRuntime(configuration: .nativeLab,
+                rendererSubsystem: EngineSubsystem(identifier: "renderer", start: {}, stop: {}))
+            let lifecycle = NativeHostLifecycle(runtime: runtime)
+            try lifecycle.start()
+            let job = try runtime.submitJob(estimatedMemoryBytes: 64) { 42 }
+            let result = try await job.value()
+            XCTAssertEqual(result, 42)
+            let renderer = try SceneSnapshotRenderer(
+                device: device, color: .bgra8Unorm_srgb,
+                meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))])
+            lastRenderer = renderer
+            let rendererHandle = try runtime.retainResource(renderer)
+            let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 1_048_576)
+            var targets: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+                device: device, colorPixelFormat: .bgra8Unorm_srgb, width: 64, height: 64,
+                allocationBudgetBytes: 1_048_576, residencyBudget: budget)
+            let submissions = lifecycle.submissions
+            func submit(_ target: SceneSnapshotRenderTargetSet, waitingFor value: UInt64?) throws -> SceneSnapshotFrame {
+                let ticket = try XCTUnwrap(submissions.reserve())
+                let frame = try renderer.beginFrame()
+                if let value { try frame.wait(for: gate, value: value) }
+                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                        renderTargets: target, frame: frame)
+                guard try submissions.submit(ticket, committing: { try frame.submit() }) else {
+                    frame.abandon()
+                    throw SceneSnapshotRendererError.frameTerminated
+                }
+                try frame.addCompletedHandler { _, _ in submissions.complete(ticket) }
+                return frame
+            }
+            let first = try submit(XCTUnwrap(targets), waitingFor: nil)
+            try first.waitUntilCompleted()
+            XCTAssertEqual(first.status, .completed)
+            // Renderer retirement can precede the host completion callback.
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !submissions.canReplaceTargetGeneration && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertTrue(submissions.canReplaceTargetGeneration)
+            targets = try XCTUnwrap(targets).resized(width: 96, height: 96)
+            gateValue += 1
+            let currentGate = gateValue
+            defer { gate.signaledValue = max(gate.signaledValue, currentGate) }
+            let second = try submit(XCTUnwrap(targets), waitingFor: currentGate)
+            XCTAssertFalse(submissions.canReplaceTargetGeneration)
+            XCTAssertEqual(submissions.metrics.pendingCount, 1)
+            guard case .waitingForFrames = await lifecycle.shutdown(timeout: 0) else {
+                gate.signaledValue = currentGate
+                XCTFail("The held GPU command must prevent resource shutdown")
+                throw SceneSnapshotRendererError.frameTerminated
+            }
+            XCTAssertNotNil(rendererHandle.resource)
+            XCTAssertEqual(runtime.ownedResourceCount, 1)
+            XCTAssertNil(submissions.reserve())
+            XCTAssertThrowsError(try runtime.submitJob(estimatedMemoryBytes: 64) { 0 })
+            gate.signaledValue = currentGate
+            try second.waitUntilCompleted()
+            XCTAssertEqual(second.status, .completed)
+            guard case let .stopped(released, metrics, jobs) = await lifecycle.shutdown(timeout: 2) else {
+                XCTFail("Session did not finish after the GPU command retired")
+                throw SceneSnapshotRendererError.frameTerminated
+            }
+            XCTAssertEqual(released, 1)
+            let drained = try XCTUnwrap(jobs)
+            XCTAssertEqual(drained.succeededCount, 1)
+            XCTAssertEqual(drained.queuedJobCount, 0)
+            XCTAssertEqual(drained.runningJobCount, 0)
+            XCTAssertEqual(drained.reservedMemoryBytes, 0)
+            XCTAssertEqual(metrics.submittedCount, 2)
+            XCTAssertEqual(metrics.retiredCount, 2)
+            XCTAssertEqual(metrics.pendingCount, 0)
+            XCTAssertEqual(metrics.reservedCount, 0)
+            XCTAssertEqual(metrics.failedCommitCount, 0)
+            XCTAssertTrue(metrics.isClosed)
+            XCTAssertNil(rendererHandle.resource)
+            XCTAssertEqual(runtime.ownedResourceCount, 0)
+            targets = nil
+            return (budget, metrics)
+        }
+        for sessionIndex in 0..<(warmups + measuredSessions) {
+            let (budget, metrics) = try await runSession()
+            // Sample outside the session scope, after local frame and renderer owners retire.
+            let deadline = ContinuousClock.now + .seconds(2)
+            while (budget.reservedByteCount != 0 || lastRenderer != nil) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertNil(lastRenderer)
+            XCTAssertEqual(budget.reservedByteCount, 0)
+            if sessionIndex >= warmups {
+                let memory = MetalMemorySample(device: device)
+                if baseline == nil { baseline = memory }
+                last = memory
+                totalRetired += metrics.retiredCount
+                maximumPending = max(maximumPending, metrics.peakPendingCount)
+                peakMetal = max(peakMetal, memory.metalAllocatedBytes)
+                peakProcess = max(peakProcess, memory.processPhysicalFootprintBytes ?? 0)
+            }
+        }
+        let initial = try XCTUnwrap(baseline)
+        let final = try XCTUnwrap(last)
+        XCTAssertEqual(totalRetired, UInt64(measuredSessions * 2))
+        print("Warmed generic host lifecycle device=\(device.name) warmupSessions=\(warmups) measuredSessions=\(measuredSessions) retired=\(totalRetired) peakPending=\(maximumPending) liveResourcesEnd=0 targetReservationsEnd=0 metalFirst=\(initial.metalAllocatedBytes) metalPeak=\(peakMetal) metalLast=\(final.metalAllocatedBytes) processFirst=\(initial.processPhysicalFootprintBytes.map(String.init) ?? "unavailable") processPeak=\(peakProcess) processLast=\(final.processPhysicalFootprintBytes.map(String.init) ?? "unavailable")")
+    }
+
     func testScheduledResolveBindsBothMetalReadbacksToTheSubmittedFrame() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device for paired readback.") }
         let size = 128
