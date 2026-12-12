@@ -30,6 +30,20 @@ public struct NativeStreetScene: Sendable {
         package let owner: any AnyObject & Sendable
     }
 
+    /// Bind a loaded mesh to the handle used by the scene without relabeling either
+    /// spatial component. The session still checks installation before publication.
+    package static func prepareLoadedSector<C: Sendable, W: Sendable>(
+        _ loaded: WorldSectorGeneration<SceneMeshResourceTable.Entry, C, W>,
+        for request: WorldSectorActivation<SceneMeshResourceTable.Handle, C, W>.Stream.Request,
+        relativeTo origin: WorldPosition, maximumAxisOffsetMeters: Double
+    ) throws -> WorldSectorActivation<SceneMeshResourceTable.Handle, C, W>.Snapshot? {
+        let generation = try WorldSectorGeneration<SceneMeshResourceTable.Handle, C, W>(
+            manifest: loaded.manifest, render: .init(manifest: loaded.manifest, payload: loaded.render.payload.handle),
+            collision: loaded.collision, walkability: loaded.walkability)
+        return WorldSectorActivation<SceneMeshResourceTable.Handle, C, W>.Snapshot(
+            generation, for: request, relativeTo: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
+    }
+
     /// One proposed view and the complete sector that supplies its active mesh. The
     /// synchronous commit receives the very same snapshot retained for the GPU command.
     package struct SectorUpdate: Sendable {

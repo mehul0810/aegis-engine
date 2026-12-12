@@ -2,8 +2,27 @@ import AegisCore
 import AegisMetal
 
 struct SectorRouteMesh: Equatable, Sendable {
+    typealias Lane = WorldSectorGeneration<SceneMeshResourceTable.Entry, ClosedRange<Double>, WalkabilityTile>
+
     let handle: SceneMeshResourceTable.Handle
-    var mesh: SceneMesh?
+    let lane: Lane?
+    var mesh: SceneMesh? { lane?.render.payload.mesh }
+
+    init(handle: SceneMeshResourceTable.Handle) {
+        self.handle = handle
+        lane = nil
+    }
+
+    init(lane: Lane) {
+        handle = lane.render.payload.handle
+        self.lane = lane
+    }
+
+    // The bundled lane is immutable within a manifest revision. Store the payload,
+    // never the activation snapshot that a submitted frame must be able to retire.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.handle == rhs.handle && lhs.lane?.manifest == rhs.lane?.manifest && lhs.mesh == rhs.mesh
+    }
 }
 
 /// Main-actor mirror for the sample reducer. Only one polling task can be live.
@@ -19,10 +38,16 @@ final class AsyncSectorRouteLoads {
     private(set) var ready: [Int: SectorRouteMesh] = [:]
     private(set) var revision = 0
 
-    init?(sectorBytes: Int, load: @escaping Stream.Load) {
+    init?(sectorBytes: Int, streamedGeometry: Bool, load: @escaping Stream.Load) {
+        let validate: Stream.Validate = { request, payload in
+            guard let lane = payload.lane else { return !streamedGeometry }
+            guard streamedGeometry, let id = UInt64(exactly: request.id) else { return false }
+            return lane.manifest.matchesRequest(sectorID: id, generationID: request.generationID,
+                                                origin: request.origin, residentBytes: request.residentBytes)
+        }
         guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: sectorBytes,
                                   maximumResidentBytes: 3 * sectorBytes, maximumConcurrentLoads: 2,
-                                  load: load) else { return nil }
+                                  validate: validate, load: load) else { return nil }
         self.stream = stream
     }
 
@@ -70,7 +95,7 @@ final class AsyncSectorRouteLoads {
         let usage = await stream.usage
         var available = ready
         for request in requests {
-            if let payload = await stream.payload(for: request.id) {
+            if let payload = await stream.payload(for: request) {
                 available[request.id] = payload
             }
         }

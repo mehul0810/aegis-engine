@@ -18,8 +18,8 @@ final class SectorRoute {
     private static let handleBytes = MemoryLayout<SceneMeshResourceTable.Handle>.stride
     private static let tileReservationBytes = 512
     private static let mappedSectorReservationBytes = 320 * 1024
-    private static let sectorWidth = 8.0
-    private static let collisionLimit = 21.5
+    private nonisolated static let sectorWidth = 8.0
+    private nonisolated static let collisionLimit = 21.5
 
     static let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
                                      playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
@@ -64,7 +64,8 @@ final class SectorRoute {
         self.origin = origin
         self.window = window
         if let asyncLoad {
-            guard let loads = AsyncSectorRouteLoads(sectorBytes: sectorBytes, load: asyncLoad) else {
+            guard let loads = AsyncSectorRouteLoads(sectorBytes: sectorBytes, streamedGeometry: bootMesh != nil,
+                                                   load: asyncLoad) else {
                 throw RenderError.resources
             }
             asyncLoads = loads
@@ -128,10 +129,11 @@ final class SectorRoute {
             guard streamedGeometry else { return SectorRouteMesh(handle: tile) }
             guard files.indices.contains(request.id) else { throw SectorAssetError.missingPack(request.id) }
             let mesh = try Self.loadPack(sector: request.id, url: files[request.id], reservedBytes: request.residentBytes)
-            return SectorRouteMesh(handle: Self.streamedHandle(for: request.id), mesh: mesh)
+            return try Self.loadedLane(request, mesh: mesh)
         }
         guard let initial = try route.requests(around: route.sector).first else { throw RenderError.resources }
-        route.asyncLoads?.showInitial(initial, payload: .init(handle: tile, mesh: bootMesh))
+        let payload = try bootMesh.map { try Self.loadedLane(initial, mesh: $0) } ?? SectorRouteMesh(handle: tile)
+        route.asyncLoads?.showInitial(initial, payload: payload)
         return route
     }
 
@@ -158,30 +160,38 @@ final class SectorRoute {
         }
     }
 
-    /// The bundled lane has one immutable mesh per sector. Build its local collision
-    /// interval and one-metre navigation cells only when entering a different sector.
-    private func prepareSector(at distance: Double) throws -> Activation.Snapshot {
-        let id = Int(distance / Self.sectorWidth)
-        guard let handle = visibleMesh(for: id) else { throw RenderError.resources }
-        if let activeSector, activeSector.generation.manifest.sectorID == UInt64(id),
-           activeSector.generation.render.payload == handle { return activeSector }
+    /// Assemble the bundled, immutable lane at load time, outside the frame callback.
+    private nonisolated static func loadedLane(_ request: Window.Request, mesh: SceneMesh) throws -> SectorRouteMesh {
+        let id = request.id
+        guard (0...2).contains(id) else { throw RenderError.resources }
         let start = Double(id) * Self.sectorWidth
         let interval = max(0, 0.5 - start)...min(Self.sectorWidth, Self.collisionLimit - start)
         let cells = (0..<Int(Self.sectorWidth)).map { interval.contains(Double($0) + 0.5) }
-        guard let request = try requests(around: id).first(where: { $0.id == id }),
-              let bounds = WorldSectorLocalBounds(minimum: [0, -1, -3], maximum: [Self.sectorWidth, 3, 3]),
+        guard let bounds = WorldSectorLocalBounds(minimum: [0, -1, -3], maximum: [Self.sectorWidth, 3, 3]),
               let tile = WalkabilityTile(version: 1, width: cells.count, height: 1, walkable: cells)
         else { throw RenderError.resources }
         let manifest = try WorldSectorManifest(sectorID: UInt64(id), generationID: request.generationID,
                                                origin: request.origin, localBounds: bounds, residentBytes: request.residentBytes)
-        let generation = try Activation.Generation(
-            manifest: manifest, render: .init(manifest: manifest, payload: handle),
+        let entry = SceneMeshResourceTable.Entry(handle: streamedHandle(for: id), mesh: mesh)
+        let generation = try SectorRouteMesh.Lane(
+            manifest: manifest, render: .init(manifest: manifest, payload: entry),
             collision: .init(manifest: manifest, payload: interval), walkability: .init(manifest: manifest, payload: tile)
         )
+        return SectorRouteMesh(lane: generation)
+    }
+
+    private func prepareSector(at distance: Double) throws -> Activation.Snapshot {
+        let id = Int(distance / Self.sectorWidth)
+        guard let source = asyncLoads?.ready[id], installedMeshes?.contains(source.handle) == true,
+              let loaded = source.lane else { throw RenderError.resources }
+        if let activeSector, activeSector.generation.manifest == loaded.manifest,
+           activeSector.generation.render.payload == source.handle { return activeSector }
+        guard let request = try requests(around: id).first(where: { $0.id == id }) else { throw RenderError.resources }
         let identity = Activation.Stream.Request(id: UInt64(id), origin: request.origin,
                                                  residentBytes: request.residentBytes, generationID: request.generationID)
-        guard let staged = Activation.Snapshot(generation, for: identity, relativeTo: request.origin,
-                                              maximumAxisOffsetMeters: Self.sectorWidth) else { throw RenderError.resources }
+        guard let staged = try NativeStreetScene.prepareLoadedSector(
+            loaded, for: identity, relativeTo: request.origin, maximumAxisOffsetMeters: Self.sectorWidth
+        ) else { throw RenderError.resources }
         return staged
     }
 
