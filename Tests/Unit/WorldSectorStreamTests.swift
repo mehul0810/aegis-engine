@@ -94,6 +94,152 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
             maximumTotalEstimatedBytes: total, maximumTotalLogicalBytes: total, maximumLiveLeaseCount: 3)))
     }
 
+    private func pressurePolicy(_ shared: ResourceResidencyBudget) throws -> ResourcePressurePolicy {
+        ResourcePressurePolicy(configuration: try XCTUnwrap(.init(
+            budgetLimits: shared.limits,
+            engineEstimateThresholds: try XCTUnwrap(.init(lowWaterBytes: 200, warningBytes: 350, criticalBytes: 400)),
+            maximumOptionalAdmissionEstimatedBytes: 100, maximumResidencyReductionEstimatedBytes: 100,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10)))
+    }
+
+    func testPressureTrimsLowestPriorityGenerationAndWaitsForRecovery() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var policy = try pressurePolicy(shared)
+        func sample(_ time: UInt64, _ level: ResourcePressurePolicy.SystemPressure?) -> ResourcePressurePolicy.Decision {
+            policy.evaluate(.init(residency: shared.snapshot, systemPressure: level, monotonicTimeNanoseconds: time))
+        }
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+                                          maximumResidentBytes: 300, maximumConcurrentLoads: 1,
+                                          residencyBudget: shared) { Int($0.generationID) })
+        let visible = try request(1)
+        let next = Stream.Request(id: visible.id, origin: visible.origin, residentBytes: 100, generationID: 1)
+        let near = try request(3)
+        let optional = [near, next]
+        let first = try await stream.update(required: [visible], optional: optional, pressure: sample(0, .normal))
+        XCTAssertEqual(first, [visible, near])
+        await stream.waitForLoads()
+        let missing = try await stream.update(required: [visible], optional: optional, pressure: sample(1, nil))
+        XCTAssertEqual(missing, first)
+        let recovering = try await stream.update(required: [visible], optional: optional, pressure: sample(2, .normal))
+        XCTAssertEqual(recovering, first)
+        try await stream.update(required: [visible], optional: optional, pressure: sample(11, .normal))
+        await stream.waitForLoads()
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 300)
+        let trimmed = try await stream.update(required: [visible], optional: optional, pressure: sample(12, .warning))
+        XCTAssertEqual(trimmed, [visible, near])
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 200)
+        let old = await stream.payload(for: visible)
+        let dropped = await stream.payload(for: next)
+        XCTAssertEqual(old, 0)
+        XCTAssertNil(dropped)
+        let pending = try await stream.update(required: [visible], optional: optional, pressure: sample(18, .normal))
+        XCTAssertEqual(pending, trimmed)
+        let recovered = try await stream.update(required: [visible], optional: optional, pressure: sample(22, .normal))
+        XCTAssertEqual(recovered, [visible, near, next])
+        await stream.waitForLoads()
+        let replacement = await stream.payload(for: next)
+        XCTAssertEqual(replacement, 1)
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testPressureSkipsOversizedGenerationsInBothDirectionsOnRuntimeStream() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var policy = try pressurePolicy(shared)
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: try XCTUnwrap(.init(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 3, activeProcessorCount: 1)))
+        try runtime.start()
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 150,
+                                          maximumResidentBytes: 300, maximumConcurrentLoads: 1,
+                                          runtime: runtime, residencyBudget: shared) { $0.id })
+        let small = try request(1)
+        let large = Stream.Request(id: 3, origin: small.origin, residentBytes: 150)
+        let extra = Stream.Request(id: 4, origin: small.origin, residentBytes: 50)
+        let normal = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                           monotonicTimeNanoseconds: 0))
+        let selected = try await stream.update(required: [], optional: [large, small, extra], pressure: normal)
+        XCTAssertEqual(selected, [small])
+        await stream.waitForLoads()
+        try await stream.update([small, large])
+        await stream.waitForLoads()
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 250)
+        let warning = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .warning,
+                                            monotonicTimeNanoseconds: 1))
+        let kept = try await stream.update(required: [], optional: [small, large], pressure: warning)
+        XCTAssertEqual(kept, [large])
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 150)
+        try await stream.update([])
+        let drained = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        _ = runtime.shutdown()
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testPressureValidatesDeferredRequestsBeforeEviction() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var policy = try pressurePolicy(shared)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 150,
+                                          maximumResidentBytes: 200, maximumConcurrentLoads: 1,
+                                          residencyBudget: shared) { $0.id })
+        let first = try request(1)
+        let large = Stream.Request(id: 3, origin: first.origin, residentBytes: 150)
+        try await stream.update([large])
+        await stream.waitForLoads()
+        let pressure = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .critical,
+                                             monotonicTimeNanoseconds: 0))
+        typealias Rejection = WorldSectorWindow<Int, Int>.Rejection
+        let invalid: [([Stream.Request], Rejection)] = [
+            ([first, first], .duplicateSector), ([first, large], .windowBudgetExceeded),
+            ([first, first, first], .tooManySectors),
+            ([.init(id: 2, origin: first.origin, residentBytes: -1)], .invalidSectorCost),
+            ([.init(id: 3, origin: first.origin, residentBytes: 50)], .changedResidentSector)
+        ]
+        for (requests, expected) in invalid {
+            do {
+                try await stream.update(required: [], optional: requests, pressure: pressure)
+                XCTFail("Accepted invalid optional requests")
+            } catch let error as Rejection { XCTAssertEqual(error, expected) }
+            XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 150)
+        }
+        let kept = try await stream.update(required: [], optional: [large], pressure: pressure)
+        XCTAssertEqual(kept, [large], "A whole sector cannot fit the reduction ceiling")
+        let required = try await stream.update(required: [first], optional: [], pressure: pressure)
+        XCTAssertEqual(required, [first])
+        await stream.waitForLoads()
+        let payload = await stream.payload(for: first)
+        XCTAssertEqual(payload, 1)
+    }
+
+    func testPressureCancelsOptionalLoadWithoutReusingItsStagingCharge() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var policy = try pressurePolicy(shared)
+        let started = expectation(description: "Optional loader began")
+        let loader = Loader()
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+                                          maximumResidentBytes: 200, maximumConcurrentLoads: 1,
+                                          residencyBudget: shared) { try await loader.load($0.id, start: started) })
+        let request = try request(1)
+        let normal = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                           monotonicTimeNanoseconds: 0))
+        try await stream.update(required: [], optional: [request], pressure: normal)
+        await fulfillment(of: [started], timeout: 3)
+        let missing = policy.evaluate(.init(residency: shared.snapshot, systemPressure: nil,
+                                            monotonicTimeNanoseconds: 1))
+        let kept = try await stream.update(required: [], optional: [request], pressure: missing)
+        XCTAssertEqual(kept, [request])
+        let critical = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .critical,
+                                             monotonicTimeNanoseconds: 2))
+        let target = try await stream.update(required: [], optional: [request], pressure: critical)
+        XCTAssertTrue(target.isEmpty)
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 100)
+        await loader.release()
+        await stream.waitForLoads()
+        let cancelled = await loader.observedCancellation
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.peakEstimatedByteCount, 0)
+    }
+
     func testSharedBudgetBlocksSecondStreamBeforeLoadAndRecoversAfterEviction() async throws {
         let shared = try budget()
         let loader = Loader()

@@ -36,3 +36,7 @@ The policy is opt-in and has no native telemetry integration or runtime consumer
 ## Reconsider when
 
 Integrate one policy owner with fresh, explicitly sourced telemetry. Verify optional admission, retained live resources, teardown, pressure recovery, and transition bounds under repeatable workloads before claiming an applied runtime governor or changing capability maturity.
+
+## Follow-up
+
+[ADR 0148](0148-optional-sector-pressure.md) adds an opt-in consumer for caller-designated optional sector generations.

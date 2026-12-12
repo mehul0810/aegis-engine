@@ -32,7 +32,7 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         let generationID: UInt64
     }
 
-    private let maximumSectors: Int
+    let maximumSectors: Int
     private let maximumSectorBytes: Int
     private let maximumResidentBytes: Int
     private var residents: [Key: Resident] = [:]
@@ -90,6 +90,16 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
     }
 
     mutating func retainRequested(_ requested: [Request]) throws {
+        let wanted = try validatedKeys(requested)
+        let expired = residents.keys.filter { !wanted.contains($0) }
+        for key in expired { removeResident(for: key) }
+    }
+
+    func validateRequests(_ requested: [Request]) throws {
+        _ = try validatedKeys(requested)
+    }
+
+    private func validatedKeys(_ requested: [Request]) throws -> Set<Key> {
         guard requested.count <= maximumSectors else { throw Rejection.tooManySectors }
         var wanted = Set<Key>()
         wanted.reserveCapacity(requested.count)
@@ -108,9 +118,7 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
                 }
             }
         }
-
-        let expired = residents.keys.filter { !wanted.contains($0) }
-        for key in expired { removeResident(for: key) }
+        return wanted
     }
 
     func contains(_ id: ID, generationID: UInt64) -> Bool {

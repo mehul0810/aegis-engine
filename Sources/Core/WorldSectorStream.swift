@@ -231,6 +231,56 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         schedule()
     }
 
+    /// List optional generations in descending priority. Admission scans forward and
+    /// trimming scans backward, skipping items too large for the remaining allowance.
+    /// Both lists together must be a valid window even under pressure.
+    /// Supply a fresh decision for each update. The returned target is not a load receipt.
+    /// Resubmit the desired lists after recovery to restore deferred generations.
+    @discardableResult
+    public func update(required: [Request], optional: [Request], pressure: ResourcePressurePolicy.Decision,
+                       retryFailedLoads: Bool = false) throws -> [Request] {
+        guard !isStopped else { throw WorldSectorStreamError.stopped }
+        guard required.count <= window.maximumSectors,
+              optional.count <= window.maximumSectors - required.count else {
+            throw WorldSectorWindow<ID, Payload>.Rejection.tooManySectors
+        }
+        try window.validateRequests(required + optional)
+
+        // Select whole resident generations from the lowest priority end, without
+        // exceeding the requested reduction or borrowing unused staging capacity.
+        var trimmed = Set<Int>()
+        if case let .request(limit) = pressure.residencyReduction {
+            var remaining = limit
+            for index in optional.indices.reversed() {
+                let request = optional[index]
+                guard UInt64(request.residentBytes) <= remaining,
+                      window.contains(request.id, generationID: request.generationID) else { continue }
+                trimmed.insert(index)
+                remaining -= UInt64(request.residentBytes)
+                if remaining == 0 { break }
+            }
+        }
+
+        var target = required
+        var allowance: UInt64 = 0
+        if case let .allow(limit) = pressure.optionalAdmission { allowance = limit }
+        for (index, request) in optional.enumerated() where !trimmed.contains(index) {
+            let key = Key(id: request.id, generationID: request.generationID)
+            if window.contains(request.id, generationID: request.generationID) {
+                target.append(request)
+            } else if let job = jobs[key], !job.obsolete, job.request == request {
+                // Already reserved work consumes no new headroom. Cancel it only on
+                // observed pressure, never just because its own charge filled the budget.
+                if pressure.observedPriority == .normal { target.append(request) }
+            } else if UInt64(request.residentBytes) <= allowance {
+                allowance -= UInt64(request.residentBytes)
+                target.append(request)
+            }
+        }
+        try update(target, retryFailedLoads: retryFailedLoads)
+        return target
+    }
+
     private func applyRuntimeUpdate(_ requested: [Request], retryFailedLoads: Bool,
                                     runtime: EngineRuntime) throws {
         // Build the replacement state outside the runtime gate. IDs are caller-defined Hashable
