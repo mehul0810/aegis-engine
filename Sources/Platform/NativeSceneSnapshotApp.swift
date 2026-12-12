@@ -85,11 +85,27 @@ public enum NativeSceneSnapshotApp {
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
+        runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
+                                   configuration: configuration, cadence: cadence, workingSet: workingSet,
+                                   device: device, input: nil, overlay: nil, snapshotProvider: snapshotProvider)
+    }
+
+    /// Opt-in input and overlay. A caller drains input on its own fixed-step timeline.
+    @discardableResult
+    public static func runReportingStartupFailure(
+        meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
+        title: String, configuration: EngineConfiguration = .nativeLab,
+        cadence: NativeFrameCadence = .fixed(.sixty), workingSet: NativeSceneSnapshotWorkingSet? = nil,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        input: NativeSceneInput?, overlay: NativeSceneOverlay? = nil,
+        snapshotProvider: @escaping NativeSceneSnapshotProvider
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
                                            title: title, configuration: configuration,
                                            cadence: cadence, workingSet: workingSet,
-                                           device: device, snapshotProvider: snapshotProvider)
+                                           device: device, input: input, overlay: overlay,
+                                           snapshotProvider: snapshotProvider)
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }
@@ -251,6 +267,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let cadence: NativeFrameCadence
     private let workingSet: NativeSceneSnapshotWorkingSet?
     private let device: (any MTLDevice)?
+    private let input: NativeSceneInput?
+    private let overlay: NativeSceneOverlay?
     private let snapshotProvider: NativeSceneSnapshotProvider
     private var lifecycle: NativeHostLifecycle?
     private var view: MTKView?
@@ -268,6 +286,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
          cadence: NativeFrameCadence = .fixed(.sixty),
          workingSet: NativeSceneSnapshotWorkingSet? = nil,
          device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+         input: NativeSceneInput? = nil, overlay: NativeSceneOverlay? = nil,
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         self.meshes = meshes
         self.viewIdentifier = viewIdentifier
@@ -276,6 +295,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         self.cadence = cadence
         self.workingSet = workingSet
         self.device = device
+        self.input = input
+        self.overlay = overlay
         self.snapshotProvider = snapshotProvider
     }
 
@@ -303,8 +324,15 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
                                                underlyingError: SnapshotHostError.rendererNotStarted)
             }
             let rendererHandle = try retainNativeHostResource(renderer, in: lifecycle.runtime)
-            let sceneView = MTKView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800),
-                                    device: renderer.device)
+            let bounds = NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let sceneView: MTKView
+            if let input {
+                let inputView = NativeSceneInputView(frame: bounds, device: renderer.device)
+                inputView.input = input
+                sceneView = inputView
+            } else {
+                sceneView = MTKView(frame: bounds, device: renderer.device)
+            }
             sceneView.colorPixelFormat = .bgra8Unorm_srgb
             sceneView.depthStencilPixelFormat = .invalid
             sceneView.framebufferOnly = false
@@ -322,12 +350,15 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             window.title = title
             window.center()
             window.contentView = sceneView
+            overlay?.install(on: sceneView)
             window.delegate = self
             view = sceneView
             self.window = window
             driver = coordinator
             coordinator.cadenceController?.apply(to: sceneView)
+            input?.start()
             window.makeKeyAndOrderFront(nil)
+            if input != nil { window.makeFirstResponder(sceneView) }
             NSApp.activate(ignoringOtherApps: true)
             print("Generic scene host requested \(sceneView.preferredFramesPerSecond) FPS at startup.")
         } catch {
@@ -344,6 +375,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         isShuttingDown = true
         let retiringLifecycle = lifecycle
         retiringLifecycle?.stopAdmission()
+        input?.stop()
+        overlay?.detach()
         view?.delegate = nil
         view?.isPaused = true
         window?.delegate = nil
@@ -360,6 +393,11 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowDidChangeScreen(_ notification: Notification) {
         driver?.cadenceController?.invalidate()
         if let view { driver?.cadenceController?.apply(to: view) }
+    }
+
+    func windowDidResignKey(_ notification: Notification) { input?.enqueue(.focus(false)) }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if window?.firstResponder === view { input?.enqueue(.focus(true)) }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -386,6 +424,8 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         let retiringDriver = driver
         let retiringLifecycle = lifecycle
         retiringLifecycle?.stopAdmission()
+        input?.stop()
+        overlay?.detach()
         view?.delegate = nil
         view?.isPaused = true
         window?.delegate = nil
