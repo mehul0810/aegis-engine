@@ -260,6 +260,45 @@ final class SectorRoute {
                                                        captureAllDirectSDRFrames: captureAllDirectSDRFrames)
     }
 
+    /// Keep the queue, encoder and reusable targets on one actor across pacing suspensions.
+    @MainActor
+    private final class ReplayOutput {
+        private let renderer: StreetRenderer
+        private let targets: StreetOffscreenBindings
+        private let encoder: NativeStreetPassEncoder
+        let stream: NativeStreetMeshStream
+        private(set) var settled: [Double]?
+
+        init(scene: NativeStreetScene, device: any MTLDevice, plan: OffscreenFramePlan, pacedFrames: Int) throws {
+            guard let streaming = scene.meshStreaming else { throw RenderError.resources }
+            let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: SectorRoute.layout,
+                                              meshTable: scene.meshTable.enablingOffscreenReplacement())
+            self.renderer = renderer
+            stream = try NativeStreetMeshStream(renderer: renderer, layout: SectorRoute.layout, table: scene.meshTable,
+                                                streaming: streaming)
+            targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+            encoder = try NativeStreetPassEncoder(path: .directSDR, device: device, queue: renderer.queue)
+            if pacedFrames > 0 {
+                settled = []
+                settled?.reserveCapacity(pacedFrames)
+            }
+        }
+
+        func submit(_ input: NativeStreetFrameInput, start: Double,
+                    capture: NativeFrameDiagnosticCaptureSession.SerialReplayCheck) throws -> Bool {
+            guard let command = renderer.queue.makeCommandBuffer(),
+                  let frame = NativeStreetFrameAttachments(pass: targets.makeScenePass(),
+                                                           drawableTexture: targets.output, device: command.device),
+                  encoder.encode(renderer: renderer, input: input, frame: frame, slot: 0,
+                                 command: command, elapsed: nil) == .scene else { throw RenderError.resources }
+            try stream.trackSubmission(command)
+            guard capture.submit(input, cpuStart: start, command: command, output: targets.output) else { return false }
+            // Host observation after GPU completion and digest drain. No drawable exists.
+            settled?.append(CACurrentMediaTime())
+            return true
+        }
+    }
+
     /// Opt-in serial integrity check. Retain the original v1 ledger and the resource rows
     /// together in memory so the caller can independently join their frame and route IDs.
     static func checkReplay(revision: String, toolchain: String, paced: Bool) async throws -> Data {
@@ -306,18 +345,10 @@ final class SectorRoute {
         let route = try asyncRoute(streamedGeometry: true)
         try await route.prepareAsync()
         let scene = try route.scene().replayingForWindowProbe(trace.inputs)
-        guard let streaming = scene.meshStreaming else { throw RenderError.resources }
-        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
-                                          meshTable: scene.meshTable.enablingOffscreenReplacement())
-        let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: scene.meshTable,
-                                                streaming: streaming)
+        let output = try ReplayOutput(scene: scene, device: device, plan: plan, pacedFrames: paced ? count : 0)
         let replay = NativeStreetSceneSession(scene: scene)
-        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
-        let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device, queue: renderer.queue)
 
         let rate = Double(SectorRouteReplayTrace.framesPerSecond)
-        var settled: [Double] = []
-        if paced { settled.reserveCapacity(count) }
         @MainActor func waitUntil(_ target: Double) async throws {
             while true {
                 let remaining = target - CACurrentMediaTime()
@@ -336,22 +367,14 @@ final class SectorRoute {
                 let previous = route.sector
                 try autoreleasepool {
                     let start = CACurrentMediaTime()
-                    let input = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0), meshStream: stream).frame
+                    let input = replay.advanceFrame(liveInput: .init(elapsedSeconds: 0), meshStream: output.stream).frame
                     guard case let .explicit(_, step) = input, step == UInt64(tick + 1),
                           !trace.inputs[tick].action || route.complete,
                           !trace.inputs[tick].reset || (!route.complete && route.sector == 0)
                     else { throw RenderError.badCommand("Streamed replay diverged at input \(tick + 1)") }
                     guard let capture else { return }
-                    guard let command = renderer.queue.makeCommandBuffer(),
-                          let frame = NativeStreetFrameAttachments(pass: targets.makeScenePass(),
-                                                                   drawableTexture: targets.output, device: device),
-                          encoder.encode(renderer: renderer, input: input, frame: frame, slot: 0,
-                                         command: command, elapsed: nil) == .scene else { throw RenderError.resources }
-                    try stream.trackSubmission(command)
-                    guard capture.submit(input, cpuStart: start, command: command, output: targets.output)
+                    guard try output.submit(input, start: start, capture: capture)
                     else { throw RenderError.badCommand("Offscreen replay failed at input \(tick + 1)") }
-                    // Host observation after GPU completion and digest drain. No drawable exists.
-                    if paced { settled.append(CACurrentMediaTime()) }
                 }
                 // Let the fixture's real asynchronous loads settle between sectors, without adding input ticks.
                 if route.sector != previous { try await route.prepareAsync() }
@@ -367,7 +390,7 @@ final class SectorRoute {
               let pixels = report.pixelWindow, let resources = report.resourceWindow else {
             throw RenderError.badCommand("Serial replay failed to finalize")
         }
-        let submitted = paced ? settled.count : count
+        let submitted = output.settled?.count ?? count
         guard let ledger = report.ledgerJSONL, !resources.rows.isEmpty,
               pixels.valid, pixels.attached == submitted, pixels.bufferCount == 1, pixels.stagingBytes == plan.readbackBytes,
               report.renderedFrames == submitted, report.missingGPUCompletions == 0, report.missingPixelDigests == 0,
@@ -380,7 +403,7 @@ final class SectorRoute {
         }
         return try json.encode(Observation(
             device: device.name, measuredStart: check.measuredStart, wallSeconds: duration,
-            settledHostTimes: paced ? settled : nil,
+            settledHostTimes: output.settled,
             ledgerJSONL: String(decoding: ledger, as: UTF8.self), resources: resources.rows,
             resourceWindowCovered: resources.covered, frameWindowCovered: report.frameWindowCovered,
             captureEvidenceComplete: report.captureEvidenceComplete, stagingBytes: pixels.stagingBytes,
