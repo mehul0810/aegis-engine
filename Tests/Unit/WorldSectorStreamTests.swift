@@ -87,6 +87,165 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         return .init(id: id, origin: origin, residentBytes: 100)
     }
 
+    private func budget(total: Int = 100, resident: Int = 100) throws -> ResourceResidencyBudget {
+        ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: total,
+            maximumResidentEstimatedBytes: resident, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: total, maximumTotalLogicalBytes: total, maximumLiveLeaseCount: 3)))
+    }
+
+    func testSharedBudgetBlocksSecondStreamBeforeLoadAndRecoversAfterEviction() async throws {
+        let shared = try budget()
+        let loader = Loader()
+        func stream() throws -> Stream {
+            try XCTUnwrap(Stream(maximumSectors: 1, maximumSectorBytes: 100,
+                                 maximumResidentBytes: 100, maximumConcurrentLoads: 1,
+                                 residencyBudget: shared) { try await loader.load($0.id) })
+        }
+        let first = try stream()
+        let second = try stream()
+        try await first.update([request(1)])
+        await first.waitForLoads()
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 100)
+        try await second.update([request(3)])
+        await second.waitForLoads()
+        let rejected = await second.loadError(for: 3)
+        XCTAssertEqual(rejected as? ResourceResidencyBudgetError,
+                       .totalEstimatedBudgetExceeded(requiredEstimatedByteCount: 200, limit: 100))
+        let attempts = await loader.attempts(3)
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+
+        var policy = ResourcePressurePolicy(configuration: try XCTUnwrap(.init(
+            budgetLimits: shared.limits,
+            engineEstimateThresholds: try XCTUnwrap(.init(lowWaterBytes: 10, warningBytes: 80, criticalBytes: 100)),
+            maximumOptionalAdmissionEstimatedBytes: 100, maximumResidencyReductionEstimatedBytes: 100,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10)))
+        func observe(_ time: UInt64) -> ResourcePressurePolicy.Decision {
+            policy.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                  monotonicTimeNanoseconds: time))
+        }
+        XCTAssertEqual(observe(0).priority, .critical)
+        try await first.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(observe(5).status, .recoveryPending)
+        XCTAssertEqual(observe(10).optionalAdmission, .allow(upToEstimatedBytes: 100))
+        try await second.update([request(3)], retryFailedLoads: true)
+        await second.waitForLoads()
+        let payload = await second.payload(for: 3)
+        XCTAssertEqual(payload, 301)
+        XCTAssertEqual(shared.snapshot.peakEstimatedByteCount, 100)
+        try await second.update([])
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 0)
+    }
+
+    func testFailedPromotionPreservesOldGenerationAndReleasesStagingForRetry() async throws {
+        let shared = try budget(total: 200)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+                                         maximumResidentBytes: 200, maximumConcurrentLoads: 1,
+                                         residencyBudget: shared) { Int($0.generationID) })
+        let old = try request(1)
+        let new = Stream.Request(id: old.id, origin: old.origin, residentBytes: 100, generationID: 1)
+        try await stream.update([old, new])
+        await stream.waitForLoads()
+        let error = await stream.loadError(for: new)
+        XCTAssertEqual(error as? ResourceResidencyBudgetError,
+                       .phaseBudgetExceeded(phase: .resident, requiredEstimatedByteCount: 200, limit: 100))
+        let visible = await stream.payload(for: old)
+        let failed = await stream.payload(for: new)
+        XCTAssertEqual(visible, 0)
+        XCTAssertNil(failed)
+        XCTAssertEqual(shared.snapshot.peakLiveLeaseCount, 2)
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 100)
+        do {
+            try await stream.update([new, new])
+            XCTFail("Duplicate generation accepted")
+        } catch let error as WorldSectorWindow<Int, Int>.Rejection {
+            XCTAssertEqual(error, .duplicateSector)
+        }
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        try await stream.update([new], retryFailedLoads: true)
+        await stream.waitForLoads()
+        let replacement = await stream.payload(for: new)
+        XCTAssertEqual(replacement, 1)
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testDroppingStreamRetainsStagingUntilNonCooperativeLoaderRetires() async throws {
+        let shared = try budget()
+        let executor = EngineJobSystem(configuration: try XCTUnwrap(.init(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1)))
+        let started = expectation(description: "loader owns the staging reservation")
+        let loader = Loader()
+        var stream = Stream(maximumSectors: 1, maximumSectorBytes: 100,
+                            maximumResidentBytes: 100, maximumConcurrentLoads: 1,
+                            jobSystem: executor, residencyBudget: shared) {
+            try await loader.load($0.id, start: started)
+        }
+        weak var witness = stream
+        try await stream?.update([request(1)])
+        await fulfillment(of: [started], timeout: 3)
+        stream = nil
+        XCTAssertNil(witness)
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 100)
+        await loader.release()
+        let drained = await executor.drain(timeout: 2)
+        XCTAssertEqual(drained, .drained)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.peakEstimatedByteCount, 0)
+    }
+
+    func testRejectedPayloadIsDestroyedWhileStagingStillCharged() async throws {
+        final class Payload: Sendable {
+            let budget: ResourceResidencyBudget
+            let destroyed: ExpectationSignal
+            init(_ budget: ResourceResidencyBudget, destroyed: ExpectationSignal) {
+                self.budget = budget
+                self.destroyed = destroyed
+            }
+            deinit {
+                XCTAssertEqual(budget.snapshot.staging.estimatedByteCount, 100)
+                destroyed.fulfill()
+            }
+        }
+        let shared = try budget()
+        let destroyed = expectation(description: "rejected payload destroyed")
+        let signal = ExpectationSignal(destroyed)
+        let stream = try XCTUnwrap(WorldSectorStream<Int, Payload>(
+            maximumSectors: 1, maximumSectorBytes: 100, maximumResidentBytes: 100,
+            maximumConcurrentLoads: 1, residencyBudget: shared, validate: { _, _ in false }
+        ) { _ in Payload(shared, destroyed: signal) })
+        try await stream.update([.init(id: 1, origin: try request(1).origin, residentBytes: 100)])
+        await stream.waitForLoads()
+        await fulfillment(of: [destroyed], timeout: 2)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testJobRejectionAndInvalidPayloadReturnReservations() async throws {
+        let shared = try budget()
+        let scheduler = EngineJobSystem(configuration: try XCTUnwrap(.init(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: 50)))
+        let rejected = try XCTUnwrap(Stream(maximumSectors: 1, maximumSectorBytes: 100,
+                                           maximumResidentBytes: 100, maximumConcurrentLoads: 1,
+                                           jobSystem: scheduler, residencyBudget: shared) { _ in 1 })
+        try await rejected.update([request(1)])
+        let error = await rejected.loadError(for: 1)
+        XCTAssertEqual(error as? EngineJobSystemError, .invalidMemoryEstimate)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        await scheduler.shutdown()
+        let invalid = try XCTUnwrap(Stream(maximumSectors: 1, maximumSectorBytes: 100,
+                                          maximumResidentBytes: 100, maximumConcurrentLoads: 1,
+                                          residencyBudget: shared, validate: { _, _ in false }) { _ in 1 })
+        try await invalid.update([request(1)])
+        await invalid.waitForLoads()
+        let invalidError = await invalid.loadError(for: 1)
+        XCTAssertEqual(invalidError as? Stream.Failure, .payloadDoesNotMatchRequest)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(shared.snapshot.resident.peakEstimatedByteCount, 0)
+    }
+
     func testCanceledLoaderKeepsBudgetAndItsResultIsNeverAdmitted() async throws {
         let loader = Loader()
         let started = expectation(description: "the initial load has started")
@@ -121,11 +280,13 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
     }
 
     func testRepeatedCancellationEvictionAndReentryRecoversWithNoStalePayloadOrBytes() async throws {
+        let shared = try budget()
         let cycles = 24
         let startExpectations = (1...(cycles * 2)).map { expectation(description: "load attempt \($0) started") }
         let loader = ChurnLoader(starts: startExpectations.map(ExpectationSignal.init))
         let stream = try XCTUnwrap(Stream(maximumSectors: 1, maximumSectorBytes: 100,
-                                         maximumResidentBytes: 100, maximumConcurrentLoads: 1) {
+                                         maximumResidentBytes: 100, maximumConcurrentLoads: 1,
+                                         residencyBudget: shared) {
             await loader.load($0.id)
         })
         let request = try request(7)
@@ -138,6 +299,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
             attempt += 1
 
             try await stream.update([])
+            XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 100)
             let evictedPending = await stream.usage
             XCTAssertEqual(evictedPending.residentCount, 0)
             XCTAssertEqual(evictedPending.residentBytes, 0)
@@ -176,6 +338,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(settled.loadingBytes, 0)
 
             try await stream.update([])
+            XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
             let afterEviction = await stream.payload(for: request)
             XCTAssertNil(afterEviction, "Evicted payload remained visible in cycle \(cycle)")
             let drained = await stream.usage
@@ -240,11 +403,12 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         let firstRuntime = EngineRuntime(configuration: .nativeLab,
                                          jobSystemConfiguration: jobConfiguration)
         try firstRuntime.start()
+        let shared = try budget()
         let oldLoader = Loader()
         let oldStarted = expectation(description: "old session load started")
         let oldStream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
                                              maximumResidentBytes: 100, maximumConcurrentLoads: 1,
-                                             runtime: firstRuntime) {
+                                             runtime: firstRuntime, residencyBudget: shared) {
             try await oldLoader.load($0.id, start: oldStarted)
         })
         let request = try request(1)
@@ -253,6 +417,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
 
         let timedOut = await firstRuntime.shutdownAndDrain(timeout: 0.01)
         XCTAssertEqual(timedOut, .timedOut(runningJobCount: 1))
+        XCTAssertEqual(shared.snapshot.staging.estimatedByteCount, 100)
         do {
             try await oldStream.update([request])
             XCTFail("a stopped runtime stream accepted another request")
@@ -277,6 +442,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         await oldLoader.release()
         let firstDrain = await firstRuntime.shutdownAndDrain(timeout: 2)
         XCTAssertEqual(firstDrain, .drained)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
         _ = firstRuntime.shutdown()
         let oldPayload = await oldStream.payload(for: 1)
         let newPayloadAfterLateReturn = await newStream.payload(for: 1)

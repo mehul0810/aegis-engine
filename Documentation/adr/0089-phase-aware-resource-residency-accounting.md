@@ -42,3 +42,7 @@ Pure Core tests cover per-phase and aggregate rejection, transactional destinati
 ## Reconsider when
 
 Integrate the ledger with one concrete runtime owner and prove admission, cancellation, resize, teardown, and in-flight retirement accounting against that owner's resource lifetime. Then compare the ledger's estimated high-water with independently sampled process footprint and Metal allocation during physical-device boundary oscillation and memory-pressure recovery.
+
+## Follow-up
+
+[ADR 0146](0146-shared-sector-reservations.md) connects the ledger to staging and resident payloads in asynchronous sector streams.

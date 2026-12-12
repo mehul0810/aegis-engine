@@ -31,6 +31,7 @@ final class AsyncSectorRouteLoads {
     typealias Stream = WorldSectorStream<Int, SectorRouteMesh>
 
     private let stream: Stream
+    private let budget: ResourceResidencyBudget
     private var desired: [Stream.Request] = []
     private var applied: [Stream.Request]?
     private var settled = false
@@ -45,10 +46,20 @@ final class AsyncSectorRouteLoads {
             return lane.manifest.matchesRequest(sectorID: id, generationID: request.generationID,
                                                 origin: request.origin, residentBytes: request.residentBytes)
         }
+        // This budget covers stream-owned payload reservations only. The renderer
+        // retains and accounts for its own mesh generations after stream eviction.
+        guard sectorBytes > 0, sectorBytes <= Int.max / 3,
+              let limits = ResourceResidencyBudgetLimits(
+                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 2 * sectorBytes,
+                maximumResidentEstimatedBytes: 3 * sectorBytes, maximumInFlightRetirementEstimatedBytes: 0,
+                maximumTotalEstimatedBytes: 3 * sectorBytes, maximumTotalLogicalBytes: 3 * sectorBytes,
+                maximumLiveLeaseCount: 3) else { return nil }
+        let budget = ResourceResidencyBudget(limits: limits)
         guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: sectorBytes,
                                   maximumResidentBytes: 3 * sectorBytes, maximumConcurrentLoads: 2,
-                                  validate: validate, load: load) else { return nil }
+                                  residencyBudget: budget, validate: validate, load: load) else { return nil }
         self.stream = stream
+        self.budget = budget
     }
 
     /// The native sample already has this bundled tile before the actor starts.
@@ -68,12 +79,19 @@ final class AsyncSectorRouteLoads {
     }
 
     /// Lets the headless check settle its scripted loads outside the frame callback.
-    func drain(_ requests: [Stream.Request]) async {
+    func drain(_ requests: [Stream.Request]) async throws {
         poll(requests)
         await work?.value
         await stream.waitForLoads()
         poll(requests)
         await work?.value
+        let usage = await stream.usage
+        let snapshot = budget.snapshot
+        guard usage.loadingCount == 0, usage.residentCount == requests.count,
+              snapshot.staging.estimatedByteCount == 0, snapshot.liveLeaseCount == usage.residentCount,
+              snapshot.resident.estimatedByteCount == usage.residentBytes else {
+            throw RenderError.badCommand("Sector reservations did not settle to the requested window")
+        }
     }
 
     func finishPoll() async { await work?.value }

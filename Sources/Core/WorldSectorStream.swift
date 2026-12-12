@@ -9,6 +9,11 @@ public enum WorldSectorStreamError: Error, Equatable, Sendable {
 /// generation in the requested set while staging its replacement; both generations count
 /// against the same sector and byte limits until the caller commits the new one.
 ///
+/// An optional shared budget reserves each request's declared resident bytes as both
+/// logical and estimated staging bytes before submission. Validated results move to resident
+/// until eviction. External copies, loader scratch and GPU allocations need separate accounting.
+/// Budget rejection is reported by loadError. Retry with retryFailedLoads after freeing capacity.
+///
 /// When renderer, collision, and walkability content must switch together, use a complete
 /// `WorldSectorGeneration` as the payload and validate it against the request before admission.
 /// The generic initializer defaults to accepting payloads for source compatibility; use
@@ -18,11 +23,10 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     public typealias Load = @Sendable (Request) async throws -> Payload
     public typealias Validate = @Sendable (Request, Payload) -> Bool
-    private typealias Completion = @Sendable (Result<Payload, any Error>) async -> Void
-    private typealias Retirement = @Sendable (Result<Payload, any Error>) async -> Void
+    private typealias Retirement = @Sendable (Result<Void, any Error>) async -> Void
     private typealias Submit = @Sendable (
-        Request, SectorCompletionHandler<Payload>, @escaping Retirement
-    ) throws -> EngineJobHandle<Payload>
+        Request, SectorCompletionState<Payload>, @escaping Retirement
+    ) throws -> EngineJobHandle<Void>
 
     public enum Failure: Error, Equatable {
         case payloadDoesNotMatchRequest
@@ -42,9 +46,15 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     private struct Job: Sendable {
         let request: Request
-        let handle: EngineJobHandle<Payload>
+        let handle: EngineJobHandle<Void>
         let completion: Task<Void, Never>
+        let lease: ResourceResidencyLease?
         var obsolete = false
+
+        func cancel(in budget: ResourceResidencyBudget?) {
+            if let lease { _ = budget?.cancel(lease) }
+            handle.cancel()
+        }
     }
 
     private var window: WorldSectorWindow<ID, Payload>
@@ -54,6 +64,8 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     private let ownedJobSystem: EngineJobSystem?
     private let runtimeOwner: EngineRuntime?
     private let validate: Validate
+    private let residencyBudget: ResourceResidencyBudget?
+    private var residentLeases: [Key: ResourceResidencyLease] = [:]
     private var isStopped = false
     private var requested: [Request] = []
     private var requestedByKey: [Key: Request] = [:]
@@ -64,6 +76,16 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
 
     public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
                  maximumConcurrentLoads: Int, jobSystem: EngineJobSystem? = nil,
+                 validate: @escaping Validate = { _, _ in true },
+                 load: @escaping Load) {
+        self.init(maximumSectors: maximumSectors, maximumSectorBytes: maximumSectorBytes,
+                  maximumResidentBytes: maximumResidentBytes, maximumConcurrentLoads: maximumConcurrentLoads,
+                  jobSystem: jobSystem, residencyBudget: nil, validate: validate, load: load)
+    }
+
+    public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
+                 maximumConcurrentLoads: Int, jobSystem: EngineJobSystem? = nil,
+                 residencyBudget: ResourceResidencyBudget?,
                  validate: @escaping Validate = { _, _ in true },
                  load: @escaping Load) {
         guard maximumConcurrentLoads > 0, maximumConcurrentLoads <= maximumSectors,
@@ -84,20 +106,31 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         self.window = window
         maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
-        submit = { request, onCompletion, didRetire in
+        submit = { request, state, didRetire in
             try scheduler.submit(qos: .utility, estimatedMemoryBytes: request.residentBytes, operation: {
                 try Task.checkCancellation()
-                return try await load(request)
-            }, onCompletion: onCompletion.operation, didRetire: didRetire)
+                state.store(try await load(request))
+            }, onCompletion: { _ in state.noteCompletionCallback() }, didRetire: didRetire)
         }
         ownedJobSystem = jobSystem == nil ? scheduler : nil
         runtimeOwner = nil
         self.validate = validate
+        self.residencyBudget = residencyBudget
     }
 
     /// Creates a stream whose load jobs are admitted and canceled by the owning runtime.
     public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
                  maximumConcurrentLoads: Int, runtime: EngineRuntime,
+                 validate: @escaping Validate = { _, _ in true },
+                 load: @escaping Load) {
+        self.init(maximumSectors: maximumSectors, maximumSectorBytes: maximumSectorBytes,
+                  maximumResidentBytes: maximumResidentBytes, maximumConcurrentLoads: maximumConcurrentLoads,
+                  runtime: runtime, residencyBudget: nil, validate: validate, load: load)
+    }
+
+    public init?(maximumSectors: Int, maximumSectorBytes: Int, maximumResidentBytes: Int,
+                 maximumConcurrentLoads: Int, runtime: EngineRuntime,
+                 residencyBudget: ResourceResidencyBudget?,
                  validate: @escaping Validate = { _, _ in true },
                  load: @escaping Load) {
         guard maximumConcurrentLoads > 0, maximumConcurrentLoads <= maximumSectors,
@@ -109,19 +142,20 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         self.window = window
         self.maximumLoads = maximumConcurrentLoads
         self.maximumResidentBytes = maximumResidentBytes
-        submit = { request, onCompletion, didRetire in
+        submit = { request, state, didRetire in
             try runtime.submitJob(qos: .utility, estimatedMemoryBytes: request.residentBytes, operation: {
                 try Task.checkCancellation()
-                return try await load(request)
-            }, onCompletion: onCompletion.operation, didRetire: didRetire)
+                state.store(try await load(request))
+            }, onCompletion: { _ in state.noteCompletionCallback() }, didRetire: didRetire)
         }
         ownedJobSystem = nil
         runtimeOwner = runtime
         self.validate = validate
+        self.residencyBudget = residencyBudget
     }
 
     deinit {
-        for job in jobs.values { job.handle.cancel() }
+        for job in jobs.values { job.cancel(in: residencyBudget) }
         if let ownedJobSystem {
             Task { await ownedJobSystem.shutdown() }
         }
@@ -183,12 +217,22 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
     /// An obsolete job keeps its reservation until the supplied loader actually returns.
     public func update(_ requested: [Request], retryFailedLoads: Bool = false) throws {
         guard !isStopped else { throw WorldSectorStreamError.stopped }
-        guard let runtimeOwner else {
+        if let runtimeOwner {
+            try applyRuntimeUpdate(requested, retryFailedLoads: retryFailedLoads, runtime: runtimeOwner)
+        } else {
             try applyUpdate(requested, retryFailedLoads: retryFailedLoads)
-            schedule()
-            return
         }
+        // The displaced window must have dropped its payloads before reusing any charge.
+        releaseEvictedLeases()
+        for (key, job) in jobs where !job.obsolete && requestedByKey[key] != job.request {
+            jobs[key]?.obsolete = true
+            job.cancel(in: residencyBudget)
+        }
+        schedule()
+    }
 
+    private func applyRuntimeUpdate(_ requested: [Request], retryFailedLoads: Bool,
+                                    runtime: EngineRuntime) throws {
         // Build the replacement state outside the runtime gate. IDs are caller-defined Hashable
         // values, and retiring a payload can run its deinitializer; neither may run under a lock
         // that stopAdmission must acquire.
@@ -210,7 +254,7 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         let displacedByKey = requestedByKey
         let displacedGenerationsByID = requestedGenerationsByID
         let displacedFailures = failures
-        let wasRunning = runtimeOwner.withRunningSession {
+        let wasRunning = runtime.withRunningSession {
             self.window = nextWindow
             self.requested = requested
             self.requestedByKey = wanted
@@ -223,12 +267,15 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             stopForRuntimeShutdown()
             throw WorldSectorStreamError.stopped
         }
+    }
 
-        for (key, job) in jobs where !job.obsolete && wanted[key] != job.request {
-            jobs[key]?.obsolete = true
-            job.handle.cancel()
+    private func releaseEvictedLeases() {
+        guard let residencyBudget else { return }
+        for key in residentLeases.keys.filter({ requestedByKey[$0] == nil }) {
+            if let lease = residentLeases.removeValue(forKey: key) {
+                _ = residencyBudget.release(lease)
+            }
         }
-        schedule()
     }
 
     private func applyUpdate(_ requested: [Request], retryFailedLoads: Bool) throws {
@@ -248,10 +295,6 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         } else {
             failures = failures.filter { wanted[$0.key] == $0.value.request }
         }
-        for (key, job) in jobs where !job.obsolete && wanted[key] != job.request {
-            jobs[key]?.obsolete = true
-            job.handle.cancel()
-        }
     }
 
     /// For deterministic checks or shutdown. Call after the final update; this waits
@@ -268,6 +311,12 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         return requestedByKey[Key(id: id, generationID: generationID)]
     }
 
+    private func estimate(for request: Request) -> ResourceResidencyEstimate {
+        // retainRequested validated the positive cost before any reservation.
+        ResourceResidencyEstimate(logicalByteCount: request.residentBytes,
+                                  estimatedByteCount: request.residentBytes)!
+    }
+
     private func schedule() {
         for request in requested {
             let key = Key(id: request.id, generationID: request.generationID)
@@ -277,29 +326,36 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             let remaining = maximumResidentBytes - window.residentBytes - reservedBytes
             guard request.residentBytes <= remaining else { return }
             do {
-                let completionState = SectorCompletionState()
+                let lease = try residencyBudget?.admit(estimate(for: request), to: .staging)
+                let state = SectorCompletionState<Payload>()
                 let retirement = SectorRetirementLatch()
-                let completionHandler = SectorCompletionHandler<Payload> { [completionState] _ in
-                    completionState.noteCompletionCallback()
-                }
-                let handle = try submit(request, completionHandler, { [weak self, completionState, retirement] result in
-                    if let self, completionState.markHandled() {
-                        await self.finish(key, request: request, result: result)
+                // Jobs return Void. Only the stream takes ownership of the staged value.
+                // A retained job handle must not pin a rejected or evicted payload.
+                let handle = try submit(request, state, { [weak self, lease, residencyBudget] result in
+                    if state.markHandled() {
+                        if let self {
+                            await self.finish(key, request: request, state: state, result: result)
+                        } else {
+                            // The stream vanished while the loader was running.
+                            _ = state.take()
+                            if let lease { _ = residencyBudget?.release(lease) }
+                        }
                     }
                     await retirement.complete()
                 })
-                let completion = Task.detached(priority: .utility) { [weak self, completionState, retirement] in
-                    let result: Result<Payload, any Error>
+                let completion = Task.detached(priority: .utility) { [weak self] in
+                    let result: Result<Void, any Error>
                     do { result = .success(try await handle.value()) }
                     catch { result = .failure(error) }
-                    if completionState.hasCompletionCallback {
+                    if state.hasCompletionCallback {
                         await retirement.wait()
                         return
                     }
-                    guard completionState.markHandled(), let self else { return }
-                    await self.finish(key, request: request, result: result)
+                    // Queued jobs cancelled before execution skip the scheduler callbacks.
+                    guard state.markHandled(), let self else { return }
+                    await self.finish(key, request: request, state: state, result: result)
                 }
-                jobs[key] = Job(request: request, handle: handle, completion: completion)
+                jobs[key] = Job(request: request, handle: handle, completion: completion, lease: lease)
                 reservedBytes += request.residentBytes
             } catch {
                 failures[key] = (request, error)
@@ -307,28 +363,37 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         }
     }
 
-    private func finish(_ key: Key, request: Request, result: Result<Payload, any Error>) {
+    private func finish(_ key: Key, request: Request, state: SectorCompletionState<Payload>,
+                        result: Result<Void, any Error>) {
         guard let job = jobs.removeValue(forKey: key) else { return }
         reservedBytes -= request.residentBytes
-
-        // Validation is caller code. Run it before entering the session gate, then re-check the
-        // runtime under that gate immediately before publishing the result.
-        let validatedResult: Result<Payload, any Error>
-        switch result {
-        case let .success(payload):
-            validatedResult = validate(request, payload)
-                ? .success(payload)
-                : .failure(Failure.payloadDoesNotMatchRequest)
-        case let .failure(error):
-            validatedResult = .failure(error)
+        // End the lifetime of any rejected payload before returning its reservation.
+        let admitted = publish(key, job: job, payload: state.take(), result: result)
+        if let lease = job.lease {
+            if admitted { residentLeases[key] = lease }
+            else { _ = residencyBudget?.release(lease) }
         }
+        if !isStopped { schedule() }
+    }
 
+    private func publish(_ key: Key, job: Job, payload: Payload?, result: Result<Void, any Error>) -> Bool {
+        let request = job.request
         var nextWindow = window
         var nextFailures = failures
+        var admitted = false
         if !job.obsolete && !isStopped {
-            switch validatedResult {
-            case let .success(payload): nextWindow.admit(request, payload: payload)
-            case let .failure(error): nextFailures[key] = (request, error)
+            do {
+                try result.get()
+                guard let payload, validate(request, payload) else { throw Failure.payloadDoesNotMatchRequest }
+                if let lease = job.lease, let residencyBudget {
+                    guard try residencyBudget.transition(lease, to: .resident, estimate: estimate(for: request)) else {
+                        throw CancellationError()
+                    }
+                }
+                nextWindow.admit(request, payload: payload)
+                admitted = true
+            } catch {
+                nextFailures[key] = (request, error)
             }
         }
 
@@ -342,13 +407,13 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             withExtendedLifetime((displacedWindow, displacedFailures)) {}
             guard accepted else {
                 stopForRuntimeShutdown()
-                return
+                return false
             }
         } else {
             window = nextWindow
             failures = nextFailures
         }
-        schedule()
+        return admitted
     }
 
     private func stopForRuntimeShutdown() {
@@ -360,15 +425,27 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         failures.removeAll(keepingCapacity: false)
         for (key, job) in Array(jobs) where !job.obsolete {
             jobs[key]?.obsolete = true
-            job.handle.cancel()
+            job.cancel(in: residencyBudget)
         }
     }
 }
 
-private final class SectorCompletionState: @unchecked Sendable {
+private final class SectorCompletionState<Payload: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
+    private var payload: Payload?
     private var handled = false
     private var completionCallbackRan = false
+
+    func store(_ value: Payload) {
+        lock.withLock { payload = .some(value) }
+    }
+
+    func take() -> Payload? {
+        lock.withLock {
+            defer { payload = nil }
+            return payload
+        }
+    }
 
     var hasCompletionCallback: Bool {
         lock.lock()
@@ -406,13 +483,5 @@ private actor SectorRetirementLatch {
         let pending = waiters
         waiters.removeAll(keepingCapacity: false)
         for waiter in pending { waiter.resume() }
-    }
-}
-
-private final class SectorCompletionHandler<Payload: Sendable>: @unchecked Sendable {
-    let operation: @Sendable (Result<Payload, any Error>) async -> Void
-
-    init(_ operation: @escaping @Sendable (Result<Payload, any Error>) async -> Void) {
-        self.operation = operation
     }
 }

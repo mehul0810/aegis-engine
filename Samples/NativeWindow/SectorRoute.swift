@@ -139,7 +139,7 @@ final class SectorRoute {
 
     private func prepareAsync() async throws {
         guard let asyncLoads else { return }
-        await asyncLoads.drain(try requests(around: sector))
+        try await asyncLoads.drain(requests(around: sector))
         guard asyncLoads.ready[sector] != nil else { throw RenderError.resources }
         asyncRequestedSector = sector
     }
@@ -585,7 +585,7 @@ final class SectorRoute {
 
         func settle(around sector: Int) async throws {
             let start = measure ? DispatchTime.now().uptimeNanoseconds : 0
-            await loads.drain(try route.requests(around: sector))
+            try await loads.drain(route.requests(around: sector))
             measurements?.recordLoadSettlement(StreamedSectorMeasurements.milliseconds(since: start))
             for _ in 0..<SectorRouteReplayTrace.settleSteps { advance(idle) }
         }
@@ -986,7 +986,7 @@ final class SectorRoute {
                                          + "resident \(waiting.residentSectors), rendered \(session.snapshot.meshPlacements?.count ?? 0))")
         }
         await gate.release(2)
-        await asyncLoads.drain(try requests(around: sector))
+        try await asyncLoads.drain(requests(around: sector))
         session.advance(.init(elapsedSeconds: 0))
         guard checkpoint.distanceMeters == waiting.distanceMeters, session.snapshot.meshPlacements?.count == 3 else {
             throw RenderError.badCommand("The new sector did not appear while the route was stationary")
@@ -997,7 +997,7 @@ final class SectorRoute {
         guard crossed.sector == 2, crossed.complete else {
             throw RenderError.badCommand("Async route did not cross and complete its objective")
         }
-        await asyncLoads.drain(try requests(around: sector))
+        try await asyncLoads.drain(requests(around: sector))
         await gate.hold(0)
         let reverse = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: -1)
         for _ in 0..<110 { session.advance(reverse) }
@@ -1013,7 +1013,7 @@ final class SectorRoute {
             throw RenderError.badCommand("Async reset did not wait for its destination")
         }
         await gate.release(0)
-        await asyncLoads.drain(try requests(around: 0))
+        try await asyncLoads.drain(requests(around: 0))
         session.advance(.init(elapsedSeconds: 0))
         guard !resetPending, session.snapshot == scene.snapshot, !complete else {
             throw RenderError.badCommand("Async reset did not restore the initial snapshot")

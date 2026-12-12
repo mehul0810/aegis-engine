@@ -236,11 +236,25 @@ public struct WorldSectorGeneration<Render: Sendable, Collision: Sendable, Walka
                                            jobSystem: EngineJobSystem? = nil,
                                            load: @escaping WorldSectorStream<UInt64, Self>.Load)
     -> WorldSectorStream<UInt64, Self>? {
+        makeValidatedStream(maximumSectors: maximumSectors, maximumSectorBytes: maximumSectorBytes,
+                            maximumResidentBytes: maximumResidentBytes, maximumConcurrentLoads: maximumConcurrentLoads,
+                            jobSystem: jobSystem, residencyBudget: nil, load: load)
+    }
+
+    public static func makeValidatedStream(maximumSectors: Int,
+                                           maximumSectorBytes: Int,
+                                           maximumResidentBytes: Int,
+                                           maximumConcurrentLoads: Int,
+                                           jobSystem: EngineJobSystem? = nil,
+                                           residencyBudget: ResourceResidencyBudget?,
+                                           load: @escaping WorldSectorStream<UInt64, Self>.Load)
+    -> WorldSectorStream<UInt64, Self>? {
         WorldSectorStream<UInt64, Self>(maximumSectors: maximumSectors,
                                         maximumSectorBytes: maximumSectorBytes,
                                         maximumResidentBytes: maximumResidentBytes,
                                         maximumConcurrentLoads: maximumConcurrentLoads,
                                         jobSystem: jobSystem,
+                                        residencyBudget: residencyBudget,
                                         validate: { request, payload in
                                             Self.matches(request: request, payload: payload)
                                         },
