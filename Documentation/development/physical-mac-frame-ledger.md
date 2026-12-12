@@ -282,12 +282,26 @@ draw starts. The reference assigns step 1 to route time zero and caps the
 expected step at the last planned input. The diagnostic counts draws that
 did not submit a tagged frame separately from submitted presentation requests
 without a recorded callback. These are advisory counts and add no ledger events.
-An irregular synthetic draw schedule exercises both lead and lag. Bounded
-catch-up could preserve action and reset inputs at the cost of processing
-multiple updates per draw. Skipping inputs could align step IDs more quickly
-while changing the scene. A live capture still needs a scheduling policy,
-observed wall-clock alignment, bound source and hardware metadata, and genuine
-pixel and resource samples.
+An irregular synthetic draw schedule exercises both lead and lag. The
+shadow comparison uses the same 60 Hz input trace for all policies, including
+an action, reset, and second action during the stall. One draw repeats a
+nominal tick, five nominal draw slots are then missed, and regular draws
+resume. Both candidates process due inputs in order. All three policies
+match the fixed-tick snapshots through the steps they consume.
+
+| Shadow policy | Total updates | Peak updates per draw | Draws with pending steps after using the full budget | Post-stall draws through recovery | Final pending steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Current one-step replay | 11 | 1 | 7 | Still behind at the end | 4 |
+| Due steps, cap of two | 15 | 2 | 4 | 5 | 0 |
+| Due steps, cap of four | 15 | 4 | 1 | 2 | 0 |
+
+Under a regular draw schedule, each policy uses one update per draw with no
+pending steps. Use the cap of two as the first candidate for a later timed
+trial because it halves peak update calls relative to four. The cap of four
+recovers three draws sooner in this fixture. These are reducer work counts.
+A live capture policy still needs measured update costs, observed wall-clock
+alignment, bound source and hardware metadata, and genuine pixel and resource
+samples.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted
