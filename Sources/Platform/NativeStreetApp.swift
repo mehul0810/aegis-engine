@@ -89,6 +89,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     private var simulation: StreetSimulation?
     private let explicitSession: NativeStreetSceneSession?
     private let meshStream: NativeStreetMeshStream?
+    private let diagnosticCapture: NativeFrameDiagnosticCaptureSession?
     private var lastFrame = CACurrentMediaTime()
     private let passEncoder: NativeStreetPassEncoder
     private let submissions = NativeFrameSubmissions()
@@ -109,6 +110,7 @@ private final class Driver: NSObject, MTKViewDelegate {
         self.title = title
         self.presentation = presentation
         explicitSession = explicitScene.map { NativeStreetSceneSession(scene: $0) }
+        diagnosticCapture = explicitScene?.diagnosticCapture
         if let explicitScene,
            explicitScene.meshStreaming != nil || explicitScene.manualMeshPreview != nil {
             meshStream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: explicitScene.meshTable,
@@ -193,6 +195,7 @@ private final class Driver: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         guard let view = view as? StreetView, let renderer = rendererHandle.resource else { return }
+        let captureCPUStart = diagnosticCapture.map { _ in CACurrentMediaTime() }
         probe?.record(.draw)
         var rendered = false
         defer { if !rendered { passEncoder.resetTemporalHistory() } }
@@ -300,10 +303,22 @@ private final class Driver: NSObject, MTKViewDelegate {
             previewPresentationAttempts = prepared.attempts
             for result in prepared.results { recordManualPreviewResult(result) }
             observeManualPreviewAttempts(previewPresentationAttempts, drawable: drawable)
-            command.present(drawable)
         }
-        let commitStartedAt = CACurrentMediaTime()
-        command.commit()
+        func commitFrame() -> CFTimeInterval {
+            if outcome == .scene { command.present(drawable) }
+            let startedAt = CACurrentMediaTime()
+            command.commit()
+            return startedAt
+        }
+        let commitStartedAt: CFTimeInterval
+        if outcome == .scene, let diagnosticCapture, let captureCPUStart {
+            let size = NativeFrameDiagnosticCaptureSession.Dimensions(width: frame.output.width, height: frame.output.height)
+            commitStartedAt = diagnosticCapture.submitReplayFrame(routeFrameID: input.routeFrameID,
+                cpuStartSeconds: captureCPUStart, drawableSize: size, now: CACurrentMediaTime,
+                register: { diagnosticCapture.observe(drawable, commandBuffer: command, frame: $0) }, commit: commitFrame)
+        } else {
+            commitStartedAt = commitFrame()
+        }
         committed = true
         if outcome == .scene {
             rendered = true

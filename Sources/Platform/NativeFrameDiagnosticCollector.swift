@@ -883,7 +883,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return elapsedSeconds - previousTransitionTime >= policy.minimumTierDwellSeconds
     }
 
-    private static func validRouteTime(_ value: Double) -> Bool {
+    static func validRouteTime(_ value: Double) -> Bool {
         value.isFinite && value >= measuredWindowStart && value <= measuredWindowEnd
     }
 

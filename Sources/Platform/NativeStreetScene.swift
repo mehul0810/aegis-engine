@@ -74,15 +74,18 @@ public struct NativeStreetScene: Sendable {
     package let manualMeshPreview: ManualMeshPreview?
     package private(set) var meshStreaming: MeshStreaming?
     package private(set) var temporalReferenceEnabled = false
+    private(set) var diagnosticCapture: NativeFrameDiagnosticCaptureSession?
     fileprivate var diagnosticReplay: [NativeStreetSceneInput]?
 
     var requiresReplayIdentity: Bool { diagnosticReplay != nil }
 
     /// Fixed input for the opt-in window probe. Ordinary scenes still consume live input.
-    package func replayingForWindowProbe(_ inputs: [NativeStreetSceneInput]) throws -> NativeStreetScene {
+    package func replayingForWindowProbe(_ inputs: [NativeStreetSceneInput],
+                                         capture: NativeFrameDiagnosticCaptureSession? = nil) throws -> NativeStreetScene {
         guard skin == nil, !inputs.isEmpty else { throw RenderError.resources }
         var copy = self
         copy.diagnosticReplay = inputs
+        copy.diagnosticCapture = capture
         return copy
     }
 

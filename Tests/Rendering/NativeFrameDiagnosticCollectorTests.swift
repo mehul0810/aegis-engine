@@ -644,6 +644,97 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
     }
 
+    @MainActor
+    func testNativeReplaySubmissionRegistersBeforeCommitAndRecordsEndAfterward() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        var receipt: NativeFrameDiagnosticCaptureSession.RenderReceipt?
+        var order: [String] = []
+        let startedAt = session.submitReplayFrame(
+            routeFrameID: 41, cpuStartSeconds: 5_060, drawableSize: .init(width: 1920, height: 1080),
+            now: {
+                order.append("clock")
+                return order.count == 1 ? 5_060.01 : 5_060.03
+            }, register: { frame in
+                order.append("register")
+                receipt = frame
+                return session.registerFreshCallbacks(for: frame, installGPU: {}, installPresentation: {})
+            }, commit: {
+                order.append("commit")
+                guard let receipt else {
+                    XCTFail("Expected capture receipt before commit")
+                    return 5_060.02
+                }
+                XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                                  for: receipt.value.frame), .recorded)
+                XCTAssertEqual(session.bridge.recordPresentationTime(5_060.1, for: receipt.value.presentationToken), .recorded)
+                return 5_060.02
+            })
+        XCTAssertEqual(order, ["clock", "register", "commit", "clock"])
+        XCTAssertEqual(startedAt, 5_060.02)
+
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertEqual(report.renderedFrames, 1)
+        XCTAssertEqual(report.callbacksReceived, 1)
+        XCTAssertEqual(report.missingPixelDigests, 1)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let rows = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        XCTAssertEqual(rows.first?["evidenceScope"] as? String, "synthetic")
+        let render = try XCTUnwrap(rows.first { $0["type"] as? String == "render" })
+        XCTAssertEqual(render["routeFrameId"] as? String, "route-41")
+        XCTAssertEqual(render["cpuStartSeconds"] as? Double, 5_060)
+        XCTAssertEqual(render["cpuEndSeconds"] as? Double, 5_060.03)
+        XCTAssertEqual(render["internalWidth"] as? Int, 1920)
+        XCTAssertEqual(render["drawableHeight"] as? Int, 1080)
+    }
+
+    @MainActor
+    func testNativeReplaySubmissionStillCommitsWhenCaptureIsSkippedOrRejected() throws {
+        let size = NativeFrameDiagnosticCaptureSession.Dimensions(width: 1920, height: 1080)
+        let skipped = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        var commits = 0
+        let steps: [UInt64?] = [nil, 41]
+        for step in steps {
+            var reads = 0
+            _ = skipped.submitReplayFrame(routeFrameID: step, cpuStartSeconds: 5_059, drawableSize: size,
+                now: {
+                    reads += 1
+                    return 5_059.1
+                }, register: { _ in
+                    XCTFail("Untagged or warmup frames must not register callbacks")
+                    return .rejected(.unacceptedReceipt)
+                }, commit: {
+                    commits += 1
+                    return 5_059.2
+                })
+            XCTAssertEqual(reads, step == nil ? 0 : 1)
+        }
+        let skippedReport = try XCTUnwrap(finalizedReport(skipped.finish()))
+        XCTAssertEqual(skippedReport.presentationRequests, 0)
+        XCTAssertEqual(skippedReport.droppedSubmissions, 0)
+
+        let rejected = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        var order: [String] = []
+        _ = rejected.submitReplayFrame(routeFrameID: 42, cpuStartSeconds: 5_060, drawableSize: size,
+            now: {
+                order.append("clock")
+                return 5_060.01
+            }, register: { _ in
+                order.append("register")
+                return .rejected(.unacceptedReceipt)
+            }, commit: {
+                commits += 1
+                order.append("commit")
+                return 5_060.02
+            })
+        XCTAssertEqual(order, ["clock", "register", "commit"])
+        XCTAssertEqual(commits, 3)
+        let rejectedReport = try XCTUnwrap(finalizedReport(rejected.finish()))
+        XCTAssertNil(rejectedReport.ledgerJSONL)
+        XCTAssertEqual(rejectedReport.droppedSubmissions, 1)
+        XCTAssertEqual(rejectedReport.presentationRequests, 0)
+        XCTAssertFalse(rejectedReport.captureEvidenceComplete)
+    }
+
     func testCaptureSessionJoinsCallbacksBeforeReservedFrameTimingIsFinalized() throws {
         let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
         let first = try XCTUnwrap(reserveFrame(in: session, routeFrameID: 41, hostTime: 5_060))

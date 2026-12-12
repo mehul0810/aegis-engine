@@ -232,10 +232,10 @@ final class SectorRoute {
         return scene
     }
 
-    func streamedWindowProbeScene() async throws -> NativeStreetScene {
+    func streamedWindowProbeScene(capture: NativeFrameDiagnosticCaptureSession? = nil) async throws -> NativeStreetScene {
         try await prepareAsync()
         let step = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
-        return try scene().replayingForWindowProbe(Array(repeating: step, count: 32))
+        return try scene().replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
     }
 
     private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {

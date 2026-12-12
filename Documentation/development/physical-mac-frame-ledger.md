@@ -238,11 +238,14 @@ positive presentation timestamps for three distinct submitted steps. Rejected
 and exhausted inputs carry no identity. Headless tests exercise the snapshot
 handoff and the probe's identity rules with synthetic callbacks.
 
-The full capture needs a route owner that supplies the capture metadata and
-drives the 60–240 second measurement window. The `.scene` submission in
-[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) still needs to
-call the two-phase session handoff around `command.commit()`. The short probe
-uses its own presentation counter.
+The package replay configuration can accept a caller-owned capture session.
+For a tagged `.scene` submission in the session's measured window,
+[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) reserves its
+receipt, registers the command and drawable callbacks, and measures CPU end
+immediately after commit. Capture registration failure aborts the receipt
+while the render still commits. The short CLI probe uses its presentation
+counter. A full capture still needs a route owner to supply the metadata and
+drive the 60–240 second measurement window.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

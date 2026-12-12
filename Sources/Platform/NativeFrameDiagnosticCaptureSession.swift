@@ -503,6 +503,30 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         return collector.resolveFreshRender(receipt.value.frame, outcome: outcome)
     }
 
+    /// Used at the native `.scene` submission boundary after the render is ready to commit.
+    /// Capture failures leave the submission to its owner and cannot prevent it from committing.
+    @MainActor
+    func submitReplayFrame(routeFrameID: UInt64?, cpuStartSeconds: CFTimeInterval, drawableSize: Dimensions,
+                           now: () -> CFTimeInterval, register: (RenderReceipt) -> CallbackRegistrationResult,
+                           commit: () -> CFTimeInterval) -> CFTimeInterval {
+        guard let routeFrameID else { return commit() }
+        let requestedAt = now()
+        guard NativeFrameDiagnosticCollector.validRouteTime(requestedAt - routeStartHostTime),
+              let receipt = admitFreshFrame(routeFrameID: routeFrameID, hostMonotonicSeconds: requestedAt,
+                                            cpuStartSeconds: cpuStartSeconds, internalSize: drawableSize,
+                                            outputSize: drawableSize, drawableSize: drawableSize,
+                                            internalPixelSHA256: nil, outputPixelSHA256: nil) else {
+            return commit()
+        }
+        guard register(receipt) == .registered else {
+            _ = resolveFreshFrame(receipt, outcome: .aborted)
+            return commit()
+        }
+        let commitStartedAt = commit()
+        _ = resolveFreshFrame(receipt, outcome: .committed(cpuEndSeconds: now()))
+        return commitStartedAt
+    }
+
     /// Records a display request that reuses a previously accepted rendered frame identity.
     public func recordRepeatedFrame(_ frame: RenderReceipt, hostMonotonicSeconds: CFTimeInterval,
                                     drawableSize: Dimensions) -> PresentationReceipt? {

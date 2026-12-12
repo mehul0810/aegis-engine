@@ -1074,7 +1074,7 @@
         "resource_accounting_and_residency"
       ],
       "nextGate": "Connect the versioned three-run bundle contract to fixed-time route replay and native per-frame CPU/GPU, presentation, pixel, and resource evidence. Measure M1 Max native 4K/60 and base M1 reconstructed 4K/30 separately, then establish quality floors and failure thresholds before adaptation work.",
-      "technicalDebt": "A bounded platform-neutral JSONL-to-CSV frame-ledger producer joins route-frame render submissions to presentation callbacks and retains source, hardware and workload digests. An experimental route-owned capture session accepts those inputs and registers actual Metal callbacks, but the native sample has no call site or paired internal/output pixel readbacks, and no runtime quality selector exists.",
+      "technicalDebt": "A bounded platform-neutral JSONL-to-CSV frame-ledger producer joins route-frame render submissions to presentation callbacks and retains source, hardware and workload digests. The opt-in native replay submission can hand off to a caller-supplied capture session. The sample still needs a full-window capture owner, paired internal/output pixel readbacks and a runtime quality selector.",
       "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
       "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
       "hardwareValidationGaps": "M1 Max native 4K/60 and base M1 reconstructed 4K/30 remain unverified; no complete physical capture bundle has passed the evidence contract.",
