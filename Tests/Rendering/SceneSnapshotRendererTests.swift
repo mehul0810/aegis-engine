@@ -261,6 +261,22 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(culled.groups, [SceneSnapshotMeshGroup(meshIdentifier: mesh, instanceRange: 0..<2)])
     }
 
+    func testFrustumKeepsBoundsWhenLargeFloatProjectionTermsCancel() {
+        let scale = Float(1).nextUp
+        let x: Float = 100_000_000
+        let y = scale * x
+        // A rounded Float product minus y is zero. Evaluating the same plane
+        // in Double puts the point outside, even with a small support radius.
+        XCTAssertGreaterThan(Double(scale) * Double(x) - Double(y), 1.5)
+        let frustum = SceneSnapshotCameraFrustum(viewProjection: simd_float4x4(columns: (
+            [scale, 0, 0, 0], [-1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]
+        )))
+        XCTAssertTrue(frustum.intersectsSphere(center: [x, y, 0.5], radiusMeters: 0.1))
+        XCTAssertTrue(frustum.intersectsAABB(center: [Double(x), Double(y), 0.5],
+                                             halfExtent: .init(repeating: 0.1)))
+        XCTAssertFalse(frustum.intersectsSphere(center: [x, y + 1024, 0.5], radiusMeters: 0.1))
+    }
+
     func testCameraFrustumUsesAllMetalClipPlanesAndFailsOpenForNonfiniteSphereData() throws {
         let view = makeView(1)
         let camera = try XCTUnwrap(SceneSnapshotCameraMath.uniform(for: view, alpha: 1))

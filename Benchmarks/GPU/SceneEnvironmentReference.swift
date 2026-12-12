@@ -80,12 +80,13 @@ func runSceneEnvironmentReference() throws {
                       atmospheres: haze.map { [id(1): $0] } ?? [:]) else { throw SceneEnvironmentReferenceError.fixture }
             return value
         }
-        func render(_ snapshot: RenderSceneSnapshot, capture: Bool) throws -> (Double, Double, [UInt8]?) {
+        func render(_ snapshot: RenderSceneSnapshot, capture: Bool, cull: Bool = false) throws -> (Double, Double, [UInt8]?, Int) {
             let start = ProcessInfo.processInfo.systemUptime
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
-            _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: id(1), renderTargets: targets,
-                                              pass: targets.makeRenderPassDescriptor(), frame: frame)
+            let statistics = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: id(1), renderTargets: targets,
+                                              pass: targets.makeRenderPassDescriptor(), frame: frame,
+                                              cameraFrustumCullingEnabled: cull)
             if capture {
                 try frame.withBlitCommandEncoder { blit in
                     blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
@@ -102,7 +103,7 @@ func runSceneEnvironmentReference() throws {
             else { throw SceneEnvironmentReferenceError.command }
             let pixels = capture ? Array(UnsafeBufferPointer(start: readback.contents().assumingMemoryBound(to: UInt8.self),
                                                               count: rowBytes * height)) : nil
-            return (cpu, (frame.gpuEndTime - frame.gpuStartTime) * 1000, pixels)
+            return (cpu, (frame.gpuEndTime - frame.gpuStartTime) * 1000, pixels, statistics.submittedLocalLights)
         }
         func capture(_ value: RenderSceneSnapshot) throws -> [UInt8] {
             guard let pixels = try render(value, capture: true).2 else { throw SceneEnvironmentReferenceError.image("missing readback") }
@@ -120,6 +121,102 @@ func runSceneEnvironmentReference() throws {
         func digest(_ pixels: [UInt8]) -> String { SHA256.hash(data: Data(pixels)).map { String(format: "%02x", $0) }.joined() }
         print("Scene environment synthetic offscreen reference device=\(device.name) extent=\(width)x\(height) targets=\(targets.allocatedByteCount) renderer=\(renderer.logicalResourceByteCount)")
         print("Pixel controls dry=\(digest(dry)) point=\(digest(point)) spot=\(digest(spot)) wet=\(digest(wetOnly)) storm=\(digest(storm)) interior=\(digest(interior))")
+        // Repeat a moving outdoor-to-shelter route from explicit per-camera state.
+        // Each frozen checkpoint is rendered twice so motion is never compared across frames.
+        guard let clearWeather = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
+                                                     rainPermille: 0, wetnessPermille: 0),
+              let stormWeather = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
+                                                     rainPermille: 1000, wetnessPermille: 1000),
+              let transition = EnvironmentTransition(startMillisecondOfDay: 43_200_000, durationMilliseconds: 1000,
+                                                       from: clearWeather, to: stormWeather),
+              let clearEndpoint = SceneAtmosphereProfile.Endpoint(dayHazeColor: [0.7, 0.8, 0.9],
+                  nightHazeColor: [0.1, 0.12, 0.2], extinctionPerMeter: 0.01),
+              let stormEndpoint = SceneAtmosphereProfile.Endpoint(dayHazeColor: [0.45, 0.5, 0.55],
+                  nightHazeColor: [0.06, 0.08, 0.12], extinctionPerMeter: 0.08),
+              let exposureConfig = SceneAtmosphereExposure.Configuration(exposureTimeConstantSeconds: 1,
+                  wettingRatePerSecond: 0.5, dryingRatePerSecond: 0.1)
+        else { throw SceneEnvironmentReferenceError.fixture }
+        let weatherProfile = SceneAtmosphereProfile(clear: clearEndpoint, storm: stormEndpoint)
+        let stormState = transition.sample(elapsedMilliseconds: 1000)
+        var exposure = SceneAtmosphereExposure(configuration: exposureConfig)
+        let checkpoints: [(Double, Float, Float, Bool, Double, Bool)] = [
+            (0, 1, 1, false, 0, false), (0.3, 0.5, 0.25, false, 2, false),
+            (0.6, 0, 1, true, 2, false), (-0.3, 0, 1, true, 0, true),
+            (0, 1, 1, false, 0, true)
+        ]
+        var weatherImages: [[UInt8]] = []
+        for (index, entry) in checkpoints.enumerated() {
+            let (x, daylight, outdoorExposure, enclosed, elapsed, cut) = entry
+            let state = index == 0 ? transition.sample(elapsedMilliseconds: 0) : stormState
+            guard let sample = exposure.advance(profile: weatherProfile, state: state, outdoorExposure: outdoorExposure,
+                    daylight: daylight, enclosed: enclosed, elapsedSeconds: elapsed, cut: cut),
+                  let position = WorldPosition(meters: [x, 4, 2]),
+                  let movingView = SceneRenderView(identifier: id(1),
+                    previousCameraPose: SceneCameraPose(position: position, orientation: orientation),
+                    currentCameraPose: SceneCameraPose(position: position, orientation: orientation),
+                    projection: projection, worldOrigin: origin, maximumAxisOffsetMeters: 100, directionalLight: key),
+                  let value = RenderSceneSnapshot(frameIdentifier: UInt64(index + 10), interpolationAlpha: 1,
+                    views: [movingView], instances: [instance], budget: snapshotBudget,
+                    localLights: nil, atmospheres: [id(1): sample.atmosphere])
+            else { throw SceneEnvironmentReferenceError.fixture }
+            guard !enclosed || sample.rainIntensity == 0,
+                  !cut || sample.smoothedOutdoorExposure == (enclosed ? 0 : 1) else {
+                throw SceneEnvironmentReferenceError.image("indoor rain or cut reset failed")
+            }
+            let first = try capture(value)
+            guard first == (try capture(value)) else {
+                throw SceneEnvironmentReferenceError.image("moving weather checkpoint changed between identical readbacks")
+            }
+            weatherImages.append(first)
+        }
+        guard Set(weatherImages).count == checkpoints.count else {
+            throw SceneEnvironmentReferenceError.image("moving weather checkpoints did not produce distinct pixels")
+        }
+        print("Moving weather checkpoints=\(weatherImages.map(digest).joined(separator: ",")) indoorRain=0 cutReset=passed repeatReadback=exact")
+
+        // Identical snapshot, geometry and targets for the culling comparison.
+        // Far lights remain valid inputs but their finite range cannot reach the view.
+        var comparedLights: [SceneLocalLight] = []
+        for index in 0..<32 {
+            let x = index < 8 ? Double(index) * 0.4 - 1.4 : 80.0
+            guard let position = WorldPosition(meters: [x, 2, -5]),
+                  let light = SceneLocalLight(identifier: id(UInt64(200 + index)), position: position,
+                    linearColor: [1, 0.7, 0.35], intensity: 2, rangeMeters: 10) else {
+                throw SceneEnvironmentReferenceError.fixture
+            }
+            comparedLights.append(light)
+        }
+        guard let comparedSet = SceneLocalLightSet(comparedLights),
+              let compared = RenderSceneSnapshot(frameIdentifier: 100, interpolationAlpha: 1,
+                views: [view], instances: [instance], budget: snapshotBudget, localLights: comparedSet)
+        else { throw SceneEnvironmentReferenceError.fixture }
+        let uncull = try render(compared, capture: true, cull: false)
+        let culled = try render(compared, capture: true, cull: true)
+        guard uncull.3 == 32, culled.3 == 8, let unculledPixels = uncull.2,
+              let culledPixels = culled.2, unculledPixels == culledPixels else {
+            throw SceneEnvironmentReferenceError.image("32-light culling changed output or selected an unexpected count")
+        }
+        print("Light culling readback=\(digest(culledPixels)) selected=32/8 byteIdentical=true")
+        // Alternate first position within pairs so neither path always runs on a warmer device.
+        var pairedCPU = [[Double](), [Double]()], pairedGPU = [[Double](), [Double]()]
+        for pair in 0..<35 {
+            let first = pair.isMultiple(of: 2)
+            for enabled in [first, !first] {
+                let sample = try render(compared, capture: false, cull: enabled)
+                guard sample.3 == (enabled ? 8 : 32) else { throw SceneEnvironmentReferenceError.timing }
+                if pair >= 5 {
+                    pairedCPU[enabled ? 1 : 0].append(sample.0)
+                    pairedGPU[enabled ? 1 : 0].append(sample.1)
+                }
+            }
+        }
+        for (index, label) in ["off", "on"].enumerated() {
+            guard let c = FrameStatistics(milliseconds: pairedCPU[index]),
+                  let g = FrameStatistics(milliseconds: pairedGPU[index]) else {
+                throw SceneEnvironmentReferenceError.timing
+            }
+            print("lightCulling=\(label) lights=32 warmup=5 samples=30 cpu_ms_p50=\(c.medianMilliseconds) p95=\(c.p95Milliseconds) p99=\(c.p99Milliseconds) gpu_ms_p50=\(g.medianMilliseconds) p95=\(g.p95Milliseconds) p99=\(g.p99Milliseconds)")
+        }
         for (scenario, count, cone, haze) in [
             ("dry", 0, false, nil), ("point", 1, false, nil), ("point", 8, false, nil),
             ("point", 32, false, nil), ("spot", 1, true, nil), ("storm", 8, false, atmosphere)

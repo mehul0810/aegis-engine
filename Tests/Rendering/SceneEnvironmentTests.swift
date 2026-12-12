@@ -32,11 +32,12 @@ final class SceneEnvironmentTests: XCTestCase {
         }
 
         func render(_ snapshot: RenderSceneSnapshot, view: SceneRenderIdentifier,
-                    layers: UInt64 = .max) throws -> (SIMD3<Float>, Int) {
+                    layers: UInt64 = .max, cull: Bool = false) throws -> (SIMD3<Float>, Int) {
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: view, layerMask: layers,
-                renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame)
+                renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame,
+                cameraFrustumCullingEnabled: cull)
             try frame.withBlitCommandEncoder { blit in
                 blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
                           sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -146,6 +147,47 @@ final class SceneEnvironmentTests: XCTestCase {
         XCTAssertEqual(local.0.x, shifted.0.x, accuracy: 0.001)
         XCTAssertEqual(local.1.x, shifted.1.x, accuracy: 0.001)
         XCTAssertEqual(local.2.x, shifted.2.x, accuracy: 0.001)
+    }
+
+    func testRangeCullingUsesEachInterpolatedCameraAndKeepsOverlappingLights() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let harness = try Harness(device: device)
+        let origin = try XCTUnwrap(WorldPosition(meters: [1e12, 0, -1e12]))
+        let first = try view(1, origin: origin)
+        let moved = SceneCameraPose(position: try XCTUnwrap(origin.offset(by: [30, 0, 0])),
+                                    orientation: .identity)
+        let second = try XCTUnwrap(SceneRenderView(identifier: id(2), previousCameraPose: first.currentCameraPose,
+            currentCameraPose: moved, projection: first.projection, worldOrigin: origin,
+            maximumAxisOffsetMeters: 100))
+        func emitter(_ key: UInt64, _ offset: SIMD3<Double>, _ range: Float) throws -> SceneLocalLight {
+            try XCTUnwrap(SceneLocalLight(identifier: id(key), position: XCTUnwrap(origin.offset(by: offset)),
+                linearColor: [1, 1, 1], intensity: 6, rangeMeters: range))
+        }
+        let lights = try [
+            emitter(10, [0, 0, -2], 4),
+            // Its center is offscreen, but the sphere still lights the center of the triangle.
+            emitter(11, [2, 0, -1], 5),
+            emitter(12, [30, 0, -2], 1),
+            emitter(13, [0, 0, 20], 1)
+        ]
+        let value = try snapshot(origin: origin, views: [first, second], lights: lights)
+        let full = try harness.render(value, view: id(1))
+        let filtered = try harness.render(value, view: id(1), cull: true)
+        XCTAssertEqual(full.1, 4)
+        XCTAssertEqual(filtered.1, 2)
+        XCTAssertEqual(filtered.0, full.0)
+        XCTAssertEqual(try harness.render(value, view: id(2), cull: true).1, 1)
+        let midway = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 2, interpolationAlpha: 0.5,
+            views: value.views, instances: value.instances,
+            budget: XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
+                                                        maximumLogicalBytes: 1_048_576)),
+            localLights: SceneLocalLightSet(lights)))
+        XCTAssertEqual(try harness.render(midway, view: id(2), cull: true).1, 0)
+        let invalid = try snapshot(origin: origin, views: [first],
+                                   lights: [emitter(21, [80, 0, -2], .leastNonzeroMagnitude)])
+        XCTAssertThrowsError(try harness.render(invalid, view: id(1), cull: true)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+        }
     }
 
     func testPerViewHazeMatchesBeerLambertAndNeutralHasNoEffect() throws {

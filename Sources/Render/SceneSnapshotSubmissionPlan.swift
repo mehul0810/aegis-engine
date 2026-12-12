@@ -224,25 +224,23 @@ struct SceneSnapshotCameraFrustum {
             normalLength = simd_length(normal)
         }
 
-        func intersectsSphere(center: SIMD3<Double>, radius: Double) -> Bool {
+        private func intersects(center: SIMD3<Double>, supportRadius: Double) -> Bool {
             let signedDistance = simd_dot(normal, center) + distance
-            let supportRadius = normalLength * radius
-            guard signedDistance.isFinite, supportRadius.isFinite,
-                  normalLength.isFinite, radius.isFinite else { return true }
-            let magnitude = max(1, max(abs(signedDistance), max(abs(distance), supportRadius)))
+            guard signedDistance.isFinite, supportRadius.isFinite else { return true }
+            if signedDistance + supportRadius >= 0 { return true }
+            // The GPU projects in Float. Cancellation in the dot product can
+            // hide the scale of the rounding error near a clip boundary.
+            let magnitude = max(1, simd_dot(simd_abs(normal), simd_abs(center)) + abs(distance) + supportRadius)
             let tolerance = magnitude * Double(Float.ulpOfOne) * 8
             return signedDistance + supportRadius >= -tolerance
         }
 
+        func intersectsSphere(center: SIMD3<Double>, radius: Double) -> Bool {
+            intersects(center: center, supportRadius: normalLength * radius)
+        }
+
         func intersectsAABB(center: SIMD3<Double>, halfExtent: SIMD3<Double>) -> Bool {
-            let signedDistance = simd_dot(normal, center) + distance
-            let supportRadius = simd_dot(simd_abs(normal), halfExtent)
-            guard signedDistance.isFinite, supportRadius.isFinite,
-                  halfExtent.x.isFinite, halfExtent.y.isFinite, halfExtent.z.isFinite,
-                  halfExtent.x >= 0, halfExtent.y >= 0, halfExtent.z >= 0 else { return true }
-            let magnitude = max(1, max(abs(signedDistance), max(abs(distance), supportRadius)))
-            let tolerance = magnitude * Double(Float.ulpOfOne) * 8
-            return signedDistance + supportRadius >= -tolerance
+            intersects(center: center, supportRadius: simd_dot(simd_abs(normal), halfExtent))
         }
     }
 
@@ -301,6 +299,7 @@ struct SceneSnapshotCameraFrustum {
 struct SceneSnapshotSubmissionPlan {
     let view: SceneRenderView
     let camera: SceneSnapshotCameraUniform
+    let environment: SceneSnapshotEnvironment
     let instances: [SceneSnapshotInstanceUniform]
     let groups: [SceneSnapshotMeshGroup]
     let drawCalls: Int
@@ -450,8 +449,10 @@ struct SceneSnapshotSubmissionPlan {
             }
         }
 
-        return Self(view: view, camera: camera, instances: instanceUniforms, groups: groups,
-                    drawCalls: drawCalls)
+        let environment = try SceneSnapshotEnvironment(snapshot: snapshot, view: view, layerMask: layerMask,
+                                                       frustum: frustum)
+        return Self(view: view, camera: camera, environment: environment,
+                    instances: instanceUniforms, groups: groups, drawCalls: drawCalls)
     }
 
     private static func selectedMeshIdentifier(

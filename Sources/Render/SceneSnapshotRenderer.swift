@@ -379,7 +379,7 @@ public final class SceneSnapshotRenderer {
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
     /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
     /// opt into the configured game-authored LOD groups. Camera-frustum culling is opt-in
-    /// and uses conservative mesh bounds for this view only.
+    /// and uses conservative mesh bounds and local light ranges for this view only.
     @discardableResult
     public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                        layerMask: UInt64 = .max, pass: MTLRenderPassDescriptor,
@@ -439,7 +439,6 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.invalidRenderTarget
         }
 
-        let lighting = try SceneSnapshotEnvironment(snapshot: snapshot, view: plan.view, layerMask: layerMask)
         let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
@@ -481,7 +480,7 @@ public final class SceneSnapshotRenderer {
         if let materialTextureSampler {
             encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
         }
-        lighting.bind(to: encoder)
+        plan.environment.bind(to: encoder)
         var camera = plan.camera
         encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
@@ -523,7 +522,7 @@ public final class SceneSnapshotRenderer {
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
-                                             submittedLocalLights: lighting.lightCount,
+                                             submittedLocalLights: plan.environment.lightCount,
                                              drawCalls: plan.drawCalls,
                                              submittedTriangles: plan.groups.reduce(0) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]

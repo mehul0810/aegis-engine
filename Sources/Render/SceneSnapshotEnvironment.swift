@@ -8,14 +8,17 @@ struct SceneSnapshotEnvironment {
     private let vectors: [SIMD4<Float>]
     var lightCount: Int { (vectors.count - 2) / 4 }
 
-    init(snapshot: RenderSceneSnapshot, view: SceneRenderView, layerMask: UInt64) throws {
+    init(snapshot: RenderSceneSnapshot, view: SceneRenderView, layerMask: UInt64,
+         frustum: SceneSnapshotCameraFrustum?) throws {
         let atmosphere = snapshot.atmospheres[view.identifier]
         let lights = snapshot.lightsByView[view.identifier] ?? []
         if lights.isEmpty && atmosphere == nil {
             vectors = Self.empty
             return
         }
-        guard lights.count <= 32 else { throw SceneSnapshotRendererError.invalidBudget }
+        guard lights.count <= SceneLocalLightSet.maximumLightsPerView else {
+            throw SceneSnapshotRendererError.invalidBudget
+        }
         let visible = layerMask & view.visibilityMask
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
@@ -30,6 +33,13 @@ struct SceneSnapshotEnvironment {
             guard light.rangeMeters >= 1e-6,
                   cone.map({ $0.innerCosine - $0.outerCosine >= 1e-6 }) ?? true else {
                 throw SceneSnapshotRendererError.invalidView
+            }
+            // A center outside the view may still light a visible surface. The range
+            // sphere encloses the complete point or spot contribution. Cull only
+            // after validation so moving the camera cannot hide an invalid emitter.
+            if let frustum, !frustum.intersectsSphere(center: selection.localPosition,
+                                                       radiusMeters: Double(light.rangeMeters)) {
+                continue
             }
             packed.append(SIMD4(selection.localPosition, light.rangeMeters))
             packed.append(SIMD4(light.linearColor, light.intensity))
