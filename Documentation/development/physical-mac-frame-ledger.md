@@ -280,6 +280,11 @@ before closeout interrupts the run and returns incomplete evidence. A late
 closeout cannot replace that result. Minimizing the replay window while
 admission is open records a segment break. Pending callbacks still drain,
 but even a full set of presentation timestamps leaves that run incomplete.
+During the measured window, a MetalKit drawable-size notification that differs
+from the declared output in pixels also records a segment break. This covers
+backing-scale changes that alter the pixel extent, even when the drawable
+returns to its target size before the next submission. Same-size notifications
+and setup changes during warm-up do not break the capture.
 
 The package sample can pass `observingDirectSDRFrame: 7201` to
 `SectorRoute.captureStreamedReplay` to request one measured step by its

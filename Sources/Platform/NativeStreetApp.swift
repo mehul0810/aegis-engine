@@ -140,7 +140,10 @@ private final class Driver: NSObject, MTKViewDelegate {
         _ = runtime.shutdown()
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { passEncoder.resetTemporalHistory() }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        diagnosticCapture?.recordReplayDrawableSize(size, atHostTime: CACurrentMediaTime())
+        passEncoder.resetTemporalHistory()
+    }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
         guard let renderer = rendererHandle.resource else { return nil }
         let now = CACurrentMediaTime()

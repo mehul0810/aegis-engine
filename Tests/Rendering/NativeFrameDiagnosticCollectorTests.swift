@@ -1552,8 +1552,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     @MainActor
     func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        enum LastPresentation { case presented, minimizedWhilePending, dropped, pending }
-        let cases: [LastPresentation] = [.presented, .minimizedWhilePending, .dropped, .pending]
+        enum LastPresentation { case presented, resizedBetweenFrames, minimizedWhilePending, dropped, pending }
+        let cases: [LastPresentation] = [.presented, .resizedBetweenFrames, .minimizedWhilePending, .dropped, .pending]
         let fixture = try replayWindowTestScene()
 
         for lastPresentation in cases {
@@ -1576,8 +1576,17 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                 })
             XCTAssertNil(early)
             XCTAssertNotNil(renderer)
+            // The same 960x540-point view can move between 2x and 1x backing scale.
+            // Both submitted drawables remain 1920x1080, including after the temporary change.
+            let target = CGSize(width: 1920, height: 1080)
+            let smaller = CGSize(width: 960, height: 540)
+            capture.recordReplayDrawableSize(smaller, atHostTime: 5_010) // Setup during warm-up.
+            capture.recordReplayDrawableSize(target, atHostTime: 5_059)
             let first = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
                 routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+            capture.recordReplayDrawableSize(lastPresentation == .resizedBetweenFrames ? smaller : target,
+                                             atHostTime: 5_120)
+            capture.recordReplayDrawableSize(target, atHostTime: 5_121)
             let last = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
                 routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
             for frame in [first, last] {
@@ -1612,7 +1621,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                     host.stopSession()
                     XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
                     switch lastPresentation {
-                    case .presented, .minimizedWhilePending:
+                    case .presented, .resizedBetweenFrames, .minimizedWhilePending:
                         XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
                                        .recorded)
                     case .dropped:
@@ -1628,10 +1637,13 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?), (.minimizedWhilePending, .incomplete(let report?)?):
-                let interrupted = lastPresentation == .minimizedWhilePending
+            case (.presented, .complete(let report)?), (.resizedBetweenFrames, .incomplete(let report?)?),
+                 (.minimizedWhilePending, .incomplete(let report?)?):
+                let interrupted = lastPresentation != .presented
                 XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
                 XCTAssertEqual(report.segmentBreaks, interrupted ? 1 : 0)
+                XCTAssertEqual(report.invalidFrameRecords, 0)
+                XCTAssertEqual(report.invalidPresentationRecords, 0)
                 XCTAssertEqual(report.callbacksReceived, 2)
                 XCTAssertEqual(report.missingPresentationCallbacks, 0)
                 XCTAssertEqual(report.missingGPUCompletions, 0)
