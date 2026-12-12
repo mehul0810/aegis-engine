@@ -534,6 +534,41 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
     }
 
+    func testMetalBridgeRejectsPresentationBeforeItsOwnRequestWithoutRejectingReorderedCallbacks() throws {
+        let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
+        let bridge = NativeFrameDiagnosticMetalBridge(collector: collector, routeStartHostTime: 1_000)
+        let first = try XCTUnwrap(render(collector, routeFrameID: 41, elapsed: 60,
+                                        cpuStart: 100, gpuStart: 20))
+        let last = try XCTUnwrap(render(collector, routeFrameID: 42, elapsed: 239.8,
+                                       cpuStart: 200, gpuStart: 30))
+        let repeated = try XCTUnwrap(collector.recordRepeat(of: first.frame, elapsedSeconds: 120,
+                                                            drawableWidth: 1920, drawableHeight: 1080))
+
+        XCTAssertEqual(bridge.recordPresentationTime(1_239.7, for: last.presentationToken),
+                       .rejected(.collectorRejected))
+        XCTAssertEqual(bridge.recordPresentationTime(1_239.95, for: last.presentationToken), .recorded)
+        XCTAssertEqual(bridge.recordPresentationTime(1_119.9, for: repeated), .rejected(.collectorRejected))
+        XCTAssertEqual(bridge.recordPresentationTime(1_060.05, for: first.presentationToken), .recorded)
+
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertEqual(report.presentationRequests, 3)
+        XCTAssertEqual(report.callbacksReceived, 2)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        XCTAssertEqual(report.invalidTimestamps, 0)
+        XCTAssertEqual(report.invalidPairs, 2)
+        XCTAssertEqual(report.droppedEvents, 2)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let presented = try jsonLines(XCTUnwrap(report.ledgerJSONL)).filter { $0["type"] as? String == "presented" }
+        XCTAssertEqual(presented.compactMap { $0["presentationToken"] as? String }, ["present-2", "present-1"])
+
+        let produced = try runLedger(report)
+        XCTAssertEqual(produced.exitCode, 2)
+        let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+        let codes = Set(diagnostics.compactMap { $0["code"] as? String })
+        XCTAssertTrue(codes.contains("missing_callbacks"))
+        XCTAssertTrue(codes.contains("terminal_summary_invalidpairs_nonzero"))
+    }
+
     func testMetalBridgeExplainsDroppedAndInvalidCallbacksAndLeavesEvidenceMissing() throws {
         let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
         let bridge = NativeFrameDiagnosticMetalBridge(collector: collector, routeStartHostTime: 2_000.0)

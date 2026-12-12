@@ -147,6 +147,8 @@ only through an explicit GPU-completion call, and accepts presentation rows
 only through an explicit call made with an actual presented timestamp. A repeat
 gets a new presentation token while retaining the original rendered-frame ID.
 The collector keeps CPU, GPU, route-elapsed, and presentation clocks separate.
+A callback timestamp earlier than its own token's request is rejected as an
+invalid pair. Receipt order may still differ from presentation order.
 
 Record methods use a try-lock, keep at most 50,000 presentation requests and
 callbacks, and do no serialization or file I/O. The serialized stream is capped
@@ -227,9 +229,13 @@ positive presentation timestamps for three distinct submitted steps. Rejected
 and exhausted inputs carry no identity. Headless tests exercise the snapshot
 handoff and the probe's identity rules with synthetic callbacks.
 
-The route-owned capture session still needs to create a submission receipt
-at the matching command buffer and drawable in
-[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift).
+The full capture needs a route owner that supplies the capture metadata and
+drives the 60–240 second measurement window. At the `.scene` submission in
+[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift), it needs to
+reserve the frame receipt and register the callbacks before `command.commit()`,
+then attach the measured CPU end time after commit. The current session
+requires the complete CPU timing pair to issue the receipt. The short probe
+uses its own presentation counter.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

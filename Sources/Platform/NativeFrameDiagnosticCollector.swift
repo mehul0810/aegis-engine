@@ -218,6 +218,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     struct PresentationToken: Hashable, Sendable {
         fileprivate let captureID: UUID
         let value: UInt64
+        fileprivate let requestedAtSeconds: Double
     }
 
     struct RenderReceipt: Sendable {
@@ -433,7 +434,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             lastTierTransitionSeconds = elapsedSeconds
         }
         return RenderReceipt(frame: identity,
-                             presentationToken: PresentationToken(captureID: captureID, value: tokenValue))
+                             presentationToken: PresentationToken(captureID: captureID, value: tokenValue,
+                                                                  requestedAtSeconds: elapsedSeconds))
     }
 
     /// Associates an actual command-buffer GPU timing pair with a submitted frame. Missing GPU
@@ -588,7 +590,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         repeats.append(RepeatRecord(identity: frame, presentationToken: tokenValue,
                                     elapsedSeconds: elapsedSeconds,
                                     drawableWidth: drawableWidth, drawableHeight: drawableHeight))
-        return PresentationToken(captureID: captureID, value: tokenValue)
+        return PresentationToken(captureID: captureID, value: tokenValue, requestedAtSeconds: elapsedSeconds)
     }
 
     /// Records only an actual display-presented callback supplied by the host. The timestamp
@@ -614,6 +616,11 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         }
         guard Self.validRouteTime(presentedAtSeconds) else {
             OSAtomicIncrement64Barrier(&invalidTimestampCount)
+            noteDrop()
+            return false
+        }
+        guard presentedAtSeconds >= token.requestedAtSeconds else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
             noteDrop()
             return false
         }
