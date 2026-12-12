@@ -157,7 +157,9 @@ public final class EngineJobSystem: @unchecked Sendable {
     private let systemIdentifier = UUID()
     private let configuration: EngineJobSystemConfiguration
     private var nextIdentifier: UInt64 = 1
-    private var queue: [Job] = []
+    private var queue: [UInt64: Job] = [:]
+    private var dependents: [UInt64: Set<UInt64>] = [:]
+    private var ready = ReadyJobs()
     private var running: [UInt64: Task<Void, Never>] = [:]
     private var runningMemory: [UInt64: Int] = [:]
     private var isShutDown = false
@@ -310,7 +312,7 @@ public final class EngineJobSystem: @unchecked Sendable {
                 await didRetire(.failure(error))
             }
         })
-        queue.append(job)
+        queue[identifier] = job
         reservedMemoryBytes += estimatedMemoryBytes
         peakReservedMemoryBytes = max(peakReservedMemoryBytes, reservedMemoryBytes)
         increment(&submittedCount)
@@ -321,7 +323,22 @@ public final class EngineJobSystem: @unchecked Sendable {
             [weak self] identifier in
             if let self { self.cancel(identifier: identifier) }
         }
-        scheduleLocked()
+        // Completion publication and reverse-edge registration share the same lock.
+        // A dependency cannot finish between this check and indexing its child.
+        if let failed = failedDependency(of: job) {
+            queue.removeValue(forKey: identifier)
+            reservedMemoryBytes -= estimatedMemoryBytes
+            increment(&failedCount)
+            job.resolve(.failure(EngineJobSystemError.dependencyFailed(jobIdentifier: failed)))
+        } else {
+            var blocked = false
+            for dependency in dependencies where dependency.completion.outcome == nil {
+                dependents[dependency.identifier, default: []].insert(identifier)
+                blocked = true
+            }
+            if !blocked { ready.insert(identifier) }
+            scheduleLocked()
+        }
         return handle
     }
 
@@ -331,8 +348,10 @@ public final class EngineJobSystem: @unchecked Sendable {
         let cancellation = synchronized { () -> (queued: [Job], active: [Task<Void, Never>])? in
             guard !isShutDown else { return nil }
             isShutDown = true
-            let queued = queue
+            let queued = Array(queue.values)
             queue.removeAll(keepingCapacity: false)
+            dependents.removeAll(keepingCapacity: false)
+            ready = ReadyJobs()
             for job in queued {
                 increment(&cancelledCount)
                 reservedMemoryBytes -= job.estimatedMemoryBytes
@@ -399,59 +418,76 @@ public final class EngineJobSystem: @unchecked Sendable {
     }
 
     private func cancel(identifier: UInt64) {
-        let target = synchronized { () -> (Job?, Task<Void, Never>?) in
-            // Once shutdown takes its snapshot it owns all remaining cancellation.
-            guard !isShutDown else { return (nil, nil) }
-            if let index = queue.firstIndex(where: { $0.identifier == identifier }) {
-                let job = queue.remove(at: index)
+        // Keep removed operations alive until after unlocking. Their captures may call
+        // back into this executor when destroyed.
+        var removed: [Job] = []
+        let task = synchronized { () -> Task<Void, Never>? in
+            guard !isShutDown else { return nil }
+            if let job = removePending(identifier) {
+                removed.append(job)
                 increment(&cancelledCount)
-                reservedMemoryBytes -= job.estimatedMemoryBytes
-                // A concurrent shutdown must wait for this detached queue entry to resolve.
-                runningCompletionGroup.enter()
-                return (job, nil)
+                job.resolve(.failure(CancellationError()))
+                failDescendants(of: identifier, removed: &removed)
+                return nil
             }
-            guard let task = running[identifier] else { return (nil, nil) }
+            guard let task = running[identifier] else { return nil }
             runningCompletionGroup.enter()
-            return (nil, task)
+            return task
         }
-        if let job = target.0 {
-            defer { runningCompletionGroup.leave() }
-            job.resolve(.failure(CancellationError()))
-            synchronized { scheduleLocked() }
-        }
-        if let task = target.1 {
+        withExtendedLifetime(removed) {}
+        if let task {
             defer { runningCompletionGroup.leave() }
             task.cancel()
         }
     }
 
-    /// Must be called with `lock` held. It starts only jobs whose dependencies are complete.
-    private func scheduleLocked() {
-        guard !isShutDown else { return }
-        var index = 0
-        while index < queue.count {
-            let job = queue[index]
-            if let failed = job.dependencies.first(where: { dependency in
-                if case .failure? = dependency.completion.outcome { return true }
-                return false
-            }) {
-                queue.remove(at: index)
-                reservedMemoryBytes -= job.estimatedMemoryBytes
-                job.resolve(.failure(EngineJobSystemError.dependencyFailed(jobIdentifier: failed.identifier)))
-                increment(&failedCount)
-            } else {
-                index += 1
+    // All pending index mutations run under lock. A job can only reference earlier IDs.
+    private func failedDependency(of job: Job) -> UInt64? {
+        job.dependencies.first {
+            if case .failure? = $0.completion.outcome { return true }
+            return false
+        }?.identifier
+    }
+
+    private func removePending(_ identifier: UInt64) -> Job? {
+        guard let job = queue.removeValue(forKey: identifier) else { return nil }
+        ready.remove(identifier)
+        for dependency in job.dependencies {
+            let parent = dependency.identifier
+            dependents[parent]?.remove(identifier)
+            if dependents[parent]?.isEmpty == true { dependents.removeValue(forKey: parent) }
+        }
+        reservedMemoryBytes -= job.estimatedMemoryBytes
+        return job
+    }
+
+    private func failDescendants(of identifier: UInt64, removed: inout [Job]) {
+        // Collect only reachable jobs, iteratively even for a full-depth chain. Resolve
+        // in submission order so a diamond reports the first declared failed parent.
+        var affected = Set<UInt64>()
+        var pending = [identifier]
+        while let parent = pending.popLast() {
+            guard let children = dependents.removeValue(forKey: parent) else { continue }
+            for child in children where affected.insert(child).inserted {
+                pending.append(child)
             }
         }
+        for child in affected.sorted() {
+            guard let job = removePending(child), let failed = failedDependency(of: job) else {
+                preconditionFailure("Missing pending job or failed prerequisite")
+            }
+            removed.append(job)
+            increment(&failedCount)
+            job.resolve(.failure(EngineJobSystemError.dependencyFailed(jobIdentifier: failed)))
+        }
+    }
 
-        while running.count < configuration.maximumConcurrentJobs,
-              let readyIndex = queue.firstIndex(where: { job in
-                  job.dependencies.allSatisfy { dependency in
-                      if case .success? = dependency.completion.outcome { return true }
-                      return false
-                  }
-              }) {
-            let job = queue.remove(at: readyIndex)
+    private func scheduleLocked() {
+        guard !isShutDown else { return }
+        while running.count < configuration.maximumConcurrentJobs, let identifier = ready.first {
+            ready.remove(identifier)
+            // Transfer the reservation to runningMemory without changing the total.
+            let job = queue.removeValue(forKey: identifier)!
             let queueWait = nanoseconds(job.enqueuedAt.duration(to: clock.now))
             cumulativeQueueWaitNanoseconds = saturatedAdd(cumulativeQueueWaitNanoseconds, queueWait)
             maximumQueueWaitNanoseconds = max(maximumQueueWaitNanoseconds, queueWait)
@@ -468,8 +504,8 @@ public final class EngineJobSystem: @unchecked Sendable {
                     outcome = .failure(error)
                 }
                 await job.onCompletion(outcome)
-                job.resolve(outcome)
-                if let self { self.finish(identifier: job.identifier, outcome: outcome) }
+                if let self { self.finish(job, outcome: outcome) }
+                else { job.resolve(outcome) }
                 await job.didRetire(outcome)
                 completionGroup.leave()
             }
@@ -478,24 +514,37 @@ public final class EngineJobSystem: @unchecked Sendable {
         }
     }
 
-    private func finish(identifier: UInt64, outcome: Result<any Sendable, any Error>) {
+    private func finish(_ job: Job, outcome: Result<any Sendable, any Error>) {
+        var removed: [Job] = []
         synchronized {
-            guard running.removeValue(forKey: identifier) != nil else { return }
+            let identifier = job.identifier
+            job.resolve(outcome)
+            running.removeValue(forKey: identifier)
             if let jobMemory = runningMemory.removeValue(forKey: identifier) {
                 reservedMemoryBytes -= jobMemory
             }
             switch outcome {
             case .success:
                 increment(&succeededCount)
+                if let children = dependents.removeValue(forKey: identifier) {
+                    for child in children {
+                        if let waiting = queue[child],
+                           waiting.dependencies.allSatisfy({ $0.completion.outcome != nil }) {
+                            ready.insert(child)
+                        }
+                    }
+                }
             case let .failure(error):
                 if error is CancellationError {
                     increment(&cancelledCount)
                 } else {
                     increment(&failedCount)
                 }
+                failDescendants(of: identifier, removed: &removed)
             }
             scheduleLocked()
         }
+        withExtendedLifetime(removed) {}
     }
 
     private func synchronized<Value>(_ operation: () -> Value) -> Value {
@@ -521,6 +570,56 @@ public final class EngineJobSystem: @unchecked Sendable {
     private func saturatedAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
         let result = lhs.addingReportingOverflow(rhs)
         return result.overflow ? .max : result.partialValue
+    }
+}
+
+/// Indexed min-heap of submission IDs. An older job becoming ready takes precedence
+/// over newer pending work. Cancellation removes its entry without leaving tombstones.
+private struct ReadyJobs {
+    private var heap: [UInt64] = []
+    private var positions: [UInt64: Int] = [:]
+    var first: UInt64? { heap.first }
+
+    mutating func insert(_ id: UInt64) {
+        positions[id] = heap.count
+        heap.append(id)
+        siftUp(heap.count - 1)
+    }
+
+    mutating func remove(_ id: UInt64) {
+        guard let index = positions.removeValue(forKey: id) else { return }
+        let last = heap.removeLast()
+        guard index < heap.count else { return }
+        heap[index] = last
+        positions[last] = index
+        if index > 0, last < heap[(index - 1) / 2] {
+            siftUp(index)
+            return
+        }
+        var parent = index
+        while 2 * parent + 1 < heap.count {
+            var child = 2 * parent + 1
+            if child + 1 < heap.count, heap[child + 1] < heap[child] { child += 1 }
+            guard heap[child] < heap[parent] else { break }
+            swap(parent, child)
+            parent = child
+        }
+    }
+
+    private mutating func siftUp(_ index: Int) {
+        var child = index
+        while child > 0 {
+            let parent = (child - 1) / 2
+            guard heap[child] < heap[parent] else { break }
+            swap(child, parent)
+            child = parent
+        }
+    }
+
+    private mutating func swap(_ a: Int, _ b: Int) {
+        heap.swapAt(a, b)
+        positions[heap[a]] = a
+        positions[heap[b]] = b
     }
 }
 

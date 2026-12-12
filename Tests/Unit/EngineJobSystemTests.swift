@@ -490,6 +490,120 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(system.metrics.runningJobCount, 0)
     }
 
+    func testUnblockedJobsKeepSubmissionOrderAcrossQoSAndArbitraryCancellation() async throws {
+        actor Recorder {
+            private(set) var order = [Int]()
+            func record(_ index: Int) { order.append(index) }
+        }
+        let system = EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 256, activeProcessorCount: 1)))
+        let gate = JobGate()
+        let blocker = try system.submit(estimatedMemoryBytes: 1) { await gate.pause() }
+        let recorder = Recorder()
+        var jobs: [EngineJobHandle<Void>] = []
+        for i in 0..<256 {
+            // Duplicate prerequisites must never enqueue the same child twice.
+            let dependencies = i.isMultiple(of: 2) ? [blocker.dependency, blocker.dependency] : []
+            jobs.append(try system.submit(qos: i.isMultiple(of: 3) ? .background : .userInitiated,
+                                          dependencies: dependencies, estimatedMemoryBytes: 1) {
+                await recorder.record(i)
+            })
+        }
+        XCTAssertThrowsError(try system.submit(estimatedMemoryBytes: 1) {}) {
+            XCTAssertEqual($0 as? EngineJobSystemError, .queueFull(limit: 256))
+        }
+        let cancelled = (0..<97).map { ($0 * 73 + 1) % 256 }
+        for i in cancelled { jobs[i].cancel() }
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 257 - cancelled.count)
+        await gate.release()
+        for (i, job) in jobs.enumerated() {
+            do {
+                try await job.value()
+                XCTAssertFalse(cancelled.contains(i))
+            } catch is CancellationError {
+                XCTAssertTrue(cancelled.contains(i))
+            }
+        }
+        await system.shutdown()
+        let order = await recorder.order
+        XCTAssertEqual(order, (0..<256).filter { !cancelled.contains($0) })
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
+        XCTAssertEqual(system.metrics.cancelledCount, UInt64(cancelled.count))
+    }
+
+    func testCancellationPropagatesThroughDiamondAndDeepChainWithoutRunningChildren() async throws {
+        let system = EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 4100, activeProcessorCount: 1)))
+        let gate = JobGate()
+        let blocker = try system.submit(estimatedMemoryBytes: 1) { await gate.pause() }
+        let root = try system.submit(estimatedMemoryBytes: 1) {}
+        let first = try system.submit(dependencies: [root.dependency], estimatedMemoryBytes: 1) {}
+        let second = try system.submit(dependencies: [root.dependency], estimatedMemoryBytes: 1) {}
+        let join = try system.submit(dependencies: [second.dependency, first.dependency],
+                                     estimatedMemoryBytes: 1) {}
+        var leaf = join
+        for _ in 0..<4096 {
+            leaf = try system.submit(dependencies: [leaf.dependency], estimatedMemoryBytes: 1) {}
+        }
+        root.cancel()
+        XCTAssertEqual(system.metrics.queuedJobCount, 0)
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 1)
+        XCTAssertEqual(system.metrics.failedCount, 4099)
+        let late = try system.submit(dependencies: [join.dependency], estimatedMemoryBytes: 1) {}
+        await gate.release()
+        try await blocker.value()
+        for (job, parent) in [(join, second), (late, join)] {
+            do {
+                try await job.value()
+                XCTFail("Dependent ran after cancellation")
+            } catch let error as EngineJobSystemError {
+                XCTAssertEqual(error, .dependencyFailed(jobIdentifier: parent.identifier))
+            }
+        }
+        await system.shutdown()
+        XCTAssertEqual(system.metrics.succeededCount, 1)
+        XCTAssertEqual(system.metrics.failedCount, 4100)
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
+    }
+
+    func testFailedDependentReleasesCapturedOwnerOutsideSchedulerLock() async throws {
+        final class Probe: Sendable {
+            let callback: @Sendable () -> Void
+            init(_ callback: @escaping @Sendable () -> Void) { self.callback = callback }
+            deinit { callback() }
+        }
+        let system = EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1)))
+        let gate = JobGate()
+        let blocker = try system.submit(estimatedMemoryBytes: 1) { await gate.pause() }
+        let root = try system.submit(estimatedMemoryBytes: 1) {}
+        let released = expectation(description: "failed job released its capture")
+        let onRelease: @Sendable () -> Void = {
+            let completed = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = system.metrics
+                completed.signal()
+            }
+            XCTAssertEqual(completed.wait(timeout: .now() + 2), .success)
+            released.fulfill()
+        }
+        let dependent = try system.submit(dependencies: [root.dependency], estimatedMemoryBytes: 1) {
+            [probe = Probe(onRelease)] in
+            withExtendedLifetime(probe) {}
+        }
+        root.cancel()
+        await fulfillment(of: [released], timeout: 3)
+        await gate.release()
+        try await blocker.value()
+        await system.shutdown()
+        do {
+            try await dependent.value()
+            XCTFail("Expected dependency failure")
+        } catch let error as EngineJobSystemError {
+            XCTAssertEqual(error, .dependencyFailed(jobIdentifier: root.identifier))
+        }
+    }
+
     private actor JobGate {
         private var continuation: CheckedContinuation<Void, Never>?
         private var isReleased = false
