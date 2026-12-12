@@ -1,6 +1,9 @@
+import AegisCore
+import AegisMetal
 @testable import AegisPlatform
 import Dispatch
 import Foundation
+import Metal
 import XCTest
 
 final class NativeFrameDiagnosticCollectorTests: XCTestCase {
@@ -920,6 +923,72 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                        "Registration alone does not fabricate a presented callback")
         guard case .alreadyFinalized = session.finish() else {
             return XCTFail("A second successful finalization must be reported")
+        }
+    }
+
+    @MainActor
+    func testNativeReplayCloseoutKeepsRendererUntilDrainReturnsAndReportsCaptureStatus() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        enum LastPresentation { case presented, dropped, pending }
+        let cases: [LastPresentation] = [.presented, .dropped, .pending]
+        let meshTable = try XCTUnwrap(SceneMeshResourceTable([]))
+        let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 0.5, 0], size: [1, 1, 1], linearColor: [0.5, 0.5, 0.5]))
+        let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 0, 0], boxes: [box]))
+
+        for lastPresentation in cases {
+            let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+            let scene = try XCTUnwrap(NativeStreetScene(meshTable: meshTable, snapshot: snapshot))
+                .replayingForWindowProbe([.init(elapsedSeconds: 1.0 / 60)], capture: capture)
+            let host = Application(layout: .testStreet, title: "Replay closeout fixture", presentation: nil,
+                                   decoration: nil, pointLight: nil, explicitScene: scene)
+            weak var renderer: StreetRenderer? = try host.startSession(device: device)
+            let first = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
+                routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+            let last = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
+                routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+            for frame in [first, last] {
+                XCTAssertEqual(capture.registerFreshCallbacks(for: frame, installGPU: {}, installPresentation: {}), .registered)
+                XCTAssertEqual(capture.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                                  for: frame.value.frame), .recorded)
+            }
+            XCTAssertEqual(capture.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+
+            let outcome = await host.finishReplayCapture(by: .now()) { ownedSession, deadline in
+                XCTAssertTrue(ownedSession === capture)
+                XCTAssertNil(ownedSession.recordFreshFrame(sessionFrame(
+                    routeFrameID: 43, hostTime: 5_239.99, cpuStart: 5_239.99)))
+                XCTAssertNotNil(renderer)
+                let duplicate = await host.finishReplayCapture(by: deadline)
+                XCTAssertNil(duplicate)
+                host.stopSession()
+                XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
+                switch lastPresentation {
+                case .presented:
+                    XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
+                                   .recorded)
+                case .dropped:
+                    XCTAssertEqual(ownedSession.bridge.recordPresentationTime(0, for: last.value.presentationToken),
+                                   .rejected(.drawableNotPresentedOrDropped))
+                case .pending:
+                    break
+                }
+                let drained = await ownedSession.finishAfterCallbacks(by: deadline)
+                XCTAssertNotNil(renderer, "The renderer must remain live until drain returns")
+                return drained
+            }
+            XCTAssertNil(renderer, "The route owner releases the renderer after closeout")
+            switch (lastPresentation, outcome) {
+            case (.presented, .complete(let report)?):
+                XCTAssertTrue(report.captureEvidenceComplete)
+                XCTAssertEqual(report.callbacksReceived, 2)
+            case (.dropped, .incomplete(let report?)?):
+                XCTAssertFalse(report.captureEvidenceComplete)
+                XCTAssertEqual(report.missingPresentationCallbacks, 1)
+            case (.pending, .incomplete(nil)?):
+                break
+            default:
+                XCTFail("Unexpected replay closeout result for \(lastPresentation)")
+            }
         }
     }
 

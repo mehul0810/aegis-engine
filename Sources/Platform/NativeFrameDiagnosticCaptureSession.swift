@@ -161,9 +161,13 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
         callbackOutcomes.leave()
     }
 
+    func closeRecordAdmission() {
+        lock.withLock { closed = true }
+    }
+
     /// Stops new records and registrations. Metal outcomes can still reach the collector.
     func closeAndWaitForCallbacks(until deadline: DispatchTime) -> Bool {
-        lock.withLock { closed = true }
+        closeRecordAdmission()
         return admittedCalls.wait(timeout: deadline) == .success
             && callbackOutcomes.wait(timeout: deadline) == .success
     }
@@ -650,6 +654,11 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     /// not recorded before finalization remain missing evidence.
     public func finish() -> FinalizationResult {
         finish(by: .now() + .milliseconds(Self.finalizationDrainLimitMilliseconds))
+    }
+
+    /// Stops new host records and registrations while letting admitted Metal callbacks finish.
+    func closeReplayAdmission() {
+        callbackAdmission.closeRecordAdmission()
     }
 
     /// After stopping the native host's submissions, give registered Metal callbacks until the

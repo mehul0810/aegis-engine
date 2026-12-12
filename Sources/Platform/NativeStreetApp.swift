@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 import AppKit
+import Dispatch
 import MetalKit
 import QuartzCore
 
@@ -131,8 +132,10 @@ private final class Driver: NSObject, MTKViewDelegate {
 
     var renderer: StreetRenderer? { rendererHandle.resource }
 
+    func closeFrameAdmission() { submissions.close() }
+
     func stopSubmissions() {
-        submissions.close()
+        closeFrameAdmission()
         _ = runtime.shutdown()
     }
 
@@ -381,6 +384,11 @@ private final class Driver: NSObject, MTKViewDelegate {
 
 @MainActor
 final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    enum ReplayCaptureCloseout {
+        case complete(NativeFrameDiagnosticCaptureSession.Report)
+        case incomplete(NativeFrameDiagnosticCaptureSession.Report?)
+    }
+
     private let layout: StreetLayout
     private let decoration: SceneMesh?
     private let pointLight: ScenePointLight?
@@ -407,6 +415,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)?
     private let startupDevice: (any MTLDevice)?
     private var didAttemptStartup = false
+    private var drainingReplayCapture = false
     private(set) var startupFailure: NativeHostStartupFailure?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
@@ -562,6 +571,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
     func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { !drainingReplayCapture }
     func windowWillClose(_ notification: Notification) { reportSaveIntervals() }
 
     private func reportPresentationCapabilities() {
@@ -594,7 +604,31 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                                     visible: window.map { $0.occlusionState.contains(.visible) })
     }
 
+    /// Called by the opt-in route owner at route end. Hold native resources through the bounded
+    /// callback drain so finalization reflects observed rows. A timed-out drain abandons this run.
+    func finishReplayCapture(
+        by deadline: DispatchTime,
+        drain: @MainActor (NativeFrameDiagnosticCaptureSession, DispatchTime) async
+            -> NativeFrameDiagnosticCaptureSession.FinalizationResult? = { await $0.finishAfterCallbacks(by: $1) }
+    ) async -> ReplayCaptureCloseout? {
+        guard !drainingReplayCapture, let driver = session.resource, let capture = explicitScene?.diagnosticCapture else {
+            return nil
+        }
+        drainingReplayCapture = true
+        driver.closeFrameAdmission()
+        capture.closeReplayAdmission()
+        view?.isPaused = true
+        defer {
+            drainingReplayCapture = false
+            stopSession()
+        }
+
+        guard case .finalized(let report)? = await drain(capture, deadline) else { return .incomplete(nil) }
+        return report.captureEvidenceComplete ? .complete(report) : .incomplete(report)
+    }
+
     func stopSession() {
+        guard !drainingReplayCapture else { return }
         session.stop { driver in
             driver.stopSubmissions()
             view?.isPaused = true

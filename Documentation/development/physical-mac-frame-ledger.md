@@ -253,11 +253,14 @@ For a tagged `.scene` submission in the session's measured window,
 receipt, registers the command and drawable callbacks, and measures CPU end
 immediately after commit. Capture registration failure aborts the receipt
 while the render still commits. The short CLI probe uses its presentation
-counter and stops after three presentations or a five-second timeout. A full
-capture still needs an entry point that owns the session, supplies the build,
-route and hardware metadata, drives the 60–240 second measurement window, and
-stops frame admission before draining callbacks. Leave the renderer and window
-available until the drain finishes or the owner abandons the capture.
+counter and stops after three presentations or a five-second timeout. The
+native sample host's internal `finishReplayCapture` route-end operation
+closes frame admission and pauses the view, then retains the renderer and
+window until the callback drain returns. It releases the host resources on
+both success and timeout. It returns complete only when the finalized report
+has complete evidence. A full capture still needs a route entry point that
+owns the session, supplies the build, route and hardware metadata, drives the
+60–240 second measurement window and calls this operation at route end.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted
