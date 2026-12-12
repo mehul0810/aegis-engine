@@ -404,14 +404,13 @@ private final class MixedFXEvidence {
 
     func finish(buildRevision: String, device: String, temporalSupported: Bool,
                 spatialSupported: Bool, qualityAccepted: Bool?) throws {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
         let manifest: [String: Any] = [
             "schemaVersion": 1, "buildRevision": buildRevision,
             "device": device, "physicalMemoryBytes": ProcessInfo.processInfo.physicalMemory,
+            "macOSVersion": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             "metalFXTemporalAvailable": temporalSupported, "metalFXSpatialAvailable": spatialSupported,
-            "hardwareTiers": [
-                ["tier": "M1 Max 32 GB", "testedHere": device.localizedCaseInsensitiveContains("M1 Max")],
-                ["tier": "base M1 8 GB", "testedHere": false, "featureAvailability": "not measured in this run"]
-            ],
+            "hardwareTiers": [["tier": "current_device", "testedHere": true]],
             "qualityAccepted": qualityAccepted as Any? ?? NSNull(),
             "sampling": ["outputResolution": [1280, 720], "inputResolution": [640, 360],
                          "referenceGrids": [4, 8, 16, 32], "jitter": "centered Cartesian stratification",
