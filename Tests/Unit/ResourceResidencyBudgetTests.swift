@@ -20,6 +20,33 @@ final class ResourceResidencyBudgetTests: XCTestCase {
         try XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: logical, estimatedByteCount: estimated))
     }
 
+    func testBatchRetirementIsAtomicForInvalidLeasesAndCapacityFailure() throws {
+        let ledger = ResourceResidencyBudget(limits: try limits(retirement: 90))
+        let other = ResourceResidencyBudget(limits: try limits())
+        let cost = try estimate(logical: 10, estimated: 40)
+        let first = try ledger.admit(cost, to: .resident)
+        let second = try ledger.admit(cost, to: .resident)
+        let busy = try ledger.admit(cost, to: .inFlightRetirement)
+        let foreign = try other.admit(cost, to: .resident)
+        let before = ledger.snapshot
+        XCTAssertFalse(try ledger.retireResidents([first, foreign]))
+        XCTAssertFalse(try ledger.retireResidents([first, first]))
+        XCTAssertFalse(try ledger.retireResidents([first, busy]))
+        XCTAssertThrowsError(try ledger.retireResidents([first, second])) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .inFlightRetirement, requiredEstimatedByteCount: 120, limit: 90))
+        }
+        XCTAssertEqual(ledger.snapshot, before)
+        XCTAssertTrue(ledger.release(busy))
+        XCTAssertTrue(try ledger.retireResidents([first, second]))
+        XCTAssertEqual(ledger.snapshot.currentEstimatedByteCount, 80)
+        XCTAssertEqual(ledger.snapshot.inFlightRetirement.logicalByteCount, 20)
+        XCTAssertEqual(ledger.snapshot.resident.estimatedByteCount, 0)
+        XCTAssertTrue(ledger.release(first))
+        XCTAssertTrue(ledger.release(second))
+        XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
+    }
+
     func testPhaseAndAggregateBudgetsRejectWithoutPartialTransition() throws {
         let budget = ResourceResidencyBudget(limits: try limits(decode: 100, staging: 80, resident: 100,
                                                                 totalEstimated: 160))

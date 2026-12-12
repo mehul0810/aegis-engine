@@ -53,6 +53,118 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertNotNil(SceneMeshResourceTable([], logicalByteBudget: 0))
     }
 
+    private func meshBudget(_ bytes: Int, retirement: Int? = nil) throws -> ResourceResidencyBudget {
+        ResourceResidencyBudget(limits: try XCTUnwrap(ResourceResidencyBudgetLimits(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: bytes, maximumInFlightRetirementEstimatedBytes: retirement ?? bytes,
+            maximumTotalEstimatedBytes: bytes, maximumTotalLogicalBytes: bytes, maximumLiveLeaseCount: 16)))
+    }
+
+    func testSharedBudgetRejectsPartialTableAndRecoversWhenOtherOwnerReleases() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let entries = (1...2).map { SceneMeshResourceTable.Entry(handle: .init(rawValue: $0), mesh: mesh) }
+        let one = try XCTUnwrap(SceneMeshResourceTable([entries[0]]))
+        let two = try XCTUnwrap(SceneMeshResourceTable(entries))
+        let charge = one.estimatedLogicalBytes
+        let shared = try meshBudget(2 * charge)
+        let first = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: one,
+                                                      budgetBytes: 2 * charge, residencyBudget: shared)
+        XCTAssertThrowsError(try StreetMeshReplacementSession(device: device, layout: .testStreet, table: two,
+                                                              budgetBytes: 2 * charge, residencyBudget: shared)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .meshBudgetExceeded)
+        }
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        let second = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: one,
+                                                       budgetBytes: 2 * charge, residencyBudget: shared)
+        XCTAssertThrowsError(try first.addMesh(entries[1]))
+        XCTAssertEqual(first.installedHandles, [entries[0].handle])
+        try second.evictMesh(entries[0].handle)
+        try first.addMesh(entries[1])
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 2 * charge)
+        try first.evictMesh(entries[0].handle)
+        try first.evictMesh(entries[1].handle)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testRetirementRejectionKeepsOldPixelsAndReturnsCandidateCharge() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let red = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let blue = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [0, 0, 1]))
+        let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: red)]))
+        let charge = table.estimatedLogicalBytes
+        let shared = try meshBudget(2 * charge, retirement: charge - 1)
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table,
+                                                        budgetBytes: 2 * charge, residencyBudget: shared)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: handle))
+        let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8],
+                                                   boxes: [], meshPlacements: [placement]))
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        let pending = try XCTUnwrap(session.makeCommandBuffer())
+        pending.encodeWaitForEvent(gate, value: 1)
+        try session.submit(scene, to: targets, command: pending)
+        let candidate = SceneMeshResourceTable.Entry(handle: handle, mesh: blue)
+        XCTAssertThrowsError(try session.replaceMesh(with: candidate)) {
+            XCTAssertEqual($0 as? StreetMeshReplacementSession.Rejection, .meshBudgetExceeded)
+        }
+        XCTAssertThrowsError(try session.evictMesh(handle))
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, charge)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.estimatedByteCount, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        XCTAssertEqual(session.installedHandles, [handle])
+        gate.signaledValue = 1
+        pending.waitUntilCompleted()
+        XCTAssertEqual(pending.status, .completed)
+        let original = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        func read() throws -> Data {
+            let command = try XCTUnwrap(session.makeCommandBuffer())
+            try session.submit(scene, to: targets, command: command)
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        }
+        XCTAssertEqual(try read(), original)
+        try session.replaceMesh(with: candidate)
+        XCTAssertNotEqual(try read(), original)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, charge)
+    }
+
+    func testRendererAndPendingCommandKeepTheirChargesAfterSessionCloses() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        let entries = (1...2).map { SceneMeshResourceTable.Entry(handle: .init(rawValue: $0), mesh: mesh) }
+        let table = try XCTUnwrap(SceneMeshResourceTable(entries))
+        let charge = SceneMeshResourceTable.logicalBytes(for: mesh)
+        let shared = try meshBudget(2 * charge)
+        var renderer: StreetRenderer? = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                                            layout: .testStreet, meshTable: table.enablingOffscreenReplacement())
+        var session: StreetMeshReplacementSession? = try StreetMeshReplacementSession(
+            renderer: XCTUnwrap(renderer), layout: .testStreet, table: table,
+            budgetBytes: 2 * charge, residencyBudget: shared)
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        let pending = try XCTUnwrap(session?.makeCommandBuffer())
+        pending.encodeWaitForEvent(gate, value: 1)
+        try session?.trackSubmission(pending)
+        pending.commit()
+        try session?.evictMesh(entries[0].handle)
+        session = nil
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, charge)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, charge)
+        gate.signaledValue = 1
+        pending.waitUntilCompleted()
+        XCTAssertEqual(pending.status, .completed)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, 0)
+        withExtendedLifetime(renderer) { XCTAssertEqual(shared.snapshot.currentLogicalByteCount, charge) }
+        renderer = nil
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
     func testAddedAndEvictedMeshesRespectPendingDrawsAndBudget() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
@@ -60,8 +172,9 @@ final class SceneMeshResourceTableTests: XCTestCase {
         let one = try XCTUnwrap(SceneMeshResourceTable([entries[0]]))
         let charge = one.estimatedLogicalBytes
         let empty = try XCTUnwrap(SceneMeshResourceTable([], logicalByteBudget: 2 * charge))
+        let shared = try meshBudget(2 * charge)
         let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: empty,
-                                                        budgetBytes: 2 * charge)
+                                                        budgetBytes: 2 * charge, residencyBudget: shared)
         typealias Rejection = StreetMeshReplacementSession.Rejection
         XCTAssertEqual(session.logicalBytesInUse(), 0)
         try session.addMesh(entries[0])
@@ -87,6 +200,8 @@ final class SceneMeshResourceTableTests: XCTestCase {
         try session.submit(firstScene, to: oldTargets, command: pending)
         try session.addMesh(entries[1])
         try session.evictMesh(entries[0].handle)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, charge)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, charge)
         XCTAssertEqual(session.logicalBytesInUse(), 2 * charge)
         XCTAssertThrowsError(try session.addMesh(entries[2])) {
             XCTAssertEqual($0 as? Rejection, .meshBudgetExceeded)
@@ -206,7 +321,9 @@ final class SceneMeshResourceTableTests: XCTestCase {
                                                          shareMaterialPipelines: true))
         let oldCharge = try XCTUnwrap(SceneMeshResourceTable([.init(handle: changed, mesh: red)])).estimatedLogicalBytes
         let budget = table.estimatedLogicalBytes + oldCharge
-        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table, budgetBytes: budget)
+        let shared = try meshBudget(budget)
+        let session = try StreetMeshReplacementSession(device: device, layout: .testStreet, table: table,
+                                                        budgetBytes: budget, residencyBudget: shared)
         let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                                     budgetBytes: 1024 * 1024))
         let oldTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
@@ -245,6 +362,9 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertEqual(session.logicalBytesInUse(), table.estimatedLogicalBytes)
         try session.replaceMesh(with: .init(handle: changed, mesh: blue))
         XCTAssertEqual(session.logicalBytesInUse(), budget)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, budget)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, oldCharge)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, budget - oldCharge)
         XCTAssertThrowsError(try session.replaceMesh(with: .init(handle: changed, mesh: red))) {
             XCTAssertEqual($0 as? Rejection, .retiredGenerationBusy)
         }
@@ -256,6 +376,8 @@ final class SceneMeshResourceTableTests: XCTestCase {
         next.waitUntilCompleted()
         old.waitUntilCompleted()
         XCTAssertEqual(old.status, .completed)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, 0)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, budget - oldCharge)
         XCTAssertEqual(next.status, .completed)
         XCTAssertEqual(pixels(oldTargets), expectedOld)
         XCTAssertNotEqual(pixels(newTargets), expectedOld)
@@ -348,7 +470,9 @@ final class SceneMeshResourceTableTests: XCTestCase {
                                                                 table: first, budgetBytes: first.estimatedLogicalBytes - 1)) {
             XCTAssertEqual($0 as? Rejection, .meshBudgetExceeded)
         }
-        let session = try StreetMeshReplacementSession(device: device, layout: layout, table: first, budgetBytes: budget)
+        let shared = try meshBudget(budget)
+        let session = try StreetMeshReplacementSession(device: device, layout: layout, table: first,
+                                                        budgetBytes: budget, residencyBudget: shared)
         let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                                     budgetBytes: 1024 * 1024))
         let firstTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
@@ -372,6 +496,9 @@ final class SceneMeshResourceTableTests: XCTestCase {
         XCTAssertEqual(session.logicalBytesInUse(), first.estimatedLogicalBytes)
         try session.replace(with: second)
         XCTAssertEqual(session.logicalBytesInUse(), budget)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, budget)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, first.estimatedLogicalBytes)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, budget - first.estimatedLogicalBytes)
         XCTAssertThrowsError(try session.replace(with: first)) {
             XCTAssertEqual($0 as? Rejection, .retiredGenerationBusy)
         }
@@ -386,6 +513,8 @@ final class SceneMeshResourceTableTests: XCTestCase {
         old.waitUntilCompleted()
         new.waitUntilCompleted()
         XCTAssertEqual(old.status, .completed)
+        XCTAssertEqual(shared.snapshot.inFlightRetirement.logicalByteCount, 0)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, budget - first.estimatedLogicalBytes)
         XCTAssertEqual(new.status, .completed)
         XCTAssertEqual(session.logicalBytesInUse(), second.estimatedLogicalBytes)
         let bytes = plan.readbackBytes

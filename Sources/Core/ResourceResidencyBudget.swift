@@ -274,6 +274,33 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
         return true
     }
 
+    /// Move one complete resident generation without changing its aggregate charge.
+    /// Validate the whole set first so a failed replacement cannot partly retire a table.
+    package func retireResidents(_ leases: [ResourceResidencyLease]) throws -> Bool {
+        guard leases.count <= limits.maximumLiveLeaseCount else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        var ids = Set<UUID>()
+        var required = counters[.inFlightRetirement]!.estimated
+        for lease in leases {
+            guard lease.budgetID == identifier, ids.insert(lease.id).inserted,
+                  let record = records[lease.id], record.phase == .resident else { return false }
+            required = try adding(required, record.estimate.estimatedByteCount)
+        }
+        guard required <= limits.maximumInFlightRetirementEstimatedBytes else {
+            throw ResourceResidencyBudgetError.phaseBudgetExceeded(
+                phase: .inFlightRetirement, requiredEstimatedByteCount: required,
+                limit: limits.maximumInFlightRetirementEstimatedBytes)
+        }
+        for id in ids {
+            let estimate = records[id]!.estimate
+            remove(estimate, from: .resident)
+            add(estimate, to: .inFlightRetirement)
+            records[id]!.phase = .inFlightRetirement
+        }
+        return true
+    }
+
     /// Marks pending decode or staging work obsolete. Its charge remains until the work and any
     /// associated allocation have ended and the owner calls `release`. Resident allocations must
     /// be retired or released. A late completion using the canceled lease is rejected by `transition`.

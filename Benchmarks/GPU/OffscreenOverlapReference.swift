@@ -113,7 +113,14 @@ private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan
           let next = SceneMeshResourceTable([replacementEntry, stable]) else { throw RenderError.resources }
     let stagedBytes = singleEntry ? SceneMeshResourceTable.logicalBytes(for: replacementEntry.mesh) : next.estimatedLogicalBytes
     let budget = first.estimatedLogicalBytes + stagedBytes
-    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: first, budgetBytes: budget)
+    guard let limits = ResourceResidencyBudgetLimits(
+        maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+        maximumResidentEstimatedBytes: budget, maximumInFlightRetirementEstimatedBytes: budget,
+        maximumTotalEstimatedBytes: budget, maximumTotalLogicalBytes: budget,
+        maximumLiveLeaseCount: 2 * SceneMeshResourceTable.maximumEntries) else { throw RenderError.resources }
+    let ledger = ResourceResidencyBudget(limits: limits)
+    let session = try StreetMeshReplacementSession(device: device, layout: layout, table: first,
+                                                    budgetBytes: budget, residencyBudget: ledger)
     let firstTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
     let nextTargets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
     guard let placement = BoxSceneSnapshot.MeshPlacement(translation: [-1.5, 0, 0], resource: handle),
@@ -134,6 +141,8 @@ private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan
     }
     let setupMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     guard let replacement = session.makeCommandBuffer(), session.logicalBytesInUse() == budget,
+          ledger.snapshot.inFlightRetirement.logicalByteCount == stagedBytes,
+          ledger.snapshot.resident.logicalByteCount == next.estimatedLogicalBytes,
           (replacement.commandQueue === initial.commandQueue) == singleEntry else {
         throw RenderError.badCommand("Mesh replacement: old and new tables must both be charged while the first draw waits")
     }
@@ -144,6 +153,8 @@ private func checkMeshReplacement(layout: StreetLayout, plan: OffscreenFramePlan
     let oldPixels = Data(bytes: firstTargets.readback.contents(), count: plan.readbackBytes)
     let newPixels = Data(bytes: nextTargets.readback.contents(), count: plan.readbackBytes)
     guard initial.status == .completed, replacement.status == .completed,
+          ledger.snapshot.inFlightRetirement.logicalByteCount == 0,
+          ledger.snapshot.currentLogicalByteCount == next.estimatedLogicalBytes,
           oldPixels != newPixels, session.logicalBytesInUse() == next.estimatedLogicalBytes else {
         throw RenderError.badCommand("Mesh replacement: expected distinct captures and only the new charge after completion")
     }

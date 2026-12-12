@@ -140,6 +140,8 @@ public final class StreetRenderer {
     private let sceneColorFormat: MTLPixelFormat
     private let staticSceneVersion = RegisteredMeshVersion()
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
+    // Installed by the mutable mesh owner. An adopted renderer may outlive its session.
+    var meshResidencyLeases: [SceneMeshResourceTable.Handle: ResourceResidencyLease]?
     private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
     private var meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
@@ -496,11 +498,12 @@ public final class StreetRenderer {
 
     /// For the budgeted offscreen session. The caller validates aggregate charge and
     /// holds a reservation for retaining commands that used the previous mesh.
-    package func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry) throws {
+    func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry, beforePublish: () throws -> Void) throws {
         guard meshResources[entry.handle] != nil, skinnedMesh?.handle != entry.handle, let uploadReplacementMesh else {
             throw RenderError.badCommand("Cannot replace the registered mesh")
         }
         let replacement = try uploadReplacementMesh(entry.mesh)
+        try beforePublish()
         meshResources[entry.handle] = replacement
     }
 
@@ -512,11 +515,12 @@ public final class StreetRenderer {
         meshResourceOrder.append(entry.handle)
     }
 
-    package func evictRegisteredMesh(_ handle: SceneMeshResourceTable.Handle) throws {
+    func evictRegisteredMesh(_ handle: SceneMeshResourceTable.Handle, beforePublish: () throws -> Void) throws {
         guard uploadReplacementMesh != nil, skinnedMesh?.handle != handle,
               let index = meshResourceOrder.firstIndex(of: handle) else {
             throw RenderError.badCommand("Cannot evict the registered mesh")
         }
+        try beforePublish()
         meshResources.removeValue(forKey: handle)
         meshResourceOrder.remove(at: index)
     }

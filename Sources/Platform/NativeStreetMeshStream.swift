@@ -40,7 +40,7 @@ package final class NativeStreetMeshStream {
         let budgetBytes = streaming?.budgetBytes ?? manualPreview?.maximumLogicalMeshBytesInUse
             ?? table.estimatedLogicalBytes
         residency = try StreetMeshReplacementSession(renderer: renderer, layout: layout, table: table,
-                                                       budgetBytes: budgetBytes)
+                                                       budgetBytes: budgetBytes, residencyBudget: streaming?.residencyBudget)
     }
 
     package func advance(_ scene: NativeStreetSceneSession, input: NativeStreetSceneInput) -> NativeStreetSceneSession.AdvanceResult {

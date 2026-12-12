@@ -268,7 +268,17 @@ final class SectorRoute {
                 return view
             }
         } else {
-            let streaming = NativeStreetScene.MeshStreaming(budgetBytes: meshBudgetBytes) { [self] installed, snapshot in
+            // Mesh registrations and decoded sector windows have different lifetimes.
+            // Two bounded tables cover the current and retiring generations.
+            guard let limits = ResourceResidencyBudgetLimits(
+                maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+                maximumResidentEstimatedBytes: meshBudgetBytes,
+                maximumInFlightRetirementEstimatedBytes: meshBudgetBytes,
+                maximumTotalEstimatedBytes: meshBudgetBytes, maximumTotalLogicalBytes: meshBudgetBytes,
+                maximumLiveLeaseCount: 2 * SceneMeshResourceTable.maximumEntries) else { throw RenderError.resources }
+            let streaming = NativeStreetScene.MeshStreaming(
+                budgetBytes: meshBudgetBytes, residencyBudget: ResourceResidencyBudget(limits: limits)
+            ) { [self] installed, snapshot in
                 nextMeshChange(installed: installed, snapshot: snapshot)
             }
             scene = NativeStreetScene(meshTable: table, snapshot: initial, sectorStreaming: streaming) { [self] input in
@@ -555,6 +565,7 @@ final class SectorRoute {
                                    twoCellStorefront: twoCellStorefront)
         let scene = try route.scene()
         guard let loads = route.asyncLoads, let streaming = scene.meshStreaming,
+              let meshBudget = streaming.residencyBudget,
               let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 1024 * 1024) else { throw RenderError.resources }
@@ -676,10 +687,17 @@ final class SectorRoute {
             guard command.status == .completed else { throw RenderError.resources }
             let pixels = read(targets)
             if measure, let phase {
+                let logicalBytes = stream.logicalMeshBytesInUse()
+                let charges = meshBudget.snapshot
+                guard charges.currentLogicalByteCount == logicalBytes,
+                      charges.inFlightRetirement.logicalByteCount == 0,
+                      charges.liveLeaseCount == stream.installedHandles.count else {
+                    throw RenderError.badCommand("Completed route frame has inconsistent mesh charges")
+                }
                 let gpuMS = (command.gpuEndTime - command.gpuStartTime) * 1000
                 guard gpuMS.isFinite, gpuMS > 0 else { throw RenderError.badCommand("Invalid route GPU timing") }
                 measurements?.recordPhase(phase, memory: .init(device: device),
-                                          logicalMeshBytes: stream.logicalMeshBytesInUse(),
+                                          logicalMeshBytes: logicalBytes,
                                           installedHandles: stream.installedHandles, gpuCommandMS: gpuMS,
                                           routeFrameId: "route-\(submittedReplayStep)", readbackSHA256: digest(pixels))
             }
@@ -722,7 +740,10 @@ final class SectorRoute {
             }
             advance(.init(elapsedSeconds: 0, reset: true))
             try await settle(around: 0)
+            let pending = meshBudget.snapshot
             guard stream.installedHandles == initialHandles, stream.logicalMeshBytesInUse() == chargedBeforeReset,
+                  pending.currentLogicalByteCount == chargedBeforeReset,
+                  pending.inFlightRetirement.logicalByteCount > 0,
                   held.status != .completed, held.status != .error
             else { throw RenderError.badCommand("The pending command did not retain the evicted sector charge") }
             // The active scene is now sector 0. Only the blocked command should own sector 2.
@@ -743,8 +764,12 @@ final class SectorRoute {
             successor.signaledValue = 1
             await waitForCompletion(resetGate.completion)
             let pixels = try finishCapture(pendingReset)
+            let remaining = stream.logicalMeshBytesInUse()
+            let settled = meshBudget.snapshot
             guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
-                  stream.logicalMeshBytesInUse() < chargedBeforeReset else {
+                  remaining < chargedBeforeReset, settled.currentLogicalByteCount == remaining,
+                  settled.inFlightRetirement.logicalByteCount == 0,
+                  settled.liveLeaseCount == initialHandles.count else {
                 throw RenderError.badCommand("The retired sector did not preserve its pixels or release its charge")
             }
             // Keep all pixel, charge and teardown checks running even on an ownership mismatch.

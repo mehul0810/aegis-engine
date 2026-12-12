@@ -1,5 +1,6 @@
 import AegisCore
 import Metal
+import Foundation
 
 /// Bounded lifetime tracking for mutable registered meshes. Call from one executor.
 /// At most one submitted command from each of two renderer generations can be live.
@@ -17,28 +18,72 @@ package final class StreetMeshReplacementSession {
     private var activeBytes: Int
     private var tableBudgetBytes: Int
     private var meshCharges: [SceneMeshResourceTable.Handle: Int]
-    private var activeCommand: (any MTLCommandBuffer)?
-    private var retired: (command: any MTLCommandBuffer, bytes: Int)?
+    private typealias Leases = [SceneMeshResourceTable.Handle: ResourceResidencyLease]
+    private let residencyBudget: ResourceResidencyBudget?
+    private var activeCommand: Submission?
+    private var retired: (submission: Submission, bytes: Int)?
 
     package convenience init(device: any MTLDevice, layout: StreetLayout, table: SceneMeshResourceTable,
-                             budgetBytes: Int) throws {
+                             budgetBytes: Int, residencyBudget: ResourceResidencyBudget? = nil) throws {
         guard table.estimatedLogicalBytes <= budgetBytes else { throw Rejection.meshBudgetExceeded }
+        let leases = try Self.reserve(table, in: residencyBudget)
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
                                           layout: layout, meshTable: table.enablingOffscreenReplacement())
-        try self.init(renderer: renderer, layout: layout, table: table, budgetBytes: budgetBytes)
+        self.init(renderer: renderer, layout: layout, table: table, budgetBytes: budgetBytes,
+                  residencyBudget: residencyBudget, leases: leases)
     }
 
-    /// Adopt a renderer constructed with the same table and mutable registration enabled.
-    package init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
-                 budgetBytes: Int) throws {
+    /// Adoption charges the existing table. Only subsequent uploads can be preflighted here.
+    package convenience init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
+                             budgetBytes: Int, residencyBudget: ResourceResidencyBudget? = nil) throws {
         guard table.estimatedLogicalBytes <= budgetBytes else { throw Rejection.meshBudgetExceeded }
+        guard renderer.meshResidencyLeases == nil else { throw Rejection.activeGenerationBusy }
+        let leases = try Self.reserve(table, in: residencyBudget)
+        self.init(renderer: renderer, layout: layout, table: table, budgetBytes: budgetBytes,
+                  residencyBudget: residencyBudget, leases: leases)
+    }
+
+    private init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
+                 budgetBytes: Int, residencyBudget: ResourceResidencyBudget?, leases: Leases?) {
         self.renderer = renderer
         device = renderer.device
         self.layout = layout
         self.budgetBytes = budgetBytes
+        self.residencyBudget = residencyBudget
+        renderer.meshResidencyLeases = leases
         activeBytes = table.estimatedLogicalBytes
         tableBudgetBytes = table.logicalByteBudget
         meshCharges = Self.charges(for: table)
+    }
+
+    private static func reserve(_ table: SceneMeshResourceTable, in budget: ResourceResidencyBudget?) throws -> Leases? {
+        guard let budget else { return nil }
+        var leases: Leases = [:]
+        for entry in table.entries {
+            leases[entry.handle] = try reserve(SceneMeshResourceTable.logicalBytes(for: entry.mesh), in: budget)
+        }
+        return leases
+    }
+
+    private static func reserve(_ bytes: Int, in budget: ResourceResidencyBudget) throws -> ResourceResidencyLease {
+        guard let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes) else {
+            throw Rejection.meshBudgetExceeded
+        }
+        do { return try budget.admit(estimate, to: .resident) }
+        catch { throw Rejection.meshBudgetExceeded }
+    }
+
+    /// Run only after all fallible upload work and before the renderer publishes its mutation.
+    private func prepareRetirement(_ handle: SceneMeshResourceTable.Handle? = nil) throws {
+        guard let residencyBudget, let leases = renderer.meshResidencyLeases, activeCommand != nil else { return }
+        let retiring: [ResourceResidencyLease]
+        if let handle {
+            guard let lease = leases[handle] else { throw Rejection.unknownHandle }
+            retiring = [lease]
+        } else {
+            retiring = Array(leases.values)
+        }
+        guard (try? residencyBudget.retireResidents(retiring)) == true else { throw Rejection.meshBudgetExceeded }
     }
 
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { Set(meshCharges.keys) }
@@ -58,7 +103,7 @@ package final class StreetMeshReplacementSession {
     /// Claim a retaining, encoded command immediately before its owner commits it.
     package func trackSubmission(_ command: any MTLCommandBuffer) throws {
         try validateCommand(command)
-        activeCommand = command
+        activeCommand = Submission(command, leases: renderer.meshResidencyLeases)
     }
 
     private func validateCommand(_ command: any MTLCommandBuffer) throws {
@@ -80,8 +125,11 @@ package final class StreetMeshReplacementSession {
         guard table.estimatedLogicalBytes <= budgetBytes - activeBytes else {
             throw Rejection.meshBudgetExceeded
         }
+        let leases = try Self.reserve(table, in: residencyBudget)
         let replacement = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
                                              layout: layout, meshTable: table.enablingOffscreenReplacement())
+        replacement.meshResidencyLeases = leases
+        try prepareRetirement()
         retireActiveCommand(bytes: activeBytes)
         renderer = replacement
         activeBytes = table.estimatedLogicalBytes
@@ -96,7 +144,9 @@ package final class StreetMeshReplacementSession {
         guard meshCharges.count < SceneMeshResourceTable.maximumEntries else { throw Rejection.entryLimit }
         let charge = SceneMeshResourceTable.logicalBytes(for: entry.mesh)
         guard uploadFits(charge, keeping: activeBytes) else { throw Rejection.meshBudgetExceeded }
+        let lease = try residencyBudget.map { try Self.reserve(charge, in: $0) }
         try renderer.addRegisteredMesh(entry)
+        renderer.meshResidencyLeases?[entry.handle] = lease
         meshCharges[entry.handle] = charge
         activeBytes += charge
     }
@@ -106,7 +156,8 @@ package final class StreetMeshReplacementSession {
         collectFinishedCommands()
         guard retired == nil else { throw Rejection.retiredGenerationBusy }
         guard let charge = meshCharges[handle] else { throw Rejection.unknownHandle }
-        try renderer.evictRegisteredMesh(handle)
+        try renderer.evictRegisteredMesh(handle) { try prepareRetirement(handle) }
+        renderer.meshResidencyLeases?.removeValue(forKey: handle)
         retireActiveCommand(bytes: charge)
         meshCharges.removeValue(forKey: handle)
         activeBytes -= charge
@@ -122,7 +173,9 @@ package final class StreetMeshReplacementSession {
         guard uploadFits(newCharge, keeping: unchangedBytes) else {
             throw Rejection.meshBudgetExceeded
         }
-        try renderer.replaceRegisteredMesh(entry)
+        let lease = try residencyBudget.map { try Self.reserve(newCharge, in: $0) }
+        try renderer.replaceRegisteredMesh(entry) { try prepareRetirement(entry.handle) }
+        renderer.meshResidencyLeases?[entry.handle] = lease
         retireActiveCommand(bytes: oldCharge)
         meshCharges[entry.handle] = newCharge
         activeBytes = unchangedBytes + newCharge
@@ -157,16 +210,43 @@ package final class StreetMeshReplacementSession {
             throw Rejection.invalidFrame
         }
         try targets.encodeReadback(command)
-        activeCommand = command
+        activeCommand = Submission(command, leases: renderer.meshResidencyLeases)
         command.commit()
     }
 
     private func collectFinishedCommands() {
-        if let activeCommand, Self.finished(activeCommand) { self.activeCommand = nil }
-        if let retired, Self.finished(retired.command) { self.retired = nil }
+        if activeCommand?.finished == true { activeCommand = nil }
+        if retired?.submission.finished == true { retired = nil }
     }
 
-    private static func finished(_ command: any MTLCommandBuffer) -> Bool {
-        command.status == .completed || command.status == .error
+    /// The command holds only a bounded snapshot of lease references, never the session.
+    /// Polling and Metal completion can race, so both paths clear the same snapshot.
+    private struct Submission {
+        let command: any MTLCommandBuffer
+        private let hold: Hold?
+
+        init(_ command: any MTLCommandBuffer, leases: Leases?) {
+            self.command = command
+            if let leases, !leases.isEmpty {
+                let hold = Hold(leases)
+                self.hold = hold
+                command.addCompletedHandler { _ in hold.finish() }
+            } else {
+                hold = nil
+            }
+        }
+
+        var finished: Bool {
+            guard command.status == .completed || command.status == .error else { return false }
+            hold?.finish()
+            return true
+        }
+
+        private final class Hold: @unchecked Sendable {
+            private let lock = NSLock()
+            private var leases: Leases?
+            init(_ leases: Leases) { self.leases = leases }
+            func finish() { lock.withLock { leases = nil } }
+        }
     }
 }
