@@ -247,8 +247,8 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
 /// Experimental opt-in owner for route-supplied frame evidence and native Metal callbacks.
 ///
 /// The route owner supplies every identity, timestamp, dimension, digest, and report reference.
-/// This session does not open a window, render frames, read pixels, or attest that supplied
-/// metadata describes a physical host. Creating no session leaves ordinary rendering unchanged.
+/// Only the package replay can opt into a single direct SDR readback. The session does not
+/// open a window, render frames, or attest that supplied metadata describes a physical host.
 public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     public enum EvidenceScope: String, Sendable {
         case synthetic
@@ -443,16 +443,33 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         case invalidMetadataOrLimits
     }
 
+    /// A single resource observation associated with the fixed ledger row. No time-series claim.
+    package struct FrameResources: Sendable {
+        package let frameID: UInt64
+        package let routeFrameID: UInt64
+        package let elapsedSeconds: Double
+        package let processBytes: UInt64
+        package let metalBytes: Int
+        package let thermalState: String
+    }
+
     public struct Report: Sendable {
         private let value: NativeFrameDiagnosticCollector.Report
+        package let frameResources: FrameResources?
+        private let observationRequired: Bool
 
-        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report) {
+        fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, frameResources: FrameResources?,
+                         observationRequired: Bool) {
             self.value = value
+            self.frameResources = frameResources
+            self.observationRequired = observationRequired
         }
 
         public var ledgerJSONL: Data? { value.ledgerJSONL }
         public var finalized: Bool { value.finalized }
-        public var captureEvidenceComplete: Bool { value.captureEvidenceComplete }
+        public var captureEvidenceComplete: Bool {
+            value.captureEvidenceComplete && (!observationRequired || frameResources != nil)
+        }
         public var acceptedSubmissions: Int { value.acceptedSubmissions }
         public var renderedFrames: Int { value.renderedFrames }
         public var presentationRequests: Int { value.presentationRequests }
@@ -481,12 +498,26 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     let bridge: NativeFrameDiagnosticMetalBridge
     private let routeStartHostTime: CFTimeInterval
     private let replayTargetFPS: Int
+    private(set) var replayObserver: NativeReplayFrameObserver?
 
     /// Calls after `finish()` closes admission are counted separately from its frozen report.
     public var postCutoffRejections: UInt64 {
         let (total, overflow) = collector.postCutoffRejections
             .addingReportingOverflow(callbackAdmission.postCutoffRejections)
         return overflow ? UInt64.max : total
+    }
+
+    convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
+                     maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
+                     observingDirectSDRFrame: UInt64?) throws {
+        try self.init(metadata: metadata, routeStartHostTime: routeStartHostTime, maximumRequests: maximumRequests)
+        if let step = observingDirectSDRFrame {
+            let target = metadata.target
+            guard step > 0, target.outputMode == .native, target.internalWidth == target.outputWidth,
+                  target.internalHeight == target.outputHeight, target.outputWidth <= 3840,
+                  target.outputHeight <= 2160 else { throw InitializationError.invalidMetadataOrLimits }
+            replayObserver = NativeReplayFrameObserver(routeFrameID: step)
+        }
     }
 
     /// Starts an opt-in route capture. The owner must supply the same host-time domain used by
@@ -595,15 +626,25 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                         onGPUOutcome: (@Sendable (GPUOutcome) -> Void)? = nil,
                         onPresentationOutcome: (@Sendable (PresentationOutcome) -> Void)? = nil)
         -> CallbackRegistrationResult {
-        registerFreshCallbacks(for: frame, installGPU: { [bridge] in
-            bridge.observeGPUCompletion(of: commandBuffer, for: frame.value.frame) { outcome in
-                onGPUOutcome?(Self.map(outcome))
-            }
+        registerFreshCallbacks(for: frame, installGPU: {
+            installGPUObservation(commandBuffer, frame: frame, output: drawable.texture, onOutcome: onGPUOutcome)
         }, installPresentation: { [bridge] in
             bridge.observePresentation(on: drawable, for: frame.value.presentationToken) { outcome in
                 onPresentationOutcome?(Self.map(outcome))
             }
         })
+    }
+
+    /// Resolve the texture only for the selected step, on the same command that supplies GPU timing.
+    func installGPUObservation(_ command: any MTLCommandBuffer, frame: RenderReceipt,
+                               output: @autoclosure () -> any MTLTexture,
+                               onOutcome: (@Sendable (GPUOutcome) -> Void)? = nil) {
+        if let replayObserver, replayObserver.routeFrameID == frame.value.frame.routeFrameID {
+            replayObserver.stage(frame: frame.value.frame, output: output(), command: command)
+        }
+        bridge.observeGPUCompletion(of: command, for: frame.value.frame) { outcome in
+            onOutcome?(Self.map(outcome))
+        }
     }
 
     /// Registers only the actual presentation callback for content rendered in an earlier frame.
@@ -698,12 +739,13 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         case .alreadyFinalized:
             return .alreadyFinalized
         case .ready:
-            guard let report = collector.finish().map(Report.init) else {
+            let resources = replayObserver?.finish(collector: collector, routeStart: routeStartHostTime)
+            guard let value = collector.finish() else {
                 callbackAdmission.markFinalized()
                 return .alreadyFinalized
             }
             callbackAdmission.markFinalized()
-            return .finalized(report)
+            return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil))
         }
     }
 

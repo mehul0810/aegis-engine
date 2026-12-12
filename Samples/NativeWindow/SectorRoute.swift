@@ -240,7 +240,8 @@ final class SectorRoute {
 
     static func captureStreamedReplay(
         metadata: NativeFrameDiagnosticCaptureSession.Metadata,
-        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval
+        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
+        observingDirectSDRFrame: UInt64? = nil
     ) async throws -> NativeReplayCaptureCloseout {
         guard frameRate.rawValue == SectorRouteReplayTrace.framesPerSecond,
               metadata.target.targetFPS == frameRate.rawValue
@@ -251,7 +252,8 @@ final class SectorRoute {
         try await route.prepareAsync()
         return try NativeStreetApp.captureReplayWindow(layout: Self.layout, title: "AEGIS · Streamed sector capture",
                                                        scene: route.scene(), replayInputs: trace.inputs, metadata: metadata,
-                                                       frameRate: frameRate, drainTimeout: drainTimeout)
+                                                       frameRate: frameRate, drainTimeout: drainTimeout,
+                                                       observingDirectSDRFrame: observingDirectSDRFrame)
     }
 
     private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {

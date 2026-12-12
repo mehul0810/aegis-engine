@@ -1,9 +1,11 @@
 import AegisCore
 import AegisMetal
 @testable import AegisPlatform
+import CryptoKit
 import Dispatch
 import Foundation
 import Metal
+import QuartzCore
 import XCTest
 
 final class NativeFrameDiagnosticCollectorTests: XCTestCase {
@@ -685,6 +687,100 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
         XCTAssertTrue(produced.evidence["captureEvidenceComplete"] as? Bool ?? false)
         XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
+    }
+
+    @MainActor
+    func testReplayDirectSDRObserverJoinsOnlyTheSelectedSubmission() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal required for replay readback") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let width = 33, height = 4 // Force padding in every staging row.
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                                                                   width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = .renderTarget
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let fixture = sessionMetadata()
+        let metadata = NativeFrameDiagnosticCaptureSession.Metadata(
+            evidenceScope: .synthetic, hostProfile: .synthetic, source: fixture.source,
+            hardwareReportSHA256: fixture.hardwareReportSHA256, routeSHA256: fixture.routeSHA256,
+            workloadSHA256: fixture.workloadSHA256,
+            target: .init(targetFPS: 60, outputMode: .native, internalWidth: width, internalHeight: height,
+                          outputWidth: width, outputHeight: height))
+        let origin = CACurrentMediaTime() - 90 // Synthetic route clock, no presentation callbacks.
+        XCTAssertThrowsError(try NativeFrameDiagnosticCaptureSession(
+            metadata: fixture, routeStartHostTime: origin, observingDirectSDRFrame: 41))
+        let foreign = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: origin)
+        let size = NativeFrameDiagnosticCaptureSession.Dimensions(width: width, height: height)
+        let other = try XCTUnwrap(foreign.admitFreshFrame(
+            routeFrameID: 41, hostMonotonicSeconds: origin + 90, cpuStartSeconds: origin + 90,
+            internalSize: size, outputSize: size, drawableSize: size, internalPixelSHA256: nil, outputPixelSHA256: nil))
+        enum Control: CaseIterable { case matched, absent, crossed, duplicate, stale, disabled }
+        for control in Control.allCases {
+            let session = try NativeFrameDiagnosticCaptureSession(
+                metadata: metadata, routeStartHostTime: origin, maximumRequests: 1,
+                observingDirectSDRFrame: control == .disabled ? nil : (control == .absent ? 42 : 41))
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = texture
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1)
+            pass.colorAttachments[0].storeAction = .store
+            let start = CACurrentMediaTime()
+            let encoder = try XCTUnwrap(command.makeRenderCommandEncoder(descriptor: pass))
+            encoder.endEncoding()
+            // The stale control puts the whole CPU interval before the resource read.
+            _ = session.submitReplayFrame(routeFrameID: 41, cpuStartSeconds: control == .stale ? start - 1 : start,
+                                         drawableSize: size, now: { control == .stale ? start - 0.5 : CACurrentMediaTime() },
+                                         register: { receipt in
+                session.registerFreshCallbacks(for: receipt, installGPU: {
+                    if control == .crossed {
+                        session.replayObserver?.stage(frame: other.value.frame, output: texture, command: command)
+                        session.bridge.observeGPUCompletion(of: command, for: receipt.value.frame)
+                    } else {
+                        session.installGPUObservation(command, frame: receipt, output: texture)
+                        if control == .duplicate {
+                            session.replayObserver?.stage(frame: receipt.value.frame, output: texture, command: command)
+                        }
+                    }
+                }, installPresentation: {})
+            }, commit: {
+                let time = CACurrentMediaTime()
+                command.commit()
+                return time
+            })
+            command.waitUntilCompleted()
+            XCTAssertEqual(command.status, .completed)
+            let report = try XCTUnwrap(finalizedReport(session.finish()))
+            XCTAssertEqual(report.missingGPUCompletions, 0)
+            XCTAssertEqual(report.callbacksReceived, 0)
+            XCTAssertFalse(report.captureEvidenceComplete)
+            let rows = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+            let row = try XCTUnwrap(rows.first { $0["type"] as? String == "render" })
+            XCTAssertEqual(row["routeFrameId"] as? String, "route-41")
+            guard control == .matched else {
+                XCTAssertNil(report.frameResources, "\(control)")
+                XCTAssertEqual(report.missingPixelDigests, 1, "\(control)")
+                XCTAssertTrue(row["internalPixelSha256"] is NSNull)
+                XCTAssertTrue(row["outputPixelSha256"] is NSNull)
+                continue
+            }
+            let resources = try XCTUnwrap(report.frameResources)
+            XCTAssertEqual(resources.frameID, row["frameId"] as? UInt64)
+            XCTAssertEqual(resources.routeFrameID, 41)
+            XCTAssertGreaterThan(resources.processBytes, 0)
+            XCTAssertGreaterThanOrEqual(resources.metalBytes, 0)
+            XCTAssertGreaterThanOrEqual(resources.elapsedSeconds, try XCTUnwrap(row["elapsedSeconds"] as? Double))
+            XCTAssertLessThanOrEqual(resources.elapsedSeconds, try XCTUnwrap(row["cpuEndSeconds"] as? Double) - origin)
+            let redPixel: [UInt8] = [255, 0, 0, 255]
+            let red = Data(Array(repeating: redPixel, count: width * height).joined())
+            let expected = SHA256.hash(data: red).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(row["internalPixelSha256"] as? String, expected)
+            XCTAssertEqual(row["outputPixelSha256"] as? String, expected)
+            XCTAssertEqual(report.missingPixelDigests, 0)
+            print("Synthetic direct SDR device=\(device.name) frame=\(resources.frameID) route=\(resources.routeFrameID) "
+                  + "sharedRGBA=\(expected) process=\(resources.processBytes) metal=\(resources.metalBytes) "
+                  + "thermal=\(resources.thermalState) callbacks=\(report.callbacksReceived) complete=\(report.captureEvidenceComplete)")
+        }
     }
 
     @MainActor

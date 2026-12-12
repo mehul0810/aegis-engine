@@ -188,9 +188,8 @@ physical scope for each run and rejects explicitly virtual or synthetic host
 models. These checks bind content and declarations. Independent verification
 of the host, event source, and display presentation remains separate.
 Synthetic ledger output and legacy manifests without `frameLedgerPath` can
-still produce diagnostic reports. The capture-session adapter and native sample do not
-yet supply adaptive policy or post-completion pixel samples; that host
-association remains a separate integration gate.
+still produce diagnostic reports. Adaptive policy and v2 visual sample
+capture remain separate integration gates.
 
 ## Current integration boundary
 
@@ -216,7 +215,7 @@ times, internal/output/drawable dimensions, and decoded-pixel digests when
 those have actually been measured. A repeated presentation reuses an accepted
 render receipt and receives its own presentation token. `observe` registers
 the existing Metal bridge on the command buffer and drawable; GPU and actual
-presentation callbacks remain separate. The session does not read back or
+presentation callbacks remain separate. By default the session does not read back or
 hash pixels, sample thermal or memory state, own the game loop, or verify that
 the supplied host, route, or asset rights are genuine. Its default maximum is
 50,000 requests. The route owner must mark pauses and interruptions with
@@ -280,6 +279,22 @@ and returns the route-end closeout. Closing the window or requesting quit
 before closeout interrupts the run and returns incomplete evidence. A late
 closeout cannot replace that result.
 
+The package sample can pass `observingDirectSDRFrame: 7201` to
+`SectorRoute.captureStreamedReplay` to request one measured step by its
+one-based route ID. Only this opt-in enables a readable drawable. Direct SDR
+renders straight into the output, so one BGRA8 copy supplies both v1 digests.
+This is one surface observation. Separate internal and reconstructed outputs
+require a different producer. The copy uses at most one 3840×2160 staging
+buffer and affects the observed workload. The process footprint, device
+allocation and thermal reading include the staging allocation and are sampled
+before commit. At closeout the observer requires the matching committed frame,
+successful GPU timing and a sample timestamp within CPU submission. It hashes
+decoded RGBA8 rows without padding and returns the frame and route IDs plus the
+reading in `Report.frameResources`. Missing, crossed, duplicate or stale
+observations withhold the pair and leave the report incomplete. The offscreen
+test exercises the GPU handoff without a drawable presentation callback.
+One observation cannot fill every v1 row or the resource time series.
+
 Run `aegis-demo --streamed-sector-replay-trace > route.json` to write the
 existing v1 route format without opening a window. Hash those exact bytes
 with `shasum -a 256 route.json`. The same command with
@@ -332,7 +347,7 @@ The streamed-sector offscreen report binds completed readbacks to scripted
 input steps using the ledger's `routeFrameId` field. It also records installed
 mesh handles and logical charge at those steps, plus process and device
 readings after its renderer and mesh stream have been released. The native
-capture still needs paired pixel samples and route-timed resource rows. The
+capture still needs sustained pixel and route-timed resource coverage. The
 [headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
 exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
 It emits a synthetic diagnostic receipt with no presentation callbacks.

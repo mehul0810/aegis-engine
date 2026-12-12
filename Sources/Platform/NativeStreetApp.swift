@@ -564,6 +564,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let scene = StreetView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760), device: renderer.device)
             if explicitScene?.manualMeshPreview != nil { scene.enableManualMeshPreview() }
             scene.colorPixelFormat = .bgra8Unorm_srgb
+            if explicitScene?.diagnosticCapture?.replayObserver != nil {
+                guard colorPath == .directSDR else { throw RenderError.badCommand("Direct SDR observation requires direct output") }
+                scene.framebufferOnly = false
+            }
             scene.depthStencilPixelFormat = StreetRenderer.depthFormat
             scene.clearColor = StreetRenderer.sky
             scene.preferredFramesPerSecond = frameRate.rawValue
@@ -868,11 +872,16 @@ extension NativeStreetApp {
     package static func captureReplayWindow(
         layout: StreetLayout, title: String, scene: NativeStreetScene,
         replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
-        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval
+        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
+        observingDirectSDRFrame: UInt64? = nil
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
         if case .never = drainTimeout { throw RenderError.badCommand("A replay capture requires a finite drain deadline") }
-        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime())
+        if let step = observingDirectSDRFrame, step > UInt64(replayInputs.count) {
+            throw RenderError.badCommand("Observed frame must be in the replay trace")
+        }
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
+                                                              observingDirectSDRFrame: observingDirectSDRFrame)
         let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture)
         let app = NSApplication.shared
         guard !app.isRunning else { throw RenderError.badCommand("Replay capture requires a standalone AppKit loop") }

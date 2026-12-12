@@ -540,6 +540,19 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return true
     }
 
+    /// Only a successful GPU callback makes the shared staging bytes readable. Require the
+    /// resource reading to lie inside this submission, even when it lies in the wider route window.
+    func acceptsReplayReadback(for frame: FrameIdentity, sampledAt: Double, elapsed: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isFinalized, metadata.target.outputMode == .native, metadata.adaptiveCapturePolicy == nil,
+              frame.captureID == captureID, frame.frameID > 0, frame.frameID <= UInt64(frames.count),
+              Self.validRouteTime(elapsed) else { return false }
+        let record = frames[Int(frame.frameID - 1)]
+        guard record.identity == frame, record.gpu != nil, let end = record.cpuEndSeconds else { return false }
+        return elapsed >= record.elapsedSeconds && sampledAt >= record.cpuStartSeconds && sampledAt <= end
+    }
+
     /// Fill an empty v1 pair atomically after both commit and GPU completion have settled.
     /// The producer hashes the two decoded images outside the collector lock.
     func recordFixedPixelPair(internalSample: FixedPixelSample, outputSample: FixedPixelSample) -> Bool {
