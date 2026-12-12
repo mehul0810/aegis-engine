@@ -599,20 +599,37 @@ final class SectorRoute {
             let sector: NativeStreetScene.SectorBinding
         }
 
+        // Each gated submission has a distinct signal. A callback may finish before
+        // the actor starts waiting, including when Metal reports an error.
+        struct ReplayGate {
+            let event: any MTLSharedEvent
+            let completion = DispatchGroup()
+        }
+
+        func waitForCompletion(_ signal: DispatchGroup) async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                signal.notify(queue: .global(qos: .userInitiated)) { @Sendable in continuation.resume() }
+            }
+        }
+
         func currentFrame(snapshot: BoxSceneSnapshot? = nil) throws -> ReplayFrame {
             guard let sector = session.activeSector else { throw RenderError.resources }
             return ReplayFrame(snapshot: snapshot ?? session.snapshot, sector: sector)
         }
 
         func submit(to bindings: StreetOffscreenBindings, frame: ReplayFrame,
-                    waitingFor fence: (any MTLSharedEvent)? = nil) throws -> any MTLCommandBuffer {
+                    waitingFor gate: ReplayGate? = nil) throws -> any MTLCommandBuffer {
             guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
-            if let fence { command.encodeWaitForEvent(fence, value: 1) }
+            if let gate { command.encodeWaitForEvent(gate.event, value: 1) }
             guard renderer.encode(snapshot: frame.snapshot, aspect: 1, pass: bindings.makeScenePass(), command: command)
             else { throw RenderError.resources }
             try bindings.encodeReadback(command)
             submitted.value = frame.sector.owner as? Activation.Snapshot
             try stream.trackSubmission(command, retaining: frame.sector)
+            if let signal = gate?.completion {
+                signal.enter()
+                command.addCompletedHandler { @Sendable _ in signal.leave() }
+            }
             command.commit()
             return command
         }
@@ -628,7 +645,7 @@ final class SectorRoute {
         typealias PendingCapture = (command: any MTLCommandBuffer, step: UInt64, phase: String?)
 
         func beginCapture(_ phase: String?, snapshot: BoxSceneSnapshot? = nil,
-                          waitingFor successor: (any MTLSharedEvent)? = nil) throws -> PendingCapture {
+                          waitingFor successor: ReplayGate? = nil) throws -> PendingCapture {
             guard phase == nil || snapshot == nil else {
                 throw RenderError.badCommand("A measured route phase must use the session snapshot")
             }
@@ -667,7 +684,7 @@ final class SectorRoute {
 
         @MainActor func reset(
             goalOwner: OwnerWitness, expectedGoalPixels: Data,
-            submitGoal: (StreetOffscreenBindings, any MTLSharedEvent) throws -> any MTLCommandBuffer
+            submitGoal: (StreetOffscreenBindings, ReplayGate) throws -> any MTLCommandBuffer
         ) async throws -> Data {
             let initialHandles: Set<SceneMeshResourceTable.Handle> = [streamedHandle(for: 0), streamedHandle(for: 1)]
             guard let heldTargets else {
@@ -686,7 +703,8 @@ final class SectorRoute {
                 fence.signaledValue = 1
                 successor.signaledValue = 1
             }
-            let held = try submitGoal(heldTargets, fence)
+            let goalGate = ReplayGate(event: fence)
+            let held = try submitGoal(heldTargets, goalGate)
             let matchedGoal = goalOwner.matches(submitted)
             let matchedReturn = returning.matches(submitted)
             guard session.activeSector?.owner === returning.value, route.activeSector === returning.value else {
@@ -700,19 +718,20 @@ final class SectorRoute {
             // The active scene is now sector 0. Only the blocked command should own sector 2.
             let pendingOwners = [goalOwner.value != nil, returning.value != nil]
             var retiredOwners: [Bool] = []
-            let pendingReset = try beginCapture("reset", waitingFor: successor)
+            let resetGate = ReplayGate(event: successor)
+            let pendingReset = try beginCapture("reset", waitingFor: resetGate)
             let resetCommand = pendingReset.command
             measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
                                       logicalMeshBytes: stream.logicalMeshBytesInUse(),
                                       installedHandles: stream.installedHandles)
             // Suspend until the saved frame retires while the reset command remains gated.
             fence.signaledValue = 1
-            await held.completed()
+            await waitForCompletion(goalGate.completion)
             if held.status == .completed, resetCommand.status != .completed, resetCommand.status != .error {
                 retiredOwners = [goalOwner.value != nil, returning.value != nil]
             }
             successor.signaledValue = 1
-            await resetCommand.completed()
+            await waitForCompletion(resetGate.completion)
             let pixels = try finishCapture(pendingReset)
             guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
                   stream.logicalMeshBytesInUse() < chargedBeforeReset else {
@@ -877,11 +896,11 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")
             }
             _ = try capture("return")
-            let resetPixels = try await reset(goalOwner: goalOwner, expectedGoalPixels: atGoal) { targets, fence in
+            let resetPixels = try await reset(goalOwner: goalOwner, expectedGoalPixels: atGoal) { targets, gate in
                 guard let frame = savedGoal else { throw RenderError.resources }
                 // The synchronous handoff ends here even on error. A submitted command now owns the binding.
                 defer { savedGoal = nil }
-                return try submit(to: targets, frame: frame, waitingFor: fence)
+                return try submit(to: targets, frame: frame, waitingFor: gate)
             }
             guard route.checkpoint.sector == 0, !route.complete,
                   stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
