@@ -580,14 +580,39 @@ final class SectorRoute {
             for _ in 0..<SectorRouteReplayTrace.settleSteps { advance(idle) }
         }
 
-        func submit(to bindings: StreetOffscreenBindings, snapshot: BoxSceneSnapshot,
+        // Diagnostic only. The witness must never keep the generation being checked alive.
+        final class OwnerWitness {
+            weak var value: Activation.Snapshot?
+
+            init(_ snapshot: Activation.Snapshot? = nil) { value = snapshot }
+
+            func matches(_ other: OwnerWitness) -> Bool {
+                guard let value else { return false }
+                return value === other.value
+            }
+        }
+        let submitted = OwnerWitness()
+        var firstOwnershipMismatch: String?
+
+        struct ReplayFrame {
+            let snapshot: BoxSceneSnapshot
+            let sector: NativeStreetScene.SectorBinding
+        }
+
+        func currentFrame(snapshot: BoxSceneSnapshot? = nil) throws -> ReplayFrame {
+            guard let sector = session.activeSector else { throw RenderError.resources }
+            return ReplayFrame(snapshot: snapshot ?? session.snapshot, sector: sector)
+        }
+
+        func submit(to bindings: StreetOffscreenBindings, frame: ReplayFrame,
                     waitingFor fence: (any MTLSharedEvent)? = nil) throws -> any MTLCommandBuffer {
             guard let command = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
             if let fence { command.encodeWaitForEvent(fence, value: 1) }
-            guard renderer.encode(snapshot: snapshot, aspect: 1, pass: bindings.makeScenePass(), command: command)
+            guard renderer.encode(snapshot: frame.snapshot, aspect: 1, pass: bindings.makeScenePass(), command: command)
             else { throw RenderError.resources }
             try bindings.encodeReadback(command)
-            try stream.trackSubmission(command, retaining: session.activeSector)
+            submitted.value = frame.sector.owner as? Activation.Snapshot
+            try stream.trackSubmission(command, retaining: frame.sector)
             command.commit()
             return command
         }
@@ -601,7 +626,8 @@ final class SectorRoute {
         }
 
         func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil,
-                     releasing fence: (any MTLSharedEvent)? = nil) throws -> Data {
+                     releasing fence: (any MTLSharedEvent)? = nil, waitingFor successor: (any MTLSharedEvent)? = nil,
+                     inspect: (any MTLCommandBuffer) -> Void = { _ in }) throws -> Data {
             guard phase == nil || snapshot == nil else {
                 throw RenderError.badCommand("A measured route phase must use the session snapshot")
             }
@@ -613,12 +639,16 @@ final class SectorRoute {
                 else { throw RenderError.badCommand("Streamed route and accepted sector diverged") }
             }
             let submittedReplayStep = replayStep
-            let command = try submit(to: targets, snapshot: snapshot ?? session.snapshot)
+            let command = try submit(to: targets, frame: currentFrame(snapshot: snapshot), waitingFor: successor)
             if let fence {
                 measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
                                           logicalMeshBytes: stream.logicalMeshBytesInUse(),
                                           installedHandles: stream.installedHandles)
                 fence.signaledValue = 1
+            }
+            if let successor {
+                inspect(command)
+                successor.signaledValue = 1
             }
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
@@ -634,26 +664,59 @@ final class SectorRoute {
             return pixels
         }
 
-        func reset(holding goalSnapshot: BoxSceneSnapshot, expectedGoalPixels: Data) async throws -> Data {
+        @MainActor func reset(
+            goalOwner: OwnerWitness, expectedGoalPixels: Data,
+            submitGoal: (StreetOffscreenBindings, any MTLSharedEvent) throws -> any MTLCommandBuffer
+        ) async throws -> Data {
             let initialHandles: Set<SceneMeshResourceTable.Handle> = [streamedHandle(for: 0), streamedHandle(for: 1)]
             guard let heldTargets else {
                 advance(.init(elapsedSeconds: 0, reset: true))
                 try await settle(around: 0)
                 return try capture("reset")
             }
-            guard let fence = device.makeSharedEvent() else { throw RenderError.resources }
+            let returning = OwnerWitness(route.activeSector)
+            // The current binding is the negative control for the saved frame.
+            guard returning.matches(submitted), returning.value?.generation.manifest.sectorID == 1,
+                  goalOwner.value != nil, !goalOwner.matches(submitted),
+                  let fence = device.makeSharedEvent(), let successor = device.makeSharedEvent()
+            else { throw RenderError.badCommand("Missing sector 1 return control or reset gates") }
             let chargedBeforeReset = stream.logicalMeshBytesInUse()
-            let held = try submit(to: heldTargets, snapshot: goalSnapshot, waitingFor: fence)
-            defer { fence.signaledValue = 1 }
+            defer {
+                fence.signaledValue = 1
+                successor.signaledValue = 1
+            }
+            let held = try submitGoal(heldTargets, fence)
+            let matchedGoal = goalOwner.matches(submitted)
+            let matchedReturn = returning.matches(submitted)
+            guard session.activeSector?.owner === returning.value, route.activeSector === returning.value else {
+                throw RenderError.badCommand("Replaying the goal changed the active sector")
+            }
             advance(.init(elapsedSeconds: 0, reset: true))
             try await settle(around: 0)
             guard stream.installedHandles == initialHandles, stream.logicalMeshBytesInUse() == chargedBeforeReset,
                   held.status != .completed, held.status != .error
             else { throw RenderError.badCommand("The pending command did not retain the evicted sector charge") }
-            let pixels = try capture("reset", releasing: fence)
+            // The active scene is now sector 0. Only the blocked command should own sector 2.
+            let pendingOwners = [goalOwner.value != nil, returning.value != nil]
+            var retiredOwners: [Bool] = []
+            let pixels = try capture("reset", releasing: fence, waitingFor: successor) { resetCommand in
+                held.waitUntilCompleted()
+                if held.status == .completed, resetCommand.status != .completed, resetCommand.status != .error {
+                    retiredOwners = [goalOwner.value != nil, returning.value != nil]
+                }
+            }
             guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
                   stream.logicalMeshBytesInUse() < chargedBeforeReset else {
                 throw RenderError.badCommand("The retired sector did not preserve its pixels or release its charge")
+            }
+            // Keep all pixel, charge and teardown checks running even on an ownership mismatch.
+            let matchedReset = submitted.value?.generation.manifest.sectorID == 0 && submitted.value === route.activeSector
+            let valid = matchedGoal && !matchedReturn && pendingOwners == [true, false]
+                && retiredOwners == [false, false] && matchedReset
+            if !valid, firstOwnershipMismatch == nil {
+                firstOwnershipMismatch = "Saved goal ownership mismatch (goal, return) bound=\([matchedGoal, matchedReturn]) "
+                    + "aliveWhilePending=\(pendingOwners) aliveAfterCompletion=\(retiredOwners)"
+                    + " resetMatched=\(matchedReset)"
             }
             return pixels
         }
@@ -735,8 +798,15 @@ final class SectorRoute {
                   stream.installedHandles == [streamedHandle(for: 1), streamedHandle(for: 2)] else {
                 throw RenderError.badCommand("The streamed route did not cross or evict its starting mesh")
             }
-            let goalSnapshot = session.snapshot
+            // Save the view and its binding in the same actor turn, before returning to sector 1.
+            var savedGoal: ReplayFrame?
+            if heldTargets != nil { savedGoal = try currentFrame() }
+            let goalOwner = OwnerWitness(route.activeSector)
             let atGoal = try capture("goal")
+            if heldTargets != nil {
+                guard goalOwner.matches(submitted), goalOwner.value?.generation.manifest.sectorID == 2
+                else { throw RenderError.badCommand("Missing sector 2 goal control") }
+            }
             if twoCellStorefront {
                 for _ in 0..<55 { advance(right) }
                 guard abs(route.checkpoint.distanceMeters - collisionLimit) < 0.001, route.checkpoint.complete else {
@@ -748,7 +818,7 @@ final class SectorRoute {
                 }
             }
             if mappedGoalPack != nil {
-                let snapshot = goalSnapshot
+                guard let snapshot = savedGoal?.snapshot else { throw RenderError.resources }
                 let goalHandle = streamedHandle(for: 2)
                 guard let placements = snapshot.meshPlacements,
                       let control = BoxSceneSnapshot(eye: snapshot.eye, target: snapshot.target, boxes: snapshot.boxes,
@@ -798,7 +868,12 @@ final class SectorRoute {
                 throw RenderError.badCommand("The streamed route did not repopulate the window on return")
             }
             _ = try capture("return")
-            let resetPixels = try await reset(holding: goalSnapshot, expectedGoalPixels: atGoal)
+            let resetPixels = try await reset(goalOwner: goalOwner, expectedGoalPixels: atGoal) { targets, fence in
+                guard let frame = savedGoal else { throw RenderError.resources }
+                // The synchronous handoff ends here even on error. A submitted command now owns the binding.
+                defer { savedGoal = nil }
+                return try submit(to: targets, frame: frame, waitingFor: fence)
+            }
             guard route.checkpoint.sector == 0, !route.complete,
                   stream.installedHandles == [streamedHandle(for: 0), streamedHandle(for: 1)],
                   resetPixels == before, atGoal != before, Set(before).count > 12 else {
@@ -823,13 +898,15 @@ final class SectorRoute {
                                              firstCellIsolatedSHA: firstCellIsolatedSHA,
                                              goalCellIsolatedSHA: goalCellIsolatedSHA)
             // The replay owns the GPU work. Sample only after returning from that owning scope.
-            return .report(report) { [weak renderer, weak stream] in
+            return .report(report) { [weak renderer, weak stream, firstOwnershipMismatch] in
                 guard renderer == nil, stream == nil else {
                     throw RenderError.badCommand("The streamed route still owns its renderer or mesh stream after teardown")
                 }
+                if let firstOwnershipMismatch { throw RenderError.badCommand(firstOwnershipMismatch) }
                 return .init(afterRouteFrameId: lastFrameID, memory: .init(device: device))
             }
         }
+        if let firstOwnershipMismatch { throw RenderError.badCommand(firstOwnershipMismatch) }
         return .checkpoints([goal, route.checkpoint])
     }
 

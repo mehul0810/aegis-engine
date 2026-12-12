@@ -457,7 +457,8 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotEqual(report["goalCellSHA"], report["goalCellControlSHA"])
         self.assertLessEqual(report["peakLogicalMeshBytes"], report["budgetBytes"])
 
-    @unittest.skipUnless(WITH_METAL, "requires a physical Metal device and sibling aegis-benchmark")
+    @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true",
+                         "requires offscreen Metal and sibling aegis-benchmark")
     def test_streamed_sector_loads_and_evicts_compiled_storefront(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "storefront.gltf"
@@ -468,7 +469,8 @@ class DemoArgumentsTest(unittest.TestCase):
             subprocess.run([str(benchmark), "--compile-static-gltf", str(source), str(pack), "--binary"],
                            check=True, capture_output=True, timeout=10)
             result = subprocess.run([str(DEMO), "--streamed-sector-route-report", "--goal-pack", str(pack)],
-                                    check=True, capture_output=True, text=True, timeout=10)
+                                    capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertGreater(report["goalPackChangedPixels"], 100)
         self.assertEqual(report["cycles"], 8)
@@ -488,6 +490,17 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(pending["logicalMeshBytes"], returning["logicalMeshBytes"])
             self.assertNotIn("gpuCommandMS", pending)
             self.assertEqual(reset["logicalMeshBytes"], start["logicalMeshBytes"])
+        # One initial neighbor, then one load/evict pair per crossing in both directions.
+        # Replaying a held view must not upload its mesh again.
+        cpu = report["updateCPU"]
+        self.assertEqual(cpu["withUpload"]["samples"], 1 + 2 * report["cycles"])
+        self.assertEqual(cpu["withEviction"]["samples"], 2 * report["cycles"])
+        print("Mapped goal replay passed " + json.dumps({
+            key: report[key] for key in (
+                "device", "cycles", "width", "height", "peakLogicalMeshBytes", "budgetBytes",
+                "updateCPU", "loadSettlementWall", "goalPackChangedPixels"
+            )
+        }, sort_keys=True))
 
     @unittest.skipUnless(WITH_METAL, "requires a physical Metal device")
     def test_exposure_transition_matches_steady_views_and_bounds_each_step(self):
