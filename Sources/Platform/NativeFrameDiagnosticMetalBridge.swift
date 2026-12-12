@@ -34,10 +34,13 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
 
     private let collector: NativeFrameDiagnosticCollector
     private let routeStartHostTime: CFTimeInterval
+    private let callbackAdmission: NativeFrameDiagnosticCallbackAdmission?
 
-    init(collector: NativeFrameDiagnosticCollector, routeStartHostTime: CFTimeInterval) {
+    init(collector: NativeFrameDiagnosticCollector, routeStartHostTime: CFTimeInterval,
+         callbackAdmission: NativeFrameDiagnosticCallbackAdmission? = nil) {
         self.collector = collector
         self.routeStartHostTime = routeStartHostTime
+        self.callbackAdmission = callbackAdmission
     }
 
     /// Register actual display timing for this caller-owned presentation request.
@@ -45,12 +48,8 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
     func observePresentation(on drawable: any CAMetalDrawable,
                              for token: NativeFrameDiagnosticCollector.PresentationToken,
                              onOutcome: (@Sendable (PresentationOutcome) -> Void)? = nil) {
-        let collector = self.collector
-        let routeStartHostTime = self.routeStartHostTime
-        drawable.addPresentedHandler { presentedDrawable in
-            let outcome = Self.recordPresentationTime(presentedDrawable.presentedTime,
-                                                       routeStartHostTime: routeStartHostTime,
-                                                       token: token, collector: collector)
+        drawable.addPresentedHandler { [self] presentedDrawable in
+            let outcome = recordPresentationTime(presentedDrawable.presentedTime, for: token)
             onOutcome?(outcome)
         }
     }
@@ -60,12 +59,9 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
     func observeGPUCompletion(of commandBuffer: any MTLCommandBuffer,
                               for frame: NativeFrameDiagnosticCollector.FrameIdentity,
                               onOutcome: (@Sendable (GPUOutcome) -> Void)? = nil) {
-        let collector = self.collector
-        commandBuffer.addCompletedHandler { completedBuffer in
-            let outcome = Self.recordGPUCompletion(status: completedBuffer.status,
-                                                    startSeconds: completedBuffer.gpuStartTime,
-                                                    endSeconds: completedBuffer.gpuEndTime,
-                                                    frame: frame, collector: collector)
+        commandBuffer.addCompletedHandler { [self] completedBuffer in
+            let outcome = recordGPUCompletion(status: completedBuffer.status, startSeconds: completedBuffer.gpuStartTime,
+                                              endSeconds: completedBuffer.gpuEndTime, for: frame)
             onOutcome?(outcome)
         }
     }
@@ -74,16 +70,18 @@ final class NativeFrameDiagnosticMetalBridge: @unchecked Sendable {
     func recordPresentationTime(_ presentedTime: CFTimeInterval,
                                 for token: NativeFrameDiagnosticCollector.PresentationToken)
         -> PresentationOutcome {
-        Self.recordPresentationTime(presentedTime, routeStartHostTime: routeStartHostTime,
-                                    token: token, collector: collector)
+        defer { callbackAdmission?.settlePresentation(token) }
+        return Self.recordPresentationTime(presentedTime, routeStartHostTime: routeStartHostTime,
+                                           token: token, collector: collector)
     }
 
     /// Deterministic seam for synthetic callback fixtures and route-owned adapters.
     func recordGPUCompletion(status: MTLCommandBufferStatus, startSeconds: CFTimeInterval,
                              endSeconds: CFTimeInterval,
                              for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> GPUOutcome {
-        Self.recordGPUCompletion(status: status, startSeconds: startSeconds, endSeconds: endSeconds,
-                                 frame: frame, collector: collector)
+        defer { callbackAdmission?.settleGPU(frame) }
+        return Self.recordGPUCompletion(status: status, startSeconds: startSeconds, endSeconds: endSeconds,
+                                        frame: frame, collector: collector)
     }
 
     private static func recordPresentationTime(

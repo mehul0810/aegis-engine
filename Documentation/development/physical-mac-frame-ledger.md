@@ -230,6 +230,15 @@ complete. The admission lock is not held while Metal handlers are installed or
 callbacks run. Asynchronous GPU or presentation outcomes that have not reached
 the collector when finalization succeeds remain missing.
 
+The native capture owner can use the internal `finishAfterCallbacks` after
+stopping frame submissions. It closes input and handler registration, then
+waits off the main actor for registered GPU and drawable outcomes to reach the
+recorder. The caller supplies a monotonic deadline. On timeout the method
+returns no report, keeps input closed and allows another drain attempt. A
+dropped drawable settles its callback without providing a presentation row.
+Check `captureEvidenceComplete` before using a finalized report as complete
+evidence.
+
 The engine-owned [`SectorRoute`](../../Samples/NativeWindow/SectorRoute.swift)
 uses a short, fixed-time input sequence in `aegis-demo --streamed-sector-route
 --window-smoke`. Its replay step accompanies the explicit snapshot to the
@@ -244,8 +253,11 @@ For a tagged `.scene` submission in the session's measured window,
 receipt, registers the command and drawable callbacks, and measures CPU end
 immediately after commit. Capture registration failure aborts the receipt
 while the render still commits. The short CLI probe uses its presentation
-counter. A full capture still needs a route owner to supply the metadata and
-drive the 60–240 second measurement window.
+counter and stops after three presentations or a five-second timeout. A full
+capture still needs an entry point that owns the session, supplies the build,
+route and hardware metadata, drives the 60–240 second measurement window, and
+stops frame admission before draining callbacks. Leave the renderer and window
+available until the drain finishes or the owner abandons the capture.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

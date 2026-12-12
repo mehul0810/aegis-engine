@@ -923,6 +923,68 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         }
     }
 
+    func testCaptureSessionCallbackDrainWaitsForGPUAndPresentationBeforeFinalizing() async throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+        let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+        for frame in [first, last] {
+            XCTAssertEqual(session.registerFreshCallbacks(for: frame, installGPU: {}, installPresentation: {}), .registered)
+        }
+
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken), .recorded)
+        let missingGPU = await session.finishAfterCallbacks(by: .now())
+        XCTAssertNil(missingGPU)
+        XCTAssertNil(session.recordFreshFrame(sessionFrame(routeFrameID: 43, hostTime: 5_239.99, cpuStart: 5_239.99)))
+
+        for frame in [first, last] {
+            XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                              for: frame.value.frame), .recorded)
+        }
+        let missingPresentation = await session.finishAfterCallbacks(by: .now())
+        XCTAssertNil(missingPresentation)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+        let result = await session.finishAfterCallbacks(by: .now())
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertTrue(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingGPUCompletions, 0)
+        XCTAssertEqual(report.missingPresentationCallbacks, 0)
+        let produced = try runLedger(report.ledgerJSONL)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+    }
+
+    func testCaptureSessionCallbackDrainSettlesDroppedDrawableWithoutCompletingLedger() async throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+        let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+        for frame in [first, last] {
+            XCTAssertEqual(session.registerFreshCallbacks(for: frame, installGPU: {}, installPresentation: {}), .registered)
+            XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                              for: frame.value.frame), .recorded)
+        }
+        let repeated = try XCTUnwrap(session.recordRepeatedFrame(last, hostMonotonicSeconds: 5_239.97,
+                                                                 drawableSize: .init(width: 1920, height: 1080)))
+        XCTAssertEqual(session.registerPresentationCallback(for: repeated, install: {}), .registered)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken), .recorded)
+        let waiting = await session.finishAfterCallbacks(by: .now())
+        XCTAssertNil(waiting)
+
+        XCTAssertEqual(session.bridge.recordPresentationTime(0, for: repeated.value), .rejected(.drawableNotPresentedOrDropped))
+        let result = await session.finishAfterCallbacks(by: .now())
+        let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        XCTAssertEqual(report.callbacksReceived, 2)
+        let produced = try runLedger(report.ledgerJSONL)
+        XCTAssertEqual(produced.exitCode, 2)
+        XCTAssertFalse(produced.evidence["captureEvidenceComplete"] as? Bool ?? true)
+    }
+
     func testCallbackAdmissionTimeoutRetainsActiveRecordAndAllowsRetry() {
         let admission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: 1)
         XCTAssertTrue(admission.beginRecord())

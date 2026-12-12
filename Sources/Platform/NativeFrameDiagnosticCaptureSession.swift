@@ -16,6 +16,7 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
 
     private let lock = NSLock()
     private let admittedCalls = DispatchGroup()
+    private let callbackOutcomes = DispatchGroup()
     private var closed = false
     private var finalizationClaimed = false
     private var finalized = false
@@ -25,14 +26,19 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
     private var acceptedFrames: [NativeFrameDiagnosticCollector.FrameIdentity:
                                  NativeFrameDiagnosticCollector.PresentationToken] = [:]
     private var acceptedPresentations: Set<NativeFrameDiagnosticCollector.PresentationToken> = []
-    private var registeredGPUFrames: Set<NativeFrameDiagnosticCollector.FrameIdentity> = []
-    private var registeredPresentations: Set<NativeFrameDiagnosticCollector.PresentationToken> = []
+    private enum CallbackState: Equatable { case pending, settled }
+    private var registeredGPUFrames: [NativeFrameDiagnosticCollector.FrameIdentity: CallbackState] = [:]
+    private var registeredPresentations: [NativeFrameDiagnosticCollector.PresentationToken: CallbackState] = [:]
 
     init(maximumRequests: Int) {
         acceptedFrames.reserveCapacity(maximumRequests)
         acceptedPresentations.reserveCapacity(maximumRequests)
         registeredGPUFrames.reserveCapacity(maximumRequests)
         registeredPresentations.reserveCapacity(maximumRequests)
+    }
+
+    deinit {
+        if !finalized { releasePendingCallbacks() }
     }
 
     func beginRecord() -> Bool {
@@ -98,11 +104,13 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
         guard acceptedFrames[frame] == presentation else {
             return .rejected(.unacceptedReceipt)
         }
-        guard !registeredGPUFrames.contains(frame), !registeredPresentations.contains(presentation) else {
+        guard registeredGPUFrames[frame] == nil, registeredPresentations[presentation] == nil else {
             return .rejected(.alreadyRegistered)
         }
-        registeredGPUFrames.insert(frame)
-        registeredPresentations.insert(presentation)
+        registeredGPUFrames[frame] = .pending
+        registeredPresentations[presentation] = .pending
+        callbackOutcomes.enter()
+        callbackOutcomes.enter()
         activeRegistrations += 1
         admittedCalls.enter()
         return .registered
@@ -119,10 +127,11 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
         guard acceptedPresentations.contains(presentation) else {
             return .rejected(.unacceptedReceipt)
         }
-        guard !registeredPresentations.contains(presentation) else {
+        guard registeredPresentations[presentation] == nil else {
             return .rejected(.alreadyRegistered)
         }
-        registeredPresentations.insert(presentation)
+        registeredPresentations[presentation] = .pending
+        callbackOutcomes.enter()
         activeRegistrations += 1
         admittedCalls.enter()
         return .registered
@@ -134,6 +143,29 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
         activeRegistrations -= 1
         admittedCalls.leave()
         lock.unlock()
+    }
+
+    func settleGPU(_ frame: NativeFrameDiagnosticCollector.FrameIdentity) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finalized, registeredGPUFrames[frame] == .pending else { return }
+        registeredGPUFrames[frame] = .settled
+        callbackOutcomes.leave()
+    }
+
+    func settlePresentation(_ presentation: NativeFrameDiagnosticCollector.PresentationToken) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finalized, registeredPresentations[presentation] == .pending else { return }
+        registeredPresentations[presentation] = .settled
+        callbackOutcomes.leave()
+    }
+
+    /// Stops new records and registrations. Metal outcomes can still reach the collector.
+    func closeAndWaitForCallbacks(until deadline: DispatchTime) -> Bool {
+        lock.withLock { closed = true }
+        return admittedCalls.wait(timeout: deadline) == .success
+            && callbackOutcomes.wait(timeout: deadline) == .success
     }
 
     /// Closes admission even if the bounded drain times out. Existing operations remain owners
@@ -182,7 +214,14 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
         lock.lock()
         precondition(finalizationClaimed)
         finalized = true
+        releasePendingCallbacks()
         lock.unlock()
+    }
+
+    private func releasePendingCallbacks() {
+        // Immediate finalization or abandonment may leave handlers that Metal never invokes.
+        for case .pending in registeredGPUFrames.values { callbackOutcomes.leave() }
+        for case .pending in registeredPresentations.values { callbackOutcomes.leave() }
     }
 
     var postCutoffRejections: UInt64 {
@@ -457,10 +496,11 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
                 metadata: metadata.collectorValue,
                 limits: .init(maximumRequests: maximumRequests)
             )
+            let admission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: maximumRequests)
             self.collector = collector
-            callbackAdmission = NativeFrameDiagnosticCallbackAdmission(maximumRequests: maximumRequests)
-            bridge = NativeFrameDiagnosticMetalBridge(collector: collector,
-                                                       routeStartHostTime: routeStartHostTime)
+            callbackAdmission = admission
+            bridge = NativeFrameDiagnosticMetalBridge(collector: collector, routeStartHostTime: routeStartHostTime,
+                                                       callbackAdmission: admission)
         } catch {
             throw InitializationError.invalidMetadataOrLimits
         }
@@ -610,6 +650,21 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     /// not recorded before finalization remain missing evidence.
     public func finish() -> FinalizationResult {
         finish(by: .now() + .milliseconds(Self.finalizationDrainLimitMilliseconds))
+    }
+
+    /// After stopping the native host's submissions, give registered Metal callbacks until the
+    /// caller's deadline to settle. A nil result keeps the input closed and allows a later retry.
+    /// A finalized report can still be incomplete when a drawable was dropped or evidence is missing.
+    func finishAfterCallbacks(by deadline: DispatchTime) async -> FinalizationResult? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { [self] in
+                guard callbackAdmission.closeAndWaitForCallbacks(until: deadline) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: finish(by: deadline))
+            }
+        }
     }
 
     /// Monotonic-deadline seam for deterministic closeout tests.
