@@ -625,9 +625,10 @@ final class SectorRoute {
             SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         }
 
-        func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil,
-                     releasing fence: (any MTLSharedEvent)? = nil, waitingFor successor: (any MTLSharedEvent)? = nil,
-                     inspect: (any MTLCommandBuffer) -> Void = { _ in }) throws -> Data {
+        typealias PendingCapture = (command: any MTLCommandBuffer, step: UInt64, phase: String?)
+
+        func beginCapture(_ phase: String?, snapshot: BoxSceneSnapshot? = nil,
+                          waitingFor successor: (any MTLSharedEvent)? = nil) throws -> PendingCapture {
             guard phase == nil || snapshot == nil else {
                 throw RenderError.badCommand("A measured route phase must use the session snapshot")
             }
@@ -640,16 +641,11 @@ final class SectorRoute {
             }
             let submittedReplayStep = replayStep
             let command = try submit(to: targets, frame: currentFrame(snapshot: snapshot), waitingFor: successor)
-            if let fence {
-                measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
-                                          logicalMeshBytes: stream.logicalMeshBytesInUse(),
-                                          installedHandles: stream.installedHandles)
-                fence.signaledValue = 1
-            }
-            if let successor {
-                inspect(command)
-                successor.signaledValue = 1
-            }
+            return (command, submittedReplayStep, phase)
+        }
+
+        func finishCapture(_ pending: PendingCapture) throws -> Data {
+            let (command, submittedReplayStep, phase) = pending
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
             let pixels = read(targets)
@@ -662,6 +658,10 @@ final class SectorRoute {
                                           routeFrameId: "route-\(submittedReplayStep)", readbackSHA256: digest(pixels))
             }
             return pixels
+        }
+
+        func capture(_ phase: String? = nil, snapshot: BoxSceneSnapshot? = nil) throws -> Data {
+            try finishCapture(beginCapture(phase, snapshot: snapshot))
         }
 
         @MainActor func reset(
@@ -699,12 +699,19 @@ final class SectorRoute {
             // The active scene is now sector 0. Only the blocked command should own sector 2.
             let pendingOwners = [goalOwner.value != nil, returning.value != nil]
             var retiredOwners: [Bool] = []
-            let pixels = try capture("reset", releasing: fence, waitingFor: successor) { resetCommand in
-                held.waitUntilCompleted()
-                if held.status == .completed, resetCommand.status != .completed, resetCommand.status != .error {
-                    retiredOwners = [goalOwner.value != nil, returning.value != nil]
-                }
+            let pendingReset = try beginCapture("reset", waitingFor: successor)
+            let resetCommand = pendingReset.command
+            measurements?.recordPhase("pendingRetirement", memory: .init(device: device),
+                                      logicalMeshBytes: stream.logicalMeshBytesInUse(),
+                                      installedHandles: stream.installedHandles)
+            // Inspect both commands in this task while the successor is still blocked.
+            fence.signaledValue = 1
+            held.waitUntilCompleted()
+            if held.status == .completed, resetCommand.status != .completed, resetCommand.status != .error {
+                retiredOwners = [goalOwner.value != nil, returning.value != nil]
             }
+            successor.signaledValue = 1
+            let pixels = try finishCapture(pendingReset)
             guard held.status == .completed, read(heldTargets) == expectedGoalPixels,
                   stream.logicalMeshBytesInUse() < chargedBeforeReset else {
                 throw RenderError.badCommand("The retired sector did not preserve its pixels or release its charge")
