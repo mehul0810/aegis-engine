@@ -101,7 +101,7 @@ package final class NativeStreetPassEncoder {
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
         usesTemporalReference = false
         usedTemporalPreviousFrame = false
-        if enablesTemporalReference, case let .explicit(snapshot) = input, let resolve {
+        if enablesTemporalReference, case let .explicit(snapshot, _) = input, let resolve {
             let width = frame.output.width, height = frame.output.height
             let encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding = renderer.supportsPackedStaticHistory ? .packed : .unpackedReference
             if NativeTemporalReference.supports(width: width, height: height,
@@ -145,7 +145,7 @@ package final class NativeStreetPassEncoder {
                 case let .gameplay(scene):
                     guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
                                           elapsed: elapsed) else { return .rejected }
-                case let .explicit(snapshot):
+                case let .explicit(snapshot, _):
                     guard renderer.encode(snapshot: snapshot, aspect: frame.aspect, pass: scenePass, command: command)
                     else { return .rejected }
                 case let .skinned(snapshot, pose):

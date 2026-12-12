@@ -4,6 +4,13 @@ import Foundation
 struct WindowProbeDiagnostics {
     static let requiredPresentations = 3
 
+    private let requiresReplayIdentity: Bool
+    private var presentedReplaySteps: Set<UInt64> = []
+
+    init(requiresReplayIdentity: Bool = false) {
+        self.requiresReplayIdentity = requiresReplayIdentity
+    }
+
     enum Event: Sendable {
         case draw, invalidSize, noSlot, noRenderPass, noDrawable, invalidAttachments, invalidSceneUpdate, noCommand, encodingFailed
         case submitted, workOnlySubmitted, gpuCompleted, gpuFailed, gpuOther
@@ -54,7 +61,7 @@ struct WindowProbeDiagnostics {
 
     /// Metal documents zero as not yet presented or dropped. It is not a presentation.
     @discardableResult
-    mutating func recordPresentation(_ timestamp: Double) -> Bool {
+    mutating func recordPresentation(_ timestamp: Double, routeFrameID: UInt64? = nil) -> Bool {
         guard callbacks < submitted else {
             increment(&unexpectedCallbacks)
             return false
@@ -69,10 +76,14 @@ struct WindowProbeDiagnostics {
             return false
         }
         increment(&presented)
+        if requiresReplayIdentity, let routeFrameID, presentedReplaySteps.count < Self.requiredPresentations {
+            presentedReplaySteps.insert(routeFrameID)
+        }
         return true
     }
 
-    var enoughPresentations: Bool { presented >= Self.requiredPresentations }
+    var acceptedPresentations: Int { requiresReplayIdentity ? presentedReplaySteps.count : presented }
+    var enoughPresentations: Bool { acceptedPresentations >= Self.requiredPresentations }
     var pendingPresentationCallbacks: Int { max(0, submitted - callbacks) }
     var pendingGPUCompletions: Int {
         // Saturating subtraction avoids overflow even for malformed event sequences.
@@ -89,12 +100,13 @@ struct WindowProbeDiagnostics {
     }
 
     var report: String {
-        """
+        let replay = requiresReplayIdentity ? " Distinct presented replay steps: \(acceptedPresentations)." : ""
+        return """
         Native presentation probe diagnostics at finish (counts are a snapshot):
         Draw callbacks: \(draws); invalid drawable size: \(invalidSize); no submission slot: \(noSlot).
         Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); invalid frame attachments: \(invalidAttachments); rejected scene updates: \(invalidSceneUpdate); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
         Committed presentation requests: \(submitted); work-only commands: \(workOnlySubmitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
-        Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).
+        Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).\(replay)
         """
     }
 }

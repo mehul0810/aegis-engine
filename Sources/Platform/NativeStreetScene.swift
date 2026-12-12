@@ -74,6 +74,17 @@ public struct NativeStreetScene: Sendable {
     package let manualMeshPreview: ManualMeshPreview?
     package private(set) var meshStreaming: MeshStreaming?
     package private(set) var temporalReferenceEnabled = false
+    fileprivate var diagnosticReplay: [NativeStreetSceneInput]?
+
+    var requiresReplayIdentity: Bool { diagnosticReplay != nil }
+
+    /// Fixed input for the opt-in window probe. Ordinary scenes still consume live input.
+    package func replayingForWindowProbe(_ inputs: [NativeStreetSceneInput]) throws -> NativeStreetScene {
+        guard skin == nil, !inputs.isEmpty else { throw RenderError.resources }
+        var copy = self
+        copy.diagnosticReplay = inputs
+        return copy
+    }
 
     package func enablingTemporalReference() throws -> NativeStreetScene {
         guard skin == nil, meshStreaming == nil else { throw RenderError.resources }
@@ -165,6 +176,7 @@ public final class NativeStreetSceneSession {
 
     private let scene: NativeStreetScene
     private var updating = false
+    private var nextReplayIndex = 0
     public private(set) var snapshot: BoxSceneSnapshot
     public private(set) var pose: Skeleton.Pose?
 
@@ -177,6 +189,25 @@ public final class NativeStreetSceneSession {
     @discardableResult
     public func advance(_ input: NativeStreetSceneInput) -> AdvanceResult {
         advance(input, installedMeshes: nil)
+    }
+
+    func advanceFrame(liveInput: NativeStreetSceneInput, meshStream: NativeStreetMeshStream? = nil)
+        -> (frame: NativeStreetFrameInput, result: AdvanceResult) {
+        let input: NativeStreetSceneInput
+        let step: UInt64?
+        if let replay = scene.diagnosticReplay {
+            guard nextReplayIndex < replay.count else { return (.explicit(snapshot), .unchanged) }
+            input = replay[nextReplayIndex]
+            nextReplayIndex += 1
+            step = UInt64(nextReplayIndex)
+        } else {
+            input = liveInput
+            step = nil
+        }
+        let result = meshStream?.advance(self, input: input) ?? advance(input)
+        if let pose { return (.skinned(snapshot, pose), result) }
+        let acceptedStep = result == .updated || result == .unchanged ? step : nil
+        return (.explicit(snapshot, routeFrameID: acceptedStep), result)
     }
 
     func advance(_ input: NativeStreetSceneInput,
@@ -201,8 +232,13 @@ public final class NativeStreetSceneSession {
 
 package enum NativeStreetFrameInput {
     case gameplay(SceneSnapshot)
-    case explicit(BoxSceneSnapshot)
+    case explicit(BoxSceneSnapshot, routeFrameID: UInt64? = nil)
     case skinned(BoxSceneSnapshot, Skeleton.Pose)
+
+    var routeFrameID: UInt64? {
+        if case let .explicit(_, id) = self { return id }
+        return nil
+    }
 
     var usesSkin: Bool {
         if case .skinned = self { return true }

@@ -84,7 +84,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
-    var inspectDrawable: ((CAMetalDrawable, PresentationIntervals.RenderPath) -> Void)?
+    var inspectDrawable: ((CAMetalDrawable, PresentationIntervals.RenderPath, UInt64?) -> Void)?
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
     private let explicitSession: NativeStreetSceneSession?
@@ -158,10 +158,9 @@ private final class Driver: NSObject, MTKViewDelegate {
         if let explicitSession {
             let sample = NativeStreetSceneInput(elapsedSeconds: dt, horizontal: input.steer,
                                                 vertical: input.throttle, action: input.interact, reset: restart)
-            let result = meshStream?.advance(explicitSession, input: sample) ?? explicitSession.advance(sample)
+            let (frame, result) = explicitSession.advanceFrame(liveInput: sample, meshStream: meshStream)
             if result == .rejectedResource { probe?.record(.invalidSceneUpdate) }
-            if let pose = explicitSession.pose { return .skinned(explicitSession.snapshot, pose) }
-            return .explicit(explicitSession.snapshot)
+            return frame
         }
         guard var simulation else { return nil }
         if restart {
@@ -296,7 +295,7 @@ private final class Driver: NSObject, MTKViewDelegate {
         if outcome == .scene {
             let path: PresentationIntervals.RenderPath = passEncoder.usesTemporalReference
                 ? .temporal(paired: passEncoder.usedTemporalPreviousFrame) : .currentOnly
-            inspectDrawable?(drawable, path)
+            inspectDrawable?(drawable, path, input.routeFrameID)
             let prepared = manualPreviewReceipts.preparePresentationAttempts()
             previewPresentationAttempts = prepared.attempts
             for result in prepared.results { recordManualPreviewResult(result) }
@@ -522,9 +521,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 presentationCapture = NativePresentationCapture(device: renderer.device)
             }
             if presentationCapture != nil || probe != nil {
-                coordinator.inspectDrawable = { [weak probe, presentationCapture] drawable, path in
+                coordinator.inspectDrawable = { [weak probe, presentationCapture] drawable, path, routeFrameID in
                     presentationCapture?.observe(drawable, renderPath: path)
-                    probe?.observe(drawable)
+                    probe?.observe(drawable, routeFrameID: routeFrameID)
                 }
             }
             if probe != nil {
@@ -712,21 +711,25 @@ public enum NativeStreetWindowProbeError: Error {
 @MainActor
 final class WindowProbe {
     private(set) var result: Result<Int, any Error>?
-    private(set) var diagnostics = WindowProbeDiagnostics()
+    private(set) var diagnostics: WindowProbeDiagnostics
+
+    init(requiresReplayIdentity: Bool = false) {
+        diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: requiresReplayIdentity)
+    }
 
     func record(_ event: WindowProbeDiagnostics.Event) {
         guard result == nil else { return }
         diagnostics.record(event)
     }
 
-    func observe(_ drawable: CAMetalDrawable) {
+    func observe(_ drawable: CAMetalDrawable, routeFrameID: UInt64?) {
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             let timestamp = presentedDrawable.presentedTime
             Task { @MainActor [weak self] in
                 guard let self, self.result == nil else { return }
-                guard self.diagnostics.recordPresentation(timestamp) else { return }
+                guard self.diagnostics.recordPresentation(timestamp, routeFrameID: routeFrameID) else { return }
                 if self.diagnostics.enoughPresentations {
-                    self.finish(.success(self.diagnostics.presented))
+                    self.finish(.success(self.diagnostics.acceptedPresentations))
                 }
             }
         }
@@ -764,7 +767,7 @@ extension NativeStreetApp {
                                    cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
         let app = NSApplication.shared
-        let probe = WindowProbe()
+        let probe = WindowProbe(requiresReplayIdentity: explicitScene?.requiresReplayIdentity == true)
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,

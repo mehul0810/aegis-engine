@@ -84,6 +84,52 @@ final class NativeStreetSceneTests: XCTestCase {
         }
     }
 
+    func testReplayStepIdentityTravelsWithAcceptedNativeFrameInput() async throws {
+        try await MainActor.run {
+            let (table, initial) = try Self.config()
+            let missing = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: .init(rawValue: 99)))
+            let scene = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: initial) { current, input in
+                if input.reset { return initial }
+                if input.action {
+                    return BoxSceneSnapshot(eye: current.eye, target: current.target, boxes: [], meshPlacements: [missing])
+                }
+                let dx = Float(input.elapsedSeconds) * input.horizontal
+                return BoxSceneSnapshot(eye: current.eye + [dx, 0, 0], target: current.target,
+                                        boxes: current.boxes, meshPlacements: current.meshPlacements)
+            })
+            let live = NativeStreetSceneInput(elapsedSeconds: 0.1, horizontal: -1)
+            let ordinary = NativeStreetSceneSession(scene: scene).advanceFrame(liveInput: live)
+            XCTAssertNil(ordinary.frame.routeFrameID)
+
+            let replay = try scene.replayingForWindowProbe([
+                .init(elapsedSeconds: 1.0 / 60, horizontal: 1),
+                .init(elapsedSeconds: 0, action: true),
+                .init(elapsedSeconds: 0, reset: true),
+            ])
+            let session = NativeStreetSceneSession(scene: replay)
+            let first = session.advanceFrame(liveInput: live)
+            XCTAssertEqual(first.result, .updated)
+            guard case let .explicit(firstSnapshot, firstID) = first.frame else { return XCTFail("Expected explicit frame") }
+            XCTAssertEqual(firstID, 1)
+            XCTAssertEqual(firstSnapshot.eye, initial.eye + [Float(1.0 / 60), 0, 0])
+
+            let rejected = session.advanceFrame(liveInput: live)
+            XCTAssertEqual(rejected.result, .rejectedResource)
+            XCTAssertNil(rejected.frame.routeFrameID)
+            XCTAssertEqual(session.snapshot, firstSnapshot)
+
+            let reset = session.advanceFrame(liveInput: live)
+            guard case let .explicit(resetSnapshot, resetID) = reset.frame else { return XCTFail("Expected reset frame") }
+            XCTAssertEqual(resetID, 3)
+            XCTAssertEqual(resetSnapshot, initial)
+            XCTAssertEqual(first.frame.routeFrameID, 1)
+            let exhausted = session.advanceFrame(liveInput: live)
+            XCTAssertEqual(exhausted.result, .unchanged)
+            XCTAssertNil(exhausted.frame.routeFrameID)
+            XCTAssertEqual(session.snapshot, initial)
+        }
+    }
+
     func testNativeSkinReducerAndDirectSDRAndHDRPasses() async throws {
         try await MainActor.run {
             let (staticTable, snapshot) = try Self.config()

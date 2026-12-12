@@ -220,14 +220,16 @@ callbacks run. Asynchronous GPU or presentation outcomes that have not reached
 the collector when finalization succeeds remain missing.
 
 The engine-owned [`SectorRoute`](../../Samples/NativeWindow/SectorRoute.swift)
-through [`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) can
-use this session once the native host accepts the fixed-time route replay as
-an input source. The current scene update consumes live input and exposes a
-snapshot. It needs to carry the replay step identity with that snapshot to
-the `.scene` submission, where the host has the matching command buffer and
-actual drawable before commit. The existing drawable inspection hook receives
-the drawable and render path. The route-owned session needs the submitted
-frame receipt to bind its callbacks there.
+uses a short, fixed-time input sequence in `aegis-demo --streamed-sector-route
+--window-smoke`. Its replay step accompanies the explicit snapshot to the
+`.scene` submission and into the existing drawable probe. The probe needs
+positive presentation timestamps for three distinct submitted steps. Rejected
+and exhausted inputs carry no identity. Headless tests exercise the snapshot
+handoff and the probe's identity rules with synthetic callbacks.
+
+The route-owned capture session still needs to create a submission receipt
+at the matching command buffer and drawable in
+[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift).
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

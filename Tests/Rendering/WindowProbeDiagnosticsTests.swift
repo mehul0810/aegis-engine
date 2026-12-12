@@ -56,6 +56,22 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertTrue(diagnostics.report.contains("rejected scene updates: 1"))
     }
 
+    func testReplayProbeRequiresDistinctIdentitiesFromPresentedDrawables() {
+        var diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: true)
+        let samples: [(Double, UInt64?)] = [(1, nil), (2, 1), (3, 1), (0, 2), (4, 3)]
+        for (timestamp, step) in samples {
+            diagnostics.record(.submitted)
+            diagnostics.recordPresentation(timestamp, routeFrameID: step)
+        }
+        XCTAssertEqual(diagnostics.presented, 4)
+        XCTAssertEqual(diagnostics.acceptedPresentations, 2)
+        XCTAssertFalse(diagnostics.enoughPresentations)
+        diagnostics.record(.submitted)
+        XCTAssertTrue(diagnostics.recordPresentation(5, routeFrameID: 2))
+        XCTAssertEqual(diagnostics.acceptedPresentations, 3)
+        XCTAssertTrue(diagnostics.enoughPresentations)
+    }
+
     func testDisplayContextDistinguishesUnavailableFromZeroAndOcclusion() {
         XCTAssertEqual(WindowProbeDiagnostics.displayReport(activeDisplays: nil, hasScreen: nil, visible: nil),
                        "Active drawable displays: unavailable; window screen: unavailable; window occlusion state: unavailable.")

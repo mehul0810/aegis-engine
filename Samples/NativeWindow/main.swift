@@ -113,12 +113,15 @@ do {
         let streamed = mode == "--streamed-sector-route"
         let asynchronous = streamed || mode == "--async-sector-route"
         let route = try asynchronous ? SectorRoute.asyncRoute(streamedGeometry: streamed) : SectorRoute()
-        let scene = try route.scene()
+        let windowSmoke = routeArguments.count == 2
+        let replayProbe = streamed && windowSmoke
+        let scene = if replayProbe { try await route.streamedWindowProbeScene() } else { try route.scene() }
         let label = streamed ? "Streamed sector route" : (asynchronous ? "Async sector route" : "Sector route")
         let title = "AEGIS · " + label
-        if routeArguments.count == 2 {
+        if windowSmoke {
             let count = try NativeStreetApp.probeWindow(layout: SectorRoute.layout, title: title, explicitScene: scene)
-            print("\(label) presented \(count) Metal drawables.")
+            let replay = replayProbe ? " with distinct replay step identities" : ""
+            print("\(label) presented \(count) Metal drawables\(replay).")
         } else {
             if let failure = NativeStreetApp.runReportingStartupFailure(
                 layout: SectorRoute.layout, title: title, explicitScene: scene
