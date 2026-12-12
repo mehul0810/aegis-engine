@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 @testable import AegisPlatform
+import AppKit
 import CryptoKit
 import Dispatch
 import Foundation
@@ -1551,8 +1552,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     @MainActor
     func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
-        enum LastPresentation { case presented, dropped, pending }
-        let cases: [LastPresentation] = [.presented, .dropped, .pending]
+        enum LastPresentation { case presented, resizedBetweenFrames, minimizedWhilePending, dropped, pending }
+        let cases: [LastPresentation] = [.presented, .resizedBetweenFrames, .minimizedWhilePending, .dropped, .pending]
         let fixture = try replayWindowTestScene()
 
         for lastPresentation in cases {
@@ -1575,8 +1576,17 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                 })
             XCTAssertNil(early)
             XCTAssertNotNil(renderer)
+            // The same 960x540-point view can move between 2x and 1x backing scale.
+            // Both submitted drawables remain 1920x1080, including after the temporary change.
+            let target = CGSize(width: 1920, height: 1080)
+            let smaller = CGSize(width: 960, height: 540)
+            capture.recordReplayDrawableSize(smaller, atHostTime: 5_010) // Setup during warm-up.
+            capture.recordReplayDrawableSize(target, atHostTime: 5_059)
             let first = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
                 routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+            capture.recordReplayDrawableSize(lastPresentation == .resizedBetweenFrames ? smaller : target,
+                                             atHostTime: 5_120)
+            capture.recordReplayDrawableSize(target, atHostTime: 5_121)
             let last = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
                 routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
             for frame in [first, last] {
@@ -1586,7 +1596,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(capture.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
 
-            var hostTime: Double = 5_239.5
+            var hostTime: Double = 5_239.875
             var loopStops = 0
             let run = NativeReplayCaptureRun {
                 loopStops += 1
@@ -1595,7 +1605,10 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             await run.closeWith {
                 await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime },
                     wait: { remaining in
-                        XCTAssertEqual(remaining, 0.5)
+                        XCTAssertEqual(remaining, 0.125)
+                        if lastPresentation == .minimizedWhilePending {
+                            host.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification))
+                        }
                         hostTime += remaining
                     }) { ownedSession, deadline in
                     XCTAssertEqual(hostTime, 5_240)
@@ -1608,7 +1621,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                     host.stopSession()
                     XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
                     switch lastPresentation {
-                    case .presented:
+                    case .presented, .resizedBetweenFrames, .minimizedWhilePending:
                         XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
                                        .recorded)
                     case .dropped:
@@ -1624,9 +1637,24 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(loopStops, 1)
             switch (lastPresentation, run.result) {
-            case (.presented, .complete(let report)?):
-                XCTAssertTrue(report.captureEvidenceComplete)
+            case (.presented, .complete(let report)?), (.resizedBetweenFrames, .incomplete(let report?)?),
+                 (.minimizedWhilePending, .incomplete(let report?)?):
+                let interrupted = lastPresentation != .presented
+                XCTAssertEqual(report.captureEvidenceComplete, !interrupted)
+                XCTAssertEqual(report.segmentBreaks, interrupted ? 1 : 0)
+                XCTAssertEqual(report.invalidFrameRecords, 0)
+                XCTAssertEqual(report.invalidPresentationRecords, 0)
                 XCTAssertEqual(report.callbacksReceived, 2)
+                XCTAssertEqual(report.missingPresentationCallbacks, 0)
+                XCTAssertEqual(report.missingGPUCompletions, 0)
+                let produced = try runLedger(report.ledgerJSONL)
+                XCTAssertEqual(produced.exitCode, interrupted ? 2 : 0, produced.stderr)
+                XCTAssertEqual(produced.evidence["captureEvidenceComplete"] as? Bool, !interrupted)
+                let diagnostics = try XCTUnwrap(produced.evidence["diagnostics"] as? [[String: Any]])
+                XCTAssertEqual(diagnostics.compactMap { $0["code"] as? String },
+                               interrupted ? ["terminal_summary_segmentbreaks_nonzero"] : [])
+                print("Synthetic replay closeout: \(lastPresentation) callbacks=\(report.callbacksReceived) "
+                      + "breaks=\(report.segmentBreaks) ledgerExit=\(produced.exitCode)")
             case (.dropped, .incomplete(let report?)?):
                 XCTAssertFalse(report.captureEvidenceComplete)
                 XCTAssertEqual(report.missingPresentationCallbacks, 1)
@@ -1695,6 +1723,88 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let produced = try runLedger(report.ledgerJSONL)
         XCTAssertEqual(produced.exitCode, 0, produced.stderr)
         XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+    }
+
+    func testLateCallbacksFromInterruptedCaptureCannotSettleRestartedReplay() async throws {
+        typealias Session = NativeFrameDiagnosticCaptureSession
+        let metadata = sessionMetadata()
+        // Reuse even the synthetic clock origin. Only capture ownership distinguishes these receipts.
+        func startReplay() throws -> (Session, Session.RenderReceipt) {
+            let session = try Session(metadata: metadata, routeStartHostTime: 5_000, maximumRequests: 2)
+            let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+            let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+            for receipt in [first, last] {
+                XCTAssertEqual(session.registerFreshCallbacks(for: receipt, installGPU: {}, installPresentation: {}),
+                               .registered)
+            }
+            XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 10, endSeconds: 10.004,
+                                                               for: first.value.frame), .recorded)
+            XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+            return (session, last)
+        }
+
+        let (interrupted, stale) = try startReplay()
+        XCTAssertTrue(interrupted.recordSegmentBreak())
+        let frozen = try XCTUnwrap(finalizedReport(interrupted.finish()))
+        XCTAssertFalse(frozen.captureEvidenceComplete)
+        XCTAssertEqual(frozen.segmentBreaks, 1)
+        XCTAssertEqual(frozen.missingGPUCompletions, 1)
+        XCTAssertEqual(frozen.missingPresentationCallbacks, 1)
+
+        var control: Data?
+        for injectLateCallbacks in [false, true] {
+            let (fresh, current) = try startReplay()
+            XCTAssertEqual(current.value.frame.frameID, stale.value.frame.frameID)
+            XCTAssertEqual(current.value.frame.routeFrameID, stale.value.frame.routeFrameID)
+            XCTAssertEqual(current.value.presentationToken.value, stale.value.presentationToken.value)
+            XCTAssertNotEqual(current.value.frame, stale.value.frame)
+            XCTAssertNotEqual(current.value.presentationToken, stale.value.presentationToken)
+
+            if injectLateCallbacks {
+                let registration = fresh.registerFreshCallbacks(for: stale,
+                    installGPU: { XCTFail("Installed stale GPU handler") },
+                    installPresentation: { XCTFail("Installed stale presentation handler") })
+                XCTAssertEqual(registration, .rejected(.unacceptedReceipt))
+                // Metal handlers retain their original bridge. Deliver otherwise valid times after restart.
+                XCTAssertEqual(interrupted.bridge.recordGPUCompletion(status: .completed, startSeconds: 15,
+                                                                       endSeconds: 15.004, for: stale.value.frame),
+                               .rejected(.collectorRejected))
+                XCTAssertEqual(interrupted.bridge.recordPresentationTime(5_239.9, for: stale.value.presentationToken),
+                               .rejected(.collectorRejected))
+                XCTAssertEqual(interrupted.postCutoffRejections, 2)
+                guard case .alreadyFinalized = interrupted.finish() else { return XCTFail("Reopened old capture") }
+            }
+
+            XCTAssertEqual(fresh.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                             for: current.value.frame), .recorded)
+            let pending = await fresh.finishAfterCallbacks(by: .now())
+            XCTAssertNil(pending, "Only the current presentation can settle the new capture")
+            XCTAssertEqual(fresh.bridge.recordPresentationTime(5_239.95, for: current.value.presentationToken), .recorded)
+            let result = await fresh.finishAfterCallbacks(by: .now())
+            let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+            XCTAssertTrue(report.captureEvidenceComplete)
+            XCTAssertEqual(report.callbacksReceived, 2)
+            XCTAssertEqual(fresh.postCutoffRejections, 0)
+            let ledger = try XCTUnwrap(report.ledgerJSONL)
+            if injectLateCallbacks {
+                let baseline = try XCTUnwrap(control)
+                XCTAssertEqual(ledger, baseline)
+                let produced = try runLedger(ledger)
+                XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+                XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+                print("Synthetic replay restart: oldRejections=\(interrupted.postCutoffRejections) "
+                      + "freshCallbacks=\(report.callbacksReceived) identicalLedger=\(ledger == baseline)")
+            } else {
+                control = ledger
+            }
+        }
+        let rejected = try runLedger(frozen.ledgerJSONL)
+        XCTAssertEqual(rejected.exitCode, 2)
+        let diagnostics = try XCTUnwrap(rejected.evidence["diagnostics"] as? [[String: Any]])
+        let codes = Set(diagnostics.compactMap { $0["code"] as? String })
+        XCTAssertTrue(codes.isSuperset(of: ["terminal_summary_segmentbreaks_nonzero", "gpu_timing_missing", "missing_callbacks"]))
     }
 
     func testCaptureSessionCallbackDrainSettlesDroppedDrawableWithoutCompletingLedger() async throws {

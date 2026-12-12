@@ -570,7 +570,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     // Kept module-internal for deterministic tests; hosts register callbacks through this session.
     let bridge: NativeFrameDiagnosticMetalBridge
     private let routeStartHostTime: CFTimeInterval
-    private let replayTargetFPS: Int
+    private let replayTarget: Target
     private(set) var replayObserver: NativeReplayFrameObserver?
     private(set) var resourceSeries: NativeReplayResourceSeries?
     private(set) var pixelStream: NativeReplayPixelStream?
@@ -625,7 +625,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             throw InitializationError.invalidMetadataOrLimits
         }
         self.routeStartHostTime = routeStartHostTime
-        replayTargetFPS = metadata.target.targetFPS
+        replayTarget = metadata.target
     }
 
     /// Records only values supplied by the route. Missing dimensions or pixel digests remain
@@ -774,6 +774,15 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         return .registered
     }
 
+    /// MetalKit can report a different pixel extent and restore it between two submitted frames.
+    /// Ignore setup and warm-up, but retain the interruption even if the next drawable matches.
+    func recordReplayDrawableSize(_ size: CGSize, atHostTime now: CFTimeInterval) {
+        guard NativeFrameDiagnosticCollector.validRouteTime(now - routeStartHostTime),
+              size.width != CGFloat(replayTarget.outputWidth) || size.height != CGFloat(replayTarget.outputHeight)
+        else { return }
+        recordSegmentBreak()
+    }
+
     /// Marks a pause or route interruption. The v1 ledger treats segment breaks as incomplete.
     @discardableResult
     public func recordSegmentBreak() -> Bool {
@@ -802,7 +811,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     }
 
     func makeReplayDrawDiagnostics(inputCount: Int) -> NativeReplayDrawDiagnostics? {
-        .init(routeStartHostTime: routeStartHostTime, stepsPerSecond: replayTargetFPS, inputCount: inputCount)
+        .init(routeStartHostTime: routeStartHostTime, stepsPerSecond: replayTarget.targetFPS, inputCount: inputCount)
     }
 
     /// After stopping the native host's submissions, give registered Metal callbacks until the

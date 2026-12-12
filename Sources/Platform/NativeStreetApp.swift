@@ -140,7 +140,10 @@ private final class Driver: NSObject, MTKViewDelegate {
         _ = runtime.shutdown()
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { passEncoder.resetTemporalHistory() }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        diagnosticCapture?.recordReplayDrawableSize(size, atHostTime: CACurrentMediaTime())
+        passEncoder.resetTemporalHistory()
+    }
     private func frameInput(for view: StreetView) -> NativeStreetFrameInput? {
         guard let renderer = rendererHandle.resource else { return nil }
         let now = CACurrentMediaTime()
@@ -613,6 +616,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
     func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
+    func windowDidMiniaturize(_ notification: Notification) {
+        // A late presentation can settle a pending frame but cannot restore a continuous visible run.
+        guard let capture = explicitScene?.diagnosticCapture, session.resource != nil, !drainingReplayCapture else { return }
+        capture.recordSegmentBreak()
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool { !drainingReplayCapture }
     func windowWillClose(_ notification: Notification) {
         reportSaveIntervals()
