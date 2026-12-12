@@ -35,10 +35,22 @@ public enum NativeSceneSnapshotApp {
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
+        runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
+                                   configuration: configuration, cadence: .fixed(.sixty),
+                                   device: device, snapshotProvider: snapshotProvider)
+    }
+
+    @discardableResult
+    public static func runReportingStartupFailure(
+        meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
+        title: String, configuration: EngineConfiguration = .nativeLab,
+        cadence: NativeFrameCadence, device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        snapshotProvider: @escaping NativeSceneSnapshotProvider
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
                                            title: title, configuration: configuration,
-                                           device: device, snapshotProvider: snapshotProvider)
+                                           cadence: cadence, device: device, snapshotProvider: snapshotProvider)
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }
@@ -132,6 +144,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let viewIdentifier: SceneRenderIdentifier
     private let title: String
     private let configuration: EngineConfiguration
+    private let cadence: NativeFrameCadence
     private let device: (any MTLDevice)?
     private let snapshotProvider: NativeSceneSnapshotProvider
     private var lifecycle: NativeHostLifecycle?
@@ -147,12 +160,14 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
 
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
          configuration: EngineConfiguration = .nativeLab,
+         cadence: NativeFrameCadence = .fixed(.sixty),
          device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         self.meshes = meshes
         self.viewIdentifier = viewIdentifier
         self.title = title
         self.configuration = configuration
+        self.cadence = cadence
         self.device = device
         self.snapshotProvider = snapshotProvider
     }
@@ -186,10 +201,11 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             sceneView.colorPixelFormat = .bgra8Unorm_srgb
             sceneView.depthStencilPixelFormat = .invalid
             sceneView.framebufferOnly = false
-            sceneView.preferredFramesPerSecond = 60
+            sceneView.preferredFramesPerSecond = cadence.initialRequest.rawValue
             let coordinator = SnapshotDriver(renderer: rendererHandle, submissions: lifecycle.submissions,
                                              viewIdentifier: viewIdentifier,
                                              snapshotProvider: snapshotProvider)
+            coordinator.cadenceController = cadence.controller()
             sceneView.delegate = coordinator
 
             let window = NSWindow(contentRect: sceneView.frame,
@@ -203,9 +219,10 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             view = sceneView
             self.window = window
             driver = coordinator
+            coordinator.cadenceController?.apply(to: sceneView)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            print("Generic scene host: requested 60 FPS; graph color/depth targets resize to the drawable.")
+            print("Generic scene host requested \(sceneView.preferredFramesPerSecond) FPS at startup.")
         } catch {
             failStartup(error)
         }
@@ -231,6 +248,11 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         lifecycle = nil
         _ = retiringLifecycle?.runtime.shutdown()
         shutdownComplete = true
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        driver?.cadenceController?.invalidate()
+        if let view { driver?.cadenceController?.apply(to: view) }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -370,11 +392,17 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
         self.snapshotProvider = snapshotProvider
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    var cadenceController: NativeCadenceController?
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        cadenceController?.drawableResized()
+    }
 
     var submissionMetrics: NativeFrameSubmissionMetrics { submissions.metrics }
 
     func draw(in view: MTKView) {
+        cadenceController?.apply(to: view)
+        let load = cadenceController?.window
+        let drawStart = load == nil ? 0 : CACurrentMediaTime()
         guard let renderer = rendererHandle.resource,
               let drawable = view.currentDrawable else { return }
         let width = drawable.texture.width
@@ -399,13 +427,18 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
             _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
                                              renderTargets: targets, pass: pass, frame: frame)
             try renderer.encodeResolve(renderTargets: targets, to: drawable.texture, frame: frame)
+            if let load { drawable.addPresentedHandler { load.presented(at: $0.presentedTime) } }
             try frame.present(drawable)
             guard try submissions.submit(ticket, committing: { try frame.submit() }) else { return }
             submitted = true
             // Register after submission. This frame rejects completion handlers while it is
             // unsubmitted, and an already-completed command invokes a later registration at once.
+            let cpu = load == nil ? 0 : CACurrentMediaTime() - drawStart
             try frame.addCompletedHandler { [weak self, submissions, ticket] status, error in
                 submissions.complete(ticket)
+                if let load, status == .completed {
+                    load.record(cpu: cpu, gpuStart: frame.gpuStartTime, gpuEnd: frame.gpuEndTime)
+                }
                 guard status == .error else { return }
                 let message = error?.localizedDescription ?? "Metal command buffer failed without details."
                 Task { @MainActor [weak self] in self?.reportFrameFailure(message) }

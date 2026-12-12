@@ -217,9 +217,25 @@ public struct NativeHardwareReport: Encodable, Sendable {
         case "critical": thermal = .critical
         default: return nil
         }
-        return .init(advertisedMaximumFPS: ceiling, physicalBudgetBytes: min(physicalBudgetBytes, physicalMemoryBytes),
+        return .init(advertisedMaximumFPS: ceiling, activeRefreshHz: display?.modeRefreshHz,
+                     physicalBudgetBytes: min(physicalBudgetBytes, physicalMemoryBytes),
                      gpuBudgetBytes: min(gpuBudgetBytes, gpu.recommendedWorkingSetBytes),
                      supportsSpatial: gpu.supportsMetalFXSpatial, supportsTemporal: gpu.supportsMetalFXTemporal,
                      thermal: thermal)
+    }
+}
+
+extension NativeHardwareReport {
+    /// Sample the exact device used to create this report. A different or missing
+    /// device invalidates the measurements. Query outside the encode loop.
+    public func cadenceLimits(device: (any MTLDevice)?) -> NativeCadenceLimits {
+        guard let device, gpuDeviceIdentity?.matches(NativeMetalDeviceIdentity(device: device)) == true else {
+            return .init(device: nil, lowPower: false, processBytes: nil, metalBytes: nil)
+        }
+        let memory = MetalMemorySample(device: device)
+        return .init(device: qualityDevice(physicalBudgetBytes: .max, gpuBudgetBytes: .max),
+                     lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                     processBytes: memory.processPhysicalFootprintBytes,
+                     metalBytes: UInt64(exactly: memory.metalAllocatedBytes))
     }
 }

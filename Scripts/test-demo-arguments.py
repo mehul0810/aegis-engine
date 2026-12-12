@@ -251,6 +251,23 @@ class DemoArgumentsTest(unittest.TestCase):
               f"peakSampledProcessBytes={max(row['processBytes'] for row in resources)} "
               f"peakSampledMetalBytes={max(row['metalBytes'] for row in resources)}")
 
+    def test_headless_adaptive_report(self):
+        result = subprocess.run([str(DEMO), "--adaptive-report"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 1)
+        self.assertEqual(report["hardware"]["schemaVersion"], 2)
+        ceiling = report["limits"]["maximumRequestedFPS"]
+        self.assertIn(ceiling, (30, 60, 120))
+        self.assertEqual(report["initialRequestedFPS"], min(60, ceiling))
+        self.assertNotIn("measuredFPS", report)
+        self.assertEqual(report["deviceSupport"]["metal4.command_queue"], "unknown")
+        self.assertIn(report["apiAvailability"]["metal4.os"], ("available", "unavailable"))
+        if not report["hardware"].get("gpu") or not report["hardware"].get("display"):
+            self.assertEqual(ceiling, 30)
+        if ceiling == 120:
+            self.assertGreaterEqual(report["hardware"]["display"]["modeRefreshHz"], 120)
+
     def test_headless_hardware_report(self):
         result = subprocess.run([str(DEMO), "--hardware-report"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -588,7 +605,9 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertAlmostEqual(actual, expected, places=3)
 
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--fps"], ["--fps", "121"], ["--fps", "0"],
+        cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
+                 ["--fps", "auto", "--record-presentation", "unused"], ["--fps", "auto", "--fps", "60"],
+                 ["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],
                  ["--record-presentation", "--window-smoke"],
                  ["--fps", "30", "--fps", "60"], ["--window-smoke", "--window-smoke"],

@@ -62,6 +62,8 @@ public struct QualityProfileAdvisor: Sendable {
 
     public struct Device: Sendable {
         public let advertisedMaximumFPS: Int
+        /// Optional active display mode ceiling, independent of the advertised maximum.
+        public let activeRefreshHz: Double?
         public let physicalBudgetBytes: UInt64
         public let gpuBudgetBytes: UInt64
         public let supportsSpatial: Bool
@@ -70,6 +72,16 @@ public struct QualityProfileAdvisor: Sendable {
 
         public init?(advertisedMaximumFPS: Int, physicalBudgetBytes: UInt64, gpuBudgetBytes: UInt64,
                      supportsSpatial: Bool, supportsTemporal: Bool, thermal: Thermal) {
+            self.init(advertisedMaximumFPS: advertisedMaximumFPS, activeRefreshHz: nil,
+                      physicalBudgetBytes: physicalBudgetBytes, gpuBudgetBytes: gpuBudgetBytes,
+                      supportsSpatial: supportsSpatial, supportsTemporal: supportsTemporal, thermal: thermal)
+        }
+
+        public init?(advertisedMaximumFPS: Int, activeRefreshHz: Double?,
+                     physicalBudgetBytes: UInt64, gpuBudgetBytes: UInt64,
+                     supportsSpatial: Bool, supportsTemporal: Bool, thermal: Thermal) {
+            if let activeRefreshHz, !activeRefreshHz.isFinite || activeRefreshHz <= 0 { return nil }
+            self.activeRefreshHz = activeRefreshHz
             guard advertisedMaximumFPS > 0, physicalBudgetBytes > 0, gpuBudgetBytes > 0 else { return nil }
             self.advertisedMaximumFPS = advertisedMaximumFPS
             self.physicalBudgetBytes = physicalBudgetBytes
@@ -77,6 +89,10 @@ public struct QualityProfileAdvisor: Sendable {
             self.supportsSpatial = supportsSpatial
             self.supportsTemporal = supportsTemporal
             self.thermal = thermal
+        }
+
+        public func supportsFrameRate(_ rate: Int) -> Bool {
+            rate > 0 && rate <= advertisedMaximumFPS && (activeRefreshHz.map { Double(rate) <= $0 } ?? true)
         }
     }
 
@@ -114,7 +130,7 @@ public struct QualityProfileAdvisor: Sendable {
               profile.internalSize.height <= profile.output.height else { return .malformedEvidence }
         guard profile.qualityRank >= minimumQualityRank else { return .insufficientQuality }
         guard profile.output == output else { return .wrongOutputSize }
-        guard profile.requestedFPS >= minimumFPS, profile.requestedFPS <= device.advertisedMaximumFPS
+        guard profile.requestedFPS >= minimumFPS, device.supportsFrameRate(profile.requestedFPS)
         else { return .displayRate }
         switch profile.reconstruction {
         case .native:

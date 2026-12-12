@@ -49,6 +49,11 @@ final class NativeHardwareReportTests: XCTestCase {
                 XCTAssertEqual(gpu.supportedFamilies.contains("metal4"), device.supportsFamily(.metal4))
                 XCTAssertEqual(gpu.supportsMetal4FXSpatial, MTLFXSpatialScalerDescriptor.supportsMetal4FX(device))
                 XCTAssertEqual(gpu.supportsMetal4FXTemporal, MTLFXTemporalScalerDescriptor.supportsMetal4FX(device))
+            } else {
+                XCTAssertFalse(gpu.supportsMetal4Family)
+                XCTAssertFalse(gpu.supportedFamilies.contains("metal4"))
+                XCTAssertFalse(gpu.supportsMetal4FXSpatial)
+                XCTAssertFalse(gpu.supportsMetal4FXTemporal)
             }
         }
     }
@@ -67,6 +72,7 @@ final class NativeHardwareReportTests: XCTestCase {
             XCTAssertGreaterThan(modeRefresh, 0)
             let policy = try XCTUnwrap(report.qualityDevice(physicalBudgetBytes: 128, gpuBudgetBytes: .max))
             XCTAssertEqual(policy.advertisedMaximumFPS, displayFPS)
+            XCTAssertEqual(policy.activeRefreshHz, modeRefresh)
             XCTAssertEqual(policy.physicalBudgetBytes, 128)
             XCTAssertEqual(policy.gpuBudgetBytes, gpu.recommendedWorkingSetBytes)
             XCTAssertEqual(policy.supportsTemporal, gpu.supportsMetalFXTemporal)
@@ -86,7 +92,15 @@ final class NativeHardwareReportTests: XCTestCase {
             XCTAssertEqual(environment.engineRevision, "engine-test-revision")
             XCTAssertEqual(environment.workloadID, "hardware-report-fixture")
             XCTAssertEqual(environment.apiAvailability["metal4.sdk"], .available)
-            XCTAssertEqual(environment.apiAvailability["metal4.os"], .available)
+            if #available(macOS 26.0, *) {
+                XCTAssertEqual(environment.apiAvailability["metal4.os"], .available)
+                XCTAssertEqual(environment.apiAvailability["metalfx.spatial.metal4.api"], .available)
+                XCTAssertEqual(environment.apiAvailability["metalfx.temporal.metal4.api"], .available)
+            } else {
+                XCTAssertEqual(environment.apiAvailability["metal4.os"], .unavailable)
+                XCTAssertEqual(environment.apiAvailability["metalfx.spatial.metal4.api"], .unavailable)
+                XCTAssertEqual(environment.apiAvailability["metalfx.temporal.metal4.api"], .unavailable)
+            }
             XCTAssertEqual(environment.deviceAvailability, .unavailable)
             XCTAssertEqual(environment.commandQueueAvailability, .unknown)
             XCTAssertEqual(environment.deviceSupport["metal4.family"], .unknown)

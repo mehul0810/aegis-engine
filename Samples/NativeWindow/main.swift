@@ -1,10 +1,19 @@
 import AegisAssets
 import AegisCore
 import AegisMetal
-import AegisMetal
+import Metal
 import AegisPlatform
 import Darwin
 import Foundation
+
+private struct AdaptiveReport: Encodable {
+    let schemaVersion = 1
+    let hardware: NativeHardwareReport
+    let limits: NativeCadenceLimits
+    let initialRequestedFPS: Int
+    let apiAvailability: [String: TechniqueCatalog.Fact]
+    let deviceSupport: [String: TechniqueCatalog.Fact]
+}
 
 private struct RigPackInspection: Encodable {
     let joints: Int
@@ -19,6 +28,19 @@ enum DemoArgumentsError: Error {
 }
 
 do {
+    if CommandLine.arguments.dropFirst().elementsEqual(["--adaptive-report"]) {
+        let device = MTLCreateSystemDefaultDevice()
+        let report = NativeHardwareReport(device: device)
+        let limits = report.cadenceLimits(device: device)
+        let facts = report.techniqueEnvironment(engineRevision: "unqualified", workloadID: "interactive-lab")
+        let result = AdaptiveReport(hardware: report, limits: limits,
+                                    initialRequestedFPS: min(60, limits.maximumRequestedFPS),
+                                    apiAvailability: facts.apiAvailability, deviceSupport: facts.deviceSupport)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        print(String(decoding: try encoder.encode(result), as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
     if CommandLine.arguments.dropFirst().elementsEqual(["--hardware-report"]) {
         let report = NativeHardwareReport()
         let encoder = JSONEncoder()
@@ -145,7 +167,7 @@ do {
             print("\(label) presented \(count) Metal drawables\(replay).")
         } else {
             if let failure = NativeStreetApp.runReportingStartupFailure(
-                layout: SectorRoute.layout, title: title, explicitScene: scene
+                layout: SectorRoute.layout, title: title, cadence: .adaptive(maximum: .oneTwenty), explicitScene: scene
             ) {
                 presentNativeHostStartupFailure(failure)
                 exit(EXIT_FAILURE)
@@ -182,7 +204,7 @@ do {
             print("Rig lab presented \(count) Metal drawables.")
         } else {
             if let failure = NativeStreetApp.runReportingStartupFailure(
-                layout: RigLab.layout, title: "AEGIS · Rig Lab", explicitScene: scene
+                layout: RigLab.layout, title: "AEGIS · Rig Lab", cadence: .adaptive(maximum: .oneTwenty), explicitScene: scene
             ) {
                 presentNativeHostStartupFailure(failure)
                 exit(EXIT_FAILURE)
@@ -216,6 +238,7 @@ do {
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
+    var explicitAuto = false
     while let argument = arguments.popFirst() {
         switch argument {
         case "--window-smoke" where !smoke:
@@ -269,9 +292,14 @@ do {
         case "--snapshot-lab" where !snapshotLab:
             snapshotLab = true
         case "--fps" where !hasFrameRate:
-            guard let value = arguments.popFirst(), let number = Int(value),
-                  let parsed = NativeStreetFrameRate(rawValue: number) else { throw DemoArgumentsError.usage }
-            frameRate = parsed
+            guard let value = arguments.popFirst() else { throw DemoArgumentsError.usage }
+            if value == "auto" {
+                explicitAuto = true
+            } else {
+                guard let number = Int(value), let parsed = NativeStreetFrameRate(rawValue: number)
+                else { throw DemoArgumentsError.usage }
+                frameRate = parsed
+            }
             hasFrameRate = true
         case "--record-presentation" where intervalsURL == nil:
             guard let path = arguments.popFirst(), !path.isEmpty, !path.hasPrefix("--") else {
@@ -286,6 +314,9 @@ do {
           !shadowDepthSlices || !(shadowCascades || followShadowTarget) else { throw DemoArgumentsError.usage }
     guard !galleryControls || gallery != nil else { throw DemoArgumentsError.usage }
     guard gallery == nil || (!materialLab && !mappedMaterialLab && !continuity) else { throw DemoArgumentsError.usage }
+    guard !explicitAuto || (!smoke && intervalsURL == nil) else { throw DemoArgumentsError.usage }
+    let cadence: NativeFrameCadence = (hasFrameRate && !explicitAuto) || intervalsURL != nil
+        ? .fixed(frameRate) : .adaptive(maximum: .oneTwenty)
     if snapshotLab {
         guard !smoke, !hdrResolve, neutralExposure == nil, !automaticExposure,
               gallery == nil, !galleryControls, !continuity, !materialLab, !mappedMaterialLab,
@@ -417,7 +448,7 @@ do {
     } else {
         if let failure = NativeStreetApp.runReportingStartupFailure(
             layout: layout, title: "AEGIS Engine Lab", decoration: decoration,
-            intervalsURL: intervalsURL, frameRate: frameRate, cameraContinuity: camera,
+            intervalsURL: intervalsURL, cadence: cadence, cameraContinuity: camera,
             instancedMaterials: surfaces, frontageMaterial: frontage,
             directionalShadow: shadow, environment: environment, diffuseProbe: diffuseProbe,
             staticFrustumCulling: frustumCulling, colorPath: colorPath,
@@ -428,7 +459,7 @@ do {
         }
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps 30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

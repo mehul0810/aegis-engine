@@ -92,6 +92,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     private let meshStream: NativeStreetMeshStream?
     private let diagnosticCapture: NativeFrameDiagnosticCaptureSession?
     private var lastFrame = CACurrentMediaTime()
+    var cadenceController: NativeCadenceController?
     private let passEncoder: NativeStreetPassEncoder
     private let submissions = NativeFrameSubmissions()
     private var submissionClock = CameraSubmissionClock()
@@ -141,6 +142,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        cadenceController?.drawableResized()
         diagnosticCapture?.recordReplayDrawableSize(size, atHostTime: CACurrentMediaTime())
         passEncoder.resetTemporalHistory()
     }
@@ -202,6 +204,9 @@ private final class Driver: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         guard let view = view as? StreetView, let renderer = rendererHandle.resource else { return }
+        cadenceController?.apply(to: view)
+        let load = cadenceController?.window
+        let drawStart = load == nil ? 0 : CACurrentMediaTime()
         let captureCPUStart = diagnosticCapture.map { _ in CACurrentMediaTime() }
         probe?.record(.draw)
         var rendered = false
@@ -297,7 +302,16 @@ private final class Driver: NSObject, MTKViewDelegate {
             return
         }
         submitted = true
-        command.addCompletedHandler { [submissions] _ in submissions.complete(ticket) }
+        let cpu = load == nil ? 0 : CACurrentMediaTime() - drawStart
+        if let load, outcome == .scene {
+            drawable.addPresentedHandler { load.presented(at: $0.presentedTime) }
+        }
+        command.addCompletedHandler { [submissions] buffer in
+            submissions.complete(ticket)
+            if let load, buffer.status == .completed, outcome == .scene {
+                load.record(cpu: cpu, gpuStart: buffer.gpuStartTime, gpuEnd: buffer.gpuEndTime)
+            }
+        }
         if let trackedProbe = probe {
             command.addCompletedHandler { [weak trackedProbe] buffer in
                 let event: WindowProbeDiagnostics.Event
@@ -441,6 +455,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var presentationCapture: NativePresentationCapture?
     private let intervalsURL: URL?
     private let frameRate: NativeStreetFrameRate
+    var adaptiveCadence: NativeCadenceController?
     private let colorPath: NativeStreetColorPath
     private let explicitScene: NativeStreetScene?
     private let cameraOccluders: CameraOccluders
@@ -544,6 +559,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 coordinator.cameraDiagnosticCaptured = cameraDiagnosticCaptured
                 coordinator.cameraStatusChanged = cameraStatusChanged
                 coordinator.probe = probe
+                coordinator.cadenceController = adaptiveCadence
                 return coordinator
             } catch {
                 _ = runtime.shutdown()
@@ -586,6 +602,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.delegate = self
             view = scene
             window = w
+            adaptiveCadence?.apply(to: scene)
             if intervalsURL != nil {
                 presentationCapture = NativePresentationCapture(device: renderer.device)
             }
@@ -615,7 +632,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
-    func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
+    func windowDidChangeScreen(_ notification: Notification) {
+        adaptiveCadence?.invalidate()
+        if let view { adaptiveCadence?.apply(to: view) }
+        reportPresentationCapabilities()
+    }
     func windowDidMiniaturize(_ notification: Notification) {
         // A late presentation can settle a pending frame but cannot restore a continuous visible run.
         guard let capture = explicitScene?.diagnosticCapture, session.resource != nil, !drainingReplayCapture else { return }
@@ -813,9 +834,41 @@ public enum NativeStreetApp {
         cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
         device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
     ) -> NativeHostStartupFailure? {
+        runReportingStartupFailure(
+            layout: layout, title: title, presentation: presentation, decoration: decoration,
+            pointLight: pointLight, intervalsURL: intervalsURL, cadence: .fixed(frameRate),
+            cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
+            instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
+            directionalShadow: directionalShadow, environment: environment, diffuseProbe: diffuseProbe,
+            staticFrustumCulling: staticFrustumCulling, colorPath: colorPath, explicitScene: explicitScene,
+            cameraDiagnosticCaptured: cameraDiagnosticCaptured, cameraStatusChanged: cameraStatusChanged,
+            device: device)
+    }
+
+    /// Adaptive requests apply to interactive sessions. Recording and diagnostic
+    /// sessions keep the fixed initial request for the entire run.
+    @discardableResult
+    public static func runReportingStartupFailure(
+        layout: StreetLayout, title: String, presentation: NativeStreetPresentation? = nil,
+        decoration: SceneMesh? = nil, pointLight: ScenePointLight? = nil,
+        intervalsURL: URL? = nil, cadence: NativeFrameCadence,
+        cameraOccluders: CameraOccluders = .empty,
+        cameraContinuity: StreetCameraContinuityOptions? = nil,
+        instancedMaterials: StreetInstancedMaterials? = nil,
+        frontageMaterial: StreetFrontageMaterial? = nil,
+        directionalShadow: StreetDirectionalShadow? = nil,
+        environment: StreetEnvironment? = nil,
+        diffuseProbe: StreetDiffuseEnvironmentProbe? = nil,
+        staticFrustumCulling: Bool = false,
+        colorPath: NativeStreetColorPath = .directSDR,
+        explicitScene: NativeStreetScene? = nil,
+        cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
+        cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()
+    ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = Application(layout: layout, title: title, presentation: presentation, decoration: decoration,
-                                   pointLight: pointLight, intervalsURL: intervalsURL, frameRate: frameRate,
+                                   pointLight: pointLight, intervalsURL: intervalsURL, frameRate: cadence.initialRequest,
                                    cameraOccluders: cameraOccluders, cameraContinuity: cameraContinuity,
                                    instancedMaterials: instancedMaterials, frontageMaterial: frontageMaterial,
                                    directionalShadow: directionalShadow, environment: environment,
@@ -823,6 +876,9 @@ public enum NativeStreetApp {
                                    colorPath: colorPath, explicitScene: explicitScene,
                                    cameraDiagnosticCaptured: cameraDiagnosticCaptured,
                                    cameraStatusChanged: cameraStatusChanged, startupDevice: device)
+        if intervalsURL == nil && explicitScene?.diagnosticCapture == nil {
+            delegate.adaptiveCadence = cadence.controller()
+        }
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }

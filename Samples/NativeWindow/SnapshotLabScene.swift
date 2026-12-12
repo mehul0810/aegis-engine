@@ -22,7 +22,7 @@ enum SnapshotLabScene {
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
             meshes: meshes, viewIdentifier: viewID,
             title: "AEGIS Generic Scene Lab · Synthetic Content",
-            snapshotProvider: makeSnapshot
+            cadence: .adaptive(maximum: .oneTwenty), snapshotProvider: makeSnapshot
         ) {
             presentNativeHostStartupFailure(failure)
             throw failure

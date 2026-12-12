@@ -4,10 +4,11 @@ import XCTest
 final class QualityProfileAdvisorTests: XCTestCase {
     private typealias Advisor = QualityProfileAdvisor
 
-    private func advisor(maximumFPS: Int = 120, spatial: Bool = true, temporal: Bool = true,
+    private func advisor(maximumFPS: Int = 120, activeRefreshHz: Double? = nil, spatial: Bool = true, temporal: Bool = true,
                          thermal: Advisor.Thermal = .nominal) throws -> Advisor {
         let output = try XCTUnwrap(Advisor.Size(width: 3840, height: 2160))
-        let device = try XCTUnwrap(Advisor.Device(advertisedMaximumFPS: maximumFPS, physicalBudgetBytes: 5_000,
+        let device = try XCTUnwrap(Advisor.Device(advertisedMaximumFPS: maximumFPS, activeRefreshHz: activeRefreshHz,
+                                                  physicalBudgetBytes: 5_000,
                                                   gpuBudgetBytes: 2_000, supportsSpatial: spatial,
                                                   supportsTemporal: temporal, thermal: thermal))
         return try XCTUnwrap(Advisor(scopeID: 7, output: output, minimumQualityRank: 2, minimumFPS: 30, device: device))
@@ -33,6 +34,13 @@ final class QualityProfileAdvisorTests: XCTestCase {
         XCTAssertEqual(try advisor(maximumFPS: 30).recommend(in: candidates, maximumCandidates: 3)?.id, 3)
         XCTAssertNil(try advisor().recommend(in: candidates, maximumCandidates: 2))
         XCTAssertNil(try advisor().recommend(in: [evidence(rank: 1)], maximumCandidates: 3))
+    }
+
+    func testActiveModeCapsPreviouslyMeasuredHighRefreshProfile() throws {
+        let candidates = try [evidence(id: 1, fps: 120, cadence: 8, gpu: 7), evidence(id: 2, fps: 60)]
+        let policy = try advisor(activeRefreshHz: 60)
+        XCTAssertEqual(policy.rejection(for: candidates[0]), .displayRate)
+        XCTAssertEqual(policy.recommend(in: candidates, maximumCandidates: 2)?.id, 2)
     }
 
     func testRejectionsDoNotSubstituteCapabilitiesOrMeasurements() throws {
