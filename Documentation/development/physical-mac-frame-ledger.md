@@ -298,10 +298,24 @@ match the fixed-tick snapshots through the steps they consume.
 Under a regular draw schedule, each policy uses one update per draw with no
 pending steps. Use the cap of two as the first candidate for a later timed
 trial because it halves peak update calls relative to four. The cap of four
-recovers three draws sooner in this fixture. These are reducer work counts.
-A live capture policy still needs measured update costs, observed wall-clock
-alignment, bound source and hardware metadata, and genuine pixel and resource
-samples.
+recovers three draws sooner in this fixture.
+
+A separate 30-second synthetic replay window compares one-step and cap-two
+across three paired repeats with alternating execution order. Both policies
+miss the same 12 of 1,800 nominal draw slots. One-step consumes 1,788 inputs
+and ends 12 steps behind. Cap-two consumes all 1,800 inputs and recovers on
+the twelfth returning draw. One-step exhausts its update budget with work
+pending on 888 draws, compared with 11 for cap-two. Every replay matches
+the fixed-tick snapshots through the inputs it consumes, including the
+action–reset–action sequences. The test records zero presentations.
+
+These are repeatable reducer invocation counts from the headless XCTest.
+Timing the same loop would include XCTest assertions and snapshot collection
+on a shared virtual runner. The next timing step is to measure the existing
+streamed scene's update path in isolation with the same stall schedule and
+separate counts for submissions and presentations. A live capture also needs
+observed wall-clock alignment, bound source and hardware metadata, and genuine
+pixel and resource samples.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

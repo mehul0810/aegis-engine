@@ -1012,71 +1012,32 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
 
     @MainActor
     func testReplayShadowCatchUpPreservesInputOrderWithBoundedWork() throws {
-        let start = 5_000.0
         let warmupSteps = 3_600
         let idle = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60)
-        let fixture = try replayWindowTestScene()
-        let scene = try XCTUnwrap(NativeStreetScene(meshTable: fixture.meshTable, snapshot: fixture.snapshot) { frame, input in
-            if input.reset { return fixture.snapshot }
-            guard input.action else { return nil }
-            return BoxSceneSnapshot(eye: frame.eye + [1, 0, 0], target: frame.target, boxes: frame.boxes)
-        })
+        let scene = try replayShadowScene()
         var inputs = Array(repeating: idle, count: 14_400)
         inputs[warmupSteps + 3] = .init(elapsedSeconds: 0, action: true)
         inputs[warmupSteps + 4] = .init(elapsedSeconds: 0, reset: true)
         inputs[warmupSteps + 5] = .init(elapsedSeconds: 0, action: true)
 
-        struct ShadowRun {
-            var snapshots: [BoxSceneSnapshot] = []
-            var updates: [Int] = []
-            var pending: [Int] = []
-            var exhaustedDraws = 0
-        }
-        func run(ticks: [Double], catchUpLimit: Int?) throws -> ShadowRun {
-            let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(targetFPS: 60),
-                                                                  routeStartHostTime: start, maximumRequests: 1)
-            let replay = try scene.replayingForWindowProbe(inputs, capture: capture)
-            let session = NativeStreetSceneSession(scene: replay)
-            for _ in 0..<warmupSteps { _ = session.advanceFrame(liveInput: idle) }
-
-            var result = ShadowRun()
-            for tick in ticks {
-                let expected = Int(tick) + 1
-                let due = max(0, expected - result.snapshots.count)
-                let updates = catchUpLimit.map { min(due, $0) } ?? 1
-                for _ in 0..<updates {
-                    let draw = session.advanceFrame(liveInput: idle)
-                    XCTAssertEqual(draw.frame.routeFrameID, UInt64(warmupSteps + result.snapshots.count + 1))
-                    result.snapshots.append(session.snapshot)
-                }
-                let pending = max(0, expected - result.snapshots.count)
-                result.updates.append(updates)
-                result.pending.append(pending)
-                if updates == (catchUpLimit ?? 1), pending > 0 { result.exhaustedDraws += 1 }
-                session.recordReplayDraw(atHostTime: start + 60 + tick / 60, submittedTaggedFrame: false)
-            }
-            XCTAssertEqual(session.replayDrawDiagnostics?.maximumLagSteps, result.pending.max())
-            return result
-        }
-
         let regularTicks = (0..<15).map { Double($0) + 0.5 }
         // One extra early draw, five missed ticks, then regular draws through recovery.
         let stalledTicks = [0.5, 1.5, 1.75, 2.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5]
-        let fixed = try run(ticks: regularTicks, catchUpLimit: nil)
-        let shifted = fixture.snapshot.eye + [1, 0, 0]
-        XCTAssertEqual(fixed.snapshots[3...5].map(\.eye), [shifted, fixture.snapshot.eye, shifted],
+        let fixed = try runReplayShadow(scene: scene, inputs: inputs, ticks: regularTicks, catchUpLimit: nil)
+        let shifted = scene.snapshot.eye + [1, 0, 0]
+        XCTAssertEqual(fixed.snapshots[3...5].map(\.eye), [shifted, scene.snapshot.eye, shifted],
                        "The action-reset-action sequence must be visible in the reducer snapshots")
         for limit in [2, 4] {
-            let regular = try run(ticks: regularTicks, catchUpLimit: limit)
+            let regular = try runReplayShadow(scene: scene, inputs: inputs, ticks: regularTicks, catchUpLimit: limit)
             XCTAssertEqual(regular.snapshots, fixed.snapshots)
             XCTAssertEqual(regular.updates, Array(repeating: 1, count: 15))
             XCTAssertEqual(regular.pending, Array(repeating: 0, count: 15))
             XCTAssertEqual(regular.exhaustedDraws, 0)
         }
 
-        let current = try run(ticks: stalledTicks, catchUpLimit: nil)
-        let capTwo = try run(ticks: stalledTicks, catchUpLimit: 2)
-        let capFour = try run(ticks: stalledTicks, catchUpLimit: 4)
+        let current = try runReplayShadow(scene: scene, inputs: inputs, ticks: stalledTicks, catchUpLimit: nil)
+        let capTwo = try runReplayShadow(scene: scene, inputs: inputs, ticks: stalledTicks, catchUpLimit: 2)
+        let capFour = try runReplayShadow(scene: scene, inputs: inputs, ticks: stalledTicks, catchUpLimit: 4)
         XCTAssertEqual(current.updates, Array(repeating: 1, count: 11))
         XCTAssertEqual(current.pending, [0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4])
         XCTAssertEqual(current.exhaustedDraws, 7)
@@ -1093,6 +1054,68 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             print("Synthetic replay shadow \(label): updates=\(result.updates) pending=\(result.pending) "
                   + "exhaustedDraws=\(result.exhaustedDraws)")
         }
+    }
+
+    @MainActor
+    func testReplayShadowPairedWorkRepeatsAcrossLongStalledWindow() throws {
+        let scene = try replayShadowScene()
+        let warmupSteps = 3_600
+        let windowSteps = 1_800
+        let missed = 900..<912
+        let movement = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60, horizontal: 1)
+        var inputs = Array(repeating: NativeStreetSceneInput(elapsedSeconds: 1.0 / 60), count: 14_400)
+        inputs.replaceSubrange(warmupSteps..<(warmupSteps + windowSteps),
+                               with: repeatElement(movement, count: windowSteps))
+        let actionOffsets = [902, 1_794]
+        for offset in actionOffsets {
+            inputs[warmupSteps + offset] = .init(elapsedSeconds: 0, action: true)
+            inputs[warmupSteps + offset + 1] = .init(elapsedSeconds: 0, reset: true)
+            inputs[warmupSteps + offset + 2] = .init(elapsedSeconds: 0, action: true)
+        }
+
+        let allTicks = (0..<windowSteps).map { Double($0) + 0.5 }
+        let stalledTicks = allTicks.indices.filter { !missed.contains($0) }.map { allTicks[$0] }
+        let reference = try runReplayShadow(scene: scene, inputs: inputs, ticks: allTicks, catchUpLimit: nil)
+        for offset in actionOffsets {
+            let shifted = reference.snapshots[offset - 1].eye + [1, 0, 0]
+            XCTAssertEqual(reference.snapshots[offset...(offset + 2)].map(\.eye),
+                           [shifted, scene.snapshot.eye, scene.snapshot.eye + [1, 0, 0]])
+        }
+
+        var firstRun: [Int: ReplayShadowRun] = [:]
+        let policyOrders = [[1, 2], [2, 1], [1, 2]]
+        for order in policyOrders {
+            for limit in order {
+                let result = try runReplayShadow(scene: scene, inputs: inputs, ticks: stalledTicks,
+                                                 catchUpLimit: limit == 1 ? nil : limit)
+                XCTAssertTrue(result.snapshots.elementsEqual(reference.snapshots.prefix(result.snapshots.count)),
+                              "Each consumed snapshot must match the same step in the fixed route")
+                if let first = firstRun[limit] {
+                    XCTAssertTrue(result == first, "Work and snapshots must repeat when interleaved with the other policy")
+                } else {
+                    firstRun[limit] = result
+                }
+            }
+        }
+        let current = try XCTUnwrap(firstRun[1])
+        let capTwo = try XCTUnwrap(firstRun[2])
+        let returningDraw = missed.lowerBound
+        let recovery = returningDraw..<(returningDraw + missed.count)
+        XCTAssertEqual(allTicks.count - stalledTicks.count, 12)
+        XCTAssertEqual(current.updates, Array(repeating: 1, count: stalledTicks.count))
+        XCTAssertEqual(current.pending.last, 12)
+        XCTAssertEqual(current.exhaustedDraws, 888)
+        XCTAssertEqual(capTwo.snapshots.count, reference.snapshots.count)
+        XCTAssertEqual(Array(capTwo.updates[recovery]), Array(repeating: 2, count: 12))
+        XCTAssertEqual(Array(capTwo.pending[recovery]), Array((0..<12).reversed()))
+        XCTAssertEqual(capTwo.updates.filter { $0 == 2 }.count, 12)
+        XCTAssertEqual(capTwo.pending.last, 0)
+        XCTAssertEqual(capTwo.exhaustedDraws, 11)
+        print("Synthetic replay shadow 30 s paired work: pairs=\(policyOrders.count) nominalDraws=\(allTicks.count) "
+              + "simulatedDraws=\(stalledTicks.count) missedDrawSlots=\(allTicks.count - stalledTicks.count) "
+              + "oneStepUpdates=\(current.updates.reduce(0, +)) capTwoUpdates=\(capTwo.updates.reduce(0, +)) "
+              + "oneStepExhaustedDraws=\(current.exhaustedDraws) capTwoExhaustedDraws=\(capTwo.exhaustedDraws) "
+              + "capTwoRecoveryDraws=\(recovery.count) presentations=0")
     }
 
     @MainActor
@@ -1474,6 +1497,59 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 0.5, 0], size: [1, 1, 1], linearColor: [0.5, 0.5, 0.5]))
         let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 0, 0], boxes: [box]))
         return try XCTUnwrap(NativeStreetScene(meshTable: meshTable, snapshot: snapshot))
+    }
+
+    private func replayShadowScene() throws -> NativeStreetScene {
+        let fixture = try replayWindowTestScene()
+        return try XCTUnwrap(NativeStreetScene(meshTable: fixture.meshTable, snapshot: fixture.snapshot) { frame, input in
+            if input.reset { return fixture.snapshot }
+            let movement = input.action ? 1 : input.horizontal * Float(input.elapsedSeconds)
+            guard movement != 0 else { return nil }
+            return BoxSceneSnapshot(eye: frame.eye + [movement, 0, 0], target: frame.target, boxes: frame.boxes)
+        })
+    }
+
+    private struct ReplayShadowRun: Equatable {
+        var snapshots: [BoxSceneSnapshot] = []
+        var updates: [Int] = []
+        var pending: [Int] = []
+        var exhaustedDraws = 0
+    }
+
+    @MainActor
+    private func runReplayShadow(scene: NativeStreetScene, inputs: [NativeStreetSceneInput], ticks: [Double],
+                                 catchUpLimit: Int?) throws -> ReplayShadowRun {
+        let start = 5_000.0
+        let warmupSteps = 3_600
+        let idle = NativeStreetSceneInput(elapsedSeconds: 1.0 / 60)
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(targetFPS: 60),
+                                                              routeStartHostTime: start, maximumRequests: 1)
+        let replay = try scene.replayingForWindowProbe(inputs, capture: capture)
+        let session = NativeStreetSceneSession(scene: replay)
+        for _ in 0..<warmupSteps { _ = session.advanceFrame(liveInput: idle) }
+
+        var result = ReplayShadowRun()
+        for tick in ticks {
+            let expected = Int(tick) + 1
+            let due = max(0, expected - result.snapshots.count)
+            let updates = catchUpLimit.map { min(due, $0) } ?? 1
+            for _ in 0..<updates {
+                let draw = session.advanceFrame(liveInput: idle)
+                XCTAssertEqual(draw.frame.routeFrameID, UInt64(warmupSteps + result.snapshots.count + 1))
+                result.snapshots.append(session.snapshot)
+            }
+            let pending = max(0, expected - result.snapshots.count)
+            result.updates.append(updates)
+            result.pending.append(pending)
+            if updates == (catchUpLimit ?? 1), pending > 0 { result.exhaustedDraws += 1 }
+            session.recordReplayDraw(atHostTime: start + 60 + tick / 60, submittedTaggedFrame: false)
+        }
+        XCTAssertEqual(session.replayDrawDiagnostics?.maximumLagSteps, result.pending.max())
+        XCTAssertEqual(session.replayDrawDiagnostics?.drawsWithoutTaggedSubmission, ticks.count)
+        let report = try XCTUnwrap(finalizedReport(capture.finish()))
+        XCTAssertEqual(report.presentationRequests, 0)
+        XCTAssertEqual(report.callbacksReceived, 0)
+        return result
     }
 
     private func sessionFrame(routeFrameID: UInt64, hostTime: Double, cpuStart: Double,
