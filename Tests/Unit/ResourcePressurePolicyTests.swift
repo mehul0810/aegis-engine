@@ -72,6 +72,32 @@ final class ResourcePressurePolicyTests: XCTestCase {
                      monotonicTimeNanoseconds: time)
     }
 
+    func testOneAllowanceAcrossCompetingOwnersAndMissingTelemetry() throws {
+        let owners: [Policy.OptionalDemand] = [
+            .init(admissionBytes: 15, reductionBytes: 15), .init(admissionBytes: .max, reductionBytes: .max),
+            .init(admissionBytes: 11, reductionBytes: 11), .init(admissionBytes: 10, reductionBytes: 10),
+            .init(admissionBytes: 1, reductionBytes: 9)
+        ]
+        var policy = try makePolicy()
+        let ordinary = try policy.evaluate(telemetry(time: 1))
+        let grants = try XCTUnwrap(ordinary.partition(for: owners))
+        XCTAssertEqual(grants.map(\.optionalAdmission), [
+            .allow(upToEstimatedBytes: 15), .deferAdmission(.budgetExhausted),
+            .deferAdmission(.budgetExhausted), .allow(upToEstimatedBytes: 10), .deferAdmission(.budgetExhausted)])
+        XCTAssertEqual(ordinary.partition(for: []), [])
+        XCTAssertNil(ordinary.partition(for: Array(repeating: .init(), count: Policy.Decision.maximumOwners + 1)))
+        let critical = try policy.evaluate(telemetry(estimated: 80, resident: 80, time: 2))
+        let trims = try XCTUnwrap(critical.partition(for: owners))
+        XCTAssertEqual(trims.map(\.residencyReduction), [.none, .none, .none, .request(upToEstimatedBytes: 10),
+                                                      .request(upToEstimatedBytes: 9)])
+        XCTAssertTrue(trims.allSatisfy { $0.priority == .critical && $0.activeSignals == .engineEstimate })
+        let missing = try policy.evaluate(telemetry(processFootprint: nil, time: 3))
+        XCTAssertEqual(missing.partition(for: owners), Array(repeating: missing, count: owners.count))
+        let recovering = try policy.evaluate(telemetry(time: 4))
+        XCTAssertEqual(recovering.partition(for: owners), Array(repeating: recovering, count: owners.count))
+        XCTAssertEqual(try policy.evaluate(telemetry(time: 5)).partition(for: owners), grants)
+    }
+
     func testWarningAndCriticalPressureOnlyRecommendOptionalActions() throws {
         var policy = try makePolicy()
 

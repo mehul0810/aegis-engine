@@ -127,6 +127,18 @@ public struct ResourcePressurePolicy: Sendable {
         case request(upToEstimatedBytes: UInt64)
     }
 
+    /// One owner's next whole optional admission and its next safe trim candidate.
+    /// Zero means the owner has no work of that kind. Omit mandatory resources.
+    public struct OptionalDemand: Equatable, Sendable {
+        public let admissionBytes: UInt64
+        public let reductionBytes: UInt64
+
+        public init(admissionBytes: UInt64 = 0, reductionBytes: UInt64 = 0) {
+            self.admissionBytes = admissionBytes
+            self.reductionBytes = reductionBytes
+        }
+    }
+
     public struct Decision: Equatable, Sendable {
         public let priority: Priority
         public let observedPriority: Priority
@@ -136,6 +148,44 @@ public struct ResourcePressurePolicy: Sendable {
         public let optionalAdmission: OptionalAdmission
         public let residencyReduction: ResidencyReduction
         public let recoverySamples: UInt32
+
+        public static let maximumOwners = 32
+
+        /// Split one sample once across owners, highest priority first. Admit in order,
+        /// trim in reverse, and skip whole requests that cannot fit. Results correspond
+        /// to the input positions. The ledger must still admit every allocation.
+        public func partition(for owners: [OptionalDemand]) -> [Decision]? {
+            guard owners.count <= Self.maximumOwners else { return nil }
+            var result = Array(repeating: self, count: owners.count)
+            if case .allow(var remaining) = optionalAdmission {
+                for index in owners.indices {
+                    let bytes = owners[index].admissionBytes
+                    if bytes > 0 && bytes <= remaining {
+                        result[index] = scoped(.allow(upToEstimatedBytes: bytes), .none)
+                        remaining -= bytes
+                    } else {
+                        result[index] = scoped(.deferAdmission(.budgetExhausted), .none)
+                    }
+                }
+            } else if case .request(var remaining) = residencyReduction {
+                for index in owners.indices.reversed() {
+                    let bytes = owners[index].reductionBytes
+                    if bytes > 0 && bytes <= remaining {
+                        result[index] = scoped(optionalAdmission, .request(upToEstimatedBytes: bytes))
+                        remaining -= bytes
+                    } else {
+                        result[index] = scoped(optionalAdmission, .none)
+                    }
+                }
+            }
+            return result
+        }
+
+        private func scoped(_ admission: OptionalAdmission, _ reduction: ResidencyReduction) -> Decision {
+            Decision(priority: priority, observedPriority: observedPriority,
+                     activeSignals: activeSignals, missingSignals: missingSignals, status: status,
+                     optionalAdmission: admission, residencyReduction: reduction, recoverySamples: recoverySamples)
+        }
 
         fileprivate init(priority: Priority, observedPriority: Priority,
                          activeSignals: Signals, missingSignals: Signals, status: Status,
