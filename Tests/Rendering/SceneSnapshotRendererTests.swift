@@ -224,6 +224,54 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testReusableCameraIndexMatchesScanAcrossMotionAndRejectsStaleBounds() throws {
+        let renderer = SceneSnapshotRendererIdentity()
+        let view = makeView(1)
+        let mesh = identifier(9)
+        var instances: [SceneRenderInstance] = []
+        for i in 0..<24 {
+            let mask: UInt64 = i.isMultiple(of: 3) ? 2 : 1
+            let x = Double(i * 2 - 12)
+            instances.append(makeInstance(UInt64(i + 10), mesh: 9, x: x, mask: mask, scale: [-1, 1, 1]))
+        }
+        let source = makeSnapshot(views: [view], instances: instances)
+        let index = try XCTUnwrap(SceneSnapshotCameraIndex(snapshot: source, view: view, renderer: renderer,
+                                                          meshBoundingRadii: [mesh: 0.5], lodGroups: [:]))
+        XCTAssertGreaterThan(index.logicalByteCount, 0)
+        XCTAssertFalse(index.matches(source, view: view, renderer: SceneSnapshotRendererIdentity()))
+        XCTAssertFalse(index.matches(source, view: makeView(1, maximumAxisOffsetMeters: 10), renderer: renderer))
+        XCTAssertFalse(index.matches(source, view: makeView(1, origin: WorldPosition(meters: [2, 0, 0])!),
+                                     renderer: renderer))
+        let changedAlpha = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 42, interpolationAlpha: 0.5,
+            views: [view], instances: instances,
+            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 32, maximumLogicalBytes: 65_536)!))
+        XCTAssertFalse(index.matches(changedAlpha, view: view, renderer: renderer))
+        var moved = instances
+        moved[0] = makeInstance(10, mesh: 9, x: 0, mask: 1)
+        for cameraX in [0.0, 8, 16] {
+            let camera = makeView(1, cameraX: cameraX)
+            for (set, matches) in [(instances, true), (moved, false)] {
+                let snapshot = makeSnapshot(views: [camera], instances: set)
+                XCTAssertEqual(index.matches(snapshot, view: camera, renderer: renderer), matches)
+                func plan(_ index: SceneSnapshotCameraIndex?) throws -> SceneSnapshotSubmissionPlan {
+                    try SceneSnapshotSubmissionPlan.compile(
+                        snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                        resolvedMeshIdentifiers: [mesh], submeshCounts: [mesh: 1],
+                        maximumInstances: 32, maximumDrawCalls: 4, meshBoundingRadii: [mesh: 0.5],
+                        cameraFrustumCullingEnabled: true, cameraIndex: index, rendererIdentity: renderer)
+                }
+                let scanned = try plan(nil), indexed = try plan(index)
+                XCTAssertFalse(scanned.usedCameraIndex)
+                XCTAssertEqual(indexed.usedCameraIndex, matches)
+                XCTAssertFalse(scanned.instances.isEmpty)
+                XCTAssertEqual(scanned.instances, indexed.instances)
+                XCTAssertEqual(scanned.groups, indexed.groups)
+            }
+        }
+        XCTAssertNil(SceneSnapshotCameraIndex(snapshot: source, view: view, renderer: renderer,
+                                              meshBoundingRadii: [:], lodGroups: [:]))
+    }
+
     func testSubmissionPlanOptInFrustumCullingKeepsIntersectingSpheresAndDropsOutsideMeshes() throws {
         let view = makeView(1)
         let mesh = identifier(9)

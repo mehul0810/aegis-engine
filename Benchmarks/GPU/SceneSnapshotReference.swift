@@ -886,7 +886,7 @@ func runSceneSnapshotCullingReport() throws {
 
     print("Generic scene snapshot camera-frustum culling comparison (offscreen, synthetic)")
     print("Device: \(device.name); OS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
-    print("Resolution: \(width)x\(height); views: 2; warmup pairs: \(warmupCount); measured pairs/tier: \(sampleCount)")
+    print("Resolution: \(width)x\(height); views: 2; warmup rounds: \(warmupCount); measured rounds/tier: \(sampleCount)")
     print("Instance tiers: \(instanceTiers.map { $0.formatted() }.joined(separator: ", ")); bounds: ±\(horizontalExtent)m × ±\(verticalExtent)m at \(depth)m; scale: \(scale)")
     print("Renderer logical bytes: \(renderer.logicalResourceByteCount); color/depth target allocated bytes: \(targetAllocatedBytes)")
     print("Triangles per registered mesh: \(redMesh.indices.count / 3)")
@@ -898,64 +898,58 @@ func runSceneSnapshotCullingReport() throws {
                                         horizontalExtentMeters: horizontalExtent,
                                         verticalExtentMeters: verticalExtent,
                                         depthMeters: depth, instanceScale: scale)
-        let fullImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                   passes: passes, readback: readback, capturePixels: true,
-                                   width: width, height: height)
-        let culledImage = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                     passes: passes, readback: readback, capturePixels: true,
-                                     width: width, height: height,
-                                     cameraFrustumCullingEnabled: true)
+        let start = ProcessInfo.processInfo.systemUptime
+        guard let index = renderer.makeCameraIndex(snapshot: snapshot, viewIdentifier: views[0].identifier)
+        else { throw SceneSnapshotReferenceError.invalidFixture }
+        let build = (ProcessInfo.processInfo.systemUptime - start) * 1000
+        print("Camera index build \(format(build)) ms, logical bytes including instances \(index.logicalByteCount)")
+        enum Path: Int, CaseIterable { case full, culled, indexed }
+        func render(_ path: Path, capture: Bool) throws -> SceneSnapshotSample {
+            let sample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
+                                    passes: passes, readback: readback, capturePixels: capture,
+                                    width: width, height: height, cameraFrustumCullingEnabled: path != .full,
+                                    cameraIndex: path == .indexed ? index : nil)
+            guard sample.redStatistics.usedCameraIndex == (path == .indexed),
+                  sample.greenStatistics.usedCameraIndex == (path == .indexed) else {
+                throw SceneSnapshotReferenceError.image("camera index path mismatch")
+            }
+            return sample
+        }
+        let fullImage = try render(.full, capture: true)
+        let culledImage = try render(.culled, capture: true)
+        let indexedImage = try render(.indexed, capture: true)
         let fullVisible = instanceCount / 2
         let redVisible = culledImage.redStatistics.submittedInstances
         let greenVisible = culledImage.greenStatistics.submittedInstances
-        guard validCullingImage(fullImage, culledImage, instanceCount: instanceCount,
-                                redVisible: redVisible, greenVisible: greenVisible,
-                                pixelBytesPerView: pixelBytesPerView) else {
-            throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) changed pixels, layers, or expected submissions")
-        }
-
-        var fullSamples: [SceneSnapshotSample] = []
-        var culledSamples: [SceneSnapshotSample] = []
-        fullSamples.reserveCapacity(sampleCount)
-        culledSamples.reserveCapacity(sampleCount)
-        for pair in 0..<(warmupCount + sampleCount) {
-            let measure = pair >= warmupCount
-            let fullSample: SceneSnapshotSample
-            let culledSample: SceneSnapshotSample
-            if pair.isMultiple(of: 2) {
-                fullSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                        passes: passes, readback: readback, capturePixels: false,
-                                        width: width, height: height)
-                culledSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                          passes: passes, readback: readback, capturePixels: false,
-                                          width: width, height: height,
-                                          cameraFrustumCullingEnabled: true)
-            } else {
-                culledSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                          passes: passes, readback: readback, capturePixels: false,
-                                          width: width, height: height,
-                                          cameraFrustumCullingEnabled: true)
-                fullSample = try submit(snapshot, renderer: renderer, colors: colors, depths: depths,
-                                        passes: passes, readback: readback, capturePixels: false,
-                                        width: width, height: height)
-            }
-            guard validCullingStatistics(fullSample, instanceCount: instanceCount,
-                                         redVisible: fullVisible, greenVisible: fullVisible),
-                  validCullingStatistics(culledSample, instanceCount: instanceCount,
-                                         redVisible: redVisible, greenVisible: greenVisible,
-                                         requiresReduction: true) else {
-                throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) submission counts changed during measurement")
-            }
-            if measure {
-                fullSamples.append(fullSample)
-                culledSamples.append(culledSample)
+        for candidate in [culledImage, indexedImage] {
+            guard validCullingImage(fullImage, candidate, instanceCount: instanceCount,
+                                    redVisible: redVisible, greenVisible: greenVisible,
+                                    pixelBytesPerView: pixelBytesPerView) else {
+                throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) changed pixels, layers, or submissions")
             }
         }
 
-        try printCullingComparisonSamples("full", instanceCount: instanceCount, samples: fullSamples)
-        try printCullingComparisonSamples("culled", instanceCount: instanceCount, samples: culledSamples)
+        let paths = Path.allCases
+        var samples = Array(repeating: [SceneSnapshotSample](), count: paths.count)
+        for round in 0..<(warmupCount + sampleCount) {
+            for offset in paths.indices {
+                let path = paths[(round + offset) % paths.count]
+                let result = try render(path, capture: false)
+                guard validCullingStatistics(result, instanceCount: instanceCount,
+                                             redVisible: path == .full ? fullVisible : redVisible,
+                                             greenVisible: path == .full ? fullVisible : greenVisible,
+                                             requiresReduction: path != .full) else {
+                    throw SceneSnapshotReferenceError.image("culling tier \(instanceCount) counts changed during measurement")
+                }
+                if round >= warmupCount { samples[path.rawValue].append(result) }
+            }
+        }
+        for path in paths {
+            try printCullingComparisonSamples(String(describing: path), instanceCount: instanceCount,
+                                               samples: samples[path.rawValue])
+        }
     }
-    print("CPU frustum scanning is measured together with render submission. The synthetic fixture does not establish authored-scene quality, target-device speedup, display cadence, sustained thermals, or production performance.")
+    print("Offscreen encode includes visibility queries. Index construction is separate. Display cadence and authored scenes remain untested.")
 }
 
 /// Matched direct-versus-render-graph output check using the same renderer, scene and passes.
@@ -1100,18 +1094,19 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
                     colors: [any MTLTexture], depths: [any MTLTexture], passes: [MTLRenderPassDescriptor],
                     readback: any MTLBuffer, capturePixels: Bool, width: Int, height: Int,
                     maximumProjectedErrorPixels: Float? = nil,
-                    cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotSample {
+                    cameraFrustumCullingEnabled: Bool = false,
+                    cameraIndex: SceneSnapshotCameraIndex? = nil) throws -> SceneSnapshotSample {
     let start = ProcessInfo.processInfo.systemUptime
     let frame = try renderer.beginFrame()
     let encodeStart = ProcessInfo.processInfo.systemUptime
     let red = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
                                   pass: passes[0], frame: frame,
                                   maximumProjectedErrorPixels: maximumProjectedErrorPixels,
-                                  cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
+                                  cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: cameraIndex)
     let green = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
                                     pass: passes[1], frame: frame,
                                     maximumProjectedErrorPixels: maximumProjectedErrorPixels,
-                                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled)
+                                    cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: cameraIndex)
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
         let rowBytes = width * 4

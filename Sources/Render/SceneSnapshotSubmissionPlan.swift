@@ -303,6 +303,18 @@ struct SceneSnapshotSubmissionPlan {
     let instances: [SceneSnapshotInstanceUniform]
     let groups: [SceneSnapshotMeshGroup]
     let drawCalls: Int
+    let usedCameraIndex: Bool
+
+    // Leave room for a rotated mesh with vertices bounded to ±1,024 metres.
+    static func validatedScale(_ pose: SceneRenderPose, local: SIMD3<Float>) -> Float? {
+        let scale = max(abs(pose.scale.x), max(abs(pose.scale.y), abs(pose.scale.z)))
+        let displacement = scale * 1_774
+        guard displacement.isFinite,
+              abs(local.x) <= Float.greatestFiniteMagnitude - displacement,
+              abs(local.y) <= Float.greatestFiniteMagnitude - displacement,
+              abs(local.z) <= Float.greatestFiniteMagnitude - displacement else { return nil }
+        return scale
+    }
 
     static func compile(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                         layerMask: UInt64, resolvedMeshIdentifiers: Set<SceneRenderIdentifier>,
@@ -312,6 +324,8 @@ struct SceneSnapshotSubmissionPlan {
                         maximumProjectedErrorPixels: Float? = nil,
                         meshBoundingRadii: [SceneRenderIdentifier: Double] = [:],
                         cameraFrustumCullingEnabled: Bool = false,
+                        cameraIndex: SceneSnapshotCameraIndex? = nil,
+                        rendererIdentity: SceneSnapshotRendererIdentity? = nil,
                         viewportWidth: Int? = nil,
                         viewportHeight: Int = 1) throws -> Self {
         guard viewportHeight > 0, viewportWidth.map({ $0 > 0 }) ?? true,
@@ -354,9 +368,21 @@ struct SceneSnapshotSubmissionPlan {
             lodProjection = nil
         }
         var records: [Record] = []
+        var usedCameraIndex = false
         if visibleMask != 0 {
-            records.reserveCapacity(snapshot.instances.count)
-            for instance in snapshot.instances where instance.visibilityMask & visibleMask != 0 {
+            let candidates: [Int]?
+            if let frustum, let cameraIndex, let rendererIdentity,
+               cameraIndex.matches(snapshot, view: view, renderer: rendererIdentity) {
+                candidates = cameraIndex.query(frustum).sourceIndices
+                usedCameraIndex = true
+            } else {
+                candidates = nil
+            }
+            let count = candidates?.count ?? snapshot.instances.count
+            records.reserveCapacity(count)
+            for offset in 0..<count {
+                let instance = snapshot.instances[candidates?[offset] ?? offset]
+                guard instance.visibilityMask & visibleMask != 0 else { continue }
                 guard resolvedMeshIdentifiers.contains(instance.meshIdentifier) else {
                     throw SceneSnapshotRendererError.unresolvedMesh(instance.meshIdentifier.rawValue)
                 }
@@ -366,18 +392,11 @@ struct SceneSnapshotSubmissionPlan {
                     throw SceneSnapshotRendererError.invalidPose
                 }
 
-                // Mesh vertices are bounded to ±1,024 m and pose scales to 1,000,000.
-                // Reserve enough local headroom for any normalized 3D rotation before upload.
-                let scale = max(abs(pose.scale.x), max(abs(pose.scale.y), abs(pose.scale.z)))
-                let displacement = scale * 1_774
-                guard displacement.isFinite,
-                      abs(local.x) <= Float.greatestFiniteMagnitude - displacement,
-                      abs(local.y) <= Float.greatestFiniteMagnitude - displacement,
-                      abs(local.z) <= Float.greatestFiniteMagnitude - displacement else {
+                guard let scale = validatedScale(pose, local: local) else {
                     throw SceneSnapshotRendererError.invalidPose
                 }
 
-                if let frustum {
+                if let frustum, candidates == nil {
                     let radius = lodGroups[instance.meshIdentifier]?.conservativeRadiusMeters
                         ?? meshBoundingRadii[instance.meshIdentifier]
                     guard let radius, radius.isFinite, radius >= 0 else {
@@ -452,7 +471,8 @@ struct SceneSnapshotSubmissionPlan {
         let environment = try SceneSnapshotEnvironment(snapshot: snapshot, view: view, layerMask: layerMask,
                                                        frustum: frustum)
         return Self(view: view, camera: camera, environment: environment,
-                    instances: instanceUniforms, groups: groups, drawCalls: drawCalls)
+                    instances: instanceUniforms, groups: groups, drawCalls: drawCalls,
+                    usedCameraIndex: usedCameraIndex)
     }
 
     private static func selectedMeshIdentifier(

@@ -375,6 +375,16 @@ public final class SceneSnapshotRenderer {
                                   maximumRetainedObjects: Self.framesInFlight)
     }
 
+    /// Builds an optional index for all layers and registered LODs. Nil leaves the ordinary
+    /// scan available, including when a hidden instance cannot be resolved in this view.
+    public func makeCameraIndex(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier)
+        -> SceneSnapshotCameraIndex? {
+        guard snapshot.instances.count <= budget.maximumInstances,
+              let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }) else { return nil }
+        return SceneSnapshotCameraIndex(snapshot: snapshot, view: view, renderer: frameIdentity,
+                                        meshBoundingRadii: meshBoundingRadii, lodGroups: lodGroups)
+    }
+
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
     /// in one not-yet-committed command buffer; each view uses its own compatible target.
     /// A nil projected-error budget preserves full detail. Values from 0 through 64 pixels
@@ -386,6 +396,18 @@ public final class SceneSnapshotRenderer {
                        frame: SceneSnapshotFrame,
                        maximumProjectedErrorPixels: Float? = nil,
                        cameraFrustumCullingEnabled: Bool = false) throws -> SceneSnapshotRenderStatistics {
+        try encode(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
+                   pass: pass, frame: frame, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                   cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: nil)
+    }
+
+    /// Supplying a matching index accelerates opt-in camera culling. Stale or foreign
+    /// indices fall back to the complete scan. A disabled culling policy ignores the index.
+    @discardableResult
+    public func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                       layerMask: UInt64 = .max, pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                       maximumProjectedErrorPixels: Float? = nil, cameraFrustumCullingEnabled: Bool = true,
+                       cameraIndex: SceneSnapshotCameraIndex?) throws -> SceneSnapshotRenderStatistics {
         _ = try frame.commandBuffer(for: self)
         guard !frame.usesScheduledGraphTextures(in: pass) else {
             throw SceneSnapshotRendererError.invalidRenderTarget
@@ -394,7 +416,7 @@ public final class SceneSnapshotRenderer {
                           pass: pass, frame: frame,
                           maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                           cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
-                          graphTargets: nil)
+                          cameraIndex: cameraIndex, graphTargets: nil)
     }
 
     private func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
@@ -402,6 +424,7 @@ public final class SceneSnapshotRenderer {
                         frame: SceneSnapshotFrame,
                         maximumProjectedErrorPixels: Float?,
                         cameraFrustumCullingEnabled: Bool,
+                        cameraIndex: SceneSnapshotCameraIndex? = nil,
                         graphTargets: SceneSnapshotRenderTargetSet?) throws -> SceneSnapshotRenderStatistics {
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
@@ -431,6 +454,7 @@ public final class SceneSnapshotRenderer {
             lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
             meshBoundingRadii: meshBoundingRadii,
             cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+            cameraIndex: cameraIndex, rendererIdentity: frameIdentity,
             viewportWidth: color.width,
             viewportHeight: color.height
         )
@@ -524,6 +548,7 @@ public final class SceneSnapshotRenderer {
                                              submittedInstances: plan.instances.count,
                                              submittedLocalLights: plan.environment.lightCount,
                                              drawCalls: plan.drawCalls,
+                                             usedCameraIndex: plan.usedCameraIndex,
                                              submittedTriangles: plan.groups.reduce(0) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]
                                                      * group.instanceRange.count
@@ -592,6 +617,20 @@ public final class SceneSnapshotRenderer {
                                 maximumProjectedErrorPixels: Float? = nil,
                                 cameraFrustumCullingEnabled: Bool = false)
         throws -> SceneSnapshotRenderStatistics {
+        try encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
+                            renderTargets: renderTargets, pass: pass, frame: frame,
+                            maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                            cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: nil)
+    }
+
+    /// Scheduled graph equivalent of the opt-in indexed camera pass.
+    @discardableResult
+    public func encodeScheduled(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
+                                pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                                maximumProjectedErrorPixels: Float? = nil,
+                                cameraFrustumCullingEnabled: Bool = true, cameraIndex: SceneSnapshotCameraIndex?)
+        throws -> SceneSnapshotRenderStatistics {
         _ = try frame.commandBuffer(for: self)
         guard renderTargets.device.registryID == device.registryID,
               renderTargets.colorPixelFormat == colorPixelFormat,
@@ -609,7 +648,7 @@ public final class SceneSnapshotRenderer {
                               pass: pass, frame: frame,
                               maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                               cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
-                              graphTargets: renderTargets)
+                              cameraIndex: cameraIndex, graphTargets: renderTargets)
         } catch {
             if retainedForFrame { frame.releaseBeforeSubmission(renderTargets) }
             throw error
@@ -859,6 +898,7 @@ public struct SceneSnapshotRenderStatistics: Equatable, Sendable {
     public let submittedInstances: Int
     public let submittedLocalLights: Int
     public let drawCalls: Int
+    public let usedCameraIndex: Bool
     package let submittedTriangles: Int
 }
 
@@ -867,7 +907,7 @@ public struct SceneSnapshotRenderStatistics: Equatable, Sendable {
 /// commits the command buffer; `abandon()` releases transform slots immediately and
 /// makes further encoding or submission through this frame invalid. The command buffer
 /// is never exposed, so work cannot be submitted around the frame's lifetime checks.
-fileprivate final class SceneSnapshotRendererIdentity {}
+final class SceneSnapshotRendererIdentity {}
 
 public final class SceneSnapshotFrame {
     fileprivate weak var renderer: SceneSnapshotRenderer?
