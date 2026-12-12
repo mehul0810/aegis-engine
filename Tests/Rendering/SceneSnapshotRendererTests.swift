@@ -24,6 +24,14 @@ private final class WeakSceneSnapshotFrameReference {
     }
 }
 
+final class WeakSectorReference<Snapshot: AnyObject> {
+    weak var value: Snapshot?
+
+    init(_ snapshot: Snapshot?) {
+        value = snapshot
+    }
+}
+
 final class SectorCollisionFixture: Sendable {
     let world: PhysicsWorld
     let probe: PhysicsBody
@@ -1604,9 +1612,9 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(ambiguous, "An unqualified sector lookup must never choose between two generations.")
 
         // Both generations are resident. Only the local-frame limit changes on retry.
-        weak var held = await owner.beginTick(2, requesting: replacement, relativeTo: shifted,
-                                              maximumAxisOffsetMeters: 3)
-        let rejected = try submitSector(held, tick: 2, device: device, waitFor: gate)
+        let held = WeakSectorReference(await owner.beginTick(2, requesting: replacement, relativeTo: shifted,
+                                                             maximumAxisOffsetMeters: 3))
+        let rejected = try submitSector(held.value, tick: 2, device: device, waitFor: gate)
         XCTAssertEqual(rejected.consumerIDs, [1, 1, 1])
         XCTAssertEqual(rejected.frameOrigin, origin)
         XCTAssertNil(rejected.hit)
@@ -1619,12 +1627,12 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(next?.localOrigin, [4, 0, 0])
         try await stream.update([replacement])
         XCTAssertNotEqual(rejected.frame.status, .completed)
-        XCTAssertNotNil(held, "Eviction released the generation used by a pending frame")
+        XCTAssertNotNil(held.value, "Eviction released the generation used by a pending frame")
         gate.signaledValue = 1
         let rejectedRGB = try rejected.readRGB()
         XCTAssertEqual(rejectedRGB, pausedRGB)
         await fulfillment(of: [originalRetired], timeout: 10)
-        XCTAssertNil(held, "A retired frame kept the old generation alive")
+        XCTAssertNil(held.value, "A retired frame kept the old generation alive")
         let retired = await stream.payload(for: original)
         XCTAssertNil(retired)
         let committed = try submitSector(next, tick: 3, device: device)

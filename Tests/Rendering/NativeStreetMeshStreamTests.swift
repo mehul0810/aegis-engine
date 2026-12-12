@@ -20,17 +20,61 @@ private final class ManualMeshPreviewSource {
     }
 }
 
+private typealias Activation = WorldSectorActivation<SceneMeshResourceTable.Handle, SectorCollisionFixture, WalkabilityTile>
+
+@MainActor
+private final class NativeMeshFixture {
+    var change: NativeStreetScene.MeshStreaming.Change?
+    var proposed: Activation.Snapshot?
+    private(set) var published: Activation.Snapshot?
+    private(set) var commits: [UInt64] = []
+
+    func publish(_ accepted: Activation.Snapshot) {
+        published = accepted
+        commits.append(accepted.generation.manifest.generationID)
+    }
+}
+
+/// Return the first load normally. Hold the same request's reload even across cancellation.
+private actor SectorReloadGate {
+    private var loaded = false
+    private var released = false
+    private var pending: CheckedContinuation<Void, Never>?
+    private(set) var returnedAfterCancellation = false
+
+    func deliver(_ generation: Activation.Generation, started: XCTestExpectation) async -> Activation.Generation {
+        guard loaded else {
+            loaded = true
+            return generation
+        }
+        if !released {
+            await withCheckedContinuation { continuation in
+                pending = continuation
+                started.fulfill()
+            }
+        }
+        returnedAfterCancellation = Task.isCancelled
+        return generation
+    }
+
+    func release() {
+        released = true
+        pending?.resume()
+        pending = nil
+    }
+}
+
 final class NativeStreetMeshStreamTests: XCTestCase {
     func testNativeSectorActivationWaitsForAdmissionAndRetiresPreviousFrame() async throws {
-        try await MainActor.run { try Self.checkSectorActivation() }
+        try await Self.checkSectorActivation()
     }
 
     @MainActor
-    private static func checkSectorActivation() throws {
+    private static func checkSectorActivation() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         typealias Handle = SceneMeshResourceTable.Handle
-        typealias Activation = WorldSectorActivation<Handle, SectorCollisionFixture, WalkabilityTile>
-        let first = Handle(rawValue: 1), second = Handle(rawValue: 2), spare = Handle(rawValue: 3)
+        let first = Handle(rawValue: 1), second = Handle(rawValue: 2), third = Handle(rawValue: 3)
+        let spare = Handle(rawValue: 4)
         let vertices = [
             SceneMesh.Vertex(position: [-0.8, 1, 0], normal: [0, 0, 1]),
             SceneMesh.Vertex(position: [0.8, 1, 0], normal: [0, 0, 1]),
@@ -38,17 +82,19 @@ final class NativeStreetMeshStreamTests: XCTestCase {
         ]
         let red = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
         let blue = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [0, 0, 1]))
+        let green = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [0, 1, 0]))
         let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: first, mesh: red), .init(handle: spare, mesh: red)]))
         let cost = SceneMeshResourceTable.logicalBytes(for: red)
         let origin = try XCTUnwrap(WorldPosition(meters: [1e12, 0, 0]))
-        let shifted = try XCTUnwrap(origin.offset(by: [4, 0, 0]))
-        func prepare(_ id: UInt64, _ handle: Handle) throws -> Activation.Snapshot {
-            let point = id == 1 ? origin : shifted
+        let origins = [origin, try XCTUnwrap(origin.offset(by: [4, 0, 0])), try XCTUnwrap(origin.offset(by: [8, 0, 0]))]
+        @Sendable func prepare(_ id: UInt64, _ handle: Handle) throws -> Activation.Snapshot {
+            let point = origins[Int(id) - 1]
             let bounds = try XCTUnwrap(WorldSectorLocalBounds(minimum: [-3, -1, -4], maximum: [3, 3, 1]))
             let manifest = try WorldSectorManifest(sectorID: 7, generationID: id, origin: point,
                                                    localBounds: bounds, residentBytes: cost)
             let collision = try SectorCollisionFixture(origin: point, blocked: id == 2, retired: nil)
-            let tile = try XCTUnwrap(WalkabilityTile(version: 1, width: 3, height: 1, walkable: [true, id == 1, true]))
+            let cells = id == 3 ? [true, false, true, true, true, true] : [true, id == 1, true]
+            let tile = try XCTUnwrap(WalkabilityTile(version: 1, width: 3, height: cells.count / 3, walkable: cells))
             let payload = try Activation.Generation(
                 manifest: manifest, render: .init(manifest: manifest, payload: handle),
                 collision: .init(manifest: manifest, payload: collision), walkability: .init(manifest: manifest, payload: tile)
@@ -60,19 +106,14 @@ final class NativeStreetMeshStreamTests: XCTestCase {
             let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: handle))
             return try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 1.5, -8], boxes: [], meshPlacements: [placement]))
         }
-        let originalView = try view(first), replacementView = try view(second)
-        var change: NativeStreetScene.MeshStreaming.Change?
-        var proposed: Activation.Snapshot? = try prepare(1, first)
-        var published: Activation.Snapshot?
-        var commits = 0
-        let options = NativeStreetScene.MeshStreaming(budgetBytes: 2 * cost) { _, _ in change }
+        let views = try [first: view(first), second: view(second), third: view(third)]
+        let originalView = try XCTUnwrap(views[first])
+        let source = NativeMeshFixture()
+        source.proposed = try prepare(1, first)
+        let options = NativeStreetScene.MeshStreaming(budgetBytes: 2 * cost) { _, _ in source.change }
         let scene = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: originalView, sectorStreaming: options) { _ in
-            guard let proposed else { return nil }
-            let candidate = proposed.generation.render.payload == first ? originalView : replacementView
-            return .init(view: candidate, sector: proposed) { accepted in
-                published = accepted
-                commits += 1
-            }
+            guard let proposed = source.proposed, let candidate = views[proposed.generation.render.payload] else { return nil }
+            return .init(view: candidate, sector: proposed) { source.publish($0) }
         })
         let session = NativeStreetSceneSession(scene: scene)
         let host = Application(layout: .testStreet, title: "Sector activation", presentation: nil,
@@ -91,23 +132,35 @@ final class NativeStreetMeshStreamTests: XCTestCase {
         -> NativeStreetFrameInput {
             let step = session.advanceFrame(liveInput: idle, meshStream: stream)
             XCTAssertEqual(step.result, result)
-            let active = try XCTUnwrap(published)
+            let active = try XCTUnwrap(source.published)
             XCTAssertTrue(session.activeSector?.owner === active)
             let sector = active.generation
             let ids = [sector.render.revision.generationID, sector.collision.revision.generationID,
                        sector.walkability.revision.generationID]
             XCTAssertEqual(ids, [id, id, id])
-            XCTAssertEqual(active.frameOrigin, id == 1 ? origin : shifted)
-            XCTAssertEqual(session.snapshot, id == 1 ? originalView : replacementView)
+            let index = Int(id) - 1
+            let handle = [first, second, third][index]
+            XCTAssertEqual(active.frameOrigin, origins[index])
+            XCTAssertEqual(sector.manifest.origin, active.frameOrigin)
+            XCTAssertEqual(sector.render.payload, handle)
+            XCTAssertEqual(session.snapshot, views[handle])
+            if case let .explicit(frame, _) = step.frame {
+                XCTAssertEqual(frame, session.snapshot)
+            } else {
+                XCTFail("Sector admission must produce an explicit frame")
+            }
             let collision = sector.collision.payload
             let hit = try collision.world.castDynamic(collision.probe, displacement: [4, 0, 0])
-            let route = sector.walkability.payload.route(from: [0, 0], to: [2, 0], maximumExpansions: 3)
+            let route = sector.walkability.payload.route(from: [0, 0], to: [2, 0], maximumExpansions: 6)
             if id == 1 {
                 XCTAssertNil(hit)
                 XCTAssertEqual(route, .path([[0, 0], [1, 0], [2, 0]]))
-            } else {
+            } else if id == 2 {
                 XCTAssertEqual(try XCTUnwrap(hit).fraction, 0.25, accuracy: 0.03)
                 XCTAssertEqual(route, .unreachable)
+            } else {
+                XCTAssertNil(hit)
+                XCTAssertEqual(route, .path([[0, 0], [0, 1], [1, 1], [2, 1], [2, 0]]))
             }
             observations.append("\(ids)/\(active.frameOrigin.meters.x)/hit=\(hit != nil)/\(route)")
             return step.frame
@@ -137,48 +190,132 @@ final class NativeStreetMeshStreamTests: XCTestCase {
 
         let baseline = try originalPixels(.updated)
         XCTAssertGreaterThan(Set(baseline).count, 12)
-        weak var previous = published
-        proposed = nil
+        let firstOwner = WeakSectorReference(source.published)
+        source.proposed = nil
         XCTAssertEqual(try originalPixels(.unchanged), baseline)
-        proposed = try prepare(2, first)
+        source.proposed = try prepare(2, first)
         XCTAssertEqual(try originalPixels(.rejectedResource), baseline)
-        proposed = try prepare(2, second)
+
+        let request = Activation.Stream.Request(id: 7, origin: origins[1], residentBytes: cost, generationID: 2)
+        let reload = SectorReloadGate()
+        let started = XCTestExpectation(description: "Generation 2 reload prepared")
+        let loads = try XCTUnwrap(Activation.Generation.makeValidatedStream(
+            maximumSectors: 1, maximumSectorBytes: cost, maximumResidentBytes: cost, maximumConcurrentLoads: 1
+        ) { request in
+            let payload = try prepare(request.generationID, second).generation
+            return await reload.deliver(payload, started: started)
+        })
+        func loadedCandidate() async throws -> Activation.Snapshot? {
+            guard let payload = await loads.payload(for: request) else { return nil }
+            return try XCTUnwrap(Activation.Snapshot(payload, for: request, relativeTo: request.origin,
+                                                      maximumAxisOffsetMeters: 4))
+        }
+        try await loads.update([request])
+        await loads.waitForLoads()
+        source.proposed = try await loadedCandidate()
+        XCTAssertNotNil(source.proposed)
         XCTAssertEqual(try originalPixels(.rejectedResource), baseline)
         let install = NativeStreetScene.MeshStreaming.Change.add(.init(handle: second, mesh: blue))
-        change = install
+        source.change = install
         XCTAssertEqual(try originalPixels(.rejectedResource), baseline)
         XCTAssertEqual(stream.lastChange, .rejected(.meshBudgetExceeded))
-        XCTAssertEqual(commits, 1)
+        XCTAssertEqual(source.commits, [1])
 
-        // Free one slot. Hold a real old draw across admission and eviction, then read both commands.
-        change = .evict(spare)
-        let gate = try XCTUnwrap(device.makeSharedEvent())
-        gate.signaledValue = 0
-        defer { gate.signaledValue = 1 }
-        let old = try submit(advance(.rejectedResource, expecting: 1), to: pending, gate: gate)
-        change = install
+        // Keep the staged candidate. A second attempt to load it goes obsolete before returning.
+        try await loads.update([])
+        defer { Task { await reload.release() } }
+        try await loads.update([request])
+        let ready = await XCTWaiter.fulfillment(of: [started], timeout: 10)
+        XCTAssertEqual(ready, .completed)
+        try await loads.update([])
+        let heldUsage = await loads.usage
+        XCTAssertEqual(heldUsage.loadingBytes, cost)
+
+        // Each event controls one submitted frame. Retire each owner while its successor is blocked.
+        let firstGate = try XCTUnwrap(device.makeSharedEvent())
+        let secondGate = try XCTUnwrap(device.makeSharedEvent())
+        let thirdGate = try XCTUnwrap(device.makeSharedEvent())
+        defer {
+            firstGate.signaledValue = 1
+            secondGate.signaledValue = 1
+            thirdGate.signaledValue = 1
+        }
+        source.change = .evict(spare)
+        let old = try submit(advance(.rejectedResource, expecting: 1), to: pending, gate: firstGate)
+        source.change = install
         let acceptedFrame = try advance(.updated, expecting: 2)
         XCTAssertEqual(stream.lastChange, .added)
-        XCTAssertEqual(commits, 2)
-        XCTAssertTrue(published === proposed)
-        proposed = nil
-        change = .evict(first)
-        XCTAssertEqual(session.advanceFrame(liveInput: idle, meshStream: stream).result, .unchanged)
+        XCTAssertEqual(source.commits, [1, 2])
+        XCTAssertTrue(source.published === source.proposed)
+        let secondOwner = WeakSectorReference(source.published)
+        source.proposed = nil
+        source.change = .evict(first)
+        _ = try advance(.unchanged, expecting: 2)
         XCTAssertEqual(stream.lastChange, .evicted)
-        let new = try submit(acceptedFrame, to: targets)
-        XCTAssertNotNil(previous)
+        let middle = try submit(acceptedFrame, to: targets, gate: secondGate)
+        XCTAssertNotNil(firstOwner.value)
         XCTAssertNotEqual(old.status, .completed)
         XCTAssertEqual(stream.logicalMeshBytesInUse(), 2 * cost)
-        gate.signaledValue = 1
+
+        source.proposed = try prepare(3, third)
+        source.change = .add(.init(handle: third, mesh: green))
+        _ = try advance(.rejectedResource, expecting: 2)
+        XCTAssertEqual(stream.lastChange, .rejected(.meshBudgetExceeded))
+        firstGate.signaledValue = 1
         XCTAssertEqual(pixels(old, pending), baseline)
-        let updated = pixels(new, targets)
-        XCTAssertNotEqual(updated, baseline)
-        XCTAssertNil(previous)
+        XCTAssertNotEqual(middle.status, .completed)
+        XCTAssertNil(firstOwner.value)
         XCTAssertEqual(stream.logicalMeshBytesInUse(), cost)
+
+        let finalFrame = try advance(.updated, expecting: 3)
+        XCTAssertEqual(stream.lastChange, .added)
+        XCTAssertTrue(source.published === source.proposed)
+        source.proposed = nil
+        source.change = nil
+        // An installed handle alone would admit a rollback. Exercise the same stream lookup
+        // that supplied the good candidate before removing that handle.
+        XCTAssertEqual(stream.installedHandles, [second, third])
+        await reload.release()
+        await loads.waitForLoads()
+        let cancelled = await reload.returnedAfterCancellation
+        XCTAssertTrue(cancelled)
+        let drained = await loads.usage
+        XCTAssertEqual(drained.loadingBytes, 0)
+        XCTAssertEqual(drained.residentBytes, 0)
+        source.proposed = try await loadedCandidate()
+        XCTAssertNil(source.proposed)
+        _ = try advance(.unchanged, expecting: 3)
+        source.change = .evict(second)
+        _ = try advance(.unchanged, expecting: 3)
+        XCTAssertEqual(stream.lastChange, .evicted)
+        let last = try submit(finalFrame, to: pending, gate: thirdGate)
+        XCTAssertNotNil(secondOwner.value)
+        XCTAssertNotEqual(middle.status, .completed)
+        XCTAssertEqual(stream.logicalMeshBytesInUse(), 2 * cost)
+        secondGate.signaledValue = 1
+        let updated = pixels(middle, targets)
+        XCTAssertNotEqual(last.status, .completed)
+        XCTAssertNil(secondOwner.value)
+        XCTAssertEqual(stream.logicalMeshBytesInUse(), cost)
+        thirdGate.signaledValue = 1
+        let final = pixels(last, pending)
+        XCTAssertNotEqual(updated, baseline)
+        XCTAssertNotEqual(final, updated)
+        XCTAssertNotEqual(final, baseline)
+        XCTAssertEqual(stream.logicalMeshBytesInUse(), cost)
+
+        // Even a directly re-proposed stale snapshot must fail after its handle retires.
+        source.change = nil
+        source.proposed = try prepare(2, second)
+        let rejected = try submit(advance(.rejectedResource, expecting: 3), to: targets)
+        XCTAssertEqual(pixels(rejected, targets), final)
+        XCTAssertEqual(source.commits, [1, 2, 3])
         let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
-        let changes = zip(baseline, updated).filter { $0.0 != $0.1 }.count
+        let changes = [zip(baseline, updated), zip(updated, final)].map { $0.filter { $0.0 != $0.1 }.count }
         print("Native sector activation revision=\(revision) device=\(device.name) observations=\(observations) "
-              + "commits=\(commits) changedBytes=\(changes) retired=\(previous == nil) finalMeshBytes=\(stream.logicalMeshBytesInUse())")
+              + "commits=\(source.commits) changedBytes=\(changes) cancelledReload=\(cancelled) "
+              + "loadingBytes=\(heldUsage.loadingBytes)->\(drained.loadingBytes) "
+              + "retired=\([firstOwner.value == nil, secondOwner.value == nil]) finalMeshBytes=\(stream.logicalMeshBytesInUse())")
     }
 
     func testNativeMeshChangesRespectTheHeldSceneAndPendingDraw() async throws {
@@ -202,9 +339,9 @@ final class NativeStreetMeshStreamTests: XCTestCase {
             }
             let firstView = try view(for: first)
             let secondView = try view(for: second)
-            var change: NativeStreetScene.MeshStreaming.Change?
+            let source = NativeMeshFixture()
             let options = NativeStreetScene.MeshStreaming(budgetBytes: 2 * table.estimatedLogicalBytes) { _, _ in
-                change
+                source.change
             }
             let scene = try XCTUnwrap(NativeStreetScene(meshTable: table, snapshot: firstView, meshStreaming: options) {
                 _, input in
@@ -221,10 +358,10 @@ final class NativeStreetMeshStreamTests: XCTestCase {
             let idle = NativeStreetSceneInput(elapsedSeconds: 0)
             let forward = NativeStreetSceneInput(elapsedSeconds: 0, horizontal: 1)
             let backward = NativeStreetSceneInput(elapsedSeconds: 0, horizontal: -1)
-            change = .evict(first)
+            source.change = .evict(first)
             XCTAssertEqual(stream.advance(reducer, input: idle), .unchanged)
             XCTAssertEqual(stream.lastChange, .stillReferenced)
-            change = nil
+            source.change = nil
             XCTAssertEqual(stream.advance(reducer, input: forward), .rejectedResource)
             XCTAssertEqual(reducer.snapshot, firstView)
 
@@ -249,14 +386,14 @@ final class NativeStreetMeshStreamTests: XCTestCase {
             defer { gate.signaledValue = 1 }
             let old = try submit(oldTargets, gate: gate)
             XCTAssertFalse(stream.canSubmit())
-            change = .add(.init(handle: second, mesh: blue))
+            source.change = .add(.init(handle: second, mesh: blue))
             XCTAssertEqual(stream.advance(reducer, input: forward), .updated)
             XCTAssertEqual(stream.lastChange, .added)
-            change = .evict(first)
+            source.change = .evict(first)
             XCTAssertEqual(stream.advance(reducer, input: backward), .rejectedResource)
             XCTAssertEqual(stream.lastChange, .evicted)
             XCTAssertEqual(reducer.snapshot, secondView)
-            change = .add(.init(handle: third, mesh: red))
+            source.change = .add(.init(handle: third, mesh: red))
             XCTAssertEqual(stream.advance(reducer, input: idle), .unchanged)
             XCTAssertEqual(stream.lastChange, .rejected(.meshBudgetExceeded))
             XCTAssertTrue(stream.canSubmit())
