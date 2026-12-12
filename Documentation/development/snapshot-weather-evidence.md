@@ -1,5 +1,7 @@
 # Generic snapshot weather and working-set evidence
 
+This page records the original weather fixture. [Follow-up integration evidence](snapshot-recovery-evidence.md) covers a 2:1 terrain edge, exposure history, per-view light culling and resize recovery under pressure.
+
 The tested implementation is `5956e24568181392a9f233f1a014609b305717a0`. The release checks ran on an Apple M1 Max with 32 GiB unified memory and macOS 27.0.1 (26A434). The active display reported 3456×2234 at 120 Hz. All rendering checks below used offscreen targets. The default renderer, macOS deployment floor and existing sample entry points remain available.
 
 ## What a consumer supplies

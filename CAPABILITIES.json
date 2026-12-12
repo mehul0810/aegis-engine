@@ -859,8 +859,8 @@
       "area": "world",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness.",
-      "limitations": "The weather sample drives generic haze and wetness. Wind, audio, water, gameplay, and continuous interior transitions still need consumer integration. Visual continuity and hardware parity remain unverified.",
+      "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness. A separate per-camera state can derive temporal haze, a rain signal and surface wetness.",
+      "limitations": "Wind, audio, water and gameplay still need consumer integration. Continuous visual transitions in an authored interior and cross-device parity remain unverified.",
       "evidence": [
         "Sources/Core/EnvironmentTransition.swift",
         "Tests/Unit/EnvironmentTransitionTests.swift",
@@ -868,22 +868,28 @@
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/SceneAtmosphere.swift",
         "Samples/NativeWindow/SnapshotLabScene.swift",
-        "Tests/Unit/SceneAtmosphereTests.swift"
+        "Tests/Unit/SceneAtmosphereTests.swift",
+        "Sources/Core/SceneAtmosphereExposure.swift",
+        "Tests/Unit/SceneAtmosphereExposureTests.swift",
+        "Documentation/development/snapshot-recovery-evidence.md"
       ],
       "dependencies": []
     },
     {
       "id": "snapshot_working_set",
       "area": "platform",
-      "summary": "The generic macOS host accepts explicit renderer and target limits. Callers can share one Core ledger across the renderer, in-flight frames and overlapping target generations.",
-      "limitations": "Charges count planned renderer bytes and device heap estimates. Driver overhead, other allocations, physical memory pressure and visible resize recovery require separate measurement.",
+      "summary": "The generic macOS host accepts explicit renderer and target limits. Callers can share one Core ledger across the renderer, in-flight frames and overlapping target generations. After submissions drain, an opt-in host can retry once without overlapping target generations when the new heap fits alone.",
+      "limitations": "Retained textures and other owners keep their charges. A failed retry can leave no current target if the previous extent cannot be restored. Driver overhead, physical pressure and visible resize recovery still need measurement.",
       "evidence": [
         "Sources/Platform/NativeSceneSnapshotApp.swift",
         "Sources/Render/SceneSnapshotRenderer.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
         "Tests/Rendering/NativeSnapshotWorkingSetTests.swift",
         "Documentation/adr/0154-generic-host-working-set.md",
-        "Documentation/development/snapshot-weather-evidence.md"
+        "Documentation/development/snapshot-weather-evidence.md",
+        "Documentation/adr/0159-drained-target-resize-recovery.md",
+        "Sources/Render/SceneSnapshotRenderTargetSet.swift",
+        "Documentation/development/snapshot-recovery-evidence.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -895,13 +901,16 @@
     {
       "id": "heightfield_tiles",
       "area": "geometry",
-      "summary": "A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles.",
-      "limitations": "Neighbor spacing, shared samples, origins, streaming, mixed-resolution seams and physics ownership remain game concerns.",
+      "summary": "A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles. One edge can join a full aligned 2:1 neighbor. The rendered edge and surface queries share the same transition triangles.",
+      "limitations": "The game supplies shared samples and chooses LOD, neighbors, streaming and physics integration. Multiple transitioned edges, mixed corners and arbitrary ratios are unsupported.",
       "evidence": [
         "Sources/Core/HeightfieldTile.swift",
         "Tests/Unit/HeightfieldTileTests.swift",
         "Documentation/adr/0155-heightfield-tiles.md",
-        "Documentation/development/snapshot-weather-evidence.md"
+        "Documentation/development/snapshot-weather-evidence.md",
+        "Documentation/adr/0158-heightfield-lod-edge-transition.md",
+        "Tests/Unit/HeightfieldTileLODTests.swift",
+        "Documentation/development/snapshot-recovery-evidence.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -912,7 +921,7 @@
     {
       "id": "snapshot_local_lights",
       "area": "lighting",
-      "summary": "Generic scene snapshots select up to 32 unshadowed point and spot lights per view from 256 candidates. Metal evaluates the selected lights in view-relative coordinates.",
+      "summary": "Generic scene snapshots select up to 32 unshadowed point and spot lights per view from 256 candidates. Metal evaluates the selected lights in view-relative coordinates. Optional camera culling rejects range spheres outside the interpolated view before packing.",
       "limitations": "Layer selection rejects overflow. The shader evaluates each submitted emitter per fragment. Dense-scene cost, clustered culling, local shadows and authored interior quality remain open.",
       "evidence": [
         "Sources/Core/SceneLocalLight.swift",
@@ -923,7 +932,11 @@
         "Tests/Rendering/SceneEnvironmentTests.swift",
         "Benchmarks/GPU/SceneEnvironmentReference.swift",
         "Documentation/adr/0157-snapshot-environment.md",
-        "Documentation/development/snapshot-weather-evidence.md"
+        "Documentation/development/snapshot-weather-evidence.md",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Documentation/adr/0161-snapshot-light-range-culling.md",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Documentation/development/snapshot-recovery-evidence.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -934,8 +947,8 @@
     {
       "id": "snapshot_atmosphere",
       "area": "atmosphere",
-      "summary": "Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading.",
-      "limitations": "One homogeneous setting applies to the entire view. There is no spatial shelter model, precipitation, sky scattering or validated art direction.",
+      "summary": "Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading. Optional camera state smooths exposure, integrates wetting and drying separately, suppresses enclosed rain immediately and resets history on cuts.",
+      "limitations": "One homogeneous setting applies to the entire view. The caller supplies enclosure and exposure. The rain signal does not render particles. Sky scattering and visual acceptance remain open.",
       "evidence": [
         "Sources/Core/SceneAtmosphere.swift",
         "Tests/Unit/SceneAtmosphereTests.swift",
@@ -944,7 +957,12 @@
         "Samples/NativeWindow/SnapshotLabScene.swift",
         "Documentation/adr/0156-scene-atmosphere-reference.md",
         "Documentation/adr/0157-snapshot-environment.md",
-        "Documentation/development/snapshot-weather-evidence.md"
+        "Documentation/development/snapshot-weather-evidence.md",
+        "Sources/Core/SceneAtmosphereExposure.swift",
+        "Tests/Unit/SceneAtmosphereExposureTests.swift",
+        "Documentation/adr/0160-camera-weather-exposure.md",
+        "Benchmarks/GPU/SceneEnvironmentReference.swift",
+        "Documentation/development/snapshot-recovery-evidence.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",

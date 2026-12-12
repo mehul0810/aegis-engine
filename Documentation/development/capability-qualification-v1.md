@@ -30,7 +30,7 @@ workload, thresholds, and results justify the declared scope.
 Evidence records bind the engine build, consumer build, and workload to their
 declared revisions and IDs. Runtime records add one hardware report and one
 physical-run evidence record per claimed tier. The hardware report digest must
-match the canonical JSON digest of the embedded version 1
+match the canonical JSON digest of the embedded version 1 or 2
 `NativeHardwareReport` snapshot. A tier result's `runEvidenceSha256` identifies
 the underlying capture report or bundle; `resultSha256` hashes that tier
 result's canonical JSON with its `resultSha256` field omitted. The matching
@@ -59,9 +59,11 @@ not authenticate who produced a capture or decide whether evidence is persuasive
 For `workload.kind: "runtime"`, `requiredTiers` declares the supported hardware
 tiers and `tierResults` must contain exactly one result for each. Each result
 records the tested hardware, output mode, pass/fail result, measurements, and a
-version 1 `NativeHardwareReport`. Its required fields are the schema version,
+version 1 or 2 `NativeHardwareReport`. Its required fields are the schema version,
 macOS version, active logical CPU count, physical memory, and thermal state;
-the optional GPU and display fields follow the existing report schema. The
+the optional GPU and display fields follow the corresponding report schema.
+When a version 2 report includes GPU data, preserve its three Metal 4 support
+flags in the report and its digest. Do not backfill flags into version 1. The
 report snapshot uses fields emitted by `aegis-demo --hardware-report`; its digest
 is linked from the corresponding hardware evidence record.
 `runtime_run` evidence must also carry `capturedAtUTC`, exact engine and
