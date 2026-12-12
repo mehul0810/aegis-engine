@@ -281,7 +281,7 @@ closeout cannot replace that result.
 
 The package sample can pass `observingDirectSDRFrame: 7201` to
 `SectorRoute.captureStreamedReplay` to request one measured step by its
-one-based route ID. Only this opt-in enables a readable drawable. Direct SDR
+one-based route ID. Only the two opt-in pixel modes require a readable drawable. Direct SDR
 renders straight into the output, so one BGRA8 copy supplies both v1 digests.
 This is one surface observation. Separate internal and reconstructed outputs
 require a different producer. The copy uses at most one 3840×2160 staging
@@ -294,6 +294,29 @@ reading in `Report.frameResources`. Missing, crossed, duplicate or stale
 observations withhold the pair and leave the report incomplete. The offscreen
 test exercises the GPU handoff without a drawable presentation callback.
 One observation cannot fill every v1 row or the resource time series.
+
+For a fixed direct SDR run, pass `captureAllDirectSDRFrames: true` instead of
+selecting one step. The session requests a copy for **every admitted fresh
+submission** in the measured window. It uses up to three reusable staging
+buffers, matching the native submission limit. Each buffer holds one BGRA8
+surface with a 256-byte aligned stride. The maximum combined staging size is
+99,532,800 bytes at 3840×2160. This excludes driver overhead and ledger
+metadata. The session retains at most one digest per admitted frame under
+the existing 50,000-request ceiling.
+
+Each slot stays occupied through GPU completion and hashing on a serial
+worker. If all three are busy the frame still renders, its digests remain
+missing and the window fails. Closeout uses the existing deadline and joins
+each result to its capture, frame and route IDs after CPU and GPU settlement.
+`Report.pixelWindow` records requested and attached counts, peak slots in
+use, staging size, capacity misses and unfinished work. The session releases
+its staging references at closeout. An outstanding command or hash can keep
+its buffer alive until it finishes. Readback changes the measured workload.
+
+The headless test advances 14,400 scripted ticks and checks one serial
+128×128 Metal readback per measured route second against a separate copy
+(180 frames). The route clock is synthetic. This leaves the full-rate live
+run and drawable presentation gates open.
 
 For sustained resource evidence, pass `samplingReplayResources: true` to
 `SectorRoute.captureStreamedReplay`. This option works independently of the
@@ -366,8 +389,8 @@ The streamed-sector offscreen report binds completed readbacks to scripted
 input steps using the ledger's `routeFrameId` field. It also records installed
 mesh handles and logical charge at those steps, plus process and device
 readings after its renderer and mesh stream have been released. The native
-capture still needs sustained pixel readback and a live run with the resource
-series enabled. The
+capture still needs a live run with sustained pixel readback, the resource
+series and drawable callbacks enabled together. The
 [headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
 exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
 It emits a synthetic diagnostic receipt with no presentation callbacks.

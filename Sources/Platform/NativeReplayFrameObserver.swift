@@ -2,15 +2,61 @@ import CryptoKit
 import Foundation
 import Metal
 
+/// A staging buffer is exclusively owned from blit encoding through the final hash update.
+/// Both direct SDR observers use the same size limit, channel order and row-padding rules.
+final class NativeReplayReadback: @unchecked Sendable {
+    let width: Int
+    let height: Int
+    private let stride: Int
+    private let buffer: any MTLBuffer
+    var byteCount: Int { stride * height }
+
+    init?(device: any MTLDevice, width: Int, height: Int) {
+        guard (1...3840).contains(width), (1...2160).contains(height) else { return nil }
+        let stride = (width * 4 + 255) & ~255
+        guard let buffer = device.makeBuffer(length: stride * height, options: .storageModeShared) else { return nil }
+        self.width = width
+        self.height = height
+        self.stride = stride
+        self.buffer = buffer
+    }
+
+    func encode(output: any MTLTexture, command: any MTLCommandBuffer) -> Bool {
+        guard output.width == width, output.height == height, buffer.device === command.device,
+              output.pixelFormat == .bgra8Unorm_srgb, output.textureType == .type2D,
+              output.sampleCount == 1, !output.isFramebufferOnly, output.storageMode != .memoryless,
+              output.device === command.device, command.status == .notEnqueued, command.retainedReferences,
+              let blit = command.makeBlitCommandEncoder() else { return false }
+        blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                  sourceSize: MTLSize(width: width, height: height, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: stride, destinationBytesPerImage: byteCount)
+        blit.endEncoding()
+        return true
+    }
+
+    /// Decode BGRA in-place once after successful GPU completion, excluding alignment padding.
+    func pixels(for frame: NativeFrameDiagnosticCollector.FrameIdentity) -> NativeFrameDiagnosticCollector.FixedPixelSample {
+        var hash = SHA256()
+        for y in 0..<height {
+            let row = UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: y * stride), count: width * 4)
+            for x in 0..<width {
+                let blue = row[4 * x]
+                row[4 * x] = row[4 * x + 2]
+                row[4 * x + 2] = blue
+            }
+            hash.update(bufferPointer: UnsafeRawBufferPointer(row))
+        }
+        return .init(frame: frame, width: width, height: height,
+                     sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+    }
+}
+
 /// One opt-in sample of direct SDR replay, where scene color and output share one surface.
 /// Keep only the staging buffer, never the drawable or its command, until session closeout.
 final class NativeReplayFrameObserver: @unchecked Sendable {
     private struct Pending {
         let resources: NativeReplayResourceReading
-        let width: Int
-        let height: Int
-        let stride: Int
-        let buffer: any MTLBuffer
+        let readback: NativeReplayReadback
     }
 
     let routeFrameID: UInt64
@@ -32,21 +78,10 @@ final class NativeReplayFrameObserver: @unchecked Sendable {
             return nil
         }
         attempted = true
-        guard output.pixelFormat == .bgra8Unorm_srgb, output.textureType == .type2D,
-              output.sampleCount == 1, !output.isFramebufferOnly, output.storageMode != .memoryless,
-              output.device === command.device, command.status == .notEnqueued, command.retainedReferences,
-              (1...3840).contains(output.width), (1...2160).contains(output.height) else { return nil }
-        let stride = (output.width * 4 + 255) & ~255
-        let length = stride * output.height
-        guard let buffer = command.device.makeBuffer(length: length, options: .storageModeShared),
-              let blit = command.makeBlitCommandEncoder() else { return nil }
-        blit.copy(from: output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                  sourceSize: MTLSize(width: output.width, height: output.height, depth: 1),
-                  to: buffer, destinationOffset: 0, destinationBytesPerRow: stride, destinationBytesPerImage: length)
-        blit.endEncoding()
+        guard let readback = NativeReplayReadback(device: command.device, width: output.width, height: output.height),
+              readback.encode(output: output, command: command) else { return nil }
         let resources = NativeReplayResourceReading.sample(frame: frame, device: command.device)
-        pending = Pending(resources: resources, width: output.width, height: output.height, stride: stride,
-                          buffer: buffer)
+        pending = Pending(resources: resources, readback: readback)
         return resources
     }
 
@@ -60,21 +95,7 @@ final class NativeReplayFrameObserver: @unchecked Sendable {
         guard let sample, let resources = sample.resources.resolve(collector: collector, routeStart: routeStart,
                                                                     requiresNativeOutput: true)
         else { return nil }
-        // Decode BGRA to tightly packed RGBA in-place, excluding alignment padding.
-        var hash = SHA256()
-        for y in 0..<sample.height {
-            let row = UnsafeMutableRawBufferPointer(start: sample.buffer.contents().advanced(by: y * sample.stride),
-                                                    count: sample.width * 4)
-            for x in 0..<sample.width {
-                let blue = row[4 * x]
-                row[4 * x] = row[4 * x + 2]
-                row[4 * x + 2] = blue
-            }
-            hash.update(bufferPointer: UnsafeRawBufferPointer(row))
-        }
-        let pixels = NativeFrameDiagnosticCollector.FixedPixelSample(
-            frame: sample.resources.frame, width: sample.width, height: sample.height,
-            sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+        let pixels = sample.readback.pixels(for: sample.resources.frame)
         guard collector.recordFixedPixelPair(internalSample: pixels, outputSample: pixels) else { return nil }
         return resources
     }
