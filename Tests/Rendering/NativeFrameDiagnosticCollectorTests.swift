@@ -927,7 +927,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     @MainActor
-    func testNativeReplayCloseoutKeepsRendererUntilDrainReturnsAndReportsCaptureStatus() async throws {
+    func testTimedNativeReplayWaitsForRouteEndBeforeDrainingAndReportsCaptureStatus() async throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         enum LastPresentation { case presented, dropped, pending }
         let cases: [LastPresentation] = [.presented, .dropped, .pending]
@@ -939,9 +939,23 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
             let scene = try XCTUnwrap(NativeStreetScene(meshTable: meshTable, snapshot: snapshot))
                 .replayingForWindowProbe([.init(elapsedSeconds: 1.0 / 60)], capture: capture)
+            XCTAssertThrowsError(try NativeStreetApp.probeWindow(layout: .testStreet, title: "Full capture fixture",
+                                                                 explicitScene: scene)) { error in
+                guard case .badCommand(let message)? = error as? RenderError else {
+                    return XCTFail("Expected the short probe to refuse a full capture scene")
+                }
+                XCTAssertEqual(message, "The short window smoke cannot run a full replay capture")
+            }
             let host = Application(layout: .testStreet, title: "Replay closeout fixture", presentation: nil,
                                    decoration: nil, pointLight: nil, explicitScene: scene)
             weak var renderer: StreetRenderer? = try host.startSession(device: device)
+            let early = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { 5_003 },
+                wait: { XCTAssertEqual($0, 237) }, drain: { _, _ in
+                    XCTFail("An early wake must leave the capture and renderer running")
+                    return nil
+                })
+            XCTAssertNil(early)
+            XCTAssertNotNil(renderer)
             let first = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
                 routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
             let last = try XCTUnwrap(capture.recordFreshFrame(sessionFrame(
@@ -953,12 +967,18 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             }
             XCTAssertEqual(capture.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
 
-            let outcome = await host.finishReplayCapture(by: .now()) { ownedSession, deadline in
+            var hostTime: Double = 5_239.5
+            let outcome = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime },
+                wait: { remaining in
+                    XCTAssertEqual(remaining, 0.5)
+                    hostTime += remaining
+                }) { ownedSession, deadline in
+                XCTAssertEqual(hostTime, 5_240)
                 XCTAssertTrue(ownedSession === capture)
                 XCTAssertNil(ownedSession.recordFreshFrame(sessionFrame(
                     routeFrameID: 43, hostTime: 5_239.99, cpuStart: 5_239.99)))
                 XCTAssertNotNil(renderer)
-                let duplicate = await host.finishReplayCapture(by: deadline)
+                let duplicate = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime })
                 XCTAssertNil(duplicate)
                 host.stopSession()
                 XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")

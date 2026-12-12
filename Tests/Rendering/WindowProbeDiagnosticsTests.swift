@@ -13,7 +13,7 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertEqual(diagnostics.presented, 0)
     }
 
-    func testPresentationRequiresFinitePositiveTimestamp() {
+    func testOrdinarySmokeNeedsThreeFinitePositivePresentationTimestamps() {
         var diagnostics = WindowProbeDiagnostics()
         for timestamp in [0, -0.0, -1, .nan, .infinity, -.infinity] as [Double] {
             diagnostics.record(.submitted)
@@ -29,11 +29,12 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertEqual(diagnostics.presented, 1)
         XCTAssertFalse(diagnostics.enoughPresentations)
         XCTAssertEqual(diagnostics.pendingPresentationCallbacks, 0)
-        for timestamp in [1.5, 2.0] {
+        for (index, timestamp) in [1.5, 2.0].enumerated() {
             diagnostics.record(.submitted)
             XCTAssertTrue(diagnostics.recordPresentation(timestamp))
+            XCTAssertEqual(diagnostics.enoughPresentations, index == 1)
         }
-        XCTAssertTrue(diagnostics.enoughPresentations)
+        XCTAssertEqual(diagnostics.acceptedPresentations, 3)
     }
 
     func testStageCountersSeparatePendingAndFailedWork() {

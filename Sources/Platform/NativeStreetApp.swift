@@ -604,14 +604,26 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                                     visible: window.map { $0.occlusionState.contains(.visible) })
     }
 
-    /// Called by the opt-in route owner at route end. Hold native resources through the bounded
-    /// callback drain so finalization reflects observed rows. A timed-out drain abandons this run.
-    func finishReplayCapture(
-        by deadline: DispatchTime,
+    /// The opt-in route owner calls this while its replay runs. The capture clock decides when
+    /// to close admission. Cancellation or an early wake leaves closeout to the caller.
+    func finishReplayCaptureAtRouteEnd(
+        drainTimeout: DispatchTimeInterval,
+        now: @MainActor () -> CFTimeInterval = CACurrentMediaTime,
+        wait: @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         drain: @MainActor (NativeFrameDiagnosticCaptureSession, DispatchTime) async
             -> NativeFrameDiagnosticCaptureSession.FinalizationResult? = { await $0.finishAfterCallbacks(by: $1) }
     ) async -> ReplayCaptureCloseout? {
-        guard !drainingReplayCapture, let driver = session.resource, let capture = explicitScene?.diagnosticCapture else {
+        guard !drainingReplayCapture, let driver = session.resource, let capture = explicitScene?.diagnosticCapture,
+              let remaining = capture.remainingReplaySeconds(atHostTime: now()) else {
+            return nil
+        }
+        do {
+            if remaining > 0 { try await wait(remaining) }
+        } catch {
+            return nil
+        }
+        guard !Task.isCancelled, !drainingReplayCapture, session.resource === driver,
+              capture.remainingReplaySeconds(atHostTime: now()) == 0 else {
             return nil
         }
         drainingReplayCapture = true
@@ -623,7 +635,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stopSession()
         }
 
-        guard case .finalized(let report)? = await drain(capture, deadline) else { return .incomplete(nil) }
+        guard case .finalized(let report)? = await drain(capture, .now() + drainTimeout) else { return .incomplete(nil) }
         return report.captureEvidenceComplete ? .complete(report) : .incomplete(report)
     }
 
@@ -815,6 +827,9 @@ extension NativeStreetApp {
                                    explicitScene: NativeStreetScene? = nil,
                                    cameraDiagnosticCaptured: (@MainActor (CameraContinuity.Diagnostic) -> Void)? = nil,
                                    cameraStatusChanged: (@MainActor (StreetCameraStatus) -> Void)? = nil) throws -> Int {
+        guard explicitScene?.diagnosticCapture == nil else {
+            throw RenderError.badCommand("The short window smoke cannot run a full replay capture")
+        }
         let app = NSApplication.shared
         let probe = WindowProbe(requiresReplayIdentity: explicitScene?.requiresReplayIdentity == true)
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,

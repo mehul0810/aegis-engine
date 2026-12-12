@@ -661,6 +661,12 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         callbackAdmission.closeRecordAdmission()
     }
 
+    func remainingReplaySeconds(atHostTime now: CFTimeInterval) -> TimeInterval? {
+        let elapsed = now - routeStartHostTime
+        guard elapsed.isFinite, elapsed >= 0 else { return nil }
+        return max(0, NativeFrameDiagnosticCollector.measuredWindowEnd - elapsed)
+    }
+
     /// After stopping the native host's submissions, give registered Metal callbacks until the
     /// caller's deadline to settle. A nil result keeps the input closed and allows a later retry.
     /// A finalized report can still be incomplete when a drawable was dropped or evidence is missing.

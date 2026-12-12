@@ -92,7 +92,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     static let maximumPresentationRequests = 50_000
     private static let maximumEventBytes = 64 * 1024 * 1024
     private static let measuredWindowStart = 60.0
-    private static let measuredWindowEnd = 240.0
+    static let measuredWindowEnd = 240.0
 
     enum EvidenceScope: String, Codable, Sendable {
         case synthetic
