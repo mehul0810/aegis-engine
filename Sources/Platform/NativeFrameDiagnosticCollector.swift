@@ -227,6 +227,14 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let presentationToken: PresentationToken
     }
 
+    /// Carry the original submission identity with each fixed-mode readback.
+    struct FixedPixelSample: Sendable {
+        let frame: FrameIdentity
+        let width: Int
+        let height: Int
+        let sha256: String
+    }
+
     enum SubmissionOutcome: Sendable {
         case committed(cpuEndSeconds: Double)
         case aborted
@@ -292,8 +300,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let outputHeight: Int?
         let drawableWidth: Int
         let drawableHeight: Int
-        let internalPixelSHA256: String?
-        let outputPixelSHA256: String?
+        var internalPixelSHA256: String?
+        var outputPixelSHA256: String?
         let internalTierID: String?
         let transitionReason: TierTransitionReason?
         let frameOutputMode: OutputMode?
@@ -529,6 +537,40 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         }
         frames[index].gpu = GPUSample(startSeconds: startSeconds, endSeconds: endSeconds,
                                       completedAtRouteSeconds: completedAtRouteSeconds)
+        return true
+    }
+
+    /// Fill an empty v1 pair atomically after both commit and GPU completion have settled.
+    /// The producer hashes the two decoded images outside the collector lock.
+    func recordFixedPixelPair(internalSample: FixedPixelSample, outputSample: FixedPixelSample) -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
+        guard lock.try() else {
+            noteDrop()
+            return false
+        }
+        defer { lock.unlock() }
+        let frame = internalSample.frame
+        guard !isFinalized, metadata.adaptiveCapturePolicy == nil,
+              frame == outputSample.frame, frame.captureID == captureID,
+              frame.frameID > 0, frame.frameID <= UInt64(frames.count) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            noteDrop()
+            return false
+        }
+        let index = Int(frame.frameID - 1)
+        let record = frames[index]
+        guard record.identity == frame, record.cpuEndSeconds != nil, record.gpu != nil,
+              record.internalPixelSHA256 == nil, record.outputPixelSHA256 == nil,
+              record.internalWidth == internalSample.width, record.internalHeight == internalSample.height,
+              record.outputWidth == outputSample.width, record.outputHeight == outputSample.height,
+              Self.validDigest(internalSample.sha256), Self.validDigest(outputSample.sha256) else {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            noteDrop()
+            return false
+        }
+        frames[index].internalPixelSHA256 = internalSample.sha256
+        frames[index].outputPixelSHA256 = outputSample.sha256
         return true
     }
 

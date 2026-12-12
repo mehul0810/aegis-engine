@@ -422,6 +422,46 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual((produced.evidence["counts"] as? [String: Any])?["presentationRequests"] as? Int, 2)
     }
 
+    func testFixedPixelPairsRequireBothReadbacksFromTheSameCompletedFrame() throws {
+        enum Control: CaseIterable { case matched, missing, crossed, duplicate }
+        for control in Control.allCases {
+            let collector = try NativeFrameDiagnosticCollector(metadata: metadata(), limits: .init(maximumRequests: 2))
+            let first = try XCTUnwrap(render(collector, routeFrameID: 11, elapsed: 60,
+                                            cpuStart: 100, gpuStart: 101, deferPixels: true))
+            let second = try XCTUnwrap(render(collector, routeFrameID: 12, elapsed: 239.8,
+                                             cpuStart: 280, gpuStart: 281, deferPixels: true))
+            // Synthetic callbacks cover the same window in every case. Only the pixel join varies.
+            XCTAssertTrue(collector.recordPresented(first.presentationToken, at: 60.05))
+            XCTAssertTrue(collector.recordPresented(second.presentationToken, at: 239.95))
+            func attach(_ source: NativeFrameDiagnosticCollector.RenderReceipt,
+                        _ output: NativeFrameDiagnosticCollector.RenderReceipt) -> Bool {
+                collector.recordFixedPixelPair(
+                    internalSample: .init(frame: source.frame, width: 1280, height: 720,
+                                          sha256: String(repeating: "1", count: 64)),
+                    outputSample: .init(frame: output.frame, width: 1920, height: 1080,
+                                        sha256: String(repeating: "2", count: 64)))
+            }
+            if control != .missing {
+                XCTAssertEqual(attach(second, control == .crossed ? first : second), control != .crossed)
+            }
+            XCTAssertTrue(attach(first, first))
+            if control == .duplicate { XCTAssertFalse(attach(first, first)) }
+            let report = try XCTUnwrap(collector.finish())
+            XCTAssertEqual(report.missingGPUCompletions, 0)
+            XCTAssertEqual(report.missingPresentationCallbacks, 0)
+            XCTAssertEqual(report.missingPixelDigests, control == .missing || control == .crossed ? 1 : 0)
+            XCTAssertEqual(report.invalidPairs, control == .crossed || control == .duplicate ? 1 : 0)
+            XCTAssertEqual(report.captureEvidenceComplete, control == .matched)
+            let rows = try jsonLines(XCTUnwrap(report.ledgerJSONL)).filter { $0["type"] as? String == "render" }
+            let row = try XCTUnwrap(rows.last)
+            XCTAssertEqual(row["routeFrameId"] as? String, "route-12")
+            if control == .missing || control == .crossed {
+                XCTAssertTrue(row["internalPixelSha256"] is NSNull)
+                XCTAssertTrue(row["outputPixelSha256"] is NSNull)
+            }
+        }
+    }
+
     func testCapacityOverflowIsReportedAndTheLedgerFailsClosed() throws {
         let collector = try NativeFrameDiagnosticCollector(metadata: metadata(),
                                                            limits: .init(maximumRequests: 2))
@@ -1620,7 +1660,7 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
     }
 
     private func render(_ collector: NativeFrameDiagnosticCollector, routeFrameID: UInt64,
-                        elapsed: Double, cpuStart: Double, gpuStart: Double)
+                        elapsed: Double, cpuStart: Double, gpuStart: Double, deferPixels: Bool = false)
         -> NativeFrameDiagnosticCollector.RenderReceipt? {
         guard let receipt = collector.recordFreshRender(
             routeFrameID: routeFrameID, elapsedSeconds: elapsed,
@@ -1628,8 +1668,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             internalWidth: 1280, internalHeight: 720,
             outputWidth: 1920, outputHeight: 1080,
             drawableWidth: 1920, drawableHeight: 1080,
-            internalPixelSHA256: String(repeating: "1", count: 64),
-            outputPixelSHA256: String(repeating: "2", count: 64)) else { return nil }
+            internalPixelSHA256: deferPixels ? nil : String(repeating: "1", count: 64),
+            outputPixelSHA256: deferPixels ? nil : String(repeating: "2", count: 64)) else { return nil }
         XCTAssertTrue(collector.recordGPUCompletion(for: receipt.frame,
                                                      startSeconds: gpuStart, endSeconds: gpuStart + 0.003))
         return receipt

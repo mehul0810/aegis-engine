@@ -2,6 +2,7 @@
 import AegisPhysics
 @testable import AegisPlatform
 @testable import AegisMetal
+import CryptoKit
 import Dispatch
 import Metal
 import simd
@@ -1231,6 +1232,91 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         retry = nil
         XCTAssertEqual(constrainedBudget.reservedByteCount, 0,
                        "Retry teardown must return to the same zero-reservation baseline.")
+    }
+
+    func testScheduledResolveBindsBothMetalReadbacksToTheSubmittedFrame() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device for paired readback.") }
+        let size = 128
+        let format = MTLPixelFormat.rgba8Unorm_srgb
+        let meshID = identifier(25)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: format,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.95, 0.95]))]
+        )
+        let targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: format,
+                                                       width: size, height: size, allocationBudgetBytes: 1_048_576)
+        let output = try XCTUnwrap(makeTarget(device: device, format: format, size: size))
+        XCTAssertFalse(targets.colorTexture === output)
+        // Only the route clock and metadata are synthetic. No presented events are injected.
+        let collector = try NativeFrameDiagnosticCollector(metadata: .init(
+            evidenceScope: .synthetic, hostProfile: .synthetic,
+            source: .init(commit: String(repeating: "a", count: 40), buildID: "synthetic-fixed-resolve-v1",
+                          binarySHA256: String(repeating: "b", count: 64), toolchain: "synthetic"),
+            hardwareReportSHA256: String(repeating: "c", count: 64), routeSHA256: String(repeating: "d", count: 64),
+            workloadSHA256: String(repeating: "e", count: 64),
+            target: .init(targetFPS: 60, outputMode: .native, internalWidth: size, internalHeight: size,
+                          outputWidth: size, outputHeight: size)), limits: .init(maximumRequests: 2))
+        var hashes: [String] = []
+        for (step, channel) in [0, 2].enumerated() {
+            let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                                                  linearColor: channel == 0 ? [1, 0, 0] : [0, 0, 1],
+                                                                  intensity: 4))
+            let snapshot = makeSnapshot(frameIdentifier: UInt64(101 + step), views: [makeView(1, directionalLight: light)],
+                                        instances: [makeInstance(30, mesh: meshID.rawValue, x: 0, mask: .max)])
+            let start = ProcessInfo.processInfo.systemUptime
+            let frame = try renderer.beginFrame()
+            let stats = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1),
+                                                      renderTargets: targets, pass: targets.makeRenderPassDescriptor(),
+                                                      frame: frame)
+            try renderer.encodeResolve(renderTargets: targets, to: output, frame: frame)
+            let receipt = try XCTUnwrap(collector.recordFreshRender(
+                routeFrameID: stats.frameIdentifier, elapsedSeconds: 60 + Double(step) / 60,
+                cpuStartSeconds: start, cpuEndSeconds: nil, internalWidth: targets.width, internalHeight: targets.height,
+                outputWidth: output.width, outputHeight: output.height, drawableWidth: output.width,
+                drawableHeight: output.height, internalPixelSHA256: nil, outputPixelSHA256: nil))
+            let copies = try frame.withBlitCommandEncoder { blit in
+                try [targets.colorTexture, output].map { texture in
+                    let rowBytes = texture.width * 4
+                    let buffer = try XCTUnwrap(device.makeBuffer(length: rowBytes * texture.height, options: .storageModeShared))
+                    blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                              sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                              to: buffer, destinationOffset: 0, destinationBytesPerRow: rowBytes,
+                              destinationBytesPerImage: rowBytes * texture.height)
+                    return (identity: receipt.frame, width: texture.width, height: texture.height, buffer: buffer)
+                }
+            }
+            try frame.submit()
+            let end = ProcessInfo.processInfo.systemUptime
+            XCTAssertTrue(collector.resolveFreshRender(receipt.frame, outcome: .committed(cpuEndSeconds: end)))
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed)
+            XCTAssertTrue(collector.recordGPUCompletion(for: receipt.frame, startSeconds: frame.gpuStartTime,
+                                                        endSeconds: frame.gpuEndTime))
+            let pixels = copies.map { Data(bytes: $0.buffer.contents(), count: $0.width * $0.height * 4) }
+            XCTAssertEqual(pixels[0], pixels[1])
+            XCTAssertGreaterThan(countDominant(Array(pixels[1]), size: size, channel: channel, leftHalf: true), 100)
+            let samples = zip(copies, pixels).map { copy, data in
+                NativeFrameDiagnosticCollector.FixedPixelSample(
+                    frame: copy.identity, width: copy.width, height: copy.height,
+                    sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+            }
+            XCTAssertTrue(collector.recordFixedPixelPair(internalSample: samples[0], outputSample: samples[1]))
+            hashes.append(samples[0].sha256)
+        }
+        XCTAssertEqual(Set(hashes).count, 2)
+        let report = try XCTUnwrap(collector.finish())
+        XCTAssertEqual(report.missingPixelDigests, 0)
+        XCTAssertEqual(report.callbacksReceived, 0)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let ledger = try XCTUnwrap(report.ledgerJSONL)
+        let rows = try String(decoding: ledger, as: UTF8.self).split(separator: "\n").map { line in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        }.filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(rows.compactMap { $0["routeFrameId"] as? String }, ["route-101", "route-102"])
+        XCTAssertEqual(rows.compactMap { $0["internalPixelSha256"] as? String }, hashes)
+        XCTAssertEqual(rows.compactMap { $0["outputPixelSha256"] as? String }, hashes)
+        print("Synthetic fixed resolve device=\(device.name) RGBA8=\(size)x\(size) route-101=\(hashes[0]) "
+              + "route-102=\(hashes[1]) callbacks=\(report.callbacksReceived) complete=\(report.captureEvidenceComplete)")
     }
 
     func testSnapshotRendererRepeatedFramesCompleteWithOneResidentTarget() throws {

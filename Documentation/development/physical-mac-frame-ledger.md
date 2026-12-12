@@ -55,6 +55,16 @@ presentation rows. Extra repeats cannot fill the gap for an unpresented render
 even when the totals agree. These frame-attached pixel digests belong to the
 fixed-mode v1 format.
 
+For fixed mode, `recordFixedPixelPair` can fill both empty digest fields after
+commit and GPU completion. Each readback carries its original capture, frame,
+route ID and dimensions. A missing pair leaves the row incomplete and a crossed
+or duplicate pair invalidates the capture. The offscreen test
+`testScheduledResolveBindsBothMetalReadbacksToTheSubmittedFrame` reads the
+generic scene graph's separate RGBA8 color and 1:1 resolve textures on two
+changing frames. It checks both hashes against the serialized rows and emits
+no presentation callbacks. This does not wire readback into the native
+SectorRoute window or validate reconstruction.
+
 The final JSONL event must be a terminal summary of accepted submissions,
 rendered frames, presentation requests, callbacks received, excluded
 submissions, invalid timestamps and pairs, segment breaks, and offscreen sample
