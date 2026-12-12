@@ -259,7 +259,14 @@ package actor WorldSectorActivation<Render: Sendable, Collision: Sendable, Walka
         package let frameOrigin: WorldPosition
         package let localOrigin: SIMD3<Float>
 
-        fileprivate init(generation: Generation, frameOrigin: WorldPosition, localOrigin: SIMD3<Float>) {
+        /// Prepare an already loaded generation without publishing it. A synchronous native
+        /// reducer still has to validate the render resources before accepting this value.
+        package init?(_ generation: Generation, for request: Stream.Request,
+                      relativeTo frameOrigin: WorldPosition, maximumAxisOffsetMeters: Double) {
+            guard Generation.matches(request: request, payload: generation),
+                  let localOrigin = generation.manifest.localOrigin(
+                    relativeTo: frameOrigin, maximumAxisOffsetMeters: maximumAxisOffsetMeters
+                  ) else { return nil }
             self.generation = generation
             self.frameOrigin = frameOrigin
             self.localOrigin = localOrigin
@@ -288,10 +295,7 @@ package actor WorldSectorActivation<Render: Sendable, Collision: Sendable, Walka
         if let lastTick, tick <= lastTick { return tick == lastTick ? visible : nil }
         lastTick = tick
 
-        guard let candidate, Generation.matches(request: request, payload: candidate),
-              let local = candidate.manifest.localOrigin(relativeTo: origin,
-                                                         maximumAxisOffsetMeters: maximumAxisOffsetMeters)
-        else { return visible }
+        guard let candidate else { return visible }
         if let visible {
             let active = visible.generation.manifest
             if active == candidate.manifest {
@@ -301,7 +305,9 @@ package actor WorldSectorActivation<Render: Sendable, Collision: Sendable, Walka
                 return visible
             }
         }
-        visible = Snapshot(generation: candidate, frameOrigin: origin, localOrigin: local)
+        guard let prepared = Snapshot(candidate, for: request, relativeTo: origin,
+                                      maximumAxisOffsetMeters: maximumAxisOffsetMeters) else { return visible }
+        visible = prepared
         return visible
     }
 

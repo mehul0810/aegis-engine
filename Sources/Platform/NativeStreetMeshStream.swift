@@ -49,7 +49,12 @@ package final class NativeStreetMeshStream {
         } else {
             lastChange = .unchanged
         }
-        return scene.advance(input, installedMeshes: residency.installedHandles)
+        let failed: Bool
+        switch lastChange {
+        case .unchanged, .added, .evicted: failed = false
+        case .stillReferenced, .uploadFailed, .rejected: failed = true
+        }
+        return scene.advance(input, installedMeshes: residency.installedHandles, admissionFailed: failed)
     }
 
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { residency.installedHandles }
@@ -111,8 +116,12 @@ package final class NativeStreetMeshStream {
                         stageAndUploadMilliseconds: max(0, (ProcessInfo.processInfo.systemUptime - stageStart) * 1_000))
     }
 
-    package func trackSubmission(_ command: any MTLCommandBuffer) throws {
+    package func trackSubmission(_ command: any MTLCommandBuffer,
+                                 retaining sector: NativeStreetScene.SectorBinding? = nil) throws {
         try residency.trackSubmission(command)
+        if let sector {
+            command.addCompletedHandler { _ in withExtendedLifetime(sector.owner) {} }
+        }
     }
 
     private func apply(_ change: NativeStreetScene.MeshStreaming.Change?,

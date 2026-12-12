@@ -24,6 +24,31 @@ public struct NativeStreetSceneInput: Equatable, Sendable {
 public struct NativeStreetScene: Sendable {
     public typealias Update = @MainActor @Sendable (BoxSceneSnapshot, NativeStreetSceneInput) -> BoxSceneSnapshot?
 
+    package struct SectorBinding: Sendable {
+        let handle: SceneMeshResourceTable.Handle
+        let manifest: WorldSectorManifest
+        package let owner: any AnyObject & Sendable
+    }
+
+    /// One proposed view and the complete sector that supplies its active mesh. The
+    /// synchronous commit receives the very same snapshot retained for the GPU command.
+    package struct SectorUpdate: Sendable {
+        fileprivate let view: BoxSceneSnapshot
+        fileprivate let binding: SectorBinding
+        fileprivate let commit: @MainActor @Sendable () -> Void
+
+        package init<C: Sendable, W: Sendable>(
+            view: BoxSceneSnapshot,
+            sector: WorldSectorActivation<SceneMeshResourceTable.Handle, C, W>.Snapshot,
+            commit: @escaping @MainActor @Sendable (WorldSectorActivation<SceneMeshResourceTable.Handle, C, W>.Snapshot) -> Void
+        ) {
+            self.view = view
+            binding = SectorBinding(handle: sector.generation.render.payload,
+                                    manifest: sector.generation.manifest, owner: sector)
+            self.commit = { commit(sector) }
+        }
+    }
+
     /// Opt-in manual preview for one recooked registered mesh. The native host invokes `stage`
     /// only after the current mesh command retires, validates the complete candidate table, and
     /// adopts one changed handle at the next frame boundary. `maximumLogicalMeshBytesInUse`
@@ -71,6 +96,7 @@ public struct NativeStreetScene: Sendable {
     public let meshTable: SceneMeshResourceTable
     public let snapshot: BoxSceneSnapshot
     fileprivate let update: Update?
+    fileprivate var stageSector: (@MainActor @Sendable (NativeStreetSceneInput) -> SectorUpdate?)?
     package let manualMeshPreview: ManualMeshPreview?
     package private(set) var meshStreaming: MeshStreaming?
     package private(set) var temporalReferenceEnabled = false
@@ -124,6 +150,12 @@ public struct NativeStreetScene: Sendable {
         guard meshTable.estimatedLogicalBytes <= meshStreaming.budgetBytes else { return nil }
         self.init(meshTable: meshTable, snapshot: snapshot, update: update)
         self.meshStreaming = meshStreaming
+    }
+
+    package init?(meshTable: SceneMeshResourceTable, snapshot: BoxSceneSnapshot, sectorStreaming: MeshStreaming,
+                  stageSector: @escaping @MainActor @Sendable (NativeStreetSceneInput) -> SectorUpdate?) {
+        self.init(meshTable: meshTable, snapshot: snapshot, meshStreaming: sectorStreaming)
+        self.stageSector = stageSector
     }
 
     /// The native host reserves three slots. Configure the skin for that same
@@ -215,6 +247,7 @@ public final class NativeStreetSceneSession {
     private(set) var replayDrawDiagnostics: NativeReplayDrawDiagnostics?
     public private(set) var snapshot: BoxSceneSnapshot
     public private(set) var pose: Skeleton.Pose?
+    package private(set) var activeSector: NativeStreetScene.SectorBinding?
 
     public init(scene: NativeStreetScene) {
         self.scene = scene
@@ -255,10 +288,32 @@ public final class NativeStreetSceneSession {
     }
 
     func advance(_ input: NativeStreetSceneInput,
-                 installedMeshes: Set<SceneMeshResourceTable.Handle>?) -> AdvanceResult {
+                 installedMeshes: Set<SceneMeshResourceTable.Handle>?, admissionFailed: Bool = false) -> AdvanceResult {
         guard !updating else { return .alreadyUpdating }
         updating = true
         defer { updating = false }
+        if let stage = scene.stageSector {
+            guard !admissionFailed, let installedMeshes else { return .rejectedResource }
+            guard let candidate = stage(input) else { return .unchanged }
+            let next = candidate.binding
+            guard candidate.view.meshPlacements?.contains(where: { $0.resource == next.handle }) == true,
+                  NativeStreetScene.valid(candidate.view, handles: installedMeshes) else { return .rejectedResource }
+            if let activeSector, activeSector.manifest.sectorID == next.manifest.sectorID {
+                // A new generation must have its own installed handle during overlap.
+                if activeSector.manifest.generationID == next.manifest.generationID {
+                    guard activeSector.manifest == next.manifest, activeSector.handle == next.handle
+                    else { return .rejectedResource }
+                } else if activeSector.handle == next.handle { return .rejectedResource }
+            }
+            // No suspension or callback between validation and publication. Keep the previous
+            // owner alive through the commit in case its teardown observes the scene.
+            withExtendedLifetime(activeSector) {
+                snapshot = candidate.view
+                activeSector = next
+                candidate.commit()
+            }
+            return .updated
+        }
         if let pose, let update = scene.skinnedUpdate {
             guard let candidate = update(.init(snapshot: snapshot, pose: pose), input) else { return .unchanged }
             guard scene.supports(candidate) else { return .rejectedResource }

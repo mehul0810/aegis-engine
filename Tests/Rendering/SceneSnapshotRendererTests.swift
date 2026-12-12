@@ -24,7 +24,7 @@ private final class WeakSceneSnapshotFrameReference {
     }
 }
 
-private final class SectorCollisionFixture: Sendable {
+final class SectorCollisionFixture: Sendable {
     let world: PhysicsWorld
     let probe: PhysicsBody
     let obstacle: PhysicsBody

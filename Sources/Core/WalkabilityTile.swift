@@ -1,14 +1,14 @@
 /// In-memory reference tile. Version 1 stores one walkability flag per cell in
 /// row-major order. Coordinates are tile-local; both axes start at zero.
-struct WalkabilityTile: Sendable {
-    typealias Cell = SIMD2<Int>
+package struct WalkabilityTile: Sendable {
+    package typealias Cell = SIMD2<Int>
     static let maximumCellCount = 4_096
 
     private let width: Int
     private let height: Int
     private let walkable: [Bool]
 
-    init?(version: Int, width: Int, height: Int, walkable: [Bool]) {
+    package init?(version: Int, width: Int, height: Int, walkable: [Bool]) {
         guard version == 1, width > 0, height > 0,
               width <= Self.maximumCellCount / height,
               walkable.count == width * height else { return nil }
@@ -17,7 +17,7 @@ struct WalkabilityTile: Sendable {
         self.walkable = walkable
     }
 
-    enum QueryResult: Equatable {
+    package enum QueryResult: Equatable {
         case path([Cell])
         case outsideTile
         case unreachable
@@ -38,7 +38,7 @@ struct WalkabilityTile: Sendable {
     /// Returns both endpoints. Expanding a cell examines at most four neighbors.
     /// Endpoint checks and a zero-length route require no expansions. Queue and
     /// predecessor storage grow only as cells are discovered, once per cell.
-    func route(from start: Cell, to goal: Cell, maximumExpansions: UInt) -> QueryResult {
+    package func route(from start: Cell, to goal: Cell, maximumExpansions: UInt) -> QueryResult {
         guard contains(start), contains(goal) else { return .outsideTile }
         guard isWalkable(start), isWalkable(goal) else { return .unreachable }
         if start == goal { return .path([start]) }

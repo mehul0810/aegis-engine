@@ -20,6 +20,16 @@ the work. A sector must have a decoded payload and an installed handle before
 movement can use it. Upload remains synchronous on the owner's executor.
 Decoder scratch and GPU bytes are separate from sector accounting.
 
+### Sector activation
+
+For a streamed sector, prepare the [complete generation](0093-versioned-sector-generations.md)
+and local frame before proposing a view. The session checks the mesh mutation result, the
+active placement and every referenced handle before committing the view and the consumer's
+collision and navigation state in one main-actor turn. A replacement requires a distinct
+installed handle during overlap. A pending proposal or failed admission leaves the previous
+view and queries active. The command holds that frame's sector owner through completion.
+Existing streaming closures without a sector transaction keep their original behavior.
+
 ## Verification
 
 Run the native sample with `aegis-demo --streamed-sector-route`.

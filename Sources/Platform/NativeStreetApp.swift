@@ -204,6 +204,8 @@ private final class Driver: NSObject, MTKViewDelegate {
         var rendered = false
         defer { if !rendered { passEncoder.resetTemporalHistory() } }
         guard let input = frameInput(for: view) else { return }
+        // Capture the owner alongside the frame, before callbacks can advance another view.
+        let submittedSector = explicitSession?.activeSector
         defer {
             if let captureCPUStart {
                 explicitSession?.recordReplayDraw(atHostTime: captureCPUStart,
@@ -285,7 +287,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             return
         }
         do {
-            try meshStream?.trackSubmission(command)
+            try meshStream?.trackSubmission(command, retaining: submittedSector)
         } catch {
             submissions.complete(ticket)
             probe?.record(.encodingFailed)

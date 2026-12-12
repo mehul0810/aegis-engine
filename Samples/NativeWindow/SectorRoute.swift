@@ -12,6 +12,8 @@ import QuartzCore
 @MainActor
 final class SectorRoute {
     private typealias Window = WorldSectorWindow<Int, SectorRouteMesh>
+    private typealias Activation = WorldSectorActivation<SceneMeshResourceTable.Handle, ClosedRange<Double>, WalkabilityTile>
+    private var activeSector: Activation.Snapshot?
     private static let tile = SceneMeshResourceTable.Handle(rawValue: 1)
     private static let handleBytes = MemoryLayout<SceneMeshResourceTable.Handle>.stride
     private static let tileReservationBytes = 512
@@ -156,17 +158,45 @@ final class SectorRoute {
         }
     }
 
-    private func snapshot(distance: Double, complete: Bool) throws -> BoxSceneSnapshot {
+    /// The bundled lane has one immutable mesh per sector. Build its local collision
+    /// interval and one-metre navigation cells only when entering a different sector.
+    private func prepareSector(at distance: Double) throws -> Activation.Snapshot {
+        let id = Int(distance / Self.sectorWidth)
+        guard let handle = visibleMesh(for: id) else { throw RenderError.resources }
+        if let activeSector, activeSector.generation.manifest.sectorID == UInt64(id),
+           activeSector.generation.render.payload == handle { return activeSector }
+        let start = Double(id) * Self.sectorWidth
+        let interval = max(0, 0.5 - start)...min(Self.sectorWidth, Self.collisionLimit - start)
+        let cells = (0..<Int(Self.sectorWidth)).map { interval.contains(Double($0) + 0.5) }
+        guard let request = try requests(around: id).first(where: { $0.id == id }),
+              let bounds = WorldSectorLocalBounds(minimum: [0, -1, -3], maximum: [Self.sectorWidth, 3, 3]),
+              let tile = WalkabilityTile(version: 1, width: cells.count, height: 1, walkable: cells)
+        else { throw RenderError.resources }
+        let manifest = try WorldSectorManifest(sectorID: UInt64(id), generationID: request.generationID,
+                                               origin: request.origin, localBounds: bounds, residentBytes: request.residentBytes)
+        let generation = try Activation.Generation(
+            manifest: manifest, render: .init(manifest: manifest, payload: handle),
+            collision: .init(manifest: manifest, payload: interval), walkability: .init(manifest: manifest, payload: tile)
+        )
+        let identity = Activation.Stream.Request(id: UInt64(id), origin: request.origin,
+                                                 residentBytes: request.residentBytes, generationID: request.generationID)
+        guard let staged = Activation.Snapshot(generation, for: identity, relativeTo: request.origin,
+                                              maximumAxisOffsetMeters: Self.sectorWidth) else { throw RenderError.resources }
+        return staged
+    }
+
+    private func snapshot(distance: Double, complete: Bool, staged: Activation.Snapshot? = nil) throws -> BoxSceneSnapshot {
         let sector = Int(distance / Self.sectorWidth)
         let requests = try requests(around: sector)
         guard let player = origin.offset(by: [distance, 0, 0]),
-              let frameOrigin = origin.offset(by: [Double(sector) * Self.sectorWidth, 0, 0]),
+              let frameOrigin = staged?.frameOrigin ?? origin.offset(by: [Double(sector) * Self.sectorWidth, 0, 0]),
               let local = player.relative(to: frameOrigin, maximumAxisOffsetMeters: 8)
         else { throw RenderError.resources }
 
         if asyncLoads == nil { try window.reconcile(requests) { _ in SectorRouteMesh(handle: Self.tile) } }
         let placements = try requests.compactMap { request -> BoxSceneSnapshot.MeshPlacement? in
-            let handle = asyncLoads == nil ? window.payload(for: request.id)?.handle : visibleMesh(for: request.id)
+            let loaded = asyncLoads == nil ? window.payload(for: request.id)?.handle : visibleMesh(for: request.id)
+            let handle = request.id == sector ? staged?.generation.render.payload ?? loaded : loaded
             guard let handle else { return nil }
             guard let offset = request.origin.relative(to: frameOrigin, maximumAxisOffsetMeters: 8) else {
                 throw RenderError.resources
@@ -219,15 +249,35 @@ final class SectorRoute {
         let initial = try snapshot(distance: distance, complete: complete)
         lastReadyRevision = asyncLoads?.revision
         lastInstalledRevision = installedRevision
-        let update: NativeStreetScene.Update = { [self] _, input in advance(input) }
         let scene: NativeStreetScene?
         if installedMeshes == nil {
-            scene = NativeStreetScene(meshTable: table, snapshot: initial, update: update)
+            scene = NativeStreetScene(meshTable: table, snapshot: initial) { [self] _, input in
+                guard let step = propose(input), let view = try? snapshot(distance: step.distance, complete: step.complete)
+                else { return nil }
+                accept(step)
+                return view
+            }
         } else {
             let streaming = NativeStreetScene.MeshStreaming(budgetBytes: meshBudgetBytes) { [self] installed, snapshot in
                 nextMeshChange(installed: installed, snapshot: snapshot)
             }
-            scene = NativeStreetScene(meshTable: table, snapshot: initial, meshStreaming: streaming, update: update)
+            scene = NativeStreetScene(meshTable: table, snapshot: initial, sectorStreaming: streaming) { [self] input in
+                guard let step = propose(input), let staged = try? prepareSector(at: step.distance) else { return nil }
+                let start = Double(staged.generation.manifest.sectorID) * Self.sectorWidth
+                let local = step.distance - start
+                guard staged.generation.collision.payload.contains(local) else { return nil }
+                if activeSector !== staged || Int(distance - start) != Int(local) {
+                    let from = resetPending ? Int(local) : min(Int(Self.sectorWidth) - 1, max(0, Int(distance - start)))
+                    guard case .path = staged.generation.walkability.payload.route(
+                        from: [from, 0], to: [Int(local), 0], maximumExpansions: UInt(Self.sectorWidth)
+                    ) else { return nil }
+                }
+                guard let view = try? snapshot(distance: step.distance, complete: step.complete, staged: staged) else { return nil }
+                return .init(view: view, sector: staged) { [self] accepted in
+                    activeSector = accepted
+                    accept(step)
+                }
+            }
         }
         guard let scene else { throw RenderError.resources }
         return scene
@@ -284,14 +334,14 @@ final class SectorRoute {
             }
         }
 
-        func submit(_ input: NativeStreetFrameInput, start: Double,
+        func submit(_ input: NativeStreetFrameInput, retaining sector: NativeStreetScene.SectorBinding?, start: Double,
                     capture: NativeFrameDiagnosticCaptureSession.SerialReplayCheck) throws -> Bool {
             guard let command = renderer.queue.makeCommandBuffer(),
                   let frame = NativeStreetFrameAttachments(pass: targets.makeScenePass(),
                                                            drawableTexture: targets.output, device: command.device),
                   encoder.encode(renderer: renderer, input: input, frame: frame, slot: 0,
                                  command: command, elapsed: nil) == .scene else { throw RenderError.resources }
-            try stream.trackSubmission(command)
+            try stream.trackSubmission(command, retaining: sector)
             guard capture.submit(input, cpuStart: start, command: command, output: targets.output) else { return false }
             // Host observation after GPU completion and digest drain. No drawable exists.
             settled?.append(CACurrentMediaTime())
@@ -373,7 +423,7 @@ final class SectorRoute {
                           !trace.inputs[tick].reset || (!route.complete && route.sector == 0)
                     else { throw RenderError.badCommand("Streamed replay diverged at input \(tick + 1)") }
                     guard let capture else { return }
-                    guard try output.submit(input, start: start, capture: capture)
+                    guard try output.submit(input, retaining: replay.activeSector, start: start, capture: capture)
                     else { throw RenderError.badCommand("Offscreen replay failed at input \(tick + 1)") }
                 }
                 // Let the fixture's real asynchronous loads settle between sectors, without adding input ticks.
@@ -410,7 +460,12 @@ final class SectorRoute {
             missingPresentationCallbacks: report.missingPresentationCallbacks))
     }
 
-    private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {
+    private struct Step: Sendable {
+        let distance: Double
+        let complete: Bool
+    }
+
+    private func propose(_ input: NativeStreetSceneInput) -> Step? {
         var nextDistance = distance
         var nextComplete = complete
         if input.reset { resetPending = true }
@@ -442,17 +497,19 @@ final class SectorRoute {
         }
         let readyRevision = asyncLoads?.revision
         guard nextDistance != distance || nextComplete != complete || readyRevision != lastReadyRevision
-                || installedRevision != lastInstalledRevision else {
+                || installedRevision != lastInstalledRevision || (installedMeshes != nil && activeSector == nil) else {
             resetPending = false
             return nil
         }
-        guard let candidate = try? snapshot(distance: nextDistance, complete: nextComplete) else { return nil }
-        distance = nextDistance
-        complete = nextComplete
+        return Step(distance: nextDistance, complete: nextComplete)
+    }
+
+    private func accept(_ step: Step) {
+        distance = step.distance
+        complete = step.complete
         resetPending = false
-        lastReadyRevision = readyRevision
+        lastReadyRevision = asyncLoads?.revision
         lastInstalledRevision = installedRevision
-        return candidate
     }
 
     private enum StreamedReplay {
@@ -530,7 +587,7 @@ final class SectorRoute {
             guard renderer.encode(snapshot: snapshot, aspect: 1, pass: bindings.makeScenePass(), command: command)
             else { throw RenderError.resources }
             try bindings.encodeReadback(command)
-            try stream.trackSubmission(command)
+            try stream.trackSubmission(command, retaining: session.activeSector)
             command.commit()
             return command
         }
@@ -547,6 +604,13 @@ final class SectorRoute {
                      releasing fence: (any MTLSharedEvent)? = nil) throws -> Data {
             guard phase == nil || snapshot == nil else {
                 throw RenderError.badCommand("A measured route phase must use the session snapshot")
+            }
+            if snapshot == nil {
+                guard let active = route.activeSector, session.activeSector?.owner === active,
+                      active.generation.manifest.sectorID == UInt64(route.sector),
+                      active.frameOrigin == route.origin.offset(by: [Double(route.sector) * sectorWidth, 0, 0]),
+                      session.snapshot.meshPlacements?.contains(where: { $0.resource == active.generation.render.payload }) == true
+                else { throw RenderError.badCommand("Streamed route and accepted sector diverged") }
             }
             let submittedReplayStep = replayStep
             let command = try submit(to: targets, snapshot: snapshot ?? session.snapshot)
