@@ -40,3 +40,4 @@ Integrate one policy owner with fresh, explicitly sourced telemetry. Verify opti
 ## Follow-up
 
 [ADR 0148](0148-optional-sector-pressure.md) adds an opt-in consumer for caller-designated optional sector generations.
+[ADR 0149](0149-native-resource-pressure-monitor.md) connects macOS pressure events to a host-sampled policy.

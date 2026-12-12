@@ -1,0 +1,139 @@
+import AegisCore
+@testable import AegisPlatform
+import Dispatch
+import XCTest
+
+final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable {
+    private typealias Policy = ResourcePressurePolicy
+    private typealias Monitor = NativeResourcePressureMonitor
+
+    private func ledger(_ size: Int = 400) throws -> ResourceResidencyBudget {
+        ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: size,
+            maximumResidentEstimatedBytes: size, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: size, maximumTotalLogicalBytes: size, maximumLiveLeaseCount: 4)))
+    }
+
+    private func configuration(_ budget: ResourceResidencyBudget, observe: Bool = true) throws -> Policy.Configuration {
+        try XCTUnwrap(.init(budgetLimits: budget.limits,
+                            engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 200, warningBytes: 300,
+                                                                     criticalBytes: 400)),
+                            maximumOptionalAdmissionEstimatedBytes: 100, maximumResidencyReductionEstimatedBytes: 100,
+                            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10,
+                            observesSystemPressure: observe))
+    }
+
+    private func replay(_ budget: ResourceResidencyBudget) throws -> Monitor {
+        Monitor(budget: budget, policy: Policy(configuration: try configuration(budget)), source: nil)
+    }
+
+    func testRealSourceRegistersAndCancelsWithoutRetainingOwner() throws {
+        let budget = try ledger()
+        let config = try configuration(budget)
+        XCTAssertNil(Monitor(budget: try ledger(500), configuration: config))
+        XCTAssertNil(Monitor(budget: budget, configuration: try configuration(budget, observe: false)))
+        let live = try XCTUnwrap(Monitor(budget: budget, configuration: config))
+        XCTAssertNotNil(live.sample())
+        live.stop()
+        live.stop()
+        XCTAssertNil(live.sample())
+
+        let registered = expectation(description: "macOS registered source")
+        let cancelled = expectation(description: "macOS cancelled source")
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical],
+                                                              queue: .global(qos: .utility))
+        source.setRegistrationHandler { registered.fulfill() }
+        source.setCancelHandler { cancelled.fulfill() }
+        var monitor: Monitor? = Monitor(budget: budget, policy: .init(configuration: config), source: source)
+        let owner = { [weak monitor] in monitor }
+        wait(for: [registered], timeout: 3)
+        monitor = nil
+        wait(for: [cancelled], timeout: 3)
+        XCTAssertNil(owner())
+    }
+
+    func testUnknownStartPeakBetweenSamplesAndStickyWarning() throws {
+        let monitor = try replay(ledger())
+        monitor.record([])
+        XCTAssertEqual(monitor.sample(at: 0)?.optionalAdmission, .deferAdmission(.telemetryUnavailable))
+        monitor.record([.warning, .critical])
+        monitor.record(.warning)
+        XCTAssertEqual(monitor.sample(at: 1)?.observedPriority, .critical)
+        XCTAssertEqual(monitor.sample(at: 2)?.observedPriority, .warning)
+        XCTAssertEqual(monitor.sample(at: 3)?.observedPriority, .warning)
+        monitor.record(.normal)
+        XCTAssertEqual(monitor.sample(at: 4)?.status, .recoveryPending)
+        XCTAssertEqual(monitor.sample(at: 11)?.status, .withinBudget)
+        monitor.stop()
+        monitor.record(.critical)
+        XCTAssertNil(monitor.sample(at: 12))
+    }
+
+    func testNormalSignalCannotOverrideLedgerPressure() throws {
+        let budget = try ledger()
+        let monitor = try replay(budget)
+        monitor.record(.normal)
+        let charge = try XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: 300, estimatedByteCount: 300))
+        let lease = try budget.admit(charge, to: .resident)
+        let decision = try XCTUnwrap(monitor.sample(at: 0))
+        XCTAssertEqual(decision.activeSignals, .engineEstimate)
+        XCTAssertEqual(decision.optionalAdmission, .deferAdmission(.warningPressure))
+        XCTAssertEqual(decision.residencyReduction, .request(upToEstimatedBytes: 100))
+        XCTAssertTrue(budget.release(lease))
+        XCTAssertEqual(monitor.sample(at: 5)?.status, .recoveryPending)
+        XCTAssertEqual(monitor.sample(at: 10)?.status, .withinBudget)
+    }
+
+    func testConcurrentDeliverySamplingAndStopCannotRestartMonitor() throws {
+        let monitor = try replay(ledger())
+        DispatchQueue.concurrentPerform(iterations: 256) { index in
+            monitor.record(index == 64 ? .critical : .normal)
+        }
+        XCTAssertEqual(monitor.sample()?.observedPriority, .critical)
+        DispatchQueue.concurrentPerform(iterations: 256) { index in
+            switch index % 4 {
+            case 0: monitor.stop()
+            case 1: monitor.record(.critical)
+            case 2: monitor.record(.normal)
+            default: _ = monitor.sample()
+            }
+        }
+        XCTAssertNil(monitor.sample())
+    }
+
+    func testTransientCriticalEventTrimsOptionalSectorAndRecovers() async throws {
+        typealias Stream = WorldSectorStream<Int, Int>
+        let budget = try ledger()
+        let monitor = try replay(budget)
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let active = Stream.Request(id: 1, origin: origin, residentBytes: 100)
+        let spare = Stream.Request(id: 2, origin: origin, residentBytes: 100)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 2, maximumSectorBytes: 100,
+                                          maximumResidentBytes: 200, maximumConcurrentLoads: 1,
+                                          residencyBudget: budget) { $0.id })
+        func refresh(_ time: UInt64) async throws -> [Stream.Request] {
+            let decision = try XCTUnwrap(monitor.sample(at: time))
+            let target = try await stream.update(required: [active], optional: [spare], pressure: decision)
+            await stream.waitForLoads()
+            return target
+        }
+        monitor.record(.normal)
+        let initial = try await refresh(0)
+        XCTAssertEqual(initial, [active, spare])
+        XCTAssertEqual(budget.snapshot.resident.logicalByteCount, 200)
+        monitor.record(.critical)
+        monitor.record(.normal)
+        let reduced = try await refresh(1)
+        XCTAssertEqual(reduced, [active])
+        XCTAssertEqual(budget.snapshot.resident.logicalByteCount, 100)
+        let payload = await stream.payload(for: active)
+        XCTAssertEqual(payload, 1)
+        let pending = try await refresh(6)
+        XCTAssertEqual(pending, [active])
+        let recovered = try await refresh(11)
+        XCTAssertEqual(recovered, initial)
+        XCTAssertEqual(budget.snapshot.resident.logicalByteCount, 200)
+        try await stream.update([])
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+    }
+}
