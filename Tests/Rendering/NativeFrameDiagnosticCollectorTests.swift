@@ -644,6 +644,82 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
     }
 
+    func testCaptureSessionJoinsCallbacksBeforeReservedFrameTimingIsFinalized() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        let first = try XCTUnwrap(reserveFrame(in: session, routeFrameID: 41, hostTime: 5_060))
+        XCTAssertEqual(session.registerFreshCallbacks(for: first, installGPU: {}, installPresentation: {}), .registered)
+        XCTAssertEqual(session.registerFreshCallbacks(for: first, installGPU: {}, installPresentation: {}),
+                       .rejected(.alreadyRegistered))
+        XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                          for: first.value.frame), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+        XCTAssertTrue(session.resolveFreshFrame(first, outcome: .committed(cpuEndSeconds: 5_060.02)))
+        XCTAssertFalse(session.resolveFreshFrame(first, outcome: .committed(cpuEndSeconds: 5_060.03)))
+
+        let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+            routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+        XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 30, endSeconds: 30.004,
+                                                          for: last.value.frame), .recorded)
+        XCTAssertEqual(session.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken), .recorded)
+
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertTrue(report.captureEvidenceComplete)
+        XCTAssertEqual(report.callbacksReceived, 2)
+        let events = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        let frames = events.filter { $0["type"] as? String == "render" }
+        XCTAssertEqual(frames.compactMap { $0["routeFrameId"] as? String }, ["route-41", "route-42"])
+        let firstRender = try XCTUnwrap(frames.first)
+        XCTAssertEqual(firstRender["cpuEndSeconds"] as? Double, 5_060.02)
+        XCTAssertEqual(firstRender["gpuStartSeconds"] as? Double, 20)
+        let presented = events.filter { $0["type"] as? String == "presented" }
+        XCTAssertEqual(presented.compactMap { $0["presentationToken"] as? String }, ["present-1", "present-2"])
+        let produced = try runLedger(report.ledgerJSONL)
+        XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+        XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+        XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
+    }
+
+    func testCaptureSessionWithholdsLedgerForAbortedOrUnresolvedReservation() throws {
+        for abort in [false, true] {
+            let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+            let frame = try XCTUnwrap(reserveFrame(in: session, routeFrameID: 41, hostTime: 5_060))
+            XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: frame.value.presentationToken), .recorded)
+            if abort {
+                XCTAssertTrue(session.resolveFreshFrame(frame, outcome: .aborted))
+                XCTAssertFalse(session.resolveFreshFrame(frame, outcome: .committed(cpuEndSeconds: 5_060.02)))
+                XCTAssertEqual(session.bridge.recordPresentationTime(5_060.06, for: frame.value.presentationToken),
+                               .rejected(.collectorRejected))
+            }
+            let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+            XCTAssertNotEqual(frame.value.presentationToken.value, last.value.presentationToken.value)
+            XCTAssertEqual(session.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken), .recorded)
+            let report = try XCTUnwrap(finalizedReport(session.finish()))
+            XCTAssertFalse(report.captureEvidenceComplete)
+            XCTAssertFalse(report.serializationFailed)
+            XCTAssertNil(report.ledgerJSONL)
+            XCTAssertEqual(report.renderedFrames, 1)
+            XCTAssertEqual(report.presentationRequests, 1)
+            XCTAssertEqual(report.callbacksReceived, 1)
+            XCTAssertEqual(report.droppedSubmissions, 1)
+            XCTAssertFalse(session.resolveFreshFrame(frame, outcome: .committed(cpuEndSeconds: 5_060.02)))
+        }
+    }
+
+    func testCaptureSessionCommittedReservationKeepsDroppedDrawableMissing() throws {
+        let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        let frame = try XCTUnwrap(reserveFrame(in: session, routeFrameID: 41, hostTime: 5_060))
+        XCTAssertEqual(session.bridge.recordPresentationTime(0, for: frame.value.presentationToken),
+                       .rejected(.drawableNotPresentedOrDropped))
+        XCTAssertTrue(session.resolveFreshFrame(frame, outcome: .committed(cpuEndSeconds: 5_060.02)))
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        XCTAssertFalse(report.captureEvidenceComplete)
+        XCTAssertEqual(report.presentationRequests, 1)
+        XCTAssertEqual(report.missingPresentationCallbacks, 1)
+        let events = try jsonLines(XCTUnwrap(report.ledgerJSONL))
+        XCTAssertEqual(events.compactMap { $0["type"] as? String }, ["render", "summary"])
+    }
+
     func testCaptureSessionDoesNotInventMissingPixelsOrCallbacks() throws {
         let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(),
                                                               routeStartHostTime: 7_000.0,
@@ -962,6 +1038,15 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
               drawableSize: .init(width: 1920, height: 1080),
               internalPixelSHA256: internalPixelSHA256,
               outputPixelSHA256: outputPixelSHA256)
+    }
+
+    private func reserveFrame(in session: NativeFrameDiagnosticCaptureSession, routeFrameID: UInt64, hostTime: Double)
+        -> NativeFrameDiagnosticCaptureSession.RenderReceipt? {
+        session.admitFreshFrame(routeFrameID: routeFrameID, hostMonotonicSeconds: hostTime, cpuStartSeconds: hostTime,
+                               internalSize: .init(width: 1280, height: 720), outputSize: .init(width: 1920, height: 1080),
+                               drawableSize: .init(width: 1920, height: 1080),
+                               internalPixelSHA256: String(repeating: "1", count: 64),
+                               outputPixelSHA256: String(repeating: "2", count: 64))
     }
 
     private func adaptiveMetadata(captureID: UUID = UUID(uuidString: "00000000-0000-4000-8000-000000000093")!)

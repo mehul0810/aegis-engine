@@ -219,6 +219,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         fileprivate let captureID: UUID
         let value: UInt64
         fileprivate let requestedAtSeconds: Double
+        fileprivate let freshFrameIndex: Int?
     }
 
     struct RenderReceipt: Sendable {
@@ -226,8 +227,13 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let presentationToken: PresentationToken
     }
 
+    enum SubmissionOutcome: Sendable {
+        case committed(cpuEndSeconds: Double)
+        case aborted
+    }
+
     struct Report: Sendable {
-        /// Version 1 JSONL accepted by `produce-physical-mac-frame-ledger.py`.
+        /// JSONL accepted by `produce-physical-mac-frame-ledger.py` when render timings are available.
         let ledgerJSONL: Data?
         let finalized: Bool
         let acceptedSubmissions: Int
@@ -278,7 +284,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let presentationToken: UInt64
         let elapsedSeconds: Double
         let cpuStartSeconds: Double
-        let cpuEndSeconds: Double
+        var submissionOutcome: SubmissionOutcome?
         var gpu: GPUSample?
         let internalWidth: Int?
         let internalHeight: Int?
@@ -292,6 +298,16 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let transitionReason: TierTransitionReason?
         let frameOutputMode: OutputMode?
         let reconstructionMethod: String?
+
+        var cpuEndSeconds: Double? {
+            if case .committed(let end)? = submissionOutcome { return end }
+            return nil
+        }
+
+        var isAborted: Bool {
+            if case .aborted? = submissionOutcome { return true }
+            return false
+        }
     }
 
     private struct RepeatRecord {
@@ -358,10 +374,11 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     }
 
     /// Records newly rendered content and creates its first presentation request identity.
-    /// Route time is host-monotonic seconds from route start. CPU values come from the host CPU
-    /// timing source; pixel digests cover decoded pixels, or are nil until actually measured.
+    /// A missing CPU end time reserves the receipt for callback registration before commit.
+    /// The owner must resolve that reservation. Route time is host-monotonic from route start.
+    /// Pixel digests cover decoded pixels, or are nil until measured.
     func recordFreshRender(routeFrameID: UInt64, elapsedSeconds: Double,
-                           cpuStartSeconds: Double, cpuEndSeconds: Double,
+                           cpuStartSeconds: Double, cpuEndSeconds: Double?,
                            internalWidth: Int?, internalHeight: Int?,
                            outputWidth: Int?, outputHeight: Int?,
                            drawableWidth: Int, drawableHeight: Int,
@@ -384,7 +401,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             noteDrop(submission: true)
             return nil
         }
-        guard Self.validPair(cpuStartSeconds, cpuEndSeconds),
+        guard cpuStartSeconds.isFinite, cpuStartSeconds >= 0,
+              cpuEndSeconds.map({ Self.validPair(cpuStartSeconds, $0) }) ?? true,
               Self.validDimension(internalWidth), Self.validDimension(internalHeight),
               Self.validDimension(outputWidth), Self.validDimension(outputHeight),
               drawableWidth > 0, drawableHeight > 0,
@@ -412,12 +430,13 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             return nil
         }
 
-        let frameID = UInt64(frames.count + 1)
+        let frameIndex = frames.count
+        let frameID = UInt64(frameIndex + 1)
         let tokenValue = UInt64(frames.count + repeats.count + 1)
         let identity = FrameIdentity(captureID: captureID, frameID: frameID, routeFrameID: routeFrameID)
         frames.append(FrameRecord(identity: identity, presentationToken: tokenValue,
                                   elapsedSeconds: elapsedSeconds, cpuStartSeconds: cpuStartSeconds,
-                                  cpuEndSeconds: cpuEndSeconds, gpu: nil,
+                                  submissionOutcome: cpuEndSeconds.map { .committed(cpuEndSeconds: $0) }, gpu: nil,
                                   internalWidth: internalWidth, internalHeight: internalHeight,
                                   outputWidth: outputWidth, outputHeight: outputHeight,
                                   drawableWidth: drawableWidth, drawableHeight: drawableHeight,
@@ -435,7 +454,32 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         }
         return RenderReceipt(frame: identity,
                              presentationToken: PresentationToken(captureID: captureID, value: tokenValue,
-                                                                  requestedAtSeconds: elapsedSeconds))
+                                                                  requestedAtSeconds: elapsedSeconds,
+                                                                  freshFrameIndex: frameIndex))
+    }
+
+    /// Settles a pending receipt exactly once. Callback outcomes already joined to the slot
+    /// remain available after commit. An abort cannot be converted into a committed frame.
+    func resolveFreshRender(_ frame: FrameIdentity, outcome: SubmissionOutcome) -> Bool {
+        guard admissionGate.enter() else { return false }
+        defer { admissionGate.leave() }
+        guard lock.try() else {
+            noteDrop()
+            return false
+        }
+        defer { lock.unlock() }
+        guard frame.captureID == captureID, frame.frameID > 0, frame.frameID <= UInt64(frames.count) else {
+            return false
+        }
+        let index = Int(frame.frameID - 1)
+        guard frames[index].identity == frame, frames[index].submissionOutcome == nil else { return false }
+        if case let .committed(end) = outcome, !Self.validPair(frames[index].cpuStartSeconds, end) {
+            OSAtomicIncrement64Barrier(&invalidPairCount)
+            noteDrop()
+            return false
+        }
+        frames[index].submissionOutcome = outcome
+        return true
     }
 
     /// Associates an actual command-buffer GPU timing pair with a submitted frame. Missing GPU
@@ -478,7 +522,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             return false
         }
         let index = Int(frame.frameID - 1)
-        guard frames[index].gpu == nil else {
+        guard !frames[index].isAborted, frames[index].gpu == nil else {
             OSAtomicIncrement64Barrier(&invalidPairCount)
             noteDrop()
             return false
@@ -521,6 +565,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
         } ?? false
         guard record.identity == frame,
+              !record.isAborted,
               tokenMatchesFrame,
               record.internalTierID != nil,
               record.internalWidth == internalWidth, record.internalHeight == internalHeight,
@@ -575,6 +620,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         guard frame.captureID == captureID, frame.frameID > 0,
               frame.frameID <= UInt64(frames.count),
               frames[Int(frame.frameID - 1)].identity == frame,
+              frames[Int(frame.frameID - 1)].cpuEndSeconds != nil,
               drawableWidth > 0, drawableHeight > 0,
               elapsedSeconds >= frames[Int(frame.frameID - 1)].elapsedSeconds else {
             OSAtomicIncrement64Barrier(&invalidPairCount)
@@ -590,7 +636,8 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         repeats.append(RepeatRecord(identity: frame, presentationToken: tokenValue,
                                     elapsedSeconds: elapsedSeconds,
                                     drawableWidth: drawableWidth, drawableHeight: drawableHeight))
-        return PresentationToken(captureID: captureID, value: tokenValue, requestedAtSeconds: elapsedSeconds)
+        return PresentationToken(captureID: captureID, value: tokenValue, requestedAtSeconds: elapsedSeconds,
+                                 freshFrameIndex: nil)
     }
 
     /// Records only an actual display-presented callback supplied by the host. The timestamp
@@ -609,7 +656,10 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             return false
         }
         guard token.captureID == captureID, token.value > 0,
-              token.value <= UInt64(frames.count + repeats.count) else {
+              token.value <= UInt64(frames.count + repeats.count),
+              token.freshFrameIndex.map({ index in
+                  frames.indices.contains(index) && frames[index].presentationToken == token.value && !frames[index].isAborted
+              }) ?? true else {
             OSAtomicIncrement64Barrier(&invalidPairCount)
             noteDrop()
             return false
@@ -668,17 +718,22 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             return nil
         }
         isFinalized = true
-        let frames = self.frames
+        let reservedFrames = self.frames
         let repeats = self.repeats
-        let callbacks = self.callbacks
+        let observedCallbacks = self.callbacks
         let pixelSamples = self.pixelSamples
         let segmentBreaks = segmentBreakCount
-        let dropped = lossSnapshot.events
-        let droppedSubmissions = lossSnapshot.submissions
         let invalidTimestamps = UInt64(max(0, OSAtomicAdd64Barrier(0, &invalidTimestampCount)))
         let invalidPairs = UInt64(max(0, OSAtomicAdd64Barrier(0, &invalidPairCount)))
         lock.unlock()
 
+        let uncommitted = reservedFrames.lazy.filter { $0.cpuEndSeconds == nil }.count
+        let frames = uncommitted == 0 ? reservedFrames : reservedFrames.filter { $0.cpuEndSeconds != nil }
+        let dropped = lossSnapshot.events + UInt64(uncommitted)
+        let droppedSubmissions = lossSnapshot.submissions + UInt64(uncommitted)
+        let requestByToken = Self.requestsByToken(frames: frames, repeats: repeats)
+        let callbacks = uncommitted == 0 ? observedCallbacks
+            : observedCallbacks.filter { requestByToken[$0.presentationToken] != nil }
         let missingGPU = frames.lazy.filter { $0.gpu == nil }.count
         let missingPixelDigests = metadata.adaptiveCapturePolicy == nil
             ? frames.lazy.filter { $0.internalPixelSHA256 == nil || $0.outputPixelSHA256 == nil }.count
@@ -689,7 +744,6 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         let invalidFrames = Self.invalidFrameCount(frames, target: metadata.target,
                                                    adaptivePolicy: metadata.adaptiveCapturePolicy)
         let frameWindowCovered = Self.coversMeasuredWindow(frames.map(\.elapsedSeconds))
-        let requestByToken = Self.requestsByToken(frames: frames, repeats: repeats)
         let invalidPresentations = Self.invalidPresentationCount(callbacks, requests: requestByToken,
                                                                  target: metadata.target)
         let visualSampleStatus = Self.visualSampleStatus(pixelSamples, frames: frames, repeats: repeats,
@@ -699,15 +753,15 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             callbacks.filter { requestByToken[$0.presentationToken] != nil }
                 .map(\.presentedAtSeconds)
         )
-        let encoded: Data?
-        do {
-            encoded = try Self.encodeLedger(metadata: metadata, frames: frames, repeats: repeats,
-                                            callbacks: callbacks, pixelSamples: pixelSamples,
-                                            segmentBreaks: segmentBreaks,
-                                            droppedEvents: dropped, invalidTimestamps: invalidTimestamps,
-                                            invalidPairs: invalidPairs)
-        } catch {
-            encoded = nil
+        // The v1/v2 streams require a measured CPU end and contiguous frame IDs. A reservation
+        // that never committed cannot be serialized under those identities.
+        var encoded: Data? = nil
+        if uncommitted == 0 {
+            encoded = try? Self.encodeLedger(metadata: metadata, frames: frames, repeats: repeats,
+                                             callbacks: callbacks, pixelSamples: pixelSamples,
+                                             segmentBreaks: segmentBreaks,
+                                             droppedEvents: dropped, invalidTimestamps: invalidTimestamps,
+                                             invalidPairs: invalidPairs)
         }
         return Report(ledgerJSONL: encoded, finalized: true,
                       acceptedSubmissions: requestCount, renderedFrames: frames.count,
@@ -724,7 +778,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
                       presentationWindowCovered: presentationWindowCovered,
                       droppedEvents: dropped, droppedSubmissions: droppedSubmissions,
                       invalidTimestamps: invalidTimestamps, invalidPairs: invalidPairs,
-                      segmentBreaks: segmentBreaks, serializationFailed: encoded == nil,
+                      segmentBreaks: segmentBreaks, serializationFailed: uncommitted == 0 && encoded == nil,
                       adaptiveCapture: metadata.adaptiveCapturePolicy != nil)
     }
 
@@ -991,10 +1045,11 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
         try appendLine(Header(metadata))
         for frame in frames {
+            guard let end = frame.cpuEndSeconds else { throw EncodingError.uncommittedFrame }
             if metadata.adaptiveCapturePolicy == nil {
-                try appendLine(RenderEvent(frame))
+                try appendLine(RenderEvent(frame, cpuEndSeconds: end))
             } else {
-                try appendLine(AdaptiveRenderEvent(frame))
+                try appendLine(AdaptiveRenderEvent(frame, cpuEndSeconds: end))
             }
         }
         for repeated in repeats {
@@ -1038,6 +1093,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
     private enum EncodingError: Error {
         case eventStreamTooLarge
+        case uncommittedFrame
     }
 
     private struct Header: Encodable {
@@ -1192,13 +1248,13 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             case internalPixelSha256, outputPixelSha256
         }
 
-        init(_ frame: FrameRecord) {
+        init(_ frame: FrameRecord, cpuEndSeconds: Double) {
             frameId = frame.identity.frameID
             routeFrameId = "route-\(frame.identity.routeFrameID)"
             presentationToken = "present-\(frame.presentationToken)"
             elapsedSeconds = frame.elapsedSeconds
             cpuStartSeconds = frame.cpuStartSeconds
-            cpuEndSeconds = frame.cpuEndSeconds
+            self.cpuEndSeconds = cpuEndSeconds
             gpuStartSeconds = frame.gpu?.startSeconds
             gpuEndSeconds = frame.gpu?.endSeconds
             internalWidth = frame.internalWidth
@@ -1298,13 +1354,13 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
             case reconstructionMethod
         }
 
-        init(_ frame: FrameRecord) {
+        init(_ frame: FrameRecord, cpuEndSeconds: Double) {
             frameId = frame.identity.frameID
             routeFrameId = "route-\(frame.identity.routeFrameID)"
             presentationToken = "present-\(frame.presentationToken)"
             elapsedSeconds = frame.elapsedSeconds
             cpuStartSeconds = frame.cpuStartSeconds
-            cpuEndSeconds = frame.cpuEndSeconds
+            self.cpuEndSeconds = cpuEndSeconds
             gpuStartSeconds = frame.gpu?.startSeconds
             gpuEndSeconds = frame.gpu?.endSeconds
             gpuCompletedAtRouteSeconds = frame.gpu?.completedAtRouteSeconds

@@ -214,6 +214,15 @@ the supplied host, route, or asset rights are genuine. Its default maximum is
 remains diagnostic until the offline producer and physical-bundle evaluator
 accept all required evidence.
 
+The module-internal `admitFreshFrame` can reserve a receipt before commit.
+The caller registers callbacks with that receipt and calls `resolveFreshFrame`
+with the measured CPU end time after commit, or reports an abort. GPU and
+presentation callbacks can join the reserved slot before that timing arrives.
+Each reservation settles once. An aborted or unresolved reservation counts as
+a dropped submission and withholds JSONL. The v1 and v2 formats require
+measured CPU end times and contiguous frame IDs. A committed frame whose
+drawable was dropped still has a render row and a missing presentation.
+
 `finish()` closes admission and allows at most 250 ms for already-admitted
 record and handler-registration calls to leave. If it returns `timedOut`, it
 emits no report and keeps the session closed; call it again after those calls
@@ -230,11 +239,9 @@ and exhausted inputs carry no identity. Headless tests exercise the snapshot
 handoff and the probe's identity rules with synthetic callbacks.
 
 The full capture needs a route owner that supplies the capture metadata and
-drives the 60–240 second measurement window. At the `.scene` submission in
-[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift), it needs to
-reserve the frame receipt and register the callbacks before `command.commit()`,
-then attach the measured CPU end time after commit. The current session
-requires the complete CPU timing pair to issue the receipt. The short probe
+drives the 60–240 second measurement window. The `.scene` submission in
+[`NativeStreetApp`](../../Sources/Platform/NativeStreetApp.swift) still needs to
+call the two-phase session handoff around `command.commit()`. The short probe
 uses its own presentation counter.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.

@@ -470,19 +470,37 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     /// Records only values supplied by the route. Missing dimensions or pixel digests remain
     /// missing evidence and are reported as incomplete; the session does not synthesize them.
     public func recordFreshFrame(_ input: FrameInput) -> RenderReceipt? {
+        admitFreshFrame(routeFrameID: input.routeFrameID, hostMonotonicSeconds: input.hostMonotonicSeconds,
+                        cpuStartSeconds: input.cpuStartSeconds, cpuEndSeconds: input.cpuEndSeconds,
+                        internalSize: input.internalSize, outputSize: input.outputSize, drawableSize: input.drawableSize,
+                        internalPixelSHA256: input.internalPixelSHA256, outputPixelSHA256: input.outputPixelSHA256)
+    }
+
+    /// With no CPU end, reserves a receipt that can register callbacks before the caller commits.
+    /// The caller then resolves the same receipt with the measured end time or an abort.
+    func admitFreshFrame(routeFrameID: UInt64, hostMonotonicSeconds: CFTimeInterval,
+                         cpuStartSeconds: Double, cpuEndSeconds: Double? = nil,
+                         internalSize: Dimensions?, outputSize: Dimensions?, drawableSize: Dimensions,
+                         internalPixelSHA256: String?, outputPixelSHA256: String?) -> RenderReceipt? {
         guard callbackAdmission.beginRecord() else { return nil }
-        let elapsedSeconds = input.hostMonotonicSeconds - routeStartHostTime
+        let elapsedSeconds = hostMonotonicSeconds - routeStartHostTime
         let value = collector.recordFreshRender(
-            routeFrameID: input.routeFrameID, elapsedSeconds: elapsedSeconds,
-            cpuStartSeconds: input.cpuStartSeconds, cpuEndSeconds: input.cpuEndSeconds,
-            internalWidth: input.internalSize?.width, internalHeight: input.internalSize?.height,
-            outputWidth: input.outputSize?.width, outputHeight: input.outputSize?.height,
-            drawableWidth: input.drawableSize.width, drawableHeight: input.drawableSize.height,
-            internalPixelSHA256: input.internalPixelSHA256, outputPixelSHA256: input.outputPixelSHA256
+            routeFrameID: routeFrameID, elapsedSeconds: elapsedSeconds,
+            cpuStartSeconds: cpuStartSeconds, cpuEndSeconds: cpuEndSeconds,
+            internalWidth: internalSize?.width, internalHeight: internalSize?.height,
+            outputWidth: outputSize?.width, outputHeight: outputSize?.height,
+            drawableWidth: drawableSize.width, drawableHeight: drawableSize.height,
+            internalPixelSHA256: internalPixelSHA256, outputPixelSHA256: outputPixelSHA256
         )
         let receipt = value.map(RenderReceipt.init)
         callbackAdmission.finishFreshRecord(value)
         return receipt
+    }
+
+    func resolveFreshFrame(_ receipt: RenderReceipt, outcome: NativeFrameDiagnosticCollector.SubmissionOutcome) -> Bool {
+        guard callbackAdmission.beginRecord() else { return false }
+        defer { callbackAdmission.finishRecord() }
+        return collector.resolveFreshRender(receipt.value.frame, outcome: outcome)
     }
 
     /// Records a display request that reuses a previously accepted rendered frame identity.
