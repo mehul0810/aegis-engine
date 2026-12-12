@@ -1713,6 +1713,88 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
     }
 
+    func testLateCallbacksFromInterruptedCaptureCannotSettleRestartedReplay() async throws {
+        typealias Session = NativeFrameDiagnosticCaptureSession
+        let metadata = sessionMetadata()
+        // Reuse even the synthetic clock origin. Only capture ownership distinguishes these receipts.
+        func startReplay() throws -> (Session, Session.RenderReceipt) {
+            let session = try Session(metadata: metadata, routeStartHostTime: 5_000, maximumRequests: 2)
+            let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 41, hostTime: 5_060, cpuStart: 5_060)))
+            let last = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
+                routeFrameID: 42, hostTime: 5_239.8, cpuStart: 5_239.8)))
+            for receipt in [first, last] {
+                XCTAssertEqual(session.registerFreshCallbacks(for: receipt, installGPU: {}, installPresentation: {}),
+                               .registered)
+            }
+            XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: 10, endSeconds: 10.004,
+                                                               for: first.value.frame), .recorded)
+            XCTAssertEqual(session.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
+            return (session, last)
+        }
+
+        let (interrupted, stale) = try startReplay()
+        XCTAssertTrue(interrupted.recordSegmentBreak())
+        let frozen = try XCTUnwrap(finalizedReport(interrupted.finish()))
+        XCTAssertFalse(frozen.captureEvidenceComplete)
+        XCTAssertEqual(frozen.segmentBreaks, 1)
+        XCTAssertEqual(frozen.missingGPUCompletions, 1)
+        XCTAssertEqual(frozen.missingPresentationCallbacks, 1)
+
+        var control: Data?
+        for injectLateCallbacks in [false, true] {
+            let (fresh, current) = try startReplay()
+            XCTAssertEqual(current.value.frame.frameID, stale.value.frame.frameID)
+            XCTAssertEqual(current.value.frame.routeFrameID, stale.value.frame.routeFrameID)
+            XCTAssertEqual(current.value.presentationToken.value, stale.value.presentationToken.value)
+            XCTAssertNotEqual(current.value.frame, stale.value.frame)
+            XCTAssertNotEqual(current.value.presentationToken, stale.value.presentationToken)
+
+            if injectLateCallbacks {
+                let registration = fresh.registerFreshCallbacks(for: stale,
+                    installGPU: { XCTFail("Installed stale GPU handler") },
+                    installPresentation: { XCTFail("Installed stale presentation handler") })
+                XCTAssertEqual(registration, .rejected(.unacceptedReceipt))
+                // Metal handlers retain their original bridge. Deliver otherwise valid times after restart.
+                XCTAssertEqual(interrupted.bridge.recordGPUCompletion(status: .completed, startSeconds: 15,
+                                                                       endSeconds: 15.004, for: stale.value.frame),
+                               .rejected(.collectorRejected))
+                XCTAssertEqual(interrupted.bridge.recordPresentationTime(5_239.9, for: stale.value.presentationToken),
+                               .rejected(.collectorRejected))
+                XCTAssertEqual(interrupted.postCutoffRejections, 2)
+                guard case .alreadyFinalized = interrupted.finish() else { return XCTFail("Reopened old capture") }
+            }
+
+            XCTAssertEqual(fresh.bridge.recordGPUCompletion(status: .completed, startSeconds: 20, endSeconds: 20.004,
+                                                             for: current.value.frame), .recorded)
+            let pending = await fresh.finishAfterCallbacks(by: .now())
+            XCTAssertNil(pending, "Only the current presentation can settle the new capture")
+            XCTAssertEqual(fresh.bridge.recordPresentationTime(5_239.95, for: current.value.presentationToken), .recorded)
+            let result = await fresh.finishAfterCallbacks(by: .now())
+            let report = try XCTUnwrap(finalizedReport(XCTUnwrap(result)))
+            XCTAssertTrue(report.captureEvidenceComplete)
+            XCTAssertEqual(report.callbacksReceived, 2)
+            XCTAssertEqual(fresh.postCutoffRejections, 0)
+            let ledger = try XCTUnwrap(report.ledgerJSONL)
+            if injectLateCallbacks {
+                let baseline = try XCTUnwrap(control)
+                XCTAssertEqual(ledger, baseline)
+                let produced = try runLedger(ledger)
+                XCTAssertEqual(produced.exitCode, 0, produced.stderr)
+                XCTAssertEqual(produced.evidence["evidenceScope"] as? String, "synthetic")
+                print("Synthetic replay restart: oldRejections=\(interrupted.postCutoffRejections) "
+                      + "freshCallbacks=\(report.callbacksReceived) identicalLedger=\(ledger == baseline)")
+            } else {
+                control = ledger
+            }
+        }
+        let rejected = try runLedger(frozen.ledgerJSONL)
+        XCTAssertEqual(rejected.exitCode, 2)
+        let diagnostics = try XCTUnwrap(rejected.evidence["diagnostics"] as? [[String: Any]])
+        let codes = Set(diagnostics.compactMap { $0["code"] as? String })
+        XCTAssertTrue(codes.isSuperset(of: ["terminal_summary_segmentbreaks_nonzero", "gpu_timing_missing", "missing_callbacks"]))
+    }
+
     func testCaptureSessionCallbackDrainSettlesDroppedDrawableWithoutCompletingLedger() async throws {
         let session = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
         let first = try XCTUnwrap(session.recordFreshFrame(sessionFrame(
