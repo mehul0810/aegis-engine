@@ -1243,6 +1243,119 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                        "Retry teardown must return to the same zero-reservation baseline.")
     }
 
+    /// Runs 16 cycles normally. Set AEGIS_RESIZE_STRESS_SECONDS=180 for a timed,
+    /// offscreen M1 Max diagnostic. Pressure below is a target-budget limit,
+    /// not an induced macOS memory-pressure event.
+    func testRepeatedGraphTargetResizeBudgetPressureAndRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
+            throw XCTSkip("Metal and shared events are required for resize stress.")
+        }
+        let longRun = ProcessInfo.processInfo.environment["AEGIS_RESIZE_STRESS_SECONDS"] == "180"
+        let allocationLimit = 1_048_576
+        let probeBudget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: allocationLimit)
+        func measureTarget(_ extent: Int) throws -> Int {
+            var target: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+                device: device, colorPixelFormat: .bgra8Unorm_srgb, width: extent, height: extent,
+                allocationBudgetBytes: allocationLimit, residencyBudget: probeBudget)
+            let bytes = try XCTUnwrap(target).allocatedByteCount
+            target = nil
+            return bytes
+        }
+        let smallBytes = try measureTarget(64)
+        let largeBytes = try measureTarget(96)
+        XCTAssertEqual(probeBudget.reservedByteCount, 0)
+        let residencyLimit = smallBytes + largeBytes
+        let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: residencyLimit)
+        let meshID = identifier(7)
+        let renderer = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))])
+        let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
+                                    instances: [makeInstance(20, mesh: meshID.rawValue, x: 0, mask: 1)])
+        let before = MetalMemorySample(device: device)
+        var peakMetalBytes = before.metalAllocatedBytes
+        var peakProcessBytes = before.processPhysicalFootprintBytes ?? 0
+        var cycles = 0
+        var delayedReleases = 0
+        var longestObservedWait = 0.0
+        // Metal textures and heaps can outlive the renderer's completion callback.
+        // Keep the full charge until those owners actually release their references.
+        func requireReservation(_ expected: Int) throws {
+            let initial = budget.reservedByteCount
+            if initial != expected {
+                XCTAssertGreaterThan(initial, expected)
+                delayedReleases += 1
+                let start = ProcessInfo.processInfo.systemUptime
+                while budget.reservedByteCount > expected, ProcessInfo.processInfo.systemUptime - start < 1 {
+                    Thread.sleep(forTimeInterval: 0.0001)
+                }
+                longestObservedWait = max(longestObservedWait, ProcessInfo.processInfo.systemUptime - start)
+            }
+            guard budget.reservedByteCount == expected else {
+                throw RenderError.badCommand("Resize did not recover to the expected reservation of \(expected) bytes")
+            }
+        }
+        var lastReport = ProcessInfo.processInfo.systemUptime
+        let started = lastReport
+        let maximumCycles = 1_000_000
+        func sample() {
+            let current = MetalMemorySample(device: device)
+            peakMetalBytes = max(peakMetalBytes, current.metalAllocatedBytes)
+            peakProcessBytes = max(peakProcessBytes, current.processPhysicalFootprintBytes ?? 0)
+        }
+        while cycles < maximumCycles && (longRun ? ProcessInfo.processInfo.systemUptime - started < 180 : cycles < 16) {
+            try autoreleasepool {
+                let nextGate = UInt64(cycles + 1)
+                defer { gate.signaledValue = nextGate }
+                var original: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+                    device: device, colorPixelFormat: .bgra8Unorm_srgb, width: 64, height: 64,
+                    allocationBudgetBytes: allocationLimit, residencyBudget: budget)
+                let frame = try renderer.beginFrame()
+                try frame.wait(for: gate, value: nextGate)
+                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                        renderTargets: try XCTUnwrap(original), frame: frame)
+                try frame.submit()
+                var resized: SceneSnapshotRenderTargetSet? = try XCTUnwrap(original).resized(width: 96, height: 96)
+                original = nil
+                XCTAssertEqual(budget.reservedByteCount, residencyLimit)
+                XCTAssertThrowsError(try XCTUnwrap(resized).resized(width: 64, height: 64)) { error in
+                    XCTAssertEqual(error as? SceneSnapshotRenderTargetError,
+                                   .residencyBudgetExceeded(limit: residencyLimit))
+                }
+                XCTAssertEqual(budget.reservedByteCount, residencyLimit)
+                sample()
+                gate.signaledValue = nextGate
+                try frame.waitUntilCompleted()
+                XCTAssertEqual(frame.status, .completed)
+                try requireReservation(largeBytes)
+                var retry: SceneSnapshotRenderTargetSet? = try XCTUnwrap(resized).resized(width: 64, height: 64)
+                XCTAssertEqual(budget.reservedByteCount, residencyLimit)
+                let retryFrame = try renderer.beginFrame()
+                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                        renderTargets: try XCTUnwrap(retry), frame: retryFrame)
+                try retryFrame.submit()
+                try retryFrame.waitUntilCompleted()
+                XCTAssertEqual(retryFrame.status, .completed)
+                resized = nil
+                retry = nil
+            }
+            try requireReservation(0)
+            sample()
+            cycles += 1
+            let now = ProcessInfo.processInfo.systemUptime
+            if longRun && now - lastReport >= 30 {
+                print("Resize budget replay elapsed=\(Int(now - started))s cycles=\(cycles) peakReservation=\(budget.peakReservedByteCount) peakMetal=\(peakMetalBytes) peakProcess=\(peakProcessBytes)")
+                lastReport = now
+            }
+        }
+        let after = MetalMemorySample(device: device)
+        XCTAssertGreaterThan(cycles, 0)
+        XCTAssertEqual(budget.peakReservedByteCount, residencyLimit)
+        XCTAssertEqual(budget.reservedByteCount, 0)
+        if longRun { XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - started, 180) }
+        print("Resize budget replay device=\(device.name) seconds=\(ProcessInfo.processInfo.systemUptime - started) cycles=\(cycles) delayedReleases=\(delayedReleases) maxWaitMS=\(longestObservedWait * 1000) reservationPeak=\(budget.peakReservedByteCount) reservationEnd=\(budget.reservedByteCount) metalBefore=\(before.metalAllocatedBytes) metalPeak=\(peakMetalBytes) metalEnd=\(after.metalAllocatedBytes) processBefore=\(before.processPhysicalFootprintBytes.map(String.init) ?? "unavailable") processPeak=\(peakProcessBytes) processEnd=\(after.processPhysicalFootprintBytes.map(String.init) ?? "unavailable")")
+    }
+
     func testScheduledResolveBindsBothMetalReadbacksToTheSubmittedFrame() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device for paired readback.") }
         let size = 128
