@@ -1,6 +1,7 @@
 import AegisCore
 @testable import AegisPlatform
 import Dispatch
+import Metal
 import XCTest
 
 final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable {
@@ -25,6 +26,75 @@ final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable 
 
     private func replay(_ budget: ResourceResidencyBudget) throws -> Monitor {
         Monitor(budget: budget, policy: Policy(configuration: try configuration(budget)), source: nil)
+    }
+
+    private func measured(_ budget: ResourceResidencyBudget, observe: Bool = false) throws -> Policy.Configuration {
+        let thresholds = try XCTUnwrap(Policy.ByteThresholds(lowWaterBytes: 100, warningBytes: 200,
+                                                              criticalBytes: 300))
+        return try XCTUnwrap(.init(budgetLimits: budget.limits, engineEstimateThresholds: thresholds,
+                                   maximumOptionalAdmissionEstimatedBytes: 100,
+                                   maximumResidencyReductionEstimatedBytes: 100,
+                                   minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 10,
+                                   processFootprintThresholds: thresholds, metalAllocationThresholds: thresholds,
+                                   observesSystemPressure: observe))
+    }
+
+    func testFailedReadingClearsOnlyCurrentValueAndRestartsRecovery() throws {
+        let budget = try ledger()
+        let policy = Policy(configuration: try measured(budget))
+        let readings = LockedReadings()
+        let monitor = Monitor(budget: budget, policy: policy, source: nil) { readings.next() }
+        let peak = try XCTUnwrap(monitor.observe(at: 0))
+        XCTAssertEqual(peak.decision.activeSignals, [.metalAllocation, .processFootprint])
+        XCTAssertEqual(peak.decision.priority, .critical)
+        XCTAssertEqual(monitor.sample(at: 5)?.recoverySamples, 1)
+        let missing = try XCTUnwrap(monitor.observe(at: 10))
+        XCTAssertNil(missing.residency.processPhysicalFootprintBytes)
+        XCTAssertEqual(missing.residency.peakProcessPhysicalFootprintBytes, 300)
+        XCTAssertEqual(missing.residency.metalDeviceAllocationBytes, 90)
+        XCTAssertEqual(missing.decision.missingSignals, .processFootprint)
+        XCTAssertEqual(missing.decision.recoverySamples, 0)
+        XCTAssertEqual(monitor.sample(at: 11)?.status, .recoveryPending)
+        XCTAssertEqual(monitor.sample(at: 12)?.status, .withinBudget)
+        XCTAssertEqual(peak.residency.processPhysicalFootprintBytes, 300)
+        XCTAssertEqual(budget.snapshot.peakMetalDeviceAllocationBytes, 200)
+        monitor.stop()
+        XCTAssertNil(monitor.observe())
+    }
+
+    private final class LockedReadings: @unchecked Sendable {
+        private let lock = NSLock()
+        private var index = 0
+        func next() -> (UInt64?, UInt64?) {
+            lock.withLock {
+                defer { index += 1 }
+                switch index {
+                case 0: return (300, 200)
+                case 2: return (nil, 90)
+                default: return (100, 100)
+                }
+            }
+        }
+    }
+
+    func testDeviceSamplingUsesRealCountersAndHonorsExplicitSignalSelection() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let budget = try ledger()
+        let config = try measured(budget)
+        XCTAssertNil(Monitor(budget: try ledger(600), configuration: config, device: device))
+        XCTAssertNil(Monitor(budget: budget, configuration: try configuration(budget), device: device))
+        let monitor = try XCTUnwrap(Monitor(budget: budget, configuration: config, device: device))
+        let sample = try XCTUnwrap(monitor.observe())
+        XCTAssertEqual(sample.residency, budget.snapshot)
+        XCTAssertGreaterThan(try XCTUnwrap(sample.residency.processPhysicalFootprintBytes), 0)
+        XCTAssertNotNil(sample.residency.metalDeviceAllocationBytes)
+        XCTAssertTrue(sample.decision.activeSignals.contains(.processFootprint))
+        XCTAssertTrue(sample.decision.missingSignals.isEmpty)
+        let strict = Monitor(budget: budget, policy: Policy(configuration: try measured(budget, observe: true)),
+                             source: nil) { (0, 0) }
+        XCTAssertEqual(strict.sample()?.missingSignals, .systemPressure)
+        strict.record(.critical)
+        XCTAssertEqual(strict.sample()?.activeSignals, .systemPressure)
     }
 
     func testRealSourceRegistersAndCancelsWithoutRetainingOwner() throws {

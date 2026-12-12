@@ -329,6 +329,10 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
     public func record(_ measurement: ResourceResidencyMeasurement) {
         lock.lock()
         defer { lock.unlock() }
+        recordLocked(measurement)
+    }
+
+    private func recordLocked(_ measurement: ResourceResidencyMeasurement) {
         switch measurement.source {
         case .processPhysicalFootprint:
             processPhysicalFootprintBytes = measurement.byteCount
@@ -342,6 +346,26 @@ public final class ResourceResidencyBudget: @unchecked Sendable {
     public var snapshot: ResourceResidencyBudgetSnapshot {
         lock.lock()
         defer { lock.unlock() }
+        return snapshotLocked()
+    }
+
+    /// Replace both readings and capture the ledger in one critical section.
+    /// A failed read invalidates the current value but preserves its high-water mark.
+    package func snapshot(processBytes: UInt64?, metalBytes: UInt64?) -> ResourceResidencyBudgetSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        processPhysicalFootprintBytes = nil
+        metalDeviceAllocationBytes = nil
+        if let processBytes {
+            recordLocked(.init(source: .processPhysicalFootprint, byteCount: processBytes))
+        }
+        if let metalBytes {
+            recordLocked(.init(source: .metalDeviceAllocation, byteCount: metalBytes))
+        }
+        return snapshotLocked()
+    }
+
+    private func snapshotLocked() -> ResourceResidencyBudgetSnapshot {
         let phaseUsage = Dictionary(uniqueKeysWithValues: counters.map { ($0.key, $0.value.usage) })
         return ResourceResidencyBudgetSnapshot(
             phases: phaseUsage,
