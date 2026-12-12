@@ -168,6 +168,11 @@ final class EntityRegistry {
                                      activeEntities: activeEntities)
     }
 
+    /// Counts all cell members without creating a query snapshot.
+    func candidateCount(in cellID: EntityCellID) -> Int {
+        slotsByCell[cellID]?.count ?? 0
+    }
+
     /// Queues destruction for the next explicit drain, preserving insertion order.
     /// The target must be live when queued. It is checked again when the queue is drained.
     func enqueueDestroy(_ entity: EntityHandle) throws {
