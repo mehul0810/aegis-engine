@@ -339,7 +339,7 @@ import PackageDescription
 
 let package = Package(
     name: "AegisCandidateConsumer",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS(.v14)],
     dependencies: [
         .package(name: "aegis-engine", path: "candidate-engine")
     ],

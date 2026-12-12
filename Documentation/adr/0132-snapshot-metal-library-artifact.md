@@ -6,7 +6,7 @@
 
 Run `python3 Scripts/snapshot-metallib.py build <new-directory>` with an installed Xcode Metal compiler. The parent directory must exist. The builder copies the exact reviewed bytes of `Shaders/Geometry/Street.metal` to a fresh build directory, gives the compiler fixed relative paths and a fresh module cache, then publishes the completed directory in one rename. An unsuccessful compile can be retried with the same destination. The existing all-shader AIR compilation check serves a separate CI purpose.
 
-The single-source Metal driver compiles and links with `-target air64-apple-macos26.0 -std=metal3.1`. This selects a GPU intermediate representation and deployment floor for an arm64 macOS 26 consumer. Pin the Xcode build, SDK build and Metal compiler version in the release build environment. A toolchain change requires two clean builds and a new reviewed library digest before updating the package pin.
+The single-source Metal driver compiles and links with `-target air64-apple-macos14.0 -std=metal3.1`. This selects a GPU intermediate representation and deployment floor for an arm64 macOS 14 consumer. Pin the Xcode build, SDK build and Metal compiler version in the release build environment. A toolchain change requires two clean builds and a new reviewed library digest before updating the package pin.
 
 The proposed package uses two fixed resources.
 
@@ -38,7 +38,7 @@ python3 Scripts/snapshot-metallib.py build "$work/library"
 # ABI 3 pin from the 2026-12-05 reproducibility check below.
 pin=d490dfb163e9e13b71cba351b2f2aaaf4ff1fe80b7a9ac1d320c13b0682e6151
 python3 Scripts/snapshot-metallib.py verify "$work/library" --expected-sha256 "$pin"
-xcrun --sdk macosx swiftc -j 2 -target arm64-apple-macos26.0 \
+xcrun --sdk macosx swiftc -j 2 -target arm64-apple-macos14.0 \
   -module-cache-path "$work/swift-cache" Scripts/probe-snapshot-metallib.swift -o "$work/probe"
 python3 Scripts/snapshot-metallib.py verify "$work/library" --expected-sha256 "$pin" \
   --device-probe "$work/probe"

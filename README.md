@@ -15,7 +15,7 @@ Games define their own world extent. The current 256 m `StreetPack` bound belong
 
 ## Run locally
 
-Use Apple Silicon, macOS 26 or later and Xcode with Swift 6. From the checkout:
+AEGIS targets Apple Silicon Macs running macOS 14 or later. Build with Swift 6 and an Xcode SDK that includes Metal 4. The opt-in Metal 4 path requires macOS 26 and device support. The default renderer uses the existing Metal command queue.
 
     swift test
     swift run -c release aegis-demo

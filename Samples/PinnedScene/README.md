@@ -94,7 +94,7 @@ inspection.
 For a separate Game Mode check, launch the signed `.app` with Finder or
 `open "/path/to/PinnedScene.app"`, then enter the system full-screen mode. The
 packager sets the Games category and [`LSSupportsGameMode`](https://developer.apple.com/documentation/bundleresources/information-property-list/lssupportsgamemode)
-(macOS 26 and later), matching the app's declared macOS 26 minimum.
+for macOS 26 and later. The app targets macOS 14.
 Record the actual Game Mode state via the menu or Metal Performance HUD before
 comparing physical runs. If it isn't observed, record that as unknown; the
 plist shows eligibility, not activation. Keep this check separate from
@@ -102,18 +102,14 @@ direct-executable headless tests. [Apple's Game Mode requirements](https://suppo
 
 | macOS | Packaged headless evidence |
 | --- | --- |
-| 26 | Declared in the package and app plist. Runtime on macOS 26 untested. |
+| 14 | Declared in the package and app plist. Runtime on macOS 14 untested. |
 | 27.0.1 (arm64) | Local release build with Xcode 27.0 and Apple Swift 6.4. Relocated signature, scene inspection, deterministic objective/reset, and argument handling passed. |
 
 For a manual keyboard-only native-window pass, exercise the displayed left/right, interact and
 reset keys; compare the status text with the beacon; and resize the window to confirm wrapping and
 contrast. The headless layout check does not replace that pass.
 
-To check the floor, place that same app on a macOS 26 arm64 host, record `sw_vers` and the
+To check the floor, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
 executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
 against its packaged executable from an unrelated directory. Window presentation and Metal
 readbacks have their own checks.
-
-The packaged app's macOS 26 floor has not yet been exercised on a macOS 26 host. A macOS 15
-host cannot run this build. Keep the minimum-runtime check open until a macOS 26 arm64 host is
-available; the macOS 27.0.1 result above does not substitute for it.

@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import plistlib
 from pathlib import Path
 import signal
 import shutil
@@ -66,6 +67,14 @@ def _run_packager(command, cwd):
         raise subprocess.CalledProcessError(returncode, command)
 
 
+def check_deployment_floor(declared, build_info):
+    # Check every architecture in the signed executable independently of the plist.
+    versions = [line.split()[1:] for line in build_info.splitlines()
+                if line.split()[:1] == ["minos"]]
+    if declared != "14.0" or not versions or any(version != [declared] for version in versions):
+        raise PhaseError(f"Expected macOS 14.0 in plist and Mach-O, got {declared!r} and {versions!r}")
+
+
 def check_relocation(
     output,
     *,
@@ -91,7 +100,9 @@ def check_relocation(
             scripts.mkdir(parents=True)
             for name in ("Package.swift", "Package.resolved"):
                 shutil.copy2(sample / name, package / name)
-            shutil.copytree(sample / "Sources", package / "Sources")
+            # SwiftPM resolves every declared target even for a release build.
+            for name in ("Sources", "Tests"):
+                shutil.copytree(sample / name, package / name)
             packager = scripts / "package-app.py"
             shutil.copy2(sample / "Scripts" / packager.name, packager)
             shutil.copy2(sample / "Scripts" / "phase_runner.py", scripts / "phase_runner.py")
@@ -122,11 +133,20 @@ def check_relocation(
             ("/usr/bin/codesign", "--verify", "--strict", app),
             timeout=relocation_timeout,
         )
+        executable = app / "Contents/MacOS/PinnedScene"
+        build_info = run_phase(
+            "relocated app deployment target",
+            ("/usr/bin/xcrun", "vtool", "-show-build", executable),
+            timeout=relocation_timeout,
+            capture_stdout=True,
+        )
+        with (app / "Contents/Info.plist").open("rb") as stream:
+            check_deployment_floor(plistlib.load(stream).get("LSMinimumSystemVersion"), build_info)
         with tempfile.TemporaryDirectory(prefix="pinned-runtime-") as cwd:
             # No inherited SwiftPM resource override or dynamic loader search path.
             run_phase(
                 "relocated app headless smoke checks",
-                [sys.executable, sample / "Scripts/check.py", app / "Contents/MacOS/PinnedScene"],
+                [sys.executable, sample / "Scripts/check.py", executable],
                 cwd=cwd,
                 env={"PATH": os.defpath},
                 timeout=relocation_timeout,

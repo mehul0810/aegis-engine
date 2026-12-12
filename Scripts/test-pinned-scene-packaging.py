@@ -260,7 +260,7 @@ class PinnedScenePackagingTests(unittest.TestCase):
                         info = plistlib.load(stream)
                     self.assertEqual(info["LSApplicationCategoryType"], "public.app-category.games")
                     self.assertIs(info["LSSupportsGameMode"], True)
-                    self.assertEqual(info["LSMinimumSystemVersion"], "26.0")
+                    self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
                     self.assertEqual(info["CFBundleExecutable"], "PinnedScene")
 
             with patch.object(PACKAGER, "run_phase", side_effect=staged_phase) as run:
@@ -271,6 +271,13 @@ class PinnedScenePackagingTests(unittest.TestCase):
             ])
             with (app / "Contents" / "Info.plist").open("rb") as stream:
                 self.assertIs(plistlib.load(stream)["LSSupportsGameMode"], True)
+
+    def test_relocation_checks_macho_and_declared_floor(self):
+        RELOCATOR.check_deployment_floor("14.0", "    minos 14.0\n sdk 27.0")
+        for declared, info in [("14.0", "sdk 14.0"), ("14.0", "minos 14.0\nminos 26.0"),
+                               ("26.0", "minos 26.0"), (None, "minos 14.0")]:
+            with self.subTest(declared=declared, info=info), self.assertRaises(PhaseError):
+                RELOCATOR.check_deployment_floor(declared, info)
 
     def test_existing_packaging_destination_is_preserved_without_starting_a_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -313,6 +320,7 @@ class PinnedScenePackagingTests(unittest.TestCase):
             marker_content = b"signed app available for inspection"
 
             def make_packaged_app(command, *, cwd):
+                self.assertTrue((cwd / "Tests/PinnedSceneGameTests/PanelChallengeStateTests.swift").is_file())
                 original = Path(command[-1])
                 marker = original / "PinnedScene.app" / "Contents" / "Info.plist"
                 marker.parent.mkdir(parents=True)

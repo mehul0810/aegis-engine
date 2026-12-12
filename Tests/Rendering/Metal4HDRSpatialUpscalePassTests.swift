@@ -5,6 +5,7 @@ import XCTest
 
 final class Metal4HDRSpatialUpscalePassTests: XCTestCase {
     func testExtentAndBudgetAreValidatedBeforeMetal4Creation() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Metal 4 requires macOS 26") }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         XCTAssertThrowsError(try Metal4HDRSpatialUpscalePass(device: device, inputWidth: 2560, inputHeight: 1400,
             outputWidth: 3840, outputHeight: 2160, maximumOutputBytes: .max)) { error in
@@ -16,8 +17,8 @@ final class Metal4HDRSpatialUpscalePassTests: XCTestCase {
         }
     }
 
-    @available(macOS 26.0, *)
     func testMetal4MetalFXSpatialOutputPreservesUniformHDRInput() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Metal 4 requires macOS 26") }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         guard MTLFXSpatialScalerDescriptor.supportsMetal4FX(device) else {
             throw XCTSkip("Metal 4 MetalFX spatial scaling unavailable on this device")
