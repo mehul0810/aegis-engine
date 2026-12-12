@@ -260,9 +260,14 @@ waits until the session's monotonic route clock reaches 240 seconds. An early
 wake leaves frame admission open. At route end it closes admission and pauses
 the view, retains the renderer and window through the callback drain, then
 releases the host resources. Completion requires the finalized report's
-evidence to be complete. A full capture still needs an entry point that owns
-the window and session, supplies build, route and hardware metadata, drives
-the replay inputs across the measurement window and awaits this operation.
+evidence to be complete. The package-only `SectorRoute.captureStreamedReplay`
+passes prepared inputs and capture metadata to `NativeStreetApp.captureReplayWindow`.
+That entry point creates the capture clock and session, owns the window loop,
+and returns the route-end closeout. Closing the window or requesting quit
+before closeout interrupts the run and returns incomplete evidence. A late
+closeout cannot replace that result. A runnable full-window fixture still
+needs a caller to supply the measured-period input trace, build and hardware
+metadata, and actual pixel and resource samples.
 [`PresentationResourceSamples`](../../Sources/Platform/PresentationResourceSamples.swift)
 gathers process footprint, Metal allocation, and thermal aggregates.
 The streamed-sector offscreen report binds completed readbacks to scripted

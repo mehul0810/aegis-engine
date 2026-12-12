@@ -238,6 +238,16 @@ final class SectorRoute {
         return try scene().replayingForWindowProbe(Array(repeating: step, count: 32), capture: capture)
     }
 
+    func captureStreamedReplay(
+        _ inputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval
+    ) async throws -> NativeReplayCaptureCloseout {
+        try await prepareAsync()
+        return try NativeStreetApp.captureReplayWindow(layout: Self.layout, title: "AEGIS · Streamed sector capture",
+                                                       scene: scene(), replayInputs: inputs, metadata: metadata,
+                                                       frameRate: frameRate, drainTimeout: drainTimeout)
+    }
+
     private func advance(_ input: NativeStreetSceneInput) -> BoxSceneSnapshot? {
         var nextDistance = distance
         var nextComplete = complete

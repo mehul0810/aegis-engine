@@ -382,13 +382,41 @@ private final class Driver: NSObject, MTKViewDelegate {
     }
 }
 
+package enum NativeReplayCaptureCloseout: Sendable {
+    case complete(NativeFrameDiagnosticCaptureSession.Report)
+    case incomplete(NativeFrameDiagnosticCaptureSession.Report?)
+}
+
+/// Owns the result of one opt-in window run. Interruption cannot be replaced by a late report.
 @MainActor
-final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    enum ReplayCaptureCloseout {
-        case complete(NativeFrameDiagnosticCaptureSession.Report)
-        case incomplete(NativeFrameDiagnosticCaptureSession.Report?)
+final class NativeReplayCaptureRun {
+    private let stopLoop: @MainActor () -> Void
+    private var closing = false
+    private(set) var result: NativeReplayCaptureCloseout?
+
+    init(stopLoop: @escaping @MainActor () -> Void) {
+        self.stopLoop = stopLoop
     }
 
+    func closeWith(_ closeout: @MainActor () async -> NativeReplayCaptureCloseout?) async {
+        guard result == nil, !closing, !Task.isCancelled else { return }
+        closing = true
+        let outcome = await closeout()
+        guard !Task.isCancelled else { return }
+        finish(outcome ?? .incomplete(nil))
+    }
+
+    func interrupt() { finish(.incomplete(nil)) }
+
+    private func finish(_ outcome: NativeReplayCaptureCloseout) {
+        guard result == nil else { return }
+        result = outcome
+        stopLoop()
+    }
+}
+
+@MainActor
+final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let layout: StreetLayout
     private let decoration: SceneMesh?
     private let pointLight: ScenePointLight?
@@ -416,6 +444,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let startupDevice: (any MTLDevice)?
     private var didAttemptStartup = false
     private var drainingReplayCapture = false
+    fileprivate var replayCaptureRun: NativeReplayCaptureRun?
     private(set) var startupFailure: NativeHostStartupFailure?
 
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
@@ -572,7 +601,16 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { view?.clearInput() }
     func windowDidChangeScreen(_ notification: Notification) { reportPresentationCapabilities() }
     func windowShouldClose(_ sender: NSWindow) -> Bool { !drainingReplayCapture }
-    func windowWillClose(_ notification: Notification) { reportSaveIntervals() }
+    func windowWillClose(_ notification: Notification) {
+        reportSaveIntervals()
+        replayCaptureRun?.interrupt()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let replayCaptureRun else { return .terminateNow }
+        if !drainingReplayCapture { replayCaptureRun.interrupt() }
+        return .terminateCancel
+    }
 
     private func reportPresentationCapabilities() {
         guard let window, let view else { return }
@@ -612,7 +650,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wait: @MainActor (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         drain: @MainActor (NativeFrameDiagnosticCaptureSession, DispatchTime) async
             -> NativeFrameDiagnosticCaptureSession.FinalizationResult? = { await $0.finishAfterCallbacks(by: $1) }
-    ) async -> ReplayCaptureCloseout? {
+    ) async -> NativeReplayCaptureCloseout? {
         guard !drainingReplayCapture, let driver = session.resource, let capture = explicitScene?.diagnosticCapture,
               let remaining = capture.remainingReplaySeconds(atHostTime: now()) else {
             return nil
@@ -656,7 +694,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { probe == nil }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        probe == nil && replayCaptureRun == nil
+    }
 }
 
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
@@ -799,17 +839,44 @@ final class WindowProbe {
     func finish(_ result: Result<Int, any Error>) {
         guard self.result == nil else { return }
         self.result = result
-        NSApp.stop(nil)
-        // Wake the AppKit event loop even when its window never receives input.
-        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
-                                          timestamp: 0, windowNumber: 0, context: nil,
-                                          subtype: 0, data1: 0, data2: 0) {
-            NSApp.postEvent(event, atStart: true)
-        }
+        stopNativeApplicationLoop(NSApp)
     }
 }
 
 extension NativeStreetApp {
+    /// Standalone full-window diagnostic. The route supplies its replay inputs and capture metadata.
+    package static func captureReplayWindow(
+        layout: StreetLayout, title: String, scene: NativeStreetScene,
+        replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
+        frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval
+    ) throws -> NativeReplayCaptureCloseout {
+        guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
+        if case .never = drainTimeout { throw RenderError.badCommand("A replay capture requires a finite drain deadline") }
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime())
+        let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture)
+        let app = NSApplication.shared
+        guard !app.isRunning else { throw RenderError.badCommand("Replay capture requires a standalone AppKit loop") }
+        let delegate = Application(layout: layout, title: title, presentation: nil, decoration: nil,
+                                   pointLight: nil, frameRate: frameRate, explicitScene: replay)
+        let run = NativeReplayCaptureRun { stopNativeApplicationLoop(app) }
+        delegate.replayCaptureRun = run
+        let scope = NativeApplicationStateScope(application: app, delegate: delegate, activationPolicy: .regular)
+        defer {
+            capture.closeReplayAdmission()
+            delegate.stopSession()
+            scope.restore()
+        }
+        delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        if let failure = delegate.startupFailure { throw failure }
+
+        let closeout = Task { @MainActor in
+            await run.closeWith { await delegate.finishReplayCaptureAtRouteEnd(drainTimeout: drainTimeout) }
+        }
+        defer { closeout.cancel() }
+        if run.result == nil { app.run() }
+        return run.result ?? .incomplete(nil)
+    }
+
     /// Diagnostic entry point for a standalone CLI. Verifies presentation by the window server
     /// without taking keyboard focus. It does not measure gameplay performance or inspect pixels.
     public static func probeWindow(layout: StreetLayout, title: String, decoration: SceneMesh? = nil,

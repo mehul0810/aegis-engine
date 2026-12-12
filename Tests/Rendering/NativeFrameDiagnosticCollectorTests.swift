@@ -931,14 +931,11 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         enum LastPresentation { case presented, dropped, pending }
         let cases: [LastPresentation] = [.presented, .dropped, .pending]
-        let meshTable = try XCTUnwrap(SceneMeshResourceTable([]))
-        let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 0.5, 0], size: [1, 1, 1], linearColor: [0.5, 0.5, 0.5]))
-        let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 0, 0], boxes: [box]))
+        let fixture = try replayWindowTestScene()
 
         for lastPresentation in cases {
             let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
-            let scene = try XCTUnwrap(NativeStreetScene(meshTable: meshTable, snapshot: snapshot))
-                .replayingForWindowProbe([.init(elapsedSeconds: 1.0 / 60)], capture: capture)
+            let scene = try fixture.replayingForWindowProbe([.init(elapsedSeconds: 1.0 / 60)], capture: capture)
             XCTAssertThrowsError(try NativeStreetApp.probeWindow(layout: .testStreet, title: "Full capture fixture",
                                                                  explicitScene: scene)) { error in
                 guard case .badCommand(let message)? = error as? RenderError else {
@@ -968,36 +965,43 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             XCTAssertEqual(capture.bridge.recordPresentationTime(5_060.05, for: first.value.presentationToken), .recorded)
 
             var hostTime: Double = 5_239.5
-            let outcome = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime },
-                wait: { remaining in
-                    XCTAssertEqual(remaining, 0.5)
-                    hostTime += remaining
-                }) { ownedSession, deadline in
-                XCTAssertEqual(hostTime, 5_240)
-                XCTAssertTrue(ownedSession === capture)
-                XCTAssertNil(ownedSession.recordFreshFrame(sessionFrame(
-                    routeFrameID: 43, hostTime: 5_239.99, cpuStart: 5_239.99)))
-                XCTAssertNotNil(renderer)
-                let duplicate = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime })
-                XCTAssertNil(duplicate)
-                host.stopSession()
-                XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
-                switch lastPresentation {
-                case .presented:
-                    XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
-                                   .recorded)
-                case .dropped:
-                    XCTAssertEqual(ownedSession.bridge.recordPresentationTime(0, for: last.value.presentationToken),
-                                   .rejected(.drawableNotPresentedOrDropped))
-                case .pending:
-                    break
-                }
-                let drained = await ownedSession.finishAfterCallbacks(by: deadline)
-                XCTAssertNotNil(renderer, "The renderer must remain live until drain returns")
-                return drained
+            var loopStops = 0
+            let run = NativeReplayCaptureRun {
+                loopStops += 1
+                XCTAssertNil(renderer, "The window loop exits after host teardown")
             }
-            XCTAssertNil(renderer, "The route owner releases the renderer after closeout")
-            switch (lastPresentation, outcome) {
+            await run.closeWith {
+                await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime },
+                    wait: { remaining in
+                        XCTAssertEqual(remaining, 0.5)
+                        hostTime += remaining
+                    }) { ownedSession, deadline in
+                    XCTAssertEqual(hostTime, 5_240)
+                    XCTAssertTrue(ownedSession === capture)
+                    XCTAssertNil(ownedSession.recordFreshFrame(sessionFrame(
+                        routeFrameID: 43, hostTime: 5_239.99, cpuStart: 5_239.99)))
+                    XCTAssertNotNil(renderer)
+                    let duplicate = await host.finishReplayCaptureAtRouteEnd(drainTimeout: .milliseconds(0), now: { hostTime })
+                    XCTAssertNil(duplicate)
+                    host.stopSession()
+                    XCTAssertNotNil(renderer, "A reentrant stop must leave the renderer alive during the drain")
+                    switch lastPresentation {
+                    case .presented:
+                        XCTAssertEqual(ownedSession.bridge.recordPresentationTime(5_239.95, for: last.value.presentationToken),
+                                       .recorded)
+                    case .dropped:
+                        XCTAssertEqual(ownedSession.bridge.recordPresentationTime(0, for: last.value.presentationToken),
+                                       .rejected(.drawableNotPresentedOrDropped))
+                    case .pending:
+                        break
+                    }
+                    let drained = await ownedSession.finishAfterCallbacks(by: deadline)
+                    XCTAssertNotNil(renderer, "The renderer must remain live until drain returns")
+                    return drained
+                }
+            }
+            XCTAssertEqual(loopStops, 1)
+            switch (lastPresentation, run.result) {
             case (.presented, .complete(let report)?):
                 XCTAssertTrue(report.captureEvidenceComplete)
                 XCTAssertEqual(report.callbacksReceived, 2)
@@ -1010,6 +1014,33 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
                 XCTFail("Unexpected replay closeout result for \(lastPresentation)")
             }
         }
+    }
+
+    @MainActor
+    func testReplayWindowOwnerKeepsInterruptionWhenCloseoutReturnsLate() async throws {
+        let capture = try NativeFrameDiagnosticCaptureSession(metadata: sessionMetadata(), routeStartHostTime: 5_000)
+        let report = try XCTUnwrap(finalizedReport(capture.finish()))
+        var loopStops = 0
+        let run = NativeReplayCaptureRun { loopStops += 1 }
+        await run.closeWith {
+            run.interrupt()
+            return .incomplete(report)
+        }
+        run.interrupt()
+        guard case .incomplete(nil)? = run.result else { return XCTFail("Expected the original interruption result") }
+        XCTAssertEqual(loopStops, 1)
+    }
+
+    @MainActor
+    func testFullReplayWindowRejectsMissingInputsBeforeLaunch() throws {
+        XCTAssertThrowsError(try NativeStreetApp.captureReplayWindow(
+            layout: .testStreet, title: "Empty capture fixture", scene: replayWindowTestScene(), replayInputs: [],
+            metadata: sessionMetadata(), frameRate: .thirty, drainTimeout: .milliseconds(1))) { error in
+                guard case .badCommand(let message)? = error as? RenderError else {
+                    return XCTFail("Expected capture input validation before startup")
+                }
+                XCTAssertEqual(message, "A replay capture requires scripted inputs")
+            }
     }
 
     func testCaptureSessionCallbackDrainWaitsForGPUAndPresentationBeforeFinalizing() async throws {
@@ -1267,6 +1298,13 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
               target: .init(targetFPS: 30, outputMode: .reconstructed,
                             internalWidth: 1280, internalHeight: 720,
                             outputWidth: 1920, outputHeight: 1080))
+    }
+
+    private func replayWindowTestScene() throws -> NativeStreetScene {
+        let meshTable = try XCTUnwrap(SceneMeshResourceTable([]))
+        let box = try XCTUnwrap(BoxSceneSnapshot.Box(center: [0, 0.5, 0], size: [1, 1, 1], linearColor: [0.5, 0.5, 0.5]))
+        let snapshot = try XCTUnwrap(BoxSceneSnapshot(eye: [0, 3, 8], target: [0, 0, 0], boxes: [box]))
+        return try XCTUnwrap(NativeStreetScene(meshTable: meshTable, snapshot: snapshot))
     }
 
     private func sessionFrame(routeFrameID: UInt64, hostTime: Double, cpuStart: Double,
