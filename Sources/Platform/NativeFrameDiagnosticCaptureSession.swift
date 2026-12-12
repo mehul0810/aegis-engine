@@ -257,6 +257,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
 
     public enum HostProfile: String, Sendable {
         case synthetic
+        case currentDevice = "current_device"
         case m1Max32GB = "m1_max_32gb"
         case baseM18GB = "base_m1_8gb"
     }
@@ -329,6 +330,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             }
             let profile: NativeFrameDiagnosticCollector.HostProfile = switch hostProfile {
             case .synthetic: .synthetic
+            case .currentDevice: .currentDevice
             case .m1Max32GB: .m1Max32GB
             case .baseM18GB: .baseM18GB
             }

@@ -219,7 +219,7 @@ def _validate_header(header: dict[str, Any]) -> dict[str, Any]:
     profile = _string(header["hostProfile"], "hostProfile", 32)
     if scope not in {"synthetic", "physical"}:
         raise ProducerError("evidenceScope must be synthetic or physical")
-    if profile not in {"synthetic", "m1_max_32gb", "base_m1_8gb"}:
+    if profile not in {"synthetic", "m1_max_32gb", "base_m1_8gb", "current_device"}:
         raise ProducerError("hostProfile is unsupported")
     if (scope == "synthetic") != (profile == "synthetic"):
         raise ProducerError("synthetic evidence must use the synthetic hostProfile")
@@ -263,6 +263,12 @@ def _validate_header(header: dict[str, Any]) -> dict[str, Any]:
             raise ProducerError("target.outputMode must be native or reconstructed")
         if target["targetFPS"] > 120:
             raise ProducerError("target.targetFPS exceeds the supported report range")
+        if profile == "current_device" and (
+                target["targetFPS"] not in {30, 60, 120} or target["outputMode"] != "native"
+                or target["internalWidth"] != target["outputWidth"]
+                or target["internalHeight"] != target["outputHeight"]
+                or target["outputWidth"] > 3840 or target["outputHeight"] > 2160):
+            raise ProducerError("current_device v1 target must use equal native pixels within 3840x2160 at 30, 60, or 120 FPS")
         if profile == "m1_max_32gb" and (target["targetFPS"] != 60 or target["outputMode"] != "native"
                 or (target["internalWidth"], target["internalHeight"], target["outputWidth"], target["outputHeight"])
                 != (3840, 2160, 3840, 2160)):

@@ -643,6 +643,124 @@ def check_synthetic_replay_resources(exported_csv: bytes) -> None:
 
 
 class PhysicalMacReportTests(unittest.TestCase):
+    def test_current_device_diagnostic_requires_physical_fixed_v1_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aegis-current-device-") as directory:
+            bundle = make_bundle(Path(directory))
+            for name in reporter.RUN_NAMES:
+                run = bundle / name
+                manifest_path = run / "run.json"
+                manifest = json.loads(manifest_path.read_text())
+                manifest["hostProfile"] = "current_device"
+                manifest["machine"]["modelIdentifier"] = "MacBookPro18,2"
+                for dimension, value in (("internalWidth", 64), ("internalHeight", 48),
+                                         ("outputWidth", 64), ("outputHeight", 48)):
+                    manifest["capture"][dimension] = value
+                settings = json.loads((run / "settings.json").read_text())
+                settings.update({key: manifest["capture"][key] for key in (
+                    "internalWidth", "internalHeight", "outputWidth", "outputHeight")})
+                settings_bytes = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
+                (run / "settings.json").write_bytes(settings_bytes)
+                manifest["workload"]["settingsSha256"] = hashlib.sha256(settings_bytes).hexdigest()
+                manifest_path.write_text(json.dumps(manifest))
+                hardware_path = run / "hardware-report.json"
+                hardware = json.loads(hardware_path.read_text())
+                hardware["gpu"]["name"] = "Apple M3"
+                hardware["physicalMemoryBytes"] = 24 * 1024 ** 3
+                hardware["display"].update({"modeWidthPixels": 1920, "modeHeightPixels": 1080})
+                hardware_path.write_text(json.dumps(hardware))
+                (run / "pixels/internal.png").write_bytes(_png(64, 48, (18, 86, 140, 255)))
+                (run / "pixels/output.png").write_bytes(_png(64, 48, (60, 110, 170, 255)))
+                with (run / "rendered-frames.csv").open(newline="") as handle:
+                    rows = list(csv.DictReader(handle))
+                for row in rows:
+                    row.update({"internal_width": "64", "internal_height": "48",
+                                "output_width": "64", "output_height": "48"})
+                rows[0]["internal_pixel_sha256"] = _pixel_sha(64, 48, (18, 86, 140, 255))
+                rows[0]["output_pixel_sha256"] = _pixel_sha(64, 48, (60, 110, 170, 255))
+                _write_csv(run / "rendered-frames.csv", reporter.CSV_HEADERS["rendered-frames.csv"],
+                           [[row[key] for key in reporter.CSV_HEADERS["rendered-frames.csv"]] for row in rows])
+            # The test events and hardware values remain simulated fixtures.
+            add_produced_frame_ledger(bundle)
+            report = reporter.build_report(bundle)
+            self.assertEqual(report["hostProfile"], "current_device")
+            self.assertEqual(report["target"]["outputPixels"], {"width": 64, "height": 48})
+            self.assertEqual(report["performanceTargets"]["status"], "unverified")
+            first = report["runs"][0]
+            keys = ("machineModelIdentifier", "gpu", "gpuCapabilities", "memoryBytes",
+                    "activeLogicalCPUCount", "macOSVersion", "displayID", "displayMode")
+            canonical = json.dumps({key: first[key] for key in keys}, sort_keys=True,
+                                   separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.assertEqual(report["hardwareScopeSha256"], hashlib.sha256(canonical).hexdigest())
+            profile = make_profile(report, evidence_scope="physical")
+            profile["target"]["hardwareScopeSha256"] = report["hardwareScopeSha256"]
+            profile["budgets"]["minimumObservedPresentationFPS"] = 60
+            refresh_profile_digest(profile)
+            reporter._validate_profile(profile)
+            self.assertEqual(reporter._profile_mismatches(report, profile), [])
+            add_visual_reviews(bundle, report, profile)
+            # The fixture has three sparse frames, so it cannot meet 60 FPS.
+            self.assertEqual(reporter._evaluate_profile(report, bundle, profile)["status"], "failed")
+            simulated_passing_report = json.loads(json.dumps(report))
+            for run in simulated_passing_report["runs"]:
+                run["observedDistinctPresentedFrameFPS"] = 60
+            self.assertEqual(reporter._evaluate_profile(simulated_passing_report, bundle, profile)["status"],
+                             "qualified")
+            different = json.loads(json.dumps(profile))
+            different["target"]["hardwareScopeSha256"] = "f" * 64
+            refresh_profile_digest(different)
+            self.assertIn("hardwareScopeSha256 does not match the frozen profile",
+                          reporter._profile_mismatches(report, reporter._validate_profile(different)))
+            self.assertEqual(reporter._evaluate_profile(report, bundle, different)["status"], "invalid_evidence")
+            different_target = json.loads(json.dumps(profile))
+            different_target["target"]["renderTarget"]["targetFPS"] = 30
+            different_target["budgets"]["minimumObservedPresentationFPS"] = 30
+            refresh_profile_digest(different_target)
+            self.assertIn("target does not match the frozen profile",
+                          reporter._profile_mismatches(report, reporter._validate_profile(different_target)))
+            invalid_profiles = []
+            missing = json.loads(json.dumps(profile))
+            del missing["target"]["hardwareScopeSha256"]
+            invalid_profiles.append(missing)
+            synthetic = json.loads(json.dumps(profile))
+            synthetic["evidenceScope"] = "synthetic"
+            invalid_profiles.append(synthetic)
+            for invalid in invalid_profiles:
+                refresh_profile_digest(invalid)
+                with self.assertRaises(reporter.BundleError):
+                    reporter._validate_profile(invalid)
+
+            evidence_path = bundle / "run-01/frame-ledger/producer-evidence.json"
+            evidence = json.loads(evidence_path.read_text())
+            forged_scope = json.loads(json.dumps(evidence))
+            forged_scope["evidenceScope"] = "synthetic"
+            evidence_path.write_text(json.dumps(forged_scope))
+            with self.assertRaisesRegex(reporter.BundleError, "physical v1"):
+                reporter.build_report(bundle)
+            evidence_path.write_text(json.dumps(evidence))
+
+            hardware_path = bundle / "run-01/hardware-report.json"
+            hardware = json.loads(hardware_path.read_text())
+            for key, value in (("advertisedMaximumFPS", 59), ("modeRefreshHz", 59),
+                               ("modeWidthPixels", 63), ("modeHeightPixels", 47)):
+                with self.subTest(key=key):
+                    changed = json.loads(json.dumps(hardware))
+                    changed["display"][key] = value
+                    hardware_path.write_text(json.dumps(changed))
+                    with self.assertRaises(reporter.BundleError):
+                        reporter.build_report(bundle)
+            changed = json.loads(json.dumps(hardware))
+            changed["gpu"]["unifiedMemory"] = False
+            hardware_path.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(reporter.BundleError, "unifiedMemory"):
+                reporter.build_report(bundle)
+            hardware_path.write_text(json.dumps(hardware))
+            manifest_path = bundle / "run-02/run.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["machine"]["modelIdentifier"] = "MacBookPro18,3"
+            manifest_path.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(reporter.BundleError, "all three runs must share identical"):
+                reporter.build_report(bundle)
+
     def test_replay_resource_window_and_gap_at_the_report_boundary(self) -> None:
         header = ",".join(reporter.CSV_HEADERS["resource-samples.csv"])
 
@@ -1692,6 +1810,34 @@ class PhysicalMacReportTests(unittest.TestCase):
         self.assertIn("workload", schema["required"])
         self.assertIn("frameLedgerPath", schema["properties"])
         self.assertNotIn("frameLedgerPath", schema["required"])
+        self.assertEqual(set(schema["properties"]["hostProfile"]["enum"]),
+                         {"m1_max_32gb", "base_m1_8gb", "current_device"})
+        capture_schema = schema["properties"]["capture"]["properties"]
+        self.assertEqual(capture_schema["targetFPS"]["enum"], [30, 60, 120])
+        self.assertEqual(capture_schema["outputWidth"], {"type": "integer", "minimum": 1, "maximum": 3840})
+        self.assertEqual(capture_schema["outputHeight"], {"type": "integer", "minimum": 1, "maximum": 2160})
+        current_rule = next(rule for rule in schema["allOf"] if
+                            rule.get("if", {}).get("properties", {}).get("hostProfile") ==
+                            {"const": "current_device"})
+        self.assertIn("frameLedgerPath", current_rule["then"]["required"])
+        current_capture = current_rule["then"]["properties"]["capture"]
+        self.assertEqual(current_capture["properties"]["outputMode"], {"const": "native"})
+        self.assertEqual(current_capture["properties"]["reconstructionMethod"], {"type": "null"})
+        self.assertEqual(current_capture["properties"]["internalWidth"]["maximum"], 3840)
+        self.assertEqual(current_capture["properties"]["internalHeight"]["maximum"], 2160)
+        self.assertIn("equal internal and output dimensions", current_capture["description"])
+        legacy_rule = next(rule for rule in schema["allOf"] if
+                           rule.get("if", {}).get("properties", {}).get("hostProfile") ==
+                           {"enum": ["m1_max_32gb", "base_m1_8gb"]})
+        legacy_capture = legacy_rule["then"]["properties"]["capture"]["properties"]
+        self.assertEqual(legacy_capture["outputWidth"], {"const": 3840})
+        self.assertEqual(legacy_capture["outputHeight"], {"const": 2160})
+        base_rule = next(rule for rule in schema["allOf"] if
+                         rule.get("if", {}).get("properties", {}).get("hostProfile") ==
+                         {"const": "base_m1_8gb"})
+        self.assertEqual(base_rule["then"]["properties"]["capture"]["properties"]["targetFPS"], {"const": 30})
+        self.assertEqual(base_rule["then"]["properties"]["capture"]["properties"]["outputMode"],
+                         {"const": "reconstructed"})
         self.assertEqual(schema["properties"]["captureEvidence"]["properties"]["offscreenSamples"]["minimum"], 0)
         self.assertEqual(schema["allOf"][-1]["else"]["properties"]["captureEvidence"]["properties"]
                          ["offscreenSamples"]["minimum"], 1)

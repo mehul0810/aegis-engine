@@ -331,6 +331,35 @@ class PhysicalMacFrameLedgerTests(unittest.TestCase):
         self.assertIn("native 4K/60", result.stderr)
         self.assertFalse((self.root / "wrong-physical-target").exists())
 
+    def test_current_device_accepts_only_bounded_physical_native_v1_targets(self) -> None:
+        base = _read_fixture()[0]
+        base["evidenceScope"] = "physical"
+        base["hostProfile"] = "current_device"
+        for width, height, fps in ((1, 1, 30), (1920, 1080, 60), (3840, 2160, 120)):
+            with self.subTest(width=width, height=height, fps=fps):
+                header = json.loads(json.dumps(base))
+                header["target"] = {"targetFPS": fps, "outputMode": "native", "internalWidth": width,
+                                    "internalHeight": height, "outputWidth": width, "outputHeight": height}
+                self.assertEqual(producer._validate_header(header)["target"], header["target"])
+        header = json.loads(json.dumps(base))
+        header["target"] = {"targetFPS": 60, "outputMode": "native", "internalWidth": 1920,
+                            "internalHeight": 1080, "outputWidth": 1920, "outputHeight": 1080}
+        for key, value in (("targetFPS", 59), ("outputMode", "reconstructed"), ("internalWidth", 1919),
+                           ("outputWidth", 3841), ("outputHeight", 2161), ("internalHeight", 0)):
+            with self.subTest(key=key, value=value):
+                invalid = json.loads(json.dumps(header))
+                invalid["target"][key] = value
+                with self.assertRaises(producer.ProducerError):
+                    producer._validate_header(invalid)
+        header["evidenceScope"] = "synthetic"
+        with self.assertRaises(producer.ProducerError):
+            producer._validate_header(header)
+        adaptive = _read_adaptive_fixture()[0]
+        adaptive["evidenceScope"] = "physical"
+        adaptive["hostProfile"] = "current_device"
+        with self.assertRaises(producer.ProducerError):
+            producer._validate_header(adaptive)
+
     def test_reconstructed_target_requires_both_internal_dimensions_to_be_smaller(self) -> None:
         for index, dimensions in enumerate(((3840, 1080), (1920, 2160)), start=1):
             with self.subTest(dimensions=dimensions):

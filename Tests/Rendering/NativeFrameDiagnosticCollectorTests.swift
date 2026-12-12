@@ -69,6 +69,102 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(counts["presentationRequests"] as? Int, 4)
     }
 
+    func testCurrentDeviceAcceptsBoundedNativePhysicalTargetsAndEmitsV1Header() throws {
+        typealias Collector = NativeFrameDiagnosticCollector
+        let template = metadata()
+        func candidate(_ fps: Int, _ width: Int, _ height: Int) -> Collector.Metadata {
+            .init(evidenceScope: .physical, hostProfile: .currentDevice, source: template.source,
+                  hardwareReportSHA256: template.hardwareReportSHA256, routeSHA256: template.routeSHA256,
+                  workloadSHA256: template.workloadSHA256,
+                  target: .init(targetFPS: fps, outputMode: .native, internalWidth: width, internalHeight: height,
+                                outputWidth: width, outputHeight: height))
+        }
+        for fps in [30, 60, 120] {
+            for (width, height) in [(1, 1), (1920, 1080), (3840, 2160)] {
+                let collector = try Collector(metadata: candidate(fps, width, height), limits: .init(maximumRequests: 1))
+                let report = try XCTUnwrap(collector.finish())
+                let header = try XCTUnwrap(jsonLines(XCTUnwrap(report.ledgerJSONL)).first)
+                XCTAssertEqual(header["schemaVersion"] as? Int, 1)
+                XCTAssertEqual(header["hostProfile"] as? String, "current_device")
+                XCTAssertEqual(header["evidenceScope"] as? String, "physical")
+                XCTAssertNil(header["capturePolicy"])
+            }
+        }
+        XCTAssertGreaterThanOrEqual(Collector.maximumPresentationRequests, 120 * 180)
+    }
+
+    func testCurrentDeviceRejectsSyntheticAdaptiveReconstructedAndOutOfRangeTargets() throws {
+        typealias Collector = NativeFrameDiagnosticCollector
+        let template = metadata()
+        func candidate(scope: Collector.EvidenceScope = .physical, fps: Int = 60,
+                       mode: Collector.OutputMode = .native, internalWidth: Int = 1920,
+                       internalHeight: Int = 1080, outputWidth: Int = 1920, outputHeight: Int = 1080,
+                       policy: Collector.AdaptiveCapturePolicy? = nil) -> Collector.Metadata {
+            .init(evidenceScope: scope, hostProfile: .currentDevice, source: template.source,
+                  hardwareReportSHA256: template.hardwareReportSHA256, routeSHA256: template.routeSHA256,
+                  workloadSHA256: template.workloadSHA256,
+                  target: .init(targetFPS: fps, outputMode: mode, internalWidth: internalWidth,
+                                internalHeight: internalHeight, outputWidth: outputWidth, outputHeight: outputHeight),
+                  adaptiveCapturePolicy: policy)
+        }
+        let invalid = [candidate(scope: .synthetic), candidate(fps: 59), candidate(fps: 0), candidate(fps: 121),
+                       candidate(mode: .reconstructed), candidate(internalWidth: 1919),
+                       candidate(internalHeight: 1079), candidate(internalWidth: 0, outputWidth: 0),
+                       candidate(internalHeight: 0, outputHeight: 0),
+                       candidate(internalWidth: 3841, outputWidth: 3841),
+                       candidate(internalHeight: 2161, outputHeight: 2161),
+                       candidate(policy: try adaptiveMetadata().adaptiveCapturePolicy)]
+        for metadata in invalid {
+            XCTAssertThrowsError(try Collector(metadata: metadata, limits: .init(maximumRequests: 1)))
+        }
+    }
+
+    func testCurrentDevicePublicSessionPreservesFixedFrameValidation() throws {
+        typealias Session = NativeFrameDiagnosticCaptureSession
+        let fixture = sessionMetadata()
+        let nativeTarget = Session.Target(targetFPS: 60, outputMode: .native,
+                                          internalWidth: 1920, internalHeight: 1080,
+                                          outputWidth: 1920, outputHeight: 1080)
+        let physical = Session.Metadata(evidenceScope: .physical, hostProfile: .currentDevice,
+                                        source: fixture.source, hardwareReportSHA256: fixture.hardwareReportSHA256,
+                                        routeSHA256: fixture.routeSHA256, workloadSHA256: fixture.workloadSHA256,
+                                        target: nativeTarget)
+        let session = try Session(metadata: physical, routeStartHostTime: 5000, maximumRequests: 2)
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        let header = try XCTUnwrap(jsonLines(XCTUnwrap(report.ledgerJSONL)).first)
+        XCTAssertEqual(header["hostProfile"] as? String, "current_device")
+        XCTAssertEqual(header["schemaVersion"] as? Int, 1)
+        XCTAssertFalse(report.captureEvidenceComplete, "An empty physical diagnostic has no capture evidence")
+
+        let invalidTarget = Session.Target(targetFPS: 60, outputMode: .reconstructed,
+                                           internalWidth: 1920, internalHeight: 1080,
+                                           outputWidth: 1920, outputHeight: 1080)
+        let invalid = Session.Metadata(evidenceScope: .physical, hostProfile: .currentDevice,
+                                       source: fixture.source, hardwareReportSHA256: fixture.hardwareReportSHA256,
+                                       routeSHA256: fixture.routeSHA256, workloadSHA256: fixture.workloadSHA256,
+                                       target: invalidTarget)
+        XCTAssertThrowsError(try Session(metadata: invalid, routeStartHostTime: 5000, maximumRequests: 2))
+
+        let template = metadata()
+        let collector = try NativeFrameDiagnosticCollector(metadata: .init(
+            evidenceScope: .physical, hostProfile: .currentDevice, source: template.source,
+            hardwareReportSHA256: template.hardwareReportSHA256, routeSHA256: template.routeSHA256,
+            workloadSHA256: template.workloadSHA256,
+            target: .init(targetFPS: 60, outputMode: .native, internalWidth: 1920, internalHeight: 1080,
+                          outputWidth: 1920, outputHeight: 1080)), limits: .init(maximumRequests: 1))
+        let changed = try XCTUnwrap(collector.recordFreshRender(
+            routeFrameID: 1, elapsedSeconds: 60, cpuStartSeconds: 100, cpuEndSeconds: 100.001,
+            internalWidth: 1919, internalHeight: 1080, outputWidth: 1920, outputHeight: 1080,
+            drawableWidth: 1920, drawableHeight: 1080,
+            internalPixelSHA256: String(repeating: "1", count: 64),
+            outputPixelSHA256: String(repeating: "2", count: 64)))
+        XCTAssertTrue(collector.recordGPUCompletion(for: changed.frame, startSeconds: 20, endSeconds: 20.001))
+        XCTAssertTrue(collector.recordPresented(changed.presentationToken, at: 60.05))
+        let invalidFrameReport = try XCTUnwrap(collector.finish())
+        XCTAssertEqual(invalidFrameReport.invalidFrameRecords, 1)
+        XCTAssertFalse(invalidFrameReport.captureEvidenceComplete)
+    }
+
     func testFixedModeDimensionFailuresKeepReceiptsAndReportAtFinalization() throws {
         let collector = try NativeFrameDiagnosticCollector(metadata: metadata())
         let missingDimensions = try XCTUnwrap(collector.recordFreshRender(

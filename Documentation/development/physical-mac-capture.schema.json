@@ -30,7 +30,7 @@
       "format": "date-time",
       "description": "UTC wall-clock time when the fixed-time route starts (including warm-up). Successive run starts on the same host must be at least 240 seconds apart."
     },
-    "hostProfile": { "enum": ["m1_max_32gb", "base_m1_8gb"] },
+    "hostProfile": { "enum": ["m1_max_32gb", "base_m1_8gb", "current_device"] },
     "machine": {
       "type": "object",
       "additionalProperties": false,
@@ -50,14 +50,14 @@
       "properties": {
         "warmupSeconds": { "const": 60 },
         "measuredSeconds": { "const": 180 },
-        "targetFPS": { "enum": [30, 60] },
+        "targetFPS": { "enum": [30, 60, 120] },
         "outputMode": { "enum": ["native", "reconstructed"] },
         "internalWidth": { "type": "integer", "minimum": 1,
           "description": "Initial internal render width. Adaptive M1 Max captures use one frozen v2 tier; later frame dimensions are recorded per frame in the ledger." },
         "internalHeight": { "type": "integer", "minimum": 1,
           "description": "Initial internal render height. Adaptive M1 Max captures use one frozen v2 tier; later frame dimensions are recorded per frame in the ledger." },
-        "outputWidth": { "const": 3840 },
-        "outputHeight": { "const": 2160 },
+        "outputWidth": { "type": "integer", "minimum": 1, "maximum": 3840 },
+        "outputHeight": { "type": "integer", "minimum": 1, "maximum": 2160 },
         "reconstructionMethod": { "type": ["string", "null"], "maxLength": 128 },
         "displayID": { "type": "integer", "minimum": 1, "maximum": 4294967295,
           "description": "CGDirectDisplayID for the actual capture window's screen; must match hardware-report.json." }
@@ -135,7 +135,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "description": "Optional bundle-relative directory from the versioned frame-ledger producer. V1 contains producer-evidence.json, rendered-frames.csv, presentations.csv, and route-frame-identities.csv. Adaptive M1 Max v2 also contains visual-samples.csv and is required for reconstructed 4K/60. The reporter validates the version, identities, dimensions, and digests. Omit only for legacy pre-ledger or fixed-mode captures."
+      "description": "Bundle-relative directory from the versioned frame-ledger producer. Required for current_device and adaptive M1 Max. V1 contains producer-evidence.json, rendered-frames.csv, presentations.csv, and route-frame-identities.csv. Adaptive M1 Max v2 also contains visual-samples.csv and is required for reconstructed 4K/60. The reporter validates the version, scope, identities, dimensions, and digests."
     },
     "pixelEvidence": {
       "type": "object",
@@ -149,6 +149,27 @@
     }
   },
   "allOf": [
+    {
+      "if": { "properties": { "hostProfile": { "enum": ["m1_max_32gb", "base_m1_8gb"] } }, "required": ["hostProfile"] },
+      "then": { "properties": { "capture": { "properties": { "outputWidth": { "const": 3840 }, "outputHeight": { "const": 2160 } } } } }
+    },
+    {
+      "if": { "properties": { "hostProfile": { "const": "current_device" } }, "required": ["hostProfile"] },
+      "then": {
+        "required": ["frameLedgerPath"],
+        "properties": {
+          "capture": {
+            "description": "Fixed native pixels. The reporter additionally requires equal internal and output dimensions, a physical v1 ledger, and output and cadence supported by the active display.",
+            "properties": {
+              "outputMode": { "const": "native" },
+              "reconstructionMethod": { "type": "null" },
+              "internalWidth": { "maximum": 3840 },
+              "internalHeight": { "maximum": 2160 }
+            }
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

@@ -4,6 +4,8 @@ Version 1 defines a bounded evidence bundle for separate, repeatable hardware ba
 
 ## Capture protocol
 
+Use `current_device` for a native baseline on the available Mac. The named M1 profiles are independent targets. A missing active refresh reading prevents physical qualification even if a maximum refresh is advertised. The supplied streamed replay trace runs at 60 Hz. Other rates require a matching route and recorder.
+
 Create one bundle per host profile. Each bundle contains `run-01`, `run-02`, and `run-03`. Use the same clean source revision, release binary, fixed-time input trace, scene settings, and display mode for all three runs. Warm up on that route for 60 seconds, then measure for 180 seconds. Set `capturedAtUTC` to the UTC wall-clock time when the fixed-time route begins, including warm-up. The runs must be in start-time order and each must begin at least 240 seconds after the previous run; this validates the declared windows without authenticating the producer or proving when a run occurred. Those durations define the capture protocol only; they are not performance pass thresholds.
 
 Keep hardware identity, render mode, and game-footprint limits explicit. The
@@ -16,6 +18,7 @@ the frozen target on that host:
 | `m1_max_32gb_adaptive_4k60` | `m1_max_32gb` | 60 fresh FPS | 3840×2160 | Declared reconstruction with the frozen v2 internal tiers |
 | `m1_max_32gb_8gib_game_footprint` | `m1_max_32gb` | 60 fresh FPS | 3840×2160 | Same adaptive target, with an 8 GiB game-process footprint ceiling |
 | `base_m1_8gb` | `base_m1_8gb` | 30 fresh FPS | 3840×2160 | Reconstructed from a smaller, recorded internal size |
+| `current_device` | `current_device` | 30, 60 or 120 FPS | Fixed native output, width 1–3840 and height 1–2160 | Equal internal and output dimensions, v1 physical ledger |
 
 The `run.json` manifest remains schema v1. Its fixed-mode M1 Max reference is
 still native 4K/60. Reconstructed M1 Max 4K/60 is admissible only with a v2
@@ -28,7 +31,7 @@ reference, adaptive target, and separate process-footprint profile distinct.
 The 8 GiB limit applies to game-process physical footprint on the M1 Max. It
 does not emulate or qualify a physical 8 GB base M1.
 
-Each host report must show the expected M1 GPU and unified memory, a display mode at least 3840×2160, and an active refresh rate that supports the target. `NativeHardwareReport` also records the display's advertised maximum separately from the active mode refresh.
+The legacy M1 profiles require their specified GPU and unified memory, a display mode at least 3840×2160, and an active refresh rate that supports the target. For `current_device`, record the physical host model, GPU, macOS version, unified and physical memory, buffer and working-set facts, and a display ID, active dimensions and refresh that cover the declared target. The advertised maximum must also cover the requested cadence. Reject synthetic or virtual host declarations. The three runs must match in device, build, route, target and workload facts. Hardware declarations are not independently attested. `NativeHardwareReport` records the display's advertised maximum separately from the active mode refresh.
 
 ## Bundle files
 
@@ -77,25 +80,27 @@ Use the same built binary for all three runs. Capture the route and frame/resour
 After collecting all three runs, generate a machine-readable report at a new path:
 
 ```sh
-python3 Scripts/report-physical-mac-captures.py /path/to/m1-max-bundle \
-  --output /path/to/m1-max-report.json
+python3 Scripts/report-physical-mac-captures.py /path/to/current-device-bundle \
+  --output /path/to/current-device-report.json
 ```
 
-Repeat separately for `base_m1_8gb`. In the backward-compatible diagnostic mode the script returns exit code 2 for missing, malformed, or inconsistent evidence and 0 for a valid bundle; it refuses to overwrite an existing report. It reports p50/p95/p99 and maximum CPU, GPU, offscreen, and presentation intervals. It also reports callback cadence, distinct presented frame IDs and their cadence, memory high-water, sampled thermal states, repeated presented frame IDs, unpresented rendered frames, repeated output pixels, and diagnostic counts above the target frame budget. Hitch counts are diagnostic only; this contract sets no quality-floor or failure threshold.
+Repeat on `base_m1_8gb` when evaluating that profile. In the backward-compatible diagnostic mode the script returns exit code 2 for missing, malformed, or inconsistent evidence and 0 for a valid bundle; it refuses to overwrite an existing report. It reports p50/p95/p99 and maximum CPU, GPU, offscreen, and presentation intervals. It also reports callback cadence, distinct presented frame IDs and their cadence, memory high-water, sampled thermal states, repeated presented frame IDs, unpresented rendered frames, repeated output pixels, and diagnostic counts above the target frame budget. Hitch counts are diagnostic only; this contract sets no quality-floor or failure threshold.
 
-Every generated report sets `performanceTargets.status` to `unverified`. Complete metadata does not mean 4K/60 or 4K/30 passed. Establish quality floors and failure thresholds from the physical baselines before enabling any opt-in adaptation.
+The `current_device` host profile permits diagnostic reporting and a separately frozen physical qualification profile. Both are scoped to the actual OS, device, display and workload recorded. A complete diagnostic bundle does not itself pass qualification. Every generated report sets `performanceTargets.status` to `unverified`. Complete metadata does not mean 4K/60 or 4K/30 passed. Establish quality floors and failure thresholds from physical baselines before qualifying an adaptive mode. Interactive cadence experiments stay separate from these fixed captures.
 
 ## Frozen-profile qualification
 
 The report command has an optional qualification mode. The capture bundle remains schema v1; a frozen profile is a separate JSON input, and each run carries an adjacent `visual-review.json` sidecar for qualification. The existing capture manifest, `NativeHardwareReport` schema v1, and diagnostic report fields remain unchanged. The additive `qualification` report object is authoritative when a profile is supplied; the legacy `performanceTargets.status` remains `unverified` for schema v1 consumers.
 
 ```sh
-python3 Scripts/report-physical-mac-captures.py /path/to/m1-max-bundle \
-  --profile /path/to/m1-max-frozen-profile.json \
-  --output /path/to/m1-max-qualified-report.json
+python3 Scripts/report-physical-mac-captures.py /path/to/current-device-bundle \
+  --profile /path/to/current-device-frozen-profile.json \
+  --output /path/to/current-device-qualified-report.json
 ```
 
-Use one profile and one bundle per hardware target. A physical profile has `schemaVersion: 1`, `evidenceScope: "physical"`, a stable `profileId` matching `m1_max_32gb`, `m1_max_32gb_adaptive_4k60`, `m1_max_32gb_8gib_game_footprint`, or `base_m1_8gb`, a monotonically increasing `profileVersion`, `acceptedBy`, UTC acceptance and freeze times, and a baseline report SHA-256, description, and `observedThroughUTC`. Its target binds the host tier, source commit/build/binary/toolchain, route ID and digest, scene and settings digest, render mode/cadence/dimensions/reconstruction method, and the existing 60-second warm-up, 180-second measurement, three-run protocol. Its budgets cover render CPU/GPU and presentation interval p95/p99/max, minimum distinct rendered-frame cadence among frames actually presented, target-budget and 1.5× hitch counts, process and Metal high-water bytes, maximum thermal state, and a visual review criteria ID. For a physical profile, `minimumObservedPresentationFPS` is the accepted minimum rate of distinct presented frame IDs over the 180-second measured capture window, and must equal the existing target FPS (60 or 30). Callback cadence remains diagnostic: repeated presentations of one rendered frame do not increase the qualification cadence. The profile also carries `profileSha256`, calculated from canonical compact UTF-8 JSON after removing that field; the profile digest freezes all target, budget, baseline, and acceptance metadata.
+Use one profile and one bundle per hardware target. A physical profile has `schemaVersion: 1`, `evidenceScope: "physical"`, a stable `profileId` matching `m1_max_32gb`, `m1_max_32gb_adaptive_4k60`, `m1_max_32gb_8gib_game_footprint`, `base_m1_8gb`, or `current_device`, a monotonically increasing `profileVersion`, `acceptedBy`, UTC acceptance and freeze times, and a baseline report SHA-256, description, and `observedThroughUTC`. Its target binds the host tier, source commit/build/binary/toolchain, route ID and digest, scene and settings digest, render mode/cadence/dimensions/reconstruction method, and the existing 60-second warm-up, 180-second measurement, three-run protocol. Its budgets cover render CPU/GPU and presentation interval p95/p99/max, minimum distinct rendered-frame cadence among frames actually presented, target-budget and 1.5× hitch counts, process and Metal high-water bytes, maximum thermal state, and a visual review criteria ID. For a physical profile, `minimumObservedPresentationFPS` is the accepted minimum rate of distinct presented frame IDs over the 180-second measured capture window, and must equal the selected target FPS (30, 60 or 120). Callback cadence remains diagnostic: repeated presentations of one rendered frame do not increase the qualification cadence. The profile also carries `profileSha256`, calculated from canonical compact UTF-8 JSON after removing that field; the profile digest freezes all target, budget, baseline, and acceptance metadata.
+
+A frozen `current_device` profile also binds `target.hardwareScopeSha256` to the declared model and the OS, device and display facts in the diagnostic report. Copy the top-level `hardwareScopeSha256` from the matching physical baseline report. It is the SHA-256 of compact, sorted-key UTF-8 JSON with no trailing newline containing exactly `machineModelIdentifier`, `gpu`, `gpuCapabilities`, `memoryBytes`, `activeLogicalCPUCount`, `macOSVersion`, `displayID`, and `displayMode`. The scope binds the declared facts and does not attest the machine. All other source, workload, visual review and frozen-budget requirements apply unchanged.
 
 The baseline report must precede acceptance runs. Acceptance time must not follow the freeze time, and the evaluator rejects runs that began before the profile was frozen. A changed target, budget, baseline, or acceptance record requires a new profile version and digest. `acceptedBy` is a human review record, and the digest proves content identity only; it is not a signature or proof of who ran the capture. The repository currently has no accepted physical baseline floors or failure thresholds, so it ships no physical profile and does not choose new production thresholds.
 
@@ -112,5 +117,5 @@ are exercised with synthetic evidence, including a mixed-tier Swift fixture
 consumed by the Python producer. The native sample is not wired to emit the v2
 event stream or bounded post-completion pixel samples. The ledger tool also
 does not collect host callbacks, route input, resources, or thermals, and this
-work has not captured either target Mac. Synthetic fixtures validate the
-contract only; they do not pass a physical profile or establish performance.
+work has no complete physical bundle. Synthetic fixtures exercise the
+contract without establishing performance.

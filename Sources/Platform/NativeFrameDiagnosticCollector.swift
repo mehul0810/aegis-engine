@@ -101,6 +101,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
     enum HostProfile: String, Codable, Sendable {
         case synthetic
+        case currentDevice = "current_device"
         case m1Max32GB = "m1_max_32gb"
         case baseM18GB = "base_m1_8gb"
     }
@@ -851,6 +852,17 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         switch metadata.hostProfile {
         case .synthetic:
             physicalPairIsValid = metadata.evidenceScope == .synthetic
+        case .currentDevice:
+            // Current-device captures are fixed native diagnostics at the actual
+            // bounded extent. They do not qualify a frozen hardware target.
+            physicalPairIsValid = metadata.evidenceScope == .physical
+                && metadata.adaptiveCapturePolicy == nil
+                && [30, 60, 120].contains(target.targetFPS)
+                && target.outputMode == .native
+                && (1...3840).contains(target.outputWidth)
+                && (1...2160).contains(target.outputHeight)
+                && target.internalWidth == target.outputWidth
+                && target.internalHeight == target.outputHeight
         case .m1Max32GB:
             if let policy = metadata.adaptiveCapturePolicy {
                 physicalPairIsValid = metadata.evidenceScope == .physical

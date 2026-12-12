@@ -26,10 +26,16 @@ The first JSONL line is a version-1 header. It declares
 `evidenceScope` (`synthetic` or `physical`), `hostProfile`, source commit,
 build ID, binary digest and toolchain, hardware-report digest, route digest,
 workload digest, target mode and dimensions, and the fixed 60-second warm-up
-plus 180-second measurement protocol. Physical profiles must describe either
+plus 180-second measurement protocol. The legacy v1 physical profiles describe
 native 3840×2160 at 60 FPS for `m1_max_32gb`, or reconstructed 3840×2160 at
-30 FPS from a smaller internal size for `base_m1_8gb`. The synthetic profile
-accepts fixture dimensions but can never qualify hardware performance.
+30 FPS from a smaller internal size for `base_m1_8gb`. The diagnostic physical
+`current_device` host profile uses fixed native output with equal internal and
+output dimensions, width 1–3840, height 1–2160, and 30, 60 or 120 FPS.
+Its hardware and display facts must cover that target and match the bundle.
+A frozen `current_device` qualification additionally binds the profile to the
+diagnostic hardware scope digest and retains the same capture and review gates.
+The synthetic profile accepts fixture dimensions but can never qualify hardware
+performance.
 
 The header declares four separate clock domains. Route elapsed and presentation
 timestamps use host-monotonic seconds from route start, as required by the v1

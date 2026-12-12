@@ -870,11 +870,14 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
 
     profile_name = _required_string(manifest.get("hostProfile"), "hostProfile", 64)
     profile = PROFILES.get(profile_name)
-    if profile is None:
-        raise BundleError("hostProfile must be m1_max_32gb or base_m1_8gb")
+    current_device = profile_name == "current_device"
+    if profile is None and not current_device:
+        raise BundleError("hostProfile must be m1_max_32gb, base_m1_8gb, or current_device")
     machine = _required_object(manifest.get("machine"), "machine")
     _require_keys(machine, {"modelIdentifier"}, "machine")
     model = _required_string(machine.get("modelIdentifier"), "machine.modelIdentifier", 128)
+    if current_device and model.strip().casefold().startswith(("virtualmac", "synthetic")):
+        raise BundleError("current_device requires a physical machine model")
     capture = _required_object(manifest.get("capture"), "capture")
     _require_keys(capture, {"warmupSeconds", "measuredSeconds", "targetFPS", "outputMode", "internalWidth",
                             "internalHeight", "outputWidth", "outputHeight", "reconstructionMethod", "displayID"},
@@ -885,17 +888,23 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if _required_int(capture.get("measuredSeconds"), "capture.measuredSeconds", 1) != MEASURED_SECONDS:
         raise BundleError(f"capture.measuredSeconds must be {MEASURED_SECONDS}")
     target_fps = _required_int(capture.get("targetFPS"), "capture.targetFPS", 1)
-    if target_fps != profile["target_fps"]:
+    if current_device and target_fps not in {30, 60, 120}:
+        raise BundleError("current_device targetFPS must be 30, 60, or 120")
+    if not current_device and target_fps != profile["target_fps"]:
         raise BundleError(f"{profile_name} targetFPS must be {profile['target_fps']}")
     output_mode = _required_string(capture.get("outputMode"), "capture.outputMode", 32)
     adaptive_candidate = profile_name == "m1_max_32gb" and output_mode == "reconstructed"
-    if output_mode != profile["output_mode"] and not adaptive_candidate:
+    if current_device and output_mode != "native":
+        raise BundleError("current_device requires native output")
+    if not current_device and output_mode != profile["output_mode"] and not adaptive_candidate:
         raise BundleError(f"{profile_name} outputMode must be {profile['output_mode']}")
     internal_width = _required_int(capture.get("internalWidth"), "capture.internalWidth", 1)
     internal_height = _required_int(capture.get("internalHeight"), "capture.internalHeight", 1)
     output_width = _required_int(capture.get("outputWidth"), "capture.outputWidth", 1)
     output_height = _required_int(capture.get("outputHeight"), "capture.outputHeight", 1)
-    if (output_width, output_height) != (3840, 2160):
+    if current_device and (output_width > 3840 or output_height > 2160):
+        raise BundleError("current_device output must fit within 3840x2160")
+    if not current_device and (output_width, output_height) != (3840, 2160):
         raise BundleError("capture output must be 3840x2160")
     reconstruction_method = capture.get("reconstructionMethod")
     adaptive_initial_tier = (internal_width, internal_height) in {
@@ -905,6 +914,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         raise BundleError("adaptive M1 Max capture must start in a declared internal tier")
     if output_mode == "native":
         if (internal_width, internal_height) != (output_width, output_height) or reconstruction_method is not None:
+            if current_device:
+                raise BundleError("native capture must use matching internal and output pixels with no reconstruction method")
             raise BundleError("native 4K capture must render 3840x2160 internally with no reconstruction method")
     else:
         _required_string(reconstruction_method, "capture.reconstructionMethod", 128)
@@ -995,14 +1006,14 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     hardware_cpu_count = _required_int(hardware.get("activeLogicalCPUCount"), "hardware.activeLogicalCPUCount", 1)
     memory_bytes = _required_int(hardware.get("physicalMemoryBytes"), "hardware.physicalMemoryBytes", 1)
     gib = 1024 ** 3
-    if (memory_bytes + gib // 2) // gib != profile["memory_gib"]:
+    if not current_device and (memory_bytes + gib // 2) // gib != profile["memory_gib"]:
         raise BundleError(f"{profile_name} requires {profile['memory_gib']} GiB unified memory")
     hardware_thermal = _required_string(hardware.get("thermalState"), "hardware.thermalState", 32)
     if hardware_thermal not in THERMAL_STATES:
         raise BundleError("hardware.thermalState must be nominal, fair, serious, or critical")
     gpu = _required_object(hardware.get("gpu"), "hardware.gpu")
     gpu_name = _required_string(gpu.get("name"), "hardware.gpu.name", 256)
-    if profile["gpu_pattern"].search(gpu_name) is None:
+    if not current_device and profile["gpu_pattern"].search(gpu_name) is None:
         raise BundleError(f"hardware GPU {gpu_name!r} does not match {profile_name}")
     maximum_buffer_bytes = _required_int(gpu.get("maximumBufferBytes"), "hardware.gpu.maximumBufferBytes", 1)
     working_set_bytes = _required_int(gpu.get("recommendedWorkingSetBytes"), "hardware.gpu.recommendedWorkingSetBytes", 1)
@@ -1038,6 +1049,9 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
             {"commit": commit, "buildId": build_id, "binarySha256": binary_sha, "toolchain": toolchain},
             settings_sha, hardware_path, route_sha)
         frame_data_root = frame_ledger["directory"]
+    if current_device and (frame_ledger is None or frame_ledger["schemaVersion"] != SCHEMA_VERSION
+                           or frame_ledger["evidence"]["evidenceScope"] != "physical"):
+        raise BundleError("current_device requires a physical v1 frame ledger")
     adaptive_capture = frame_ledger is not None and frame_ledger["schemaVersion"] == ADAPTIVE_SCHEMA_VERSION
     adaptive_policy = frame_ledger["capturePolicy"] if adaptive_capture else None
     adaptive_tiers = {tier["id"]: tier for tier in adaptive_policy["internalTiers"]} if adaptive_policy else {}
@@ -1398,8 +1412,11 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
         raise BundleError("qualification profile evidenceScope must be physical or synthetic")
     profile_id = _required_string(profile.get("profileId"), "profileId", 64)
     adaptive_profile = profile_id in ADAPTIVE_PROFILE_HOSTS
-    if profile_id not in PROFILES and not adaptive_profile:
+    current_device = profile_id == "current_device"
+    if profile_id not in PROFILES and not adaptive_profile and not current_device:
         raise BundleError("profileId must identify a supported host profile")
+    if current_device and evidence_scope != "physical":
+        raise BundleError("current_device qualification profile requires physical evidence scope")
     profile_version = _required_int(profile.get("profileVersion"), "profileVersion", 1)
     if profile_version > 2_147_483_647:
         raise BundleError("profileVersion exceeds the supported integer range")
@@ -1418,8 +1435,13 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
         raise BundleError("baseline.observedThroughUTC must be at or before acceptedAtUTC")
 
     target = _required_object(profile.get("target"), "profile target")
-    _require_keys(target, {"hostProfile", "source", "route", "workload", "renderTarget", "protocol"},
+    target_keys = {"hostProfile", "source", "route", "workload", "renderTarget", "protocol"}
+    if current_device:
+        target_keys.add("hardwareScopeSha256")
+    _require_keys(target, target_keys,
                   "profile target")
+    if current_device:
+        _validate_sha(target.get("hardwareScopeSha256"), "target.hardwareScopeSha256")
     expected_host_profile = ADAPTIVE_PROFILE_HOSTS.get(profile_id, profile_id)
     if target.get("hostProfile") != expected_host_profile:
         raise BundleError("profile target.hostProfile must match profileId")
@@ -1441,12 +1463,16 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _validate_sha(workload.get("settingsSha256"), "target.workload.settingsSha256")
 
     render_target = _required_object(target.get("renderTarget"), "profile target.renderTarget")
-    profile_facts = PROFILES[expected_host_profile]
+    profile_facts = PROFILES.get(expected_host_profile)
     fps = _required_int(render_target.get("targetFPS"), "target.renderTarget.targetFPS", 1)
-    if fps != profile_facts["target_fps"]:
+    if current_device and fps not in {30, 60, 120}:
+        raise BundleError("current_device profile targetFPS must be 30, 60, or 120")
+    if not current_device and fps != profile_facts["target_fps"]:
         raise BundleError(f"{profile_id} profile target must use {profile_facts['target_fps']} FPS")
     output_mode = render_target.get("outputMode")
-    if output_mode != profile_facts["output_mode"] and not adaptive_profile:
+    if current_device and output_mode != "native":
+        raise BundleError("current_device profile requires native output")
+    if not current_device and output_mode != profile_facts["output_mode"] and not adaptive_profile:
         raise BundleError(f"{profile_id} profile target must use {profile_facts['output_mode']} output")
     if adaptive_profile:
         _require_keys(render_target, {"outputMode", "targetFPS", "internalTiers", "outputPixels",
@@ -1473,7 +1499,9 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
     _require_keys(output, {"width", "height"}, "target.renderTarget.outputPixels")
     output_size = (_required_int(output.get("width"), "target.renderTarget.outputPixels.width", 1),
                    _required_int(output.get("height"), "target.renderTarget.outputPixels.height", 1))
-    if output_size != (3840, 2160):
+    if current_device and (output_size[0] > 3840 or output_size[1] > 2160):
+        raise BundleError("current_device profile outputPixels must fit within 3840x2160")
+    if not current_device and output_size != (3840, 2160):
         raise BundleError("profile outputPixels must be 3840x2160")
     reconstruction_method = render_target.get("reconstructionMethod")
     if adaptive_profile:
@@ -1481,7 +1509,7 @@ def _validate_profile(profile: dict[str, Any]) -> dict[str, Any]:
             raise BundleError("adaptive profile must identify a qualified reconstruction method")
     elif output_mode == "native":
         if internal_size != output_size or reconstruction_method is not None:
-            raise BundleError("native profile target must render 3840x2160 internally with no reconstruction")
+            raise BundleError("native profile target must use matching internal and output pixels with no reconstruction")
     else:
         _required_string(reconstruction_method, "target.renderTarget.reconstructionMethod", 128)
         if internal_size[0] >= output_size[0] or internal_size[1] >= output_size[1]:
@@ -1555,6 +1583,8 @@ def _profile_mismatches(report: dict[str, Any], profile: dict[str, Any]) -> list
     mismatches: list[str] = []
     if report.get("hostProfile") != target["hostProfile"]:
         mismatches.append("hostProfile does not match the frozen profile")
+    if profile["profileId"] == "current_device" and report.get("hardwareScopeSha256") != target["hardwareScopeSha256"]:
+        mismatches.append("hardwareScopeSha256 does not match the frozen profile")
     for key in ("commit", "buildId", "binarySha256", "toolchain"):
         if report.get("source", {}).get(key) != target["source"][key]:
             mismatches.append(f"source.{key} does not match the frozen profile")
@@ -1888,11 +1918,13 @@ def build_report(bundle: Path) -> dict[str, Any]:
         if len(scopes) != 1:
             raise BundleError("all three producer sidecars must use the same evidenceScope")
     first = runs[0]
+    hardware_keys = ("machineModelIdentifier", "gpu", "gpuCapabilities", "memoryBytes",
+                     "activeLogicalCPUCount", "macOSVersion", "displayID", "displayMode")
     for run in runs[1:]:
-        for key in ("hostProfile", "machineModelIdentifier", "displayID", "gpu", "gpuCapabilities", "memoryBytes",
-                    "activeLogicalCPUCount", "macOSVersion", "displayMode", "source", "route", "target", "workload"):
+        for key in ("hostProfile", *hardware_keys, "source", "route", "target", "workload"):
             if run[key] != first[key]:
                 raise BundleError(f"all three runs must share identical {key} evidence")
+    hardware_scope = {key: first[key] for key in hardware_keys}
     return {
         "schemaVersion": (2 if first.get("frameLedgerEvidence", {}).get("schemaVersion")
                           == ADAPTIVE_SCHEMA_VERSION else SCHEMA_VERSION),
@@ -1903,6 +1935,8 @@ def build_report(bundle: Path) -> dict[str, Any]:
                      "requiredRuns": 3, "routeAndBuildMustMatch": True,
                      "routeStartsMustNotOverlap": True},
         "hostProfile": first["hostProfile"],
+        **({"hardwareScopeSha256": hashlib.sha256(_canonical_json_bytes(hardware_scope)).hexdigest()}
+           if first["hostProfile"] == "current_device" else {}),
         "target": first["target"],
         "source": first["source"],
         "route": first["route"],
