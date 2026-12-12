@@ -131,9 +131,12 @@ final class NativeSectorLoadTests: XCTestCase {
             admission.proposal()
         })
         let session = NativeStreetSceneSession(scene: scene)
-        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: .testStreet,
+        // Match SectorRoute.layout. The default street's road covers the lane at y = 0.
+        let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
+                                  playerStart: [0, 125], carStart: [0, 126], goal: [0, 130])
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
                                           meshTable: table.enablingOffscreenReplacement())
-        let meshes = try NativeStreetMeshStream(renderer: renderer, layout: .testStreet, table: table, streaming: options)
+        let meshes = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: table, streaming: options)
         let idle = NativeStreetSceneInput(elapsedSeconds: 0)
         XCTAssertEqual(meshes.advance(session, input: idle), .updated)
         XCTAssertNotNil(firstOwner.value)
@@ -142,10 +145,14 @@ final class NativeSectorLoadTests: XCTestCase {
         let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
                                                     budgetBytes: 1024 * 1024))
         let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
-        @MainActor func submit(gate: (any MTLSharedEvent)? = nil) throws -> any MTLCommandBuffer {
+        @MainActor func submit(gate: (any MTLSharedEvent)? = nil, omitLane: Bool = false) throws -> any MTLCommandBuffer {
             let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
             if let gate { command.encodeWaitForEvent(gate, value: 1) }
-            XCTAssertTrue(renderer.encode(snapshot: session.snapshot, aspect: 1, pass: targets.makeScenePass(), command: command))
+            var view = session.snapshot
+            if omitLane {
+                view = try XCTUnwrap(BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes, meshPlacements: []))
+            }
+            XCTAssertTrue(renderer.encode(snapshot: view, aspect: 1, pass: targets.makeScenePass(), command: command))
             try targets.encodeReadback(command)
             try meshes.trackSubmission(command, retaining: session.activeSector)
             command.commit()
@@ -156,7 +163,15 @@ final class NativeSectorLoadTests: XCTestCase {
             XCTAssertEqual(command.status, .completed)
             return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
         }
+        // The center ray hits the interior of both tiles. Ignore alpha and row padding.
+        func centerBGR(_ image: Data) -> [UInt8] {
+            let offset = (plan.height / 2) * plan.readbackStride + (plan.width / 2) * 4
+            return Array(image[offset..<(offset + 3)])
+        }
+        let hidden = try centerBGR(pixels(submit(omitLane: true)))
         let baseline = try pixels(submit())
+        let original = centerBGR(baseline)
+        XCTAssertNotEqual(original, hidden, "The initial lane must be visible")
         let initialBytes = meshes.logicalMeshBytesInUse()
         @MainActor func assertPreviousSector() throws {
             let accepted = try XCTUnwrap(firstOwner.value)
@@ -260,11 +275,16 @@ final class NativeSectorLoadTests: XCTestCase {
         XCTAssertEqual(pixels(held), baseline)
         XCTAssertNil(firstOwner.value)
         XCTAssertEqual(meshes.logicalMeshBytesInUse(), remainingBytes)
-        XCTAssertNotEqual(try pixels(submit()), baseline)
+        let replacement = try pixels(submit())
+        XCTAssertNotEqual(replacement, baseline)
+        let correctedColor = centerBGR(replacement)
+        XCTAssertNotEqual(correctedColor, hidden, "The replacement lane must be visible")
+        XCTAssertNotEqual(correctedColor, original, "The new material must change the lane itself")
         XCTAssertEqual(admission.commits, [1, 2])
         let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
         print("Native lane load revision=\(revision) device=\(device.name) components=\(attempts) "
               + "commits=\(admission.commits) overlapBytes=\(usage.residentBytes) finalStreamBytes=\(final.residentBytes) "
-              + "pendingLoadBytes=\(pending.loadingBytes) heldMeshBytes=\(heldBytes) finalMeshBytes=\(meshes.logicalMeshBytesInUse())")
+              + "pendingLoadBytes=\(pending.loadingBytes) heldMeshBytes=\(heldBytes) finalMeshBytes=\(meshes.logicalMeshBytesInUse()) "
+              + "centerBGR(hidden,old,new)=\([hidden, original, correctedColor])")
     }
 }
