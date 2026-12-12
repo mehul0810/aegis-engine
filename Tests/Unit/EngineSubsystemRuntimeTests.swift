@@ -4,6 +4,43 @@ import XCTest
 final class EngineSubsystemRuntimeTests: XCTestCase {
     private enum StartFailure: Error { case expected }
 
+    func testNestedLifecycleCallsCannotInterruptStartupRollbackOrStop() throws {
+        // Calls stay on the graph's single executor. Bound recursion even without the guard.
+        final class Owner: @unchecked Sendable { weak var graph: EngineSubsystemRuntime? }
+        let owner = Owner()
+        let events = EventLog()
+        let attemptNestedStart = LockedFlag(true)
+        let failOnce = LockedFlag(true)
+        let graph = try EngineSubsystemRuntime([
+            subsystem("base", events: events),
+            EngineSubsystem(identifier: "child", dependencies: ["base"], start: {
+                events.append("+child")
+                if attemptNestedStart.takeIfSet() {
+                    XCTAssertThrowsError(try owner.graph?.start()) { error in
+                        XCTAssertEqual(error as? EngineSubsystemLifecycleError,
+                                       .invalidState(operation: .start, currentState: .created))
+                    }
+                }
+                owner.graph?.shutdown()
+                if failOnce.takeIfSet() { throw StartFailure.expected }
+            }, stop: {
+                events.append("begin-child-stop")
+                owner.graph?.shutdown()
+                events.append("end-child-stop")
+            })
+        ])
+        owner.graph = graph
+        let cycle = ["+base", "+child", "begin-child-stop", "end-child-stop", "-base"]
+        XCTAssertThrowsError(try graph.start())
+        XCTAssertEqual(graph.state, .created)
+        XCTAssertEqual(events.values, cycle)
+        try graph.start()
+        XCTAssertEqual(graph.startedIdentifiers, ["base", "child"])
+        graph.shutdown()
+        XCTAssertEqual(graph.state, .stopped)
+        XCTAssertEqual(events.values, cycle + cycle)
+    }
+
     func testStartsDependenciesFirstAndStopsInReverseOrder() throws {
         let events = EventLog()
         let runtime = try EngineSubsystemRuntime([

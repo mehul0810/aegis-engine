@@ -73,6 +73,33 @@ final class NativeHostLifecycleTests: XCTestCase {
         }
     }
 
+    func testConcurrentShutdownWaitersShareTheOriginalReleaseCount() async throws {
+        let runtime = try makeRuntime(graph: [])
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        let handle = try runtime.retainResource(MarkerResource())
+        let frame = try XCTUnwrap(lifecycle.submissions.reserve())
+        XCTAssertTrue(lifecycle.submissions.submit(frame))
+
+        let first = Task { await lifecycle.shutdown(timeout: 5) }
+        let second = Task { await lifecycle.shutdown(timeout: 5) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while lifecycle.submissions.pendingRetirementWaiterCount < 2 && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(lifecycle.submissions.pendingRetirementWaiterCount, 2)
+        XCTAssertNotNil(handle.resource)
+        lifecycle.submissions.complete(frame)
+        let results = await [first.value, second.value, lifecycle.shutdown(timeout: 1)]
+        for result in results {
+            guard case let .stopped(released, _, _) = result else {
+                return XCTFail("Expected completed shutdown")
+            }
+            XCTAssertEqual(released, 1)
+        }
+        XCTAssertNil(handle.resource)
+    }
+
     func testFrameAdmissionJobDrainAndResourceReleaseFollowHostShutdownOrder() async throws {
         let events = EventLog()
         let runtime = try makeRuntime(graph: [

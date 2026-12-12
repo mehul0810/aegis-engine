@@ -62,6 +62,32 @@ final class EngineRuntimeTests: XCTestCase {
                                                  maximumOwnedResources: maximumOwnedResources))
     }
 
+    func testNestedShutdownCannotReleaseResourcesDuringStopHooks() throws {
+        // Only the synchronous lifecycle caller reads or writes this reference.
+        final class Owner: @unchecked Sendable { weak var runtime: EngineRuntime? }
+        let owner = Owner()
+        let runtime = try EngineRuntime(configuration: configuration(), subsystems: [
+            EngineSubsystem(identifier: "base", start: {}, stop: {
+                XCTAssertEqual(owner.runtime?.ownedResourceCount, 1)
+            }),
+            EngineSubsystem(identifier: "dependent", dependencies: ["base"], start: {}, stop: {
+                let nested = owner.runtime?.shutdown()
+                XCTAssertEqual(nested?.completed, false)
+                XCTAssertEqual(nested?.releasedResourceCount, 0)
+                XCTAssertEqual(owner.runtime?.state, .stopping)
+                XCTAssertEqual(owner.runtime?.ownedResourceCount, 1)
+            })
+        ])
+        owner.runtime = runtime
+        try runtime.start()
+        let handle = try runtime.retainResource(MarkerResource())
+        let report = runtime.shutdown()
+        XCTAssertTrue(report.completed)
+        XCTAssertEqual(report.releasedResourceCount, 1)
+        XCTAssertNil(handle.resource)
+        XCTAssertEqual(runtime.shutdown().releasedResourceCount, 0)
+    }
+
     func testShutdownCancellationCanReadMetricsAndReenterStopAdmission() async throws {
         let jobs = try XCTUnwrap(EngineJobSystemConfiguration(
             maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))

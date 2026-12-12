@@ -50,7 +50,7 @@ public enum EngineRuntimeError: Error, Equatable, Sendable {
 }
 
 public struct EngineRuntimeShutdownReport: Equatable, Sendable {
-    /// False means shutdown is deferred because admitted work has not retired yet.
+    /// False while admitted work is retiring or a lifecycle hook is still running.
     public let completed: Bool
     public let releasedResourceCount: Int
 
@@ -80,6 +80,8 @@ public final class EngineRuntime: @unchecked Sendable {
 
     private let lock = NSLock()
     private let lifecycleLock = NSRecursiveLock()
+    // Protected by lifecycleLock. Recursive entry from a stop hook must not release owners.
+    private var stoppingSubsystems = false
     private let sessionGateLock = NSLock()
     private let subsystemRuntime: EngineSubsystemRuntime?
     private let ownedJobSystem: EngineJobSystem?
@@ -264,8 +266,10 @@ public final class EngineRuntime: @unchecked Sendable {
             lifecycleLock.lock()
             defer { lifecycleLock.unlock() }
 
-            guard synchronized({ runtimeState == .stopping }),
+            guard !stoppingSubsystems, synchronized({ runtimeState == .stopping }),
                   ownedJobSystem?.isRetired ?? true else { return [] }
+            stoppingSubsystems = true
+            defer { stoppingSubsystems = false }
             subsystemRuntime?.shutdown()
             return synchronized {
                 let values = Array(resources.values)

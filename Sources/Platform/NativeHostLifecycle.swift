@@ -16,6 +16,13 @@ final class NativeHostLifecycle {
     let submissions = NativeFrameSubmissions()
     private var shutdownReport: EngineRuntimeShutdownReport?
 
+    private var completedShutdown: NativeHostShutdownResult? {
+        shutdownReport.map {
+            .stopped(releasedResourceCount: $0.releasedResourceCount,
+                     frames: submissions.metrics, jobs: runtime.jobMetrics)
+        }
+    }
+
     init(runtime: EngineRuntime) {
         self.runtime = runtime
     }
@@ -35,18 +42,23 @@ final class NativeHostLifecycle {
     func shutdown(timeout: TimeInterval) async -> NativeHostShutdownResult {
         stopAdmission()
 
-        if let shutdownReport {
-            return .stopped(releasedResourceCount: shutdownReport.releasedResourceCount,
-                            frames: submissions.metrics, jobs: runtime.jobMetrics)
-        }
-
-        guard await submissions.waitForRetirement(timeout: timeout) else {
+        // A concurrent caller may finish teardown at either main-actor suspension point.
+        if let completedShutdown { return completedShutdown }
+        let framesRetired = await submissions.waitForRetirement(timeout: timeout)
+        if let completedShutdown { return completedShutdown }
+        guard framesRetired else {
             return .waitingForFrames(submissions.metrics)
         }
 
-        switch await runtime.shutdownAndDrain(timeout: timeout) {
+        let drain = await runtime.shutdownAndDrain(timeout: timeout)
+        if let completedShutdown { return completedShutdown }
+        switch drain {
         case .drained:
             let report = runtime.shutdown()
+            guard report.completed else {
+                return .waitingForJobs(runningJobCount: runtime.jobMetrics?.runningJobCount ?? 0,
+                                       metrics: runtime.jobMetrics)
+            }
             shutdownReport = report
             return .stopped(releasedResourceCount: report.releasedResourceCount,
                             frames: submissions.metrics, jobs: runtime.jobMetrics)

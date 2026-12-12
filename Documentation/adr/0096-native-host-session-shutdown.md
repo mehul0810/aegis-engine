@@ -29,6 +29,13 @@ and only then releases registered references. Each wait is bounded. The host bac
 interval to 30 seconds while retaining the view, runtime, and renderer owner. A late frame ticket
 belongs to its originating tracker and cannot free a new session's slot.
 
+Hooks must leave lifecycle decisions to their caller. As a defensive measure, the subsystem
+graph rejects nested starts and ignores nested shutdown during startup, rollback, and teardown.
+If a stop hook calls runtime shutdown, the nested call reports incomplete and releases nothing.
+Only the outer call may release registered references after every stop hook returns. Concurrent
+native shutdown callers recheck the first completed report after each suspension so they share
+the original release count while still reading current frame and job metrics.
+
 The frame tracker holds a reservation through the command's commit attempt so shutdown cannot
 release the renderer during that hand-off. A rejected commit retires the ticket as failed without
 waiting for a Metal completion callback that will never run.

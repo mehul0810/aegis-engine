@@ -63,7 +63,8 @@ public struct EngineSubsystemStartFailure: Error {
 /// Use this object from one executor. Independent subsystems preserve their registration order.
 /// A failed start calls `stop` on the failing subsystem (which must tolerate partial startup),
 /// then unwinds prior subsystems. It returns to `.created`, allowing repair and retry. Successful
-/// shutdown is terminal and idempotent.
+/// shutdown is terminal and idempotent. During a hook, a nested start throws and a nested
+/// shutdown is ignored. Only the outer transition may change the started stack.
 public final class EngineSubsystemRuntime {
     public static let maximumSubsystems = 64
     public static let maximumIdentifierLength = 64
@@ -72,6 +73,7 @@ public final class EngineSubsystemRuntime {
 
     private let orderedSubsystems: [EngineSubsystem]
     private var startedSubsystems: [EngineSubsystem] = []
+    private var transitioning = false
 
     public init(_ subsystems: [EngineSubsystem]) throws {
         guard !subsystems.isEmpty else { throw EngineSubsystemConfigurationError.invalidCapacity }
@@ -84,9 +86,11 @@ public final class EngineSubsystemRuntime {
     public var startedIdentifiers: [String] { startedSubsystems.map(\.identifier) }
 
     public func start() throws {
-        guard state == .created else {
+        guard state == .created, !transitioning else {
             throw EngineSubsystemLifecycleError.invalidState(operation: .start, currentState: state)
         }
+        transitioning = true
+        defer { transitioning = false }
         for subsystem in orderedSubsystems {
             do {
                 try subsystem.start()
@@ -105,7 +109,9 @@ public final class EngineSubsystemRuntime {
 
     /// Stops every started subsystem in reverse dependency order. Repeated calls are harmless.
     public func shutdown() {
-        guard state != .stopped else { return }
+        guard state != .stopped, !transitioning else { return }
+        transitioning = true
+        defer { transitioning = false }
         _ = stopStartedSubsystems()
         state = .stopped
     }
