@@ -8,6 +8,7 @@ public enum SceneSnapshotRenderTargetError: Error, Equatable, Sendable {
     case invalidResidencyBudget
     case allocationBudgetExceeded(limit: Int)
     case residencyBudgetExceeded(limit: Int)
+    case sharedResidencyBudgetExceeded
     case allocationFailed
 }
 

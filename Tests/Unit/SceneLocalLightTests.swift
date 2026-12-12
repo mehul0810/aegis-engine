@@ -98,4 +98,67 @@ final class SceneLocalLightTests: XCTestCase {
         XCTAssertNotNil(SceneLocalLightSet((1...256).map { light(UInt64($0)) }))
         XCTAssertNil(SceneLocalLightSet((1...257).map { light(UInt64($0)) }))
     }
+    func testSnapshotSelectsAndAccountsForEachViewIndependently() throws {
+        let a = view(1, origin: world(100), mask: 1)
+        let b = view(2, origin: world(105), mask: 2)
+        let first = light(8, position: world(102), mask: 1)
+        let second = light(3, position: world(103), mask: 1)
+        let both = light(5, position: world(104), mask: 3)
+        let set = try XCTUnwrap(SceneLocalLightSet([first, both, second]))
+        let aID = try XCTUnwrap(SceneRenderIdentifier(rawValue: 1))
+        let bID = try XCTUnwrap(SceneRenderIdentifier(rawValue: 2))
+        let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: [0.2, 0.3, 0.4],
+                                                      extinctionPerMeter: 0.02, wetness: 0.5))
+        let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
+        let expected = 2 * MemoryLayout<SceneRenderView>.stride
+            + keyBytes + MemoryLayout<SceneAtmosphere>.stride
+            + 2 * keyBytes + 4 * MemoryLayout<SceneViewLocalLight>.stride
+        let exact = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 0,
+                                                            maximumLogicalBytes: expected))
+        let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 10, interpolationAlpha: 1,
+            views: [a, b], instances: [], budget: exact, localLights: set, atmospheres: [bID: atmosphere],
+            maximumLightsPerView: 3))
+        XCTAssertEqual(snapshot.lightsByView[aID]?.map(\.light.identifier.rawValue), [3, 5, 8])
+        XCTAssertEqual(snapshot.lightsByView[aID]?.map(\.localPosition), [[3, 0, 0], [4, 0, 0], [2, 0, 0]])
+        XCTAssertEqual(snapshot.lightsByView[bID]?.map(\.light.identifier.rawValue), [5])
+        XCTAssertEqual(snapshot.lightsByView[bID]?.first?.localPosition, [-1, 0, 0])
+        XCTAssertEqual(snapshot.atmospheres[bID], atmosphere)
+        XCTAssertNil(snapshot.atmospheres[aID])
+        XCTAssertEqual(snapshot.logicalElementByteCount, expected)
+        let short = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 0,
+                                                            maximumLogicalBytes: expected - 1))
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 10, interpolationAlpha: 1, views: [a, b],
+            instances: [], budget: short, localLights: set, atmospheres: [bID: atmosphere], maximumLightsPerView: 3))
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 10, interpolationAlpha: 1, views: [a, b],
+            instances: [], budget: exact, localLights: set, maximumLightsPerView: 2))
+        let narrow = view(2, origin: world(105), mask: 2, maximumOffset: 0.5)
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 10, interpolationAlpha: 1, views: [a, narrow],
+            instances: [], budget: exact, localLights: set, maximumLightsPerView: 3))
+    }
+
+    func testSnapshotRejectsUnknownAtmosphereAndInvalidLightLimits() throws {
+        let a = view(1, origin: world())
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 0,
+                                                              maximumLogicalBytes: 4096))
+        let unknown = try XCTUnwrap(SceneRenderIdentifier(rawValue: 99))
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [a], instances: [],
+            budget: budget, localLights: nil, atmospheres: [unknown: .neutral]))
+        for invalid in [-1, SceneLocalLightSet.maximumLightsPerView + 1] {
+            XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [a], instances: [],
+                budget: budget, localLights: nil, maximumLightsPerView: invalid))
+        }
+        let unselected = try XCTUnwrap(SceneLocalLightSet([light(1, mask: 2)]))
+        let masked = view(1, origin: world(), mask: 1)
+        let empty = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [masked],
+            instances: [], budget: budget, localLights: unselected, maximumLightsPerView: 0))
+        let legacy = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [masked],
+                                                        instances: [], budget: budget))
+        XCTAssertEqual(empty.lightsByView, [:])
+        XCTAssertEqual(empty.atmospheres, [:])
+        XCTAssertEqual(empty.logicalElementByteCount, MemoryLayout<SceneRenderView>.stride)
+        XCTAssertEqual(empty, legacy)
+        XCTAssertNil(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: [a], instances: [],
+            budget: budget, localLights: unselected, maximumLightsPerView: 0))
+    }
+
 }

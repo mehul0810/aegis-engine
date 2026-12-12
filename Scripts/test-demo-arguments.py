@@ -606,6 +606,10 @@ class DemoArgumentsTest(unittest.TestCase):
 
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
+                 ["--snapshot-weather-lab", "--snapshot-weather-lab"],
+                 ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
+                 ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
+                 ["--snapshot-weather-lab", "--record-presentation", "unused"],
                  ["--fps", "auto", "--record-presentation", "unused"], ["--fps", "auto", "--fps", "60"],
                  ["--fps"], ["--fps", "121"], ["--fps", "0"],
                  ["--fps", "--window-smoke"], ["--record-presentation"],

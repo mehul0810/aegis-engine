@@ -247,7 +247,37 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
     return mix(nearVisibility, farVisibility, smoothstep(0.75f, 0.95f, edge));
 }
 
-static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor, float sunVisibility) {
+// Generic snapshot fragment slot 2. The header holds count, atmosphere flag,
+// surface wetness and haze. Each selected emitter occupies four float4s.
+static float3 snapshot_radiance(constant float4 *emitter, float3 world, thread float3 &toward) {
+    float3 delta = emitter[0].xyz - world;
+    float d2 = dot(delta, delta);
+    float r2 = emitter[0].w * emitter[0].w;
+    toward = float3(0.0f);
+    // No incident direction exists at the exact apex.
+    if (d2 <= 0.0f || d2 >= r2) return float3(0);
+    toward = delta * rsqrt(d2);
+    float fade = saturate(1.0f - d2 / r2);
+    float attenuation = fade * fade / (1.0f + d2);
+    float outer = emitter[2].w;
+    if (outer >= 0.0f) {
+        float cosine = dot(-toward, normalize(emitter[2].xyz));
+        attenuation *= smoothstep(outer, emitter[3].x, cosine);
+    }
+    return emitter[1].rgb * (emitter[1].w * attenuation);
+}
+
+static float3 snapshot_haze(float3 lit, float meters, constant float4 *environment) {
+    if (environment && environment[0].y > 0.0f) {
+        float extinction = environment[1].w;
+        if (extinction == 0.0f) return lit;
+        return mix(environment[1].rgb, lit, exp(-extinction * meters));
+    }
+    return mix(lit, float3(0.53f, 0.65f, 0.68f), smoothstep(28.0f, 122.0f, meters));
+}
+
+static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor,
+                           float sunVisibility, constant float4 *environment = nullptr) {
     const float3 light = directionalLightDirection(camera, float3(-0.64, 0.74, 0.33));
     const float3 lightRadiance = directionalLightRadiance(camera, float3(1.0f));
     float3 n = normalize(in.normal);
@@ -255,6 +285,7 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float noise = fract(sin(dot(floor(in.world.xz * 120.0), float2(17.331, 89.137))) * 4317.15);
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
     float3 base = in.color.rgb * sampledColor * grain;
+    if (environment) base *= 1.0f - 0.3f * environment[0].z * saturate(n.y);
     float3 v = normalize(camera.eye.xyz - in.world);
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
     float3 lit = base * 0.40
@@ -272,8 +303,15 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
         float attenuation = fade * fade / (1.0f + distanceSquared);
         lit += base * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * lobe * attenuation);
     }
-    float fog = smoothstep(28.0, 122.0, distance(in.world, camera.eye.xyz));
-    return float4(mix(lit, float3(0.53, 0.65, 0.68), fog), 1.0);
+    if (environment) {
+        uint count = min(uint(environment[0].x), 32u);
+        for (uint i = 0; i < count; ++i) {
+            float3 toward;
+            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, in.world, toward);
+            lit += base * radiance * saturate(dot(n, toward));
+        }
+    }
+    return float4(snapshot_haze(lit, distance(in.world, camera.eye.xyz), environment), 1.0f);
 }
 
 fragment float4 street_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]]) {
@@ -297,17 +335,29 @@ fragment float4 street_fragment_textured_hdr(Varying in [[stage_in]], constant C
     return shade_street(in, camera, true, baseColor.sample(uvSampler, in.uv).rgb, 1.0f);
 }
 
+fragment float4 street_snapshot_fragment(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                         constant float4 *environment [[buffer(2)]]) {
+    return shade_street(in, camera, false, float3(1), 1.0f, environment);
+}
+
+fragment float4 street_snapshot_fragment_hdr(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                             constant float4 *environment [[buffer(2)]]) {
+    return shade_street(in, camera, true, float3(1), 1.0f, environment);
+}
+
 // Generic scene snapshots bind their versioned material-texture sampler so the
 // albedo-only path uses the same mip filtering policy as mapped materials.
 fragment float4 street_snapshot_fragment_textured(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]],
         texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
-    return shade_street(in, camera, false, baseColor.sample(materialSampler, in.uv).rgb, 1.0f);
+    return shade_street(in, camera, false, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment);
 }
 fragment float4 street_snapshot_fragment_textured_hdr(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]],
         texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
-    return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f);
+    return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment);
 }
 
 // Experimental opaque direct-light metallic–roughness reference. Base color is
@@ -354,9 +404,15 @@ static float3 material_environment(float3 n, float3 v, float3 base, float metall
 
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
                                     float3 sampledColor, float3 n, float sunVisibility,
-                                    float3 upper, float3 lower, bool hasEnvironment) {
+                                    float3 upper, float3 lower, bool hasEnvironment,
+                                    constant float4 *environment = nullptr) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
+    if (environment) {
+        float wet = environment[0].z * saturate(n.y);
+        base *= 1.0f - 0.3f * wet * (1.0f - metallic);
+        factors.y *= 1.0f - 0.55f * wet;
+    }
     // Avoid a singular delta highlight in this single-sample reference.
     float roughness = max(factors.y, 0.05f);
     float3 toEye = camera.eye.xyz - in.world;
@@ -376,10 +432,18 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lit += material_direct(n, v, toLight * rsqrt(distanceSquared), base, metallic, roughness)
             * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
     }
-    float fog = smoothstep(28.0f, 122.0f, distance(in.world, camera.eye.xyz));
-    // The HDR reference attachment is RGBA16Float; keep extreme single-sample
-    // highlights within its finite range rather than writing infinity.
-    float3 output = min(mix(lit, float3(0.53f, 0.65f, 0.68f), fog), float3(65504.0f));
+    if (environment) {
+        uint count = min(uint(environment[0].x), 32u);
+        for (uint i = 0; i < count; ++i) {
+            float3 toward;
+            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, in.world, toward);
+            if (any(radiance > 0.0f)) {
+                lit += material_direct(n, v, toward, base, metallic, roughness) * radiance;
+            }
+        }
+    }
+    // Keep extreme highlights finite in RGBA16Float.
+    float3 output = min(snapshot_haze(lit, distance(in.world, camera.eye.xyz), environment), float3(65504.0f));
     return float4(output, 1.0f);
 }
 
@@ -400,11 +464,20 @@ fragment float4 street_fragment_material_textured(Varying in [[stage_in]], const
     return shade_material(in, camera, factors, baseColor.sample(uvSampler, in.uv).rgb);
 }
 
+fragment float4 street_snapshot_fragment_material(
+        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float2 &factors [[buffer(1)]], constant float4 *environment [[buffer(2)]]) {
+    return shade_material_normal(in, camera, factors, float3(1), normalize(in.normal), 1.0f,
+                                 float3(0), float3(0), false, environment);
+}
+
 fragment float4 street_snapshot_fragment_material_textured(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]],
         constant float2 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         sampler materialSampler [[sampler(0)]]) {
-    return shade_material(in, camera, factors, baseColor.sample(materialSampler, in.uv).rgb);
+    return shade_material_normal(in, camera, factors, baseColor.sample(materialSampler, in.uv).rgb,
+                                 normalize(in.normal), 1.0f, float3(0), float3(0), false, environment);
 }
 
 // Fixed, bounded palette for instanced street surfaces; alpha carries an internal
@@ -636,7 +709,8 @@ fragment float4 street_fragment_instanced_material_hdr(Varying in [[stage_in]], 
 static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 &factors,
                            texture2d<float> baseColor, texture2d<float> metallicRoughness,
                            texture2d<float> normalMap, sampler uvSampler, float sunVisibility,
-                           float3 upper, float3 lower, bool hasEnvironment) {
+                           float3 upper, float3 lower, bool hasEnvironment,
+                           constant float4 *environment = nullptr) {
     float4 data = metallicRoughness.sample(uvSampler, in.uv);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
     float n2 = dot(in.normal, in.normal);
@@ -657,7 +731,7 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
     return shade_material_normal(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb, n,
-                                 sunVisibility, upper, lower, hasEnvironment);
+                                 sunVisibility, upper, lower, hasEnvironment, environment);
 }
 
 fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -672,11 +746,12 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
 
 fragment float4 street_snapshot_fragment_material_mapped(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]],
         constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
         sampler materialSampler [[sampler(0)]]) {
     return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, materialSampler, 1.0f,
-                        float3(0), float3(0), false);
+                        float3(0), float3(0), false, environment);
 }
 
 // Filter coverage instead of normal direction, and shade the discrete

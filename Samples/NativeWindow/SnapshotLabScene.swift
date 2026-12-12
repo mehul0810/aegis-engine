@@ -17,20 +17,28 @@ enum SnapshotLabScene {
         directionTowardLight: [-0.45, 0.8, 0.4], linearColor: [1, 0.88, 0.72], intensity: 3
     )!
 
-    static func run() throws {
-        let meshes = try makeMeshes()
+    private static let weatherOrigin = WorldPosition(meters: [-8, -1.25, -10])!
+
+    static func run(weather: Bool = false) throws {
+        let meshes = try makeMeshes(weather: weather)
+        let workingSet: NativeSceneSnapshotWorkingSet?
+        if weather { workingSet = try makeWeatherWorkingSet() } else { workingSet = nil }
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
             meshes: meshes, viewIdentifier: viewID,
-            title: "AEGIS Generic Scene Lab · Synthetic Content",
-            cadence: .adaptive(maximum: .oneTwenty), snapshotProvider: makeSnapshot
+            title: weather ? "AEGIS Weather Lab · Synthetic Content" : "AEGIS Generic Scene Lab · Synthetic Content",
+            cadence: .adaptive(maximum: .oneTwenty), workingSet: workingSet,
+            snapshotProvider: { aspect, frame, elapsed in
+                makeSnapshot(aspectRatio: aspect, frameIdentifier: frame, elapsedSeconds: elapsed, weather: weather)
+            }
         ) {
             presentNativeHostStartupFailure(failure)
             throw failure
         }
     }
 
-    private static func makeSnapshot(aspectRatio: Float, frameIdentifier: UInt64,
-                                     elapsedSeconds: Double) -> RenderSceneSnapshot? {
+    static func makeSnapshot(aspectRatio: Float, frameIdentifier: UInt64,
+                             elapsedSeconds: Double, weather: Bool = false) -> RenderSceneSnapshot? {
+        guard !weather || (elapsedSeconds.isFinite && elapsedSeconds >= 0) else { return nil }
         let origin = WorldPosition(meters: .zero)!
         let halfPitch = -0.065
         let cameraOrientation = SceneRenderOrientation(
@@ -48,7 +56,7 @@ enum SnapshotLabScene {
                                          maximumAxisOffsetMeters: 128,
                                          directionalLight: keyLight) else { return nil }
 
-        let spin = elapsedSeconds * 0.45
+        let spin = weather ? 0 : elapsedSeconds * 0.45
         let spherePose = SceneRenderPose(
             position: WorldPosition(meters: [-1.25, 0.05, -5.5])!,
             orientation: orientationY(spin), scale: SIMD3(repeating: 1.25)
@@ -57,7 +65,8 @@ enum SnapshotLabScene {
             position: WorldPosition(meters: [1.35, -0.35, -5.7])!,
             orientation: orientationY(-spin * 0.55), scale: SIMD3(repeating: 0.86)
         )!
-        let floorPose = SceneRenderPose(position: origin, orientation: .identity)!
+        let floorPosition = weather ? weatherOrigin : origin
+        let floorPose = SceneRenderPose(position: floorPosition, orientation: .identity)!
         let instances = [
             SceneRenderInstance(identifier: identifier(11), entityIdentifier: identifier(101),
                                 meshIdentifier: floorMeshID,
@@ -71,27 +80,95 @@ enum SnapshotLabScene {
         ]
         let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 3,
                                                maximumLogicalBytes: 64 * 1_024)!
+        if !weather {
+            return RenderSceneSnapshot(frameIdentifier: frameIdentifier, interpolationAlpha: 1,
+                                       views: [view], instances: instances, budget: budget)
+        }
+        guard let atmosphere = weatherAtmosphere(elapsedSeconds), let lights = weatherLights else { return nil }
         return RenderSceneSnapshot(frameIdentifier: frameIdentifier, interpolationAlpha: 1,
-                                   views: [view], instances: instances, budget: budget)
+                                   views: [view], instances: instances, budget: budget,
+                                   localLights: lights, atmospheres: [viewID: atmosphere])
     }
 
-    private static func makeMeshes() throws -> [SceneRenderMesh] {
+    static func makeMeshes(weather: Bool = false) throws -> [SceneRenderMesh] {
         let floorMaterial = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.92)!
-        guard let floor = SceneMesh(
-            vertices: [
-                .init(position: [-8, -1.25, -10], normal: [0, 1, 0], uv: [0, 0]),
-                .init(position: [-8, -1.25, 4], normal: [0, 1, 0], uv: [0, 1]),
-                .init(position: [8, -1.25, 4], normal: [0, 1, 0], uv: [1, 1]),
-                .init(position: [8, -1.25, -10], normal: [0, 1, 0], uv: [1, 0])
-            ],
-            indices: [0, 1, 2, 0, 2, 3], linearColor: [0.24, 0.27, 0.29],
-            metallicRoughness: floorMaterial
-        ), let sphere = makeSphere(), let box = makeBox() else {
+        let floor: SceneMesh?
+        if weather {
+            let halo = (-1...15).flatMap { z in (-1...17).map { x in
+                Float(0.035 * sin(Double(x) * 0.4) * cos(Double(z) * 0.3))
+            } }
+            floor = HeightfieldTile(origin: weatherOrigin, cellsX: 16, cellsZ: 14, spacing: [1, 1], haloHeights: halo)?
+                .mesh(linearColor: [0.24, 0.27, 0.29], metallicRoughness: floorMaterial)
+        } else {
+            floor = SceneMesh(
+                vertices: [
+                    .init(position: [-8, -1.25, -10], normal: [0, 1, 0], uv: [0, 0]),
+                    .init(position: [-8, -1.25, 4], normal: [0, 1, 0], uv: [0, 1]),
+                    .init(position: [8, -1.25, 4], normal: [0, 1, 0], uv: [1, 1]),
+                    .init(position: [8, -1.25, -10], normal: [0, 1, 0], uv: [1, 0])
+                ],
+                indices: [0, 1, 2, 0, 2, 3], linearColor: [0.24, 0.27, 0.29],
+                metallicRoughness: floorMaterial
+            )
+        }
+        guard let floor, let sphere = makeSphere(), let box = makeBox() else {
             throw SnapshotLabSceneError.invalidFixture
         }
         return [SceneRenderMesh(identifier: floorMeshID, mesh: floor),
                 SceneRenderMesh(identifier: sphereMeshID, mesh: sphere),
                 SceneRenderMesh(identifier: boxMeshID, mesh: box)]
+    }
+
+    private static let weatherTransitions: (toStorm: EnvironmentTransition, toClear: EnvironmentTransition) = {
+        let clear = EnvironmentWeather(windXCentimetersPerSecond: 50, windZCentimetersPerSecond: 0,
+                                       rainPermille: 0, wetnessPermille: 0)!
+        let storm = EnvironmentWeather(windXCentimetersPerSecond: 800, windZCentimetersPerSecond: 300,
+                                       rainPermille: 1000, wetnessPermille: 1000)!
+        return (EnvironmentTransition(startMillisecondOfDay: 43_200_000, durationMilliseconds: 8_000,
+                                      from: clear, to: storm)!,
+                EnvironmentTransition(startMillisecondOfDay: 43_208_000, durationMilliseconds: 8_000,
+                                      from: storm, to: clear)!)
+    }()
+
+    private static let weatherProfile: SceneAtmosphereProfile = {
+        let clearEndpoint = SceneAtmosphereProfile.Endpoint(dayHazeColor: [0.66, 0.75, 0.84],
+            nightHazeColor: [0.16, 0.19, 0.25], extinctionPerMeter: 0.005)!
+        let stormEndpoint = SceneAtmosphereProfile.Endpoint(dayHazeColor: [0.32, 0.38, 0.46],
+            nightHazeColor: [0.08, 0.1, 0.15], extinctionPerMeter: 0.085)!
+        return SceneAtmosphereProfile(clear: clearEndpoint, storm: stormEndpoint)
+    }()
+
+    /// Sample the 16-second cycle from elapsed time so rounding never accumulates between frames.
+    private static func weatherAtmosphere(_ elapsed: Double) -> SceneAtmosphere? {
+        let phase = elapsed.truncatingRemainder(dividingBy: 16)
+        let transition = phase < 8 ? weatherTransitions.toStorm : weatherTransitions.toClear
+        let local = phase < 8 ? phase : phase - 8
+        let state = transition.sample(elapsedMilliseconds: UInt64((local * 1000).rounded(.down)))
+        return weatherProfile.sample(state: state, outdoorExposure: 1, daylight: 1)
+    }
+
+    private static let weatherLights: SceneLocalLightSet? = {
+        let point = SceneLocalLight(identifier: identifier(201), position: WorldPosition(meters: [-2, 1.2, -4])!,
+                                    linearColor: [1, 0.55, 0.24], intensity: 8, rangeMeters: 9)!
+        let cone = SceneSpotCone(direction: [-0.2, -1, -0.6], innerCosine: 0.96, outerCosine: 0.82)!
+        let spot = SceneLocalLight(identifier: identifier(202), position: WorldPosition(meters: [2, 3, -3])!,
+                                   linearColor: [0.45, 0.65, 1], intensity: 12, rangeMeters: 12, spotCone: cone)!
+        return SceneLocalLightSet([point, spot])
+    }()
+
+    static func makeWeatherWorkingSet() throws -> NativeSceneSnapshotWorkingSet {
+        let mib = 1_024 * 1_024
+        guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 3,
+            maximumResourceBytes: 16 * mib, maximumTextures: 8, maximumDrawCalls: 3),
+              let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
+                maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 272 * mib,
+                maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: 272 * mib,
+                maximumTotalLogicalBytes: 16 * mib, maximumLiveLeaseCount: 4) else {
+            throw SnapshotLabSceneError.invalidFixture
+        }
+        return try NativeSceneSnapshotWorkingSet(rendererBudget: renderer,
+            maximumTargetAllocationBytes: 128 * mib, maximumTargetResidencyBytes: 256 * mib,
+            sharedBudget: ResourceResidencyBudget(limits: limits))
     }
 
     private static func makeSphere() -> SceneMesh? {

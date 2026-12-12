@@ -10,6 +10,29 @@ public typealias NativeSceneSnapshotProvider = @MainActor (
     _ elapsedSeconds: Double
 ) -> RenderSceneSnapshot?
 
+/// Explicit working-set limits for one or more generic snapshot host sessions.
+/// The shared ledger tracks planned renderer bytes and target heap estimates.
+/// It does not measure driver overhead, external resources, or process footprint.
+public final class NativeSceneSnapshotWorkingSet: Sendable {
+    public let rendererBudget: SceneSnapshotRendererBudget
+    public let maximumTargetAllocationBytes: Int
+    public let targetBudget: SceneSnapshotRenderTargetResidencyBudget
+    public let sharedBudget: ResourceResidencyBudget
+
+    public init(rendererBudget: SceneSnapshotRendererBudget, maximumTargetAllocationBytes: Int,
+                maximumTargetResidencyBytes: Int, sharedBudget: ResourceResidencyBudget) throws {
+        guard (1...SceneSnapshotRendererBudget.maximumResourceBytes).contains(maximumTargetAllocationBytes),
+              maximumTargetAllocationBytes <= maximumTargetResidencyBytes else {
+            throw SceneSnapshotRenderTargetError.invalidAllocationBudget
+        }
+        self.rendererBudget = rendererBudget
+        self.maximumTargetAllocationBytes = maximumTargetAllocationBytes
+        self.sharedBudget = sharedBudget
+        self.targetBudget = try SceneSnapshotRenderTargetResidencyBudget(
+            maximumByteCount: maximumTargetResidencyBytes, sharedBudget: sharedBudget)
+    }
+}
+
 /// Native host for a game-owned generic scene snapshot. This is an experimental integration seam,
 /// not a stable engine SDK. Scene rules and asset ownership remain with the caller. Startup errors
 /// return after cleanup; the owning app chooses how to present or recover from them.
@@ -44,13 +67,29 @@ public enum NativeSceneSnapshotApp {
     public static func runReportingStartupFailure(
         meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
         title: String, configuration: EngineConfiguration = .nativeLab,
-        cadence: NativeFrameCadence, device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        cadence: NativeFrameCadence,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+        snapshotProvider: @escaping NativeSceneSnapshotProvider
+    ) -> NativeHostStartupFailure? {
+        runReportingStartupFailure(meshes: meshes, viewIdentifier: viewIdentifier, title: title,
+                                   configuration: configuration, cadence: cadence, workingSet: nil,
+                                   device: device, snapshotProvider: snapshotProvider)
+    }
+
+    /// Share renderer and resize reservations with other game-owned resources.
+    @discardableResult
+    public static func runReportingStartupFailure(
+        meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier,
+        title: String, configuration: EngineConfiguration = .nativeLab,
+        cadence: NativeFrameCadence, workingSet: NativeSceneSnapshotWorkingSet?,
+        device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
         snapshotProvider: @escaping NativeSceneSnapshotProvider
     ) -> NativeHostStartupFailure? {
         let app = NSApplication.shared
         let delegate = SnapshotApplication(meshes: meshes, viewIdentifier: viewIdentifier,
                                            title: title, configuration: configuration,
-                                           cadence: cadence, device: device, snapshotProvider: snapshotProvider)
+                                           cadence: cadence, workingSet: workingSet,
+                                           device: device, snapshotProvider: snapshotProvider)
         let appState = NativeApplicationStateScope(application: app, delegate: delegate,
                                                     activationPolicy: .regular)
         defer { appState.restore() }
@@ -145,6 +184,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     private let title: String
     private let configuration: EngineConfiguration
     private let cadence: NativeFrameCadence
+    private let workingSet: NativeSceneSnapshotWorkingSet?
     private let device: (any MTLDevice)?
     private let snapshotProvider: NativeSceneSnapshotProvider
     private var lifecycle: NativeHostLifecycle?
@@ -161,6 +201,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
     init(meshes: [SceneRenderMesh], viewIdentifier: SceneRenderIdentifier, title: String,
          configuration: EngineConfiguration = .nativeLab,
          cadence: NativeFrameCadence = .fixed(.sixty),
+         workingSet: NativeSceneSnapshotWorkingSet? = nil,
          device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         self.meshes = meshes
@@ -168,6 +209,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         self.title = title
         self.configuration = configuration
         self.cadence = cadence
+        self.workingSet = workingSet
         self.device = device
         self.snapshotProvider = snapshotProvider
     }
@@ -176,7 +218,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
         guard !didAttemptStartup else { return }
         didAttemptStartup = true
         do {
-            let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device)
+            let rendererOwner = SnapshotRendererOwner(meshes: meshes, device: device, workingSet: workingSet)
             let rendererSubsystem = EngineSubsystem(identifier: "snapshot-renderer", start: {
                 try rendererOwner.start()
             }, stop: {
@@ -203,7 +245,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             sceneView.framebufferOnly = false
             sceneView.preferredFramesPerSecond = cadence.initialRequest.rawValue
             let coordinator = SnapshotDriver(renderer: rendererHandle, submissions: lifecycle.submissions,
-                                             viewIdentifier: viewIdentifier,
+                                             viewIdentifier: viewIdentifier, workingSet: workingSet,
                                              snapshotProvider: snapshotProvider)
             coordinator.cadenceController = cadence.controller()
             sceneView.delegate = coordinator
@@ -339,15 +381,17 @@ private enum SnapshotHostError: Error {
     case rendererNotStarted
 }
 
-private final class SnapshotRendererOwner: @unchecked Sendable {
+final class SnapshotRendererOwner: @unchecked Sendable {
     private let lock = NSLock()
     private let meshes: [SceneRenderMesh]
     private let device: (any MTLDevice)?
+    private let workingSet: NativeSceneSnapshotWorkingSet?
     private var storedRenderer: SceneSnapshotRenderer?
 
-    init(meshes: [SceneRenderMesh], device: (any MTLDevice)?) {
+    init(meshes: [SceneRenderMesh], device: (any MTLDevice)?, workingSet: NativeSceneSnapshotWorkingSet?) {
         self.meshes = meshes
         self.device = device
+        self.workingSet = workingSet
     }
 
     var renderer: SceneSnapshotRenderer? {
@@ -357,7 +401,9 @@ private final class SnapshotRendererOwner: @unchecked Sendable {
     }
 
     func start() throws {
-        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                 meshes: meshes, budget: workingSet?.rendererBudget ?? .standard,
+                                                 sharedBudget: workingSet?.sharedBudget)
         lock.lock()
         storedRenderer = renderer
         lock.unlock()
@@ -365,14 +411,17 @@ private final class SnapshotRendererOwner: @unchecked Sendable {
 
     func stop() {
         lock.lock()
+        let released = storedRenderer
         storedRenderer = nil
         lock.unlock()
+        withExtendedLifetime(released) {}
     }
 }
 
 @MainActor
 private final class SnapshotDriver: NSObject, MTKViewDelegate {
     private let rendererHandle: EngineResourceHandle<SceneSnapshotRenderer>
+    private let workingSet: NativeSceneSnapshotWorkingSet?
     private let submissions: NativeFrameSubmissions
     private let viewIdentifier: SceneRenderIdentifier
     private let snapshotProvider: NativeSceneSnapshotProvider
@@ -384,9 +433,10 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
     private var lastFailureReportAt: Double?
 
     init(renderer: EngineResourceHandle<SceneSnapshotRenderer>, submissions: NativeFrameSubmissions,
-         viewIdentifier: SceneRenderIdentifier,
+         viewIdentifier: SceneRenderIdentifier, workingSet: NativeSceneSnapshotWorkingSet?,
          snapshotProvider: @escaping NativeSceneSnapshotProvider) {
         rendererHandle = renderer
+        self.workingSet = workingSet
         self.submissions = submissions
         self.viewIdentifier = viewIdentifier
         self.snapshotProvider = snapshotProvider
@@ -467,7 +517,10 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
         do {
             let next = try targets?.resized(width: width, height: height)
                 ?? SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
-                                                width: width, height: height)
+                                                width: width, height: height,
+                                                allocationBudgetBytes: workingSet?.maximumTargetAllocationBytes
+                                                    ?? SceneSnapshotRenderTargetSet.defaultAllocationBudgetBytes,
+                                                residencyBudget: workingSet?.targetBudget)
             self.targets = next
             resizeRetryGate.recordSuccess()
             let now = ProcessInfo.processInfo.systemUptime

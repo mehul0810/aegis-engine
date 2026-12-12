@@ -63,6 +63,7 @@ public final class SceneSnapshotRenderer {
     }
 
     private let budget: SceneSnapshotRendererBudget
+    fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
@@ -79,16 +80,29 @@ public final class SceneSnapshotRenderer {
     /// must refer to a mesh in `meshes`, so all levels count against the same renderer budgets.
     /// Pass `shaderLibraryBundle` with `.bundledWithSourceFallback` to opt into a
     /// consumer-owned `Geometry/Precompiled` resource pair. Source fallback remains in AegisMetal.
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+                            color: MTLPixelFormat, meshes: [SceneRenderMesh],
+                            budget: SceneSnapshotRendererBudget = .standard,
+                            lodGroups: [SceneRenderLODGroup] = [],
+                            shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
+                            shaderLibraryBundle: Bundle? = nil) throws {
+        try self.init(device: device, color: color, meshes: meshes, budget: budget, lodGroups: lodGroups,
+                      shaderLibraryMode: shaderLibraryMode, shaderLibraryBundle: shaderLibraryBundle,
+                      sharedBudget: nil)
+    }
+
+    /// Reserve planned renderer resources in a caller-owned shared ledger before
+    /// allocating GPU objects. Each frame keeps that lease until it is abandoned or
+    /// its Metal command retires. Driver and pipeline overhead are not included.
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
                 budget: SceneSnapshotRendererBudget = .standard,
                 lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
                 shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
-                shaderLibraryBundle: Bundle? = nil) throws {
-        guard let device, let queue = device.makeCommandQueue() else {
-            throw SceneSnapshotRendererError.unavailable
-        }
+                shaderLibraryBundle: Bundle? = nil,
+                sharedBudget: ResourceResidencyBudget?) throws {
+        guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
               MemoryLayout<SceneSnapshotInstanceUniform>.stride == 48 else {
@@ -124,8 +138,18 @@ public final class SceneSnapshotRenderer {
                                                                     limit: budget.maximumResourceBytes)
         }
 
+        let lease: ResourceResidencyLease?
+        if let sharedBudget, plannedBytes > 0 {
+            lease = try sharedBudget.admit(
+                ResourceResidencyEstimate(logicalByteCount: plannedBytes, estimatedByteCount: plannedBytes)!,
+                to: .resident)
+        } else {
+            lease = nil
+        }
+        guard let queue = device.makeCommandQueue() else { throw SceneSnapshotRendererError.unavailable }
         self.device = device
         self.queue = queue
+        self.residencyLease = lease
         colorPixelFormat = color
         self.budget = budget
         lodGroups = resolvedLODGroups
@@ -415,6 +439,7 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.invalidRenderTarget
         }
 
+        let lighting = try SceneSnapshotEnvironment(snapshot: snapshot, view: plan.view, layerMask: layerMask)
         let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
@@ -456,13 +481,14 @@ public final class SceneSnapshotRenderer {
         if let materialTextureSampler {
             encoder.setFragmentSamplerState(materialTextureSampler, index: 0)
         }
+        lighting.bind(to: encoder)
+        var camera = plan.camera
+        encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
+        encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
         for (group, mesh) in preparedGroups {
             encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
             if let tangents = mesh.tangents { encoder.setVertexBuffer(tangents, offset: 0, index: 3) }
-            var camera = plan.camera
-            encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
-            encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
 
             for submesh in mesh.submeshes {
                 let material = mesh.materials[submesh.material]!
@@ -497,6 +523,7 @@ public final class SceneSnapshotRenderer {
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
+                                             submittedLocalLights: lighting.lightCount,
                                              drawCalls: plan.drawCalls,
                                              submittedTriangles: plan.groups.reduce(0) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]
@@ -635,12 +662,12 @@ public final class SceneSnapshotRenderer {
         let fragmentName: String
         switch key.kind {
         case .legacy:
-            fragmentName = color == .rgba16Float ? "street_fragment_hdr" : "street_fragment"
+            fragmentName = color == .rgba16Float ? "street_snapshot_fragment_hdr" : "street_snapshot_fragment"
         case .legacyTextured:
             fragmentName = color == .rgba16Float
                 ? "street_snapshot_fragment_textured_hdr" : "street_snapshot_fragment_textured"
         case .metallicRoughness:
-            fragmentName = "street_fragment_material"
+            fragmentName = "street_snapshot_fragment_material"
         case .metallicRoughnessTextured:
             fragmentName = "street_snapshot_fragment_material_textured"
         case .mapped:
@@ -714,6 +741,9 @@ public final class SceneSnapshotRenderer {
 
     static func admittedLogicalResourceBytes(_ meshes: [SceneRenderMesh],
                                              budget: SceneSnapshotRendererBudget) throws -> Int {
+        guard meshes.count <= budget.maximumMeshes else {
+            throw SceneSnapshotRendererError.tooManyMeshes(actual: meshes.count, limit: budget.maximumMeshes)
+        }
         guard let plannedBytes = logicalResourceBytes(meshes, budget: budget) else {
             throw SceneSnapshotRendererError.resourceBudgetExceeded(required: Int.max,
                                                                     limit: budget.maximumResourceBytes)
@@ -828,6 +858,7 @@ public struct SceneSnapshotRenderStatistics: Equatable, Sendable {
     public let frameIdentifier: UInt64
     public let viewIdentifier: SceneRenderIdentifier
     public let submittedInstances: Int
+    public let submittedLocalLights: Int
     public let drawCalls: Int
     package let submittedTriangles: Int
 }
@@ -853,7 +884,8 @@ public final class SceneSnapshotFrame {
         rendererIdentity = renderer.frameIdentity
         resources = SceneSnapshotFrameResources(command: command, slotPool: slotPool,
                                                 maximumSlots: maximumSlots,
-                                                maximumRetainedObjects: maximumRetainedObjects)
+                                                maximumRetainedObjects: maximumRetainedObjects,
+                                                rendererLease: renderer.residencyLease)
         let resources = self.resources
         command.addCompletedHandler { completed in
             resources.complete(status: completed.status, error: completed.error,
@@ -1078,6 +1110,9 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
     private var isEncoding = false
     private var slots: [Int] = []
     private var retainedObjects: [ObjectIdentifier: AnyObject] = [:]
+    // Separate from caller retention slots. A dropped renderer can outlive its
+    // public owner through a submitted command, so its accounting follows it.
+    private var rendererLease: ResourceResidencyLease?
     private var completionHandlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
     private var terminalStatus: MTLCommandBufferStatus?
     private var terminalError: (any Error)?
@@ -1085,10 +1120,11 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
     private var terminalGPUEndTime: CFTimeInterval = 0
 
     init(command: any MTLCommandBuffer, slotPool: SceneSnapshotFrameSlotPool,
-         maximumSlots: Int, maximumRetainedObjects: Int) {
+         maximumSlots: Int, maximumRetainedObjects: Int, rendererLease: ResourceResidencyLease?) {
         self.command = command
         self.slotPool = slotPool
         self.maximumRetainedObjects = maximumRetainedObjects
+        self.rendererLease = rendererLease
         slots.reserveCapacity(maximumSlots)
         retainedObjects.reserveCapacity(maximumRetainedObjects)
     }
@@ -1242,6 +1278,7 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
 
     func abandon() {
         var discardedCommand: (any MTLCommandBuffer)?
+        var discardedLease: ResourceResidencyLease?
         var discardedObjects: [AnyObject] = []
         var discardedHandlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
         lock.lock()
@@ -1253,6 +1290,8 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         let slotsToRelease = takeSlotsIfTerminated()
         discardedCommand = command
         command = nil
+        discardedLease = rendererLease
+        rendererLease = nil
         discardedObjects = Array(retainedObjects.values)
         retainedObjects.removeAll(keepingCapacity: true)
         discardedHandlers = completionHandlers
@@ -1260,12 +1299,13 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         terminalStatus = .notEnqueued
         lock.unlock()
         slotsToRelease.forEach(slotPool.release)
-        withExtendedLifetime((discardedCommand, discardedObjects, discardedHandlers)) {}
+        withExtendedLifetime((discardedCommand, discardedObjects, discardedHandlers, discardedLease)) {}
     }
 
     func complete(status: MTLCommandBufferStatus, error: (any Error)?,
                   gpuStartTime: CFTimeInterval, gpuEndTime: CFTimeInterval) {
         var completedObjects: [AnyObject] = []
+        var completedLease: ResourceResidencyLease?
         var handlers: [(MTLCommandBufferStatus, (any Error)?) -> Void] = []
         lock.lock()
         guard case .submitted = state else {
@@ -1280,12 +1320,16 @@ private final class SceneSnapshotFrameResources: @unchecked Sendable {
         let slotsToRelease = takeSlotsIfTerminated()
         completedObjects = Array(retainedObjects.values)
         retainedObjects.removeAll(keepingCapacity: false)
+        completedLease = rendererLease
+        rendererLease = nil
         command = nil
         lock.unlock()
 
         retirementBarrier.finish(after: {
             slotsToRelease.forEach(slotPool.release)
             completedObjects.removeAll(keepingCapacity: false)
+            withExtendedLifetime(completedLease) {}
+            completedLease = nil
             lock.lock()
             state = .completed
             handlers = completionHandlers

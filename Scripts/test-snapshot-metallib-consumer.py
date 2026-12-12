@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and relocate the opt-in ABI 3 library in a pinned native consumer."""
+"""Stage and relocate the opt-in ABI 4 library in a pinned native consumer."""
 
 import argparse
 import hashlib

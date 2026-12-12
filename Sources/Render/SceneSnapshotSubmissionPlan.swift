@@ -132,6 +132,7 @@ struct SceneSnapshotCameraUniform: Sendable {
     var lightRegion: SIMD4<Float>
     var directionalLightDirection: SIMD4<Float>
     var directionalLightColorIntensity: SIMD4<Float>
+    var textureFootprintScale: SIMD4<Float> = [1, 1, 0, 0]
 }
 
 /// Completion handlers may release slots on GPU callback queues; all mutable state is lock-protected.

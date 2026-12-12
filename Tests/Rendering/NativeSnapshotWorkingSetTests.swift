@@ -1,0 +1,198 @@
+import AegisCore
+@testable import AegisMetal
+@testable import AegisPlatform
+import Metal
+import XCTest
+
+@MainActor
+final class NativeSnapshotWorkingSetTests: XCTestCase {
+    private func budget(_ maximum: Int) throws -> ResourceResidencyBudget {
+        ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: maximum, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: maximum, maximumTotalLogicalBytes: maximum,
+            maximumLiveLeaseCount: 8)))
+    }
+
+    private func rendererBudget() throws -> SceneSnapshotRendererBudget {
+        try XCTUnwrap(.init(maximumMeshes: 4, maximumInstances: 4, maximumResourceBytes: 65_536,
+                             maximumTextures: 4, maximumDrawCalls: 4))
+    }
+
+    private func mesh() throws -> SceneRenderMesh {
+        let vertices = [SceneMesh.Vertex(position: [-1, -1, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [1, -1, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [0, 1, 0], normal: [0, 0, 1])]
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], linearColor: [1, 0, 0]))
+        return SceneRenderMesh(identifier: try XCTUnwrap(.init(rawValue: 1)), mesh: mesh)
+    }
+
+    private func view() throws -> RenderSceneSnapshot {
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = SceneCameraPose(position: origin, orientation: .identity)
+        let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
+                                                                   aspectRatio: 1, nearPlaneMeters: 0.1,
+                                                                   farPlaneMeters: 100))
+        let view = try XCTUnwrap(SceneRenderView(identifier: .init(rawValue: 1)!,
+                                                previousCameraPose: camera, currentCameraPose: camera,
+                                                projection: projection, worldOrigin: origin,
+                                                maximumAxisOffsetMeters: 100, visibilityMask: .max))
+        let position = try XCTUnwrap(origin.offset(by: [0, 0, -3]))
+        let pose = try XCTUnwrap(SceneRenderPose(position: position, orientation: .identity))
+        let instance = SceneRenderInstance(identifier: .init(rawValue: 2)!, entityIdentifier: .init(rawValue: 3)!,
+                                           meshIdentifier: .init(rawValue: 1)!, previousPose: pose,
+                                           currentPose: pose, visibilityMask: .max)
+        return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0,
+                                                 views: [view], instances: [instance],
+                                                 budget: .init(maximumViews: 1, maximumInstances: 1,
+                                                               maximumLogicalBytes: 4096)!))
+    }
+
+    func testSharedTargetReservationRejectsAndRecoversTransactionally() throws {
+        let shared = try budget(100)
+        var other: ResourceResidencyLease? = try shared.admit(.init(logicalByteCount: 30, estimatedByteCount: 30)!,
+                                                              to: .resident)
+        let targets = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 100, sharedBudget: shared)
+        var target: SceneSnapshotRenderTargetResidencyBudget.Reservation? = try targets.reserve(60)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, 90)
+        XCTAssertEqual(shared.snapshot.currentLogicalByteCount, 30)
+        XCTAssertThrowsError(try XCTUnwrap(target).resize(to: 80)) {
+            XCTAssertEqual($0 as? SceneSnapshotRenderTargetError, .sharedResidencyBudgetExceeded)
+        }
+        XCTAssertEqual(targets.reservedByteCount, 60)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, 90)
+        other = nil
+        XCTAssertNil(other)
+        try XCTUnwrap(target).resize(to: 80)
+        XCTAssertEqual(targets.reservedByteCount, 80)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, 80)
+        target = nil
+        XCTAssertEqual(targets.reservedByteCount, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testRendererAdmissionFailureAndStartupFailureReleaseReservations() throws {
+        let resource = try mesh()
+        let planned = try SceneSnapshotRenderer.admittedLogicalResourceBytes([resource], budget: rendererBudget())
+        let limited = try budget(planned - 1)
+        let bounded = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+                                                        maximumTargetAllocationBytes: 128,
+                                                        maximumTargetResidencyBytes: 128, sharedBudget: limited)
+        if let device = MTLCreateSystemDefaultDevice() {
+            let rejected = SnapshotRendererOwner(meshes: [resource], device: device, workingSet: bounded)
+            XCTAssertThrowsError(try rejected.start()) {
+                XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                               .phaseBudgetExceeded(phase: .resident, requiredEstimatedByteCount: planned,
+                                                    limit: planned - 1))
+            }
+            XCTAssertEqual(limited.snapshot.liveLeaseCount, 0)
+        }
+        let sufficient = try budget(planned + 128)
+        let retry = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+                                                      maximumTargetAllocationBytes: 128,
+                                                      maximumTargetResidencyBytes: 128, sharedBudget: sufficient)
+        XCTAssertThrowsError(try SnapshotRendererOwner(meshes: [resource], device: nil, workingSet: retry).start())
+        XCTAssertEqual(sufficient.snapshot.liveLeaseCount, 0)
+        XCTAssertNil(try? NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+                                                        maximumTargetAllocationBytes: 129,
+                                                        maximumTargetResidencyBytes: 128, sharedBudget: sufficient))
+    }
+
+    func testRendererLeaseFollowsSubmittedAndAbandonedFrames() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
+            throw XCTSkip("Metal and shared events are required")
+        }
+        defer { gate.signaledValue = 1 }
+        let resource = try mesh()
+        let planned = try SceneSnapshotRenderer.admittedLogicalResourceBytes([resource], budget: rendererBudget())
+        let shared = try budget(planned)
+        var renderer: SceneSnapshotRenderer? = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                                         meshes: [resource], budget: rendererBudget(),
+                                                                         sharedBudget: shared)
+        weak var witness = renderer
+        let targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+                                                       width: 32, height: 32, allocationBudgetBytes: 262_144)
+        let frame = try XCTUnwrap(renderer).beginFrame()
+        try frame.wait(for: gate, value: 1)
+        _ = try XCTUnwrap(renderer).encode(snapshot: view(), viewIdentifier: .init(rawValue: 1)!,
+                                            renderTargets: targets, frame: frame)
+        try frame.submit()
+        renderer = nil
+        XCTAssertNil(witness)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, planned)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        XCTAssertThrowsError(try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                        meshes: [resource], budget: rendererBudget(),
+                                                        sharedBudget: shared))
+        gate.signaledValue = 1
+        try frame.waitUntilCompleted()
+        XCTAssertEqual(frame.status, .completed)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        var retry: SceneSnapshotRenderer? = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                                      meshes: [resource], budget: rendererBudget(),
+                                                                      sharedBudget: shared)
+        let abandoned = try XCTUnwrap(retry).beginFrame()
+        retry = nil
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 1)
+        abandoned.abandon()
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
+    func testRendererAndResizedTargetRetireWithNativeHost() async throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
+            throw XCTSkip("Metal and shared events are required")
+        }
+        defer { gate.signaledValue = 1 }
+        let resource = try mesh()
+        let planned = try SceneSnapshotRenderer.admittedLogicalResourceBytes([resource], budget: rendererBudget())
+        let shared = try budget(1_048_576)
+        let workingSet = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+                                                          maximumTargetAllocationBytes: 262_144,
+                                                          maximumTargetResidencyBytes: 524_288,
+                                                          sharedBudget: shared)
+        let owner = SnapshotRendererOwner(meshes: [resource], device: device, workingSet: workingSet)
+        let subsystem = EngineSubsystem(identifier: "snapshot-renderer", start: { try owner.start() },
+                                        stop: { owner.stop() })
+        let runtime = try makeNativeSnapshotRuntime(configuration: .nativeLab, rendererSubsystem: subsystem)
+        let lifecycle = NativeHostLifecycle(runtime: runtime)
+        try lifecycle.start()
+        var renderer: SceneSnapshotRenderer? = try XCTUnwrap(owner.renderer)
+        XCTAssertEqual(renderer?.logicalResourceByteCount, planned)
+        XCTAssertEqual(shared.snapshot.resident.logicalByteCount, planned)
+        let handle = try runtime.retainResource(XCTUnwrap(renderer))
+        var targets: SceneSnapshotRenderTargetSet? = try .init(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb, width: 32, height: 32,
+            allocationBudgetBytes: workingSet.maximumTargetAllocationBytes, residencyBudget: workingSet.targetBudget)
+        let firstBytes = try XCTUnwrap(targets).allocatedByteCount
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, planned + firstBytes)
+        targets = try XCTUnwrap(targets).resized(width: 64, height: 64)
+        let targetBytes = try XCTUnwrap(targets).allocatedByteCount
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, planned + targetBytes)
+        let frame = try XCTUnwrap(renderer).beginFrame()
+        try frame.wait(for: gate, value: 1)
+        _ = try XCTUnwrap(renderer).encode(snapshot: view(), viewIdentifier: .init(rawValue: 1)!,
+                                                      renderTargets: XCTUnwrap(targets), frame: frame)
+        let ticket = try XCTUnwrap(lifecycle.submissions.reserve())
+        XCTAssertTrue(try lifecycle.submissions.submit(ticket, committing: { try frame.submit() }))
+        try frame.addCompletedHandler { _, _ in lifecycle.submissions.complete(ticket) }
+        targets = nil
+        renderer = nil
+        guard case .waitingForFrames = await lifecycle.shutdown(timeout: 0) else {
+            return XCTFail("A pending frame must retain the host resources")
+        }
+        XCTAssertNotNil(handle.resource)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, planned + targetBytes)
+        gate.signaledValue = 1
+        try frame.waitUntilCompleted()
+        guard case let .stopped(released, frames, _) = await lifecycle.shutdown(timeout: 2) else {
+            return XCTFail("Retired frame should allow host shutdown")
+        }
+        XCTAssertEqual(released, 1)
+        XCTAssertEqual(frames.submittedCount, 1)
+        XCTAssertEqual(frames.retiredCount, 1)
+        XCTAssertNil(handle.resource)
+        XCTAssertEqual(workingSet.targetBudget.reservedByteCount, 0)
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+        XCTAssertEqual(shared.snapshot.currentEstimatedByteCount, 0)
+    }
+}

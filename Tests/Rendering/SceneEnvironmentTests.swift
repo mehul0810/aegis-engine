@@ -1,0 +1,193 @@
+import AegisCore
+import AegisMetal
+import Foundation
+import Metal
+import XCTest
+
+/// Independent, windowless linear-light checks at the exact center pixel.
+final class SceneEnvironmentTests: XCTestCase {
+    private func id(_ value: UInt64) -> SceneRenderIdentifier { SceneRenderIdentifier(rawValue: value)! }
+
+    private struct Harness {
+        let renderer: SceneSnapshotRenderer
+        let targets: SceneSnapshotRenderTargetSet
+        let readback: any MTLBuffer
+        let width = 17
+        let rowBytes = 256
+
+        init(device: any MTLDevice) throws {
+            let normal = SIMD3<Float>(0, 0, 1)
+            let vertices = [
+                SceneMesh.Vertex(position: [-2, -2, 0], normal: normal),
+                SceneMesh.Vertex(position: [2, -2, 0], normal: normal),
+                SceneMesh.Vertex(position: [0, 2, 0], normal: normal)
+            ]
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
+                                               linearColor: [0.5, 0.5, 0.5]))
+            renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
+                meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)])
+            targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .rgba16Float,
+                                                        width: 17, height: 17, allocationBudgetBytes: 1_048_576)
+            readback = try XCTUnwrap(device.makeBuffer(length: 256 * 17, options: .storageModeShared))
+        }
+
+        func render(_ snapshot: RenderSceneSnapshot, view: SceneRenderIdentifier,
+                    layers: UInt64 = .max) throws -> (SIMD3<Float>, Int) {
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            let statistics = try renderer.encode(snapshot: snapshot, viewIdentifier: view, layerMask: layers,
+                renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame)
+            try frame.withBlitCommandEncoder { blit in
+                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: width, depth: 1),
+                          to: readback, destinationOffset: 0, destinationBytesPerRow: rowBytes,
+                          destinationBytesPerImage: rowBytes * width)
+            }
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            XCTAssertEqual(frame.status, .completed, frame.error?.localizedDescription ?? "")
+            let offset = ((width / 2) * rowBytes + (width / 2) * 8) / 2
+            let bits = readback.contents().assumingMemoryBound(to: UInt16.self)
+            let rgb = SIMD3(Float(Float16(bitPattern: bits[offset])), Float(Float16(bitPattern: bits[offset + 1])),
+                            Float(Float16(bitPattern: bits[offset + 2])))
+            XCTAssertTrue(rgb.x.isFinite && rgb.y.isFinite && rgb.z.isFinite)
+            return (rgb, statistics.submittedLocalLights)
+        }
+    }
+
+    private func view(_ identifier: UInt64, origin: WorldPosition, mask: UInt64 = .max) throws -> SceneRenderView {
+        let camera = SceneCameraPose(position: origin, orientation: .identity)
+        let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 3,
+            aspectRatio: 1, nearPlaneMeters: 0.1, farPlaneMeters: 100))
+        let key = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [0, 0, 1],
+                                                             linearColor: [1, 1, 1], intensity: 0))
+        return try XCTUnwrap(SceneRenderView(identifier: id(identifier), previousCameraPose: camera,
+            currentCameraPose: camera, projection: projection, worldOrigin: origin,
+            maximumAxisOffsetMeters: 100, visibilityMask: mask, directionalLight: key))
+    }
+
+    private func light(origin: WorldPosition, z: Double = -2, range: Float = 4, mask: UInt64 = .max,
+                       cone: SceneSpotCone? = nil) throws -> SceneLocalLight {
+        try XCTUnwrap(SceneLocalLight(identifier: id(10), position: XCTUnwrap(origin.offset(by: [0, 0, z])),
+            linearColor: [1, 0.7, 0.4], intensity: 2, rangeMeters: range,
+            visibilityMask: mask, spotCone: cone))
+    }
+
+    private func snapshot(origin: WorldPosition, views: [SceneRenderView], lights: [SceneLocalLight] = [],
+                          atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:]) throws -> RenderSceneSnapshot {
+        let pose = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -3])),
+                                                orientation: .identity))
+        let instance = SceneRenderInstance(identifier: id(2), entityIdentifier: id(3), meshIdentifier: id(4),
+                                           previousPose: pose, currentPose: pose)
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
+                                                              maximumLogicalBytes: 1_048_576))
+        return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: views,
+            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres))
+    }
+
+    func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let harness = try Harness(device: device)
+        let baseline = try harness.render(snapshot(origin: origin, views: [camera], atmospheres: [id(1): .neutral]),
+                                          view: id(1)).0
+        XCTAssertGreaterThan(baseline.x, 0.05, "The center pixel must hit the triangle")
+        let point = try light(origin: origin)
+        let active = try snapshot(origin: origin, views: [camera], lights: [point], atmospheres: [id(1): .neutral])
+        let (lit, count) = try harness.render(active, view: id(1))
+        XCTAssertEqual(count, 1)
+        let selected = try XCTUnwrap(active.lightsByView[id(1)]?.first)
+        let incident = try XCTUnwrap(selected.radiance(at: [0, 0, -3]))
+        // The untextured neutral material's ambient is base * 0.4 and its local
+        // point response is base * incident * dot(normal, light direction).
+        XCTAssertEqual((lit.x - baseline.x) / baseline.x, incident.x / 0.4, accuracy: 0.03)
+        let farther = try light(origin: origin, z: 0)
+        let farPixel = try harness.render(snapshot(origin: origin, views: [camera], lights: [farther],
+                                                    atmospheres: [id(1): .neutral]), view: id(1)).0
+        XCTAssertGreaterThan(lit.x, farPixel.x)
+        XCTAssertGreaterThan(farPixel.x, baseline.x)
+        let outside = try light(origin: origin, z: 1)
+        let outsidePixel = try harness.render(snapshot(origin: origin, views: [camera], lights: [outside],
+                                                        atmospheres: [id(1): .neutral]), view: id(1)).0
+        XCTAssertEqual(outsidePixel.x, baseline.x, accuracy: 0.001)
+        let inward = try XCTUnwrap(SceneSpotCone(direction: [0, 0, -1], innerCosine: 0.95, outerCosine: 0.8))
+        let sideways = try XCTUnwrap(SceneSpotCone(direction: [1, 0, 0], innerCosine: 0.95, outerCosine: 0.8))
+        let inPixel = try harness.render(snapshot(origin: origin, views: [camera], lights: [light(origin: origin, cone: inward)],
+                                                   atmospheres: [id(1): .neutral]), view: id(1)).0
+        let outPixel = try harness.render(snapshot(origin: origin, views: [camera], lights: [light(origin: origin, cone: sideways)],
+                                                    atmospheres: [id(1): .neutral]), view: id(1)).0
+        XCTAssertEqual(inPixel.x, lit.x, accuracy: 0.001)
+        XCTAssertEqual(outPixel.x, baseline.x, accuracy: 0.001)
+    }
+
+    func testViewAndRenderLayerMasksAndLargeOriginAreIsolated() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let harness = try Harness(device: device)
+        func observations(_ x: Double) throws -> (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) {
+            let origin = try XCTUnwrap(WorldPosition(meters: [x, 0, -x]))
+            let first = try view(1, origin: origin, mask: 3)
+            let second = try view(5, origin: origin, mask: 2)
+            let value = try snapshot(origin: origin, views: [first, second], lights: [light(origin: origin, mask: 1)],
+                                     atmospheres: [id(1): .neutral, id(5): .neutral])
+            let a = try harness.render(value, view: id(1), layers: 1)
+            let b = try harness.render(value, view: id(1), layers: 2)
+            let c = try harness.render(value, view: id(5), layers: 2)
+            XCTAssertEqual(a.1, 1)
+            XCTAssertEqual(b.1, 0)
+            XCTAssertEqual(c.1, 0)
+            XCTAssertGreaterThan(a.0.x, b.0.x)
+            XCTAssertEqual(b.0.x, c.0.x, accuracy: 0.001)
+            return (a.0, b.0, c.0)
+        }
+        let local = try observations(0)
+        let shifted = try observations(1e12)
+        XCTAssertEqual(local.0.x, shifted.0.x, accuracy: 0.001)
+        XCTAssertEqual(local.1.x, shifted.1.x, accuracy: 0.001)
+        XCTAssertEqual(local.2.x, shifted.2.x, accuracy: 0.001)
+    }
+
+    func testPerViewHazeMatchesBeerLambertAndNeutralHasNoEffect() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let first = try view(1, origin: origin)
+        let second = try view(5, origin: origin)
+        let harness = try Harness(device: device)
+        let omitted = try harness.render(snapshot(origin: origin, views: [first, second]), view: id(1)).0
+        let neutral = try harness.render(snapshot(origin: origin, views: [first, second],
+                                                   atmospheres: [id(1): .neutral]), view: id(1)).0
+        XCTAssertGreaterThan(neutral.x, 0.05)
+        XCTAssertEqual(omitted.x, neutral.x, accuracy: 0.001)
+        let haze = try XCTUnwrap(SceneAtmosphere(linearHazeColor: [0.1, 0.2, 0.4],
+                                                extinctionPerMeter: 0.2, wetness: 0))
+        let value = try snapshot(origin: origin, views: [first, second],
+                                 atmospheres: [id(1): haze, id(5): .neutral])
+        let hazy = try harness.render(value, view: id(1)).0
+        let clear = try harness.render(value, view: id(5)).0
+        let transmittance = try XCTUnwrap(haze.transmittance(distanceMeters: 3))
+        for channel in 0..<3 {
+            let expected = haze.linearHazeColor[channel] * (1 - transmittance) + neutral[channel] * transmittance
+            XCTAssertEqual(hazy[channel], expected, accuracy: 0.003)
+            XCTAssertEqual(clear[channel], neutral[channel], accuracy: 0.001)
+        }
+    }
+
+    func testRendererRejectsSubnormalEmitterRangeBeforeEncoding() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let harness = try Harness(device: device)
+        let tiny = try light(origin: origin, range: Float.leastNonzeroMagnitude)
+        let value = try snapshot(origin: origin, views: [camera], lights: [tiny])
+        XCTAssertThrowsError(try harness.render(value, view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+        }
+        let narrow = try XCTUnwrap(SceneSpotCone(direction: [0, 0, -1], innerCosine: 0.9,
+                                                outerCosine: 0.8999995))
+        let narrowValue = try snapshot(origin: origin, views: [camera], lights: [light(origin: origin, cone: narrow)])
+        XCTAssertThrowsError(try harness.render(narrowValue, view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidView)
+        }
+    }
+}

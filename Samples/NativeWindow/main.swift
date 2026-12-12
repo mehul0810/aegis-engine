@@ -235,6 +235,7 @@ do {
     var gallery: (String, String)?
     var galleryControls = false
     var snapshotLab = false
+    var snapshotWeatherLab = false
     var intervalsURL: URL?
     var frameRate: NativeStreetFrameRate = .sixty
     var hasFrameRate = false
@@ -289,8 +290,10 @@ do {
             environmentLab = true
         case "--frustum-culling" where !frustumCulling:
             frustumCulling = true
-        case "--snapshot-lab" where !snapshotLab:
+        case "--snapshot-lab" where !snapshotLab && !snapshotWeatherLab:
             snapshotLab = true
+        case "--snapshot-weather-lab" where !snapshotLab && !snapshotWeatherLab:
+            snapshotWeatherLab = true
         case "--fps" where !hasFrameRate:
             guard let value = arguments.popFirst() else { throw DemoArgumentsError.usage }
             if value == "auto" {
@@ -317,14 +320,14 @@ do {
     guard !explicitAuto || (!smoke && intervalsURL == nil) else { throw DemoArgumentsError.usage }
     let cadence: NativeFrameCadence = (hasFrameRate && !explicitAuto) || intervalsURL != nil
         ? .fixed(frameRate) : .adaptive(maximum: .oneTwenty)
-    if snapshotLab {
+    if snapshotLab || snapshotWeatherLab {
         guard !smoke, !hdrResolve, neutralExposure == nil, !automaticExposure,
               gallery == nil, !galleryControls, !continuity, !materialLab, !mappedMaterialLab,
               !instancedMaterials, !frontageLab, !shadowLab, !filteredShadows, !followShadowTarget,
               !shadowCascades, !shadowDepthSlices, !shadowCasterCulling, !environmentLab,
               hdrProbeURL == nil, !frustumCulling, intervalsURL == nil, !hasFrameRate
         else { throw DemoArgumentsError.usage }
-        try SnapshotLabScene.run()
+        try SnapshotLabScene.run(weather: snapshotWeatherLab)
         exit(EXIT_SUCCESS)
     }
     let explicitScene: NativeStreetScene?
@@ -459,7 +462,7 @@ do {
         }
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check | --rig-lab [--window-smoke] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

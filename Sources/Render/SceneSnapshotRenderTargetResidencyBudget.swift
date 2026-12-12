@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 import Metal
 import ObjectiveC
@@ -11,6 +12,7 @@ public final class SceneSnapshotRenderTargetResidencyBudget: @unchecked Sendable
     public static let maximumBytes = 1_073_741_824
 
     public let maximumByteCount: Int
+    private let sharedBudget: ResourceResidencyBudget?
 
     private let lock = NSLock()
     private var currentBytes = 0
@@ -30,11 +32,18 @@ public final class SceneSnapshotRenderTargetResidencyBudget: @unchecked Sendable
         return peakBytes
     }
 
-    public init(maximumByteCount: Int = SceneSnapshotRenderTargetResidencyBudget.defaultMaximumBytes) throws {
+    public convenience init(maximumByteCount: Int = SceneSnapshotRenderTargetResidencyBudget.defaultMaximumBytes) throws {
+        try self.init(maximumByteCount: maximumByteCount, sharedBudget: nil)
+    }
+
+    /// Optionally share the heap estimate with other resource owners. This counts
+    /// device-reported heap bytes, not physical memory or driver overhead.
+    public init(maximumByteCount: Int, sharedBudget: ResourceResidencyBudget?) throws {
         guard (0...SceneSnapshotRenderTargetResidencyBudget.maximumBytes).contains(maximumByteCount) else {
             throw SceneSnapshotRenderTargetError.invalidResidencyBudget
         }
         self.maximumByteCount = maximumByteCount
+        self.sharedBudget = sharedBudget
     }
 
     func reserve(_ byteCount: Int) throws -> Reservation {
@@ -45,26 +54,40 @@ public final class SceneSnapshotRenderTargetResidencyBudget: @unchecked Sendable
         guard !overflow, nextBytes <= maximumByteCount else {
             throw SceneSnapshotRenderTargetError.residencyBudgetExceeded(limit: maximumByteCount)
         }
+        let lease: ResourceResidencyLease?
+        do {
+            lease = try sharedBudget?.admit(ResourceResidencyEstimate(logicalByteCount: 0,
+                                                                       estimatedByteCount: byteCount)!, to: .resident)
+        } catch {
+            throw SceneSnapshotRenderTargetError.sharedResidencyBudgetExceeded
+        }
         currentBytes = nextBytes
         peakBytes = max(peakBytes, currentBytes)
-        return Reservation(owner: self, byteCount: byteCount)
+        return Reservation(owner: self, byteCount: byteCount, lease: lease)
     }
 
     fileprivate func resize(_ reservation: Reservation, to byteCount: Int) throws {
         guard byteCount > 0 else { throw SceneSnapshotRenderTargetError.allocationFailed }
         lock.lock()
         defer { lock.unlock() }
-        if byteCount > reservation.byteCount {
-            let increase = byteCount - reservation.byteCount
-            let (nextBytes, overflow) = currentBytes.addingReportingOverflow(increase)
-            guard !overflow, nextBytes <= maximumByteCount else {
-                throw SceneSnapshotRenderTargetError.residencyBudgetExceeded(limit: maximumByteCount)
-            }
-            currentBytes = nextBytes
-            peakBytes = max(peakBytes, currentBytes)
-        } else {
-            currentBytes -= reservation.byteCount - byteCount
+        let (base, underflow) = currentBytes.subtractingReportingOverflow(reservation.byteCount)
+        let (nextBytes, overflow) = base.addingReportingOverflow(byteCount)
+        guard !underflow, !overflow, nextBytes <= maximumByteCount else {
+            throw SceneSnapshotRenderTargetError.residencyBudgetExceeded(limit: maximumByteCount)
         }
+        if let lease = reservation.lease, let sharedBudget {
+            do {
+                guard try sharedBudget.transition(lease, to: .resident,
+                                                 estimate: ResourceResidencyEstimate(logicalByteCount: 0,
+                                                                                    estimatedByteCount: byteCount)!) else {
+                    throw SceneSnapshotRenderTargetError.sharedResidencyBudgetExceeded
+                }
+            } catch {
+                throw SceneSnapshotRenderTargetError.sharedResidencyBudgetExceeded
+            }
+        }
+        currentBytes = nextBytes
+        peakBytes = max(peakBytes, currentBytes)
         reservation.byteCount = byteCount
     }
 
@@ -78,10 +101,13 @@ public final class SceneSnapshotRenderTargetResidencyBudget: @unchecked Sendable
     final class Reservation {
         private let owner: SceneSnapshotRenderTargetResidencyBudget
         fileprivate var byteCount: Int
+        fileprivate let lease: ResourceResidencyLease?
 
-        fileprivate init(owner: SceneSnapshotRenderTargetResidencyBudget, byteCount: Int) {
+        fileprivate init(owner: SceneSnapshotRenderTargetResidencyBudget, byteCount: Int,
+                         lease: ResourceResidencyLease?) {
             self.owner = owner
             self.byteCount = byteCount
+            self.lease = lease
         }
 
         func resize(to byteCount: Int) throws {

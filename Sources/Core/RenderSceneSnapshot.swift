@@ -326,6 +326,10 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     public let interpolationAlpha: Float
     public let views: [SceneRenderView]
     public let instances: [SceneRenderInstance]
+    /// Selected in stable light ID order and transformed into each view's own local frame.
+    public let lightsByView: [SceneRenderIdentifier: [SceneViewLocalLight]]
+    /// An omitted entry preserves the renderer's original fog. An explicit neutral entry disables it.
+    public let atmospheres: [SceneRenderIdentifier: SceneAtmosphere]
     /// Logical element payload only; array capacity, temporary validation scratch, referenced assets,
     /// and driver/GPU memory are excluded. Snapshot budgets cap instance count before scratch allocation.
     public let logicalElementByteCount: Int
@@ -333,8 +337,21 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
                  views: [SceneRenderView], instances: [SceneRenderInstance],
                  budget: SceneRenderSnapshotBudget) {
+        self.init(frameIdentifier: frameIdentifier, interpolationAlpha: interpolationAlpha,
+                  views: views, instances: instances, budget: budget, localLights: nil)
+    }
+
+    /// Reject a mismatched atmosphere, unrepresentable emitter or over-budget view
+    /// before any renderer sees the frame. Only selected lights are retained.
+    public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
+                 views: [SceneRenderView], instances: [SceneRenderInstance],
+                 budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
+                 atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                 maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView) {
         guard interpolationAlpha.isFinite, (0...1).contains(interpolationAlpha),
               (1...budget.maximumViews).contains(views.count),
+              atmospheres.count <= views.count,
+              (0...SceneLocalLightSet.maximumLightsPerView).contains(maximumLightsPerView),
               instances.count <= budget.maximumInstances else { return nil }
 
         let (viewBytes, viewOverflow) = views.count.multipliedReportingOverflow(
@@ -351,6 +368,22 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         var viewIdentifiers = Set<SceneRenderIdentifier>()
         viewIdentifiers.reserveCapacity(views.count)
         for view in views where !viewIdentifiers.insert(view.identifier).inserted { return nil }
+        guard atmospheres.keys.allSatisfy(viewIdentifiers.contains) else { return nil }
+        // At most 16 atmospheres and 16 × 32 selected lights. Count each retained copy.
+        let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
+        var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
+        guard payload <= budget.maximumLogicalBytes else { return nil }
+        var selections: [SceneRenderIdentifier: [SceneViewLocalLight]] = [:]
+        if let localLights {
+            for view in views {
+                guard let lights = localLights.selected(in: view, maximumLights: maximumLightsPerView)
+                else { return nil }
+                if lights.isEmpty { continue }
+                payload += keyBytes + lights.count * MemoryLayout<SceneViewLocalLight>.stride
+                guard payload <= budget.maximumLogicalBytes else { return nil }
+                selections[view.identifier] = lights
+            }
+        }
         var instanceIdentifiers = Set<SceneRenderIdentifier>()
         instanceIdentifiers.reserveCapacity(instances.count)
         for instance in instances where !instanceIdentifiers.insert(instance.identifier).inserted { return nil }
@@ -359,6 +392,8 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         self.interpolationAlpha = interpolationAlpha
         self.views = views
         self.instances = instances
-        logicalElementByteCount = totalBytes
+        self.lightsByView = selections
+        self.atmospheres = atmospheres
+        logicalElementByteCount = payload
     }
 }
