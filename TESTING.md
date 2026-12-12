@@ -8,6 +8,8 @@ On Apple Silicon, use Xcode with Swift 6 and run:
     python3 Scripts/test-compare-offscreen-benchmarks.py
     python3 Scripts/test-analyze-frame-intervals.py
     python3 Scripts/test-physical-mac-frame-ledger.py
+    python3 Scripts/test-report-physical-mac-captures.py
+    swift run -c release aegis-demo --adaptive-report
     swift run -c release aegis-benchmark 3840 2160 240
     swift run -c release aegis-demo --window-smoke
     swift run -c release aegis-demo
@@ -16,7 +18,7 @@ Unit tests cover core behavior; security tests exercise bounded asset and scene-
 
 Rendering allocation arithmetic is covered without a GPU. The repository does not yet have a general fuzzing harness or sanitizer configurations for non-macOS runners; CI reports only the macOS AddressSanitizer coverage above. Sustained performance, native visual review, and interactive checks remain hardware/manual gates and are not established by hosted CI.
 
-The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The lab requests 60 FPS by default; add `--fps 30` or `--fps 120` to test another request. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
+The window smoke check needs an unlocked macOS desktop session. It opens a background AppKit window and requires three nonzero Metal drawable presentation timestamps in five seconds. The smoke check requests a fixed 60 FPS by default. Add `--fps 30` or `--fps 120` for another fixed request. Interactive street runs default to adaptive cadence. Compare `--adaptive-report` with the active screen and exercise screen changes, stalls and recovery separately from fixed captures. The reported request and the screen's advertised maximum are not measurements of presentation rate. The smoke does not validate input, visual quality, or sustained frame pacing; keep the interactive and offscreen checks separate.
 
 The hosted workflow runs `aegis-benchmark --ibl-probe-check` to render the existing `Street.metal` environment-material function on four fixed HDR probes (forward, off-axis, multi-lobe, and constant) and three material swatches (dielectric, polished metal, and rough metal). Center-pixel image samples are compared with a 65,536-sample CPU integral; an 8,192-sample result checks oracle convergence. The baseline response, off-axis lobe falloff, roughness response, and constant-environment response are negative/consistency controls. This is a bounded synthetic shader and material-function check, not an authored-scene or production IBL qualification.
 

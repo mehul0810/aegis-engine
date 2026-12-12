@@ -15,9 +15,10 @@ Games define their own world extent. The current 256 m `StreetPack` bound belong
 
 ## Run locally
 
-AEGIS targets Apple Silicon Macs running macOS 14 or later. Build with Swift 6 and an Xcode SDK that includes Metal 4. The opt-in Metal 4 path requires macOS 26 and device support. The default renderer uses the existing Metal command queue.
+Build on the available Apple Silicon Mac with Swift 6 and an Xcode SDK that includes Metal 4. macOS 14 remains the SwiftPM deployment target. Development and [qualification](PERFORMANCE.md) use the actual OS, GPU, display and workload under test. Neither a macOS 14 installation nor a base M1 is required to validate another configuration. The opt-in Metal 4 path requires macOS 26 and device support. The default renderer uses the existing Metal command queue.
 
     swift test
+    swift run -c release aegis-demo --adaptive-report
     swift run -c release aegis-demo
     swift run -c release --force-resolved-versions --package-path Examples/CleanRoomGame CleanRoomGame
     swift run -c release aegis-benchmark 3840 2160 240
@@ -37,7 +38,7 @@ AEGIS targets Apple Silicon Macs running macOS 14 or later. Build with Swift 6 a
     swift run -c release aegis-benchmark --ibl-hdr-importance-report
     swift run -c release aegis-benchmark --static-mesh-format-check
 
-The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The sample requests 60 FPS by default; pass `--fps 30` or `--fps 120` to request another diagnostic cadence. It reports the requested cadence and the window screen's advertised maximum separately; the maximum can be unavailable and neither value is a measurement. Actual presentation cadence and resolution depend on the display, window and workload.
+The demo opens a native Metal window. Walk to the parked car, press **E** to enter, then drive to the green road markers. **W/S** forward and reverse, **A/D** turn, or use the arrow keys. Press **E** while stopped to exit, **R** to reset, **Esc** to close. The art is deliberately procedural test geometry. Run the sample from its normal graphical macOS session for presentation and input testing. The interactive street demo defaults to `--fps auto`. It starts at up to 60 FPS and can request 30, 60 or 120 as the active display, power, thermal state, memory and measured frame delivery allow. Use `--fps 30`, `--fps 60` or `--fps 120` for a fixed request. Recording and window smoke checks keep a fixed rate. The windowless `--adaptive-report` command prints the main display's starting request and ceiling alongside OS API availability and GPU capabilities. Actual delivered frame rate still requires [presentation measurements](Documentation/development/physical-mac-performance-capture.md).
 
 Run `swift run -c release aegis-demo --snapshot-lab` to exercise the separate generic `RenderSceneSnapshot` path. This resizable engineering view uses an original procedural floor, rotating textured sphere and box; it renders to a bounded graph-owned color/depth generation, then copies the result to the native drawable. Each target extent change prints allocation time and logical/heap bytes. The scene is synthetic content using the current direct-light material subset, not photorealistic game art or a presentation-performance result.
 

@@ -6,7 +6,7 @@ AEGIS is an original, native ARM64 engine for Apple Silicon. Monsoon Republic, t
 | --- | --- |
 | OBJ-01 | Native ARM64 on Apple Silicon. |
 | OBJ-02 | Cinematic, photorealistic realtime rendering. |
-| OBJ-03 | Hardware-aware 30–120 FPS targets at 4K output across supported Apple Silicon; retain sustained 60 FPS on an M1 Max with 32 GB unified memory as the first reference gate. |
+| OBJ-03 | Adapt 30–120 FPS requests to the active OS, device, display and workload. Qualify results per configuration and track sustained 4K/60 on M1 Max 32 GB as a reference goal. |
 | OBJ-04 | Support sophisticated open-world game systems. |
 | OBJ-05 | Secure, modular, independently testable subsystems. |
 | OBJ-06 | Scale world size without proportional runtime work. |
@@ -34,7 +34,7 @@ AEGIS is an original, native ARM64 engine for Apple Silicon. Monsoon Republic, t
 | Main missions | 3 | 100+ |
 | Games | 1 | Multiple |
 | Mode | Offline single player | Optional multiplayer |
-| Hardware | M1 Max, 32 GB unified memory | Capability-based Apple Silicon tiers; other minimum requirements to be determined |
+| Hardware | Available Apple Silicon Mac with a measured OS and display profile | Capability-based profiles with independent evidence for each supported configuration |
 
 The 0.25 km² first-slice area and 64+ km² long-term goal are game milestones, not engine size limits. Each game defines its total world extent and world partitioning. The engine should not enforce a global map-area or coordinate maximum; it should bound individual inputs, cells/sectors, active work, residency, and allocations so large worlds can be streamed within game-selected hardware budgets.
 

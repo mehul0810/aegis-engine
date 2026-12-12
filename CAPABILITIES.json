@@ -581,13 +581,15 @@
       "area": "platform",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A versioned native JSON report queries available Metal capabilities, memory, active logical CPUs, macOS version, thermal state, and the selected display.",
-      "limitations": "The report is a point-in-time diagnostic. Storage, memory pressure, representative performance and quality recommendation remain open.",
+      "summary": "The native hardware report queries GPU capabilities, memory, active logical CPUs, OS, thermal state and display. The adaptive report separates OS API availability, device support and starting cadence limits.",
+      "limitations": "These are point-in-time facts. A Metal 4 queue needs a separate bound diagnostic. The report does not establish delivered FPS, storage performance or a qualified rendering path.",
       "evidence": [
         "Sources/Platform/NativeStreetApp.swift",
         "Sources/Render/RenderCapacity.swift",
         "Sources/Platform/NativeHardwareReport.swift",
         "Tests/Rendering/NativeHardwareReportTests.swift",
+        "Samples/NativeWindow/main.swift",
+        "Scripts/test-demo-arguments.py",
         "Documentation/architecture/render-roadmap.md"
       ],
       "dependencies": []
@@ -824,8 +826,8 @@
       "area": "performance",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A diagnostic advisor selects among game-defined measured profiles using display, thermal and resource constraints and a declared visual floor. Native capture reports sampled resource conditions. A serial Metal profiler measures render stages offscreen when the device supports stage boundary timestamps.",
-      "limitations": "The advisor does not apply settings. The new pressure policy gates only optional memory work and does not select or apply a profile. Presentation resource sampling can miss peaks between reads. Representative interactive measurements, runtime adaptation, transition validation and a second hardware configuration are open.",
+      "summary": "Interactive native labs request 30, 60 or 120 FPS using active display, power, thermal, memory, CPU, GPU and presentation feedback. A separate advisor checks measured profiles against the active display and caller budgets. Optional work uses a memory pressure policy.",
+      "limitations": "Cadence controls scheduling only. Existing host entry points and recordings stay fixed. The advisor does not apply image settings. Visible transitions, sustained frame delivery, dynamic quality selection and representative game measurements remain open.",
       "evidence": [
         "Sources/Core/QualityProfileAdvisor.swift",
         "Tests/Unit/QualityProfileAdvisorTests.swift",
@@ -833,16 +835,16 @@
         "Tests/Unit/ResourcePressurePolicyTests.swift",
         "Documentation/adr/0139-replayable-resource-pressure-policy.md",
         "Sources/Platform/NativeHardwareReport.swift",
-        "Documentation/adr/0050-measured-quality-advice.md",
+        "Sources/Platform/NativeFrameCadence.swift",
         "Sources/Platform/NativeStreetApp.swift",
         "Sources/Platform/NativePresentationCapture.swift",
         "Sources/Platform/PresentationResourceSamples.swift",
         "Tests/Rendering/PresentationResourceSamplesTests.swift",
         "Sources/Render/SerialRenderPassProfiler.swift",
         "Tests/Rendering/SerialRenderPassProfilerTests.swift",
-        "Documentation/adr/0076-serial-metal-render-pass-timestamps.md",
-        "Documentation/adr/0075-native-presentation-capture.md",
-        "Documentation/development/first-game-gate.md"
+        "Tests/Rendering/NativeFrameCadenceTests.swift",
+        "Sources/Platform/NativeSceneSnapshotApp.swift",
+        "Documentation/adr/0153-adaptive-host-cadence.md"
       ],
       "dependencies": [
         "platform_capability_detection",
@@ -1078,11 +1080,11 @@
         "hardware_adaptive_quality",
         "resource_accounting_and_residency"
       ],
-      "nextGate": "Connect the versioned three-run bundle contract to fixed-time route replay and native per-frame CPU/GPU, presentation, pixel, and resource evidence. Measure M1 Max native 4K/60 and base M1 reconstructed 4K/30 separately, then establish quality floors and failure thresholds before adaptation work.",
+      "nextGate": "Complete three matching warmed, visible current_device runs on a pinned workload. Bind accepted thresholds to its actual device, OS and display. Compare fixed and adaptive requests with the same visual floor, including recovery and fallback.",
       "technicalDebt": "A bounded platform-neutral JSONL-to-CSV frame-ledger producer joins route-frame render submissions to presentation callbacks and retains source, hardware and workload digests. A package-only native replay entry point owns the session and window through timed closeout. The synthetic 60 Hz streamed sector trace binds nominal input steps and route digest before launch, and a capture-only diagnostic detects draw-clock drift. Live input alignment, paired internal/output pixel readbacks and a runtime quality selector remain open.",
       "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
       "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
-      "hardwareValidationGaps": "M1 Max native 4K/60 and base M1 reconstructed 4K/30 remain unverified; no complete physical capture bundle has passed the evidence contract.",
+      "hardwareValidationGaps": "No complete physical capture has passed the evidence contract. Verify each claimed configuration independently. M1 Max 4K/60 remains a separate reference goal.",
       "evidence": [
         "Sources/Platform/NativeStreetApp.swift",
         "Sources/Platform/NativeHardwareReport.swift",

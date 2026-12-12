@@ -109,7 +109,8 @@ For a manual keyboard-only native-window pass, exercise the displayed left/right
 reset keys; compare the status text with the beacon; and resize the window to confirm wrapping and
 contrast. The headless layout check does not replace that pass.
 
-To check the floor, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
+Use the available Mac to validate the packaged app and report the exact OS tested.
+Only for a macOS 14 runtime claim, place that same app on a macOS 14 arm64 host, record `sw_vers` and the
 executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
 against its packaged executable from an unrelated directory. Window presentation and Metal
 readbacks have their own checks.
