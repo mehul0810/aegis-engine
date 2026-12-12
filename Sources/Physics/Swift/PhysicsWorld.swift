@@ -48,6 +48,19 @@ public struct PhysicsCharacterState: Equatable, Sendable {
 
 public enum PhysicsMotion: Sendable { case stationary, dynamic, kinematic, queryOnly }
 
+/// Dimensionless per-box contact properties. Values must be finite and in 0...1.
+/// Jolt combines two bodies' friction using the geometric mean and restitution
+/// using the maximum. These values do not apply a force to query-only sensors.
+public struct PhysicsSurface: Equatable, Sendable {
+    public let friction: Float
+    public let restitution: Float
+
+    public init(friction: Float = 0.2, restitution: Float = 0) {
+        self.friction = friction
+        self.restitution = restitution
+    }
+}
+
 public enum PhysicsError: Error, Equatable {
     case invalidInput, capacityReached, invalidBody, invalidCharacter, requiresDynamicBody
     case charactersCannotBeCloned, simulationFailed
@@ -97,12 +110,22 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
                           motion: PhysicsMotion, mass: Float = 1,
                           rotation: SIMD4<Float> = [0, 0, 0, 1]) throws -> PhysicsBody {
+        try createBox(position: position, halfExtent: halfExtent, motion: motion, mass: mass,
+                      rotation: rotation, surface: PhysicsSurface())
+    }
+
+    public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
+                          motion: PhysicsMotion, mass: Float = 1,
+                          rotation: SIMD4<Float> = [0, 0, 0, 1],
+                          surface: PhysicsSurface) throws -> PhysicsBody {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard Self.valid(position, limit: 100_000), Self.valid(halfExtent, limit: 1_000),
               halfExtent.x >= 0.05, halfExtent.y >= 0.05, halfExtent.z >= 0.05,
-              Self.valid(rotation), mass.isFinite, (0.001...100_000).contains(mass) else {
+              Self.valid(rotation), mass.isFinite, (0.001...100_000).contains(mass),
+              surface.friction.isFinite, (0...1).contains(surface.friction),
+              surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
             throw PhysicsError.invalidInput
         }
         guard records.count < maximumBodies, nextGeneration < .max else { throw PhysicsError.capacityReached }
@@ -114,8 +137,8 @@ public final class PhysicsWorld: @unchecked Sendable {
         case .queryOnly: kind = 3
         }
         let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
-        let id = aegis_physics_add_box(native, Self.vector(position), Self.vector(halfExtent),
-                                       orientation, kind, mass)
+        let id = aegis_physics_add_box_with_surface(native, Self.vector(position), Self.vector(halfExtent),
+                                       orientation, kind, mass, surface.friction, surface.restitution)
         guard id != 0 else { throw PhysicsError.capacityReached }
         nextGeneration += 1
         records[nextGeneration] = Record(native: id, motion: motion)

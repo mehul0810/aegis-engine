@@ -470,6 +470,75 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertLessThan(try world.transform(of: box).position.x, 0)
     }
 
+    func testSurfaceRestitutionAndClonedFastContact() throws {
+        func makeWorld(restitution: Float) throws -> (PhysicsWorld, PhysicsBody, PhysicsBody) {
+            let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+            let wall = try world.createBox(position: .zero, halfExtent: [0.05, 5, 5], motion: .stationary,
+                                           surface: PhysicsSurface(friction: 0, restitution: restitution))
+            let box = try world.createBox(position: [-2, 0, 0], halfExtent: [0.1, 0.1, 0.1], motion: .dynamic,
+                                          surface: PhysicsSurface(friction: 0, restitution: 0))
+            return (world, wall, box)
+        }
+        let (elastic, wall, box) = try makeWorld(restitution: 1)
+        let (copy, remap) = try elastic.clone()
+        let copiedBox = try XCTUnwrap(remap[box])
+        let (inelastic, _, inelasticBox) = try makeWorld(restitution: 0)
+        for (world, body) in [(elastic, box), (copy, copiedBox), (inelastic, inelasticBox)] {
+            try world.applyImpulse([100, 0, 0], to: body)
+            try world.step(seconds: 0.05)
+            for _ in 0..<4 { try world.step(seconds: 0.05) }
+        }
+        let bounce = try elastic.transform(of: box).position.x
+        XCTAssertLessThan(bounce, -1)
+        XCTAssertEqual(try copy.transform(of: copiedBox).position.x, bounce, accuracy: 0.001)
+        XCTAssertGreaterThan(try inelastic.transform(of: inelasticBox).position.x, bounce + 0.5)
+
+        // Retiring the wall removes its physical contact from the cloned world as well.
+        let copiedWall = try XCTUnwrap(remap[wall])
+        try copy.remove(copiedWall)
+        XCTAssertThrowsError(try copy.transform(of: copiedWall))
+        try copy.applyImpulse([200, 0, 0], to: copiedBox)
+        for _ in 0..<5 { try copy.step(seconds: 0.05) }
+        XCTAssertGreaterThan(try copy.transform(of: copiedBox).position.x, 0)
+    }
+
+    func testSurfaceFrictionChangesSlidingDistance() throws {
+        func slide(friction: Float) throws -> (Float, Float) {
+            let world = try PhysicsWorld(maxBodies: 2)
+            let surface = PhysicsSurface(friction: friction)
+            _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20],
+                                    motion: .stationary, surface: surface)
+            let box = try world.createBox(position: [0, 0.5, 0], halfExtent: [0.5, 0.5, 0.5],
+                                          motion: .dynamic, surface: surface)
+            for _ in 0..<30 { try world.step(seconds: 1 / 60) }
+            let (copy, remap) = try world.clone()
+            let copiedBox = try XCTUnwrap(remap[box])
+            try world.applyImpulse([3, 0, 0], to: box)
+            try copy.applyImpulse([3, 0, 0], to: copiedBox)
+            for _ in 0..<60 { try world.step(seconds: 1 / 60); try copy.step(seconds: 1 / 60) }
+            return try (world.transform(of: box).position.x, copy.transform(of: copiedBox).position.x)
+        }
+        let low = try slide(friction: 0)
+        let high = try slide(friction: 1)
+        XCTAssertEqual(low.0, low.1, accuracy: 0.001)
+        XCTAssertEqual(high.0, high.1, accuracy: 0.001)
+        XCTAssertGreaterThan(low.0, high.0 + 0.5)
+    }
+
+    func testInvalidSurfaceDoesNotConsumeBodyCapacity() throws {
+        let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        for surface in [PhysicsSurface(friction: -.ulpOfOne), PhysicsSurface(friction: 1.01),
+                        PhysicsSurface(friction: .nan), PhysicsSurface(restitution: -.ulpOfOne),
+                        PhysicsSurface(restitution: 1.01), PhysicsSurface(restitution: .infinity)] {
+            XCTAssertThrowsError(try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5],
+                                                     motion: .dynamic, surface: surface)) { error in
+                XCTAssertEqual(error as? PhysicsError, .invalidInput)
+            }
+        }
+        _ = try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5], motion: .dynamic,
+                                surface: PhysicsSurface(friction: 1, restitution: 1))
+    }
+
     func testDenseWorldCloneAndStepStaysStable() throws {
         let world = try PhysicsWorld(maxBodies: 256)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)

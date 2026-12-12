@@ -173,9 +173,16 @@ void aegis_physics_destroy(AegisPhysicsWorld *world) {
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
                                int dynamic, float mass) {
+    return aegis_physics_add_box_with_surface(world, p, extent, orientation, dynamic, mass, 0.2f, 0.0f);
+}
+uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector p,
+                               AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
+                               int dynamic, float mass, float friction, float restitution) {
     if (!world || !valid_vector(p, 100000) || !valid_vector(extent, 1000)
         || extent.x < .05f || extent.y < .05f || extent.z < .05f
         || !valid_quaternion(orientation)
+        || !std::isfinite(friction) || friction < 0 || friction > 1
+        || !std::isfinite(restitution) || restitution < 0 || restitution > 1
         || (dynamic < 0 || dynamic > 3) || !std::isfinite(mass) || mass < .001f || mass > 100000) return 0;
     std::lock_guard guard(world->mutex);
     if (world->failed || world->bodies.size() >= world->maximum) return 0;
@@ -190,6 +197,8 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
     BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
         dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
     settings.mIsSensor = dynamic == 3;
+    settings.mFriction = friction;
+    settings.mRestitution = restitution;
     if (dynamic == 1) {
         settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
         settings.mMassPropertiesOverride.mMass = mass;

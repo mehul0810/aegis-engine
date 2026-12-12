@@ -33,6 +33,10 @@ int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t body, AegisP
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector position,
                                AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
                                int dynamic, float mass);
+/* Friction and restitution are dimensionless and must each be finite and in [0, 1]. */
+uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector position,
+                               AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
+                               int dynamic, float mass, float friction, float restitution);
 typedef struct {
     AegisPhysicsTransform transform;
     AegisPhysicsVector velocity;
