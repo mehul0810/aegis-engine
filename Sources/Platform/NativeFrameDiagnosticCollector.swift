@@ -91,7 +91,7 @@ final class NativeFrameDiagnosticAdmissionGate: @unchecked Sendable {
 final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     static let maximumPresentationRequests = 50_000
     private static let maximumEventBytes = 64 * 1024 * 1024
-    private static let measuredWindowStart = 60.0
+    static let measuredWindowStart = 60.0
     static let measuredWindowEnd = 240.0
 
     enum EvidenceScope: String, Codable, Sendable {
@@ -225,6 +225,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
     struct RenderReceipt: Sendable {
         let frame: FrameIdentity
         let presentationToken: PresentationToken
+        var elapsedSeconds: Double { presentationToken.requestedAtSeconds }
     }
 
     /// Carry the original submission identity with each fixed-mode readback.
@@ -542,10 +543,12 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
 
     /// Only a successful GPU callback makes the shared staging bytes readable. Require the
     /// resource reading to lie inside this submission, even when it lies in the wider route window.
-    func acceptsReplayReadback(for frame: FrameIdentity, sampledAt: Double, elapsed: Double) -> Bool {
+    func acceptsReplayObservation(for frame: FrameIdentity, sampledAt: Double, elapsed: Double,
+                                  requiresNativeOutput: Bool) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard !isFinalized, metadata.target.outputMode == .native, metadata.adaptiveCapturePolicy == nil,
+        guard !isFinalized, metadata.adaptiveCapturePolicy == nil,
+              !requiresNativeOutput || metadata.target.outputMode == .native,
               frame.captureID == captureID, frame.frameID > 0, frame.frameID <= UInt64(frames.count),
               Self.validRouteTime(elapsed) else { return false }
         let record = frames[Int(frame.frameID - 1)]
@@ -954,7 +957,7 @@ final class NativeFrameDiagnosticCollector: @unchecked Sendable {
         return milliseconds.isFinite && milliseconds > 0
     }
 
-    private static func coversMeasuredWindow(_ values: [Double]) -> Bool {
+    static func coversMeasuredWindow(_ values: [Double]) -> Bool {
         guard let first = values.min(), let last = values.max() else { return false }
         return first <= measuredWindowStart + 1 && last >= measuredWindowEnd - 1
     }

@@ -247,7 +247,7 @@ final class NativeFrameDiagnosticCallbackAdmission: @unchecked Sendable {
 /// Experimental opt-in owner for route-supplied frame evidence and native Metal callbacks.
 ///
 /// The route owner supplies every identity, timestamp, dimension, digest, and report reference.
-/// Only the package replay can opt into a single direct SDR readback. The session does not
+/// Only the package replay can opt into resource sampling and a direct SDR readback. The session does not
 /// open a window, render frames, or attest that supplied metadata describes a physical host.
 public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     public enum EvidenceScope: String, Sendable {
@@ -443,8 +443,8 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         case invalidMetadataOrLimits
     }
 
-    /// A single resource observation associated with the fixed ledger row. No time-series claim.
-    package struct FrameResources: Sendable {
+    /// A single resource observation associated with a fixed ledger row.
+    package struct FrameResources: Equatable, Sendable {
         package let frameID: UInt64
         package let routeFrameID: UInt64
         package let elapsedSeconds: Double
@@ -453,22 +453,40 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
         package let thermalState: String
     }
 
+    package struct ResourceWindow: Sendable {
+        package let rows: [FrameResources]
+        package let covered: Bool
+
+        /// Existing resource-samples.csv format. The in-memory rows retain the frame identities.
+        package var csv: Data? {
+            guard covered else { return nil }
+            var text = "sample_id,elapsed_seconds,process_bytes,metal_bytes,thermal_state\n"
+            for (index, row) in rows.enumerated() {
+                text += "\(index + 1),\(row.elapsedSeconds),\(row.processBytes),\(row.metalBytes),\(row.thermalState)\n"
+            }
+            return Data(text.utf8)
+        }
+    }
+
     public struct Report: Sendable {
         private let value: NativeFrameDiagnosticCollector.Report
         package let frameResources: FrameResources?
+        package let resourceWindow: ResourceWindow?
         private let observationRequired: Bool
 
         fileprivate init(_ value: NativeFrameDiagnosticCollector.Report, frameResources: FrameResources?,
-                         observationRequired: Bool) {
+                         observationRequired: Bool, resourceWindow: ResourceWindow?) {
             self.value = value
             self.frameResources = frameResources
             self.observationRequired = observationRequired
+            self.resourceWindow = resourceWindow
         }
 
         public var ledgerJSONL: Data? { value.ledgerJSONL }
         public var finalized: Bool { value.finalized }
         public var captureEvidenceComplete: Bool {
             value.captureEvidenceComplete && (!observationRequired || frameResources != nil)
+                && resourceWindow?.covered != false
         }
         public var acceptedSubmissions: Int { value.acceptedSubmissions }
         public var renderedFrames: Int { value.renderedFrames }
@@ -499,6 +517,7 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     private let routeStartHostTime: CFTimeInterval
     private let replayTargetFPS: Int
     private(set) var replayObserver: NativeReplayFrameObserver?
+    private(set) var resourceSeries: NativeReplayResourceSeries?
 
     /// Calls after `finish()` closes admission are counted separately from its frozen report.
     public var postCutoffRejections: UInt64 {
@@ -509,8 +528,9 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
 
     convenience init(metadata: Metadata, routeStartHostTime: CFTimeInterval,
                      maximumRequests: Int = NativeFrameDiagnosticCaptureSession.maximumPresentationRequests,
-                     observingDirectSDRFrame: UInt64?) throws {
+                     observingDirectSDRFrame: UInt64?, samplingReplayResources: Bool = false) throws {
         try self.init(metadata: metadata, routeStartHostTime: routeStartHostTime, maximumRequests: maximumRequests)
+        if samplingReplayResources { resourceSeries = NativeReplayResourceSeries() }
         if let step = observingDirectSDRFrame {
             let target = metadata.target
             guard step > 0, target.outputMode == .native, target.internalWidth == target.outputWidth,
@@ -639,8 +659,12 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
     func installGPUObservation(_ command: any MTLCommandBuffer, frame: RenderReceipt,
                                output: @autoclosure () -> any MTLTexture,
                                onOutcome: (@Sendable (GPUOutcome) -> Void)? = nil) {
+        var staged: NativeReplayResourceReading?
         if let replayObserver, replayObserver.routeFrameID == frame.value.frame.routeFrameID {
-            replayObserver.stage(frame: frame.value.frame, output: output(), command: command)
+            staged = replayObserver.stage(frame: frame.value.frame, output: output(), command: command)
+        }
+        resourceSeries?.record(frame.value) {
+            staged ?? .sample(frame: frame.value.frame, device: command.device)
         }
         bridge.observeGPUCompletion(of: command, for: frame.value.frame) { outcome in
             onOutcome?(Self.map(outcome))
@@ -740,12 +764,14 @@ public final class NativeFrameDiagnosticCaptureSession: @unchecked Sendable {
             return .alreadyFinalized
         case .ready:
             let resources = replayObserver?.finish(collector: collector, routeStart: routeStartHostTime)
+            let window = resourceSeries?.finish(collector: collector, routeStart: routeStartHostTime)
             guard let value = collector.finish() else {
                 callbackAdmission.markFinalized()
                 return .alreadyFinalized
             }
             callbackAdmission.markFinalized()
-            return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil))
+            return .finalized(Report(value, frameResources: resources, observationRequired: replayObserver != nil,
+                                     resourceWindow: window))
         }
     }
 

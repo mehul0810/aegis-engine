@@ -873,7 +873,7 @@ extension NativeStreetApp {
         layout: StreetLayout, title: String, scene: NativeStreetScene,
         replayInputs: [NativeStreetSceneInput], metadata: NativeFrameDiagnosticCaptureSession.Metadata,
         frameRate: NativeStreetFrameRate, drainTimeout: DispatchTimeInterval,
-        observingDirectSDRFrame: UInt64? = nil
+        observingDirectSDRFrame: UInt64? = nil, samplingReplayResources: Bool = false
     ) throws -> NativeReplayCaptureCloseout {
         guard !replayInputs.isEmpty else { throw RenderError.badCommand("A replay capture requires scripted inputs") }
         if case .never = drainTimeout { throw RenderError.badCommand("A replay capture requires a finite drain deadline") }
@@ -881,7 +881,8 @@ extension NativeStreetApp {
             throw RenderError.badCommand("Observed frame must be in the replay trace")
         }
         let capture = try NativeFrameDiagnosticCaptureSession(metadata: metadata, routeStartHostTime: CACurrentMediaTime(),
-                                                              observingDirectSDRFrame: observingDirectSDRFrame)
+                                                              observingDirectSDRFrame: observingDirectSDRFrame,
+                                                              samplingReplayResources: samplingReplayResources)
         let replay = try scene.replayingForWindowProbe(replayInputs, capture: capture)
         let app = NSApplication.shared
         guard !app.isRunning else { throw RenderError.badCommand("Replay capture requires a standalone AppKit loop") }

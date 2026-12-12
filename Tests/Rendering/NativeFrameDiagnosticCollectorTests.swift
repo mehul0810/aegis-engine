@@ -689,6 +689,83 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         XCTAssertEqual(produced.evidence["performanceTargets"] as? String, "unverified")
     }
 
+    func testReplayResourceWindowSamplesOncePerSecondAndFeedsExistingReporter() throws {
+        // Synthetic 60 Hz clock and counters. Exercise the entire window without sleeping or
+        // claiming that the synthetic receipt times represent a presented or measured frame rate.
+        let origin = 5_000.0
+        let session = try NativeFrameDiagnosticCaptureSession(
+            metadata: sessionMetadata(targetFPS: 60), routeStartHostTime: origin,
+            maximumRequests: 10_800, observingDirectSDRFrame: nil, samplingReplayResources: true)
+        let series = try XCTUnwrap(session.resourceSeries)
+        var reads = 0
+        for step in 0..<10_800 {
+            let host = origin + 60 + Double(step) / 60
+            let input = sessionFrame(routeFrameID: UInt64(3_601 + step), hostTime: host, cpuStart: host,
+                                     internalPixelSHA256: nil, outputPixelSHA256: nil)
+            let receipt = try XCTUnwrap(session.recordFreshFrame(input))
+            series.record(receipt.value) {
+                reads += 1
+                let offset = step / 60
+                return .init(frame: receipt.value.frame, hostTime: host + 1.0 / 512,
+                             reading: .init(processBytes: offset == 45 ? 900_000 : 500_000,
+                                            metalBytes: offset * 100,
+                                            thermalState: offset == 60 ? .serious : .nominal))
+            }
+            XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: host,
+                                                              endSeconds: host + 0.003, for: receipt.value.frame), .recorded)
+        }
+        let report = try XCTUnwrap(finalizedReport(session.finish()))
+        let window = try XCTUnwrap(report.resourceWindow)
+        XCTAssertEqual(reads, 180)
+        XCTAssertTrue(window.covered)
+        XCTAssertEqual(window.rows.count, reads)
+        XCTAssertEqual(window.rows.map(\.frameID), (0..<180).map { UInt64(1 + $0 * 60) })
+        XCTAssertEqual(window.rows.map(\.routeFrameID), (0..<180).map { UInt64(3_601 + $0 * 60) })
+        XCTAssertEqual(window.rows.first?.metalBytes, 0)
+        XCTAssertEqual(report.callbacksReceived, 0)
+        XCTAssertFalse(report.captureEvidenceComplete)
+        let csv = try XCTUnwrap(window.csv)
+        try verifySyntheticResourceExport(csv)
+        print("Synthetic replay resources submissions=\(report.renderedFrames) rows=\(reads) "
+              + "reporter=accepted callbacks=\(report.callbacksReceived) complete=\(report.captureEvidenceComplete)")
+    }
+
+    func testReplayResourceWindowRejectsGapsAndUnsettledOrInvalidReadings() throws {
+        enum Control: CaseIterable { case twoSeconds, gap, lateStart, earlyEnd, stale, missing, noGPU, crossed }
+        let origin = 5_000.0
+        for control in Control.allCases {
+            let session = try NativeFrameDiagnosticCaptureSession(
+                metadata: sessionMetadata(), routeStartHostTime: origin, maximumRequests: 180,
+                observingDirectSDRFrame: nil, samplingReplayResources: true)
+            let series = try XCTUnwrap(session.resourceSeries)
+            var previous: NativeFrameDiagnosticCaptureSession.RenderReceipt?
+            for offset in 0..<180 {
+                if (control == .lateStart && offset == 0) || (control == .earlyEnd && offset == 179) { continue }
+                if (control == .gap && (90...91).contains(offset)) || (control == .twoSeconds && offset == 90) { continue }
+                let host = origin + 60.25 + Double(offset)
+                let receipt = try XCTUnwrap(session.recordFreshFrame(
+                    sessionFrame(routeFrameID: UInt64(offset + 1), hostTime: host, cpuStart: host)))
+                let fault = offset == 90
+                let source = try XCTUnwrap(fault && control == .crossed ? previous : receipt)
+                series.record(receipt.value) {
+                    .init(frame: source.value.frame, hostTime: host + (fault && control == .stale ? 0.01 : 0.002),
+                          reading: .init(processBytes: fault && control == .missing ? nil : 1_024,
+                                         metalBytes: 0, thermalState: .fair))
+                }
+                if !fault || control != .noGPU {
+                    XCTAssertEqual(session.bridge.recordGPUCompletion(status: .completed, startSeconds: host,
+                                                                      endSeconds: host + 0.003, for: receipt.value.frame), .recorded)
+                }
+                previous = receipt
+            }
+            let report = try XCTUnwrap(finalizedReport(session.finish()))
+            let window = try XCTUnwrap(report.resourceWindow)
+            XCTAssertEqual(window.covered, control == .twoSeconds, "\(control)")
+            XCTAssertEqual(window.csv != nil, control == .twoSeconds, "\(control)")
+            XCTAssertFalse(report.captureEvidenceComplete)
+        }
+    }
+
     @MainActor
     func testReplayDirectSDRObserverJoinsOnlyTheSelectedSubmission() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal required for replay readback") }
@@ -718,7 +795,8 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         for control in Control.allCases {
             let session = try NativeFrameDiagnosticCaptureSession(
                 metadata: metadata, routeStartHostTime: origin, maximumRequests: 1,
-                observingDirectSDRFrame: control == .disabled ? nil : (control == .absent ? 42 : 41))
+                observingDirectSDRFrame: control == .disabled ? nil : (control == .absent ? 42 : 41),
+                samplingReplayResources: control == .matched || control == .absent)
             let command = try XCTUnwrap(queue.makeCommandBuffer())
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = texture
@@ -757,6 +835,15 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
             let rows = try jsonLines(XCTUnwrap(report.ledgerJSONL))
             let row = try XCTUnwrap(rows.first { $0["type"] as? String == "render" })
             XCTAssertEqual(row["routeFrameId"] as? String, "route-41")
+            if control == .matched || control == .absent {
+                let window = try XCTUnwrap(report.resourceWindow)
+                XCTAssertEqual(window.rows.count, 1)
+                XCTAssertEqual(window.rows.first?.routeFrameID, 41)
+                XCTAssertNil(window.csv, "A single GPU observation cannot cover the route window")
+                if control == .matched { XCTAssertEqual(window.rows.first, report.frameResources) }
+            } else {
+                XCTAssertNil(report.resourceWindow)
+            }
             guard control == .matched else {
                 XCTAssertNil(report.frameResources, "\(control)")
                 XCTAssertEqual(report.missingPixelDigests, 1, "\(control)")
@@ -1776,6 +1863,27 @@ final class NativeFrameDiagnosticCollectorTests: XCTestCase {
         return try text.split(separator: "\n").map { line in
             let value = try JSONSerialization.jsonObject(with: Data(line.utf8))
             return try XCTUnwrap(value as? [String: Any])
+        }
+    }
+
+    private func verifySyntheticResourceExport(_ csv: Data) throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let script = root.appendingPathComponent("Scripts/test-report-physical-mac-captures.py")
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("aegis-resources-\(UUID().uuidString).csv")
+        try csv.write(to: path, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-B", "-c", """
+            import runpy, sys
+            from pathlib import Path
+            runpy.run_path(sys.argv[1])["check_synthetic_replay_resources"](Path(sys.argv[2]).read_bytes())
+            """, script.path, path.path]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw NSError(domain: "AEGIS.SyntheticResourceReporter", code: Int(process.terminationStatus))
         }
     }
 

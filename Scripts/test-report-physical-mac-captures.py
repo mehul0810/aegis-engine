@@ -628,7 +628,42 @@ def write_run_cadence(run_root: Path, callback_fps: int, rendered_fps: int) -> N
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
+def check_synthetic_replay_resources(exported_csv: bytes) -> None:
+    """Exercise the ordinary three-run reporter with the Swift test's synthetic resource stream."""
+    with tempfile.TemporaryDirectory(prefix="aegis-replay-resources-") as directory:
+        bundle = make_bundle(Path(directory))
+        (bundle / "run-02/resource-samples.csv").write_bytes(exported_csv)
+        report = reporter.build_report(bundle)
+    run = report["runs"][1]
+    checks = unittest.TestCase()
+    checks.assertEqual(run["samples"]["resource"], 180)
+    checks.assertEqual(run["memoryHighWaterBytes"], {"processPhysicalFootprint": 900_000, "metalAllocation": 17_900})
+    checks.assertEqual(run["thermal"], {"start": "nominal", "highest": "serious", "finish": "nominal"})
+    checks.assertEqual(report["performanceTargets"]["status"], "unverified")
+
+
 class PhysicalMacReportTests(unittest.TestCase):
+    def test_replay_resource_window_and_gap_at_the_report_boundary(self) -> None:
+        header = ",".join(reporter.CSV_HEADERS["resource-samples.csv"])
+
+        def exported(skip: set[int]) -> bytes:
+            rows = [header]
+            for offset in range(180):
+                if offset in skip:
+                    continue
+                process = 900_000 if offset == 45 else 500_000
+                thermal = "serious" if offset == 60 else "nominal"
+                rows.append(f"{len(rows)},{60 + offset + 1 / 512},{process},{offset * 100},{thermal}")
+            return ("\n".join(rows) + "\n").encode()
+
+        check_synthetic_replay_resources(exported(set()))
+        with self.assertRaisesRegex(reporter.MissingEvidenceError, "resource sample gaps"):
+            check_synthetic_replay_resources(exported({90, 91}))
+        for missing in ({0}, {179}):
+            with self.subTest(missing=missing), self.assertRaisesRegex(
+                    reporter.MissingEvidenceError, "resource samples must cover"):
+                check_synthetic_replay_resources(exported(missing))
+
     def test_native_m1_max_report_keeps_three_measurement_lanes_separate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-physical-capture-") as directory:
             report = reporter.build_report(make_bundle(Path(directory), "m1_max_32gb"))

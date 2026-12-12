@@ -295,6 +295,25 @@ observations withhold the pair and leave the report incomplete. The offscreen
 test exercises the GPU handoff without a drawable presentation callback.
 One observation cannot fill every v1 row or the resource time series.
 
+For sustained resource evidence, pass `samplingReplayResources: true` to
+`SectorRoute.captureStreamedReplay`. This option works independently of the
+pixel observer and leaves drawable access unchanged. It takes a reading on
+the first admitted submission in each whole second of the measured route
+(at most 181 readings including the end boundary). If both observers select
+the same frame, they share the reading. The sample time is the actual
+host-clock reading after querying the counters. Missed seconds are never
+backfilled. Sampling can miss shorter peaks.
+
+After closeout, `Report.resourceWindow.rows` retains the valid readings with
+their original frame and route IDs. `Report.resourceWindow.csv` supplies the
+existing `resource-samples.csv` bytes only when the window is covered. Each
+sample must fall inside its committed CPU interval with GPU timing recorded.
+Process footprint and Metal allocation are separate counters. Zero Metal
+bytes is valid. A missing process reading, stale or crossed identity, or
+unsettled submission blocks export. The first and last readings must be within
+one second of the endpoints, with no gap over two seconds. The resource check
+cannot satisfy missing pixel or presentation requirements.
+
 Run `aegis-demo --streamed-sector-replay-trace > route.json` to write the
 existing v1 route format without opening a window. Hash those exact bytes
 with `shasum -a 256 route.json`. The same command with
@@ -347,7 +366,8 @@ The streamed-sector offscreen report binds completed readbacks to scripted
 input steps using the ledger's `routeFrameId` field. It also records installed
 mesh handles and logical charge at those steps, plus process and device
 readings after its renderer and mesh stream have been released. The native
-capture still needs sustained pixel and route-timed resource coverage. The
+capture still needs sustained pixel readback and a live run with the resource
+series enabled. The
 [headless scene consumer](../../Examples/SceneDocumentConsumer/README.md)
 exercises the offscreen timing, RGBA8 digest, and device allocation inputs.
 It emits a synthetic diagnostic receipt with no presentation callbacks.
