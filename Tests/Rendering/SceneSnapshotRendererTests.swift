@@ -1005,6 +1005,33 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testPBRMaterialEmissiveFactorAddsLinearRadianceWhenDeviceIsAvailable() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal device is available for emissive-material readback.")
+        }
+        let meshID = identifier(188)
+        let neutral = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.01, 0.01, 0.01]))]
+        )
+        let emissive = try SceneSnapshotRenderer(
+            device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: meshID,
+                                     mesh: makeQuad(color: [0.01, 0.01, 0.01],
+                                                    emissiveFactor: [0, 0.5, 0]))]
+        )
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                    instances: [makeInstance(189, mesh: meshID.rawValue, x: 0, mask: 1)])
+        let neutralPixels = try render(neutral, snapshot: snapshot, view: identifier(1), layerMask: 1,
+                                       device: device, size: 128).pixels
+        let emissivePixels = try render(emissive, snapshot: snapshot, view: identifier(1), layerMask: 1,
+                                        device: device, size: 128).pixels
+        XCTAssertGreaterThan(countDominant(emissivePixels, size: 128, channel: 1, leftHalf: true), 100)
+        XCTAssertEqual(countDominant(neutralPixels, size: 128, channel: 1, leftHalf: true), 0)
+        XCTAssertGreaterThan(centralMeanAbsoluteRGBDifference(neutralPixels, emissivePixels,
+                                                              size: 128, regionSize: 32), 30)
+    }
+
     func testMetalPathAppliesDistinctPerViewDirectionalLightColorsWhenDeviceIsAvailable() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for directional-light image validation.")
@@ -2356,7 +2383,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         return total / Double(count)
     }
 
-    private func makeQuad(color: SIMD3<Float>) -> SceneMesh {
+    private func makeQuad(color: SIMD3<Float>, emissiveFactor: SIMD3<Float> = .zero) -> SceneMesh {
         let normal = SIMD3<Float>(0, 0, 1)
         let vertices = [
             SceneMesh.Vertex(position: [-1, -1, 0], normal: normal, uv: [0, 0]),
@@ -2366,7 +2393,8 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         ]
         let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8)!
         return SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
-                         linearColor: color, metallicRoughness: factors)!
+                         linearColor: color, metallicRoughness: factors,
+                         emissiveFactor: emissiveFactor)!
     }
 
     private func makeOffsetQuad(color: SIMD3<Float>, xOffset: Float) -> SceneMesh {

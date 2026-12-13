@@ -52,6 +52,7 @@ public final class SceneSnapshotRenderer {
         let normalMap: (any MTLTexture)?
         let hasNormalMap: Bool
         let normalScale: Float
+        let emissiveFactor: SIMD3<Float>
     }
 
     private struct MeshResources {
@@ -271,13 +272,16 @@ public final class SceneSnapshotRenderer {
             var materialResources: [SceneMesh.MaterialHandle: MaterialResources] = [:]
             materialResources.reserveCapacity(mesh.materials.count)
             for material in mesh.materials {
+                let factors = material.metallicRoughness
+                    ?? (material.emissiveFactor == .zero
+                        ? nil : SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
                 let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
                 let kind: SnapshotMaterialPipelineKind
                 if mapped {
                     kind = .mapped
-                } else if material.metallicRoughness != nil, material.baseColor != nil {
+                } else if factors != nil, material.baseColor != nil {
                     kind = .metallicRoughnessTextured
-                } else if material.metallicRoughness != nil {
+                } else if factors != nil {
                     kind = .metallicRoughness
                 } else if material.baseColor != nil {
                     kind = .legacyTextured
@@ -325,10 +329,11 @@ public final class SceneSnapshotRenderer {
                 }
 
                 materialResources[material.handle] = MaterialResources(
-                    tint: SIMD4(material.linearColor, 1), factors: material.metallicRoughness,
+                    tint: SIMD4(material.linearColor, 1), factors: factors,
                     mapped: mapped, pipeline: pipelines[key]!, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
-                    hasNormalMap: material.normalMap != nil, normalScale: material.normalScale
+                    hasNormalMap: material.normalMap != nil, normalScale: material.normalScale,
+                    emissiveFactor: material.emissiveFactor
                 )
             }
 
@@ -519,6 +524,8 @@ public final class SceneSnapshotRenderer {
                 encoder.setRenderPipelineState(material.pipeline)
                 var tint = material.tint
                 encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
+                var emissiveFactor = material.emissiveFactor
+                encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
                 if material.mapped, let factors = material.factors {
                     var mappedFactors = SIMD4(factors.metallic, factors.roughness,
                                               material.hasNormalMap ? 1 : 0, material.normalScale)

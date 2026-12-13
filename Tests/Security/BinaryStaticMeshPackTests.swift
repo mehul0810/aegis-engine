@@ -4,7 +4,8 @@ import Foundation
 import XCTest
 
 final class BinaryStaticMeshPackTests: XCTestCase {
-    private func fixture(textureSize: Int = 1, normalScale: Float = 1) throws -> SceneMesh {
+    private func fixture(textureSize: Int = 1, normalScale: Float = 1,
+                         emissiveFactor: SIMD3<Float> = .zero) throws -> SceneMesh {
         let pixels = Array(repeating: UInt8(128), count: textureSize * textureSize * 4)
         let base = try XCTUnwrap(SceneMesh.BaseColor(width: textureSize, height: textureSize, rgba: pixels))
         let linear = try XCTUnwrap(SceneMesh.LinearTexture(width: textureSize, height: textureSize, rgba: pixels))
@@ -12,7 +13,8 @@ final class BinaryStaticMeshPackTests: XCTestCase {
         let mapped = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 42), linearColor: [1, 0.2, 0],
                                                       baseColor: base, metallicRoughness: factors,
                                                       metallicRoughnessMap: linear, normalMap: linear,
-                                                      normalScale: normalScale))
+                                                      normalScale: normalScale,
+                                                      emissiveFactor: emissiveFactor))
         let plain = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 4), linearColor: [0.1, 0.4, 0.9]))
         let vertices = [
             SceneMesh.Vertex(position: [0, 0, 0], normal: [0, 0, 1], tangent: [1, 0, 0, -1]),
@@ -45,6 +47,13 @@ final class BinaryStaticMeshPackTests: XCTestCase {
         let mesh = try fixture(normalScale: 3.5)
         let data = try StaticMeshPack.encodeBinary(mesh)
         XCTAssertEqual(UInt16(data[8]) | (UInt16(data[9]) << 8), 2)
+        XCTAssertEqual(try StaticMeshPack.decode(data), mesh)
+    }
+
+    func testVersionThreePreservesEmissiveFactorAndNormalStrength() throws {
+        let mesh = try fixture(normalScale: 2.5, emissiveFactor: [0.1, 0.4, 0.9])
+        let data = try StaticMeshPack.encodeBinary(mesh)
+        XCTAssertEqual(UInt16(data[8]) | (UInt16(data[9]) << 8), 3)
         XCTAssertEqual(try StaticMeshPack.decode(data), mesh)
     }
 

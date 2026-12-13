@@ -9,14 +9,15 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         let encoded = try StaticMeshBinaryPack.encode(mesh)
         XCTAssertLessThanOrEqual(encoded.count, StaticMeshBinaryPack.maximumBytes)
         XCTAssertEqual(Array(encoded.prefix(8)), Array("AEGISMSH".utf8))
-        XCTAssertEqual(readUInt16(at: 8, from: encoded), StaticMeshBinaryPack.version)
+        XCTAssertEqual(readUInt16(at: 8, from: encoded), 3,
+                       "Materials with no emission stay readable by V3 pinned consumers.")
         XCTAssertEqual(try StaticMeshBinaryPack.encode(mesh), encoded)
         XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
 
-        for version in [UInt16(1), 2] {
+        for version in [UInt16(1), 2, 3] {
             let legacyVersion = legacyContainerVersion(version, from: encoded)
             XCTAssertEqual(try StaticMeshPack.decode(legacyVersion), mesh,
-                           "The V3 decoder must retain V1 and V2 container compatibility.")
+                           "The V4 decoder must retain older container compatibility.")
         }
     }
 
@@ -37,6 +38,20 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         let mesh = try texturedMesh(normalScale: .greatestFiniteMagnitude)
         let encoded = try StaticMeshBinaryPack.encode(mesh)
         XCTAssertEqual(readUInt16(at: 8, from: encoded), 3)
+        XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
+    }
+
+    func testBinaryV4PreservesEmissiveFactor() throws {
+        let vertices = [SceneMesh.Vertex(position: [0, 0, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [1, 0, 0], normal: [0, 0, 1]),
+                        SceneMesh.Vertex(position: [0, 1, 0], normal: [0, 0, 1])]
+        let material = try XCTUnwrap(SceneMesh.Material(handle: .init(rawValue: 7), linearColor: [1, 1, 1],
+                                                        emissiveFactor: [0.2, 0.5, 0.8]))
+        let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2], materials: [material],
+                                           submeshes: [try XCTUnwrap(SceneMesh.Submesh(
+                                               indexRange: 0..<3, material: material.handle))]))
+        let encoded = try StaticMeshBinaryPack.encode(mesh)
+        XCTAssertEqual(readUInt16(at: 8, from: encoded), 4)
         XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
     }
 
@@ -86,9 +101,9 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         }
 
         var unsupported = pack
-        write(UInt16(4), at: 8, in: &unsupported)
+        write(UInt16(5), at: 8, in: &unsupported)
         XCTAssertThrowsError(try StaticMeshPack.decode(unsupported)) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(4))
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(5))
         }
 
         var badFlags = pack
@@ -248,43 +263,47 @@ final class StaticMeshBinaryPackTests: XCTestCase {
     }
 
     private func legacyContainerVersion(_ version: UInt16, from encoded: Data) -> Data {
-        precondition(version == 1 || version == 2)
-        var result = encoded
+        precondition((1...3).contains(version))
         let directoryOffset = 32
         let directoryEntrySize = 20
         let entryCount = Int(readUInt16(at: 12, from: encoded))
-        guard let materialsEntry = (0..<entryCount).map({ directoryOffset + $0 * directoryEntrySize })
-            .first(where: { readUInt16(at: $0, from: encoded) == 3 }) else {
-            preconditionFailure("The fixture must include its material section.")
-        }
-        let materialOffset = Int(readUInt32(at: materialsEntry + 4, from: encoded))
-        let materialLength = Int(readUInt32(at: materialsEntry + 8, from: encoded))
-        let materialCount = Int(readUInt32(at: materialsEntry + 12, from: encoded))
-        let scaleBytesToRemove = materialCount * 4
-        let legacyMaterialLength = materialCount * 32
+        let bodyOffset = directoryOffset + directoryEntrySize * entryCount
+        var result = Data(encoded.prefix(bodyOffset))
+        var cursor = bodyOffset
         let align: (Int) -> Int = { ($0 + 7) & ~7 }
-        let oldAlignedEnd = align(materialOffset + materialLength)
-        let newAlignedEnd = align(materialOffset + legacyMaterialLength)
-        let bytesToRemove = oldAlignedEnd - newAlignedEnd
-        for index in (0..<materialCount).reversed() {
-            let scaleStart = materialOffset + index * 36 + 32
-            result.removeSubrange(scaleStart..<(scaleStart + 4))
-        }
-        let legacyMaterialEnd = materialOffset + legacyMaterialLength
-        let shiftedOldAlignedEnd = oldAlignedEnd - scaleBytesToRemove
-        if legacyMaterialEnd < shiftedOldAlignedEnd {
-            result.removeSubrange(legacyMaterialEnd..<shiftedOldAlignedEnd)
-        }
         for index in 0..<entryCount {
             let entry = directoryOffset + index * directoryEntrySize
             let type = readUInt16(at: entry, from: encoded)
-            let offset = Int(readUInt32(at: entry + 4, from: encoded))
+            let oldOffset = Int(readUInt32(at: entry + 4, from: encoded))
+            let oldLength = Int(readUInt32(at: entry + 8, from: encoded))
+            let count = Int(readUInt32(at: entry + 12, from: encoded))
+            let oldRecordSize = Int(readUInt32(at: entry + 16, from: encoded))
+            let aligned = align(cursor)
+            result.append(contentsOf: repeatElement(UInt8.zero, count: aligned - cursor))
+            cursor = aligned
+            write(UInt32(cursor), at: entry + 4, in: &result)
+
+            let section: Data
+            let recordSize: UInt32
             if type == 3 {
-                write(UInt32(legacyMaterialLength), at: entry + 8, in: &result)
-                write(UInt32(32), at: entry + 16, in: &result)
-            } else if offset > materialOffset {
-                write(UInt32(offset - bytesToRemove), at: entry + 4, in: &result)
+                let targetRecordSize = version < 3 ? 32 : 36
+                var materials = Data()
+                materials.reserveCapacity(count * targetRecordSize)
+                for materialIndex in 0..<count {
+                    let start = oldOffset + materialIndex * oldRecordSize
+                    materials.append(encoded[start..<(start + targetRecordSize)])
+                }
+                section = materials
+                recordSize = UInt32(targetRecordSize)
+            } else {
+                section = Data(encoded[oldOffset..<(oldOffset + oldLength)])
+                recordSize = UInt32(oldRecordSize)
             }
+            result.append(section)
+            cursor += section.count
+            write(UInt32(section.count), at: entry + 8, in: &result)
+            write(UInt32(count), at: entry + 12, in: &result)
+            write(recordSize, at: entry + 16, in: &result)
         }
         write(version, at: 8, in: &result)
         write(UInt32(result.count), at: 16, in: &result)

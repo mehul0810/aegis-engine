@@ -76,6 +76,44 @@ final class SceneMeshMaterialTests: XCTestCase {
                       "A scale without a normal map is an invalid material value.")
     }
 
+    func testEmissiveFactorIsFiniteAndBoundedLinearRadiance() throws {
+        let material = try XCTUnwrap(SceneMesh.Material(
+            handle: .init(rawValue: 12), linearColor: [1, 1, 1], emissiveFactor: [0.1, 0.4, 1]
+        ))
+        XCTAssertEqual(material.emissiveFactor, [0.1, 0.4, 1])
+        XCTAssertEqual(material.emissiveFactor, try XCTUnwrap(SceneMesh(
+            vertices: vertices().prefix(3).map { $0 }, indices: [0, 1, 2], linearColor: [1, 1, 1],
+            emissiveFactor: [0.1, 0.4, 1]
+        )).emissiveFactor)
+
+        for value: SIMD3<Float> in [[-0.01, 0, 0], [0, 1.01, 0], [.nan, 0, 0],
+                                    [0, .infinity, 0], [0, 0, -.infinity]] {
+            XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 13), linearColor: [1, 1, 1],
+                                            emissiveFactor: value))
+        }
+    }
+
+    func testLegacyInitializerReferencesKeepTheirOriginalFunctionTypes() throws {
+        typealias MaterialFactory = (SceneMesh.MaterialHandle, SIMD3<Float>, SceneMesh.BaseColor?,
+                                     SceneMesh.MetallicRoughness?, SceneMesh.LinearTexture?,
+                                     SceneMesh.LinearTexture?, Float) -> SceneMesh.Material?
+        let materialFactory: MaterialFactory = SceneMesh.Material.init(
+            handle:linearColor:baseColor:metallicRoughness:metallicRoughnessMap:normalMap:normalScale:
+        )
+        let legacyMaterial = try XCTUnwrap(materialFactory(.init(rawValue: 14), [1, 1, 1], nil, nil, nil, nil, 1))
+        XCTAssertEqual(legacyMaterial.emissiveFactor, .zero)
+
+        typealias MeshFactory = ([SceneMesh.Vertex], [UInt16], SIMD3<Float>, SceneMesh.BaseColor?,
+                                 SceneMesh.MetallicRoughness?, SceneMesh.LinearTexture?,
+                                 SceneMesh.LinearTexture?, Float) -> SceneMesh?
+        let meshFactory: MeshFactory = SceneMesh.init(
+            vertices:indices:linearColor:baseColor:metallicRoughness:metallicRoughnessMap:normalMap:normalScale:
+        )
+        let legacyMesh = try XCTUnwrap(meshFactory(vertices().prefix(3).map { $0 }, [0, 1, 2], [1, 1, 1],
+                                                  nil, nil, nil, nil, 1))
+        XCTAssertEqual(legacyMesh.emissiveFactor, .zero)
+    }
+
     func testLogicalByteCountIncludesElementStridesAndDecodedTexturePixels() throws {
         let baseColor = try XCTUnwrap(SceneMesh.BaseColor(
             width: 2, height: 1, rgba: Array(repeating: 255, count: 8)

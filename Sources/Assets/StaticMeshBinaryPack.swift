@@ -2,9 +2,9 @@ import AegisCore
 import Foundation
 
 /// Bounded little-endian runtime container for one immutable static mesh.
-/// The section layout is versioned separately from the legacy V1–V6 JSON formats.
+/// The section layout is versioned separately from the legacy V1–V7 JSON formats.
 public enum StaticMeshBinaryPack {
-    public static let version: UInt16 = 3
+    public static let version: UInt16 = 4
     public static let maximumBytes = 16 * 1024 * 1024
     static let fileSignature = Array("AEGISMSH".utf8)
 
@@ -34,12 +34,14 @@ public enum StaticMeshBinaryPack {
                                                        maximumBaseColorBytes: maximumBaseColorBytes,
                                                        maximumLinearImageBytes: maximumLinearImageBytes)
     private static let versionThreeLimits = versionTwoLimits
+    private static let versionFourLimits = versionTwoLimits
 
     static func maximumInputBytes(forVersion version: UInt16) -> Int? {
         switch version {
         case 1: versionOneLimits.maximumBytes
         case 2: versionTwoLimits.maximumBytes
-        case Self.version: versionThreeLimits.maximumBytes
+        case 3: versionThreeLimits.maximumBytes
+        case Self.version: versionFourLimits.maximumBytes
         default: nil
         }
     }
@@ -48,7 +50,8 @@ public enum StaticMeshBinaryPack {
         switch version {
         case 1: versionOneLimits
         case 2: versionTwoLimits
-        case Self.version: versionThreeLimits
+        case 3: versionThreeLimits
+        case Self.version: versionFourLimits
         default: nil
         }
     }
@@ -72,7 +75,7 @@ public enum StaticMeshBinaryPack {
             switch self {
             case .vertices: 48
             case .indices: 2
-            case .materials: 36
+            case .materials: 48
             case .submeshes: 12
             case .images: 16
             case .imageData: 1
@@ -80,7 +83,10 @@ public enum StaticMeshBinaryPack {
         }
 
         func recordSize(forVersion version: UInt16) -> UInt32 {
-            self == .materials && version < 3 ? 32 : recordSize
+            guard self == .materials else { return recordSize }
+            if version < 3 { return 32 }
+            if version < 4 { return 36 }
+            return 48
         }
 
         var maximumCount: UInt32 {
@@ -182,6 +188,7 @@ public enum StaticMeshBinaryPack {
                         materials: mesh.materials, submeshes: mesh.submeshes) != nil else {
             throw StaticMeshPackError.invalidMesh
         }
+        let formatVersion: UInt16 = mesh.materials.contains { $0.emissiveFactor != .zero } ? version : 3
         let tangentPresence = mesh.vertices.map { $0.tangent != nil }
         let hasAnyTangents = tangentPresence.contains(true)
         let hasAllTangents = tangentPresence.allSatisfy { $0 }
@@ -272,6 +279,11 @@ public enum StaticMeshBinaryPack {
             append(materialReferences[index].2, to: &materialBytes)
             append(UInt16.zero, to: &materialBytes)
             append(material.normalScale, to: &materialBytes)
+            if formatVersion >= 4 {
+                append(material.emissiveFactor.x, to: &materialBytes)
+                append(material.emissiveFactor.y, to: &materialBytes)
+                append(material.emissiveFactor.z, to: &materialBytes)
+            }
         }
 
         var submeshBytes = Data()
@@ -314,7 +326,7 @@ public enum StaticMeshBinaryPack {
             append(UInt32(cursor), to: &directory)
             append(UInt32(section.bytes.count), to: &directory)
             append(section.count, to: &directory)
-            append(section.type.recordSize, to: &directory)
+            append(section.type.recordSize(forVersion: formatVersion), to: &directory)
             body.append(section.bytes)
             cursor += section.bytes.count
         }
@@ -327,7 +339,7 @@ public enum StaticMeshBinaryPack {
         var output = Data()
         output.reserveCapacity(totalBytes)
         output.append(contentsOf: fileSignature)
-        append(version, to: &output)
+        append(formatVersion, to: &output)
         append(UInt16(headerSize), to: &output)
         append(UInt16(sectionCount), to: &output)
         append(tangentMode, to: &output)
@@ -501,6 +513,14 @@ public enum StaticMeshBinaryPack {
             } else {
                 normalScale = 1
             }
+            let emissiveFactor: SIMD3<Float>
+            if inputVersion >= 4 {
+                guard let r = reader.f32(start + 36), let g = reader.f32(start + 40),
+                      let b = reader.f32(start + 44) else { throw StaticMeshPackError.malformed }
+                emissiveFactor = [r, g, b]
+            } else {
+                emissiveFactor = .zero
+            }
             let hasFactors = materialFlags & 1 != 0
             guard hasFactors || (metallic.bitPattern == 0 && roughness.bitPattern == 0) else {
                 throw StaticMeshPackError.malformed
@@ -541,7 +561,8 @@ public enum StaticMeshBinaryPack {
             guard let material = SceneMesh.Material(
                 handle: .init(rawValue: id), linearColor: [r, g, b], baseColor: baseColor,
                 metallicRoughness: factors, metallicRoughnessMap: metallicRoughnessMap,
-                normalMap: normalMap, normalScale: normalScale) else { throw StaticMeshPackError.invalidMesh }
+                normalMap: normalMap, normalScale: normalScale,
+                emissiveFactor: emissiveFactor) else { throw StaticMeshPackError.invalidMesh }
             materials.append(material)
         }
         guard referencedImages.count == decodedImages.count else { throw StaticMeshPackError.invalidMesh }

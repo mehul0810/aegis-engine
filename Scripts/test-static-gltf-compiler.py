@@ -177,7 +177,7 @@ def main():
                     or len(compiled.get("indices", [])) != 12
                     or len(compiled.get("materials", [])) != 2
                     or len(compiled.get("submeshes", [])) != 2):
-                raise SystemExit("compiled output did not contain the expected V6 shared geometry and material ranges")
+                raise SystemExit("compiled output did not preserve the legacy V6 shared geometry and material ranges")
             if compiled["submeshes"] != [
                 {"indexCount": 6, "indexStart": 0, "material": 0},
                 {"indexCount": 6, "indexStart": 6, "material": 1},
@@ -193,7 +193,44 @@ def main():
         if result.returncode != 0:
             raise SystemExit(f"valid GLB fixture failed: {result.stdout}{result.stderr}")
         if glb_output.read_bytes() != outputs[0].read_bytes():
-            raise SystemExit("GLB and JSON glTF did not compile to identical V6 bytes")
+            raise SystemExit("GLB and JSON glTF did not compile to identical legacy V6 bytes")
+
+        emissive_document = fixture()
+        emissive_document["materials"][0]["emissiveFactor"] = [0.1, 0.4, 1.0]
+        emissive_source = root / "emissive.gltf"
+        emissive_source.write_text(json.dumps(emissive_document, separators=(",", ":")), encoding="utf-8")
+        emissive_glb = root / "emissive.glb"
+        emissive_glb.write_bytes(make_glb(json.loads(json.dumps(emissive_document))))
+        emissive_json_outputs = [root / "emissive-json.mesh.json", root / "emissive-glb.mesh.json"]
+        for input_path, output_path in zip((emissive_source, emissive_glb), emissive_json_outputs):
+            result = invoke(executable, input_path, output_path)
+            if result.returncode != 0:
+                raise SystemExit(f"emissive CLI fixture failed: {result.stdout}{result.stderr}")
+            packed = json.loads(output_path.read_text(encoding="utf-8"))
+            factor = packed.get("materials", [{}])[0].get("emissiveFactor")
+            if (packed.get("version") != 7 or not isinstance(factor, list) or len(factor) != 3
+                    or any(not isinstance(value, (int, float)) or abs(value - expected) > 1e-6
+                           for value, expected in zip(factor, (0.1, 0.4, 1.0)))):
+                raise SystemExit("nonzero glTF emissive factor did not produce a V7 material")
+        if emissive_json_outputs[0].read_bytes() != emissive_json_outputs[1].read_bytes():
+            raise SystemExit("emissive GLB and JSON glTF did not compile to identical V7 bytes")
+
+        for suffix, binary in (("sectioned", True), ("compact", False)):
+            outputs_for_format = [root / f"emissive-{suffix}-gltf.bin", root / f"emissive-{suffix}-glb.bin"]
+            for input_path, output_path in zip((emissive_source, emissive_glb), outputs_for_format):
+                result = invoke(executable, input_path, output_path,
+                               direct_binary=binary, binary=not binary)
+                if result.returncode != 0:
+                    raise SystemExit(f"emissive {suffix} binary CLI fixture failed: {result.stdout}{result.stderr}")
+            expected_signature = b"AEGISMSH" if binary else b"AEGMSHBN"
+            expected_version = 4 if binary else 3
+            for output_path in outputs_for_format:
+                output_bytes = output_path.read_bytes()
+                if (not output_bytes.startswith(expected_signature)
+                        or int.from_bytes(output_bytes[8:10], "little") != expected_version):
+                    raise SystemExit(f"emissive {suffix} binary did not use version {expected_version}")
+            if outputs_for_format[0].read_bytes() != outputs_for_format[1].read_bytes():
+                raise SystemExit(f"emissive GLB and JSON glTF differ in {suffix} binary output")
 
         textured_document, expected_pixels = textured_fixture()
         textured_json = root / "textured.gltf"
@@ -315,7 +352,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic V6 and both binary formats, embedded sRGB/linear/normal channels, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic legacy V6 and emission V7 JSON, both binary formats with legacy-compatible versions, embedded sRGB/linear/normal channels, emissive-factor round trips, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":

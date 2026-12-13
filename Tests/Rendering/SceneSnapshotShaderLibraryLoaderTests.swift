@@ -123,7 +123,7 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         }
     }
 
-    func testABI3MismatchIsClassifiedBeforeLibraryInstantiation() throws {
+    func testABI4MismatchIsClassifiedBeforeLibraryInstantiation() throws {
         let fixture = try makeArtifactFixture()
         let original = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.manifestURL))
             as! [String: Any]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and relocate the opt-in ABI 4 library in a pinned native consumer."""
+"""Stage and relocate the opt-in ABI 5 library in a pinned native consumer."""
 
 import argparse
 import hashlib
@@ -277,6 +277,7 @@ private struct SnapshotLibraryConsumerReport: Encodable {
     let metalDeviceAvailable: Bool
     let deviceName: String?
     let coloredPixels: Int?
+    let emissivePixels: Int?
     let rendererConstructionMilliseconds: Double?
     let rendererSelection: String?
 }
@@ -302,6 +303,7 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
         return SnapshotLibraryConsumerReport(expected: expected, mode: mode,
                                              libraryFound: libraryFound, manifestFound: manifestFound,
                                              metalDeviceAvailable: false, deviceName: nil, coloredPixels: nil,
+                                             emissivePixels: nil,
                                              rendererConstructionMilliseconds: nil, rendererSelection: nil)
     }
     let vertices = [
@@ -311,7 +313,7 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
         SceneMesh.Vertex(position: [-1, 1, 0], normal: [0, 0, 1]),
     ]
     guard let mesh = SceneMesh(vertices: vertices, indices: [0, 1, 2, 0, 2, 3],
-                               linearColor: [0.95, 0.05, 0.03]),
+                               linearColor: [0.01, 0.01, 0.01], emissiveFactor: [0, 0.5, 0]),
           let meshIdentifier = SceneRenderIdentifier(rawValue: 1),
           let viewIdentifier = SceneRenderIdentifier(rawValue: 2),
           let instanceIdentifier = SceneRenderIdentifier(rawValue: 3),
@@ -404,17 +406,23 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
     guard frame.status == .completed else { throw SceneError("Synthetic snapshot frame did not complete") }
     let data = Data(bytes: readback.contents(), count: rowBytes * size)
     var coloredPixels = 0
+    var emissivePixels = 0
     for offset in stride(from: 0, to: data.count, by: 4) {
         if data[offset] > 12 || data[offset + 1] > 12 || data[offset + 2] > 12 {
             coloredPixels += 1
         }
+        if data[offset + 1] > data[offset] + 12 && data[offset + 1] > data[offset + 2] + 12 {
+            emissivePixels += 1
+        }
     }
-    guard coloredPixels > 0 else { throw SceneError("Synthetic camera and mesh produced no colored pixels") }
+    guard coloredPixels > 0, emissivePixels > 0 else {
+        throw SceneError("Synthetic emissive snapshot produced no green pixels")
+    }
     try data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
     return SnapshotLibraryConsumerReport(expected: expected, mode: mode,
                                          libraryFound: libraryFound, manifestFound: manifestFound,
                                          metalDeviceAvailable: true, deviceName: device.name,
-                                         coloredPixels: coloredPixels,
+                                         coloredPixels: coloredPixels, emissivePixels: emissivePixels,
                                          rendererConstructionMilliseconds: constructionMilliseconds,
                                          rendererSelection: selection)
 }
@@ -577,6 +585,8 @@ def main():
                 if device_available:
                     if report["coloredPixels"] <= 0:
                         raise RuntimeError(f"Synthetic renderer emitted no visible pixels: {report}")
+                    if report["emissivePixels"] <= 0:
+                        raise RuntimeError(f"Synthetic renderer emitted no emissive pixels: {report}")
                     expected_selection = "source" if mode == "source" else "bundled"
                     if report["rendererSelection"] != expected_selection:
                         raise RuntimeError(f"Valid consumer path selected incorrectly: {report}")
@@ -625,6 +635,8 @@ def main():
                     raise RuntimeError(f"Renderer selection failed in {state} state: {report}")
                 if report["coloredPixels"] <= 0:
                     raise RuntimeError(f"Fallback renderer emitted no visible pixels: {report}")
+                if report["emissivePixels"] <= 0:
+                    raise RuntimeError(f"Fallback renderer emitted no emissive pixels: {report}")
                 if output.read_bytes() != baseline_pixels:
                     raise RuntimeError(f"Source-owned fallback readback differed for {state}")
             else:

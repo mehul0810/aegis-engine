@@ -6,7 +6,7 @@ import ImageIO
 import simd
 
 /// Bounded offline importer for a small, static glTF 2.0 subset.
-/// It emits one internal V6 multi-material mesh, not a general glTF runtime.
+/// It emits a legacy-compatible V6 mesh unless nonzero emission requires V7.
 public enum GLTFStaticMeshCompilerError: Error, Equatable {
     case tooLarge
     case malformed
@@ -51,6 +51,7 @@ public enum GLTFStaticMeshCompiler {
         let metallicRoughnessMap: SceneMesh.LinearTexture?
         let normalMap: SceneMesh.LinearTexture?
         let normalScale: Float
+        let emissiveFactor: SIMD3<Float>
     }
 
     private struct EmbeddedImage {
@@ -65,8 +66,9 @@ public enum GLTFStaticMeshCompiler {
 
     /// Compile a self-contained JSON glTF containing one identity node and static triangle primitives.
     /// Buffers and supported images must be embedded. Opaque base-color images and linear
-    /// metallic-roughness and tangent-space normal maps are supported; extensions, animation and
-    /// transforms are rejected. The result is deterministic V6 JSON and is re-decoded before return.
+    /// metallic-roughness and tangent-space normal maps plus bounded emissive factors are supported;
+    /// extensions, emissive textures, animation and transforms are rejected. The result is deterministic
+    /// JSON, using V7 only when nonzero emission needs the added field, and is re-decoded before return.
     public static func compile(_ source: Data) throws -> Data {
         try encodeJSON(compileMesh(try normalizedInput(source), binaryChunk: nil, requiresBinaryChunk: false))
     }
@@ -318,7 +320,8 @@ public enum GLTFStaticMeshCompiler {
                                                   metallicRoughness: factors,
                                                   metallicRoughnessMap: material.metallicRoughnessMap,
                                                   normalMap: material.normalMap,
-                                                  normalScale: material.normalScale) else {
+                                                  normalScale: material.normalScale,
+                                                  emissiveFactor: material.emissiveFactor) else {
                 throw GLTFStaticMeshCompilerError.invalidGeometry
             }
             return result
@@ -333,7 +336,7 @@ public enum GLTFStaticMeshCompiler {
     }
 
     /// Packs equivalent cooked materials once, keeping IDs stable by source material table order.
-    /// Submeshes use the returned source-to-canonical map; V6 remains the serialized contract.
+    /// Submeshes use the returned source-to-canonical map; material data selects V6 or V7 as needed.
     private static func canonicalizeMaterials(_ source: [Material]) ->
         (materials: [Material], sourceToCanonical: [Int]) {
         var materials: [Material] = []
@@ -405,6 +408,11 @@ public enum GLTFStaticMeshCompiler {
             if material.normalScale != 1 {
                 packed["normalScale"] = Double(material.normalScale)
             }
+            if material.emissiveFactor != .zero {
+                packed["emissiveFactor"] = [Double(material.emissiveFactor.x),
+                                             Double(material.emissiveFactor.y),
+                                             Double(material.emissiveFactor.z)]
+            }
             if let image = material.baseColor {
                 packed["baseColor"] = ["width": image.width, "height": image.height,
                                        "srgbRGBA": Data(image.rgba).base64EncodedString()]
@@ -423,9 +431,10 @@ public enum GLTFStaticMeshCompiler {
             ["indexStart": submesh.indexRange.lowerBound, "indexCount": submesh.indexRange.count,
              "material": Int(submesh.material.rawValue)]
         }
+        let formatVersion = mesh.materials.contains { $0.emissiveFactor != .zero } ? 7 : 6
         let data: Data
         do {
-            data = try JSONSerialization.data(withJSONObject: ["version": 6, "vertices": vertices,
+            data = try JSONSerialization.data(withJSONObject: ["version": formatVersion, "vertices": vertices,
                                                                 "indices": mesh.indices.map(Int.init),
                                                                 "materials": materials, "submeshes": submeshes],
                                               options: [.sortedKeys])
@@ -583,8 +592,15 @@ public enum GLTFStaticMeshCompiler {
             guard let fields = item as? [String: Any] else { throw GLTFStaticMeshCompilerError.unsupported }
             let base = try baseColorParametersV1(fields)
             guard base.alpha == .opaque else { throw StaticMaterialAlphaError.maskPackUnavailable }
-            let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "alphaMode", "alphaCutoff"],
+            let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "emissiveFactor",
+                                                        "alphaMode", "alphaCutoff"],
                                       required: ["pbrMetallicRoughness"])
+            let rawEmission = try material["emissiveFactor"].map { try numberVector($0, count: 3) }
+                ?? [0, 0, 0]
+            guard rawEmission.allSatisfy({ (0...1).contains($0) }) else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+            let emissiveFactor = SIMD3(Float(rawEmission[0]), Float(rawEmission[1]), Float(rawEmission[2]))
             let pbr = try object(material["pbrMetallicRoughness"],
                                  allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture",
                                            "metallicRoughnessTexture"],
@@ -702,7 +718,8 @@ public enum GLTFStaticMeshCompiler {
             return Material(color: base.color,
                             metallic: Float(metallicValue), roughness: Float(roughnessValue),
                             baseColor: baseColor, metallicRoughnessMap: metallicRoughnessMap,
-                            normalMap: normalMap, normalScale: normalScale)
+                            normalMap: normalMap, normalScale: normalScale,
+                            emissiveFactor: emissiveFactor)
         }
         return (materials, usedTextures)
     }

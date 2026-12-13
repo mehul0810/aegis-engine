@@ -4,17 +4,20 @@ import Foundation
 /// Little-endian static mesh layout, independent of Swift memory layout.
 enum BinaryStaticMeshPack {
     static let signature = Array("AEGMSHBN".utf8)
-    /// Version 2 adds a per-material finite normal scale; default-only meshes stay V1.
-    private static let version: UInt16 = 2
+    /// Version 2 adds normal strength; V3 also stores per-material emissive factors.
+    private static let version: UInt16 = 3
     private static let headerBytes = 18
     private static let vertexBytes = 48
     private static let indexBytes = 2
     private static let submeshBytes = 6
     private static let versionOneMaterialBytes = 16
     private static let versionTwoMaterialBytes = 20
+    private static let versionThreeMaterialBytes = 32
 
     static func encode(_ mesh: SceneMesh) throws -> Data {
-        let formatVersion: UInt16 = mesh.materials.allSatisfy { $0.normalScale == 1 } ? 1 : version
+        let hasEmission = mesh.materials.contains { $0.emissiveFactor != .zero }
+        let formatVersion: UInt16 = hasEmission ? version
+            : (mesh.materials.allSatisfy { $0.normalScale == 1 } ? 1 : 2)
         let fixed = fixedSize(vertices: mesh.vertices.count, indices: mesh.indices.count,
                               submeshes: mesh.submeshes.count, materials: mesh.materials.count,
                               version: formatVersion)
@@ -62,6 +65,7 @@ enum BinaryStaticMeshPack {
             output.appendLE(flags)
             output.appendVector(material.linearColor)
             if formatVersion >= 2 { output.appendFloat(material.normalScale) }
+            if formatVersion >= 3 { output.appendVector(material.emissiveFactor) }
             if let factors = material.metallicRoughness {
                 output.appendFloat(factors.metallic)
                 output.appendFloat(factors.roughness)
@@ -83,7 +87,7 @@ enum BinaryStaticMeshPack {
         try data.withUnsafeBytes { bytes in
             var reader = Reader(bytes: bytes, offset: signature.count)
             let candidateVersion: UInt16 = try reader.read()
-            guard candidateVersion == 1 || candidateVersion == version else {
+            guard (1...version).contains(candidateVersion) else {
                 throw StaticMeshPackError.unsupportedVersion(Int(candidateVersion))
             }
             let vertexCount = try reader.count()
@@ -140,7 +144,12 @@ enum BinaryStaticMeshPack {
     private static func fixedSize(vertices: Int, indices: Int, submeshes: Int, materials: Int,
                                   version: UInt16) -> Int {
         let geometry = vertices * vertexBytes + indices * indexBytes
-        let materialBytes = version == 1 ? versionOneMaterialBytes : versionTwoMaterialBytes
+        let materialBytes: Int
+        switch version {
+        case 1: materialBytes = versionOneMaterialBytes
+        case 2: materialBytes = versionTwoMaterialBytes
+        default: materialBytes = versionThreeMaterialBytes
+        }
         let tables = submeshes * submeshBytes + materials * materialBytes
         return headerBytes + geometry + tables
     }
@@ -188,6 +197,7 @@ enum BinaryStaticMeshPack {
             guard flags < 16 else { throw StaticMeshPackError.invalidMesh }
             let color = try vector()
             let normalScale = version >= 2 ? try float() : 1
+            let emissiveFactor = version >= 3 ? try vector() : .zero
             var factors: SceneMesh.MetallicRoughness?
             if flags & 1 != 0 {
                 factors = try SceneMesh.MetallicRoughness(metallic: float(), roughness: float())
@@ -204,7 +214,7 @@ enum BinaryStaticMeshPack {
             guard let result = SceneMesh.Material(handle: .init(rawValue: handle), linearColor: color,
                                                   baseColor: baseColor, metallicRoughness: factors,
                                                   metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap,
-                                                  normalScale: normalScale)
+                                                  normalScale: normalScale, emissiveFactor: emissiveFactor)
             else { throw StaticMeshPackError.invalidMesh }
             return result
         }

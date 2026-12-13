@@ -304,6 +304,62 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
             scale: Double.greatestFiniteMagnitude))))
     }
 
+    func testZeroEmissiveFactorKeepsLegacyJSONAndSectionedBinaryVersions() throws {
+        var root = try syntheticObject()
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        materials[0]["emissiveFactor"] = [0.0, 0.0, 0.0]
+        root["materials"] = materials
+        let source = try json(root)
+        let jsonPack = try GLTFStaticMeshCompiler.compile(source)
+        let packObject = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonPack) as? [String: Any])
+        XCTAssertEqual(packObject["version"] as? Int, 6)
+        let packedMaterials = try XCTUnwrap(packObject["materials"] as? [[String: Any]])
+        XCTAssertNil(packedMaterials[0]["emissiveFactor"])
+        let sectioned = try GLTFStaticMeshCompiler.compileBinary(source)
+        XCTAssertEqual(UInt16(sectioned[8]) | (UInt16(sectioned[9]) << 8), 3)
+        XCTAssertEqual(try StaticMeshPack.decode(sectioned), try StaticMeshPack.decode(jsonPack))
+    }
+
+    func testEmissiveFactorSurvivesGLTFJSONGLBBothBinaryPacksAndRejectsExtensions() throws {
+        var root = try syntheticObject()
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        materials[0]["emissiveFactor"] = [0.1, 0.4, 1.0]
+        root["materials"] = materials
+        let source = try json(root)
+        let (binaryRoot, binary) = try binaryData(from: root)
+
+        let jsonPack = try GLTFStaticMeshCompiler.compile(source)
+        XCTAssertEqual(jsonPack, try GLTFStaticMeshCompiler.compile(source))
+        XCTAssertEqual(jsonPack, try GLTFStaticMeshCompiler.compileGLB(
+            makeGLB(json(binaryRoot), binary: binary)
+        ))
+        let packObject = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonPack) as? [String: Any])
+        XCTAssertEqual(packObject["version"] as? Int, 7)
+        let mesh = try StaticMeshPack.decode(jsonPack)
+        XCTAssertEqual(mesh.materials[0].emissiveFactor, [0.1, 0.4, 1])
+        XCTAssertEqual(mesh.materials[1].emissiveFactor, .zero)
+
+        let sectioned = try GLTFStaticMeshCompiler.compileBinary(source)
+        XCTAssertEqual(UInt16(sectioned[8]) | (UInt16(sectioned[9]) << 8), 4)
+        XCTAssertEqual(try StaticMeshPack.decode(sectioned), mesh)
+        let compact = try StaticMeshPack.encodeBinary(mesh)
+        XCTAssertEqual(UInt16(compact[8]) | (UInt16(compact[9]) << 8), 3)
+        XCTAssertEqual(try StaticMeshPack.decode(compact), mesh)
+
+        for invalid: [Any] in [[-0.01, 0, 0], [0, 1.01, 0], [0, 0]] {
+            var invalidRoot = try syntheticObject()
+            var invalidMaterials = try XCTUnwrap(invalidRoot["materials"] as? [[String: Any]])
+            invalidMaterials[0]["emissiveFactor"] = invalid
+            invalidRoot["materials"] = invalidMaterials
+            XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(invalidRoot)))
+        }
+        var extensionRoot = try syntheticObject()
+        var extensionMaterials = try XCTUnwrap(extensionRoot["materials"] as? [[String: Any]])
+        extensionMaterials[0]["emissiveTexture"] = ["index": 0]
+        extensionRoot["materials"] = extensionMaterials
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(extensionRoot)))
+    }
+
     func testImportedNormalMapBinaryPackMatchesV5PixelsOnMetal() throws {
         let jsonPack = try GLTFStaticMeshCompiler.compile(json(normalFixture()))
         let jsonMesh = try StaticMeshPack.decode(jsonPack)

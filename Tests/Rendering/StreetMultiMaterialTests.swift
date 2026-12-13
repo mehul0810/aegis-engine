@@ -52,14 +52,71 @@ final class StreetMultiMaterialTests: XCTestCase {
         }
     }
 
-    private static func colorCounts(_ pixels: Data) -> (red: Int, blue: Int) {
-        var redPixels = 0, bluePixels = 0
+    func testEmissiveMaterialUsesTheSameRadianceInHostedAndDirectStreetRenderers() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.8))
+            let material = try XCTUnwrap(SceneMesh.Material(
+                handle: .init(rawValue: 5), linearColor: [0.01, 0.01, 0.01],
+                metallicRoughness: factors, emissiveFactor: [0, 0.5, 0]
+            ))
+            let mesh = try XCTUnwrap(SceneMesh(
+                vertices: Self.vertices(), indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                materials: [material],
+                submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
+            ))
+            let hosted = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                         decoration: mesh, pointLight: nil).makeRenderer(device: device)
+            let direct = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                            layout: .testStreet, decoration: mesh)
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            let hostedPixels = try readStreetPixels(hosted, device: device, scene: scene)
+            let directPixels = try readStreetPixels(direct, device: device, scene: scene)
+            XCTAssertEqual(hostedPixels, directPixels)
+            XCTAssertGreaterThan(Self.colorCounts(hostedPixels).green, 100,
+                                  "The imported emissive factor should contribute visible green radiance.")
+        }
+    }
+
+    func testEmissionOnlyMaterialUsesNeutralPBRDefaultsWithDiffuseProbe() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let material = try XCTUnwrap(SceneMesh.Material(
+                handle: .init(rawValue: 6), linearColor: [0.01, 0.01, 0.01], emissiveFactor: [0, 0.5, 0]
+            ))
+            let mesh = try XCTUnwrap(SceneMesh(
+                vertices: Self.vertices(), indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                materials: [material],
+                submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
+            ))
+            XCTAssertFalse(mesh.hasMetallicRoughness)
+            XCTAssertTrue(mesh.hasPBRShading)
+            let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
+                width: 8, height: 4, linearRGB: [SIMD3<Float>](repeating: [0.3, 0.3, 0.3], count: 32)
+            ))
+            let hosted = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                         decoration: mesh, pointLight: nil, diffuseProbe: probe)
+                .makeRenderer(device: device)
+            let direct = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                            layout: .testStreet, decoration: mesh, diffuseProbe: probe)
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            let hostedPixels = try readStreetPixels(hosted, device: device, scene: scene)
+            let directPixels = try readStreetPixels(direct, device: device, scene: scene)
+            XCTAssertEqual(hostedPixels, directPixels)
+            XCTAssertGreaterThan(Self.colorCounts(hostedPixels).green, 100,
+                                  "Emission-only materials should render through the diffuse-probe PBR path.")
+        }
+    }
+
+    private static func colorCounts(_ pixels: Data) -> (red: Int, green: Int, blue: Int) {
+        var redPixels = 0, greenPixels = 0, bluePixels = 0
         for index in stride(from: 0, to: pixels.count, by: 4) {
             let blue = Int(pixels[index]), green = Int(pixels[index + 1]), red = Int(pixels[index + 2])
             if red > green + 12, red > blue + 12 { redPixels += 1 }
+            if green > blue + 12, green > red + 12 { greenPixels += 1 }
             if blue > green + 12, blue > red + 12 { bluePixels += 1 }
         }
-        return (redPixels, bluePixels)
+        return (redPixels, greenPixels, bluePixels)
     }
 
     private static func decodeTwoMaterialPack() throws -> SceneMesh {

@@ -13,7 +13,7 @@ The proposed package uses two fixed resources.
 | File | Contract |
 | --- | --- |
 | `SceneSnapshot.metallib` | One library built from the pinned source. The output limit is 8 MiB. The builder reports its SHA-256 for independent pinning. |
-| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records shader ABI 3, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. |
+| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records the reviewed shader ABI, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. The current ABI is 5. |
 
 ## Consumer-owned opt-in resources
 
@@ -26,6 +26,12 @@ The build pins the entire shader source conservatively. Review every source-dige
 ABI 3 records the whole `Street.metal` library after ABI 2: the shared MSL `Camera` record gained a trailing `textureFootprintScale` vector for the footprint-aware sampling path. `StreetRenderer.Camera` supplies that field. The nine selected scene-snapshot entry points retain their existing names, stages, resource indices and types; the generic scene-snapshot CPU camera record still supplies only the prefix used by those selected functions, which do not call the footprint helper. This source-level ABI bump does not prove the full constant-buffer layout, pipeline or rendered-frame parity; those remain consumer acceptance gates.
 
 The merged isolated loader obtains a separately reviewed ABI, source digest and library digest. It reads bounded regular files into owned bytes, validates the sidecar against those pins, and gives the same library bytes to Metal. This increment adds an explicit consumer-bundle parameter and verifies that missing or incompatible resources compile `Street.metal` from AegisMetal, even when the consumer bundle contains a decoy shader. Source compilation remains the default, and staged selection is not enabled by renderer startup.
+
+## 2026-12-13 ABI 5 emissive-material binding
+
+ABI 5 adds the per-material emissive radiance at fragment buffer 7 to the generic snapshot material entry points. ABI 4 artifacts fail the manifest check and use the engine's current source fallback; consumers that opt into a precompiled library must rebuild and replace both the library and its sidecar together. Source mode remains the default. The selected function names did not change, and the new binding adds no pipeline variant.
+
+The source digest is `0d4c93f8db0ed14ab351d66803099739840cc6b30dccc676962dfeed4cb02d74`. The independently rebuilt library is 1,065,516 bytes with SHA-256 `d7e5bd92d53d2cda7e75f3eb6eefb207789502bef2cea355d8d71776f6fd1c77`. Rebuild it with `python3 Scripts/snapshot-metallib.py build <new-directory>` and verify against the loader pin. The focused checks below compare actual source and staged Metal readbacks on the pinned consumer. They do not establish representative visual quality or production performance.
 
 ## Reproduce the isolated checks
 

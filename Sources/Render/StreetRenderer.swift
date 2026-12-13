@@ -120,6 +120,7 @@ public final class StreetRenderer {
         let mapped: Bool
         let hasNormalMap: Bool
         let normalScale: Float
+        let emissiveFactor: SIMD3<Float>
         let normalDirections: [SIMD4<Float>]?
     }
     private struct DecorationDraw {
@@ -211,8 +212,8 @@ public final class StreetRenderer {
         }
         if diffuseProbe != nil {
             guard environment == nil, !normalDistributionFiltering,
-                  instancedMaterials?.palette != nil || meshData?.hasMetallicRoughness == true || frontageMaterial != nil
-                    || meshTable?.entries.contains(where: { $0.mesh.hasMetallicRoughness }) == true else {
+                  instancedMaterials?.palette != nil || meshData?.hasPBRShading == true || frontageMaterial != nil
+                    || meshTable?.entries.contains(where: { $0.mesh.hasPBRShading }) == true else {
                 throw RenderError.badCommand("Diffuse image probes require a PBR mesh, selected frontage, or instanced palette and cannot be combined with analytic environment or normal-distribution filtering")
             }
         }
@@ -436,6 +437,7 @@ public final class StreetRenderer {
                     normalMap = nil
                 }
                 let factors = material.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
+                    ?? (material.emissiveFactor == .zero ? nil : SIMD2<Float>(0, 1))
                 let function: String
                 let pipelineLabel: String
                 if factors != nil || texture != nil {
@@ -479,6 +481,7 @@ public final class StreetRenderer {
                     normalMap: normalMap, materialPipeline: materialPipeline, metallicRoughness: factors,
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
                     normalScale: material.normalScale,
+                    emissiveFactor: material.emissiveFactor,
                     normalDirections: material.normalMap == nil ? nil : normalDistribution?.directions)
             }
             let draws = meshData.submeshes.map { DecorationDraw(indexRange: $0.indexRange, material: $0.material) }
@@ -1260,6 +1263,8 @@ public final class StreetRenderer {
             for draw in decoration.draws {
                 let material = decoration.materials[draw.material]!
                 view.setRenderPipelineState(material.materialPipeline ?? pipeline)
+                var emissiveFactor = SIMD4(material.emissiveFactor, 0)
+                view.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD4<Float>>.stride, index: 7)
                 if let texture = material.texture { view.setFragmentTexture(texture, index: 0) }
                 if let materialMap = material.metallicRoughnessMap { view.setFragmentTexture(materialMap, index: 1) }
                 if let normalMap = material.normalMap { view.setFragmentTexture(normalMap, index: 2) }
