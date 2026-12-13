@@ -63,7 +63,7 @@ jobs:
         run: python3 Scripts/test-ibl-hdr-importance.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Check held-out HDR specular cases and candidate errors
         run: python3 Scripts/test-ibl-hdr-heldout.py "$(swift build -c release --show-bin-path)/aegis-benchmark"
-      - name: Measure CPU-only Owen-scrambled HDR proposal candidate
+      - name: Measure Owen-scrambled HDR accuracy and optional Metal evaluation
         run: python3 Scripts/test-ibl-hdr-heldout.py --owen "$(swift build -c release --show-bin-path)/aegis-benchmark"
       - name: Check off-axis HDR material response against CPU integration
         run: >-

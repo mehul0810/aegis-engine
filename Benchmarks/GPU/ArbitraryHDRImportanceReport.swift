@@ -1033,7 +1033,7 @@ private func metalFloat4(_ value: SIMD3<Double>) -> SIMD4<Float> {
 
 private func heldOutMetalSamples(
     probe: SyntheticHDRProbe, sampler: HDRImportanceSampler, material: ProbeMaterial,
-    view: HeldView, count: Int, sequenceSeed: UInt64, proposal: HDRGGXProposal
+    view: HeldView, count: Int, sequenceSeed: UInt64, proposal: HDRGGXProposal, owenScramble: Bool
 ) -> [SIMD4<Float>] {
     var records = [SIMD4<Float>]()
     records.reserveCapacity(count * 2)
@@ -1042,18 +1042,19 @@ private func heldOutMetalSamples(
             ? sampleShiftedGGXHalfVector(roughness: material.roughness, index: index,
                                          sequenceSeed: sequenceSeed)
             : sampleVisibleGGXHalfVector(roughness: material.roughness, index: index, count: count,
-                                         view: view.vector, sequenceSeed: sequenceSeed)
+                                         view: view.vector, sequenceSeed: sequenceSeed, owenScramble: owenScramble)
         let localLight = 2 * simd_dot(view.vector, halfVector) * halfVector - view.vector
         let worldLight = view.basis.worldDirection(localLight)
         let pdfEnvironment = sampler.pdf(worldLight)
         records.append(SIMD4<Float>(Float(localLight.x), Float(localLight.y), Float(localLight.z),
                                     Float(pdfEnvironment)))
     }
+    let sequence = owenScramble ? owenScrambledRadicalUnit : shiftedRadicalUnit
     for index in 0..<count {
         let sample = sampler.sample(
-            column: shiftedRadicalUnit(index, base: 5, sequenceSeed: sequenceSeed, stream: 13),
-            longitude: shiftedRadicalUnit(index, base: 7, sequenceSeed: sequenceSeed, stream: 17),
-            cosine: shiftedRadicalUnit(index, base: 11, sequenceSeed: sequenceSeed, stream: 23)
+            column: sequence(index, 5, sequenceSeed, 13),
+            longitude: sequence(index, 7, sequenceSeed, 17),
+            cosine: sequence(index, 11, sequenceSeed, 23)
         )
         let localLight = view.basis.localDirection(sample.direction)
         records.append(SIMD4<Float>(Float(localLight.x), Float(localLight.y), Float(localLight.z), Float(sample.pdf)))
@@ -1064,7 +1065,7 @@ private func heldOutMetalSamples(
 private func profileHeldOutCandidateOnMetal(
     probes: [SyntheticHDRProbe], samplers: [HDRImportanceSampler], views: [HeldView],
     caseSamplers: [String: HDRImportanceSampler], materials: [ProbeMaterial],
-    proposals: [HDRGGXProposal]
+    proposals: [HDRGGXProposal], owenScramble: Bool
 ) throws -> HDRMetalProfileReport {
     guard let device = MTLCreateSystemDefaultDevice() else {
         return HDRMetalProfileReport(status: "unavailable", deviceName: nil,
@@ -1194,7 +1195,8 @@ private func profileHeldOutCandidateOnMetal(
                         }
                         allRecords += heldOutMetalSamples(
                             probe: probe, sampler: sampler, material: material, view: view, count: count,
-                            sequenceSeed: seeds[viewIndex * materials.count + materialIndex], proposal: proposal
+                            sequenceSeed: seeds[viewIndex * materials.count + materialIndex], proposal: proposal,
+                            owenScramble: owenScramble
                         )
                     }
                 }
@@ -1225,7 +1227,8 @@ private func profileHeldOutCandidateOnMetal(
                     }
                     let cpu = arbitraryHDRMIS(
                         probe: probe, sampler: sampler, material: material, view: view, count: count,
-                        sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true
+                        sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true,
+                        owenScramble: owenScramble
                     )
                     let gpu = gpuValues[caseIndex]
                     for channel in 0..<3 {
@@ -1396,18 +1399,16 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         throw HDRImportanceError.failed("held-out case coverage")
     }
     let metalProfile: HDRMetalProfileReport
-    if mode == .productPower || mode == .owenScrambled {
+    if mode == .productPower {
         metalProfile = HDRMetalProfileReport(
             status: "unavailable", deviceName: nil,
-            unavailableReason: mode == .productPower
-                ? "The power-heuristic candidate is CPU-only; it has not been implemented or profiled in Metal."
-                : "The Owen-scrambled sample sequence is evaluated on CPU only; no Metal profile is claimed.",
+            unavailableReason: "The power-heuristic candidate is CPU-only; it has not been implemented or profiled in Metal.",
             profiles: []
         )
     } else {
         metalProfile = try profileHeldOutCandidateOnMetal(
             probes: probes, samplers: samplers, views: views, caseSamplers: caseSamplers,
-            materials: materials, proposals: proposals
+            materials: materials, proposals: proposals, owenScramble: mode == .owenScrambled
         )
     }
     let environmentProposalMode: String
@@ -1439,10 +1440,8 @@ func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throw
         proposalTablePreparationMilliseconds: proposalTablePreparationMilliseconds,
         uniformControlFallbackStatus: uniformFallbackStatusDescription,
         tolerance: "per channel abs(error) <= max(0.01 linear radiance, 3% of reference); oracle convergence max(0.005, 1% of finer value)",
-        metalProfileMethod: mode == .productPower || mode == .owenScrambled
-            ? (mode == .productPower
-                ? "CPU-only power-heuristic candidate; no Metal implementation or profile is claimed"
-                : "CPU-only Owen-scrambled sequence comparison; no Metal profile is claimed")
+        metalProfileMethod: mode == .productPower
+            ? "CPU-only power-heuristic candidate; no Metal implementation or profile is claimed"
             : "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs",
         sampleCountsPerProposal: heldOutHDRSampleCounts, sequenceShiftsPerCase: 8,
         fixtureDigests: probes.map(heldOutFixtureDigest), fixtures: probes.map(\.name),

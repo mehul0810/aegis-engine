@@ -49,7 +49,18 @@ The frozen inputs, oracle, tolerance, counts, and eight shifts above did not cha
 | Product proxy with generalized power MIS (`beta=1.5`) | 17/384 misses | 10/384 misses | 10.209–21.389 ms table preparation across two runs; CPU-only quality comparison. |
 | Nested Owen-scrambled low-discrepancy sequences with the baseline environment PDF | 17/384 misses | 6/384 misses | 0.187–0.546 ms sampler preparation across three runs; CPU-only quality comparison. |
 
-Every alternative still misses the zero-miss numerical gate at 1,024 samples per proposal. The remaining baseline and product-proxy misses are on the roughness `0.35` cases; the Owen candidate improves the aggregate count but has not been implemented in Metal or checked in a representative renderer workload. Product-proxy Metal timings reuse CPU-precomputed directions and PDFs and exclude proposal generation, table construction, uploads, scene passes, temporal work, and display cost. These are diagnostic measurements, not runtime IBL budgets. The experiments do not authorize replacing or enabling a production path. The product-proposal method is informed by [Fast Product Importance Sampling of Environment Maps (SIGGRAPH 2018)](https://history.siggraph.org/wp-content/uploads/2022/09/2018-Talks-Estevez_Fast-Product-Importance-Sampling-of-Environment-Maps.pdf); the normal-independent compensation screen is informed by [MIS Compensation (TOG 2019)](https://cgg.mff.cuni.cz/~jaroslav/papers/2019-mis-compensation/2019-karlik-mis-compensation-paper.pdf).
+Every alternative still misses the zero-miss numerical gate at 1,024 samples per proposal. The remaining baseline and product-proxy misses are on the roughness `0.35` cases; the Owen candidate improves the aggregate count but has not been checked in a representative renderer workload. Product-proxy Metal timings reuse CPU-precomputed directions and PDFs and exclude proposal generation, table construction, uploads, scene passes, temporal work, and display cost. These are diagnostic measurements, not runtime IBL budgets. The experiments do not authorize replacing or enabling a production path. The product-proposal method is informed by [Fast Product Importance Sampling of Environment Maps (SIGGRAPH 2018)](https://history.siggraph.org/wp-content/uploads/2022/09/2018-Talks-Estevez_Fast-Product-Importance-Sampling-of-Environment-Maps.pdf); the normal-independent compensation screen is informed by [MIS Compensation (TOG 2019)](https://cgg.mff.cuni.cz/~jaroslav/papers/2019-mis-compensation/2019-karlik-mis-compensation-paper.pdf).
+
+### Owen Metal evaluation
+
+Run `python3 Scripts/test-ibl-hdr-heldout.py --owen .build/out/Products/Release/aegis-benchmark`
+after a release build (adjust the build directory for SwiftPM). Apple M1 Max on
+macOS 27.0.1 measured sun-slit / gallery medians of 0.9054 / 0.5419 ms at 64
+and 4.4220 / 4.2610 ms at 512 samples per proposal. The maximum absolute
+difference against the same CPU estimator was 0.000089 across these profiles.
+Directions and PDFs for both proposals use the CPU Owen sequence. The GPU
+evaluates the same bounded kernel as the baseline. Agreement between these
+implementations does not resolve the six independent oracle misses at 1,024.
 
 ## Consequences
 

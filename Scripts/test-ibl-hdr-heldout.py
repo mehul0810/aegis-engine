@@ -138,9 +138,9 @@ def main() -> int:
         fail("sample-count or deterministic sequence matrix changed")
     if "bases 2/3" not in report.get("samplingMethod", "") or "Walker alias" not in report.get("samplingMethod", ""):
         fail("candidate proposal or matched sequence scheme is missing")
-    if experiment not in {"--product-power", "--owen"} and "precomputed local directions and environment PDFs" not in report.get("metalProfileMethod", ""):
+    if experiment != "--product-power" and "precomputed local directions and environment PDFs" not in report.get("metalProfileMethod", ""):
         fail("Metal profile scope is not disclosed")
-    if experiment in {"--product-power", "--owen"} and "CPU-only" not in report.get("metalProfileMethod", ""):
+    if experiment == "--product-power" and "CPU-only" not in report.get("metalProfileMethod", ""):
         fail("CPU-only candidate scope is not disclosed")
     expected_modes = {
         "--compensated": "MIS-compensated normal-independent HDR luminance PDF",
@@ -309,10 +309,15 @@ def main() -> int:
                 fail("Metal timing repeat count changed")
             if not math.isfinite(profile.get("medianGPUTimeMilliseconds", math.nan)) or profile["medianGPUTimeMilliseconds"] <= 0:
                 fail("invalid Metal GPU timing")
-            if profile.get("maximumAbsoluteOutputError", math.inf) > 0.01:
+            if not 0 <= profile.get("maximumAbsoluteOutputError", math.inf) <= 0.01:
                 fail("Metal output diverged from the CPU candidate")
-            if profile.get("maximumRelativeOutputError", math.inf) > 0.03:
+            if not 0 <= profile.get("maximumRelativeOutputError", math.inf) <= 0.03:
                 fail("Metal relative output diverged from the CPU candidate")
+        for profile in profiles:
+            print(f"{metal['deviceName']} {profile['fixture']} {profile['proposal']} "
+                  f"{profile['samplesPerProposal']}/proposal median GPU "
+                  f"{profile['medianGPUTimeMilliseconds']:.4f} ms, max absolute/relative CPU delta "
+                  f"{profile['maximumAbsoluteOutputError']:.6g}/{profile['maximumRelativeOutputError']:.6g}")
     elif not metal.get("unavailableReason") or metal.get("profiles") != []:
         fail("unavailable Metal profile must state why it was skipped")
 
