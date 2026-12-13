@@ -624,7 +624,7 @@
       "maturityLevel": 1,
       "maturity": "experimental",
       "summary": "The street paths retain their bounded pass plans. The generic scene target set uses a validated RenderGraphPassSchedule for opaque color/depth work followed by a same-format presentation transfer on the renderer's private command buffer; immutable target generations remain retained through Metal completion.",
-      "limitations": "The generic schedule allows one color and one depth attachment per pass and bounds resolve to a transfer copy. The caller-owned presentation output is validated but not graph allocated. Custom encoders must not write scheduled textures between opaque and resolve. GPU output parity, in-flight resize/failure injection through this route, visible presentation, and Apple GPU pass/attachment traffic remain unverified. Shared heap accounting excludes other resources and driver overhead. There is no transient aliasing, general pool, or cross-queue synchronization.",
+      "limitations": "The generic schedule allows one color and one depth attachment per pass and bounds resolve to a transfer copy. The caller-owned presentation output is validated but not graph allocated. Custom encoders must not write scheduled textures between opaque and resolve. Scheduled resolve matched direct offscreen output at 1280×720 on M1 Max and recovered from in-flight resize pressure. Attachment bytes are logical estimates. Physical traffic counters and visible presentation remain unverified. Shared heap accounting excludes other resources and driver overhead. There is no transient aliasing, general pool, or cross-queue synchronization.",
       "evidence": [
         "Sources/Render/FramePassPlan.swift",
         "Sources/Render/StreetOffscreenBindings.swift",

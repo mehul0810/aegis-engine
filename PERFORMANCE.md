@@ -98,6 +98,41 @@ The renderer reported 147,864 logical resource bytes; the two color and two dept
 
 Run `swift run --disable-sandbox -c release aegis-benchmark --scene-snapshot-graph-check` for a matched comparison between caller-owned color/depth textures and `SceneSnapshotRenderTargetSet`. It uses the same renderer, 1280×720 workload and prebuilt pass descriptors on both paths, with two views in one command buffer, 10 warmups and 120 measured samples per path for 64, 256 and 1,024 total input instances. Direct and graph submissions alternate order. A GPU readback requires exact byte-for-byte output equality before timing; image capture is excluded from measured samples. CPU encode p50/p95, GPU command-buffer p50/p95/p99, and serial wall p50/p95 are reported. Each view has one draw call.
 
+The scheduled comparison uses separate presentation textures and readback buffers.
+Direct encoding performs one manual blit per view. The graph path calls
+`encodeScheduled` and `encodeResolve` for the same work. Each tier requires
+identical final bytes, the expected red and green views, one draw per view,
+and unchanged graph reservations (32 MiB per generation, 64 MiB aggregate).
+Timing is diagnostic. No speedup threshold or production frame budget is inferred.
+
+On Apple M1 Max, macOS 27.0.1, Swift 6.4 release, the repeat after compilation
+finished measured the following command-buffer GPU times. Both paths passed
+all parity checks. Graph reservations stayed at 15,990,784 bytes.
+
+| Instances | Direct p50 / p95 / p99 ms | Scheduled p50 / p95 / p99 ms |
+|---:|---:|---:|
+| 64 | 0.1875 / 0.2022 / 0.2498 | 0.1881 / 0.1983 / 0.2078 |
+| 256 | 0.1529 / 0.1972 / 0.2674 | 0.1526 / 0.1959 / 0.2564 |
+| 1024 | 0.1256 / 0.1439 / 0.1970 | 0.1253 / 0.1441 / 0.1757 |
+
+Both views clear color and depth, store color and discard depth. Across two
+views that means 7,372,800 logical color-store bytes plus the same number
+each for resolve reads and writes. No previous attachment contents are loaded.
+These are format and pass calculations. Physical traffic depends on Apple GPU
+tile storage and compression. Keep one queue and reuse the two generations
+after completion. Their color lifetimes overlap through resolve. A fused direct
+drawable path would remove the intermediate color required by paired diagnostic
+readbacks. The comparison establishes no benefit for aliasing, memoryless depth,
+pass fusion or extra queues. Keep those decisions pending counter measurements.
+
+Run `swift test --filter testScheduledResizePressureAndResolveRecovery` to hold
+a submitted 64×64 frame while admitting 96×96, reject a third generation,
+then retry after completion. Sixteen cycles peaked at the measured two-generation
+limit of 196,608 bytes and finished at zero. The caller owns resolve destinations
+outside that reservation.
+
+#### Historical comparisons before scheduled resolve
+
 Three historical fallback-lighting release invocations on an Apple M1 Max with macOS 27.0.1 passed exact image and per-view submission checks. Across those runs, direct → graph GPU p50 ranges stayed close, but p95 remained highly noisy and the graph path showed no measured performance advantage. Cells below show min–max across invocations for direct / graph (ms).
 
 | Total inputs | CPU encode p50 | GPU p50 | GPU p95 | Serial wall p50 |
@@ -108,7 +143,7 @@ Three historical fallback-lighting release invocations on an Apple M1 Max with m
 
 Across two view target pairs, direct and graph textures both reported 15,990,784 allocated bytes; the graph path reported 14,745,600 logical bytes and uses a 33,554,432-byte budget per target set. The graph allocation rounds to the same reported size as direct allocation on this device. GPU p99 reached 4.87 ms and serial wall p95 reached 4.25 ms in these invocations. The cause of the tails is unknown. This is an offscreen synthetic comparison; it does not measure live resize hitches, visible cadence, authored content, sustained thermals or production performance.
 
-A current configured-key release run on the same M1 Max passed exact direct/graph image equality for both views and all three instance tiers. This single run is reported separately from the historical fallback-lighting range:
+An earlier configured-key release run on the same M1 Max passed exact direct/graph image equality for both views and all three instance tiers. This single run is reported separately from the historical fallback-lighting range:
 
 | Total inputs | CPU encode p50 / p95 direct / graph (ms) | GPU p50 / p95 / p99 direct / graph (ms) | Serial wall p50 / p95 direct / graph (ms) |
 | ---: | ---: | ---: | ---: |

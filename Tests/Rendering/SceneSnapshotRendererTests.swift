@@ -1404,6 +1404,14 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
     /// offscreen M1 Max diagnostic. Pressure below is a target-budget limit,
     /// not an induced macOS memory-pressure event.
     func testRepeatedGraphTargetResizeBudgetPressureAndRecovery() throws {
+        try exerciseResizePressure(scheduled: false)
+    }
+
+    func testScheduledResizePressureAndResolveRecovery() throws {
+        try exerciseResizePressure(scheduled: true)
+    }
+
+    private func exerciseResizePressure(scheduled: Bool) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let gate = device.makeSharedEvent() else {
             throw XCTSkip("Metal and shared events are required for resize stress.")
         }
@@ -1429,6 +1437,18 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             meshes: [SceneRenderMesh(identifier: meshID, mesh: makeQuad(color: [0.95, 0.04, 0.03]))])
         let snapshot = makeSnapshot(views: [makeView(1, mask: 1)],
                                     instances: [makeInstance(20, mesh: meshID.rawValue, x: 0, mask: 1)])
+        func encodeGeneration(_ targets: SceneSnapshotRenderTargetSet, frame: SceneSnapshotFrame) throws {
+            if scheduled {
+                let output = try XCTUnwrap(makeTarget(device: device, format: .bgra8Unorm_srgb, size: 64))
+                _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                                 renderTargets: targets, pass: targets.makeRenderPassDescriptor(),
+                                                 frame: frame)
+                try renderer.encodeResolve(renderTargets: targets, to: output, frame: frame)
+            } else {
+                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+                                        renderTargets: targets, frame: frame)
+            }
+        }
         let before = MetalMemorySample(device: device)
         var peakMetalBytes = before.metalAllocatedBytes
         var peakProcessBytes = before.processPhysicalFootprintBytes ?? 0
@@ -1469,8 +1489,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                     allocationBudgetBytes: allocationLimit, residencyBudget: budget)
                 let frame = try renderer.beginFrame()
                 try frame.wait(for: gate, value: nextGate)
-                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                        renderTargets: try XCTUnwrap(original), frame: frame)
+                try encodeGeneration(XCTUnwrap(original), frame: frame)
                 try frame.submit()
                 var resized: SceneSnapshotRenderTargetSet? = try XCTUnwrap(original).resized(width: 96, height: 96)
                 original = nil
@@ -1488,8 +1507,7 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                 var retry: SceneSnapshotRenderTargetSet? = try XCTUnwrap(resized).resized(width: 64, height: 64)
                 XCTAssertEqual(budget.reservedByteCount, residencyLimit)
                 let retryFrame = try renderer.beginFrame()
-                _ = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
-                                        renderTargets: try XCTUnwrap(retry), frame: retryFrame)
+                try encodeGeneration(XCTUnwrap(retry), frame: retryFrame)
                 try retryFrame.submit()
                 try retryFrame.waitUntilCompleted()
                 XCTAssertEqual(retryFrame.status, .completed)

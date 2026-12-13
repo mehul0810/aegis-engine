@@ -999,8 +999,13 @@ func runSceneSnapshotGraphReference() throws {
                                          residencyBudget: aggregateTargetBudget)
     }
     let graphPasses = graphTargets.map { $0.makeRenderPassDescriptor() }
+    // Never let a stale direct result satisfy the scheduled output comparison.
+    let directOutputs = try makeTargetPair(device: device, format: .bgra8Unorm_srgb, width: width, height: height)
+    let graphOutputs = try makeTargetPair(device: device, format: .bgra8Unorm_srgb, width: width, height: height)
+    let initialReservation = aggregateTargetBudget.reservedByteCount
     let pixelBytesPerView = width * height * 4
-    guard let readback = device.makeBuffer(length: pixelBytesPerView * 2, options: .storageModeShared) else {
+    guard let readback = device.makeBuffer(length: pixelBytesPerView * 2, options: .storageModeShared),
+          let graphReadback = device.makeBuffer(length: pixelBytesPerView * 2, options: .storageModeShared) else {
         throw SceneSnapshotReferenceError.resource
     }
     let directAllocatedBytes = directColors.reduce(0) { $0 + $1.allocatedSize }
@@ -1014,16 +1019,24 @@ func runSceneSnapshotGraphReference() throws {
     print("Per-view directional keys: red and green at relative intensity 3; shadows off")
     print("Direct color/depth allocated bytes: \(directAllocatedBytes); graph logical/allocated bytes: \(graphLogicalBytes)/\(graphAllocatedBytes); per graph target-set budget: \(perSetBudget); aggregate target reserved/peak: \(aggregateTargetBudget.reservedByteCount)/\(aggregateTargetBudget.peakReservedByteCount) of \(aggregateTargetBudget.maximumByteCount)")
     print("Each sample renders both selected views in one command buffer. Paths alternate order; image equality is exact byte comparison.")
+    for pass in directPasses + graphPasses {
+        guard pass.colorAttachments[0].loadAction == .clear, pass.colorAttachments[0].storeAction == .store,
+              pass.depthAttachment.loadAction == .clear, pass.depthAttachment.storeAction == .dontCare else {
+            throw SceneSnapshotReferenceError.invalidFixture
+        }
+    }
+    let colorBytes = pixelBytesPerView * graphTargets.count
+    print("Both paths per sample: two opaque passes and two resolve copies. Logical bytes: attachment loads 0, color stores \(colorBytes), depth stores 0, copy reads/writes \(colorBytes)/\(colorBytes). Excludes readback and physical DRAM effects.")
     print("Instances | path | visible per view | draw calls per view | CPU encode p50/p95 ms | GPU p50/p95/p99 ms | serial wall p50/p95 ms")
 
     for (tierIndex, instanceCount) in instanceTiers.enumerated() {
         let snapshot = try makeSnapshot(frameIdentifier: UInt64(100 + tierIndex), instanceCount: instanceCount,
                                         views: views)
         let directImage = try submit(snapshot, renderer: renderer, colors: directColors, depths: directDepths,
-                                     passes: directPasses, readback: readback, capturePixels: true,
+                                     passes: directPasses, outputs: directOutputs, readback: readback, capturePixels: true,
                                      width: width, height: height)
         let graphImage = try submitGraph(snapshot, renderer: renderer, targets: graphTargets,
-                                         passes: graphPasses, readback: readback, capturePixels: true,
+                                         passes: graphPasses, outputs: graphOutputs, readback: graphReadback, capturePixels: true,
                                          width: width, height: height)
         let expectedPerView = instanceCount / 2
         guard let directPixels = directImage.pixels, let graphPixels = graphImage.pixels,
@@ -1044,17 +1057,17 @@ func runSceneSnapshotGraphReference() throws {
         for warmup in 0..<warmupCount {
             if warmup.isMultiple(of: 2) {
                 _ = try submit(snapshot, renderer: renderer, colors: directColors, depths: directDepths,
-                               passes: directPasses, readback: readback, capturePixels: false,
+                               passes: directPasses, outputs: directOutputs, readback: readback, capturePixels: false,
                                width: width, height: height)
                 _ = try submitGraph(snapshot, renderer: renderer, targets: graphTargets,
-                                    passes: graphPasses, readback: readback, capturePixels: false,
+                                    passes: graphPasses, outputs: graphOutputs, readback: graphReadback, capturePixels: false,
                                     width: width, height: height)
             } else {
                 _ = try submitGraph(snapshot, renderer: renderer, targets: graphTargets,
-                                    passes: graphPasses, readback: readback, capturePixels: false,
+                                    passes: graphPasses, outputs: graphOutputs, readback: graphReadback, capturePixels: false,
                                     width: width, height: height)
                 _ = try submit(snapshot, renderer: renderer, colors: directColors, depths: directDepths,
-                               passes: directPasses, readback: readback, capturePixels: false,
+                               passes: directPasses, outputs: directOutputs, readback: readback, capturePixels: false,
                                width: width, height: height)
             }
         }
@@ -1067,22 +1080,26 @@ func runSceneSnapshotGraphReference() throws {
             if sampleIndex.isMultiple(of: 2) {
                 directSamples.append(try submit(snapshot, renderer: renderer,
                                                 colors: directColors, depths: directDepths,
-                                                passes: directPasses, readback: readback,
+                                                passes: directPasses, outputs: directOutputs, readback: readback,
                                                 capturePixels: false, width: width, height: height))
                 graphSamples.append(try submitGraph(snapshot, renderer: renderer,
-                                                    targets: graphTargets, passes: graphPasses,
-                                                    readback: readback, capturePixels: false,
+                                                    targets: graphTargets, passes: graphPasses, outputs: graphOutputs,
+                                                    readback: graphReadback, capturePixels: false,
                                                     width: width, height: height))
             } else {
                 graphSamples.append(try submitGraph(snapshot, renderer: renderer,
-                                                    targets: graphTargets, passes: graphPasses,
-                                                    readback: readback, capturePixels: false,
+                                                    targets: graphTargets, passes: graphPasses, outputs: graphOutputs,
+                                                    readback: graphReadback, capturePixels: false,
                                                     width: width, height: height))
                 directSamples.append(try submit(snapshot, renderer: renderer,
                                                 colors: directColors, depths: directDepths,
-                                                passes: directPasses, readback: readback,
+                                                passes: directPasses, outputs: directOutputs, readback: readback,
                                                 capturePixels: false, width: width, height: height))
             }
+        }
+        guard aggregateTargetBudget.reservedByteCount == initialReservation,
+              aggregateTargetBudget.peakReservedByteCount == initialReservation else {
+            throw SceneSnapshotReferenceError.resource
         }
         try printComparisonSamples("direct", instanceCount: instanceCount, samples: directSamples)
         try printComparisonSamples("graph", instanceCount: instanceCount, samples: graphSamples)
@@ -1092,7 +1109,7 @@ func runSceneSnapshotGraphReference() throws {
 
 private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
                     colors: [any MTLTexture], depths: [any MTLTexture], passes: [MTLRenderPassDescriptor],
-                    readback: any MTLBuffer, capturePixels: Bool, width: Int, height: Int,
+                    outputs: [any MTLTexture]? = nil, readback: any MTLBuffer, capturePixels: Bool, width: Int, height: Int,
                     maximumProjectedErrorPixels: Float? = nil,
                     cameraFrustumCullingEnabled: Bool = false,
                     cameraIndex: SceneSnapshotCameraIndex? = nil) throws -> SceneSnapshotSample {
@@ -1107,12 +1124,23 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
                                     pass: passes[1], frame: frame,
                                     maximumProjectedErrorPixels: maximumProjectedErrorPixels,
                                     cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: cameraIndex)
+    if let outputs {
+        for index in 0..<2 {
+            try frame.withBlitCommandEncoder { blit in
+                blit.copy(from: colors[index], sourceSlice: 0, sourceLevel: 0,
+                          sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                          sourceSize: MTLSize(width: width, height: height, depth: 1),
+                          to: outputs[index], destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            }
+        }
+    }
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
         let rowBytes = width * 4
         try frame.withBlitCommandEncoder { blit in
             for index in 0..<2 {
-                blit.copy(from: colors[index], sourceSlice: 0, sourceLevel: 0,
+                blit.copy(from: (outputs ?? colors)[index], sourceSlice: 0, sourceLevel: 0,
                           sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
                           sourceSize: MTLSize(width: width, height: height, depth: 1),
                           to: readback, destinationOffset: index * rowBytes * height,
@@ -1143,21 +1171,24 @@ private func submit(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRend
 
 private func submitGraph(_ snapshot: RenderSceneSnapshot, renderer: SceneSnapshotRenderer,
                          targets: [SceneSnapshotRenderTargetSet], passes: [MTLRenderPassDescriptor],
-                         readback: any MTLBuffer, capturePixels: Bool,
+                         outputs: [any MTLTexture], readback: any MTLBuffer, capturePixels: Bool,
                          width: Int, height: Int) throws -> SceneSnapshotSample {
     let start = ProcessInfo.processInfo.systemUptime
     let frame = try renderer.beginFrame()
     let encodeStart = ProcessInfo.processInfo.systemUptime
-    let red = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
+    let red = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(1), layerMask: 1,
                                   renderTargets: targets[0], pass: passes[0], frame: frame)
-    let green = try renderer.encode(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
+    let green = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(2), layerMask: 2,
                                     renderTargets: targets[1], pass: passes[1], frame: frame)
+    for index in 0..<2 {
+        try renderer.encodeResolve(renderTargets: targets[index], to: outputs[index], frame: frame)
+    }
     let encoded = ProcessInfo.processInfo.systemUptime
     if capturePixels {
         let rowBytes = width * 4
         try frame.withBlitCommandEncoder { blit in
             for index in 0..<2 {
-                blit.copy(from: targets[index].colorTexture, sourceSlice: 0, sourceLevel: 0,
+                blit.copy(from: outputs[index], sourceSlice: 0, sourceLevel: 0,
                           sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
                           sourceSize: MTLSize(width: width, height: height, depth: 1),
                           to: readback, destinationOffset: index * rowBytes * height,
