@@ -56,3 +56,12 @@ zero failures. `swift build -c release -j 2` completed successfully in 123.09
 seconds. These tests qualify the wrapper contract only; they do not exercise
 scratch-buffer exhaustion, hardware performance, game integration or vehicle
 behavior.
+
+## Contact delivery after overload
+
+[Contact delivery tests](../../Tests/Physics/ContactDeliveryTests.swift) exercise
+a 48-contact sensor with an eight-event limit. An overflowing batch is discarded
+in full. After removal events drain, the remaining eight identities persist.
+A separate 12-contact test verifies that rejecting a step after scratch spill
+does not advance the tick and that rebudgeting restores delivery. Neither case
+exercises exhaustion of the final Jolt scratch arena.
