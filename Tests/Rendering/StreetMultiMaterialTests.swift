@@ -229,7 +229,10 @@ final class StreetMultiMaterialTests: XCTestCase {
             let lightSide = sun - halfVector * simd_dot(sun, halfVector)
             let lightSideLength = simd_length(lightSide)
             XCTAssertGreaterThan(lightSideLength, 0.01, "The fixture needs distinct view and light directions.")
-            let coatNormal = simd_normalize(halfVector * 0.02 - lightSide / lightSideLength * sqrt(1 - 0.02 * 0.02))
+            let normalizedLightSide = lightSide / lightSideLength
+            let normalSideComponent: Float = sqrt(1 - 0.02 * 0.02)
+            let coatVector = halfVector * 0.02 - normalizedLightSide * normalSideComponent
+            let coatNormal = simd_normalize(coatVector)
             XCTAssertLessThan(simd_dot(coatNormal, sun), -0.01)
             XCTAssertGreaterThan(simd_dot(coatNormal, view), 0.01)
 
