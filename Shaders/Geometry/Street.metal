@@ -576,6 +576,18 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
     return float4(min(mix(lit, float3(0.53f, 0.65f, 0.68f), fog), float3(65504.0f)), 1.0f);
 }
 
+static float3 decode_scaled_tangent_normal(float3 encoded, float scale) {
+    float3 local = encoded * 2.0f - 1.0f;
+    local.xy *= scale;
+    // Divide by the largest component before measuring length. This keeps every finite
+    // Float normal scale representable without overflowing the squared length.
+    float maximumComponent = max(max(abs(local.x), abs(local.y)), abs(local.z));
+    if (!(maximumComponent > 0.0f)) return float3(0, 0, 1);
+    local /= maximumComponent;
+    float lengthSquared = dot(local, local);
+    return lengthSquared > 1e-8f ? local * rsqrt(lengthSquared) : float3(0, 0, 1);
+}
+
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,
                                  texture2d<float> baseColor, texture2d<float> metallicRoughness,
                                  texture2d<float> normalMap, float sunVisibility,
@@ -594,7 +606,8 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
         }
         tangent *= rsqrt(max(t2, 1e-8f));
         float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
-        float3 local = normalMap.sample(uvSampler, in.uv).rgb * 2.0f - 1.0f;
+        float3 local = decode_scaled_tangent_normal(normalMap.sample(uvSampler, in.uv).rgb,
+                                                    factors.w);
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
@@ -761,7 +774,8 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
         }
         tangent *= rsqrt(max(t2, 1e-8f));
         float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
-        float3 local = normalMap.sample(uvSampler, in.uv).rgb * 2.0f - 1.0f;
+        float3 local = decode_scaled_tangent_normal(normalMap.sample(uvSampler, in.uv).rgb,
+                                                    factors.w);
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
@@ -795,6 +809,7 @@ fragment float4 street_snapshot_fragment_material_mapped(
 fragment float4 street_fragment_material_normal_distribution(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 &factors [[buffer(1)]], constant float4 *directions [[buffer(5)]],
+        constant float &normalScale [[buffer(4)]],
         texture2d<float> baseColor [[texture(0)]], texture2d<float> metallicRoughness [[texture(1)]],
         texture2d<float> coverage [[texture(2)]]) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
@@ -816,7 +831,7 @@ fragment float4 street_fragment_material_normal_distribution(
     float total = 0.0f;
     for (uint i = 0; i < min(uint(factors.w), 4u); ++i) {
         if (weights[i] <= 0.0f) continue;
-        float3 local = directions[i].xyz * (2.0f / 255.0f) - 1.0f;
+        float3 local = decode_scaled_tangent_normal(directions[i].xyz / 255.0f, normalScale);
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float lengthSquared = dot(mapped, mapped);
         float3 orientation = lengthSquared > 1e-8f ? mapped * rsqrt(lengthSquared) : n;

@@ -13,10 +13,11 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         XCTAssertEqual(try StaticMeshBinaryPack.encode(mesh), encoded)
         XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
 
-        var legacyVersion = encoded
-        write(UInt16(1), at: 8, in: &legacyVersion)
-        XCTAssertEqual(try StaticMeshPack.decode(legacyVersion), mesh,
-                       "The V2 decoder must retain V1 container compatibility.")
+        for version in [UInt16(1), 2] {
+            let legacyVersion = legacyContainerVersion(version, from: encoded)
+            XCTAssertEqual(try StaticMeshPack.decode(legacyVersion), mesh,
+                           "The V3 decoder must retain V1 and V2 container compatibility.")
+        }
     }
 
     func testBinaryRoundTripPreservesMixedOptionalTangentFrames() throws {
@@ -29,6 +30,13 @@ final class StaticMeshBinaryPackTests: XCTestCase {
                                            linearColor: [0.7, 0.6, 0.5]))
         let encoded = try StaticMeshBinaryPack.encode(mesh)
         XCTAssertEqual(readUInt16(at: 14, from: encoded), 2)
+        XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
+    }
+
+    func testBinaryV3PreservesLargeFiniteNormalScale() throws {
+        let mesh = try texturedMesh(normalScale: .greatestFiniteMagnitude)
+        let encoded = try StaticMeshBinaryPack.encode(mesh)
+        XCTAssertEqual(readUInt16(at: 8, from: encoded), 3)
         XCTAssertEqual(try StaticMeshPack.decode(encoded), mesh)
     }
 
@@ -78,9 +86,9 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         }
 
         var unsupported = pack
-        write(UInt16(3), at: 8, in: &unsupported)
+        write(UInt16(4), at: 8, in: &unsupported)
         XCTAssertThrowsError(try StaticMeshPack.decode(unsupported)) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(3))
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(4))
         }
 
         var badFlags = pack
@@ -189,7 +197,7 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         XCTAssertEqual(try StaticMeshPack.read(from: file), mesh)
     }
 
-    private func texturedMesh() throws -> SceneMesh {
+    private func texturedMesh(normalScale: Float = 1) throws -> SceneMesh {
         let baseColor = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1,
                                                          rgba: [220, 80, 30, 255]))
         let materialData = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1,
@@ -199,7 +207,7 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         let material = try XCTUnwrap(SceneMesh.Material(
             handle: .init(rawValue: 7), linearColor: [0.8, 0.6, 0.4], baseColor: baseColor,
             metallicRoughness: .init(metallic: 0.25, roughness: 0.75),
-            metallicRoughnessMap: materialData, normalMap: normal))
+            metallicRoughnessMap: materialData, normalMap: normal, normalScale: normalScale))
         let vertices = [
             SceneMesh.Vertex(position: [0, 0, 0], normal: [0, 0, 1], uv: [0, 0], tangent: [1, 0, 0, 1]),
             SceneMesh.Vertex(position: [1, 0, 0], normal: [0, 0, 1], uv: [1, 0], tangent: [1, 0, 0, 1]),
@@ -237,6 +245,51 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         for byte in 0..<4 {
             data[offset + byte] = UInt8(truncatingIfNeeded: value >> (byte * 8))
         }
+    }
+
+    private func legacyContainerVersion(_ version: UInt16, from encoded: Data) -> Data {
+        precondition(version == 1 || version == 2)
+        var result = encoded
+        let directoryOffset = 32
+        let directoryEntrySize = 20
+        let entryCount = Int(readUInt16(at: 12, from: encoded))
+        guard let materialsEntry = (0..<entryCount).map({ directoryOffset + $0 * directoryEntrySize })
+            .first(where: { readUInt16(at: $0, from: encoded) == 3 }) else {
+            preconditionFailure("The fixture must include its material section.")
+        }
+        let materialOffset = Int(readUInt32(at: materialsEntry + 4, from: encoded))
+        let materialLength = Int(readUInt32(at: materialsEntry + 8, from: encoded))
+        let materialCount = Int(readUInt32(at: materialsEntry + 12, from: encoded))
+        let scaleBytesToRemove = materialCount * 4
+        let legacyMaterialLength = materialCount * 32
+        let align: (Int) -> Int = { ($0 + 7) & ~7 }
+        let oldAlignedEnd = align(materialOffset + materialLength)
+        let newAlignedEnd = align(materialOffset + legacyMaterialLength)
+        let bytesToRemove = oldAlignedEnd - newAlignedEnd
+        for index in (0..<materialCount).reversed() {
+            let scaleStart = materialOffset + index * 36 + 32
+            result.removeSubrange(scaleStart..<(scaleStart + 4))
+        }
+        let legacyMaterialEnd = materialOffset + legacyMaterialLength
+        let shiftedOldAlignedEnd = oldAlignedEnd - scaleBytesToRemove
+        if legacyMaterialEnd < shiftedOldAlignedEnd {
+            result.removeSubrange(legacyMaterialEnd..<shiftedOldAlignedEnd)
+        }
+        for index in 0..<entryCount {
+            let entry = directoryOffset + index * directoryEntrySize
+            let type = readUInt16(at: entry, from: encoded)
+            let offset = Int(readUInt32(at: entry + 4, from: encoded))
+            if type == 3 {
+                write(UInt32(legacyMaterialLength), at: entry + 8, in: &result)
+                write(UInt32(32), at: entry + 16, in: &result)
+            } else if offset > materialOffset {
+                write(UInt32(offset - bytesToRemove), at: entry + 4, in: &result)
+            }
+        }
+        write(version, at: 8, in: &result)
+        write(UInt32(result.count), at: 16, in: &result)
+        repairChecksum(&result)
+        return result
     }
 
     private func repairChecksum(_ data: inout Data) {

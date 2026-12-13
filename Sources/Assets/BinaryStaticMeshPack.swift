@@ -4,16 +4,20 @@ import Foundation
 /// Little-endian static mesh layout, independent of Swift memory layout.
 enum BinaryStaticMeshPack {
     static let signature = Array("AEGMSHBN".utf8)
-    private static let version: UInt16 = 1
+    /// Version 2 adds a per-material finite normal scale; default-only meshes stay V1.
+    private static let version: UInt16 = 2
     private static let headerBytes = 18
     private static let vertexBytes = 48
     private static let indexBytes = 2
     private static let submeshBytes = 6
-    private static let materialBytes = 16
+    private static let versionOneMaterialBytes = 16
+    private static let versionTwoMaterialBytes = 20
 
     static func encode(_ mesh: SceneMesh) throws -> Data {
+        let formatVersion: UInt16 = mesh.materials.allSatisfy { $0.normalScale == 1 } ? 1 : version
         let fixed = fixedSize(vertices: mesh.vertices.count, indices: mesh.indices.count,
-                              submeshes: mesh.submeshes.count, materials: mesh.materials.count)
+                              submeshes: mesh.submeshes.count, materials: mesh.materials.count,
+                              version: formatVersion)
         var total = fixed
         for material in mesh.materials {
             if material.metallicRoughness != nil { total += 8 }
@@ -27,7 +31,7 @@ enum BinaryStaticMeshPack {
         var output = Data()
         output.reserveCapacity(total)
         output.append(contentsOf: signature)
-        output.appendLE(version)
+        output.appendLE(formatVersion)
         output.appendLE(UInt16(mesh.vertices.count))
         output.appendLE(UInt16(mesh.indices.count))
         output.appendLE(UInt16(mesh.submeshes.count))
@@ -57,6 +61,7 @@ enum BinaryStaticMeshPack {
             if material.normalMap != nil { flags |= 8 }
             output.appendLE(flags)
             output.appendVector(material.linearColor)
+            if formatVersion >= 2 { output.appendFloat(material.normalScale) }
             if let factors = material.metallicRoughness {
                 output.appendFloat(factors.metallic)
                 output.appendFloat(factors.roughness)
@@ -78,7 +83,9 @@ enum BinaryStaticMeshPack {
         try data.withUnsafeBytes { bytes in
             var reader = Reader(bytes: bytes, offset: signature.count)
             let candidateVersion: UInt16 = try reader.read()
-            guard candidateVersion == version else { throw StaticMeshPackError.unsupportedVersion(Int(candidateVersion)) }
+            guard candidateVersion == 1 || candidateVersion == version else {
+                throw StaticMeshPackError.unsupportedVersion(Int(candidateVersion))
+            }
             let vertexCount = try reader.count()
             let indexCount = try reader.count()
             let submeshCount = try reader.count()
@@ -88,7 +95,8 @@ enum BinaryStaticMeshPack {
                   (1...SceneMesh.submeshLimit).contains(submeshCount),
                   (1...SceneMesh.materialLimit).contains(materialCount) else { throw StaticMeshPackError.invalidMesh }
             guard data.count >= fixedSize(vertices: vertexCount, indices: indexCount,
-                                          submeshes: submeshCount, materials: materialCount) else {
+                                          submeshes: submeshCount, materials: materialCount,
+                                          version: candidateVersion) else {
                 throw StaticMeshPackError.malformed
             }
             var vertices: [SceneMesh.Vertex] = []
@@ -121,7 +129,7 @@ enum BinaryStaticMeshPack {
                 submeshes.append(submesh)
             }
             var materials: [SceneMesh.Material] = []
-            for _ in 0..<materialCount { materials.append(try reader.material()) }
+            for _ in 0..<materialCount { materials.append(try reader.material(version: candidateVersion)) }
             guard reader.offset == data.count else { throw StaticMeshPackError.malformed }
             guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials,
                                        submeshes: submeshes) else { throw StaticMeshPackError.invalidMesh }
@@ -129,8 +137,10 @@ enum BinaryStaticMeshPack {
         }
     }
 
-    private static func fixedSize(vertices: Int, indices: Int, submeshes: Int, materials: Int) -> Int {
+    private static func fixedSize(vertices: Int, indices: Int, submeshes: Int, materials: Int,
+                                  version: UInt16) -> Int {
         let geometry = vertices * vertexBytes + indices * indexBytes
+        let materialBytes = version == 1 ? versionOneMaterialBytes : versionTwoMaterialBytes
         let tables = submeshes * submeshBytes + materials * materialBytes
         return headerBytes + geometry + tables
     }
@@ -172,11 +182,12 @@ enum BinaryStaticMeshPack {
             return result
         }
 
-        mutating func material() throws -> SceneMesh.Material {
+        mutating func material(version: UInt16) throws -> SceneMesh.Material {
             let handle: UInt16 = try read()
             let flags: UInt16 = try read()
             guard flags < 16 else { throw StaticMeshPackError.invalidMesh }
             let color = try vector()
+            let normalScale = version >= 2 ? try float() : 1
             var factors: SceneMesh.MetallicRoughness?
             if flags & 1 != 0 {
                 factors = try SceneMesh.MetallicRoughness(metallic: float(), roughness: float())
@@ -192,7 +203,8 @@ enum BinaryStaticMeshPack {
             let normalMap = flags & 8 != 0 ? try linearTexture() : nil
             guard let result = SceneMesh.Material(handle: .init(rawValue: handle), linearColor: color,
                                                   baseColor: baseColor, metallicRoughness: factors,
-                                                  metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap)
+                                                  metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap,
+                                                  normalScale: normalScale)
             else { throw StaticMeshPackError.invalidMesh }
             return result
         }

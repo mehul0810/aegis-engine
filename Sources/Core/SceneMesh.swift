@@ -77,12 +77,16 @@ public struct SceneMesh: Equatable, Sendable {
         public let metallicRoughness: MetallicRoughness?
         public let metallicRoughnessMap: LinearTexture?
         public let normalMap: LinearTexture?
+        /// Finite scalar applied to tangent-space normal X/Y before normalization.
+        public let normalScale: Float
 
         public init?(handle: MaterialHandle, linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
                      metallicRoughness: MetallicRoughness? = nil,
-                     metallicRoughnessMap: LinearTexture? = nil, normalMap: LinearTexture? = nil) {
+                     metallicRoughnessMap: LinearTexture? = nil, normalMap: LinearTexture? = nil,
+                     normalScale: Float = 1) {
             guard SceneMesh.every(linearColor, in: 0...1),
                   (metallicRoughnessMap == nil && normalMap == nil) || metallicRoughness != nil,
+                  normalScale.isFinite, normalMap != nil || normalScale == 1,
                   normalMap.map({ image in stride(from: 2, to: image.rgba.count, by: 4)
                       .allSatisfy { image.rgba[$0] >= 128 } }) ?? true else { return nil }
             self.handle = handle
@@ -91,6 +95,7 @@ public struct SceneMesh: Equatable, Sendable {
             self.metallicRoughness = metallicRoughness
             self.metallicRoughnessMap = metallicRoughnessMap
             self.normalMap = normalMap
+            self.normalScale = normalScale
         }
     }
 
@@ -139,17 +144,19 @@ public struct SceneMesh: Equatable, Sendable {
     public var metallicRoughness: MetallicRoughness? { materials[0].metallicRoughness }
     public var metallicRoughnessMap: LinearTexture? { materials[0].metallicRoughnessMap }
     public var normalMap: LinearTexture? { materials[0].normalMap }
+    public var normalScale: Float { materials[0].normalScale }
     public var hasNormalMap: Bool { materials.contains { $0.normalMap != nil } }
     public var hasMetallicRoughness: Bool { materials.contains { $0.metallicRoughness != nil } }
 
     /// Source-compatible initializer. It builds one material slot covering the entire index buffer.
     public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
                  metallicRoughness: MetallicRoughness? = nil, metallicRoughnessMap: LinearTexture? = nil,
-                 normalMap: LinearTexture? = nil) {
+                 normalMap: LinearTexture? = nil, normalScale: Float = 1) {
         let handle = MaterialHandle(rawValue: 0)
         guard let material = Material(handle: handle, linearColor: linearColor, baseColor: baseColor,
                                       metallicRoughness: metallicRoughness,
-                                      metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap),
+                                      metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap,
+                                      normalScale: normalScale),
               let submesh = Submesh(indexRange: 0..<indices.count, material: handle) else { return nil }
         self.init(vertices: vertices, indices: indices, materials: [material], submeshes: [submesh])
     }

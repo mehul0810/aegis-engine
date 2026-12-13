@@ -51,6 +51,7 @@ public final class SceneSnapshotRenderer {
         let metallicRoughness: (any MTLTexture)?
         let normalMap: (any MTLTexture)?
         let hasNormalMap: Bool
+        let normalScale: Float
     }
 
     private struct MeshResources {
@@ -327,7 +328,7 @@ public final class SceneSnapshotRenderer {
                     tint: SIMD4(material.linearColor, 1), factors: material.metallicRoughness,
                     mapped: mapped, pipeline: pipelines[key]!, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
-                    hasNormalMap: material.normalMap != nil
+                    hasNormalMap: material.normalMap != nil, normalScale: material.normalScale
                 )
             }
 
@@ -520,7 +521,7 @@ public final class SceneSnapshotRenderer {
                 encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
                 if material.mapped, let factors = material.factors {
                     var mappedFactors = SIMD4(factors.metallic, factors.roughness,
-                                              material.hasNormalMap ? 1 : 0, 0)
+                                              material.hasNormalMap ? 1 : 0, material.normalScale)
                     encoder.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                     encoder.setFragmentTexture(material.baseColor, index: 0)
                     encoder.setFragmentTexture(material.metallicRoughness, index: 1)

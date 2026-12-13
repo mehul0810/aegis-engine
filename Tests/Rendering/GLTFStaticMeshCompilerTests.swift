@@ -271,21 +271,17 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(normalFixture(blue: 100))))
 
         var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
-        for info: [String: Any] in [["index": 2], ["index": 0, "texCoord": 1],
-                                    ["index": 0, "scale": 1.01], ["index": 0, "scale": -1.01]] {
+        for info: [String: Any] in [["index": 2], ["index": 0, "texCoord": 1]] {
             materials[0]["normalTexture"] = info
             root["materials"] = materials
             XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
         }
     }
 
-    func testNormalMapScaleIsBakedIntoLinearXYAndPreservedAcrossPackFormats() throws {
-        let cases: [(Double, [UInt8])] = [
-            (0.5, [128, 186, 176, 255]),
-            (0, [128, 128, 176, 255]),
-            (-0.5, [127, 69, 176, 255]),
-        ]
-        for (scale, expected) in cases {
+    func testNormalMapStrengthStaysAsMaterialDataAcrossPackFormats() throws {
+        let cases: [Double] = [-4, -1.01, -0.5, 0, 0.5, 1, 1.01, 2, 4,
+                               Double(Float.greatestFiniteMagnitude)]
+        for scale in cases {
             let source = try normalFixture(scale: scale)
             let sourceJSON = try json(source)
             let (binaryRoot, binary) = try binaryData(from: source)
@@ -294,11 +290,18 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
             XCTAssertEqual(jsonPack, glbPack, "JSON and GLB paths must cook normal strength identically")
 
             let jsonMesh = try StaticMeshPack.decode(jsonPack)
-            XCTAssertEqual(jsonMesh.materials[0].normalMap?.rgba, expected)
+            XCTAssertEqual(jsonMesh.materials[0].normalMap?.rgba, [128, 245, 176, 255],
+                           "Strength is a material property and must not quantize source pixels.")
+            XCTAssertEqual(jsonMesh.materials[0].normalScale, Float(scale))
             let binaryPack = try GLTFStaticMeshCompiler.compileBinary(sourceJSON)
             XCTAssertEqual(try StaticMeshPack.decode(binaryPack), jsonMesh,
-                           "runtime binary round trips must preserve the cooked normal data")
+                           "runtime binary round trips must preserve normal strength")
+            let legacyBinary = try StaticMeshPack.encodeBinary(jsonMesh)
+            XCTAssertEqual(try StaticMeshPack.decode(legacyBinary), jsonMesh,
+                           "The compact binary format must version non-default normal strength.")
         }
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(normalFixture(
+            scale: Double.greatestFiniteMagnitude))))
     }
 
     func testImportedNormalMapBinaryPackMatchesV5PixelsOnMetal() throws {
@@ -527,10 +530,11 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertLessThan(binaryPack.count, StaticMeshBinaryPack.maximumBytes)
     }
 
-    func testNormalMapSubsetRejectsUnsupportedScaleTexCoordMissingTangentsAndNegativeZ() throws {
+    func testNormalMapSubsetRejectsUnrepresentableScaleTexCoordMissingTangentsAndNegativeZ() throws {
         let normal = try makePNG(width: 1, height: 1, rgba: [128, 128, 255, 255])
 
-        let badScale = try addingNormalMapImages([normal], to: syntheticObject(), scale: 1.5)
+        let badScale = try addingNormalMapImages([normal], to: syntheticObject(),
+                                                 scale: Double.greatestFiniteMagnitude)
         XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(badScale))) {
             XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .unsupported)
         }
@@ -683,7 +687,13 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let reducedStrengthRoot = try addingNormalMapImages([normalPNG], to: mappedRoot, scale: 0)
         let reducedStrengthMesh = try StaticMeshPack.decode(
             GLTFStaticMeshCompiler.compile(json(reducedStrengthRoot)))
-        XCTAssertEqual(reducedStrengthMesh.materials[0].normalMap?.rgba, [128, 128, 180, 255])
+        XCTAssertEqual(reducedStrengthMesh.materials[0].normalMap?.rgba, normalPixels)
+        XCTAssertEqual(reducedStrengthMesh.materials[0].normalScale, 0)
+        let extremeStrengthRoot = try addingNormalMapImages(
+            [normalPNG], to: mappedRoot, scale: Double(Float.greatestFiniteMagnitude))
+        let extremeStrengthMesh = try StaticMeshPack.decode(
+            GLTFStaticMeshCompiler.compile(json(extremeStrengthRoot)))
+        XCTAssertEqual(extremeStrengthMesh.materials[0].normalScale, .greatestFiniteMagnitude)
 
         let layout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [],
                                   playerStart: [1, 7], carStart: [1, 2], goal: [1, -32])
@@ -740,11 +750,13 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let mappedPixels = try render(mappedMesh)
         let normalMappedPixels = try render(normalMappedMesh)
         let reducedStrengthPixels = try render(reducedStrengthMesh)
+        let extremeStrengthPixels = try render(extremeStrengthMesh)
         XCTAssertEqual(normalMappedPixels.count, mappedPixels.count)
         var changedPixels = 0
         var maximumChannelDelta = 0
         var normalMapChangedPixels = 0
         var normalStrengthChangedPixels = 0
+        var extremeStrengthChangedPixels = 0
         for offset in stride(from: 0, to: scalarPixels.count, by: 4) {
             let delta = (0..<3).map { abs(Int(scalarPixels[offset + $0]) - Int(mappedPixels[offset + $0])) }.max() ?? 0
             if delta > 2 { changedPixels += 1 }
@@ -757,13 +769,19 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
                 abs(Int(reducedStrengthPixels[offset + $0]) - Int(normalMappedPixels[offset + $0]))
             }.max() ?? 0
             if strengthDelta > 2 { normalStrengthChangedPixels += 1 }
+            let extremeDelta = (0..<3).map {
+                abs(Int(extremeStrengthPixels[offset + $0]) - Int(normalMappedPixels[offset + $0]))
+            }.max() ?? 0
+            if extremeDelta > 2 { extremeStrengthChangedPixels += 1 }
         }
         XCTAssertGreaterThan(changedPixels, 25, "The imported linear map did not affect the rendered material pixels.")
         XCTAssertGreaterThan(maximumChannelDelta, 8)
         XCTAssertGreaterThan(normalMapChangedPixels, 25,
                              "The imported tangent-space normal map did not affect rendered pixels.")
         XCTAssertGreaterThan(normalStrengthChangedPixels, 25,
-                             "Baked normalTexture.scale did not affect rendered pixels.")
+                             "A zero normalTexture.scale did not flatten the tangent normal.")
+        XCTAssertGreaterThan(extremeStrengthChangedPixels, 25,
+                             "Large above-one normal strength did not remain stable and visible.")
     }
 
     func testEmbeddedOpaqueJPEGCompilesToBoundedBaseColorMap() throws {

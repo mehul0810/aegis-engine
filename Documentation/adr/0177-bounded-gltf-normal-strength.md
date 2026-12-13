@@ -2,6 +2,8 @@
 
 **Status:** accepted for the experimental static glTF/GLB compiler.
 
+**Superseded:** The bounded baking decision below was replaced by [ADR 0178](0178-versioned-runtime-normal-strength.md), which stores normal strength as a versioned runtime material parameter. This record preserves the earlier decision and its validation history.
+
 ## Context
 
 The importer preserved linear tangent-space normal pixels but accepted only the glTF default `normalTexture.scale` of 1. That blocked authored assets which reduce normal detail through the standard normal-strength control. glTF applies the scalar to the decoded tangent X and Y components, then normalizes the vector before lighting. The renderer samples an 8-bit linear normal texture with trilinear filtering and normalizes the sampled tangent vector in the shader.

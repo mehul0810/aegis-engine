@@ -9,7 +9,7 @@ runs through the rig lab and the native SDR and HDR-resolved validation.
 | --- | --- |
 | `version` | `1` |
 | `skeletonID` | Game-assigned unsigned 64-bit layout and bind-pose ID |
-| `mesh` | Base64 of a [validated static mesh pack](static-mesh.md), JSON V1–V5 or binary V1 |
+| `mesh` | Base64 of a [validated static mesh pack](static-mesh.md), JSON V1–V6 or versioned binary |
 | `joints` | Ordered objects with unique unsigned 32-bit `id`, optional earlier `parent` index, and `rest` transform row |
 | `influences` | One object per mesh vertex, each with four `joints` indices and four `weights` |
 | `clip` | `duration` in seconds and `tracks`. Each track has a unique `joint` index and `keys` of `time` and `local` transform rows. |

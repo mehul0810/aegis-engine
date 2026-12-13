@@ -2,9 +2,9 @@ import AegisCore
 import Foundation
 
 /// Bounded little-endian runtime container for one immutable static mesh.
-/// The section layout is versioned separately from the legacy V1–V5 JSON formats.
+/// The section layout is versioned separately from the legacy V1–V6 JSON formats.
 public enum StaticMeshBinaryPack {
-    public static let version: UInt16 = 2
+    public static let version: UInt16 = 3
     public static let maximumBytes = 16 * 1024 * 1024
     static let fileSignature = Array("AEGISMSH".utf8)
 
@@ -33,11 +33,13 @@ public enum StaticMeshBinaryPack {
                                                        maximumDimension: 1_024,
                                                        maximumBaseColorBytes: maximumBaseColorBytes,
                                                        maximumLinearImageBytes: maximumLinearImageBytes)
+    private static let versionThreeLimits = versionTwoLimits
 
     static func maximumInputBytes(forVersion version: UInt16) -> Int? {
         switch version {
         case 1: versionOneLimits.maximumBytes
-        case Self.version: versionTwoLimits.maximumBytes
+        case 2: versionTwoLimits.maximumBytes
+        case Self.version: versionThreeLimits.maximumBytes
         default: nil
         }
     }
@@ -45,7 +47,8 @@ public enum StaticMeshBinaryPack {
     private static func formatLimits(forVersion version: UInt16) -> FormatLimits? {
         switch version {
         case 1: versionOneLimits
-        case Self.version: versionTwoLimits
+        case 2: versionTwoLimits
+        case Self.version: versionThreeLimits
         default: nil
         }
     }
@@ -69,11 +72,15 @@ public enum StaticMeshBinaryPack {
             switch self {
             case .vertices: 48
             case .indices: 2
-            case .materials: 32
+            case .materials: 36
             case .submeshes: 12
             case .images: 16
             case .imageData: 1
             }
+        }
+
+        func recordSize(forVersion version: UInt16) -> UInt32 {
+            self == .materials && version < 3 ? 32 : recordSize
         }
 
         var maximumCount: UInt32 {
@@ -264,6 +271,7 @@ public enum StaticMeshBinaryPack {
             append(materialReferences[index].1, to: &materialBytes)
             append(materialReferences[index].2, to: &materialBytes)
             append(UInt16.zero, to: &materialBytes)
+            append(material.normalScale, to: &materialBytes)
         }
 
         var submeshBytes = Data()
@@ -359,7 +367,7 @@ public enum StaticMeshBinaryPack {
               let totalBytes = reader.u32(16), let rawDirectoryOffset = reader.u32(20),
               let rawEntrySize = reader.u16(24), let reserved = reader.u16(26),
               let checksum = reader.u32(28) else { throw StaticMeshPackError.malformed }
-        guard rawVersion == version || rawVersion == 1 else {
+        guard (1...version).contains(rawVersion) else {
             throw StaticMeshPackError.unsupportedVersion(Int(rawVersion))
         }
         guard rawHeaderSize == headerSize, rawSectionCount == sectionCount,
@@ -381,14 +389,15 @@ public enum StaticMeshBinaryPack {
                   let rawOffset = reader.u32(start + 4), let rawLength = reader.u32(start + 8),
                   let rawCount = reader.u32(start + 12), let rawRecordSize = reader.u32(start + 16),
                   let type = SectionType(rawValue: rawType), type.rawValue == UInt16(index + 1),
-                  sectionFlags == 0, rawRecordSize == type.recordSize,
+                  sectionFlags == 0, rawRecordSize == type.recordSize(forVersion: inputVersion),
                   rawCount <= (type == .imageData
                       ? UInt32(limits.maximumBaseColorBytes + limits.maximumLinearImageBytes)
                       : type.maximumCount) else { throw StaticMeshPackError.malformed }
             let count = Int(rawCount)
             let length = Int(rawLength)
-            guard count <= Int.max / Int(type.recordSize),
-                  length == count * Int(type.recordSize) else { throw StaticMeshPackError.malformed }
+            let recordSize = Int(type.recordSize(forVersion: inputVersion))
+            guard count <= Int.max / recordSize,
+                  length == count * recordSize else { throw StaticMeshPackError.malformed }
             let offset = Int(rawOffset)
             let expectedOffset = align(previousEnd)
             guard offset == expectedOffset, reader.isZero(previousEnd..<offset),
@@ -474,7 +483,8 @@ public enum StaticMeshBinaryPack {
         materials.reserveCapacity(materialEntry.count)
         var referencedImages = Set<Int>()
         for index in 0..<materialEntry.count {
-            let start = materialEntry.offset + index * Int(SectionType.materials.recordSize)
+            let materialRecordSize = Int(SectionType.materials.recordSize(forVersion: inputVersion))
+            let start = materialEntry.offset + index * materialRecordSize
             guard let id = reader.u16(start), let materialFlags = reader.u16(start + 2),
                   materialFlags & ~UInt16(1) == 0,
                   let r = reader.f32(start + 4), let g = reader.f32(start + 8),
@@ -483,6 +493,13 @@ public enum StaticMeshBinaryPack {
                   let dataReference = reader.u16(start + 26), let normalReference = reader.u16(start + 28),
                   let materialReserved = reader.u16(start + 30), materialReserved == 0 else {
                 throw StaticMeshPackError.malformed
+            }
+            let normalScale: Float
+            if inputVersion >= 3 {
+                guard let decodedScale = reader.f32(start + 32) else { throw StaticMeshPackError.malformed }
+                normalScale = decodedScale
+            } else {
+                normalScale = 1
             }
             let hasFactors = materialFlags & 1 != 0
             guard hasFactors || (metallic.bitPattern == 0 && roughness.bitPattern == 0) else {
@@ -524,7 +541,7 @@ public enum StaticMeshBinaryPack {
             guard let material = SceneMesh.Material(
                 handle: .init(rawValue: id), linearColor: [r, g, b], baseColor: baseColor,
                 metallicRoughness: factors, metallicRoughnessMap: metallicRoughnessMap,
-                normalMap: normalMap) else { throw StaticMeshPackError.invalidMesh }
+                normalMap: normalMap, normalScale: normalScale) else { throw StaticMeshPackError.invalidMesh }
             materials.append(material)
         }
         guard referencedImages.count == decodedImages.count else { throw StaticMeshPackError.invalidMesh }

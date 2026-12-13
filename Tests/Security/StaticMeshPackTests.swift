@@ -96,8 +96,8 @@ final class StaticMeshPackTests: XCTestCase {
                 XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
             }
         }
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 6]))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(6))
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 7]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(7))
         }
         XCTAssertThrowsError(try StaticMeshPack.decode(Data(count: StaticMeshPack.maximumBytes + 1))) {
             XCTAssertEqual($0 as? StaticMeshPackError, .tooLarge)

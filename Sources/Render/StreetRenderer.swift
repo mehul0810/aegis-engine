@@ -119,6 +119,7 @@ public final class StreetRenderer {
         let metallicRoughness: SIMD2<Float>?
         let mapped: Bool
         let hasNormalMap: Bool
+        let normalScale: Float
         let normalDirections: [SIMD4<Float>]?
     }
     private struct DecorationDraw {
@@ -477,6 +478,7 @@ public final class StreetRenderer {
                     tint: material.linearColor, texture: texture, metallicRoughnessMap: materialMap,
                     normalMap: normalMap, materialPipeline: materialPipeline, metallicRoughness: factors,
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
+                    normalScale: material.normalScale,
                     normalDirections: material.normalMap == nil ? nil : normalDistribution?.directions)
             }
             let draws = meshData.submeshes.map { DecorationDraw(indexRange: $0.indexRange, material: $0.material) }
@@ -1266,10 +1268,16 @@ public final class StreetRenderer {
                         if let bytes = $0.baseAddress { view.setFragmentBytes(bytes, length: $0.count, index: 5) }
                     }
                 }
+                if material.normalDirections != nil {
+                    var normalScale = material.normalScale
+                    view.setFragmentBytes(&normalScale, length: MemoryLayout<Float>.stride, index: 4)
+                }
                 if let factors = material.metallicRoughness {
                     if material.mapped {
+                        let scaleOrDirectionCount = material.normalDirections.map { Float($0.count) }
+                            ?? material.normalScale
                         var mappedFactors = SIMD4(factors.x, factors.y, material.hasNormalMap ? 1 : 0,
-                                                  Float(material.normalDirections?.count ?? 0))
+                                                  scaleOrDirectionCount)
                         view.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
                     } else {
                         var scalarFactors = factors

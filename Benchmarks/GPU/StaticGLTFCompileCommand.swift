@@ -26,7 +26,7 @@ enum StaticGLTFCompileCommand {
         if binary { output = try StaticMeshPack.encodeBinary(mesh) }
         try writeNewFile(path: destinationPath, data: output)
         let format = isGLB ? "GLB" : "glTF"
-        let outputFormat = binaryOutput ? "AEGIS mesh v\(StaticMeshBinaryPack.version)" : (binary ? "legacy binary" : "V5 JSON")
+        let outputFormat = binaryOutput ? "AEGIS mesh v\(StaticMeshBinaryPack.version)" : (binary ? "legacy binary" : "V6 JSON")
         print("Compiled static \(format): \(mesh.vertices.count) vertices, \(mesh.indices.count / 3) triangles, " +
               "\(mesh.materials.count) materials, \(mesh.submeshes.count) submeshes, " +
               "\(input.count) input bytes → \(output.count) \(outputFormat) bytes.")

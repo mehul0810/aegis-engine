@@ -56,6 +56,26 @@ final class SceneMeshMaterialTests: XCTestCase {
         XCTAssertNotNil(SceneMesh(vertices: withTangents, indices: indices, materials: [mapped, plain], submeshes: submeshes))
     }
 
+    func testNormalScaleAcceptsFiniteStrengthsAndRejectsInvalidMaterialValues() throws {
+        let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [220, 128, 180, 255]))
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.7))
+        XCTAssertEqual(SceneMesh.Material(handle: .init(rawValue: 7), linearColor: [1, 1, 1],
+                                          metallicRoughness: factors, normalMap: normal,
+                                          normalScale: -4)?.normalScale, -4)
+        XCTAssertEqual(SceneMesh.Material(handle: .init(rawValue: 8), linearColor: [1, 1, 1],
+                                          metallicRoughness: factors, normalMap: normal,
+                                          normalScale: .greatestFiniteMagnitude)?.normalScale,
+                       .greatestFiniteMagnitude)
+        for value: Float in [.nan, .infinity, -.infinity] {
+            XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 9), linearColor: [1, 1, 1],
+                                            metallicRoughness: factors, normalMap: normal,
+                                            normalScale: value))
+        }
+        XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 10), linearColor: [1, 1, 1],
+                                        normalScale: 2),
+                      "A scale without a normal map is an invalid material value.")
+    }
+
     func testLogicalByteCountIncludesElementStridesAndDecodedTexturePixels() throws {
         let baseColor = try XCTUnwrap(SceneMesh.BaseColor(
             width: 2, height: 1, rgba: Array(repeating: 255, count: 8)
