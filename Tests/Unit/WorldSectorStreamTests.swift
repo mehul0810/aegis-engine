@@ -646,6 +646,19 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         })
         let first = try request(1)
         let second = try request(2)
+        try await verifyRejectedWindowPreservesFailure(stream, first: first, second: second)
+        let third = try request(3)
+        try await stream.update([first, second, third])
+        await stream.waitForLoads()
+        let failedAttempts = await loader.attempts(2)
+        XCTAssertEqual(failedAttempts, 1)
+        try await stream.update([first, second, third], retryFailedLoads: true)
+        await stream.waitForLoads()
+        await verifyRecoveredWindow(stream, loader: loader, origin: second.origin)
+    }
+
+    private func verifyRejectedWindowPreservesFailure(_ stream: Stream, first: Stream.Request,
+                                                       second: Stream.Request) async throws {
         try await stream.update([first, second])
         await stream.waitForLoads()
         let firstError = await stream.loadError(for: 2)
@@ -661,19 +674,14 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         let retainedError = await stream.loadError(for: 2)
         XCTAssertEqual(retained, 101)
         XCTAssertEqual(retainedError as? FixtureError, .unavailable)
+    }
 
-        let third = try request(3)
-        try await stream.update([first, second, third])
-        await stream.waitForLoads()
-        let failedAttempts = await loader.attempts(2)
-        XCTAssertEqual(failedAttempts, 1)
-        try await stream.update([first, second, third], retryFailedLoads: true)
-        await stream.waitForLoads()
+    private func verifyRecoveredWindow(_ stream: Stream, loader: Loader, origin: WorldPosition) async {
         let visible = await stream.payload(for: 2)
         let final = await stream.usage
         let firstAttempts = await loader.attempts(1)
         let finalError = await stream.loadError(for: 2)
-        let local = await stream.localOrigin(for: 3, relativeTo: second.origin, maximumAxisOffsetMeters: 101)
+        let local = await stream.localOrigin(for: 3, relativeTo: origin, maximumAxisOffsetMeters: 101)
         XCTAssertEqual(visible, 202)
         XCTAssertEqual(firstAttempts, 1)
         XCTAssertEqual(final.residentCount, 3)
@@ -682,6 +690,7 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(finalError)
         XCTAssertEqual(local, [100, 0, 0])
     }
+
     func testRuntimeOwnedLoadCannotPublishAfterAnOldSessionReturnsLate() async throws {
         let jobConfiguration = try XCTUnwrap(EngineJobSystemConfiguration(
             maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1
