@@ -95,7 +95,8 @@ final class ResourcePressurePolicyTests: XCTestCase {
         XCTAssertEqual(missing.partition(for: owners), Array(repeating: missing, count: owners.count))
         let recovering = try policy.evaluate(telemetry(time: 4))
         XCTAssertEqual(recovering.partition(for: owners), Array(repeating: recovering, count: owners.count))
-        XCTAssertEqual(try policy.evaluate(telemetry(time: 5)).partition(for: owners), grants)
+        XCTAssertEqual(try policy.evaluate(telemetry(time: 5)).partition(for: owners)?.map(\.optionalAdmission),
+                       grants.map(\.optionalAdmission))
     }
 
     func testWarningAndCriticalPressureOnlyRecommendOptionalActions() throws {
@@ -246,6 +247,36 @@ final class ResourcePressurePolicyTests: XCTestCase {
         XCTAssertEqual(critical.limitingOptionalAdmission(to: 50).residencyReduction,
                        .request(upToEstimatedBytes: 20),
                        "an owner admission limit must preserve an independent pressure trim request")
+    }
+
+    func testDecisionFreshnessUsesInclusiveMonotonicAgeAndPreservesPressureActions() throws {
+        var normalPolicy = try makePolicy()
+        let normal = normalPolicy.evaluate(try telemetry(time: 100))
+        XCTAssertEqual(normal.sampledAtMonotonicNanoseconds, 100)
+        XCTAssertTrue(normal.isFresh(at: 120, maximumAgeNanoseconds: 20))
+        XCTAssertFalse(normal.isFresh(at: 121, maximumAgeNanoseconds: 20))
+        XCTAssertFalse(normal.isFresh(at: 99, maximumAgeNanoseconds: 20))
+
+        let expiredNormal = normal.rejectingStaleTelemetry(at: 121, maximumAgeNanoseconds: 20)
+        XCTAssertEqual(expiredNormal.status, .telemetryUnavailable)
+        XCTAssertEqual(expiredNormal.priority, .normal)
+        XCTAssertEqual(expiredNormal.optionalAdmission, .deferAdmission(.telemetryUnavailable))
+        XCTAssertEqual(expiredNormal.residencyReduction, .none)
+
+        var warningPolicy = try makePolicy()
+        let warning = try warningPolicy.evaluate(telemetry(estimated: 60, resident: 60, time: 100))
+        let expiredWarning = warning.rejectingStaleTelemetry(at: 121, maximumAgeNanoseconds: 20)
+        XCTAssertEqual(expiredWarning.status, .telemetryUnavailable)
+        XCTAssertEqual(expiredWarning.priority, .warning)
+        XCTAssertEqual(expiredWarning.optionalAdmission, .deferAdmission(.telemetryUnavailable))
+        XCTAssertEqual(expiredWarning.residencyReduction, .request(upToEstimatedBytes: 20))
+
+        let futureWarning = warning.rejectingStaleTelemetry(at: 99, maximumAgeNanoseconds: 20)
+        XCTAssertEqual(futureWarning.status, .telemetryUnavailable)
+        XCTAssertEqual(futureWarning.priority, .normal,
+                       "a future-dated pressure level must not trigger a downgrade")
+        XCTAssertEqual(futureWarning.optionalAdmission, .deferAdmission(.telemetryUnavailable))
+        XCTAssertEqual(futureWarning.residencyReduction, .none)
     }
 
     func testRapidPressureChangesEscalateImmediatelyAndResetRecovery() throws {

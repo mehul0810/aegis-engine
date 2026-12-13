@@ -148,8 +148,47 @@ public struct ResourcePressurePolicy: Sendable {
         public let optionalAdmission: OptionalAdmission
         public let residencyReduction: ResidencyReduction
         public let recoverySamples: UInt32
+        public let sampledAtMonotonicNanoseconds: UInt64
 
         public static let maximumOwners = 32
+
+        /// Whether this decision's source sample is no older than the caller's inclusive limit.
+        /// A sample from the future is never fresh.
+        public func isFresh(at monotonicTimeNanoseconds: UInt64,
+                            maximumAgeNanoseconds: UInt64) -> Bool {
+            guard monotonicTimeNanoseconds >= sampledAtMonotonicNanoseconds else { return false }
+            return monotonicTimeNanoseconds - sampledAtMonotonicNanoseconds <= maximumAgeNanoseconds
+        }
+
+        /// Expired decisions preserve observed pressure and safe reduction requests while
+        /// blocking new admissions. Future-dated decisions are untrusted and become neutral
+        /// unavailable samples, also without granting admissions.
+        public func rejectingStaleTelemetry(at monotonicTimeNanoseconds: UInt64,
+                                            maximumAgeNanoseconds: UInt64) -> Decision {
+            guard !isFresh(at: monotonicTimeNanoseconds, maximumAgeNanoseconds: maximumAgeNanoseconds) else {
+                return self
+            }
+            let isFutureDated = monotonicTimeNanoseconds < sampledAtMonotonicNanoseconds
+            return Decision(priority: isFutureDated ? .normal : priority,
+                            observedPriority: isFutureDated ? .normal : observedPriority,
+                            activeSignals: isFutureDated ? [] : activeSignals,
+                            missingSignals: missingSignals,
+                            status: .telemetryUnavailable,
+                            optionalAdmission: .deferAdmission(.telemetryUnavailable),
+                            residencyReduction: isFutureDated ? .none : residencyReduction,
+                            recoverySamples: isFutureDated ? 0 : recoverySamples,
+                            sampledAtMonotonicNanoseconds: sampledAtMonotonicNanoseconds)
+        }
+
+        /// Fails closed when a timed consumer cannot provide an application timestamp.
+        /// Neither cached pressure nor caller-supplied reduction advice remains actionable.
+        func deferringAllOptionalWorkForUnavailableTelemetry() -> Decision {
+            Decision(priority: .normal, observedPriority: .normal, activeSignals: [],
+                     missingSignals: missingSignals, status: .telemetryUnavailable,
+                     optionalAdmission: .deferAdmission(.telemetryUnavailable),
+                     residencyReduction: .none, recoverySamples: 0,
+                     sampledAtMonotonicNanoseconds: sampledAtMonotonicNanoseconds)
+        }
 
         /// Split one sample once across owners, highest priority first. Admit in order,
         /// trim in reverse, and skip whole requests that cannot fit. Results correspond
@@ -198,13 +237,15 @@ public struct ResourcePressurePolicy: Sendable {
         private func scoped(_ admission: OptionalAdmission, _ reduction: ResidencyReduction) -> Decision {
             Decision(priority: priority, observedPriority: observedPriority,
                      activeSignals: activeSignals, missingSignals: missingSignals, status: status,
-                     optionalAdmission: admission, residencyReduction: reduction, recoverySamples: recoverySamples)
+                     optionalAdmission: admission, residencyReduction: reduction, recoverySamples: recoverySamples,
+                     sampledAtMonotonicNanoseconds: sampledAtMonotonicNanoseconds)
         }
 
         fileprivate init(priority: Priority, observedPriority: Priority,
                          activeSignals: Signals, missingSignals: Signals, status: Status,
                          optionalAdmission: OptionalAdmission,
-                         residencyReduction: ResidencyReduction, recoverySamples: UInt32) {
+                         residencyReduction: ResidencyReduction, recoverySamples: UInt32,
+                         sampledAtMonotonicNanoseconds: UInt64) {
             self.priority = priority
             self.observedPriority = observedPriority
             self.activeSignals = activeSignals
@@ -213,6 +254,7 @@ public struct ResourcePressurePolicy: Sendable {
             self.optionalAdmission = optionalAdmission
             self.residencyReduction = residencyReduction
             self.recoverySamples = recoverySamples
+            self.sampledAtMonotonicNanoseconds = sampledAtMonotonicNanoseconds
         }
     }
 
@@ -337,12 +379,14 @@ public struct ResourcePressurePolicy: Sendable {
                 recoverySamples = 0
                 return decision(residency: residency, observedPriority: observedPriority,
                                 activeSignals: activeSignals, missingSignals: missingSignals,
-                                complete: complete, recoveryPending: complete)
+                                complete: complete, recoveryPending: complete,
+                                sampledAtMonotonicNanoseconds: telemetry.monotonicTimeNanoseconds)
             }
             guard freshSample else {
                 return decision(residency: residency, observedPriority: observedPriority,
                                 activeSignals: activeSignals, missingSignals: missingSignals,
-                                complete: complete, recoveryPending: complete)
+                                complete: complete, recoveryPending: complete,
+                                sampledAtMonotonicNanoseconds: telemetry.monotonicTimeNanoseconds)
             }
 
             if recoverySamples < configuration.minimumRecoverySamples { recoverySamples += 1 }
@@ -361,12 +405,14 @@ public struct ResourcePressurePolicy: Sendable {
 
         return decision(residency: residency, observedPriority: observedPriority,
                         activeSignals: activeSignals, missingSignals: missingSignals,
-                        complete: complete, recoveryPending: complete && priority.rawValue > observedPriority.rawValue)
+                        complete: complete, recoveryPending: complete && priority.rawValue > observedPriority.rawValue,
+                        sampledAtMonotonicNanoseconds: telemetry.monotonicTimeNanoseconds)
     }
 
     private func decision(residency: ResourceResidencyBudgetSnapshot?,
                           observedPriority: Priority, activeSignals: Signals, missingSignals: Signals,
-                          complete: Bool, recoveryPending: Bool) -> Decision {
+                          complete: Bool, recoveryPending: Bool,
+                          sampledAtMonotonicNanoseconds: UInt64) -> Decision {
         let status: Status
         if observedPriority != .normal {
             status = .pressureDetected
@@ -411,7 +457,8 @@ public struct ResourcePressurePolicy: Sendable {
         return Decision(priority: priority, observedPriority: observedPriority,
                         activeSignals: activeSignals, missingSignals: missingSignals, status: status,
                         optionalAdmission: admission, residencyReduction: reduction,
-                        recoverySamples: recoverySamples)
+                        recoverySamples: recoverySamples,
+                        sampledAtMonotonicNanoseconds: sampledAtMonotonicNanoseconds)
     }
 }
 

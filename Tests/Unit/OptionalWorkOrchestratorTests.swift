@@ -58,8 +58,10 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
         XCTAssertFalse(blockedPhysics.physicsAdmissionGranted)
         XCTAssertEqual(blockedPhysics.physicsMaxChanges, 0)
         XCTAssertEqual(blockedPhysics.streamingAdmissionBytes, 15)
-        XCTAssertEqual(blockedPhysics.streamingPressureDecision(from: normal).optionalAdmission,
+        XCTAssertEqual(blockedPhysics.streamingPressureDecision(atMonotonicTimeNanoseconds: 1).optionalAdmission,
                        ResourcePressurePolicy.OptionalAdmission.allow(upToEstimatedBytes: 15))
+        XCTAssertEqual(blockedPhysics.streamingPressureDecision(from: normal).optionalAdmission,
+                       .allow(upToEstimatedBytes: 15), "the untimed compatibility API keeps its existing behavior")
 
         let atCapacity = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
             maximumPhysicsChanges: 1, cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
@@ -69,5 +71,107 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
                        "a body replacement begins with retirement and needs a fresh grant to promote")
         XCTAssertEqual(replacement.physicsMaxChanges, 1)
         XCTAssertEqual(replacement.streamingAdmissionBytes, 15)
+    }
+
+    func testTimestampedPlanRejectsStaleAndFuturePressureAndCPUSamples() throws {
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
+            maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
+            maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
+            maximumTotalLogicalBytes: 100, maximumLiveLeaseCount: 8))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)),
+            maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
+        var policy = ResourcePressurePolicy(configuration: config)
+        let budget = ResourceResidencyBudget(limits: limits)
+        let freshPressure = policy.evaluate(.init(residency: budget.snapshot, systemPressure: nil,
+                                                   monotonicTimeNanoseconds: 100))
+        let orchestrator = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
+            maximumPhysicsChanges: 2, cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
+
+        let fresh = try XCTUnwrap(orchestrator.plan(pressure: freshPressure, cpuRatio: 0.5,
+            cpuSampledAtMonotonicNanoseconds: 100, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 0,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertTrue(fresh.physicsAdmissionGranted, "a sample exactly at the age limit is fresh")
+        XCTAssertEqual(fresh.streamingAdmissionBytes, 10)
+        XCTAssertTrue(fresh.physicsGrant(atMonotonicTimeNanoseconds: 110).admissionGranted,
+                       "a grant remains valid at the inclusive freshness boundary")
+        XCTAssertEqual(fresh.physicsGrant(atMonotonicTimeNanoseconds: 110).maxAdmissions, 1)
+        XCTAssertFalse(fresh.physicsGrant(atMonotonicTimeNanoseconds: 111).admissionGranted,
+                        "a cached plan cannot authorize physics after its samples expire")
+        XCTAssertEqual(fresh.physicsGrant(atMonotonicTimeNanoseconds: 111).maxAdmissions, 0,
+                       "an expired plan carries an explicit zero-admission cap")
+        XCTAssertEqual(fresh.streamingPressureDecision(from: freshPressure).optionalAdmission,
+                       .deferAdmission(.telemetryUnavailable),
+                       "a timed plan's compatibility API cannot bypass use-time freshness")
+        XCTAssertEqual(fresh.physicsGrant(atMonotonicTimeNanoseconds: 111).maxActive, 0,
+                       "expiry removes only the body admission from the cached target")
+        let expiredStreaming = fresh.streamingPressureDecision(atMonotonicTimeNanoseconds: 111)
+        XCTAssertEqual(expiredStreaming.optionalAdmission, .deferAdmission(.telemetryUnavailable),
+                       "a cached streaming decision must be revalidated when applied")
+        XCTAssertEqual(expiredStreaming.residencyReduction, .none)
+
+        let staleCPU = try XCTUnwrap(orchestrator.plan(pressure: freshPressure, cpuRatio: 0.5,
+            cpuSampledAtMonotonicNanoseconds: 89, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 0,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertFalse(staleCPU.physicsAdmissionGranted)
+        XCTAssertEqual(staleCPU.streamingAdmissionBytes, 0)
+        XCTAssertEqual(staleCPU.streamingAdmissionDeferral, .telemetryUnavailable)
+
+        let staleCriticalCPU = try XCTUnwrap(orchestrator.plan(pressure: freshPressure, cpuRatio: 1.2,
+            cpuSampledAtMonotonicNanoseconds: 89, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 4,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertFalse(staleCriticalCPU.physicsAdmissionGranted)
+        XCTAssertEqual(staleCriticalCPU.physicsMaxActive, 0,
+                       "an expired high CPU sample continues bounded reduction without new admissions")
+        XCTAssertEqual(staleCriticalCPU.streamingAdmissionBytes, 0)
+
+        var stalePolicy = ResourcePressurePolicy(configuration: config)
+        let stalePressure = stalePolicy.evaluate(.init(residency: budget.snapshot, systemPressure: nil,
+                                                        monotonicTimeNanoseconds: 89))
+        let oldPressure = try XCTUnwrap(orchestrator.plan(pressure: stalePressure, cpuRatio: 0.5,
+            cpuSampledAtMonotonicNanoseconds: 100, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 0,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertFalse(oldPressure.physicsAdmissionGranted)
+        XCTAssertEqual(oldPressure.streamingAdmissionBytes, 0)
+        XCTAssertEqual(oldPressure.streamingPressureDecision(atMonotonicTimeNanoseconds: 100).optionalAdmission,
+                       .deferAdmission(.telemetryUnavailable))
+
+        let warningEstimate = try XCTUnwrap(ResourceResidencyEstimate(logicalByteCount: 60,
+                                                                       estimatedByteCount: 60))
+        let warningLease = try budget.admit(warningEstimate, to: .resident)
+        var futurePolicy = ResourcePressurePolicy(configuration: config)
+        let futureWarning = futurePolicy.evaluate(.init(residency: budget.snapshot, systemPressure: nil,
+                                                         monotonicTimeNanoseconds: 101))
+        let futurePressurePlan = try XCTUnwrap(orchestrator.plan(pressure: futureWarning, cpuRatio: 0.5,
+            cpuSampledAtMonotonicNanoseconds: 100, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 4,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertEqual(futurePressurePlan.physicsMaxActive, 4,
+                       "a future pressure sample must not trigger a downgrade")
+        XCTAssertEqual(futurePressurePlan.streamingAdmissionBytes, 0)
+        XCTAssertEqual(futurePressurePlan.streamingAdmissionDeferral, .telemetryUnavailable)
+        XCTAssertEqual(futurePressurePlan.streamingPressureDecision(atMonotonicTimeNanoseconds: 100).optionalAdmission,
+                       .deferAdmission(.telemetryUnavailable))
+        XCTAssertEqual(futurePressurePlan.streamingPressureDecision(atMonotonicTimeNanoseconds: 100).residencyReduction, .none,
+                       "a future pressure sample cannot evict resident streaming content")
+        let futureCompatibilityDecision = futurePressurePlan.streamingPressureDecision(from: futureWarning)
+        XCTAssertEqual(futureCompatibilityDecision.priority, .normal)
+        XCTAssertEqual(futureCompatibilityDecision.status, .telemetryUnavailable)
+        XCTAssertEqual(futureCompatibilityDecision.optionalAdmission, .deferAdmission(.telemetryUnavailable))
+        XCTAssertEqual(futureCompatibilityDecision.residencyReduction, .none,
+                       "the untimestamped compatibility API cannot forward a future sample's trim request")
+        XCTAssertTrue(budget.release(warningLease))
+
+        let futureCPU = try XCTUnwrap(orchestrator.plan(pressure: freshPressure, cpuRatio: 0.5,
+            cpuSampledAtMonotonicNanoseconds: 101, atMonotonicTimeNanoseconds: 100,
+            maximumSampleAgeNanoseconds: 10, activePhysics: 0,
+            physicsAdmissionBytes: 10, streamingAdmissionBytes: 10))
+        XCTAssertFalse(futureCPU.physicsAdmissionGranted)
+        XCTAssertEqual(futureCPU.streamingAdmissionDeferral, .telemetryUnavailable)
     }
 }

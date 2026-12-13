@@ -45,10 +45,12 @@ final class NativeResourcePressureMonitorTests: XCTestCase, @unchecked Sendable 
         let readings = LockedReadings()
         let monitor = Monitor(budget: budget, policy: policy, source: nil) { readings.next() }
         let peak = try XCTUnwrap(monitor.observe(at: 0))
+        XCTAssertEqual(peak.decision.sampledAtMonotonicNanoseconds, peak.monotonicTimeNanoseconds)
         XCTAssertEqual(peak.decision.activeSignals, [.metalAllocation, .processFootprint])
         XCTAssertEqual(peak.decision.priority, .critical)
         XCTAssertEqual(monitor.sample(at: 5)?.recoverySamples, 1)
         let missing = try XCTUnwrap(monitor.observe(at: 10))
+        XCTAssertEqual(missing.decision.sampledAtMonotonicNanoseconds, missing.monotonicTimeNanoseconds)
         XCTAssertNil(missing.residency.processPhysicalFootprintBytes)
         XCTAssertEqual(missing.residency.peakProcessPhysicalFootprintBytes, 300)
         XCTAssertEqual(missing.residency.metalDeviceAllocationBytes, 90)

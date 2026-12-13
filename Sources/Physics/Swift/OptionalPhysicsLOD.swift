@@ -8,9 +8,12 @@ public final class OptionalPhysicsLOD<ID: Hashable> {
     public struct Grant: Sendable {
         public let maxActive: Int
         public let maxChanges: Int
-        public init(maxActive: Int, maxChanges: Int) {
+        /// Optional cap on body creation this tick. Nil preserves legacy target-only behavior.
+        public let maxAdmissions: Int?
+        public init(maxActive: Int, maxChanges: Int, maxAdmissions: Int? = nil) {
             self.maxActive = maxActive
             self.maxChanges = maxChanges
+            self.maxAdmissions = maxAdmissions
         }
     }
     public struct Result: Sendable {
@@ -82,7 +85,10 @@ public final class OptionalPhysicsLOD<ID: Hashable> {
     /// current count may take multiple ticks to enforce.
     public func update(observer: SIMD3<Float>, grant: Grant) throws -> Result {
         guard Self.validPosition(observer), (0...capacity).contains(grant.maxActive),
-              (0...capacity * 2).contains(grant.maxChanges) else { throw Failure.invalidInput }
+              (0...capacity * 2).contains(grant.maxChanges),
+              grant.maxAdmissions.map({ (0...capacity).contains($0) }) ?? true else {
+            throw Failure.invalidInput
+        }
         for id in entries.keys {
             guard var entry = entries[id], let body = entry.body else { continue }
             let state = try world.transform(of: body)
@@ -111,7 +117,8 @@ public final class OptionalPhysicsLOD<ID: Hashable> {
         }
         var active = entries.values.reduce(0) { $0 + ($1.body == nil ? 0 : 1) }
         var admissionFailed = false
-        for id in ordered where changes < grant.maxChanges && active < grant.maxActive && selected.contains(id) {
+        for id in ordered where changes < grant.maxChanges && active < grant.maxActive &&
+                promoted < (grant.maxAdmissions ?? capacity) && selected.contains(id) {
             guard var entry = entries[id], entry.body == nil else { continue }
             var staged: PhysicsBody?
             do {

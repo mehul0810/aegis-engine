@@ -282,33 +282,45 @@ extension InteractionSimulation {
         let request = Stream.Request(id: 1, origin: origin, residentBytes: 10)
         let deferredRequest = Stream.Request(id: 2, origin: origin, residentBytes: 10)
         let cpuDeferredRequest = Stream.Request(id: 3, origin: origin, residentBytes: 10)
-        guard let normal = orchestrator.plan(pressure: pressure, cpuRatio: 0.5, activePhysics: 0,
+        guard let normal = orchestrator.plan(pressure: pressure, cpuRatio: 0.5,
+                                             cpuSampledAtMonotonicNanoseconds: 1,
+                                             atMonotonicTimeNanoseconds: 1,
+                                             maximumSampleAgeNanoseconds: 0, activePhysics: 0,
                                              physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
               normal.streamingAdmissionBytes == 10,
-              normal.streamingPressureDecision(from: pressure).optionalAdmission == .allow(upToEstimatedBytes: 10) else {
+              normal.streamingPressureDecision(atMonotonicTimeNanoseconds: 1).optionalAdmission ==
+                .allow(upToEstimatedBytes: 10) else {
             throw Failure.verificationFailed
         }
+        let normalGrant = normal.physicsGrant(atMonotonicTimeNanoseconds: 1)
+        guard normalGrant.admissionGranted else { throw Failure.verificationFailed }
         let admitted = try lod.update(observer: .zero,
-                                      grant: .init(maxActive: normal.physicsMaxActive,
-                                                   maxChanges: normal.physicsMaxChanges))
+                                      grant: .init(maxActive: normalGrant.maxActive,
+                                                   maxChanges: normalGrant.maxChanges,
+                                                   maxAdmissions: normalGrant.maxAdmissions))
         guard admitted.active == 1 else { throw Failure.verificationFailed }
         try await stream.update(required: [], optional: [request],
-                                pressure: normal.streamingPressureDecision(from: pressure))
+                                pressure: normal.streamingPressureDecision(atMonotonicTimeNanoseconds: 1))
         await stream.waitForLoads()
         let stressedPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                        monotonicTimeNanoseconds: 2))
         guard await stream.payload(for: request) == 1,
-              let replacement = orchestrator.plan(pressure: stressedPressure, cpuRatio: 0.5, activePhysics: 1,
+              let replacement = orchestrator.plan(pressure: stressedPressure, cpuRatio: 0.5,
+                                                cpuSampledAtMonotonicNanoseconds: 2,
+                                                atMonotonicTimeNanoseconds: 2,
+                                                maximumSampleAgeNanoseconds: 0, activePhysics: 1,
                                                 physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
               !replacement.physicsAdmissionGranted,
               replacement.physicsMaxChanges == 1,
               replacement.streamingAdmissionBytes == 10 else { throw Failure.verificationFailed }
         try await stream.update(required: [], optional: [request, deferredRequest],
-                                pressure: replacement.streamingPressureDecision(from: stressedPressure))
+                                pressure: replacement.streamingPressureDecision(atMonotonicTimeNanoseconds: 2))
         await stream.waitForLoads()
+        let replacementGrant = replacement.physicsGrant(atMonotonicTimeNanoseconds: 2)
         let retired = try lod.update(observer: [10, 0, 0],
-                                     grant: .init(maxActive: replacement.physicsMaxActive,
-                                                  maxChanges: replacement.physicsMaxChanges))
+                                     grant: .init(maxActive: replacementGrant.maxActive,
+                                                  maxChanges: replacementGrant.maxChanges,
+                                                  maxAdmissions: replacementGrant.maxAdmissions))
         guard retired.active == 0, retired.demoted == 1,
               try lod.activeBody(for: 1) == nil, try lod.activeBody(for: 2) == nil,
               await stream.payload(for: request) == 1,
@@ -316,25 +328,36 @@ extension InteractionSimulation {
 
         let promotionPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                         monotonicTimeNanoseconds: 3))
-        guard let promotion = orchestrator.plan(pressure: promotionPressure, cpuRatio: 0.5, activePhysics: 0,
+        guard let promotion = orchestrator.plan(pressure: promotionPressure, cpuRatio: 0.5,
+                                                 cpuSampledAtMonotonicNanoseconds: 3,
+                                                 atMonotonicTimeNanoseconds: 3,
+                                                 maximumSampleAgeNanoseconds: 0, activePhysics: 0,
                                                  physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
               promotion.physicsAdmissionGranted else { throw Failure.verificationFailed }
+        let promotionGrant = promotion.physicsGrant(atMonotonicTimeNanoseconds: 3)
+        guard promotionGrant.admissionGranted else { throw Failure.verificationFailed }
         let promoted = try lod.update(observer: [10, 0, 0],
-                                      grant: .init(maxActive: promotion.physicsMaxActive,
-                                                   maxChanges: promotion.physicsMaxChanges))
+                                      grant: .init(maxActive: promotionGrant.maxActive,
+                                                   maxChanges: promotionGrant.maxChanges,
+                                                   maxAdmissions: promotionGrant.maxAdmissions))
         guard promoted.active == 1, try lod.activeBody(for: 1) == nil,
               try lod.activeBody(for: 2) != nil else { throw Failure.verificationFailed }
 
         let cpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                  monotonicTimeNanoseconds: 4))
-        guard let stressed = orchestrator.plan(pressure: cpuPressure, cpuRatio: 1.2, activePhysics: 1,
+        guard let stressed = orchestrator.plan(pressure: cpuPressure, cpuRatio: 1.2,
+                                                cpuSampledAtMonotonicNanoseconds: 4,
+                                                atMonotonicTimeNanoseconds: 4,
+                                                maximumSampleAgeNanoseconds: 0, activePhysics: 1,
                                                 physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
               stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
+        let stressedGrant = stressed.physicsGrant(atMonotonicTimeNanoseconds: 4)
         let reduced = try lod.update(observer: [10, 0, 0],
-                                     grant: .init(maxActive: stressed.physicsMaxActive,
-                                                  maxChanges: stressed.physicsMaxChanges))
+                                     grant: .init(maxActive: stressedGrant.maxActive,
+                                                  maxChanges: stressedGrant.maxChanges,
+                                                  maxAdmissions: stressedGrant.maxAdmissions))
         try await stream.update(required: [], optional: [request, deferredRequest, cpuDeferredRequest],
-                                pressure: stressed.streamingPressureDecision(from: cpuPressure))
+                                pressure: stressed.streamingPressureDecision(atMonotonicTimeNanoseconds: 4))
         await stream.waitForLoads()
         guard reduced.active == 0, try world.transform(of: mandatory).position.y == -2,
               await stream.payload(for: request) == 1,

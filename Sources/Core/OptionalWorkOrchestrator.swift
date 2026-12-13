@@ -3,18 +3,96 @@
 /// admission decisions, not physical memory freed or reserved.
 public struct OptionalWorkOrchestrator: Sendable {
     public struct Plan: Equatable, Sendable {
+        public struct PhysicsGrant: Equatable, Sendable {
+            public let maxActive: Int
+            public let maxChanges: Int
+            public let maxAdmissions: Int
+            public let admissionGranted: Bool
+        }
+
+        /// Point-in-time physics target. Timed-plan consumers apply `physicsGrant(atMonotonicTimeNanoseconds:)`.
         public let physicsMaxActive: Int
         public let physicsMaxChanges: Int
+        /// Point-in-time streaming share. Timed-plan consumers apply
+        /// `streamingPressureDecision(atMonotonicTimeNanoseconds:)`.
         public let streamingAdmissionBytes: UInt64
         public let streamingAdmissionDeferral: ResourcePressurePolicy.AdmissionDeferral
+        /// Point-in-time result; revalidate it with `physicsGrant(atMonotonicTimeNanoseconds:)` before use.
         public let physicsAdmissionGranted: Bool
+        private let streamingPressureBasis: ResourcePressurePolicy.Decision
+        private let cpuSampledAtMonotonicNanoseconds: UInt64?
+        private let maximumSampleAgeNanoseconds: UInt64?
 
-        /// Applies the shared plan's bounded streaming share to the memory policy.
-        /// Existing resident trim requests and non-normal memory decisions are preserved.
+        fileprivate init(physicsMaxActive: Int, physicsMaxChanges: Int,
+                         streamingAdmissionBytes: UInt64,
+                         streamingAdmissionDeferral: ResourcePressurePolicy.AdmissionDeferral,
+                         physicsAdmissionGranted: Bool,
+                         streamingPressureBasis: ResourcePressurePolicy.Decision,
+                         cpuSampledAtMonotonicNanoseconds: UInt64?,
+                         maximumSampleAgeNanoseconds: UInt64?) {
+            self.physicsMaxActive = physicsMaxActive
+            self.physicsMaxChanges = physicsMaxChanges
+            self.streamingAdmissionBytes = streamingAdmissionBytes
+            self.streamingAdmissionDeferral = streamingAdmissionDeferral
+            self.physicsAdmissionGranted = physicsAdmissionGranted
+            self.streamingPressureBasis = streamingPressureBasis
+            self.cpuSampledAtMonotonicNanoseconds = cpuSampledAtMonotonicNanoseconds
+            self.maximumSampleAgeNanoseconds = maximumSampleAgeNanoseconds
+        }
+
+        /// Revalidates both inputs when the grant is applied, then narrows the memory policy's
+        /// admission. Existing resident reduction requests are retained from the pressure owner.
+        public func streamingPressureDecision(atMonotonicTimeNanoseconds now: UInt64)
+            -> ResourcePressurePolicy.Decision {
+            let pressure: ResourcePressurePolicy.Decision
+            let cpuSampleIsFresh: Bool
+            if let maximumSampleAgeNanoseconds {
+                pressure = streamingPressureBasis.rejectingStaleTelemetry(
+                    at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds)
+                if let cpuSampledAtMonotonicNanoseconds, now >= cpuSampledAtMonotonicNanoseconds {
+                    cpuSampleIsFresh = now - cpuSampledAtMonotonicNanoseconds <= maximumSampleAgeNanoseconds
+                } else {
+                    cpuSampleIsFresh = false
+                }
+            } else {
+                pressure = streamingPressureBasis
+                cpuSampleIsFresh = true
+            }
+            let admissionLimit = cpuSampleIsFresh ? streamingAdmissionBytes : 0
+            let deferral = cpuSampleIsFresh ? streamingAdmissionDeferral : .telemetryUnavailable
+            return pressure.limitingOptionalAdmission(to: admissionLimit, whenEmpty: deferral)
+        }
+
+        /// Compatibility overload for untimed plans. Timed plans return neutral unavailable
+        /// telemetry because this signature has no timestamp for applying freshness checks.
         public func streamingPressureDecision(from pressure: ResourcePressurePolicy.Decision)
             -> ResourcePressurePolicy.Decision {
-            pressure.limitingOptionalAdmission(to: streamingAdmissionBytes,
-                                              whenEmpty: streamingAdmissionDeferral)
+            guard maximumSampleAgeNanoseconds == nil else {
+                return pressure.deferringAllOptionalWorkForUnavailableTelemetry()
+            }
+            return pressure.limitingOptionalAdmission(to: streamingAdmissionBytes,
+                                                       whenEmpty: streamingAdmissionDeferral)
+        }
+
+        /// Returns the physics target for the current control tick. An expired timed plan
+        /// can keep its reduction target but cannot authorize a new body admission.
+        public func physicsGrant(atMonotonicTimeNanoseconds now: UInt64) -> PhysicsGrant {
+            let samplesAreFresh: Bool
+            if let maximumSampleAgeNanoseconds {
+                samplesAreFresh = streamingPressureBasis.isFresh(
+                    at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds) &&
+                    (cpuSampledAtMonotonicNanoseconds.map {
+                        now >= $0 && now - $0 <= maximumSampleAgeNanoseconds
+                    } ?? false)
+            } else {
+                samplesAreFresh = true
+            }
+            let admission = physicsAdmissionGranted && samplesAreFresh
+            let maxActive = admission || !physicsAdmissionGranted
+                ? physicsMaxActive
+                : max(0, physicsMaxActive - 1)
+            return PhysicsGrant(maxActive: maxActive, maxChanges: physicsMaxChanges,
+                                maxAdmissions: admission ? 1 : 0, admissionGranted: admission)
         }
     }
     public let maximumPhysicsBodies: Int
@@ -35,12 +113,21 @@ public struct OptionalWorkOrchestrator: Sendable {
         self.cpuCriticalRatio = cpuCriticalRatio
     }
 
-    /// A missing CPU measurement defers new optional work. A physics estimate is
-    /// for one whole body and is prioritized over the one streaming request.
-    /// A lower active limit may take several ticks when changes are constrained.
+    /// A missing CPU measurement defers new optional work. This overload assumes the
+    /// caller has already established that both samples are current.
     public func plan(pressure: ResourcePressurePolicy.Decision, cpuRatio: Double?,
                      activePhysics: Int, physicsAdmissionBytes: UInt64,
                      streamingAdmissionBytes: UInt64) -> Plan? {
+        plan(pressure: pressure, cpuRatio: cpuRatio, cpuSampleIsFresh: true,
+             cpuSampledAtMonotonicNanoseconds: nil, maximumSampleAgeNanoseconds: nil,
+             activePhysics: activePhysics, physicsAdmissionBytes: physicsAdmissionBytes,
+             streamingAdmissionBytes: streamingAdmissionBytes)
+    }
+
+    private func plan(pressure: ResourcePressurePolicy.Decision, cpuRatio: Double?,
+                      cpuSampleIsFresh: Bool, cpuSampledAtMonotonicNanoseconds: UInt64?,
+                      maximumSampleAgeNanoseconds: UInt64?, activePhysics: Int,
+                      physicsAdmissionBytes: UInt64, streamingAdmissionBytes: UInt64) -> Plan? {
         guard (0...maximumPhysicsBodies).contains(activePhysics),
               cpuRatio.map({ $0.isFinite && $0 >= 0 && $0 <= 10 }) ?? true else { return nil }
         let cpuCritical = cpuRatio.map { $0 >= cpuCriticalRatio } ?? false
@@ -53,7 +140,7 @@ public struct OptionalWorkOrchestrator: Sendable {
         // retire a superseded body and request a fresh grant for its replacement later.
         let canChangePhysics = maximumPhysicsChanges > 0
         let canAdmitPhysics = canChangePhysics && activePhysics < target && physicsAdmissionBytes > 0 &&
-            cpuRatio != nil && !cpuWarning && !critical
+            cpuRatio != nil && cpuSampleIsFresh && !cpuWarning && !critical
         guard let shares = pressure.partition(for: [
             .init(admissionBytes: canAdmitPhysics ? physicsAdmissionBytes : 0),
             .init(admissionBytes: streamingAdmissionBytes)
@@ -80,7 +167,7 @@ public struct OptionalWorkOrchestrator: Sendable {
         }
         let stream: UInt64
         let streamDeferral: ResourcePressurePolicy.AdmissionDeferral
-        if cpuRatio == nil {
+        if cpuRatio == nil || (!cpuSampleIsFresh && !cpuWarning && !critical) {
             stream = 0
             streamDeferral = .telemetryUnavailable
         } else if cpuWarning || critical {
@@ -99,6 +186,39 @@ public struct OptionalWorkOrchestrator: Sendable {
         }
         return Plan(physicsMaxActive: permitted, physicsMaxChanges: changes,
                     streamingAdmissionBytes: stream, streamingAdmissionDeferral: streamDeferral,
-                    physicsAdmissionGranted: canAdmit && changes > 0 && excess == 0 && permitted > 0)
+                    physicsAdmissionGranted: canAdmit && changes > 0 && excess == 0 && permitted > 0,
+                    streamingPressureBasis: pressure,
+                    cpuSampledAtMonotonicNanoseconds: cpuSampledAtMonotonicNanoseconds,
+                    maximumSampleAgeNanoseconds: maximumSampleAgeNanoseconds)
+    }
+
+    /// Plans from timestamped measurements. Freshness uses the same injected monotonic
+    /// clock as the resource policy. Expired samples block admissions while retaining
+    /// prior warning or critical reductions. Future-dated samples are treated as unavailable.
+    public func plan(pressure: ResourcePressurePolicy.Decision, cpuRatio: Double?,
+                     cpuSampledAtMonotonicNanoseconds: UInt64?,
+                     atMonotonicTimeNanoseconds now: UInt64,
+                     maximumSampleAgeNanoseconds: UInt64,
+                     activePhysics: Int, physicsAdmissionBytes: UInt64,
+                     streamingAdmissionBytes: UInt64) -> Plan? {
+        guard cpuRatio.map({ $0.isFinite && $0 >= 0 && $0 <= 10 }) ?? true else { return nil }
+        let currentPressure = pressure.rejectingStaleTelemetry(
+            at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds)
+        let currentCPURatio: Double?
+        let cpuSampleIsFresh: Bool
+        if let cpuRatio, let cpuSampledAtMonotonicNanoseconds,
+           now >= cpuSampledAtMonotonicNanoseconds {
+            currentCPURatio = cpuRatio
+            cpuSampleIsFresh = now - cpuSampledAtMonotonicNanoseconds <= maximumSampleAgeNanoseconds
+        } else {
+            currentCPURatio = nil
+            cpuSampleIsFresh = false
+        }
+        return plan(pressure: currentPressure, cpuRatio: currentCPURatio,
+                    cpuSampleIsFresh: cpuSampleIsFresh,
+                    cpuSampledAtMonotonicNanoseconds: cpuSampledAtMonotonicNanoseconds,
+                    maximumSampleAgeNanoseconds: maximumSampleAgeNanoseconds,
+                    activePhysics: activePhysics, physicsAdmissionBytes: physicsAdmissionBytes,
+                    streamingAdmissionBytes: streamingAdmissionBytes)
     }
 }
