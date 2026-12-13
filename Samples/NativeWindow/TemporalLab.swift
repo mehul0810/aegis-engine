@@ -148,6 +148,18 @@ enum TemporalLab {
         guard encoder.encode(renderer: renderer, input: .explicit(scene.snapshot), frame: smallFrame, slot: 0,
                              command: pending, elapsed: 1 / 60) == .scene else { throw RenderError.resources }
         pending.commit()
+        // The first command cannot finish until the gate opens. Encode the
+        // next frame on the same queue without waiting or reusing its jitter.
+        guard let overlap = renderer.queue.makeCommandBuffer(),
+              let overlapFrame = NativeStreetFrameAttachments(pass: small.makeScenePass(),
+                  drawableTexture: small.output, device: device),
+              encoder.encode(renderer: renderer, input: .explicit(scene.snapshot), frame: overlapFrame,
+                  slot: 1, command: overlap, elapsed: 1 / 60) == .scene,
+              !encoder.usedTemporalPreviousFrame else {
+            throw RenderError.badCommand("Pending predecessor supplied temporal history")
+        }
+        try small.encodeReadback(overlap)
+        overlap.commit()
         guard encoder.encode(renderer: renderer, input: .explicit(scene.snapshot), frame: largeFrame, slot: 1,
                              command: blocked, elapsed: 1 / 60) == .rejected else {
             throw RenderError.badCommand("Native temporal resize reused resources with pending GPU work")
@@ -155,7 +167,11 @@ enum TemporalLab {
         encoder.abandonUnsubmitted(blocked)
         gate.signaledValue = 1
         pending.waitUntilCompleted()
-        guard pending.status == .completed else { throw RenderError.resources }
+        overlap.waitUntilCompleted()
+        guard pending.status == .completed, overlap.status == .completed,
+              Data(bytes: small.readback.contents(), count: small.readback.length) == first.pixels else {
+            throw RenderError.badCommand("Pending predecessor did not restart temporal jitter")
+        }
         let resumedResize = try draw(scene.snapshot, to: resized)
         guard !resumedResize.paired, resumedResize.contributed == 0, resumedResize.pixels == newSize.pixels else {
             throw RenderError.badCommand("Native temporal resize did not recover after GPU completion")
@@ -175,7 +191,7 @@ enum TemporalLab {
             throw RenderError.badCommand("Native temporal history crossed a gameplay frame")
         }
         return try JSONSerialization.data(withJSONObject: [
-            "gameplayBypassExact": true,
+            "pendingPredecessorExact": true, "gameplayBypassExact": true,
             "initialContributed": first.contributed, "pairedContributed": blended.contributed,
             "resetExact": reset.pixels == first.pixels, "abandonedExact": recovered.pixels == first.pixels,
             "resizeInitialContributed": newSize.contributed, "resizePairedContributed": pairedResize.contributed,

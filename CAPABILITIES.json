@@ -376,7 +376,7 @@
       "id": "temporal_reconstruction_and_metalfx",
       "area": "rendering",
       "summary": "Static and rigid history feed an opt-in native HDR temporal lab. Offscreen references include mixed-scene controls and MetalFX encodes. Serial HDR spatial passes include legacy and Metal 4 MetalFX APIs with an HDR device readback test.",
-      "limitations": "The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.",
+      "limitations": "The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.",
       "evidence": [
         "Benchmarks/GPU/MetalFXPilot.swift",
         "Sources/Render/HDRSpatialUpscalePass.swift",

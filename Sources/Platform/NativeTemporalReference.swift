@@ -67,6 +67,7 @@ final class NativeTemporalReference {
                 command: any MTLCommandBuffer) throws -> (any MTLTexture)? {
         guard let scene = pass.copy() as? MTLRenderPassDescriptor else { return nil }
         let color = raw[slot]
+        if !diagnostic.canReuse(previous) { reset() }
         let shift = Self.shifts[phase]
         scene.colorAttachments[0].texture = color
         scene.depthAttachment.storeAction = .store

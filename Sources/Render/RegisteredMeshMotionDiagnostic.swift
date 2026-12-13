@@ -36,6 +36,13 @@ package final class RegisteredMeshMotionDiagnostic {
     private let framesInFlight: Int
     let sampledSurface: [any MTLTexture]
 
+    /// Check before choosing jitter. A false result must also discard the
+    /// receipt so completion during encoding cannot pair a reset frame.
+    package func canReuse(_ previous: Frame?) -> Bool {
+        guard let latest else { return false }
+        return latestIsUsable && latest.command.status == .completed && previous?.ticket === latest.ticket
+    }
+
     /// Only the latest completed receipt can supply history. A queued predecessor
     /// reserves its slot and causes the new command to use current-only output.
     func prepare(previous: Frame?, command: any MTLCommandBuffer) -> (previous: Frame?, slot: Int)? {
@@ -45,7 +52,7 @@ package final class RegisteredMeshMotionDiagnostic {
                 pendingCommand.status != .notEnqueued && pendingCommand.status != .enqueued
         }) else { return nil }
         guard let latest else { return (nil, 0) }
-        let usable = latestIsUsable && latest.command.status == .completed && previous?.ticket === latest.ticket
+        let usable = canReuse(previous)
         latestIsUsable = false
         return (usable ? previous : nil, 1 - latest.slot)
     }
