@@ -6,6 +6,29 @@ import simd
 import XCTest
 
 final class StreetDiffuseEnvironmentProbeTests: XCTestCase {
+    func testRotatedProbeMatchesRotatedSurfaceNormals() throws {
+        var pixels: [SIMD3<Float>] = []
+        for i in 0..<512 {
+            let red = Float((i * 7) % 19) / Float(19)
+            let green = Float((i * 3) % 11) / Float(11)
+            let blue = Float(i % 13) / Float(13)
+            pixels.append(SIMD3<Float>(red, green, blue))
+        }
+        let original = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 32, height: 16, linearRGB: pixels))
+        let angle: Float = 0.73
+        let rotated = try XCTUnwrap(original.rotatedAroundY(radians: angle))
+        let c = cos(angle), s = sin(angle)
+        let normals: [SIMD3<Float>] = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.4, 0.7, -0.3], [-0.5, 0.1, 0.9]]
+        for normal in normals {
+            let inverse = SIMD3<Float>(c * normal.x + s * normal.z, normal.y, -s * normal.x + c * normal.z)
+            let expected = try XCTUnwrap(original.diffuseRadiance(normal: inverse))
+            let actual = try XCTUnwrap(rotated.diffuseRadiance(normal: normal))
+            for index in 0..<3 { XCTAssertEqual(actual[index], expected[index], accuracy: 0.00001) }
+        }
+        XCTAssertEqual(original.rotatedAroundY(radians: 0), original)
+        XCTAssertNil(original.rotatedAroundY(radians: .nan))
+        XCTAssertNil(original.rotatedAroundY(radians: 100_001))
+    }
     func testConstantEnvironmentIsDirectionIndependent() throws {
         let color = SIMD3<Float>(1.25, 2.0, 0.5)
         let pixels = [SIMD3<Float>](repeating: color, count: 32 * 16)

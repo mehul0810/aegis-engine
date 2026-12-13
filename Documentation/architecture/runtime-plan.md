@@ -80,3 +80,6 @@ contacts, controllers, ragdolls, optional collision detail and scratch recovery.
 
 [ADR 0173](../adr/0173-open-world-production-primitives.md) records the
 research, bounded interaction primitives and remaining production gates.
+
+[ADR 0174](../adr/0174-material-normal-and-probe-rotation.md) describes
+scaled street normals and opt-in diffuse probe rotation.

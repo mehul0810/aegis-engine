@@ -78,6 +78,32 @@ public struct StreetDiffuseEnvironmentProbe: Equatable, Sendable {
         })
     }
 
+    /// Rotates incoming environment lighting around world Y without resampling
+    /// the source image. Positive radians turn +X toward +Z. The nine L2 SH
+    /// coefficients are transformed directly, including the quadratic terms.
+    public func rotatedAroundY(radians: Float) -> Self? {
+        guard radians.isFinite, abs(radians) <= 100_000 else { return nil }
+        if radians == 0 { return self }
+        let c = cos(radians), s = sin(radians)
+        let old = shaderCoefficients
+        var value = old
+        value[3] = c * old[3] - s * old[2]
+        value[2] = s * old[3] + c * old[2]
+        value[4] = c * old[4] - s * old[5]
+        value[5] = s * old[4] + c * old[5]
+        let a = -0.31539156525252005 * old[6] + 0.5462742152960396 * old[8]
+        let b = 0.5462742152960396 * old[7]
+        let d = 0.6307831305050401 * old[6]
+        let yy = -0.31539156525252005 * old[6] - 0.5462742152960396 * old[8]
+        let xxNew = c*c*a + s*s*d - 2*c*s*b
+        let zzNew = s*s*a + c*c*d + 2*c*s*b
+        let xzNew = c*s*(a-d) + (c*c-s*s)*b
+        value[6] = zzNew / 0.6307831305050401
+        value[8] = (xxNew - yy) / 1.0925484305920792
+        value[7] = xzNew / 0.5462742152960396
+        return Self(shaderCoefficients: value)
+    }
+
     /// Evaluates the normalized diffuse response, E/π, for a world-space surface normal.
     /// High-frequency negative lobes from the finite SH projection are clamped to black.
     public func diffuseRadiance(normal: SIMD3<Float>) -> SIMD3<Float>? {

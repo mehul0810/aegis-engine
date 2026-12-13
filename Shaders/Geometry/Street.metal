@@ -41,6 +41,13 @@ struct DirectionalShadow {
 struct Environment { float4 upper; float4 lower; };
 struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
+static float3 instance_normal(float3 normal, float3 scale) {
+    bool3 collapsed = abs(scale) < 1e-8f;
+    float3 safeScale = select(scale, float3(1), collapsed);
+    float3 result = normal * select(1.0f / safeScale, float3(0), collapsed);
+    return dot(result, result) < 1e-8f ? normal : result;
+}
+
 vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
                             const device Vertex *mesh [[buffer(0)]],
                             const device Instance *instances [[buffer(1)]],
@@ -51,7 +58,9 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     float sn = sin(prop.originHeading.w);
     float cs = cos(prop.originHeading.w);
     float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
-    float3 n = meshVertex.normal.xyz;
+    // A normal transforms by the inverse transpose. This matters for
+    // sloped surfaces when the instance has different scales on each axis.
+    float3 n = normalize(instance_normal(meshVertex.normal.xyz, prop.scaleMaterial.xyz));
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
@@ -116,8 +125,10 @@ vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance
     float3 local = meshVertex.point.xyz * prop.scaleMaterial.xyz;
     float sn = sin(prop.originHeading.w), cs = cos(prop.originHeading.w);
     float3 world = prop.originHeading.xyz + float3(cs*local.x-sn*local.z, local.y, sn*local.x+cs*local.z);
-    float3 n = meshVertex.normal.xyz;
+    float3 n = normalize(instance_normal(meshVertex.normal.xyz, prop.scaleMaterial.xyz));
     float4 tangent = tangents[vid];
+    tangent.xyz *= prop.scaleMaterial.xyz;
+    float handedness = prop.scaleMaterial.x * prop.scaleMaterial.y * prop.scaleMaterial.z < 0 ? -1.0f : 1.0f;
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
@@ -126,7 +137,7 @@ vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance
     out.material = prop.scaleMaterial.w;
     out.uv = meshVertex.texcoord.xy;
     out.surface = uint(prop.color.a);
-    out.tangent = float4(cs*tangent.x-sn*tangent.z, tangent.y, sn*tangent.x+cs*tangent.z, tangent.w);
+    out.tangent = float4(cs*tangent.x-sn*tangent.z, tangent.y, sn*tangent.x+cs*tangent.z, tangent.w * handedness);
     return out;
 }
 
