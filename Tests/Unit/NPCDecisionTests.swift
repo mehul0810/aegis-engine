@@ -2,6 +2,26 @@ import AegisCore
 import XCTest
 
 final class NPCDecisionTests: XCTestCase {
+    func testSmallBudgetMakesProgressAndGridRevisionInvalidatesFrontier() throws {
+        var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 20, sightRadius: 0, cosHalfFOV: 0))
+        let goal = NPCDecision.Stimulus(id: 1, cell: [5, 0], visible: false, hearingRadius: 10, strength: 1)
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 6, height: 1,
+            walkable: Array(repeating: true, count: 6), blockers: []))
+        func advance(_ tick: UInt64, _ g: NPCNavigationGrid?, _ budget: UInt) throws -> NPCDecision.Route {
+            try mind.advance(tick: tick, observer: .zero, facing: [1, 0], stimuli: tick == 1 ? [goal] : [],
+                grid: g, routeExpansionBudget: budget, hasLineOfSight: { _, _ in false }, utility: { _, _ in 1 }).route
+        }
+        XCTAssertEqual(try advance(1, grid, 1), .deferred)
+        XCTAssertEqual(try advance(2, grid, 1), .deferred)
+        let blocked = try XCTUnwrap(NPCNavigationGrid(revision: 2, width: 6, height: 1,
+            walkable: Array(repeating: true, count: 6), blockers: [[2, 0]]))
+        XCTAssertEqual(try advance(3, blocked, 1), .deferred)
+        XCTAssertEqual(try advance(4, blocked, 1), .unreachable)
+        XCTAssertEqual(try advance(5, nil, 1), .unavailable)
+        XCTAssertEqual(try advance(6, grid, 1), .deferred)
+        for tick in 7...9 { XCTAssertEqual(try advance(UInt64(tick), grid, 1), .deferred) }
+        XCTAssertEqual(try advance(10, grid, 1), .path((0...5).map { SIMD2($0, 0) }))
+    }
     private func runReplay() throws -> [NPCDecision.Result] {
         var agent = try XCTUnwrap(NPCDecision(memoryCapacity: 4, memoryTicks: 3, sightRadius: 8, cosHalfFOV: 0))
         let clear = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 5, height: 3,

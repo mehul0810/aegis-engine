@@ -3,7 +3,7 @@
 public struct NPCNavigationGrid: Sendable {
     public typealias Cell = SIMD2<Int>
     public let revision: UInt64
-    private let tile: WalkabilityTile
+    fileprivate let tile: WalkabilityTile
     fileprivate let regions: [Cell: Int]
 
     public init?(revision: UInt64, width: Int, height: Int, walkable: [Bool], blockers: [Cell]) {
@@ -25,9 +25,6 @@ public struct NPCNavigationGrid: Sendable {
         regions = tile.connectedRegions()
     }
 
-    fileprivate func route(from: Cell, to: Cell, limit: UInt) -> WalkabilityTile.QueryResult {
-        tile.route(from: from, to: to, maximumExpansions: limit)
-    }
 }
 
 /// A deterministic perception and attention primitive. The game supplies
@@ -80,6 +77,7 @@ public struct NPCDecision: Sendable {
     private var path: [Cell] = []
     private var routeGoal: Cell?
     private var routeRevision: UInt64?
+    private var search: WalkabilityTile.Search?
 
     /// cosHalfFOV uses -1 for a full circle and 1 for directly ahead.
     public init?(memoryCapacity: Int, memoryTicks: UInt64, sightRadius: Int, cosHalfFOV: Double) {
@@ -96,6 +94,8 @@ public struct NPCDecision: Sendable {
     /// state. The game owns callback side effects and must serialize calls.
     /// At most 64 stimuli and 64 sight checks are permitted per tick. A missing
     /// grid invalidates the route. A zero budget defers a required replan.
+    /// Deferred searches retain their bounded frontier until the start, goal,
+    /// or grid revision changes. Revisions must uniquely identify grid content.
     public mutating func advance(tick: UInt64, observer: Cell, facing: SIMD2<Double>,
         stimuli: [Stimulus], grid: NPCNavigationGrid?, routeExpansionBudget: UInt,
         hasLineOfSight: (Cell, Cell) -> Bool,
@@ -155,24 +155,31 @@ public struct NPCDecision: Sendable {
         var nextPath = path
         var nextGoal = routeGoal
         var nextRevision = routeRevision
+        var nextSearch = search
         let route: Route
         if let goal = choice?.cell, let grid {
-            if nextGoal != goal || nextRevision != grid.revision { nextPath = [] }
+            if nextGoal != goal || nextRevision != grid.revision {
+                nextPath = []
+                nextSearch = nil
+            }
             if let index = nextPath.firstIndex(of: observer) { nextPath = Array(nextPath[index...]) }
             else { nextPath = [] }
             if !nextPath.isEmpty { route = .path(nextPath) }
             else if routeExpansionBudget == 0 { route = .deferred }
             else {
-                switch grid.route(from: observer, to: goal, limit: routeExpansionBudget) {
-                case .path(let found): nextPath = found; route = .path(found)
+                if nextSearch?.start != observer || nextSearch?.goal != goal {
+                    nextSearch = WalkabilityTile.Search(start: observer, goal: goal)
+                }
+                switch nextSearch!.advance(in: grid.tile, budget: routeExpansionBudget) {
+                case .path(let found): nextPath = found; nextSearch = nil; route = .path(found)
                 case .outOfBudget: route = .deferred
-                case .outsideTile, .unreachable: route = .unreachable
+                case .outsideTile, .unreachable: nextSearch = nil; route = .unreachable
                 }
             }
             nextGoal = goal
             nextRevision = grid.revision
         } else {
-            nextPath = []; nextGoal = nil; nextRevision = nil
+            nextPath = []; nextGoal = nil; nextRevision = nil; nextSearch = nil
             route = choice == nil ? .idle : .unavailable
         }
         memories = next
@@ -180,6 +187,7 @@ public struct NPCDecision: Sendable {
         path = nextPath
         routeGoal = nextGoal
         routeRevision = nextRevision
+        search = nextSearch
         return Result(attention: choice, route: route, sightChecks: sightChecks)
     }
 

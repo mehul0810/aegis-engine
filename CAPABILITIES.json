@@ -154,13 +154,16 @@
     {
       "id": "entity_component_system",
       "area": "simulation",
-      "summary": "EntitySimulation exposes a bounded, single-owner store with generation-checked handles, absolute poses, cell membership and activation. Fixed ticks query selected cells in caller order, sort by slot, rebase local positions and validate mutations before committing. The interaction lab transfers a simulated body across cells. NPCDecision scores sight and hearing memories and routes toward reachable goals on one bounded grid.",
+      "summary": "EntitySimulation exposes a bounded, single-owner store with generation-checked handles, absolute poses, cell membership and activation. Fixed ticks query selected cells in caller order, sort by slot, rebase local positions and validate mutations before committing. The interaction lab transfers a simulated body across cells. NPCDecision scores sight and hearing memories and routes toward reachable goals on one bounded grid with resumable searches. NPCLocalAvoidance selects bounded velocities for caller-supplied moving discs.",
       "limitations": "Each store allows up to 10,000 registered entities. Games choose cell boundaries, clocks and inter-store identities. Candidate work includes dormant members of selected cells. There are no arbitrary component queries, persistent handles, parallel system scheduling or transactions across physics and streaming.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/EntitySimulation.swift",
         "Sources/Core/NPCDecision.swift",
+        "Sources/Core/NPCLocalAvoidance.swift",
+        "Tests/Unit/NPCLocalAvoidanceTests.swift",
+        "Documentation/adr/0172-bounded-search-avoidance-and-sky.md",
         "Tests/Unit/NPCDecisionTests.swift",
         "Documentation/adr/0171-weather-reflections-and-pedestrian-attention.md",
         "Sources/Core/EntityRegistry.swift",
@@ -647,7 +650,7 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness. Metallic-roughness surfaces can opt into water highlights and distant haze reflections.",
+      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness. Metallic-roughness surfaces can opt into water highlights and distant haze reflections. An independent opt-in pass supplies an authored sky gradient and sun disc.",
       "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic camera culling is disabled by default. Direct and scheduled passes can use a static CPU index for matching instance sets. Generic LOD remains a flat per-mesh policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Dynamic hierarchy updates, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, clustered lighting and local shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",

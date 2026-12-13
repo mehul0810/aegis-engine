@@ -64,6 +64,50 @@ package struct WalkabilityTile: Sendable {
     // This order resolves ties between shortest paths.
     private static let steps: [Cell] = [[1, 0], [0, 1], [-1, 0], [0, -1]]
 
+    /// Retains a bounded frontier across simulation ticks.
+    struct Search: Sendable {
+        let start: Cell
+        let goal: Cell
+        private var queue: [Cell]
+        private var parent: [Cell: Cell]
+        private var head = 0
+
+        init(start: Cell, goal: Cell) {
+            self.start = start
+            self.goal = goal
+            queue = [start]
+            parent = [start: start]
+        }
+
+        mutating func advance(in tile: WalkabilityTile, budget: UInt) -> QueryResult {
+            guard tile.contains(start), tile.contains(goal) else { return .outsideTile }
+            guard tile.isWalkable(start), tile.isWalkable(goal) else { return .unreachable }
+            if start == goal { return .path([start]) }
+            var expanded: UInt = 0
+            while head < queue.count && expanded < budget {
+                let current = queue[head]
+                head += 1
+                expanded += 1
+                for delta in WalkabilityTile.steps {
+                    let next = current &+ delta
+                    guard tile.contains(next), tile.isWalkable(next), parent[next] == nil else { continue }
+                    parent[next] = current
+                    if next == goal {
+                        var result = [goal]
+                        var cursor = goal
+                        while cursor != start {
+                            cursor = parent[cursor]!
+                            result.append(cursor)
+                        }
+                        return .path(result.reversed())
+                    }
+                    queue.append(next)
+                }
+            }
+            return head == queue.count ? .unreachable : .outOfBudget
+        }
+    }
+
     /// Returns both endpoints. Expanding a cell examines at most four neighbors.
     /// Endpoint checks and a zero-length route require no expansions. Queue and
     /// predecessor storage grow only as cells are discovered, once per cell.
