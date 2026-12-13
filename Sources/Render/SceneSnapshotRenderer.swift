@@ -53,6 +53,7 @@ public final class SceneSnapshotRenderer {
         let hasNormalMap: Bool
         let normalScale: Float
         let emissiveFactor: SIMD3<Float>
+        let clearcoat: SIMD2<Float>
     }
 
     private struct MeshResources {
@@ -273,7 +274,7 @@ public final class SceneSnapshotRenderer {
             materialResources.reserveCapacity(mesh.materials.count)
             for material in mesh.materials {
                 let factors = material.metallicRoughness
-                    ?? (material.emissiveFactor == .zero
+                    ?? (material.emissiveFactor == .zero && material.clearcoatFactor == 0
                         ? nil : SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
                 let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
                 let kind: SnapshotMaterialPipelineKind
@@ -333,7 +334,8 @@ public final class SceneSnapshotRenderer {
                     mapped: mapped, pipeline: pipelines[key]!, baseColor: baseTexture,
                     metallicRoughness: metallicRoughnessTexture, normalMap: normalTexture,
                     hasNormalMap: material.normalMap != nil, normalScale: material.normalScale,
-                    emissiveFactor: material.emissiveFactor
+                    emissiveFactor: material.emissiveFactor,
+                    clearcoat: SIMD2(material.clearcoatFactor, material.clearcoatRoughnessFactor)
                 )
             }
 
@@ -526,6 +528,8 @@ public final class SceneSnapshotRenderer {
                 encoder.setVertexBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
                 var emissiveFactor = material.emissiveFactor
                 encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
+                var clearcoat = material.clearcoat
+                encoder.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
                 if material.mapped, let factors = material.factors {
                     var mappedFactors = SIMD4(factors.metallic, factors.roughness,
                                               material.hasNormalMap ? 1 : 0, material.normalScale)

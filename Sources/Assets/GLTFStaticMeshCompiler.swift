@@ -52,6 +52,8 @@ public enum GLTFStaticMeshCompiler {
         let normalMap: SceneMesh.LinearTexture?
         let normalScale: Float
         let emissiveFactor: SIMD3<Float>
+        let clearcoatFactor: Float
+        let clearcoatRoughnessFactor: Float
     }
 
     private struct EmbeddedImage {
@@ -66,9 +68,10 @@ public enum GLTFStaticMeshCompiler {
 
     /// Compile a self-contained JSON glTF containing one identity node and static triangle primitives.
     /// Buffers and supported images must be embedded. Opaque base-color images and linear
-    /// metallic-roughness and tangent-space normal maps plus bounded emissive factors are supported;
-    /// extensions, emissive textures, animation and transforms are rejected. The result is deterministic
-    /// JSON, using V7 only when nonzero emission needs the added field, and is re-decoded before return.
+    /// metallic-roughness and tangent-space normal maps, bounded emissive factors, and scalar
+    /// KHR_materials_clearcoat inputs are supported; mapped clearcoat, other extensions,
+    /// emissive textures, animation and transforms are rejected. The result is deterministic
+    /// JSON, using V8 only when nonzero clearcoat needs the added fields, and is re-decoded before return.
     public static func compile(_ source: Data) throws -> Data {
         try encodeJSON(compileMesh(try normalizedInput(source), binaryChunk: nil, requiresBinaryChunk: false))
     }
@@ -132,10 +135,19 @@ public enum GLTFStaticMeshCompiler {
         let asset = try object(root["asset"], allowed: ["version", "generator"], required: ["version"])
         guard asset["version"] as? String == "2.0" else { throw GLTFStaticMeshCompilerError.unsupported }
         if let generator = asset["generator"], !(generator is String) { throw GLTFStaticMeshCompilerError.malformed }
-        for key in ["extensionsUsed", "extensionsRequired"] {
-            if let extensions = root[key] {
-                guard let list = extensions as? [Any], list.isEmpty else { throw GLTFStaticMeshCompilerError.unsupported }
+        func extensionNames(_ key: String) throws -> Set<String> {
+            guard let value = root[key] else { return [] }
+            guard let list = value as? [String], Set(list).count == list.count else {
+                throw GLTFStaticMeshCompilerError.unsupported
             }
+            return Set(list)
+        }
+        let extensionsUsed = try extensionNames("extensionsUsed")
+        let extensionsRequired = try extensionNames("extensionsRequired")
+        let supportedExtensions: Set<String> = ["KHR_materials_clearcoat"]
+        guard extensionsUsed.isSubset(of: supportedExtensions),
+              extensionsRequired.isSubset(of: extensionsUsed) else {
+            throw GLTFStaticMeshCompilerError.unsupported
         }
 
         guard try integer(root["scene"]) == 0,
@@ -160,7 +172,14 @@ public enum GLTFStaticMeshCompiler {
         let textureSources = try readTextures(root["textures"], imageCount: images.images.count,
                                               samplerCount: samplers.count)
         let materialTable = try readMaterials(root["materials"], textureSources: textureSources,
-                                              samplers: samplers, images: images.images)
+                                              samplers: samplers, images: images.images,
+                                              declaredExtensions: extensionsUsed)
+        let hasClearcoat = materialTable.materials.contains {
+            $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
+        }
+        guard !hasClearcoat || extensionsUsed.contains("KHR_materials_clearcoat") else {
+            throw GLTFStaticMeshCompilerError.unsupported
+        }
         let sourceMaterials = materialTable.materials
         let canonicalTable = Self.canonicalizeMaterials(sourceMaterials)
         let materials = canonicalTable.materials
@@ -321,7 +340,9 @@ public enum GLTFStaticMeshCompiler {
                                                   metallicRoughnessMap: material.metallicRoughnessMap,
                                                   normalMap: material.normalMap,
                                                   normalScale: material.normalScale,
-                                                  emissiveFactor: material.emissiveFactor) else {
+                                                  emissiveFactor: material.emissiveFactor,
+                                                  clearcoatFactor: material.clearcoatFactor,
+                                                  clearcoatRoughnessFactor: material.clearcoatRoughnessFactor) else {
                 throw GLTFStaticMeshCompilerError.invalidGeometry
             }
             return result
@@ -336,7 +357,7 @@ public enum GLTFStaticMeshCompiler {
     }
 
     /// Packs equivalent cooked materials once, keeping IDs stable by source material table order.
-    /// Submeshes use the returned source-to-canonical map; material data selects V6 or V7 as needed.
+    /// Submeshes use the returned source-to-canonical map; material data selects V6–V8 as needed.
     private static func canonicalizeMaterials(_ source: [Material]) ->
         (materials: [Material], sourceToCanonical: [Int]) {
         var materials: [Material] = []
@@ -413,6 +434,12 @@ public enum GLTFStaticMeshCompiler {
                                              Double(material.emissiveFactor.y),
                                              Double(material.emissiveFactor.z)]
             }
+            if material.clearcoatFactor != 0 {
+                packed["clearcoatFactor"] = Double(material.clearcoatFactor)
+            }
+            if material.clearcoatRoughnessFactor != 0 {
+                packed["clearcoatRoughnessFactor"] = Double(material.clearcoatRoughnessFactor)
+            }
             if let image = material.baseColor {
                 packed["baseColor"] = ["width": image.width, "height": image.height,
                                        "srgbRGBA": Data(image.rgba).base64EncodedString()]
@@ -431,7 +458,11 @@ public enum GLTFStaticMeshCompiler {
             ["indexStart": submesh.indexRange.lowerBound, "indexCount": submesh.indexRange.count,
              "material": Int(submesh.material.rawValue)]
         }
-        let formatVersion = mesh.materials.contains { $0.emissiveFactor != .zero } ? 7 : 6
+        let hasClearcoat = mesh.materials.contains {
+            $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
+        }
+        let hasEmission = mesh.materials.contains { $0.emissiveFactor != .zero }
+        let formatVersion = hasClearcoat ? 8 : (hasEmission ? 7 : 6)
         let data: Data
         do {
             data = try JSONSerialization.data(withJSONObject: ["version": formatVersion, "vertices": vertices,
@@ -578,7 +609,7 @@ public enum GLTFStaticMeshCompiler {
     }
 
     private static func readMaterials(_ value: Any?, textureSources: [Texture], samplers: [Int],
-                                      images: [EmbeddedImage]) throws ->
+                                      images: [EmbeddedImage], declaredExtensions: Set<String>) throws ->
         (materials: [Material], usedTextures: Set<Int>) {
         guard let raw = value as? [Any], (1...16).contains(raw.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
@@ -593,8 +624,23 @@ public enum GLTFStaticMeshCompiler {
             let base = try baseColorParametersV1(fields)
             guard base.alpha == .opaque else { throw StaticMaterialAlphaError.maskPackUnavailable }
             let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "emissiveFactor",
-                                                        "alphaMode", "alphaCutoff"],
+                                                        "extensions", "alphaMode", "alphaCutoff"],
                                       required: ["pbrMetallicRoughness"])
+            let extensions = try material["extensions"].map {
+                try object($0, allowed: ["KHR_materials_clearcoat"], required: [])
+            } ?? [:]
+            if extensions["KHR_materials_clearcoat"] != nil,
+               !declaredExtensions.contains("KHR_materials_clearcoat") {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+            let rawClearcoat = try extensions["KHR_materials_clearcoat"].map {
+                try object($0, allowed: ["clearcoatFactor", "clearcoatRoughnessFactor"], required: [])
+            } ?? [:]
+            let clearcoatValue = try rawClearcoat["clearcoatFactor"].map(number) ?? 0
+            let clearcoatRoughnessValue = try rawClearcoat["clearcoatRoughnessFactor"].map(number) ?? 0
+            guard (0...1).contains(clearcoatValue), (0...1).contains(clearcoatRoughnessValue) else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
             let rawEmission = try material["emissiveFactor"].map { try numberVector($0, count: 3) }
                 ?? [0, 0, 0]
             guard rawEmission.allSatisfy({ (0...1).contains($0) }) else {
@@ -719,7 +765,9 @@ public enum GLTFStaticMeshCompiler {
                             metallic: Float(metallicValue), roughness: Float(roughnessValue),
                             baseColor: baseColor, metallicRoughnessMap: metallicRoughnessMap,
                             normalMap: normalMap, normalScale: normalScale,
-                            emissiveFactor: emissiveFactor)
+                            emissiveFactor: emissiveFactor,
+                            clearcoatFactor: Float(clearcoatValue),
+                            clearcoatRoughnessFactor: Float(clearcoatRoughnessValue))
         }
         return (materials, usedTextures)
     }

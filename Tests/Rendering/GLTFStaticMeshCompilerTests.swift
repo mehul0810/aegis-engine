@@ -360,6 +360,69 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(extensionRoot)))
     }
 
+    func testScalarClearcoatSurvivesCookedFormatsAndRejectsUnsupportedInputs() throws {
+        var root = try syntheticObject()
+        root["extensionsUsed"] = ["KHR_materials_clearcoat"]
+        root["extensionsRequired"] = ["KHR_materials_clearcoat"]
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        materials[0]["extensions"] = ["KHR_materials_clearcoat": [
+            "clearcoatFactor": 0.85, "clearcoatRoughnessFactor": 0.18,
+        ]]
+        root["materials"] = materials
+
+        let source = try json(root)
+        let (binaryRoot, binary) = try binaryData(from: root)
+        let jsonPack = try GLTFStaticMeshCompiler.compile(source)
+        XCTAssertEqual(jsonPack, try GLTFStaticMeshCompiler.compile(source))
+        XCTAssertEqual(jsonPack, try GLTFStaticMeshCompiler.compileGLB(
+            makeGLB(json(binaryRoot), binary: binary)
+        ))
+        let packObject = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonPack) as? [String: Any])
+        XCTAssertEqual(packObject["version"] as? Int, 8)
+
+        let mesh = try StaticMeshPack.decode(jsonPack)
+        XCTAssertEqual(mesh.materials[0].clearcoatFactor, 0.85, accuracy: 0.0001)
+        XCTAssertEqual(mesh.materials[0].clearcoatRoughnessFactor, 0.18, accuracy: 0.0001)
+        XCTAssertEqual(mesh.materials[1].clearcoatFactor, 0)
+        XCTAssertEqual(try StaticMeshPack.decode(jsonPack), mesh)
+
+        let sectioned = try GLTFStaticMeshCompiler.compileBinary(source)
+        XCTAssertEqual(UInt16(sectioned[8]) | (UInt16(sectioned[9]) << 8), 5)
+        XCTAssertEqual(try StaticMeshPack.decode(sectioned), mesh)
+        let compact = try StaticMeshPack.encodeBinary(mesh)
+        XCTAssertEqual(UInt16(compact[8]) | (UInt16(compact[9]) << 8), 4)
+        XCTAssertEqual(try StaticMeshPack.decode(compact), mesh)
+
+        for key in ["clearcoatFactor", "clearcoatRoughnessFactor"] {
+            for invalid: Double in [-0.01, 1.01] {
+                var invalidRoot = root
+                var invalidMaterials = try XCTUnwrap(invalidRoot["materials"] as? [[String: Any]])
+                var extensionObject = try XCTUnwrap(invalidMaterials[0]["extensions"] as? [String: Any])
+                var clearcoat = try XCTUnwrap(extensionObject["KHR_materials_clearcoat"] as? [String: Any])
+                clearcoat[key] = invalid
+                extensionObject["KHR_materials_clearcoat"] = clearcoat
+                invalidMaterials[0]["extensions"] = extensionObject
+                invalidRoot["materials"] = invalidMaterials
+                XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(invalidRoot)))
+            }
+        }
+
+        var undeclaredRoot = root
+        undeclaredRoot.removeValue(forKey: "extensionsUsed")
+        undeclaredRoot.removeValue(forKey: "extensionsRequired")
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(undeclaredRoot)))
+
+        var texturedRoot = root
+        var texturedMaterials = try XCTUnwrap(texturedRoot["materials"] as? [[String: Any]])
+        var textureExtension = try XCTUnwrap(texturedMaterials[0]["extensions"] as? [String: Any])
+        textureExtension["KHR_materials_clearcoat"] = [
+            "clearcoatFactor": 1.0, "clearcoatTexture": ["index": 0],
+        ]
+        texturedMaterials[0]["extensions"] = textureExtension
+        texturedRoot["materials"] = texturedMaterials
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(texturedRoot)))
+    }
+
     func testImportedNormalMapBinaryPackMatchesV5PixelsOnMetal() throws {
         let jsonPack = try GLTFStaticMeshCompiler.compile(json(normalFixture()))
         let jsonMesh = try StaticMeshPack.decode(jsonPack)

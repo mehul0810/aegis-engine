@@ -101,9 +101,9 @@ final class StaticMeshBinaryPackTests: XCTestCase {
         }
 
         var unsupported = pack
-        write(UInt16(5), at: 8, in: &unsupported)
+        write(UInt16(6), at: 8, in: &unsupported)
         XCTAssertThrowsError(try StaticMeshPack.decode(unsupported)) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(5))
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(6))
         }
 
         var badFlags = pack

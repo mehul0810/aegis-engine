@@ -121,6 +121,7 @@ public final class StreetRenderer {
         let hasNormalMap: Bool
         let normalScale: Float
         let emissiveFactor: SIMD3<Float>
+        let clearcoat: SIMD2<Float>
         let normalDirections: [SIMD4<Float>]?
     }
     private struct DecorationDraw {
@@ -437,7 +438,8 @@ public final class StreetRenderer {
                     normalMap = nil
                 }
                 let factors = material.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
-                    ?? (material.emissiveFactor == .zero ? nil : SIMD2<Float>(0, 1))
+                    ?? (material.emissiveFactor == .zero && material.clearcoatFactor == 0
+                        ? nil : SIMD2<Float>(0, 1))
                 let function: String
                 let pipelineLabel: String
                 if factors != nil || texture != nil {
@@ -482,6 +484,7 @@ public final class StreetRenderer {
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
                     normalScale: material.normalScale,
                     emissiveFactor: material.emissiveFactor,
+                    clearcoat: SIMD2(material.clearcoatFactor, material.clearcoatRoughnessFactor),
                     normalDirections: material.normalMap == nil ? nil : normalDistribution?.directions)
             }
             let draws = meshData.submeshes.map { DecorationDraw(indexRange: $0.indexRange, material: $0.material) }
@@ -1265,6 +1268,8 @@ public final class StreetRenderer {
                 view.setRenderPipelineState(material.materialPipeline ?? pipeline)
                 var emissiveFactor = SIMD4(material.emissiveFactor, 0)
                 view.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD4<Float>>.stride, index: 7)
+                var clearcoat = material.clearcoat
+                view.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
                 if let texture = material.texture { view.setFragmentTexture(texture, index: 0) }
                 if let materialMap = material.metallicRoughnessMap { view.setFragmentTexture(materialMap, index: 1) }
                 if let normalMap = material.normalMap { view.setFragmentTexture(normalMap, index: 2) }

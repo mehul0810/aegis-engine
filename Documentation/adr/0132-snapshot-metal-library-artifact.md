@@ -13,7 +13,7 @@ The proposed package uses two fixed resources.
 | File | Contract |
 | --- | --- |
 | `SceneSnapshot.metallib` | One library built from the pinned source. The output limit is 8 MiB. The builder reports its SHA-256 for independent pinning. |
-| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records the reviewed shader ABI, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. The current ABI is 5. |
+| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records the reviewed shader ABI, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. The current ABI is 6. |
 
 ## Consumer-owned opt-in resources
 
@@ -34,6 +34,12 @@ ABI 5 adds the per-material emissive radiance at fragment buffer 7 to the generi
 The source digest is `0d4c93f8db0ed14ab351d66803099739840cc6b30dccc676962dfeed4cb02d74`. The independently rebuilt library is 1,065,516 bytes with SHA-256 `d7e5bd92d53d2cda7e75f3eb6eefb207789502bef2cea355d8d71776f6fd1c77`. Rebuild it with `python3 Scripts/snapshot-metallib.py build <new-directory>` and verify against the loader pin. The focused checks below compare actual source and staged Metal readbacks on the pinned consumer. They do not establish representative visual quality or production performance.
 
 On 2026-12-13, `python3 Scripts/test-snapshot-metallib-consumer.py --base-revision 990dbaa0dd80c7b0bed31763385c8da622b4a22a --engine-revision ea680a9814058b0c4357ebf1607e17b3bfbcf7ba --repetitions 3` resolved the exact pushed engine revision in a disposable consumer built from predecessor sample revision `20936ba96da5ccc5ba1ea88fd12b5bd8b42d1194`. On arm64 macOS 27.0.1 with Apple M1 Max, three 64×64 BGRA8 sRGB source/staged frames matched byte-for-byte (SHA-256 `5b057ab0da42fd6227c2763eeca131e6bbc3d7431fcf618cd89a7c408ba38f87`) and contained visible emissive pixels. Missing library, missing manifest, digest mismatch, and ABI mismatch each selected the source fallback and produced matching emissive readbacks. Median renderer construction was 3.527 ms for source mode and 3.957 ms for staged mode; these one-frame measurements are not a performance qualification.
+
+## 2026-12-13 ABI 6 layered-material bindings
+
+ABI 6 adds scalar clearcoat factors at fragment buffer 8 to the selected generic snapshot material entry points. ABI 5 artifacts are rejected by the manifest check and use the engine's source fallback. This preserves current rendering while an opt-in consumer rebuilds and replaces the library and manifest together. Source mode remains the default. The selected symbols and pipeline count are unchanged.
+
+The source digest is `211a000cbd386f7a5f7a10265249385563d38ed01020493342bdd128a9e13d59`. A clean local build produced a 1,128,284-byte library with SHA-256 `b180838a0f038251009369d2e0435725f151f2c1589267561921536efb0889bc` for target `air64-apple-macos14.0` and MSL `metal3.1`; the loader and builder pins match this manifest. Source/staged rendering parity for the new coat binding still requires a Metal-device consumer run. Shader compilation and manifest checks alone do not prove buffer-layout or visible-output parity.
 
 ## Reproduce the isolated checks
 

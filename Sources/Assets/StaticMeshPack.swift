@@ -14,7 +14,7 @@ struct StaticMeshPackReadError: Error {
     let actualBytes: Int
 }
 
-/// Data-only mesh formats: JSON V1–V7 and bounded versioned binary runtime containers.
+/// Data-only mesh formats: JSON V1–V8 and bounded versioned binary runtime containers.
 public enum StaticMeshPack {
     public static let maximumBytes = 768 * 1024
     public static let maximumInputBytes = StaticMeshBinaryPack.maximumBytes
@@ -159,7 +159,7 @@ public enum StaticMeshPack {
         do { raw = try JSONDecoder().decode(Pack.self, from: data) }
         catch is AssetJSONArrayLimitError { throw StaticMeshPackError.invalidMesh }
         catch { throw StaticMeshPackError.malformed }
-        guard (1...7).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
+        guard (1...8).contains(raw.version) else { throw StaticMeshPackError.unsupportedVersion(raw.version) }
         if raw.version >= 5 { return try decodeMultiMaterial(raw) }
         guard let linearColor = raw.linearColor, raw.materials == nil, raw.submeshes == nil else {
             throw StaticMeshPackError.invalidMesh
@@ -276,14 +276,26 @@ public enum StaticMeshPack {
                 normalScale = 1
             }
             let emissiveFactor: SIMD3<Float>
-            if raw.version == 7, let values = packed.emissiveFactor {
+            if raw.version >= 7, let values = packed.emissiveFactor {
                 guard values.count == 3 else { throw StaticMeshPackError.invalidMesh }
                 emissiveFactor = [values[0], values[1], values[2]]
             } else {
-                guard raw.version == 7 || packed.emissiveFactor == nil else {
+                guard raw.version >= 7 || packed.emissiveFactor == nil else {
                     throw StaticMeshPackError.invalidMesh
                 }
                 emissiveFactor = .zero
+            }
+            let clearcoatFactor: Float
+            let clearcoatRoughnessFactor: Float
+            if raw.version == 8 {
+                clearcoatFactor = packed.clearcoatFactor ?? 0
+                clearcoatRoughnessFactor = packed.clearcoatRoughnessFactor ?? 0
+            } else {
+                guard packed.clearcoatFactor == nil, packed.clearcoatRoughnessFactor == nil else {
+                    throw StaticMeshPackError.invalidMesh
+                }
+                clearcoatFactor = 0
+                clearcoatRoughnessFactor = 0
             }
             let factors: SceneMesh.MetallicRoughness?
             if let rawFactors = packed.metallicRoughness {
@@ -301,7 +313,8 @@ public enum StaticMeshPack {
                 baseColor: try image(packed.baseColor), metallicRoughness: factors,
                 metallicRoughnessMap: try dataImage(packed.metallicRoughnessMap),
                 normalMap: try dataImage(packed.normalMap), normalScale: normalScale,
-                emissiveFactor: emissiveFactor)
+                emissiveFactor: emissiveFactor, clearcoatFactor: clearcoatFactor,
+                clearcoatRoughnessFactor: clearcoatRoughnessFactor)
             else { throw StaticMeshPackError.invalidMesh }
             return material
         }
@@ -357,6 +370,8 @@ public enum StaticMeshPack {
         let normalMap: PackedLinearTexture?
         let normalScale: Float?
         let emissiveFactor: BoundedJSONArray<Float, LinearColorLimit>?
+        let clearcoatFactor: Float?
+        let clearcoatRoughnessFactor: Float?
     }
 
     private struct PackedSubmesh: Decodable {

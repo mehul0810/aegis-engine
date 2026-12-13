@@ -2,9 +2,9 @@ import AegisCore
 import Foundation
 
 /// Bounded little-endian runtime container for one immutable static mesh.
-/// The section layout is versioned separately from the legacy V1–V7 JSON formats.
+/// The section layout is versioned separately from the legacy V1–V8 JSON formats.
 public enum StaticMeshBinaryPack {
-    public static let version: UInt16 = 4
+    public static let version: UInt16 = 5
     public static let maximumBytes = 16 * 1024 * 1024
     static let fileSignature = Array("AEGISMSH".utf8)
 
@@ -35,13 +35,15 @@ public enum StaticMeshBinaryPack {
                                                        maximumLinearImageBytes: maximumLinearImageBytes)
     private static let versionThreeLimits = versionTwoLimits
     private static let versionFourLimits = versionTwoLimits
+    private static let versionFiveLimits = versionTwoLimits
 
     static func maximumInputBytes(forVersion version: UInt16) -> Int? {
         switch version {
         case 1: versionOneLimits.maximumBytes
         case 2: versionTwoLimits.maximumBytes
         case 3: versionThreeLimits.maximumBytes
-        case Self.version: versionFourLimits.maximumBytes
+        case 4: versionFourLimits.maximumBytes
+        case Self.version: versionFiveLimits.maximumBytes
         default: nil
         }
     }
@@ -51,7 +53,8 @@ public enum StaticMeshBinaryPack {
         case 1: versionOneLimits
         case 2: versionTwoLimits
         case 3: versionThreeLimits
-        case Self.version: versionFourLimits
+        case 4: versionFourLimits
+        case Self.version: versionFiveLimits
         default: nil
         }
     }
@@ -86,7 +89,8 @@ public enum StaticMeshBinaryPack {
             guard self == .materials else { return recordSize }
             if version < 3 { return 32 }
             if version < 4 { return 36 }
-            return 48
+            if version < 5 { return 48 }
+            return 56
         }
 
         var maximumCount: UInt32 {
@@ -188,7 +192,11 @@ public enum StaticMeshBinaryPack {
                         materials: mesh.materials, submeshes: mesh.submeshes) != nil else {
             throw StaticMeshPackError.invalidMesh
         }
-        let formatVersion: UInt16 = mesh.materials.contains { $0.emissiveFactor != .zero } ? version : 3
+        let hasClearcoat = mesh.materials.contains {
+            $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
+        }
+        let hasEmission = mesh.materials.contains { $0.emissiveFactor != .zero }
+        let formatVersion: UInt16 = hasClearcoat ? 5 : (hasEmission ? 4 : 3)
         let tangentPresence = mesh.vertices.map { $0.tangent != nil }
         let hasAnyTangents = tangentPresence.contains(true)
         let hasAllTangents = tangentPresence.allSatisfy { $0 }
@@ -283,6 +291,10 @@ public enum StaticMeshBinaryPack {
                 append(material.emissiveFactor.x, to: &materialBytes)
                 append(material.emissiveFactor.y, to: &materialBytes)
                 append(material.emissiveFactor.z, to: &materialBytes)
+            }
+            if formatVersion >= 5 {
+                append(material.clearcoatFactor, to: &materialBytes)
+                append(material.clearcoatRoughnessFactor, to: &materialBytes)
             }
         }
 
@@ -521,6 +533,19 @@ public enum StaticMeshBinaryPack {
             } else {
                 emissiveFactor = .zero
             }
+            let clearcoatFactor: Float
+            let clearcoatRoughnessFactor: Float
+            if inputVersion >= 5 {
+                guard let decodedFactor = reader.f32(start + 48),
+                      let decodedRoughness = reader.f32(start + 52) else {
+                    throw StaticMeshPackError.malformed
+                }
+                clearcoatFactor = decodedFactor
+                clearcoatRoughnessFactor = decodedRoughness
+            } else {
+                clearcoatFactor = 0
+                clearcoatRoughnessFactor = 0
+            }
             let hasFactors = materialFlags & 1 != 0
             guard hasFactors || (metallic.bitPattern == 0 && roughness.bitPattern == 0) else {
                 throw StaticMeshPackError.malformed
@@ -562,7 +587,10 @@ public enum StaticMeshBinaryPack {
                 handle: .init(rawValue: id), linearColor: [r, g, b], baseColor: baseColor,
                 metallicRoughness: factors, metallicRoughnessMap: metallicRoughnessMap,
                 normalMap: normalMap, normalScale: normalScale,
-                emissiveFactor: emissiveFactor) else { throw StaticMeshPackError.invalidMesh }
+                emissiveFactor: emissiveFactor, clearcoatFactor: clearcoatFactor,
+                clearcoatRoughnessFactor: clearcoatRoughnessFactor) else {
+                throw StaticMeshPackError.invalidMesh
+            }
             materials.append(material)
         }
         guard referencedImages.count == decodedImages.count else { throw StaticMeshPackError.invalidMesh }

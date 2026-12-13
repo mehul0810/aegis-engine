@@ -75,7 +75,7 @@ final class BinaryStaticMeshPackTests: XCTestCase {
         let firstIndex = 18 + 4 * 48
         let firstMaterial = firstIndex + 6 * 2 + 2 * 6
         for (offset, replacement, error) in [
-            (8, 4, StaticMeshPackError.unsupportedVersion(4)),
+            (8, 5, StaticMeshPackError.unsupportedVersion(5)),
             (10, 0, .invalidMesh),
             (firstIndex, 9, .invalidMesh),
             (firstMaterial + 2, 16, .invalidMesh),

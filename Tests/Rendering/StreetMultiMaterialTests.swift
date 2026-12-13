@@ -1,9 +1,10 @@
 import AegisCore
 import AegisAssets
-import AegisMetal
+@testable import AegisMetal
 @testable import AegisPlatform
 import Foundation
 import Metal
+import simd
 import XCTest
 
 final class StreetMultiMaterialTests: XCTestCase {
@@ -105,6 +106,186 @@ final class StreetMultiMaterialTests: XCTestCase {
             XCTAssertEqual(hostedPixels, directPixels)
             XCTAssertGreaterThan(Self.colorCounts(hostedPixels).green, 100,
                                   "Emission-only materials should render through the diffuse-probe PBR path.")
+        }
+    }
+
+    func testClearcoatLayerChangesRenderedPixelsAndMatchesHostedRenderer() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0.62, roughness: 0.46))
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            func mesh(clearcoat: Float, normal: SIMD3<Float> = [0, 0, 1]) throws -> SceneMesh {
+                let material = try XCTUnwrap(SceneMesh.Material(
+                    handle: .init(rawValue: 12), linearColor: [0.28, 0.065, 0.018],
+                    metallicRoughness: factors, clearcoatFactor: clearcoat,
+                    clearcoatRoughnessFactor: 0.12
+                ))
+                let vertices = Self.vertices().map {
+                    SceneMesh.Vertex(position: $0.position, normal: normal, uv: $0.uv)
+                }
+                return try XCTUnwrap(SceneMesh(
+                    vertices: vertices, indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                    materials: [material],
+                    submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
+                ))
+            }
+            @MainActor func render(_ mesh: SceneMesh) throws -> (hosted: Data, direct: Data) {
+                let hostedRenderer = try Application(layout: .testStreet, title: "Test", presentation: nil,
+                                                     decoration: mesh, pointLight: nil).makeRenderer(device: device)
+                let directRenderer = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                        layout: .testStreet, decoration: mesh)
+                return (try readStreetPixels(hostedRenderer, device: device, scene: scene),
+                        try readStreetPixels(directRenderer, device: device, scene: scene))
+            }
+            let base = try render(mesh(clearcoat: 0))
+            let partial = try render(mesh(clearcoat: 0.5))
+            let coated = try render(mesh(clearcoat: 1))
+            XCTAssertEqual(base.hosted, base.direct)
+            XCTAssertEqual(partial.hosted, partial.direct)
+            XCTAssertEqual(coated.hosted, coated.direct)
+            func linear(_ byte: UInt8) -> Float {
+                let value = Float(byte) / 255
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            var maximumMidpointError: Float = 0
+            for offset in stride(from: 0, to: base.hosted.count, by: 4) {
+                for channel in 0..<3 {
+                    let low = linear(base.hosted[offset + channel])
+                    let middle = linear(partial.hosted[offset + channel])
+                    let high = linear(coated.hosted[offset + channel])
+                    maximumMidpointError = max(maximumMidpointError, abs(middle - (low + high) * 0.5))
+                }
+            }
+            XCTAssertLessThan(maximumMidpointError, 0.01,
+                              "Clearcoat factor should linearly blend bare and fully coated radiance.")
+            var changedPixels = 0
+            var largestDelta = 0
+            for offset in stride(from: 0, to: base.hosted.count, by: 4) {
+                let delta = (0..<3).map {
+                    abs(Int(base.hosted[offset + $0]) - Int(coated.hosted[offset + $0]))
+                }.max() ?? 0
+                if delta > 2 { changedPixels += 1 }
+                largestDelta = max(largestDelta, delta)
+            }
+            XCTAssertGreaterThan(changedPixels, 25, "A nonzero clearcoat layer must affect visible material shading.")
+            XCTAssertGreaterThan(largestDelta, 8)
+        }
+    }
+
+    func testClearcoatUsesMeshNormalWhenBaseNormalMapIsPresent() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 1, roughness: 0.48))
+            let tangent = SIMD4<Float>(1, 0, 0, 1)
+            let vertices = Self.vertices().map {
+                SceneMesh.Vertex(position: $0.position, normal: [0, 0, 1], uv: $0.uv, tangent: tangent)
+            }
+            func mesh(normalRGBA: [UInt8]) throws -> SceneMesh {
+                let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: normalRGBA))
+                let material = try XCTUnwrap(SceneMesh.Material(
+                    handle: .init(rawValue: 13), linearColor: [0, 0, 0], metallicRoughness: factors,
+                    normalMap: normal, clearcoatFactor: 1, clearcoatRoughnessFactor: 0.12
+                ))
+                return try XCTUnwrap(SceneMesh(
+                    vertices: vertices, indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                    materials: [material],
+                    submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
+                ))
+            }
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
+                width: 8, height: 4, linearRGB: Array(repeating: SIMD3<Float>(repeating: 0.2), count: 32)
+            ))
+            func render(_ mesh: SceneMesh, diffuseProbe: StreetDiffuseEnvironmentProbe?) throws -> Data {
+                let renderer = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                  layout: .testStreet, decoration: mesh,
+                                                  diffuseProbe: diffuseProbe)
+                return try readStreetPixels(renderer, device: device, scene: scene)
+            }
+            for optionalProbe in [Optional<StreetDiffuseEnvironmentProbe>.none, probe] {
+                let flatBaseNormal = try render(mesh(normalRGBA: [128, 128, 255, 255]),
+                                                diffuseProbe: optionalProbe)
+                let tiltedBaseNormal = try render(mesh(normalRGBA: [255, 128, 128, 255]),
+                                                  diffuseProbe: optionalProbe)
+                XCTAssertEqual(flatBaseNormal, tiltedBaseNormal,
+                               "Without clearcoatNormalTexture, a base normal map must not tilt the clearcoat layer.")
+            }
+        }
+    }
+
+    func testClearcoatStillAttenuatesLitBaseWhenCoatNormalFacesAwayFromLight() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            var cameraSession = try XCTUnwrap(StreetCameraSession(
+                layout: .testStreet, occluders: .empty, options: nil
+            ))
+            let camera = cameraSession.resolve(scene: scene, aspect: 1, elapsed: nil)
+            let eye = try XCTUnwrap(camera.eye)
+            let point = SIMD3<Float>(0, 2.5, 9)
+            let view = simd_normalize(eye - point)
+            let sun = simd_normalize(SIMD3<Float>(-0.64, 0.74, 0.33))
+            let halfVector = simd_normalize(sun + view)
+            let lightSide = sun - halfVector * simd_dot(sun, halfVector)
+            let lightSideLength = simd_length(lightSide)
+            XCTAssertGreaterThan(lightSideLength, 0.01, "The fixture needs distinct view and light directions.")
+            let coatNormal = simd_normalize(halfVector * 0.02 - lightSide / lightSideLength * sqrt(1 - 0.02 * 0.02))
+            XCTAssertLessThan(simd_dot(coatNormal, sun), -0.01)
+            XCTAssertGreaterThan(simd_dot(coatNormal, view), 0.01)
+
+            let axis = abs(coatNormal.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            let tangent = simd_normalize(simd_cross(axis, coatNormal))
+            let bitangent = simd_cross(coatNormal, tangent)
+            let baseNormal = halfVector
+            let localNormal = SIMD3(simd_dot(baseNormal, tangent), simd_dot(baseNormal, bitangent),
+                                    simd_dot(baseNormal, coatNormal))
+            XCTAssertGreaterThan(localNormal.z, 0)
+            func encodeNormalComponent(_ value: Float) -> UInt8 {
+                UInt8(max(0, min(255, Int(((value * 0.5 + 0.5) * 255).rounded()))))
+            }
+            let normalMap = try XCTUnwrap(SceneMesh.LinearTexture(
+                width: 1, height: 1,
+                rgba: [encodeNormalComponent(localNormal.x), encodeNormalComponent(localNormal.y),
+                       encodeNormalComponent(localNormal.z), 255]
+            ))
+            let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 1, roughness: 0.24))
+            let vertices = Self.vertices().map {
+                SceneMesh.Vertex(position: $0.position, normal: coatNormal, uv: $0.uv,
+                                 tangent: SIMD4(tangent, 1))
+            }
+            func mesh(clearcoat: Float) throws -> SceneMesh {
+                let material = try XCTUnwrap(SceneMesh.Material(
+                    handle: .init(rawValue: 14), linearColor: [0.75, 0.12, 0.035],
+                    metallicRoughness: factors, normalMap: normalMap,
+                    clearcoatFactor: clearcoat, clearcoatRoughnessFactor: 0.14
+                ))
+                return try XCTUnwrap(SceneMesh(
+                    vertices: vertices, indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+                    materials: [material],
+                    submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
+                ))
+            }
+            func render(_ mesh: SceneMesh) throws -> Data {
+                let renderer = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                  layout: .testStreet, decoration: mesh, pointLight: nil)
+                return try readStreetPixels(renderer, device: device, scene: scene)
+            }
+            let base = try render(mesh(clearcoat: 0))
+            let coated = try render(mesh(clearcoat: 1))
+            func linear(_ byte: UInt8) -> Float {
+                let value = Float(byte) / 255
+                return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            var darkenedPixels = 0
+            var maximumDarkening: Float = 0
+            for offset in stride(from: 0, to: base.count, by: 4) {
+                let delta = linear(base[offset + 2]) - linear(coated[offset + 2])
+                if delta > 0.01 { darkenedPixels += 1 }
+                maximumDarkening = max(maximumDarkening, delta)
+            }
+            XCTAssertGreaterThan(darkenedPixels, 25,
+                                 "The back-facing coat should still attenuate the lit base layer.")
+            XCTAssertGreaterThan(maximumDarkening, 0.02)
         }
     }
 

@@ -232,8 +232,8 @@
     {
       "id": "static_mesh_and_material_pack",
       "area": "assets",
-      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. The V6/V7 compiler retains finite per-material glTF normal strength and the core linear emissive factor through versioned packs and runtime shading, selecting V7 only when nonzero emission needs storage. A versioned, hash-checked offline manifest compiles original synthetic glTF fixtures through the existing importer, including Blender-authored UV/material data and deterministic per-mesh material deduplication with stable submesh mapping.",
-      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. The Blender path covers one synthetic static export via embedded glTF 2.0 JSON; .blend and GLB are not manifest inputs, and vertex COLOR_0 remains unsupported. Emissive textures and indirect light transport from emissive surfaces are unsupported. Equivalent cooked materials deduplicate only within one mesh; the V7 JSON pack has no shared texture table. LOD and mip generation, cross-asset material sharing, pinned-consumer qualification and physical upload measurements remain open. Logical payload accounting excludes temporary decoding and physical memory.",
+      "summary": "Bounded static mesh JSON, binary asset formats and a game-owned scene mesh catalog provide experimental asset loading. The V6–V8 compiler retains finite per-material glTF normal strength, core emissive factors, and the scalar KHR_materials_clearcoat factors through versioned packs and both runtime renderers. Zero-clearcoat output retains earlier versions; V8 is selected when nonzero coat data needs storage. A versioned, hash-checked offline manifest compiles original synthetic glTF fixtures through the existing importer, including Blender-authored UV/material data and deterministic per-mesh material deduplication with stable submesh mapping.",
+      "limitations": "These bootstrap formats and synchronous catalog are not a stable SDK, a general registry or streaming/residency manager. The Blender path covers one synthetic static export via embedded glTF 2.0 JSON; .blend and GLB are not manifest inputs, and vertex COLOR_0 remains unsupported. Only scalar clearcoatFactor and clearcoatRoughnessFactor from KHR_materials_clearcoat are supported; clearcoatTexture, clearcoatRoughnessTexture and clearcoatNormalTexture are unsupported, as are emissive textures and indirect light transport from emissive surfaces. Equivalent cooked materials deduplicate only within one mesh; the V8 JSON pack has no shared texture table. LOD and mip generation, cross-asset material sharing, rights-cleared vehicle art, pinned-consumer qualification and physical upload measurements remain open. Logical payload accounting excludes temporary decoding and physical memory.",
       "evidence": [
         "Sources/Assets/StaticMeshPack.swift",
         "Sources/Core/SceneMesh.swift",
@@ -275,8 +275,8 @@
     {
       "id": "offline_static_gltf_compiler",
       "area": "assets",
-      "summary": "The offline compiler accepts a documented bounded static glTF JSON or GLB subset, including selected embedded material textures, and deterministically deduplicates equivalent cooked material records within each mesh while preserving stable submesh mappings.",
-      "limitations": "No general glTF support, external resources, generated mapped tangents, arbitrary normal conventions, vertex COLOR_0, transparent materials, animation, skinning, full scene graph, cross-asset material/texture sharing, texture streaming or general Blender/.blend import. Confirm exact command and output formats against the integrated compiler.",
+      "summary": "The offline compiler accepts a documented bounded static glTF JSON or GLB subset, including selected embedded material textures and scalar KHR_materials_clearcoat factors, and deterministically deduplicates equivalent cooked material records within each mesh while preserving stable submesh mappings.",
+      "limitations": "Clearcoat maps and all other glTF extensions remain unsupported. No general glTF support, external resources, generated mapped tangents, arbitrary normal conventions, vertex COLOR_0, transparent materials, animation, skinning, full scene graph, cross-asset material/texture sharing, texture streaming or general Blender/.blend import. Confirm exact command and output formats against the integrated compiler.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Scripts/test-static-gltf-compiler.py",
@@ -294,8 +294,8 @@
     {
       "id": "pbr_materials_and_hdr",
       "area": "rendering",
-      "summary": "The lab has bounded metallic-roughness and normal-map paths including finite per-material glTF normal strength across import, runtime packs and mapped shading, selected instanced material groups, linear offscreen HDR, and an SDR tone-map resolve.",
-      "limitations": "PBR Neutral and manual exposure are available on the opt-in linear HDR to SDR path. A bounded stratified GPU meter drives the rate-limited controller in the opt-in native lab. Offscreen checks compare it to a full-image median at four render sizes. Game-level calibration, HDR display output, general material management, and representative art acceptance remain open.",
+      "summary": "The lab has bounded metallic-roughness and normal-map paths including finite per-material glTF normal strength, an opt-in scalar clearcoat GGX top layer across Street and snapshot renderers, selected instanced material groups, linear offscreen HDR, and an SDR tone-map resolve.",
+      "limitations": "PBR Neutral and manual exposure are available on the opt-in linear HDR to SDR path. Clearcoat maps are unsupported; the two-color environment is an approximation and the diffuse probe has no coat specular response. Arbitrary-HDR runtime specular lighting, vehicle reference comparisons and physical budgets remain unqualified. A bounded stratified GPU meter drives the rate-limited controller in the opt-in native lab. Offscreen checks compare it to a full-image median at four render sizes. Game-level calibration, HDR display output, general material management, and representative art acceptance remain open.",
       "evidence": [
         "Sources/Render/ToneMapPass.swift",
         "Tests/Rendering/ToneMapPassTests.swift",
@@ -311,7 +311,8 @@
         "Sources/Render/StreetRenderer.swift",
         "Shaders/Geometry/Street.metal",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
-        "Documentation/adr/0178-versioned-runtime-normal-strength.md"
+        "Documentation/adr/0178-versioned-runtime-normal-strength.md",
+        "Documentation/adr/0180-bounded-gltf-clearcoat-reference.md"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -1204,7 +1205,7 @@
         "resource_accounting_and_residency"
       ],
       "nextGate": "Run the measured asset pipeline on an original representative vehicle or building and verify it in the native consumer. Compare registered mesh setup phases and measure physical residency before extending renderer-local texture sharing to streamed assets and managed ownership. Preservation-branch evidence and remaining work: Profile import/decode time, package size, upload time and texture residency on representative cleared content; then exercise a packaged asset through the visible native sample and verify its material channels from close and grazing views.",
-      "technicalDebt": "V7 is a bootstrap pack; the compiler omits general production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance. Finite Float glTF normalTexture.scale remains material data in V6/V7 JSON and sectioned binary V3/V4; the bounded core emissiveFactor selects V7 JSON, binary V4 and compact binary V3 only when nonzero, preserving older output versions for zero-emission assets. Values outside the documented factor range and out-of-Float-range normal strengths remain unsupported. Binary V1–V4 plus JSON V1–V7 remain readable. The current container is still one mesh with no cross-file material/image sharing, compression, LOD, animation, incremental build graph, or provenance manifest. The 16 MiB format and 256 MiB standard renderer budgets are engineering bounds, not a production asset pipeline or measured residency target.",
+      "technicalDebt": "V8 is a bootstrap pack; the compiler omits general production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance. Finite Float glTF normalTexture.scale remains material data in V6–V8 JSON and sectioned binary V3–V5; the bounded core emissiveFactor selects V7 JSON, binary V4 and compact binary V3 only when nonzero, while scalar KHR_materials_clearcoat factors select V8 JSON, binary V5 and compact binary V4. Zero-feature assets preserve their older output versions. Clearcoat maps and additional extension inputs remain unsupported. Values outside documented factor ranges and out-of-Float-range normal strengths remain unsupported. Binary V1–V5 plus JSON V1–V8 remain readable. The current container is still one mesh with no cross-file material/image sharing, compression, LOD, animation, incremental build graph, or provenance manifest. The 16 MiB format and 256 MiB standard renderer budgets are engineering bounds, not a production asset pipeline or measured residency target.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks. Preservation-branch evidence and remaining work: JSON and binary structure, offsets, cross-references, aggregate image budgets and input files are bounded; the binary CRC is corruption detection, not authentication. Import-time image decoding remains platform-backed, and future archives or compressed formats need separate expansion budgets and path isolation.",
       "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup, registered mesh setup phases and offscreen draws. The same report samples process footprint and Metal allocation through startup, draw and teardown. Representative asset costs and resource attribution remain open. Preservation-branch evidence and remaining work: One release synthetic CPU report measured the matched 128x128 JSON and binary decode paths at p50/p95 5.760/5.947 ms and 0.521/0.538 ms; a one-map 1024x1024 V2 binary decoded at p50/p95 10.824/11.019 ms. These single-run fixtures are not representative asset baselines. GPU upload time, physical residency, mip-generation timing, and render cost remain unmeasured for authored game assets.",
       "hardwareValidationGaps": "An original synthetic storefront passed deterministic compilation, asset memory sampling and two offscreen views in a pinned native consumer. On arm64 macOS 27.0.1 with Apple M1 Max, an exact pinned predecessor consumer verified ABI 5 source/staged Metal pixel parity across three 64x64 BGRA8 sRGB readbacks (SHA-256 5b057ab0da42fd6227c2763eeca131e6bbc3d7431fcf618cd89a7c408ba38f87); missing library, manifest, digest-mismatch and ABI-mismatch states recovered through source fallback with emissive pixels. These are synthetic visual-path checks only. Representative original-art views, visible native presentation, and isolated material-cost comparisons remain open. Emissive light transport is unsupported. No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
@@ -1223,7 +1224,8 @@
         "Documentation/adr/0070-versioned-1024-pixel-static-mesh-textures.md",
         "Tests/Rendering/MaterialMipChainTests.swift",
         "Documentation/adr/0177-bounded-gltf-normal-strength.md",
-        "Documentation/adr/0178-versioned-runtime-normal-strength.md"
+        "Documentation/adr/0178-versioned-runtime-normal-strength.md",
+        "Documentation/adr/0180-bounded-gltf-clearcoat-reference.md"
       ]
     },
     {

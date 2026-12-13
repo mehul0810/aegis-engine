@@ -96,8 +96,8 @@ final class StaticMeshPackTests: XCTestCase {
                 XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
             }
         }
-        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 8]))) {
-            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(8))
+        XCTAssertThrowsError(try StaticMeshPack.decode(bytes(["version": 9]))) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .unsupportedVersion(9))
         }
         XCTAssertThrowsError(try StaticMeshPack.decode(Data(count: StaticMeshPack.maximumBytes + 1))) {
             XCTAssertEqual($0 as? StaticMeshPackError, .tooLarge)
@@ -345,6 +345,42 @@ final class StaticMeshPackTests: XCTestCase {
         for value: Float in [.nan, .infinity, -.infinity, -0.1, 1.1] {
             XCTAssertNil(SceneMesh.MetallicRoughness(metallic: value, roughness: 0.5))
             XCTAssertNil(SceneMesh.MetallicRoughness(metallic: 0.5, roughness: value))
+        }
+    }
+
+    func testClearcoatFactorsAreBoundedAndValidatedWhenDecoded() throws {
+        let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0.2, roughness: 0.7))
+        XCTAssertNotNil(SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1, 1, 1],
+                                           metallicRoughness: factors, clearcoatFactor: 0,
+                                           clearcoatRoughnessFactor: 1))
+        for value: Float in [.nan, .infinity, -.infinity, -0.01, 1.01] {
+            XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1, 1, 1],
+                                            metallicRoughness: factors, clearcoatFactor: value,
+                                            clearcoatRoughnessFactor: 0))
+            XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1, 1, 1],
+                                            metallicRoughness: factors, clearcoatFactor: 0,
+                                            clearcoatRoughnessFactor: value))
+        }
+
+        let vertices: [[Double]] = [[0,0,0,0,0,1,0,0], [1,0,0,0,0,1,1,0], [0,1,0,0,0,1,0,1]]
+        let valid: [String: Any] = [
+            "version": 8, "vertices": vertices, "indices": [0, 1, 2],
+            "materials": [["id": 0, "linearColor": [1, 1, 1],
+                           "metallicRoughness": ["metallic": 0.2, "roughness": 0.7],
+                           "clearcoatFactor": 0.8, "clearcoatRoughnessFactor": 0.15]],
+            "submeshes": [["indexStart": 0, "indexCount": 3, "material": 0]],
+        ]
+        let decoded = try StaticMeshPack.decode(JSONSerialization.data(withJSONObject: valid))
+        XCTAssertEqual(decoded.clearcoatFactor, 0.8, accuracy: 0.0001)
+        for invalidValue in [-0.01, 1.01] {
+            let invalid = valid.merging(["materials": [[
+                "id": 0, "linearColor": [1, 1, 1],
+                "metallicRoughness": ["metallic": 0.2, "roughness": 0.7],
+                "clearcoatFactor": invalidValue,
+            ]]]) { _, new in new }
+            XCTAssertThrowsError(try StaticMeshPack.decode(JSONSerialization.data(withJSONObject: invalid))) {
+                XCTAssertEqual($0 as? StaticMeshPackError, .invalidMesh)
+            }
         }
     }
     func testLinearMapsAndTangentFramesV4() throws {

@@ -81,6 +81,10 @@ public struct SceneMesh: Equatable, Sendable {
         public let emissiveFactor: SIMD3<Float>
         /// Finite scalar applied to tangent-space normal X/Y before normalization.
         public let normalScale: Float
+        /// glTF KHR_materials_clearcoat layer intensity. Textured clearcoat inputs are not supported.
+        public let clearcoatFactor: Float
+        /// glTF KHR_materials_clearcoat layer roughness.
+        public let clearcoatRoughnessFactor: Float
 
         public init?(handle: MaterialHandle, linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
                      metallicRoughness: MetallicRoughness? = nil,
@@ -88,17 +92,41 @@ public struct SceneMesh: Equatable, Sendable {
                      normalScale: Float = 1) {
             self.init(handle: handle, linearColor: linearColor, baseColor: baseColor,
                       metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
-                      normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero)
+                      normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero,
+                      clearcoatFactor: 0, clearcoatRoughnessFactor: 0)
+        }
+
+        public init?(handle: MaterialHandle, linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                     metallicRoughness: MetallicRoughness? = nil,
+                     metallicRoughnessMap: LinearTexture? = nil, normalMap: LinearTexture? = nil,
+                     normalScale: Float = 1, clearcoatFactor: Float,
+                     clearcoatRoughnessFactor: Float) {
+            self.init(handle: handle, linearColor: linearColor, baseColor: baseColor,
+                      metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
+                      normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero,
+                      clearcoatFactor: clearcoatFactor, clearcoatRoughnessFactor: clearcoatRoughnessFactor)
         }
 
         public init?(handle: MaterialHandle, linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
                      metallicRoughness: MetallicRoughness? = nil,
                      metallicRoughnessMap: LinearTexture? = nil, normalMap: LinearTexture? = nil,
                      normalScale: Float = 1, emissiveFactor: SIMD3<Float>) {
+            self.init(handle: handle, linearColor: linearColor, baseColor: baseColor,
+                      metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
+                      normalMap: normalMap, normalScale: normalScale, emissiveFactor: emissiveFactor,
+                      clearcoatFactor: 0, clearcoatRoughnessFactor: 0)
+        }
+
+        public init?(handle: MaterialHandle, linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                     metallicRoughness: MetallicRoughness? = nil,
+                     metallicRoughnessMap: LinearTexture? = nil, normalMap: LinearTexture? = nil,
+                     normalScale: Float = 1, emissiveFactor: SIMD3<Float>,
+                     clearcoatFactor: Float, clearcoatRoughnessFactor: Float) {
             guard SceneMesh.every(linearColor, in: 0...1),
                   (metallicRoughnessMap == nil && normalMap == nil) || metallicRoughness != nil,
                   SceneMesh.every(emissiveFactor, in: 0...1),
                   normalScale.isFinite, normalMap != nil || normalScale == 1,
+                  (0...1).contains(clearcoatFactor), (0...1).contains(clearcoatRoughnessFactor),
                   normalMap.map({ image in stride(from: 2, to: image.rgba.count, by: 4)
                       .allSatisfy { image.rgba[$0] >= 128 } }) ?? true else { return nil }
             self.handle = handle
@@ -109,6 +137,8 @@ public struct SceneMesh: Equatable, Sendable {
             self.normalMap = normalMap
             self.emissiveFactor = emissiveFactor
             self.normalScale = normalScale
+            self.clearcoatFactor = clearcoatFactor
+            self.clearcoatRoughnessFactor = clearcoatRoughnessFactor
         }
     }
 
@@ -159,11 +189,15 @@ public struct SceneMesh: Equatable, Sendable {
     public var normalMap: LinearTexture? { materials[0].normalMap }
     public var normalScale: Float { materials[0].normalScale }
     public var emissiveFactor: SIMD3<Float> { materials[0].emissiveFactor }
+    public var clearcoatFactor: Float { materials[0].clearcoatFactor }
+    public var clearcoatRoughnessFactor: Float { materials[0].clearcoatRoughnessFactor }
     public var hasNormalMap: Bool { materials.contains { $0.normalMap != nil } }
     public var hasMetallicRoughness: Bool { materials.contains { $0.metallicRoughness != nil } }
     /// True when at least one material needs the renderer's opaque metallic–roughness shading path.
     public var hasPBRShading: Bool {
-        materials.contains { $0.metallicRoughness != nil || $0.emissiveFactor != .zero }
+        materials.contains {
+            $0.metallicRoughness != nil || $0.emissiveFactor != .zero || $0.clearcoatFactor > 0
+        }
     }
 
     /// Source-compatible initializer. It builds one material slot covering the entire index buffer.
@@ -172,18 +206,42 @@ public struct SceneMesh: Equatable, Sendable {
                  normalMap: LinearTexture? = nil, normalScale: Float = 1) {
         self.init(vertices: vertices, indices: indices, linearColor: linearColor, baseColor: baseColor,
                   metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
-                  normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero)
+                  normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero,
+                  clearcoatFactor: 0, clearcoatRoughnessFactor: 0)
+    }
+
+    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                 metallicRoughness: MetallicRoughness? = nil, metallicRoughnessMap: LinearTexture? = nil,
+                 normalMap: LinearTexture? = nil, normalScale: Float = 1,
+                 clearcoatFactor: Float, clearcoatRoughnessFactor: Float) {
+        self.init(vertices: vertices, indices: indices, linearColor: linearColor, baseColor: baseColor,
+                  metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
+                  normalMap: normalMap, normalScale: normalScale, emissiveFactor: .zero,
+                  clearcoatFactor: clearcoatFactor, clearcoatRoughnessFactor: clearcoatRoughnessFactor)
     }
 
     public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
                  metallicRoughness: MetallicRoughness? = nil, metallicRoughnessMap: LinearTexture? = nil,
                  normalMap: LinearTexture? = nil, normalScale: Float = 1,
                  emissiveFactor: SIMD3<Float>) {
+        self.init(vertices: vertices, indices: indices, linearColor: linearColor, baseColor: baseColor,
+                  metallicRoughness: metallicRoughness, metallicRoughnessMap: metallicRoughnessMap,
+                  normalMap: normalMap, normalScale: normalScale, emissiveFactor: emissiveFactor,
+                  clearcoatFactor: 0, clearcoatRoughnessFactor: 0)
+    }
+
+    public init?(vertices: [Vertex], indices: [UInt16], linearColor: SIMD3<Float>, baseColor: BaseColor? = nil,
+                 metallicRoughness: MetallicRoughness? = nil, metallicRoughnessMap: LinearTexture? = nil,
+                 normalMap: LinearTexture? = nil, normalScale: Float = 1,
+                 emissiveFactor: SIMD3<Float>, clearcoatFactor: Float,
+                 clearcoatRoughnessFactor: Float) {
         let handle = MaterialHandle(rawValue: 0)
         guard let material = Material(handle: handle, linearColor: linearColor, baseColor: baseColor,
                                       metallicRoughness: metallicRoughness,
                                       metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap,
-                                      normalScale: normalScale, emissiveFactor: emissiveFactor),
+                                      normalScale: normalScale, emissiveFactor: emissiveFactor,
+                                      clearcoatFactor: clearcoatFactor,
+                                      clearcoatRoughnessFactor: clearcoatRoughnessFactor),
               let submesh = Submesh(indexRange: 0..<indices.count, material: handle) else { return nil }
         self.init(vertices: vertices, indices: indices, materials: [material], submeshes: [submesh])
     }

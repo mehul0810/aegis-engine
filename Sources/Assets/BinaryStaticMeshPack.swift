@@ -4,8 +4,8 @@ import Foundation
 /// Little-endian static mesh layout, independent of Swift memory layout.
 enum BinaryStaticMeshPack {
     static let signature = Array("AEGMSHBN".utf8)
-    /// Version 2 adds normal strength; V3 also stores per-material emissive factors.
-    private static let version: UInt16 = 3
+    /// V2 adds normal strength, V3 emissive factors, and V4 clearcoat factors.
+    private static let version: UInt16 = 4
     private static let headerBytes = 18
     private static let vertexBytes = 48
     private static let indexBytes = 2
@@ -13,11 +13,15 @@ enum BinaryStaticMeshPack {
     private static let versionOneMaterialBytes = 16
     private static let versionTwoMaterialBytes = 20
     private static let versionThreeMaterialBytes = 32
+    private static let versionFourMaterialBytes = 40
 
     static func encode(_ mesh: SceneMesh) throws -> Data {
         let hasEmission = mesh.materials.contains { $0.emissiveFactor != .zero }
-        let formatVersion: UInt16 = hasEmission ? version
-            : (mesh.materials.allSatisfy { $0.normalScale == 1 } ? 1 : 2)
+        let hasClearcoat = mesh.materials.contains {
+            $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
+        }
+        let formatVersion: UInt16 = hasClearcoat ? 4 : (hasEmission ? 3
+            : (mesh.materials.allSatisfy { $0.normalScale == 1 } ? 1 : 2))
         let fixed = fixedSize(vertices: mesh.vertices.count, indices: mesh.indices.count,
                               submeshes: mesh.submeshes.count, materials: mesh.materials.count,
                               version: formatVersion)
@@ -66,6 +70,10 @@ enum BinaryStaticMeshPack {
             output.appendVector(material.linearColor)
             if formatVersion >= 2 { output.appendFloat(material.normalScale) }
             if formatVersion >= 3 { output.appendVector(material.emissiveFactor) }
+            if formatVersion >= 4 {
+                output.appendFloat(material.clearcoatFactor)
+                output.appendFloat(material.clearcoatRoughnessFactor)
+            }
             if let factors = material.metallicRoughness {
                 output.appendFloat(factors.metallic)
                 output.appendFloat(factors.roughness)
@@ -148,7 +156,9 @@ enum BinaryStaticMeshPack {
         switch version {
         case 1: materialBytes = versionOneMaterialBytes
         case 2: materialBytes = versionTwoMaterialBytes
-        default: materialBytes = versionThreeMaterialBytes
+        case 3: materialBytes = versionThreeMaterialBytes
+        case 4: materialBytes = versionFourMaterialBytes
+        default: materialBytes = versionFourMaterialBytes
         }
         let tables = submeshes * submeshBytes + materials * materialBytes
         return headerBytes + geometry + tables
@@ -198,6 +208,8 @@ enum BinaryStaticMeshPack {
             let color = try vector()
             let normalScale = version >= 2 ? try float() : 1
             let emissiveFactor = version >= 3 ? try vector() : .zero
+            let clearcoatFactor = version >= 4 ? try float() : 0
+            let clearcoatRoughnessFactor = version >= 4 ? try float() : 0
             var factors: SceneMesh.MetallicRoughness?
             if flags & 1 != 0 {
                 factors = try SceneMesh.MetallicRoughness(metallic: float(), roughness: float())
@@ -214,7 +226,9 @@ enum BinaryStaticMeshPack {
             guard let result = SceneMesh.Material(handle: .init(rawValue: handle), linearColor: color,
                                                   baseColor: baseColor, metallicRoughness: factors,
                                                   metallicRoughnessMap: metallicRoughnessMap, normalMap: normalMap,
-                                                  normalScale: normalScale, emissiveFactor: emissiveFactor)
+                                                  normalScale: normalScale, emissiveFactor: emissiveFactor,
+                                                  clearcoatFactor: clearcoatFactor,
+                                                  clearcoatRoughnessFactor: clearcoatRoughnessFactor)
             else { throw StaticMeshPackError.invalidMesh }
             return result
         }
