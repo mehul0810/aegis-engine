@@ -37,6 +37,15 @@ reserve overlap and temporary work in the ledger and protect live resources.
 Grants are advice, carry no leases and do not guarantee fairness across
 samples. A failed transition needs a new observation before retry.
 
+A stream can revalidate a decision at its application time using
+`update(required:optional:pressure:atMonotonicTimeNanoseconds:maximumSampleAgeNanoseconds:retryFailedLoads:)`.
+Expired or future-dated decisions cannot admit optional generations. An expired
+pressure warning can still trim an eligible optional resident. Required sectors
+and already reserved work retain their existing ownership rules. The caller must
+use a common monotonic clock for observation and application. The untimed API
+still requires the caller to apply a fresh decision.
+
+
 ## Checks and remaining limits
 
 The [pressure policy](0139-replayable-resource-pressure-policy.md) and

@@ -156,6 +156,42 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+    func testTimedPressureAdmissionExpiresAndRecoversWithoutEvictingRequiredSectors() async throws {
+        let shared = try budget(total: 400, resident: 400)
+        var policy = try pressurePolicy(shared)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+                                          maximumResidentBytes: 300, maximumConcurrentLoads: 1,
+                                          residencyBudget: shared) { $0.id })
+        let required = try request(1)
+        let optional = try request(3)
+        let normal = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                           monotonicTimeNanoseconds: 10))
+        let future = try await stream.update(required: [required], optional: [optional], pressure: normal,
+                                             atMonotonicTimeNanoseconds: 9, maximumSampleAgeNanoseconds: 5)
+        XCTAssertEqual(future, [required])
+        await stream.waitForLoads()
+        let expired = try await stream.update(required: [required], optional: [optional], pressure: normal,
+                                              atMonotonicTimeNanoseconds: 16, maximumSampleAgeNanoseconds: 5)
+        XCTAssertEqual(expired, [required])
+        let fresh = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .normal,
+                                          monotonicTimeNanoseconds: 20))
+        let accepted = try await stream.update(required: [required], optional: [optional], pressure: fresh,
+                                               atMonotonicTimeNanoseconds: 25, maximumSampleAgeNanoseconds: 5)
+        XCTAssertEqual(accepted, [required, optional])
+        await stream.waitForLoads()
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 200)
+        let warning = policy.evaluate(.init(residency: shared.snapshot, systemPressure: .warning,
+                                            monotonicTimeNanoseconds: 30))
+        let reduced = try await stream.update(required: [required], optional: [optional], pressure: warning,
+                                              atMonotonicTimeNanoseconds: 36, maximumSampleAgeNanoseconds: 5)
+        XCTAssertEqual(reduced, [required])
+        XCTAssertEqual(shared.snapshot.resident.estimatedByteCount, 100)
+        let payload = await stream.payload(for: required)
+        XCTAssertEqual(payload, required.id)
+        try await stream.update([])
+        XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
+    }
+
     func testPressureSkipsOversizedGenerationsInBothDirectionsOnRuntimeStream() async throws {
         let shared = try budget(total: 400, resident: 400)
         var policy = try pressurePolicy(shared)

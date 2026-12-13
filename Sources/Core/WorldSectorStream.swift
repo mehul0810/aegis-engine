@@ -285,6 +285,19 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
         return target
     }
 
+    /// Apply a pressure decision at the point of use. Expired or future-dated
+    /// readings cannot admit new optional generations. Expired observed pressure
+    /// may still request a safe reduction. Required generations and already
+    /// reserved work retain their existing ownership semantics.
+    @discardableResult
+    public func update(required: [Request], optional: [Request], pressure: ResourcePressurePolicy.Decision,
+                       atMonotonicTimeNanoseconds now: UInt64, maximumSampleAgeNanoseconds: UInt64,
+                       retryFailedLoads: Bool = false) throws -> [Request] {
+        try update(required: required, optional: optional,
+                   pressure: pressure.rejectingStaleTelemetry(at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds),
+                   retryFailedLoads: retryFailedLoads)
+    }
+
     private func applyRuntimeUpdate(_ requested: [Request], retryFailedLoads: Bool,
                                     runtime: EngineRuntime) throws {
         // Build the replacement state outside the runtime gate. IDs are caller-defined Hashable

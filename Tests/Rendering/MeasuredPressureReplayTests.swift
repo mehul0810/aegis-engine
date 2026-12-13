@@ -62,7 +62,9 @@ final class MeasuredPressureReplayTests: XCTestCase {
             let grants = try XCTUnwrap(observation.decision.partition(for: [
                 demand(hasSpare), demand(owner.installedHandles.contains(detail.handle))
             ]))
-            try await stream.update(required: [active], optional: [spare], pressure: grants[0])
+            try await stream.update(required: [active], optional: [spare], pressure: grants[0],
+                                    atMonotonicTimeNanoseconds: observation.monotonicTimeNanoseconds,
+                                    maximumSampleAgeNanoseconds: 0)
             await stream.waitForLoads()
             _ = try owner.adjustOptionalMeshes(table, protecting: view, pressure: grants[1])
             let payload = await stream.payload(for: active)
