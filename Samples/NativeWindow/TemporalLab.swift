@@ -160,7 +160,22 @@ enum TemporalLab {
         guard !resumedResize.paired, resumedResize.contributed == 0, resumedResize.pixels == newSize.pixels else {
             throw RenderError.badCommand("Native temporal resize did not recover after GPU completion")
         }
+        // Present an ordinary gameplay frame at the same dimensions, then
+        // return to the explicit route without a caller-issued reset.
+        guard let bypass = renderer.queue.makeCommandBuffer(),
+              let bypassFrame = NativeStreetFrameAttachments(pass: resized.makeScenePass(),
+                  drawableTexture: resized.output, device: device),
+              encoder.encode(renderer: renderer, input: .gameplay(StreetSimulation(layout: layout).snapshot),
+                  frame: bypassFrame, slot: 0, command: bypass, elapsed: 1 / 60) == .scene else { throw RenderError.resources }
+        bypass.commit()
+        bypass.waitUntilCompleted()
+        guard bypass.status == .completed else { throw RenderError.resources }
+        let resumed = try draw(scene.snapshot, to: resized)
+        guard !resumed.paired, resumed.contributed == 0, resumed.pixels == newSize.pixels else {
+            throw RenderError.badCommand("Native temporal history crossed a gameplay frame")
+        }
         return try JSONSerialization.data(withJSONObject: [
+            "gameplayBypassExact": true,
             "initialContributed": first.contributed, "pairedContributed": blended.contributed,
             "resetExact": reset.pixels == first.pixels, "abandonedExact": recovered.pixels == first.pixels,
             "resizeInitialContributed": newSize.contributed, "resizePairedContributed": pairedResize.contributed,

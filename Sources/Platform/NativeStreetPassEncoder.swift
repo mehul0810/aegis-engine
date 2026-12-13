@@ -101,6 +101,11 @@ package final class NativeStreetPassEncoder {
                 slot: Int, command: any MTLCommandBuffer, elapsed: Float?) -> Outcome {
         usesTemporalReference = false
         usedTemporalPreviousFrame = false
+        // A bypassed or rejected frame breaks continuity, including a failed
+        // final resolve after the motion receipt has already advanced.
+        defer {
+            if !usesTemporalReference { resetTemporalHistory() }
+        }
         if enablesTemporalReference, case let .explicit(snapshot, _) = input, let resolve {
             let width = frame.output.width, height = frame.output.height
             let encoding: RegisteredMeshMotionDiagnostic.SurfaceEncoding = renderer.supportsPackedStaticHistory ? .packed : .unpackedReference
@@ -114,15 +119,17 @@ package final class NativeStreetPassEncoder {
                     temporalReference = nil
                     temporalReference = try? NativeTemporalReference(device: device, width: width, height: height, encoding: encoding)
                 }
-                guard let temporalReference,
-                      let source = try? temporalReference.encode(renderer: renderer, snapshot: snapshot,
-                                                                  pass: frame.pass, command: command),
-                      resolve.encode(source: source, output: frame.output, command: command) else { return .rejected }
-                usesTemporalReference = true
-                usedTemporalPreviousFrame = temporalReference.usedPreviousFrame
-                return .scene
+                // Allocation failed before any encoding, so the ordinary scene
+                // path is still safe. Never retry a partially encoded command.
+                if let temporalReference {
+                    guard let source = try? temporalReference.encode(renderer: renderer, snapshot: snapshot,
+                                                                     pass: frame.pass, command: command),
+                          resolve.encode(source: source, output: frame.output, command: command) else { return .rejected }
+                    usesTemporalReference = true
+                    usedTemporalPreviousFrame = temporalReference.usedPreviousFrame
+                    return .scene
+                }
             }
-            resetTemporalHistory()
             if temporalReference?.hasPendingCommands != true { temporalReference = nil }
         }
         let scenePass: MTLRenderPassDescriptor
