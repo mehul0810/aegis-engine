@@ -6,11 +6,14 @@
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -63,11 +66,25 @@ public:
 };
 struct Record { BodyID native; int motion; float mass; };
 struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; };
+// Updates and controller calls are serialized by the world. Jolt orders
+// temporary allocations and releases even when jobs change threads.
+class WorldScratch final : public TempAllocator {
+    TempAllocatorImpl storage{AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES};
+public:
+    size_t peak = 0;
+    void *Allocate(uint bytes) override {
+        auto *block = storage.Allocate(bytes);
+        peak = std::max(peak, storage.GetUsage());
+        return block;
+    }
+    void Free(void *block, uint bytes) override { storage.Free(block, bytes); }
+};
+
 struct AegisPhysicsWorld {
     Layers layers;
     PairFilter pairs;
     BroadFilter filter;
-    TempAllocatorImpl temporary{AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES};
+    WorldScratch temporary;
     JobSystemSingleThreaded jobs{cMaxPhysicsJobs};
     PhysicsSystem system;
     std::mutex mutex;
@@ -168,6 +185,11 @@ AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gra
     if (!register_jolt()) return nullptr;
     return create_world(maximum, 16, gravity, out_result).release();
 }
+uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    return uint32_t(world->temporary.peak);
+}
 void aegis_physics_destroy(AegisPhysicsWorld *world) {
     AegisPhysicsWorldOwner owner(world);
 }
@@ -177,10 +199,9 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
     return aegis_physics_add_box_with_surface(world, p, extent, orientation, dynamic, mass, 0.2f, 0.0f);
 }
 static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
-                               AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
-                               int dynamic, float mass, float friction, float restitution, bool sphere) {
-    if (!world || !valid_vector(p, 100000) || !valid_vector(extent, 1000)
-        || extent.x < .05f || extent.y < .05f || extent.z < .05f
+                          AegisPhysicsQuaternion orientation, int dynamic, float mass,
+                          float friction, float restitution, const ShapeSettings &shape) {
+    if (!world || !valid_vector(p, 100000)
         || !valid_quaternion(orientation)
         || !std::isfinite(friction) || friction < 0 || friction > 1
         || !std::isfinite(restitution) || restitution < 0 || restitution > 1
@@ -191,13 +212,14 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     while (token != UINT64_MAX &&
            !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
     if (token == UINT64_MAX) return 0;
-    BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
-    SphereShapeSettings ball(extent.x);
-    auto result = sphere ? ball.Create() : box.Create();
+    auto result = shape.Create();
     if (result.HasError()) return 0;
+    if (dynamic == 1 && (!(result.Get()->GetInnerRadius() >= 0.01f)
+        || !(result.Get()->GetVolume() > 0.000001f))) return 0;
     const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
     BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
         dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
+    settings.mUserData = token;
     settings.mIsSensor = dynamic == 3;
     settings.mFriction = friction;
     settings.mRestitution = restitution;
@@ -210,18 +232,61 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     Body *body = interface.CreateBody(settings);
     if (!body) return 0;
     BodyID id = body->GetID();
-    world->bodies.emplace(token, Record{id, dynamic, mass});
+    try {
+        world->bodies.emplace(token, Record{id, dynamic, mass});
+    } catch (const std::bad_alloc &) {
+        interface.DestroyBody(id);
+        return 0;
+    }
     interface.AddBody(id, dynamic ? EActivation::Activate : EActivation::DontActivate);
     return token;
+}
+uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
+    const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
+    float friction, float restitution) {
+    if (!world || !points || (dynamic != 0 && dynamic != 1)
+        || count < (dynamic ? 4u : 3u) || count > (dynamic ? 128u : 2048u)) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!valid_vector(points[i], 1000)) return 0;
+    if (dynamic) {
+        if (indices || index_count) return 0;
+        Array<Vec3> vertices;
+        vertices.reserve(count);
+        for (uint32_t i = 0; i < count; ++i)
+            vertices.emplace_back(points[i].x, points[i].y, points[i].z);
+        ConvexHullShapeSettings hull(vertices);
+        return add_shape(world, p, orientation, 1, mass, friction, restitution, hull);
+    }
+    if (!indices || index_count < 3 || index_count > 12288 || index_count % 3) return 0;
+    VertexList vertices;
+    vertices.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+        vertices.emplace_back(points[i].x, points[i].y, points[i].z);
+    IndexedTriangleList triangles;
+    triangles.reserve(index_count / 3);
+    for (uint32_t i = 0; i < index_count; i += 3) {
+        uint32_t a = indices[i], b = indices[i+1], c = indices[i+2];
+        if (a >= count || b >= count || c >= count) return 0;
+        triangles.emplace_back(a, b, c, 0);
+    }
+    MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
+    // Never silently cook a partial collider if Jolt removed malformed faces.
+    if (mesh.mIndexedTriangles.size() != index_count / 3) return 0;
+    return add_shape(world, p, orientation, 0, 1, friction, restitution, mesh);
 }
 uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
                                int dynamic, float mass, float friction, float restitution) {
-    return add_shape(world, p, extent, orientation, dynamic, mass, friction, restitution, false);
+    if (!valid_vector(extent, 1000) || extent.x < .05f || extent.y < .05f || extent.z < .05f) return 0;
+    BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
+    return add_shape(world, p, orientation, dynamic, mass, friction, restitution, box);
 }
 uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector p, float radius,
                                   int dynamic, float mass, float friction, float restitution) {
-    return add_shape(world, p, {radius, radius, radius}, {0, 0, 0, 1}, dynamic, mass, friction, restitution, true);
+    if (!std::isfinite(radius) || radius < .05f || radius > 1000) return 0;
+    SphereShapeSettings sphere(radius);
+    return add_shape(world, p, {0, 0, 0, 1}, dynamic, mass, friction, restitution, sphere);
 }
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     if (!world) return 0;
@@ -249,6 +314,44 @@ int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t value, AegisPhysics
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)
         || x*x + y*y + z*z > 250000.0) return 0;
     interface.AddImpulse(it->second.native, Vec3(impulse.x, impulse.y, impulse.z));
+    return 1;
+}
+int aegis_physics_point_velocity(AegisPhysicsWorld *world, uint64_t value,
+                                 AegisPhysicsVector point, AegisPhysicsVector *out) {
+    if (!world || !out || !valid_vector(point, 100000)) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(value);
+    if (it == world->bodies.end() || world->failed) return 0;
+    auto &interface = world->system.GetBodyInterface();
+    auto v = interface.GetPointVelocity(it->second.native, RVec3(point.x, point.y, point.z));
+    AegisPhysicsVector result{v.GetX(), v.GetY(), v.GetZ()};
+    if (!valid_vector(result, 1000000)) return 0;
+    *out = result;
+    return 1;
+}
+int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t value,
+                             AegisPhysicsVector impulse, AegisPhysicsVector point) {
+    if (!world || !valid_vector(impulse, 100000) || !valid_vector(point, 100000)) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(value);
+    if (it == world->bodies.end() || it->second.motion != 1 || world->failed) return 0;
+    auto &interface = world->system.GetBodyInterface();
+    auto id = it->second.native;
+    Vec3 kick(impulse.x, impulse.y, impulse.z);
+    Vec3 velocity = interface.GetLinearVelocity(id);
+    double x = double(velocity.GetX()) + double(impulse.x) / it->second.mass;
+    double y = double(velocity.GetY()) + double(impulse.y) / it->second.mass;
+    double z = double(velocity.GetZ()) + double(impulse.z) / it->second.mass;
+    RVec3 position(point.x, point.y, point.z);
+    Vec3 lever(position - interface.GetCenterOfMassPosition(id));
+    Vec3 spin = interface.GetAngularVelocity(id) +
+        interface.GetInverseInertia(id).Multiply3x3(lever.Cross(kick));
+    double ax = spin.GetX(), ay = spin.GetY(), az = spin.GetZ();
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)
+        || x*x + y*y + z*z > 250000.0
+        || !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)
+        || ax*ax + ay*ay + az*az > 250000.0) return 0;
+    interface.AddImpulse(id, kick, position);
     return 1;
 }
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsTransform *out) {
@@ -464,6 +567,7 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
             while (token != UINT64_MAX &&
                    !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
             if (token == UINT64_MAX) { destination.DestroyBody(created->GetID()); return nullptr; }
+            created->SetUserData(token);
             copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass});
             destination.AddBody(created->GetID(), EActivation::DontActivate);
             new_ids[i] = token;
@@ -506,9 +610,7 @@ int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t value, AegisPh
                                                   BroadPhaseLayerFilter(), ObjectLayerFilter(), filter);
     *out = {0, 1, {0, 0, 0}};
     if (!collector.HadHit()) return 1;
-    for (const auto &record : world->bodies) {
-        if (record.second.native == collector.mHit.mBodyID2) { out->body = record.first; break; }
-    }
+    out->body = interface.GetUserData(collector.mHit.mBodyID2);
     if (!out->body) return 0;
     out->fraction = std::max(0.0f, std::min(1.0f, collector.mHit.mFraction));
     auto axis = collector.mHit.mPenetrationAxis;
@@ -536,9 +638,7 @@ int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t value, Aegi
         RVec3::sZero(), collector, BroadPhaseLayerFilter(), ObjectLayerFilter(), filter);
     *out = {0, 0, {0, 0, 0}};
     if (!collector.HadHit() || collector.mHit.mPenetrationDepth <= 0) return 1;
-    for (const auto &record : world->bodies) {
-        if (record.second.native == collector.mHit.mBodyID2) { out->body = record.first; break; }
-    }
+    out->body = interface.GetUserData(collector.mHit.mBodyID2);
     if (!out->body) return 0;
     auto axis = collector.mHit.mPenetrationAxis;
     if (axis.LengthSq() <= 1.0e-12f) return 0;
@@ -547,4 +647,44 @@ int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t value, Aegi
     out->normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
     return std::isfinite(out->depth) && std::isfinite(out->normal.x) &&
         std::isfinite(out->normal.y) && std::isfinite(out->normal.z);
+}
+
+class RayMotionFilter final : public BodyFilter, public BroadPhaseLayerFilter {
+public:
+    explicit RayMotionFilter(uint32_t selected) : mask(selected) {}
+    bool ShouldCollide(BroadPhaseLayer layer) const override {
+        return (mask & (layer == BroadPhaseLayer(0) ? 1u : 14u)) != 0;
+    }
+    bool ShouldCollideLocked(const Body &body) const override {
+        uint32_t bit = body.IsSensor() ? 8 : body.IsDynamic() ? 2 : body.IsKinematic() ? 4 : 1;
+        return (mask & bit) != 0;
+    }
+private:
+    uint32_t mask;
+};
+
+int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
+                           AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out) {
+    if (!world || !out || !valid_vector(start, 100000) || !valid_vector(displacement, 1000)
+        || mask == 0 || (mask & ~15u) != 0) return 0;
+    Vec3 delta(displacement.x, displacement.y, displacement.z);
+    if (delta.LengthSq() < 1.0e-12f) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed) return 0;
+    *out = {0, 1, {0, 0, 0}};
+    RRayCast ray(RVec3(start.x, start.y, start.z), delta);
+    RayCastResult hit;
+    RayMotionFilter filter(mask);
+    if (!world->system.GetNarrowPhaseQuery().CastRay(ray, hit, filter,
+                                                      ObjectLayerFilter(), filter)) return 1;
+    BodyLockRead body(world->system.GetBodyLockInterface(), hit.mBodyID);
+    if (!body.Succeeded()) return 0;
+    out->body = body.GetBody().GetUserData();
+    if (!out->body) return 0;
+    Vec3 normal = hit.mFraction == 0 ? -delta.Normalized()
+        : body.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, ray.GetPointOnRay(hit.mFraction));
+    out->fraction = hit.mFraction;
+    out->normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
+    return std::isfinite(out->fraction) && std::isfinite(out->normal.x) &&
+           std::isfinite(out->normal.y) && std::isfinite(out->normal.z);
 }

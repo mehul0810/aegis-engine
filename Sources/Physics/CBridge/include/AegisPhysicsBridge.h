@@ -21,6 +21,7 @@ uint32_t aegis_physics_max_active_worlds(void);
    does not race any other bridge call on the same pointer. */
 AegisPhysicsWorld *aegis_physics_create(uint32_t max_bodies, AegisPhysicsVector gravity,
                                         int32_t *out_result);
+uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world);
 void aegis_physics_destroy(AegisPhysicsWorld *world);
 AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                                        const uint64_t *old_ids, uint64_t *new_ids, uint32_t count,
@@ -30,6 +31,10 @@ typedef struct { uint64_t body; float depth; AegisPhysicsVector normal; } AegisP
 int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsOverlap *out);
 int aegis_physics_cast_dynamic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector displacement, AegisPhysicsHit *out);
 int aegis_physics_move_kinematic(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector target, float seconds);
+uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsQuaternion orientation, const AegisPhysicsVector *points, uint32_t count,
+    const uint32_t *indices, uint32_t index_count, int dynamic, float mass,
+    float friction, float restitution);
 uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector position,
                                AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
                                int dynamic, float mass);
@@ -62,8 +67,12 @@ int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
 int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t character);
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t body);
 int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse);
+int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse, AegisPhysicsVector point);
+int aegis_physics_point_velocity(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector point, AegisPhysicsVector *out);
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsTransform *out);
 uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds);
+int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
+                           AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out);
 #ifdef __cplusplus
 }
 #endif

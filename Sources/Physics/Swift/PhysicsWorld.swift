@@ -83,8 +83,9 @@ public final class PhysicsWorld: @unchecked Sendable {
     private let native: OpaquePointer
     private let maximumBodies: Int
     private let gravity: SIMD3<Float>
-    private var nextGeneration: UInt64 = 0
     private var nextCharacterGeneration: UInt64 = 0
+    // Native tokens are process-wide, monotonically allocated and never reused.
+    // A clone receives fresh tokens even when its Jolt body slots match the source.
     private var records: [UInt64: Record] = [:]
     private var characterRecords: [UInt64: CharacterRecord] = [:]
     private var failed = false
@@ -105,7 +106,56 @@ public final class PhysicsWorld: @unchecked Sendable {
         self.gravity = gravity
     }
 
+    /// Lifetime high-water mark of this world's fixed Jolt scratch arena, including alignment.
+    /// Excludes body, shape, job, heap and Swift allocations. Clones start their own counter.
+    public var peakScratchBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return Int(aegis_physics_scratch_peak(native))
+    }
+
     deinit { aegis_physics_destroy(native) }
+
+    /// Cooks a stationary, single-sided triangle surface. Counterclockwise winding faces outward.
+    /// Supply local positions in metres and three zero-based indices per triangle.
+    public func createStaticMesh(position: SIMD3<Float>, vertices: [SIMD3<Float>], indices: [UInt32],
+                                 rotation: SIMD4<Float> = [0, 0, 0, 1],
+                                 surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        guard (3...2048).contains(vertices.count), (3...12288).contains(indices.count),
+              indices.count.isMultiple(of: 3) else { throw PhysicsError.invalidInput }
+        return try cook(position, vertices, indices, rotation, 1, surface)
+    }
+
+    /// Cooks a dynamic hull from 4...128 local positions. Mass is in kilograms.
+    public func createConvexHull(position: SIMD3<Float>, points: [SIMD3<Float>], mass: Float = 1,
+                                 rotation: SIMD4<Float> = [0, 0, 0, 1],
+                                 surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        guard (4...128).contains(points.count) else { throw PhysicsError.invalidInput }
+        return try cook(position, points, [], rotation, mass, surface)
+    }
+
+    private func cook(_ position: SIMD3<Float>, _ vertices: [SIMD3<Float>], _ indices: [UInt32],
+                      _ rotation: SIMD4<Float>, _ mass: Float, _ surface: PhysicsSurface) throws -> PhysicsBody {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard Self.valid(position, limit: 100_000), Self.valid(rotation),
+              (0.001...100_000).contains(mass), (0...1).contains(surface.friction),
+              (0...1).contains(surface.restitution),
+              vertices.allSatisfy({ Self.valid($0, limit: 1000) }) else { throw PhysicsError.invalidInput }
+        guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
+        let dynamic = indices.isEmpty
+        let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
+        let points = vertices.map(Self.vector)
+        let id = indices.withUnsafeBufferPointer { buffer in
+            aegis_physics_add_geometry(native, Self.vector(position), orientation, points, UInt32(points.count),
+                                       dynamic ? nil : buffer.baseAddress, UInt32(buffer.count), dynamic ? 1 : 0,
+                                       mass, surface.friction, surface.restitution)
+        }
+        guard id != 0 else { throw PhysicsError.invalidInput }
+        records[id] = Record(native: id, motion: dynamic ? .dynamic : .stationary)
+        return PhysicsBody(world: identity, generation: id)
+    }
 
     /// Creates a sphere with a radius between 0.05 and 1,000 metres.
     public func createSphere(position: SIMD3<Float>, radius: Float, motion: PhysicsMotion,
@@ -119,7 +169,7 @@ public final class PhysicsWorld: @unchecked Sendable {
               surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
             throw PhysicsError.invalidInput
         }
-        guard records.count < maximumBodies, nextGeneration < .max else { throw PhysicsError.capacityReached }
+        guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
         let kind: Int32
         switch motion {
         case .stationary: kind = 0
@@ -130,9 +180,8 @@ public final class PhysicsWorld: @unchecked Sendable {
         let id = aegis_physics_add_sphere(native, Self.vector(position), radius, kind, mass,
                                           surface.friction, surface.restitution)
         guard id != 0 else { throw PhysicsError.capacityReached }
-        nextGeneration += 1
-        records[nextGeneration] = Record(native: id, motion: motion)
-        return PhysicsBody(world: identity, generation: nextGeneration)
+        records[id] = Record(native: id, motion: motion)
+        return PhysicsBody(world: identity, generation: id)
     }
 
     public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
@@ -156,7 +205,7 @@ public final class PhysicsWorld: @unchecked Sendable {
               surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
             throw PhysicsError.invalidInput
         }
-        guard records.count < maximumBodies, nextGeneration < .max else { throw PhysicsError.capacityReached }
+        guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
         let kind: Int32
         switch motion {
         case .stationary: kind = 0
@@ -168,9 +217,8 @@ public final class PhysicsWorld: @unchecked Sendable {
         let id = aegis_physics_add_box_with_surface(native, Self.vector(position), Self.vector(halfExtent),
                                        orientation, kind, mass, surface.friction, surface.restitution)
         guard id != 0 else { throw PhysicsError.capacityReached }
-        nextGeneration += 1
-        records[nextGeneration] = Record(native: id, motion: motion)
-        return PhysicsBody(world: identity, generation: nextGeneration)
+        records[id] = Record(native: id, motion: motion)
+        return PhysicsBody(world: identity, generation: id)
     }
 
     private init(native: OpaquePointer, maximumBodies: Int, gravity: SIMD3<Float>) {
@@ -203,10 +251,9 @@ public final class PhysicsWorld: @unchecked Sendable {
         let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity)
         var mapping: [PhysicsBody: PhysicsBody] = [:]
         for (index, key) in keys.enumerated() {
-            clone.nextGeneration += 1
-            clone.records[clone.nextGeneration] = Record(native: new[index], motion: records[key]!.motion)
+            clone.records[new[index]] = Record(native: new[index], motion: records[key]!.motion)
             mapping[PhysicsBody(world: identity, generation: key)] =
-                PhysicsBody(world: clone.identity, generation: clone.nextGeneration)
+                PhysicsBody(world: clone.identity, generation: new[index])
         }
         return (clone, mapping)
     }
@@ -307,10 +354,10 @@ public final class PhysicsWorld: @unchecked Sendable {
         guard aegis_physics_cast_dynamic(native, record.native, Self.vector(displacement), &result) != 0
         else { throw PhysicsError.simulationFailed }
         guard result.body != 0 else { return nil }
-        guard let match = records.first(where: { $0.value.native == result.body }) else {
+        guard records[result.body] != nil else {
             throw PhysicsError.simulationFailed
         }
-        return PhysicsHit(body: PhysicsBody(world: identity, generation: match.key),
+        return PhysicsHit(body: PhysicsBody(world: identity, generation: result.body),
                           fraction: result.fraction, normal: [result.normal.x, result.normal.y, result.normal.z])
     }
 
@@ -326,10 +373,10 @@ public final class PhysicsWorld: @unchecked Sendable {
             throw PhysicsError.simulationFailed
         }
         guard result.body != 0 else { return nil }
-        guard let match = records.first(where: { $0.value.native == result.body }) else {
+        guard records[result.body] != nil else {
             throw PhysicsError.simulationFailed
         }
-        return PhysicsOverlap(body: PhysicsBody(world: identity, generation: match.key),
+        return PhysicsOverlap(body: PhysicsBody(world: identity, generation: result.body),
                               depth: result.depth,
                               normal: [result.normal.x, result.normal.y, result.normal.z])
     }
@@ -349,6 +396,39 @@ public final class PhysicsWorld: @unchecked Sendable {
         let record = try find(body)
         guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
         guard aegis_physics_impulse(native, record.native, Self.vector(impulse)) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+    }
+
+    func requireDynamic(_ body: PhysicsBody) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard try find(body).motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+    }
+
+    /// Returns the velocity at a world-space point, including rotation, in metres per second.
+    public func velocity(at point: SIMD3<Float>, of body: PhysicsBody) throws -> SIMD3<Float> {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.valid(point, limit: 100_000) else { throw PhysicsError.invalidInput }
+        let record = try find(body)
+        var result = AegisPhysicsVector()
+        guard aegis_physics_point_velocity(native, record.native, Self.vector(point), &result) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        return [result.x, result.y, result.z]
+    }
+
+    /// Applies a bounded world-space impulse at a world-space point, including angular response.
+    public func applyImpulse(_ impulse: SIMD3<Float>, at point: SIMD3<Float>, to body: PhysicsBody) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.valid(impulse, limit: 100_000), Self.valid(point, limit: 100_000) else {
+            throw PhysicsError.invalidInput
+        }
+        let record = try find(body)
+        guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+        guard aegis_physics_impulse_at(native, record.native, Self.vector(impulse), Self.vector(point)) != 0 else {
             throw PhysicsError.simulationFailed
         }
     }
@@ -399,5 +479,52 @@ public final class PhysicsWorld: @unchecked Sendable {
     private static func valid(_ value: SIMD3<Float>, limit: Float) -> Bool {
         value.x.isFinite && value.y.isFinite && value.z.isFinite &&
         abs(value.x) <= limit && abs(value.y) <= limit && abs(value.z) <= limit
+    }
+}
+
+/// Selects body motion categories for ray queries.
+public struct PhysicsRayFilter: OptionSet, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+    public static let stationary = Self(rawValue: 1)
+    public static let dynamic = Self(rawValue: 2)
+    public static let kinematic = Self(rawValue: 4)
+    public static let queryOnly = Self(rawValue: 8)
+    public static let all: Self = [.stationary, .dynamic, .kinematic, .queryOnly]
+}
+
+public struct PhysicsRayHit: Sendable {
+    public let body: PhysicsBody
+    public let fraction: Float
+    public let distance: Float
+    public let position: SIMD3<Float>
+    public let normal: SIMD3<Float>
+}
+
+extension PhysicsWorld {
+    /// Casts a finite segment, returning its nearest selected body. Units are metres.
+    /// When starting inside a shape, distance is zero and normal opposes travel.
+    /// Equal-distance hits have unspecified ordering. Virtual characters are excluded.
+    public func raycast(from origin: SIMD3<Float>, displacement: SIMD3<Float>,
+                        filter: PhysicsRayFilter = .all) throws -> PhysicsRayHit? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard Self.valid(origin, limit: 100_000), Self.valid(displacement, limit: 1_000),
+              simd_length_squared(displacement) >= 1e-12,
+              filter.rawValue != 0, filter.rawValue & ~UInt32(15) == 0 else { throw PhysicsError.invalidInput }
+        var result = AegisPhysicsHit()
+        guard aegis_physics_cast_ray(native, Self.vector(origin), Self.vector(displacement),
+                                     filter.rawValue, &result) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
+        guard result.body != 0 else { return nil }
+        guard records[result.body] != nil else {
+            throw PhysicsError.simulationFailed
+        }
+        return PhysicsRayHit(body: PhysicsBody(world: identity, generation: result.body),
+                             fraction: result.fraction, distance: simd_length(displacement) * result.fraction,
+                             position: origin + displacement * result.fraction,
+                             normal: [result.normal.x, result.normal.y, result.normal.z])
     }
 }
