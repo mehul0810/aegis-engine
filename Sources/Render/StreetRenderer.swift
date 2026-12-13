@@ -404,7 +404,7 @@ public final class StreetRenderer {
             }
             var resources: [SceneMesh.MaterialHandle: DecorationMaterial] = [:]
             for material in meshData.materials {
-                let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
+                let mapped = material.variantV1 == .mapped
                 let texture: (any MTLTexture)?
                 if let image = material.baseColor {
                     texture = try upload(mapped: mapped, width: image.width, height: image.height,
@@ -437,9 +437,7 @@ public final class StreetRenderer {
                     materialMap = nil
                     normalMap = nil
                 }
-                let factors = material.metallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
-                    ?? (material.emissiveFactor == .zero && material.clearcoatFactor == 0
-                        ? nil : SIMD2<Float>(0, 1))
+                let factors = material.resolvedMetallicRoughness.map { SIMD2($0.metallic, $0.roughness) }
                 let function: String
                 let pipelineLabel: String
                 if factors != nil || texture != nil {

@@ -70,7 +70,30 @@ public struct SceneMesh: Equatable, Sendable {
     }
 
     /// Reusable material data owned by this mesh's bounded table.
+    /// Stable opaque material families derived from validated pack data.
+    public enum MaterialVariantV1: UInt8, CaseIterable, Sendable {
+        case legacy = 0
+        case legacyTextured = 1
+        case metallicRoughness = 2
+        case metallicRoughnessTextured = 3
+        case mapped = 4
+    }
+
     public struct Material: Equatable, Sendable {
+        /// Emission and coating without explicit factors use a matte dielectric.
+        public var resolvedMetallicRoughness: MetallicRoughness? {
+            metallicRoughness ?? (emissiveFactor == .zero && clearcoatFactor == 0
+                ? nil : MetallicRoughness(metallic: 0, roughness: 1))
+        }
+
+        public var variantV1: MaterialVariantV1 {
+            if metallicRoughnessMap != nil || normalMap != nil { return .mapped }
+            if resolvedMetallicRoughness != nil {
+                return baseColor == nil ? .metallicRoughness : .metallicRoughnessTextured
+            }
+            return baseColor == nil ? .legacy : .legacyTextured
+        }
+
         public let handle: MaterialHandle
         public let linearColor: SIMD3<Float>
         public let baseColor: BaseColor?

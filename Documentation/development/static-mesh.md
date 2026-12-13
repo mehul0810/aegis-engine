@@ -1,5 +1,10 @@
 # Static mesh bootstrap format
 
+See [opaque material variants](../adr/0181-opaque-material-variants.md) for the
+cooked key, neutral defaults and snapshot pipeline budget exercised by
+[the renderer tests](../../Tests/Rendering/SceneSnapshotRendererTests.swift).
+
+
 These are internal bounded mesh formats for moving one authored static prop through the game-to-Metal path. V1–V8 are JSON packs; two distinct binary formats are documented below. None is a stable SDK, world format, or production material system. The offline glTF compiler below is a deliberately small static-mesh subset, not a general importer.
 
 The file contains a version number (1), `vertices` (each row is world position X/Y/Z in meters and unit normal X/Y/Z), `indices` (unsigned zero-based integers, one triple per triangle), and `linearColor` (linear RGB in [0, 1]). One opaque mesh and one tint are supported per scene. Do not include texture paths, scripts, or executable materials. JSON input is limited to 768 KiB, structural depth 16, and 100,000 scanner tokens. The scanner walks UTF-8, UTF-16, and UTF-32 Unicode scalars; Foundation remains responsible for accepting the JSON encoding. Typed arrays enforce their collection limits while decoding: at most 4,096 vertex rows of at most 12 numbers, 12,288 indices, 16 materials, and 64 submeshes; color vectors contain at most three numbers and are validated as exactly three. File bytes, vertex counts, indices, positions, normals, color and triangles are checked before GPU allocation. Props are decorative; collision remains a separately authored world concern.

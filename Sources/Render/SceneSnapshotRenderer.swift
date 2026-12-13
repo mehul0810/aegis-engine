@@ -9,16 +9,8 @@ private struct SnapshotVertex {
     let texcoord: SIMD4<Float>
 }
 
-private enum SnapshotMaterialPipelineKind: Hashable {
-    case legacy
-    case legacyTextured
-    case metallicRoughness
-    case metallicRoughnessTextured
-    case mapped
-}
-
 private struct SnapshotMaterialPipelineKey: Hashable {
-    let kind: SnapshotMaterialPipelineKind
+    let kind: SceneMesh.MaterialVariantV1
     let tangentInput: Bool
 }
 
@@ -31,6 +23,8 @@ private struct SnapshotMaterialPipelineKey: Hashable {
 public final class SceneSnapshotRenderer {
     public let device: any MTLDevice
     public let queue: any MTLCommandQueue
+    /// Setup requests and successful pipeline creations for this fixed output format.
+    public let materialPipelineStatistics: SceneMeshPipelineStatistics
     public let colorPixelFormat: MTLPixelFormat
     /// The selected shader-library path, or nil when the renderer has no meshes.
     public let shaderLibrarySelection: SceneSnapshotShaderLibrarySelection?
@@ -199,6 +193,7 @@ public final class SceneSnapshotRenderer {
             }
         }
 
+        var statistics = SceneMeshPipelineStatistics()
         var pipelines: [SnapshotMaterialPipelineKey: any MTLRenderPipelineState] = [:]
         var resourcesByIdentifier: [SceneRenderIdentifier: MeshResources] = [:]
         resourcesByIdentifier.reserveCapacity(meshInputs.count)
@@ -273,27 +268,16 @@ public final class SceneSnapshotRenderer {
             var materialResources: [SceneMesh.MaterialHandle: MaterialResources] = [:]
             materialResources.reserveCapacity(mesh.materials.count)
             for material in mesh.materials {
-                let factors = material.metallicRoughness
-                    ?? (material.emissiveFactor == .zero && material.clearcoatFactor == 0
-                        ? nil : SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
-                let mapped = material.metallicRoughnessMap != nil || material.normalMap != nil
-                let kind: SnapshotMaterialPipelineKind
-                if mapped {
-                    kind = .mapped
-                } else if factors != nil, material.baseColor != nil {
-                    kind = .metallicRoughnessTextured
-                } else if factors != nil {
-                    kind = .metallicRoughness
-                } else if material.baseColor != nil {
-                    kind = .legacyTextured
-                } else {
-                    kind = .legacy
-                }
+                let factors = material.resolvedMetallicRoughness
+                let kind = material.variantV1
+                let mapped = kind == .mapped
+                statistics.requests += 1
                 let key = SnapshotMaterialPipelineKey(kind: kind, tangentInput: hasTangents)
                 if pipelines[key] == nil {
                     guard let library else { throw SceneSnapshotRendererError.resourceAllocation }
                     pipelines[key] = try Self.makePipeline(device: device, library: library,
                                                            color: color, key: key)
+                    statistics.creations += 1
                 }
 
                 let baseTexture: (any MTLTexture)?
@@ -360,6 +344,7 @@ public final class SceneSnapshotRenderer {
             }
             frameBuffers = buffers
         }
+        self.materialPipelineStatistics = statistics
         self.meshes = resourcesByIdentifier
         meshIdentifiers = Set(resourcesByIdentifier.keys)
         submeshCounts = resourcesByIdentifier.mapValues { $0.submeshes.count }

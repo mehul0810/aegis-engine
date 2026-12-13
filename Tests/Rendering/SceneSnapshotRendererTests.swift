@@ -1,3 +1,4 @@
+import AegisAssets
 @testable import AegisCore
 import AegisPhysics
 @testable import AegisPlatform
@@ -1003,6 +1004,71 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
             }
             foreignFrame.abandon()
         }
+    }
+
+    func testCookedMaterialVariantsAndPipelineBudget() throws {
+        let quad = makeQuad(color: [1, 1, 1])
+        let white = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [255, 255, 255, 255]))
+        let map = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [255, 255, 255, 255]))
+        let flat = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [128, 128, 255, 255]))
+        let matte = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
+        XCTAssertNil(SceneMesh.Material(handle: .init(rawValue: 1), linearColor: .zero, normalMap: flat))
+        XCTAssertNil(SceneMesh.MaterialVariantV1(rawValue: 5))
+        var inputs = [SceneRenderMesh]()
+        for tangents in [false, true] {
+            let vertices = quad.vertices.map {
+                SceneMesh.Vertex(position: $0.position, normal: $0.normal, uv: $0.uv,
+                                 tangent: tangents ? [1, 0, 0, 1] : nil)
+            }
+            var materials: [SceneMesh.Material] = []
+            for i in 0..<6 {
+                let coat: Float = i == 5 ? 0.5 : 0
+                let surface = SceneMesh.Material(
+                    handle: .init(rawValue: UInt16(i + 1)), linearColor: [0.2, 0.1, 0.05],
+                    baseColor: i == 1 || i == 3 ? white : nil,
+                    metallicRoughness: (2...4).contains(i) ? matte : nil,
+                    metallicRoughnessMap: i == 4 ? map : nil, normalMap: tangents && i == 4 ? flat : nil,
+                    clearcoatFactor: coat, clearcoatRoughnessFactor: 0.4)
+                materials.append(try XCTUnwrap(surface))
+            }
+            let parts = try materials.enumerated().map { i, material in
+                try XCTUnwrap(SceneMesh.Submesh(indexRange: (i * 3)..<(i * 3 + 3), material: material.handle))
+            }
+            let indices: [UInt16] = Array(repeating: [0, 1, 2], count: 6).flatMap { $0 }
+            let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: indices,
+                                               materials: materials, submeshes: parts))
+            let bytes = try StaticMeshPack.encodeBinary(mesh)
+            XCTAssertThrowsError(try StaticMeshPack.decode(Data(bytes.dropLast())))
+            let cooked = try StaticMeshPack.decode(bytes)
+            XCTAssertEqual(try StaticMeshPack.encodeBinary(cooked), bytes)
+            XCTAssertEqual(cooked.materials.map { $0.variantV1.rawValue }, [0, 1, 2, 3, 4, 2])
+            XCTAssertEqual(cooked.materials.last?.resolvedMetallicRoughness, matte)
+            inputs.append(SceneRenderMesh(identifier: identifier(tangents ? 2 : 1), mesh: cooked))
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        XCTAssertThrowsError(try SceneSnapshotRenderer(device: device, color: .invalid, meshes: inputs))
+        for format in [MTLPixelFormat.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float] {
+            let renderer = try SceneSnapshotRenderer(device: device, color: format, meshes: inputs)
+            XCTAssertEqual(renderer.materialPipelineStatistics.requests, 12)
+            XCTAssertEqual(renderer.materialPipelineStatistics.creations, 10)
+        }
+    }
+
+    func testNeutralMaterialFallbackMatchesExplicitFactors() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let quad = makeQuad(color: [1, 1, 1])
+        let snapshot = makeSnapshot(views: [makeView(1)], instances: [makeInstance(2, mesh: 3, x: 0, mask: 1)])
+        func pixels(_ factors: SceneMesh.MetallicRoughness?) throws -> Data {
+            let mesh = try XCTUnwrap(SceneMesh(vertices: quad.vertices, indices: quad.indices,
+                linearColor: [0.1, 0.2, 0.1], metallicRoughness: factors, emissiveFactor: [0, 0.5, 0]))
+            let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                meshes: [SceneRenderMesh(identifier: identifier(3), mesh: mesh)])
+            return Data(try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: 1,
+                                   device: device, size: 128).pixels)
+        }
+        let explicit = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0, roughness: 1))
+        XCTAssertEqual(try pixels(nil), try pixels(explicit))
+        XCTAssertNotEqual(try pixels(nil), try pixels(.init(metallic: 1, roughness: 1)))
     }
 
     func testPBRMaterialEmissiveFactorAddsLinearRadianceWhenDeviceIsAvailable() throws {
