@@ -97,3 +97,12 @@ their strong references during session cleanup. The opt-in visible test
 exercises this path with the real close callback, three sizes per session and
 an explicit stop. Every measured session must retire all submitted frames
 within five seconds and leave no pending frames or live renderer owner.
+
+The extended diagnostic uses `AEGIS_TEST_VISIBLE_LIFECYCLE=180 swift test --filter NativeStreetLifecycleTests/testVisibleStreetResizeCloseAndRestart`.
+After two warmups it runs twelve sessions with three five-second size phases,
+requesting draws at approximately 30 Hz. Each phase needs more than 30
+submissions. Each close must retire every submitted frame and leave no live
+renderer. The peak post-close Metal allocation and final process footprint
+must each stay within 64 MiB of their respective warm readings, a local
+lifecycle regression budget allowing for drawable and allocator caches.
+These are separate counters. The check does not qualify frame pacing.

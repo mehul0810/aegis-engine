@@ -185,11 +185,12 @@ final class NativeStreetLifecycleTests: XCTestCase {
         XCTAssertNil(replacement)
     }
 
-    /// Opt-in visible diagnostic. It opens six native windows in sequence.
+    /// Opt-in visible diagnostic. The extended mode adds 180 seconds of paced rendering.
     @MainActor
     func testVisibleStreetResizeCloseAndRestart() async throws {
-        guard ProcessInfo.processInfo.environment["AEGIS_TEST_VISIBLE_LIFECYCLE"] == "1" else {
-            throw XCTSkip("Set AEGIS_TEST_VISIBLE_LIFECYCLE=1 for visible native lifecycle validation.")
+        let mode = ProcessInfo.processInfo.environment["AEGIS_TEST_VISIBLE_LIFECYCLE"]
+        guard mode == "1" || mode == "180" else {
+            throw XCTSkip("Set AEGIS_TEST_VISIBLE_LIFECYCLE=1 or 180 for visible native lifecycle validation.")
         }
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let app = NSApplication.shared
@@ -201,7 +202,10 @@ final class NativeStreetLifecycleTests: XCTestCase {
         }
         guard app.setActivationPolicy(.regular) else { throw XCTSkip("Unable to activate an AppKit window") }
         let warmups = 2
-        let measured = 4
+        let sustained = mode == "180"
+        let measured = sustained ? 12 : 4
+        let start = ContinuousClock.now
+        var highWaterMetal: UInt64 = 0
         var submitted: UInt64 = 0
         var retired: UInt64 = 0
         var peakPending = 0
@@ -233,6 +237,14 @@ final class NativeStreetLifecycleTests: XCTestCase {
                     view.draw()
                 }
                 XCTAssertGreaterThan(tracker.metrics.submittedCount, before)
+                if sustained && index >= warmups {
+                    let end = ContinuousClock.now + .seconds(5)
+                    while ContinuousClock.now < end {
+                        try await Task.sleep(for: .milliseconds(33))
+                        view.draw()
+                    }
+                    XCTAssertGreaterThan(tracker.metrics.submittedCount - before, 30)
+                }
             }
             // The close callback and explicit stop follow the public host lifecycle.
             window.close()
@@ -255,13 +267,23 @@ final class NativeStreetLifecycleTests: XCTestCase {
             }
             let memory = MetalMemorySample(device: device)
             if index == warmups - 1 { sampleAfterWarmup = memory }
+            if index >= warmups {
+                highWaterMetal = max(highWaterMetal, UInt64(memory.metalAllocatedBytes))
+            }
             if index == warmups + measured - 1 { finalSample = memory }
         }
         XCTAssertEqual(submitted, retired)
         XCTAssertGreaterThanOrEqual(submitted, UInt64(measured * 3))
         let first = try XCTUnwrap(sampleAfterWarmup)
         let last = try XCTUnwrap(finalSample)
-        print("Visible street lifecycle device=\(device.name) warmups=\(warmups) sessions=\(measured) " +
+        if sustained {
+            XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(180))
+            XCTAssertLessThanOrEqual(highWaterMetal, UInt64(first.metalAllocatedBytes) + 64 * 1024 * 1024)
+            let warmBytes = try XCTUnwrap(first.processPhysicalFootprintBytes)
+            let endBytes = try XCTUnwrap(last.processPhysicalFootprintBytes)
+            XCTAssertLessThanOrEqual(endBytes, warmBytes + 64 * 1024 * 1024)
+        }
+        print("Visible street lifecycle duration=\(start.duration(to: .now)) metalClosePeak=\(highWaterMetal) device=\(device.name) warmups=\(warmups) sessions=\(measured) " +
               "submitted=\(submitted) retired=\(retired) peakPending=\(peakPending) liveRenderers=0 " +
               "metalWarm=\(first.metalAllocatedBytes) metalEnd=\(last.metalAllocatedBytes) " +
               "processWarm=\(first.processPhysicalFootprintBytes.map(String.init) ?? "unavailable") " +
