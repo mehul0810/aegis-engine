@@ -201,13 +201,90 @@ def compare(baseline, candidate):
             candidate["status"] = "different"
 
 
+def consumer_gate(name):
+    return dict(id=f"aegis.issue-{CATALOG[name]['issue']}.{name}", version="1", kind="runtime")
+
+
+def matches_gate(name, workload):
+    return all(workload.get(k) == v for k, v in consumer_gate(name).items())
+
+
+def matrix(data, revision):
+    import re
+    import runpy
+    if len(data) > LIMIT:
+        raise ValueError("oversized receipt")
+    receipt = json.loads(data, object_pairs_hook=unique)
+    if (type(receipt) is not dict or type(receipt.get("schemaVersion")) is not int
+            or receipt["schemaVersion"] != VERSION or receipt["evidenceScope"] != "synthetic"
+            or receipt["catalogSHA256"] != digest(encode(CATALOG))
+            or receipt["checkoutRevision"] != revision or not re.fullmatch("[a-f0-9]{40}", revision)
+            or not isinstance(receipt["device"], dict)
+            or not all(isinstance(receipt["device"].get(k), str) and receipt["device"][k]
+                       for k in ("os", "architecture", "chip"))):
+        raise ValueError("wrong lab provenance")
+    records = receipt["scenarios"]
+    if type(records) is not list or not 1 <= len(records) <= len(CATALOG):
+        raise ValueError("invalid scenarios")
+    selected = dict(zip(select([r["id"] for r in records]), records))
+    validator = runpy.run_path(str(ROOT / "Scripts/validate-capabilities.py"))
+    registry, error = validator["load_registry"]()
+    if error or validator["validate_document"](registry):
+        raise ValueError("invalid registry, run validate-capabilities.py for details")
+    caps = {c["id"]: c for c in registry["capabilities"]}
+    rows = []
+    for name, item in CATALOG.items():
+        record = selected.get(name)
+        state = "missing"
+        if record is not None:
+            status = record["status"]
+            state = {"passed": "diagnostic-only", "failed": "fail", "timed_out": "fail",
+                     "unsupported": "unsupported", "blocked": "skipped",
+                     "unavailable": "skipped"}[status]
+            if status != "unsupported" and record["workloadSHA256"] != digest(encode(item)):
+                raise ValueError("changed workload")
+            if status == "passed":
+                if (not item["command"] or record["command"] != item["command"]
+                        or any(not re.fullmatch("[a-f0-9]{64}", record[k])
+                               for k in ("binarySHA256", "resultSHA256"))
+                        or ("result" in record and digest(encode(record["result"])) != record["resultSHA256"])
+                        or (name in ("temporal", "recovery") and record["repeatExact"] is not True)):
+                    raise ValueError("invalid diagnostic receipt")
+        cap = caps[item["capability"]]
+        row = dict(id=name, capability=cap["id"], issue=item["issue"], lab=state,
+                   consumer="missing", requiredWorkload=consumer_gate(name), diagnostic=record)
+        if cap["maturityLevel"] == 3:
+            qualification = cap["qualification"]
+            if qualification["engineRevision"] != revision:
+                raise ValueError("mixed revisions")
+            if matches_gate(name, qualification["workload"]):
+                row["consumer"] = "pass"
+            row.update(consumerPin=qualification["consumer"],
+                       workload=qualification["workload"], evidence=qualification["evidence"])
+        rows.append(row)
+    return dict(schemaVersion=1, revision=revision, receiptSHA256=digest(data),
+                catalogSHA256=receipt["catalogSHA256"], device=receipt["device"], rows=rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("action", choices=("list", "inspect", "run", "manifest", "compare"))
+    parser.add_argument("action", choices=("list", "inspect", "run", "manifest", "compare", "matrix", "table"))
     parser.add_argument("ids", nargs="*")
     args = parser.parse_args()
     report = dict(schemaVersion=VERSION, evidenceScope="synthetic")
     try:
+        if args.action in ("matrix", "table"):
+            if args.ids:
+                raise ValueError("read a receipt from stdin")
+            report = matrix(sys.stdin.buffer.read(LIMIT + 1),
+                            capture(["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip())
+            if args.action == "matrix":
+                print(encode(report).decode())
+            else:
+                print("Workload | Capability | Issue | Lab | Qualified consumer")
+                for row in report["rows"]:
+                    print("{id} | {capability} | #{issue} | {lab} | {consumer}".format(**row))
+            return 0
         baseline = None
         if args.action == "compare":
             if args.ids:

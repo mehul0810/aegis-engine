@@ -63,3 +63,28 @@ To add a scenario, first provide a bounded, fail-closed command in an existing
 development executable. Register its fixed flag, availability, capability ID
 and owning issue in CATALOG. Add output checks and failure tests, then exercise
 the CLI and native launcher. Keep fixtures public-safe and outside game packages.
+
+## Evidence matrix v1
+
+Save the JSON from a lab run, then run both commands in the same checkout.
+
+```sh
+python3 Scripts/validation-lab.py run temporal recovery weather > /tmp/aegis-receipt.json
+python3 Scripts/validation-lab.py matrix < /tmp/aegis-receipt.json
+python3 Scripts/validation-lab.py table < /tmp/aegis-receipt.json
+```
+
+The catalog maps each workload to its capability and owning issue. Reports bind
+the raw receipt digest, current checkout and catalog. Lab success is diagnostic-only.
+Blocked or unavailable work is skipped, absent work is missing, unsupported hardware
+is separate, and failed or timed-out work reports fail. Exit zero means the report
+was generated. The consumer column covers the capability's separately reviewed scope
+and workload only. It requires a validated Level 3 registry record at this revision.
+Run python3 Scripts/validate-capabilities.py for individual registry failures.
+No lab receipt authenticates a binary build or substitutes for physical capture,
+replay or independent game review.
+
+The v1 mapping requires a reviewed runtime workload named
+`aegis.issue-<issue number>.<scenario ID>` at version `1`. The registry validator
+checks the workload revision against its consumer pin. Other scopes and offline
+tools retain their separate capability evidence and leave this runtime gate missing.

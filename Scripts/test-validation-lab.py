@@ -14,6 +14,34 @@ spec.loader.exec_module(lab)
 
 
 class LabTests(unittest.TestCase):
+    def test_workload_gate_requires_exact_scope(self):
+        gate = lab.consumer_gate("temporal")
+        self.assertTrue(lab.matches_gate("temporal", gate))
+        self.assertFalse(lab.matches_gate("recovery", gate))
+        self.assertFalse(lab.matches_gate("temporal", dict(gate, version="2")))
+        self.assertFalse(lab.matches_gate("temporal", dict(gate, kind="offline_tool")))
+
+    def test_matrix_separates_lab_and_consumer(self):
+        revision = "a" * 40
+        item = lab.CATALOG["temporal"]
+        record = dict(id="temporal", command=item["command"], repeatExact=True,
+                      workloadSHA256=lab.digest(lab.encode(item)), status="passed",
+                      resultSHA256=lab.digest(b"{}"), result={}, binarySHA256="b" * 64)
+        receipt = dict(schemaVersion=1, checkoutRevision=revision, evidenceScope="synthetic",
+                       catalogSHA256=lab.digest(lab.encode(lab.CATALOG)),
+                       device=dict(os="test", chip="test", architecture="arm64"),
+                       scenarios=[record, dict(id="weather", status="unsupported")])
+        rows = {r["id"]: r for r in lab.matrix(lab.encode(receipt), revision)["rows"]}
+        self.assertEqual(rows["temporal"]["lab"], "diagnostic-only")
+        self.assertEqual(rows["temporal"]["consumer"], "missing")
+        self.assertEqual(rows["weather"]["lab"], "unsupported")
+        self.assertEqual(rows["recovery"]["lab"], "missing")
+        for invalid in (dict(receipt, checkoutRevision="c" * 40),
+                        dict(receipt, scenarios=[record, record]),
+                        dict(receipt, scenarios=[dict(record, result={"changed": True})])):
+            with self.assertRaises(ValueError):
+                lab.matrix(lab.encode(invalid), revision)
+
     def test_discovery_and_inspection(self):
         catalog = json.loads(subprocess.check_output([sys.executable, path, "list"]))
         ids = {i["id"] for i in json.loads((lab.ROOT / "CAPABILITIES.json").read_bytes())["capabilities"]}
