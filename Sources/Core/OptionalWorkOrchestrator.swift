@@ -222,3 +222,62 @@ public struct OptionalWorkOrchestrator: Sendable {
                     streamingAdmissionBytes: streamingAdmissionBytes)
     }
 }
+
+extension OptionalWorkOrchestrator {
+    /// One synchronized sample. Ratios use the caller's frozen per-resource budgets.
+    /// Storage is independent of physics. Mandatory service stays outside this policy.
+    public struct Coordinator: Sendable {
+        public static let version = 1
+        private let policy: OptionalWorkOrchestrator
+        private var lastSample: UInt64?
+        private var heldLoad: Double?
+        private var healthySamples = 0
+
+        public init(policy: OptionalWorkOrchestrator) { self.policy = policy }
+
+        /// Two distinct healthy samples are required to reopen shared admissions.
+        /// Use the oldest measurement timestamp and revalidate grants at application.
+        public mutating func evaluate(pressure: ResourcePressurePolicy.Decision,
+            cpuRatio: Double?, gpuRatio: Double?, storageRatio: Double?, thermalLimited: Bool?,
+            sampledAt: UInt64, now: UInt64, maximumAge: UInt64,
+            activePhysics: Int, physicsBytes: UInt64, streamingBytes: UInt64) -> Plan? {
+            guard (0...policy.maximumPhysicsBodies).contains(activePhysics),
+                  [cpuRatio, gpuRatio, storageRatio].allSatisfy({
+                      $0.map { $0.isFinite && (0...10).contains($0) } ?? true
+                  }) else { return nil }
+            var ratio: Double?
+            if sampledAt <= now, now - sampledAt <= maximumAge,
+               lastSample.map({ sampledAt > $0 }) ?? true,
+               pressure.isFresh(at: now, maximumAgeNanoseconds: maximumAge),
+               let cpuRatio, let gpuRatio, let thermalLimited {
+                lastSample = sampledAt
+                let load = max(cpuRatio, gpuRatio, thermalLimited ? policy.cpuCriticalRatio : 0)
+                if load >= policy.cpuWarningRatio {
+                    heldLoad = max(heldLoad ?? 0, load)
+                    healthySamples = 0
+                } else if heldLoad != nil {
+                    healthySamples += 1
+                    if healthySamples >= 2 { heldLoad = nil }
+                }
+                ratio = heldLoad ?? load
+            } else {
+                healthySamples = 0
+                if let heldLoad {
+                    return policy.plan(pressure: pressure.rejectingStaleTelemetry(
+                        at: now, maximumAgeNanoseconds: maximumAge),
+                        cpuRatio: heldLoad, cpuSampleIsFresh: false,
+                        cpuSampledAtMonotonicNanoseconds: nil,
+                        maximumSampleAgeNanoseconds: maximumAge,
+                        activePhysics: activePhysics, physicsAdmissionBytes: physicsBytes,
+                        streamingAdmissionBytes: 0)
+                }
+            }
+            let canStream = storageRatio.map { $0 < policy.cpuWarningRatio } ?? false
+            return policy.plan(pressure: pressure, cpuRatio: ratio,
+                cpuSampledAtMonotonicNanoseconds: sampledAt,
+                atMonotonicTimeNanoseconds: now, maximumSampleAgeNanoseconds: maximumAge,
+                activePhysics: activePhysics, physicsAdmissionBytes: physicsBytes,
+                streamingAdmissionBytes: canStream ? streamingBytes : 0)
+        }
+    }
+}

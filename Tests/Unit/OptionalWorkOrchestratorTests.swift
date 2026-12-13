@@ -2,6 +2,45 @@ import AegisCore
 import XCTest
 
 final class OptionalWorkOrchestratorTests: XCTestCase {
+    func testCoordinatedRecoveryAndExpiry() throws {
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
+            maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
+            maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
+            maximumTotalLogicalBytes: 100, maximumLiveLeaseCount: 8))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)),
+            maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
+        var policy = ResourcePressurePolicy(configuration: config)
+        let budget = ResourceResidencyBudget(limits: limits)
+        let normal = policy.evaluate(.init(residency: budget.snapshot, systemPressure: nil, monotonicTimeNanoseconds: 1))
+        let orchestrator = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
+                                                                  maximumPhysicsChanges: 2,
+                                                                  cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: orchestrator)
+        func sample(_ time: UInt64, gpu: Double? = 0.2, storage: Double? = 0.2,
+                    hot: Bool = false) throws -> OptionalWorkOrchestrator.Plan {
+            try XCTUnwrap(coordinator.evaluate(pressure: normal, cpuRatio: 0.2,
+                gpuRatio: gpu, storageRatio: storage, thermalLimited: hot,
+                sampledAt: time, now: time, maximumAge: 10, activePhysics: 2,
+                physicsBytes: 10, streamingBytes: 10))
+        }
+        XCTAssertEqual(try sample(1, gpu: 1).physicsMaxActive, 0)
+        XCTAssertEqual(try sample(2).physicsMaxActive, 0)
+        XCTAssertEqual(try sample(2).physicsMaxActive, 0)
+        XCTAssertEqual(try sample(3).physicsMaxActive, 0)
+        let recovered = try sample(4, storage: nil)
+        XCTAssertTrue(recovered.physicsAdmissionGranted)
+        XCTAssertEqual(recovered.streamingAdmissionBytes, 0)
+        XCTAssertFalse(recovered.physicsGrant(atMonotonicTimeNanoseconds: 15).admissionGranted)
+        XCTAssertEqual(try sample(5).streamingAdmissionBytes, 10)
+        XCTAssertEqual(try sample(6, gpu: nil).streamingAdmissionBytes, 0)
+        XCTAssertEqual(try sample(7, hot: true).physicsMaxActive, 0)
+        XCTAssertEqual(try sample(8, gpu: nil).physicsMaxActive, 0)
+        XCTAssertEqual(try sample(9).physicsMaxActive, 0)
+        XCTAssertTrue(try sample(10).physicsAdmissionGranted)
+    }
+
     func testSharedMemoryAndCpuGrants() throws {
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
             maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,

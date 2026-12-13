@@ -33,3 +33,18 @@ Return the streaming owner's actual share as a narrowed `ResourcePressurePolicy.
 ## Reconsider when
 
 The shared policy gains fresh GPU and storage measurements, cross-subsystem replay covers cancellation and recovery, and an independently pinned game verifies its fixed and adaptive outcomes on the required physical hardware.
+
+## Coordinated admission v1
+
+OptionalWorkOrchestrator.Coordinator accepts the oldest monotonic timestamp of a
+synchronized measurement set. Normalize CPU critical path, GPU time and storage
+against separate frozen budgets using the configured warning fraction. The higher
+CPU or GPU fraction controls optional detail. Thermal limitation requests critical
+reduction. Missing or saturated storage suppresses streaming demand before memory
+partitioning. Missing shared inputs or replayed timestamps stop new admissions.
+Two consecutive fresh healthy load samples reopen the shared gate. Memory has its
+own recovery policy. Revalidate timed grants on application.
+
+Keep one coordinator per session and mandatory work outside these optional grants.
+This opt-in API does not sample devices, estimate energy, arbitrate renderer quality
+or establish representative multi-owner throughput.
