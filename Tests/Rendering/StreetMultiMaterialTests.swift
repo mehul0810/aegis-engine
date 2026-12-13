@@ -114,6 +114,17 @@ final class StreetMultiMaterialTests: XCTestCase {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
             let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 0.62, roughness: 0.46))
             let scene = StreetSimulation(layout: .testStreet).snapshot
+            var cameraSession = try XCTUnwrap(StreetCameraSession(
+                layout: .testStreet, occluders: .empty, options: nil
+            ))
+            let camera = cameraSession.resolve(scene: scene, aspect: 1, elapsed: nil)
+            let eye = try XCTUnwrap(camera.eye)
+            let point = SIMD3<Float>(0, 2.5, 9)
+            let view = simd_normalize(eye - point)
+            let sun = simd_normalize(SIMD3<Float>(-0.64, 0.74, 0.33))
+            let coatNormal = simd_normalize(view + sun)
+            XCTAssertGreaterThan(simd_dot(coatNormal, view), 0.5)
+            XCTAssertGreaterThan(simd_dot(coatNormal, sun), 0.5)
             func mesh(clearcoat: Float, normal: SIMD3<Float> = [0, 0, 1]) throws -> SceneMesh {
                 let material = try XCTUnwrap(SceneMesh.Material(
                     handle: .init(rawValue: 12), linearColor: [0.28, 0.065, 0.018],
@@ -137,9 +148,9 @@ final class StreetMultiMaterialTests: XCTestCase {
                 return (try readStreetPixels(hostedRenderer, device: device, scene: scene),
                         try readStreetPixels(directRenderer, device: device, scene: scene))
             }
-            let base = try render(mesh(clearcoat: 0))
-            let partial = try render(mesh(clearcoat: 0.5))
-            let coated = try render(mesh(clearcoat: 1))
+            let base = try render(mesh(clearcoat: 0, normal: coatNormal))
+            let partial = try render(mesh(clearcoat: 0.5, normal: coatNormal))
+            let coated = try render(mesh(clearcoat: 1, normal: coatNormal))
             XCTAssertEqual(base.hosted, base.direct)
             XCTAssertEqual(partial.hosted, partial.direct)
             XCTAssertEqual(coated.hosted, coated.direct)
@@ -176,15 +187,27 @@ final class StreetMultiMaterialTests: XCTestCase {
         try await MainActor.run {
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
             let factors = try XCTUnwrap(SceneMesh.MetallicRoughness(metallic: 1, roughness: 0.48))
-            let tangent = SIMD4<Float>(1, 0, 0, 1)
+            let scene = StreetSimulation(layout: .testStreet).snapshot
+            var cameraSession = try XCTUnwrap(StreetCameraSession(
+                layout: .testStreet, occluders: .empty, options: nil
+            ))
+            let camera = cameraSession.resolve(scene: scene, aspect: 1, elapsed: nil)
+            let eye = try XCTUnwrap(camera.eye)
+            let coatPoint = SIMD3<Float>(0, 2.5, 9)
+            let view = simd_normalize(eye - coatPoint)
+            let sun = simd_normalize(SIMD3<Float>(-0.64, 0.74, 0.33))
+            let coatNormal = simd_normalize(view + sun)
+            let axis = abs(coatNormal.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            let tangent = simd_normalize(simd_cross(axis, coatNormal))
             let vertices = Self.vertices().map {
-                SceneMesh.Vertex(position: $0.position, normal: [0, 0, 1], uv: $0.uv, tangent: tangent)
+                SceneMesh.Vertex(position: $0.position, normal: coatNormal, uv: $0.uv,
+                                 tangent: SIMD4(tangent, 1))
             }
-            func mesh(normalRGBA: [UInt8]) throws -> SceneMesh {
+            func mesh(normalRGBA: [UInt8], clearcoat: Float) throws -> SceneMesh {
                 let normal = try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: normalRGBA))
                 let material = try XCTUnwrap(SceneMesh.Material(
                     handle: .init(rawValue: 13), linearColor: [0, 0, 0], metallicRoughness: factors,
-                    normalMap: normal, clearcoatFactor: 1, clearcoatRoughnessFactor: 0.12
+                    normalMap: normal, clearcoatFactor: clearcoat, clearcoatRoughnessFactor: 0.12
                 ))
                 return try XCTUnwrap(SceneMesh(
                     vertices: vertices, indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
@@ -192,7 +215,6 @@ final class StreetMultiMaterialTests: XCTestCase {
                     submeshes: [try XCTUnwrap(SceneMesh.Submesh(indexRange: 0..<12, material: material.handle))]
                 ))
             }
-            let scene = StreetSimulation(layout: .testStreet).snapshot
             let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(
                 width: 8, height: 4, linearRGB: Array(repeating: SIMD3<Float>(repeating: 0.2), count: 32)
             ))
@@ -203,12 +225,31 @@ final class StreetMultiMaterialTests: XCTestCase {
                 return try readStreetPixels(renderer, device: device, scene: scene)
             }
             for optionalProbe in [Optional<StreetDiffuseEnvironmentProbe>.none, probe] {
-                let flatBaseNormal = try render(mesh(normalRGBA: [128, 128, 255, 255]),
-                                                diffuseProbe: optionalProbe)
-                let tiltedBaseNormal = try render(mesh(normalRGBA: [255, 128, 128, 255]),
-                                                  diffuseProbe: optionalProbe)
-                XCTAssertEqual(flatBaseNormal, tiltedBaseNormal,
-                               "Without clearcoatNormalTexture, a base normal map must not tilt the clearcoat layer.")
+                let flatBase = try render(mesh(normalRGBA: [128, 128, 255, 255], clearcoat: 0),
+                                          diffuseProbe: optionalProbe)
+                let flatCoated = try render(mesh(normalRGBA: [128, 128, 255, 255], clearcoat: 1),
+                                            diffuseProbe: optionalProbe)
+                let tiltedBase = try render(mesh(normalRGBA: [255, 128, 128, 255], clearcoat: 0),
+                                            diffuseProbe: optionalProbe)
+                let tiltedCoated = try render(mesh(normalRGBA: [255, 128, 128, 255], clearcoat: 1),
+                                              diffuseProbe: optionalProbe)
+                func linear(_ byte: UInt8) -> Float {
+                    let value = Float(byte) / 255
+                    return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+                }
+                var maximumCoatDifference: Float = 0
+                var maximumCoatSignal: Float = 0
+                for offset in stride(from: 0, to: flatBase.count, by: 4) {
+                    for channel in 0..<3 {
+                        let flatDelta = linear(flatCoated[offset + channel]) - linear(flatBase[offset + channel])
+                        let tiltedDelta = linear(tiltedCoated[offset + channel]) - linear(tiltedBase[offset + channel])
+                        maximumCoatDifference = max(maximumCoatDifference, abs(flatDelta - tiltedDelta))
+                        maximumCoatSignal = max(maximumCoatSignal, max(abs(flatDelta), abs(tiltedDelta)))
+                    }
+                }
+                XCTAssertGreaterThan(maximumCoatSignal, 0.01, "The fixture must expose the coat lobe.")
+                XCTAssertLessThan(maximumCoatDifference, 0.01,
+                                  "A base normal map must not tilt the untextured clearcoat layer.")
             }
         }
     }
