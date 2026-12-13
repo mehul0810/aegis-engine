@@ -333,7 +333,7 @@ public enum GLTFStaticMeshCompiler {
     }
 
     /// Packs equivalent cooked materials once, keeping IDs stable by source material table order.
-    /// Submeshes use the returned source-to-canonical map; V5 remains the serialized contract.
+    /// Submeshes use the returned source-to-canonical map; V6 remains the serialized contract.
     private static func canonicalizeMaterials(_ source: [Material]) ->
         (materials: [Material], sourceToCanonical: [Int]) {
         var materials: [Material] = []

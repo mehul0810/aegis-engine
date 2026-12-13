@@ -127,8 +127,8 @@ def main() -> None:
                 "compiled manifest does not provide a reproducible installable asset identity")
 
         pack = json.loads(pack_bytes)
-        require(pack["version"] == 5 and len(pack["materials"]) == 3 and len(pack["submeshes"]) == 3,
-                "compiled pack did not preserve the expected V5 multi-material mesh")
+        require(pack["version"] == 6 and len(pack["materials"]) == 3 and len(pack["submeshes"]) == 3,
+                "compiled pack did not preserve the expected V6 multi-material mesh")
         vertices = pack["vertices"]
         require(len(vertices) == 144 and all(len(vertex) == 8 for vertex in vertices),
                 "compiled pack did not preserve position, normal, and UV vertex records")

@@ -97,8 +97,8 @@ def main() -> None:
         pack = json.loads(pack_bytes)
         lock = load_json(outputs[0] / "compiled-manifest.v1.json")
         entry = lock["assets"][0]
-        require(pack["version"] == 5 and len(pack["vertices"]) == 12 and len(pack["indices"]) == 18,
-                "room fixture did not compile to the expected V5 geometry")
+        require(pack["version"] == 6 and len(pack["vertices"]) == 12 and len(pack["indices"]) == 18,
+                "room fixture did not compile to the expected V6 geometry")
         require([material["id"] for material in pack["materials"]] == [0, 1],
                 "equivalent cooked material entries did not preserve source material table order")
         require([submesh["material"] for submesh in pack["submeshes"]] == [0, 0, 1],
