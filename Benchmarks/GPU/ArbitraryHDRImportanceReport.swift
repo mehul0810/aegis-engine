@@ -82,6 +82,11 @@ private struct HDRAliasEntry {
     let aliasProbability: Float
 }
 
+private enum HDRImportanceDistribution: Equatable {
+    case luminanceWithFloor
+    case misCompensatedLuminance
+}
+
 /// Walker alias table for texel selection. Each 16-byte entry contains the
 /// threshold, alternate texel, and both resulting PMFs, allowing one table
 /// read to return an exact piecewise-constant solid-angle PDF.
@@ -90,23 +95,63 @@ private struct HDRImportanceSampler {
     let entries: [HDRAliasEntry]
     let probabilitySum: Double
     let reconstructionError: Double
+    let usedBaselineFallback: Bool
 
     var logicalTableBytes: Int { entries.count * MemoryLayout<HDRAliasEntry>.stride }
 
-    init(probe: SyntheticHDRProbe) throws {
-        guard MemoryLayout<HDRAliasEntry>.stride == 16 else {
-            throw HDRImportanceError.failed("alias entry layout is not 16 bytes")
-        }
-        self.probe = probe
-
+    init(probe: SyntheticHDRProbe,
+         distribution: HDRImportanceDistribution = .luminanceWithFloor) throws {
         let luminances = probe.pixels.map { color in
             max(0, 0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z)
         }
-        let average = luminances.reduce(0, +) / Double(luminances.count)
-        let luminanceFloor = max(1e-6, average * 0.01)
-        let masses = luminances.enumerated().map { index, value in
-            max(value, luminanceFloor) * probe.texelSolidAngle(at: index)
+        let average: Double
+        if distribution == .misCompensatedLuminance {
+            let solidAngles = luminances.indices.map { probe.texelSolidAngle(at: $0) }
+            let solidAngleSum = solidAngles.reduce(0, +)
+            average = zip(luminances, solidAngles).reduce(0) { $0 + $1.0 * $1.1 } / solidAngleSum
+        } else {
+            average = luminances.reduce(0, +) / Double(luminances.count)
         }
+        let luminanceFloor = max(1e-6, average * 0.01)
+        let solidAngles = luminances.indices.map { probe.texelSolidAngle(at: $0) }
+        let baselineMasses = luminances.indices.map { index in
+            max(luminances[index], luminanceFloor) * solidAngles[index]
+        }
+        let compensatedMasses = luminances.indices.map { index in
+            max(0, luminances[index] - average) * solidAngles[index]
+        }
+        let compensatedMass = compensatedMasses.reduce(0, +)
+        let baselineMass = baselineMasses.reduce(0, +)
+        let hasCompensatedMass = compensatedMass > max(1e-12, baselineMass * 1e-12)
+        let usedBaselineFallback = distribution == .misCompensatedLuminance && !hasCompensatedMass
+        let masses = distribution == .misCompensatedLuminance && hasCompensatedMass
+            ? compensatedMasses : baselineMasses
+        try self.init(probe: probe, importanceMasses: masses,
+                      usedBaselineFallback: usedBaselineFallback)
+    }
+
+    init(probe: SyntheticHDRProbe, productFor material: ProbeMaterial, view: HeldView) throws {
+        let productMasses = heldOutProductImportanceMasses(probe: probe, material: material, view: view)
+        let baselineMasses = Self.baselineImportanceMasses(probe: probe)
+        let productMass = productMasses.reduce(0, +)
+        let baselineMass = baselineMasses.reduce(0, +)
+        let usedBaselineFallback = productMass <= max(1e-12, baselineMass * 1e-12)
+        try self.init(probe: probe,
+                      importanceMasses: usedBaselineFallback ? baselineMasses : productMasses,
+                      usedBaselineFallback: usedBaselineFallback)
+    }
+
+    private init(probe: SyntheticHDRProbe, importanceMasses masses: [Double],
+                 usedBaselineFallback: Bool) throws {
+        guard MemoryLayout<HDRAliasEntry>.stride == 16 else {
+            throw HDRImportanceError.failed("alias entry layout is not 16 bytes")
+        }
+        guard masses.count == probe.texelCount,
+              masses.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+            throw HDRImportanceError.failed("invalid importance distribution weights")
+        }
+        self.probe = probe
+        self.usedBaselineFallback = usedBaselineFallback
         let total = masses.reduce(0, +)
         guard total.isFinite, total > 0 else { throw HDRImportanceError.failed("empty importance distribution") }
         let probabilities = masses.map { $0 / total }
@@ -161,6 +206,17 @@ private struct HDRImportanceSampler {
         probabilitySum = sum
         guard reconstructionError <= 1e-6 else {
             throw HDRImportanceError.failed("alias table reconstruction error \(reconstructionError)")
+        }
+    }
+
+    private static func baselineImportanceMasses(probe: SyntheticHDRProbe) -> [Double] {
+        let luminances = probe.pixels.map { color in
+            max(0, 0.2126 * color.x + 0.7152 * color.y + 0.0722 * color.z)
+        }
+        let average = luminances.reduce(0, +) / Double(luminances.count)
+        let floor = max(1e-6, average * 0.01)
+        return luminances.indices.map { index in
+            max(luminances[index], floor) * probe.texelSolidAngle(at: index)
         }
     }
 
@@ -271,6 +327,14 @@ private let hdrMaterials = [
 private enum HDRGGXProposal: String {
     case ndfMIS = "ndf-mis"
     case visibleNormalMIS = "visible-normal-mis"
+}
+
+enum HDRHeldOutProposalMode: Equatable {
+    case baseline
+    case misCompensated
+    case product
+    case productPower
+    case owenScrambled
 }
 
 private let heldOutHDRSampleCounts = [32, 64, 128, 256, 512, 1_024]
@@ -442,6 +506,39 @@ private func shiftedRadicalUnit(_ index: Int, base: Int, sequenceSeed: UInt64, s
     return value - floor(value)
 }
 
+private func splitMixBits(_ input: UInt64) -> UInt64 {
+    var value = input &+ 0x9E37_79B9_7F4A_7C15
+    value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+    value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+    return value ^ (value >> 31)
+}
+
+private func owenScrambledRadicalUnit(
+    _ index: Int, base: Int, sequenceSeed: UInt64, stream: UInt64
+) -> Double {
+    var value = index + 1
+    var prefix: UInt64 = 0
+    var factor = 1 / Double(base)
+    var result = 0.0
+    var position: UInt64 = 0
+    while value > 0 {
+        let originalDigit = UInt64(value % base)
+        let baseValue = UInt64(base)
+        let node = sequenceSeed ^ (stream &* 0xD1B5_4A32_D192_ED03)
+            ^ (prefix &* 0x9E37_79B9_7F4A_7C15) ^ position
+        let hash = splitMixBits(node)
+        let offset = hash % baseValue
+        let multiplier = base == 2 ? 1 : Int((hash / baseValue) % (baseValue - 1)) + 1
+        let scrambledDigit = (UInt64(multiplier) * originalDigit + offset) % baseValue
+        result += Double(scrambledDigit) * factor
+        prefix = prefix * baseValue + scrambledDigit
+        value /= base
+        factor /= Double(base)
+        position += 1
+    }
+    return result
+}
+
 private func sampleGGXHalfVector(roughness: Double, index: Int, count: Int) -> SIMD3<Double> {
     let alpha = roughness * roughness
     let alphaSquared = alpha * alpha
@@ -466,7 +563,8 @@ private func sampleShiftedGGXHalfVector(
 
 /// Heitz isotropic GGX visible-normal sampling in the local surface frame.
 private func sampleVisibleGGXHalfVector(
-    roughness: Double, index: Int, count: Int, view: SIMD3<Double>, sequenceSeed: UInt64
+    roughness: Double, index: Int, count: Int, view: SIMD3<Double>, sequenceSeed: UInt64,
+    owenScramble: Bool = false
 ) -> SIMD3<Double> {
     let alpha = roughness * roughness
     let stretchedView = simd_normalize(SIMD3<Double>(alpha * view.x, alpha * view.y, view.z))
@@ -475,8 +573,9 @@ private func sampleVisibleGGXHalfVector(
         ? simd_normalize(tangentCross)
         : SIMD3<Double>(1, 0, 0)
     let bitangent = simd_cross(stretchedView, tangent)
-    let u = shiftedRadicalUnit(index, base: 2, sequenceSeed: sequenceSeed, stream: 31)
-    let v = shiftedRadicalUnit(index, base: 3, sequenceSeed: sequenceSeed, stream: 37)
+    let sequence = owenScramble ? owenScrambledRadicalUnit : shiftedRadicalUnit
+    let u = sequence(index, 2, sequenceSeed, 31)
+    let v = sequence(index, 3, sequenceSeed, 37)
     let radius = sqrt(u)
     let phi = 2 * Double.pi * v
     let diskX = radius * cos(phi)
@@ -546,7 +645,9 @@ private func arbitraryHDRMISContribution(
     view: HeldView,
     localLight: SIMD3<Double>,
     environmentPDF: Double? = nil,
-    proposal: HDRGGXProposal = .ndfMIS
+    proposal: HDRGGXProposal = .ndfMIS,
+    sampleSourceIsEnvironment: Bool = false,
+    misExponent: Double = 1
 ) -> SIMD3<Double> {
     guard localLight.z > 0 else { return .zero }
     let v = view.vector
@@ -575,7 +676,57 @@ private func arbitraryHDRMISContribution(
     let f0 = SIMD3<Double>(repeating: 0.04) * (1 - material.metallic) + probeBase * material.metallic
     let fresnel = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - vh, 5)
     let integrand = probe.sample(worldLight) * fresnel * (distribution * geometry / (4 * nv))
+    if misExponent != 1 {
+        let samplePDF = sampleSourceIsEnvironment ? pdfEnvironment : pdfGGX
+        let ggxWeight = pow(pdfGGX, misExponent)
+        let environmentWeight = pow(pdfEnvironment, misExponent)
+        let sourceWeight = pow(samplePDF, misExponent - 1)
+        let weightSum = ggxWeight + environmentWeight
+        guard misExponent.isFinite, misExponent > 0, samplePDF.isFinite, samplePDF > 0,
+              sourceWeight.isFinite, weightSum.isFinite, weightSum > 0 else { return .zero }
+        return integrand * (sourceWeight / weightSum)
+    }
     return integrand / denominator
+}
+
+private func heldOutProductImportanceMasses(
+    probe: SyntheticHDRProbe, material: ProbeMaterial, view: HeldView
+) -> [Double] {
+    probe.pixels.indices.map { index in
+        let row = index / probe.width
+        let column = index % probe.width
+        let theta0 = Double.pi * Double(row) / Double(probe.height)
+        let theta1 = Double.pi * Double(row + 1) / Double(probe.height)
+        let cosTheta = 0.5 * (cos(theta0) + cos(theta1))
+        let sinTheta = sqrt(max(0, 1 - cosTheta * cosTheta))
+        let phi = 2 * Double.pi * (Double(column) + 0.5) / Double(probe.width) - Double.pi
+        let worldLight = SIMD3<Double>(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi))
+        let localLight = view.basis.localDirection(worldLight)
+        guard localLight.z > 0 else { return 0 }
+
+        let v = view.vector
+        let nv = view.nv
+        let halfSum = v + localLight
+        let halfLength = simd_length(halfSum)
+        guard halfLength > 1e-12 else { return 0 }
+        let h = halfSum / halfLength
+        let nh = max(0, h.z)
+        let vh = max(0, simd_dot(v, h))
+        guard nh > 0, vh > 0 else { return 0 }
+
+        let alpha = material.roughness * material.roughness
+        let alphaSquared = alpha * alpha
+        let distribution = ggxDistribution(nh: nh, alphaSquared: alphaSquared)
+        let gl = localLight.z + sqrt(alphaSquared + (1 - alphaSquared) * localLight.z * localLight.z)
+        let gv = nv + sqrt(alphaSquared + (1 - alphaSquared) * nv * nv)
+        let geometry = 4 * localLight.z * nv / (gl * gv)
+        let f0 = SIMD3<Double>(repeating: 0.04) * (1 - material.metallic) + probeBase * material.metallic
+        let fresnel = f0 + (SIMD3<Double>(repeating: 1) - f0) * pow(1 - vh, 5)
+        let radiance = probe.sample(worldLight)
+        let contribution = radiance * fresnel * (distribution * geometry / (4 * nv))
+        let luminance = max(0, 0.2126 * contribution.x + 0.7152 * contribution.y + 0.0722 * contribution.z)
+        return luminance * probe.texelSolidAngle(at: index)
+    }
 }
 
 private func arbitraryHDRMIS(
@@ -586,7 +737,9 @@ private func arbitraryHDRMIS(
     count: Int,
     sequenceSeed: UInt64,
     proposal: HDRGGXProposal = .ndfMIS,
-    shiftGGXSamples: Bool = false
+    shiftGGXSamples: Bool = false,
+    misExponent: Double = 1,
+    owenScramble: Bool = false
 ) -> SIMD3<Double> {
     var result = SIMD3<Double>.zero
     for index in 0..<count {
@@ -600,24 +753,27 @@ private func arbitraryHDRMIS(
         } else {
             halfVector = sampleVisibleGGXHalfVector(
                 roughness: material.roughness, index: index, count: count,
-                view: view.vector, sequenceSeed: sequenceSeed
+                view: view.vector, sequenceSeed: sequenceSeed, owenScramble: owenScramble
             )
         }
         let reflected = 2 * simd_dot(view.vector, halfVector) * halfVector - view.vector
         result += arbitraryHDRMISContribution(
             probe: probe, sampler: sampler, material: material, view: view, localLight: reflected,
-            proposal: proposal
+            proposal: proposal, sampleSourceIsEnvironment: false,
+            misExponent: misExponent
         )
 
+        let sequence = owenScramble ? owenScrambledRadicalUnit : shiftedRadicalUnit
         let environmentSample = sampler.sample(
-            column: shiftedRadicalUnit(index, base: 5, sequenceSeed: sequenceSeed, stream: 13),
-            longitude: shiftedRadicalUnit(index, base: 7, sequenceSeed: sequenceSeed, stream: 17),
-            cosine: shiftedRadicalUnit(index, base: 11, sequenceSeed: sequenceSeed, stream: 23)
+            column: sequence(index, 5, sequenceSeed, 13),
+            longitude: sequence(index, 7, sequenceSeed, 17),
+            cosine: sequence(index, 11, sequenceSeed, 23)
         )
         let localLight = view.basis.localDirection(environmentSample.direction)
         result += arbitraryHDRMISContribution(
             probe: probe, sampler: sampler, material: material, view: view, localLight: localLight,
-            environmentPDF: environmentSample.pdf, proposal: proposal
+            environmentPDF: environmentSample.pdf, proposal: proposal,
+            sampleSourceIsEnvironment: true, misExponent: misExponent
         )
     }
     return result / Double(count)
@@ -729,6 +885,9 @@ private struct HDRHeldOutManifest: Encodable {
     let scope: String
     let oracle: String
     let samplingMethod: String
+    let environmentProposalMode: String
+    let proposalTablePreparationMilliseconds: Double
+    let uniformControlFallbackStatus: String
     let tolerance: String
     let metalProfileMethod: String
     let sampleCountsPerProposal: [Int]
@@ -904,7 +1063,8 @@ private func heldOutMetalSamples(
 
 private func profileHeldOutCandidateOnMetal(
     probes: [SyntheticHDRProbe], samplers: [HDRImportanceSampler], views: [HeldView],
-    materials: [ProbeMaterial]
+    caseSamplers: [String: HDRImportanceSampler], materials: [ProbeMaterial],
+    proposals: [HDRGGXProposal]
 ) throws -> HDRMetalProfileReport {
     guard let device = MTLCreateSystemDefaultDevice() else {
         return HDRMetalProfileReport(status: "unavailable", deviceName: nil,
@@ -1004,7 +1164,7 @@ private func profileHeldOutCandidateOnMetal(
     var profiles = [HDRMetalProfile]()
     for (probeIndex, probe) in probes.enumerated() {
         let texture = try makeEnvironmentTexture(probe)
-        let sampler = samplers[probeIndex]
+        let commonSampler = probeIndex < samplers.count ? samplers[probeIndex] : nil
         var queries = [HDRGPUCase]()
         queries.reserveCapacity(queryCount)
         var seeds = [UInt64]()
@@ -1022,12 +1182,16 @@ private func profileHeldOutCandidateOnMetal(
             raw.baseAddress.flatMap { device.makeBuffer(bytes: $0, length: raw.count, options: .storageModeShared) }
         }) else { throw HDRImportanceError.failed("held-out Metal query buffer") }
 
-        for proposal in [HDRGGXProposal.ndfMIS, .visibleNormalMIS] {
+        for proposal in proposals {
             for count in [64, 512] {
                 var allRecords = [SIMD4<Float>]()
                 allRecords.reserveCapacity(queries.count * count * 2)
                 for (viewIndex, view) in views.enumerated() {
                     for (materialIndex, material) in materials.enumerated() {
+                        let key = "\(probe.name)/\(view.name)/heldout-smooth-metal-\(materialIndex)"
+                        guard let sampler = caseSamplers[key] ?? commonSampler else {
+                            throw HDRImportanceError.failed("held-out Metal environment proposal missing")
+                        }
                         allRecords += heldOutMetalSamples(
                             probe: probe, sampler: sampler, material: material, view: view, count: count,
                             sequenceSeed: seeds[viewIndex * materials.count + materialIndex], proposal: proposal
@@ -1055,6 +1219,10 @@ private func profileHeldOutCandidateOnMetal(
                     let materialIndex = caseIndex % materials.count
                     let view = views[viewIndex]
                     let material = materials[materialIndex]
+                    let key = "\(probe.name)/\(view.name)/heldout-smooth-metal-\(materialIndex)"
+                    guard let sampler = caseSamplers[key] ?? commonSampler else {
+                        throw HDRImportanceError.failed("held-out Metal CPU comparison proposal missing")
+                    }
                     let cpu = arbitraryHDRMIS(
                         probe: probe, sampler: sampler, material: material, view: view, count: count,
                         sequenceSeed: seeds[caseIndex], proposal: proposal, shiftGGXSamples: true
@@ -1082,14 +1250,51 @@ private func profileHeldOutCandidateOnMetal(
                                  unavailableReason: nil, profiles: profiles)
 }
 
-func runHeldOutHDRSpecularReport() throws {
+func runHeldOutHDRSpecularReport(mode: HDRHeldOutProposalMode = .baseline) throws {
     let probes = try makeHeldOutHDRProbes()
     let views = heldOutHDRViews()
     let materials = heldOutHDRRoughnesses.enumerated().map { index, roughness in
         ProbeMaterial(label: "heldout-smooth-metal-\(index)", metallic: 1, roughness: roughness)
     }
-    let samplers = try probes.map { try HDRImportanceSampler(probe: $0) }
-    let pdfConsistencyError = samplers.map(aliasPDFConsistencyError).max() ?? 0
+    let preparationStart = ProcessInfo.processInfo.systemUptime
+    var samplers = [HDRImportanceSampler]()
+    var caseSamplers = [String: HDRImportanceSampler]()
+    switch mode {
+    case .baseline:
+        samplers = try probes.map { try HDRImportanceSampler(probe: $0) }
+    case .misCompensated:
+        samplers = try probes.map {
+            try HDRImportanceSampler(probe: $0, distribution: .misCompensatedLuminance)
+        }
+    case .product, .productPower:
+        caseSamplers.reserveCapacity(probes.count * views.count * materials.count)
+        for probe in probes {
+            for view in views {
+                for material in materials {
+                    let key = "\(probe.name)/\(view.name)/\(material.label)"
+                    caseSamplers[key] = try HDRImportanceSampler(probe: probe, productFor: material, view: view)
+                }
+            }
+        }
+    case .owenScrambled:
+        samplers = try probes.map { try HDRImportanceSampler(probe: $0) }
+    }
+    let proposalTablePreparationMilliseconds = (ProcessInfo.processInfo.systemUptime - preparationStart) * 1_000
+    let uniformControlFallbackStatus: String
+    if mode == .misCompensated {
+        let uniform = try makeUniformControlProbe()
+        let fallback = try HDRImportanceSampler(probe: uniform, distribution: .misCompensatedLuminance)
+        guard fallback.usedBaselineFallback, aliasPDFConsistencyError(fallback) <= 1e-5 else {
+            throw HDRImportanceError.failed("uniform environment did not recover to the baseline alias PDF")
+        }
+        uniformControlFallbackStatus = "passed"
+    } else {
+        uniformControlFallbackStatus = "not_run"
+    }
+    let proposals: [HDRGGXProposal] = mode == .baseline
+        ? [.ndfMIS, .visibleNormalMIS] : [.visibleNormalMIS]
+    let activeSamplers = caseSamplers.isEmpty ? samplers : Array(caseSamplers.values)
+    let pdfConsistencyError = activeSamplers.map(aliasPDFConsistencyError).max() ?? 0
     guard pdfConsistencyError <= 1e-5 else {
         throw HDRImportanceError.failed("held-out alias sample/PDF mismatch \(pdfConsistencyError)")
     }
@@ -1116,15 +1321,17 @@ func runHeldOutHDRSpecularReport() throws {
     var measurements = [HDRHeldOutCaseMeasurement]()
     var candidateMilliseconds = [String: [String: Double]]()
     for (probeIndex, probe) in probes.enumerated() {
-        let sampler = samplers[probeIndex]
         for (viewIndex, view) in views.enumerated() {
             for (materialIndex, material) in materials.enumerated() {
                 let key = "\(probe.name)/\(view.name)/\(material.label)"
                 guard let oracle = oracleResults[key] else { throw HDRImportanceError.failed("held-out oracle result missing") }
+                guard let sampler = caseSamplers[key] ?? (probeIndex < samplers.count ? samplers[probeIndex] : nil) else {
+                    throw HDRImportanceError.failed("held-out environment proposal missing")
+                }
                 let coarseFineAgreement = heldOutOracleConverged(oracle.coarse, oracle.fine)
                 let fineReferenceAgreement = heldOutOracleConverged(oracle.fine, oracle.refined)
                 var methodMeasurements = [String: [HDRHeldOutSequenceMeasurement]]()
-                for proposal in [HDRGGXProposal.ndfMIS, .visibleNormalMIS] {
+                for proposal in proposals {
                     var counts = [HDRHeldOutSequenceMeasurement]()
                     for count in heldOutHDRSampleCounts {
                         let sequenceCount = 8
@@ -1136,7 +1343,9 @@ func runHeldOutHDRSpecularReport() throws {
                                 &+ UInt64(sequence) &* 100_003
                             let value = arbitraryHDRMIS(
                                 probe: probe, sampler: sampler, material: material, view: view,
-                                count: count, sequenceSeed: seed, proposal: proposal, shiftGGXSamples: true
+                                count: count, sequenceSeed: seed, proposal: proposal, shiftGGXSamples: true,
+                                misExponent: mode == .productPower ? 1.5 : 1,
+                                owenScramble: mode == .owenScrambled
                             )
                             candidateMilliseconds[proposal.rawValue, default: [:]][String(count), default: 0]
                                 += (ProcessInfo.processInfo.systemUptime - start) * 1_000
@@ -1165,7 +1374,7 @@ func runHeldOutHDRSpecularReport() throws {
         }
     }
 
-    let summaries = [HDRGGXProposal.ndfMIS, .visibleNormalMIS].flatMap { proposal in
+    let summaries = proposals.flatMap { proposal in
         heldOutHDRSampleCounts.map { count in
             let caseSequences = measurements.compactMap { $0.candidates[proposal.rawValue] }
                 .compactMap { $0.first(where: { $0.samplesPerProposal == count }) }
@@ -1186,20 +1395,59 @@ func runHeldOutHDRSpecularReport() throws {
     guard measurements.count == probes.count * views.count * materials.count else {
         throw HDRImportanceError.failed("held-out case coverage")
     }
-    let metalProfile = try profileHeldOutCandidateOnMetal(
-        probes: probes, samplers: samplers, views: views, materials: materials
-    )
+    let metalProfile: HDRMetalProfileReport
+    if mode == .productPower || mode == .owenScrambled {
+        metalProfile = HDRMetalProfileReport(
+            status: "unavailable", deviceName: nil,
+            unavailableReason: mode == .productPower
+                ? "The power-heuristic candidate is CPU-only; it has not been implemented or profiled in Metal."
+                : "The Owen-scrambled sample sequence is evaluated on CPU only; no Metal profile is claimed.",
+            profiles: []
+        )
+    } else {
+        metalProfile = try profileHeldOutCandidateOnMetal(
+            probes: probes, samplers: samplers, views: views, caseSamplers: caseSamplers,
+            materials: materials, proposals: proposals
+        )
+    }
+    let environmentProposalMode: String
+    let samplingMethod: String
+    switch mode {
+    case .baseline:
+        environmentProposalMode = "Uncompensated HDR luminance-times-solid-angle PDF with a 1% mean-luminance floor"
+        samplingMethod = "balanced MIS between NDF-GGX or Heitz isotropic GGX visible normals and the same Walker alias environment proposal; both GGX proposal sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11"
+    case .misCompensated:
+        environmentProposalMode = "MIS-compensated normal-independent HDR luminance PDF (cI=0.5; solid-angle mean; Walker alias table)"
+        samplingMethod = "balanced MIS between Heitz isotropic GGX visible normals and the MIS-compensated Walker alias environment proposal; GGX sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11"
+    case .product:
+        environmentProposalMode = "Per-case luminance times Cook-Torrance GGX target proxy over piecewise-constant lat-long cells, conditioned on the held-out view and material"
+        samplingMethod = "balanced MIS between Heitz isotropic GGX visible normals and a per-case HDR-times-GGX product-proxy Walker alias proposal; GGX sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11"
+    case .productPower:
+        environmentProposalMode = "Per-case luminance times Cook-Torrance GGX target proxy over piecewise-constant lat-long cells, conditioned on the held-out view and material"
+        samplingMethod = "generalized power-heuristic MIS (beta=1.5) between Heitz isotropic GGX visible normals and a per-case HDR-times-GGX product-proxy Walker alias proposal; GGX sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11"
+    case .owenScrambled:
+        environmentProposalMode = "Uncompensated HDR luminance-times-solid-angle PDF with a 1% mean-luminance floor"
+        samplingMethod = "balanced MIS between Heitz isotropic GGX visible normals and the Walker alias environment proposal using nested Owen digit scrambling in bases 2/3/5/7/11"
+    }
+    let uniformFallbackStatusDescription = uniformControlFallbackStatus
     let manifest = HDRHeldOutManifest(
         schemaVersion: 1,
         scope: "frozen synthetic held-out gate; CPU oracle and candidate comparison, plus an optional compute-only Metal profile; not a runtime IBL result",
         oracle: "double-precision outgoing-hemisphere GGX Cook-Torrance midpoint quadrature; separable Smith visibility; bilinear lat-long radiance; 512x1024, 1024x2048, 2048x4096 polar/azimuth tiers",
-        samplingMethod: "balanced MIS between NDF-GGX or Heitz isotropic GGX visible normals and the same Walker alias environment proposal; both GGX proposal sequences use shifted radical inverses in bases 2/3, environment uses bases 5/7/11",
+        samplingMethod: samplingMethod,
+        environmentProposalMode: environmentProposalMode,
+        proposalTablePreparationMilliseconds: proposalTablePreparationMilliseconds,
+        uniformControlFallbackStatus: uniformFallbackStatusDescription,
         tolerance: "per channel abs(error) <= max(0.01 linear radiance, 3% of reference); oracle convergence max(0.005, 1% of finer value)",
-        metalProfileMethod: "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs",
+        metalProfileMethod: mode == .productPower || mode == .owenScrambled
+            ? (mode == .productPower
+                ? "CPU-only power-heuristic candidate; no Metal implementation or profile is claimed"
+                : "CPU-only Owen-scrambled sequence comparison; no Metal profile is claimed")
+            : "320x180 repeated queries at 64 and 512 samples per proposal; one warmup and seven timed dispatches; GPU evaluates precomputed local directions and environment PDFs plus GGX BRDF and bilinear RGBA16Float lookup; excludes GPU proposal generation, alias preparation/PDF calculation, uploads, scene passes, temporal work and display costs",
         sampleCountsPerProposal: heldOutHDRSampleCounts, sequenceShiftsPerCase: 8,
         fixtureDigests: probes.map(heldOutFixtureDigest), fixtures: probes.map(\.name),
         fixtureDimensions: [probes[0].width, probes[0].height], caseCount: measurements.count,
-        aliasTableBytes: samplers.reduce(0) { $0 + $1.logicalTableBytes },
+        aliasTableBytes: activeSamplers.reduce(0) { $0 + $1.logicalTableBytes },
         aliasPDFConsistencyError: pdfConsistencyError, oracleMilliseconds: oracleMilliseconds,
         candidateMilliseconds: candidateMilliseconds, metalProfile: metalProfile,
         summaries: summaries, measurements: measurements

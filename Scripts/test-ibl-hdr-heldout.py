@@ -91,12 +91,27 @@ def fail(message: str) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or not sys.argv[1] or sys.argv[1].startswith("--"):
-        fail("usage: test-ibl-hdr-heldout.py /path/to/aegis-benchmark")
+    experiment = sys.argv[1] if len(sys.argv) == 3 and sys.argv[1] in {
+        "--compensated", "--product", "--product-power", "--owen"
+    } else None
+    if experiment is not None:
+        executable = sys.argv[2]
+    elif len(sys.argv) == 2:
+        executable = sys.argv[1]
+    else:
+        fail("usage: test-ibl-hdr-heldout.py [--compensated|--product|--product-power|--owen] /path/to/aegis-benchmark")
+    proposals = {"visible-normal-mis"} if experiment is not None else PROPOSALS
+    if not executable or executable.startswith("--"):
+        fail("usage: test-ibl-hdr-heldout.py [--compensated|--product|--product-power|--owen] /path/to/aegis-benchmark")
 
     try:
         result = subprocess.run(
-            [sys.argv[1], "--ibl-hdr-heldout-report"],
+            [executable, {
+                "--compensated": "--ibl-hdr-heldout-compensated-report",
+                "--product": "--ibl-hdr-heldout-product-report",
+                "--product-power": "--ibl-hdr-heldout-product-power-report",
+                "--owen": "--ibl-hdr-heldout-owen-report",
+            }.get(experiment, "--ibl-hdr-heldout-report")],
             check=False,
             capture_output=True,
             text=True,
@@ -123,8 +138,26 @@ def main() -> int:
         fail("sample-count or deterministic sequence matrix changed")
     if "bases 2/3" not in report.get("samplingMethod", "") or "Walker alias" not in report.get("samplingMethod", ""):
         fail("candidate proposal or matched sequence scheme is missing")
-    if "precomputed local directions and environment PDFs" not in report.get("metalProfileMethod", ""):
+    if experiment not in {"--product-power", "--owen"} and "precomputed local directions and environment PDFs" not in report.get("metalProfileMethod", ""):
         fail("Metal profile scope is not disclosed")
+    if experiment in {"--product-power", "--owen"} and "CPU-only" not in report.get("metalProfileMethod", ""):
+        fail("CPU-only candidate scope is not disclosed")
+    expected_modes = {
+        "--compensated": "MIS-compensated normal-independent HDR luminance PDF",
+        "--product": "Per-case luminance times Cook-Torrance GGX target proxy",
+        "--product-power": "Per-case luminance times Cook-Torrance GGX target proxy",
+        "--owen": "Uncompensated HDR luminance-times-solid-angle PDF",
+    }
+    if experiment is not None and not report.get("environmentProposalMode", "").startswith(expected_modes[experiment]):
+        fail("experimental environment proposal is not identified")
+    if experiment == "--compensated" and report.get("uniformControlFallbackStatus") != "passed":
+        fail("uniform HDR control did not exercise baseline fallback")
+    if experiment != "--compensated" and report.get("uniformControlFallbackStatus") != "not_run":
+        fail("baseline control must disclose that the uniform fallback was not run")
+    if not math.isfinite(report.get("proposalTablePreparationMilliseconds", math.nan)) or report[
+        "proposalTablePreparationMilliseconds"
+    ] < 0:
+        fail("proposal table preparation timing is invalid")
     if report.get("tolerance") != FROZEN_TOLERANCE:
         fail("the frozen candidate and oracle tolerance changed")
     if not math.isfinite(report.get("aliasPDFConsistencyError", math.nan)) or report["aliasPDFConsistencyError"] > 1e-5:
@@ -135,10 +168,10 @@ def main() -> int:
         fail("held-out measurements are incomplete")
     seen_cases: set[tuple[str, str, float]] = set()
     verified_passes: dict[tuple[str, int], list[list[bool]]] = {
-        (proposal, count): [] for proposal in PROPOSALS for count in SAMPLE_COUNTS
+        (proposal, count): [] for proposal in proposals for count in SAMPLE_COUNTS
     }
     verified_first_outcomes: dict[tuple[str, int], list[dict]] = {
-        (proposal, count): [] for proposal in PROPOSALS for count in SAMPLE_COUNTS
+        (proposal, count): [] for proposal in proposals for count in SAMPLE_COUNTS
     }
     for measurement in measurements:
         reference = measurement.get("reference")
@@ -158,7 +191,7 @@ def main() -> int:
             fail("the final two independent hemisphere oracle tiers did not converge")
         if measurement.get("referenceSamples") != 8_388_608:
             fail("the frozen final hemisphere oracle tier changed")
-        if set(measurement.get("candidates", {})) != PROPOSALS:
+        if set(measurement.get("candidates", {})) != proposals:
             fail("expected matched NDF-MIS and visible-normal MIS candidates")
         view_index = int(measurement.get("view", "").removeprefix("heldout-view-"))
         if not 0 <= view_index < len(N_DOT_V):
@@ -178,7 +211,7 @@ def main() -> int:
         if identity in seen_cases:
             fail("held-out map/view/roughness case was duplicated")
         seen_cases.add(identity)
-        for proposal in PROPOSALS:
+        for proposal in proposals:
             candidate_counts = measurement["candidates"][proposal]
             if [item.get("samplesPerProposal") for item in candidate_counts] != SAMPLE_COUNTS:
                 fail("per-case candidate sample grid changed")
@@ -201,11 +234,11 @@ def main() -> int:
         fail("held-out map/view/material Cartesian matrix is incomplete")
 
     summaries = report.get("summaries")
-    if not isinstance(summaries, list) or len(summaries) != len(PROPOSALS) * len(SAMPLE_COUNTS):
+    if not isinstance(summaries, list) or len(summaries) != len(proposals) * len(SAMPLE_COUNTS):
         fail("candidate summary coverage is incomplete")
     by_key = {(item.get("proposal"), item.get("samplesPerProposal")): item for item in summaries}
     if len(by_key) != len(summaries) or set(by_key) != {
-        (proposal, count) for proposal in PROPOSALS for count in SAMPLE_COUNTS
+        (proposal, count) for proposal in proposals for count in SAMPLE_COUNTS
     }:
         fail("candidate summary matrix changed")
     if any(item.get("cases") != 48 for item in summaries):
@@ -233,25 +266,38 @@ def main() -> int:
             elif not math.isclose(float(actual), expected, rel_tol=1e-12, abs_tol=1e-12):
                 fail(f"candidate summary {metric} does not match independently verified samples")
 
-    ndf_512 = sum(8 - sum(passes) for passes in verified_passes[("ndf-mis", 512)])
     vndf_512 = sum(8 - sum(passes) for passes in verified_passes[("visible-normal-mis", 512)])
-    ndf_1024 = sum(8 - sum(passes) for passes in verified_passes[("ndf-mis", 1024)])
     vndf_1024 = sum(8 - sum(passes) for passes in verified_passes[("visible-normal-mis", 1024)])
-    qualifies_at_1024 = ndf_1024 == 0 or vndf_1024 == 0
-    qualification = "A candidate meets the numerical gate at 1,024/proposal." if qualifies_at_1024 else "No candidate meets the numerical gate at 1,024/proposal."
+    if experiment is not None:
+        candidate_name = (
+            "MIS-compensated environment proposal" if experiment == "--compensated"
+            else "Power-heuristic product-proxy proposal" if experiment == "--product-power"
+            else "Owen-scrambled sequence" if experiment == "--owen"
+            else "Product-proxy environment proposal"
+        )
+        qualification = (
+            f"{candidate_name} meets the numerical gate at 1,024/proposal."
+            if vndf_1024 == 0 else f"{candidate_name} does not meet the numerical gate at 1,024/proposal."
+        )
+    else:
+        ndf_512 = sum(8 - sum(passes) for passes in verified_passes[("ndf-mis", 512)])
+        ndf_1024 = sum(8 - sum(passes) for passes in verified_passes[("ndf-mis", 1024)])
+        qualifies_at_1024 = ndf_1024 == 0 or vndf_1024 == 0
+        qualification = "A candidate meets the numerical gate at 1,024/proposal." if qualifies_at_1024 else "No candidate meets the numerical gate at 1,024/proposal."
 
     metal = report.get("metalProfile")
     if not isinstance(metal, dict) or metal.get("status") not in {"completed", "unavailable"}:
         fail("Metal profiling status is missing")
     if metal["status"] == "completed":
         profiles = metal.get("profiles")
-        if not isinstance(profiles, list) or len(profiles) != 8 or not metal.get("deviceName"):
+        expected_profile_count = len(FIXTURES) * len(proposals) * 2
+        if not isinstance(profiles, list) or len(profiles) != expected_profile_count or not metal.get("deviceName"):
             fail("the physical Metal profile matrix is incomplete")
         profile_keys = {(item.get("fixture"), item.get("proposal"), item.get("samplesPerProposal"))
                         for item in profiles}
         if profile_keys != {
             (fixture, proposal, count)
-            for fixture in FIXTURES for proposal in PROPOSALS for count in (64, 512)
+            for fixture in FIXTURES for proposal in proposals for count in (64, 512)
         }:
             fail("Metal profiles do not cover both fixtures, proposals and fixed sample counts")
         for profile in profiles:
@@ -270,12 +316,34 @@ def main() -> int:
     elif not metal.get("unavailableReason") or metal.get("profiles") != []:
         fail("unavailable Metal profile must state why it was skipped")
 
-    print(
-        "Held-out HDR oracle passed: 48 frozen cases and converged references; "
-        f"shifted misses at 512/proposal: NDF {ndf_512}/384, visible-normal {vndf_512}/384; "
-        f"at 1,024/proposal: NDF {ndf_1024}/384, visible-normal {vndf_1024}/384. "
-        f"Metal profile: {metal['status']}. {qualification}"
-    )
+    if experiment is not None:
+        name = (
+            "MIS-compensated" if experiment == "--compensated"
+            else "power-heuristic product-proxy" if experiment == "--product-power"
+            else "Owen-scrambled"
+            if experiment == "--owen"
+            else "product-proxy"
+        )
+        fallback = report["uniformControlFallbackStatus"]
+        candidate_label = (
+            "Owen-scrambled visible-normal" if experiment == "--owen"
+            else f"{name} visible-normal shifted"
+        )
+        print(
+            "Held-out HDR oracle passed: 48 frozen cases and converged references; "
+            f"{candidate_label} misses: {vndf_512}/384 at 512 and "
+            f"{vndf_1024}/384 at 1,024 samples/proposal. "
+            f"Proposal table preparation: {report['proposalTablePreparationMilliseconds']:.3f} ms; "
+            f"uniform control fallback: {fallback}. "
+            f"Metal profile: {metal['status']}. {qualification}"
+        )
+    else:
+        print(
+            "Held-out HDR oracle passed: 48 frozen cases and converged references; "
+            f"shifted misses at 512/proposal: NDF {ndf_512}/384, visible-normal {vndf_512}/384; "
+            f"at 1,024/proposal: NDF {ndf_1024}/384, visible-normal {vndf_1024}/384. "
+            f"Metal profile: {metal['status']}. {qualification}"
+        )
     return 0
 
 
