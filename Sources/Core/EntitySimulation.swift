@@ -1,3 +1,5 @@
+import Foundation
+
 /// A registry-owned identity. A handle cannot be used in another simulation or after reuse.
 public struct SimulationEntity: Hashable, Sendable {
     fileprivate let handle: EntityHandle
@@ -11,7 +13,7 @@ public final class EntitySimulation {
         case invalidConfiguration, capacityReached, invalidEntity, mutationQueueFull
         case reentrantCall, tooManyCells, duplicateCell, tooManyCandidates, tooManyMutations
         case duplicateMutation, invalidTickInterval, invalidLocalFrame, positionOutsideLocalFrame
-        case tickCounterExhausted
+        case tickCounterExhausted, invalidQueryOwner
     }
 
     public enum Activation: Equatable, Sendable { case active, dormant }
@@ -51,6 +53,7 @@ public final class EntitySimulation {
         public let seconds: Double
         public let candidatesExamined: Int
         public let activeEntities: [ActiveEntity]
+        fileprivate let ownerID: UUID
     }
 
     public struct TickResult: Sendable {
@@ -66,6 +69,7 @@ public final class EntitySimulation {
     public var count: Int { registry.count }
     public var queuedDestructionCount: Int { registry.deferredMutationCount }
     public private(set) var completedTicks: UInt64 = 0
+    private let queryOwnerID = UUID()
     private let registry: EntityRegistry
     private var stepping = false
 
@@ -152,7 +156,7 @@ public final class EntitySimulation {
             }
         }
         let tick = Tick(index: completedTicks, seconds: seconds, candidatesExamined: candidateCount,
-                        activeEntities: entities)
+                        activeEntities: entities, ownerID: queryOwnerID)
         stepping = true
         defer { stepping = false }
         let mutations = try update(tick)
@@ -188,8 +192,8 @@ extension EntitySimulation {
     /// Storage is reclaimed on overwrite, explicit removal before destroy, or
     /// column teardown. Use lightweight values, not lifetime-sensitive resources.
     public final class Components<Value> {
-        private weak var owner: EntitySimulation?
-        private var entries: [Int: (entity: SimulationEntity, value: Value)] = [:]
+        fileprivate weak var owner: EntitySimulation?
+        fileprivate var entries: [Int: (entity: SimulationEntity, value: Value)] = [:]
 
         public init(in simulation: EntitySimulation) {
             owner = simulation
@@ -210,5 +214,66 @@ extension EntitySimulation {
                   let entry = entries[entity.handle.slot], entry.entity == entity else { return nil }
             return entry.value
         }
+    }
+}
+
+extension EntitySimulation {
+    /// A bounded index of one tick's active snapshot. Build once and reuse for
+    /// several component joins. Component values are read at query time.
+    public struct QueryIndex {
+        fileprivate let ownerID: UUID
+        fileprivate let active: [ActiveEntity]
+        fileprivate let ordinals: [SimulationEntity: Int]
+
+        fileprivate init(_ tick: Tick) {
+            ownerID = tick.ownerID
+            active = tick.activeEntities
+            var positions: [SimulationEntity: Int] = [:]
+            positions.reserveCapacity(active.count)
+            for (position, item) in active.enumerated() { positions[item.entity] = position }
+            ordinals = positions
+        }
+    }
+
+    public struct QueryMatch<First, Second> {
+        public let active: ActiveEntity
+        public let first: First
+        public let second: Second
+    }
+
+    /// Only ticks from this store may be indexed. Index construction costs
+    /// O(active) memory and work and preserves the original tick order.
+    public func queryIndex(for tick: Tick) throws -> QueryIndex {
+        guard tick.ownerID == queryOwnerID else { throw Error.invalidQueryOwner }
+        return QueryIndex(tick)
+    }
+
+    /// Intersects two columns with the selected tick. Work visits no more than
+    /// the smallest of the active count and the two column entry counts, followed
+    /// by sorting the matches back into tick order. Destroyed or recycled handles
+    /// are rejected even if the index or a column retains an old entry.
+    public func query<First, Second>(_ first: Components<First>, _ second: Components<Second>,
+                                     in index: QueryIndex) throws -> [QueryMatch<First, Second>] {
+        guard index.ownerID == queryOwnerID, first.owner === self, second.owner === self else {
+            throw Error.invalidQueryOwner
+        }
+        if index.active.count <= first.entries.count && index.active.count <= second.entries.count {
+            return index.active.compactMap { item in
+                guard let a = first[item.entity], let b = second[item.entity] else { return nil }
+                return QueryMatch(active: item, first: a, second: b)
+            }
+        }
+        var matches: [(Int, QueryMatch<First, Second>)] = []
+        func append(_ entity: SimulationEntity) {
+            guard let ordinal = index.ordinals[entity], let a = first[entity], let b = second[entity] else { return }
+            matches.append((ordinal, QueryMatch(active: index.active[ordinal], first: a, second: b)))
+        }
+        if first.entries.count <= second.entries.count {
+            for entry in first.entries.values { append(entry.entity) }
+        } else {
+            for entry in second.entries.values { append(entry.entity) }
+        }
+        matches.sort { $0.0 < $1.0 }
+        return matches.map { $0.1 }
     }
 }

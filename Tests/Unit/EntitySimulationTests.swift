@@ -156,6 +156,42 @@ final class EntitySimulationTests: XCTestCase {
         XCTAssertNil(column[replacement])
     }
 
+    func testIndexedComponentJoinIsOrderedOwnedAndRejectsStaleGenerations() throws {
+        let sim = try makeStore(6, candidates: 6)
+        let one = try sim.create(state(1, 1))
+        let two = try sim.create(state(2, 2))
+        let three = try sim.create(state(3, 1))
+        let dormant = try sim.create(state(4, 1, .dormant))
+        let first = EntitySimulation.Components<Int>(in: sim)
+        let second = EntitySimulation.Components<String>(in: sim)
+        for entity in [one, two, three, dormant] { try first.set(1, for: entity) }
+        try second.set("one", for: one)
+        try second.set("two", for: two)
+        try second.set("dormant", for: dormant)
+        let tick = try sim.tick(seconds: 1 / 60, activeCells: [2, 1], origin: position(0),
+                                maximumAxisOffsetMeters: 10) { _ in [] }.tick
+        let index = try sim.queryIndex(for: tick)
+        let joined = try sim.query(first, second, in: index)
+        XCTAssertEqual(joined.map(\.active.entity), [two, one])
+        XCTAssertEqual(joined.map(\.second), ["two", "one"])
+
+        let foreign = try makeStore()
+        try second.set(nil, for: dormant)
+        XCTAssertEqual(try sim.query(first, second, in: index).map(\.active.entity), [two, one])
+        XCTAssertEqual(try sim.query(second, first, in: index).map(\.active.entity), [two, one])
+        let foreignColumn = EntitySimulation.Components<Int>(in: foreign)
+        XCTAssertThrowsError(try foreign.queryIndex(for: tick))
+        XCTAssertThrowsError(try sim.query(foreignColumn, second, in: index))
+
+        try sim.destroy(two)
+        let replacement = try sim.create(state(5, 2))
+        try first.set(2, for: replacement)
+        try second.set("replacement", for: replacement)
+        XCTAssertEqual(try sim.query(first, second, in: index).map(\.active.entity), [one])
+        try second.set(nil, for: one)
+        XCTAssertTrue(try sim.query(first, second, in: index).isEmpty)
+    }
+
     func testTickScaleWithChurnAndCellTransfer() throws {
         let origin = try position(0)
         let near = try state(1, 1), other = try state(2, 2), far = try state(1_000_000, 3, .dormant)

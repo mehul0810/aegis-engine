@@ -83,3 +83,15 @@ column is released. Reference-type contents are outside tick rollback.
 The release scale test includes one sparse column lookup per active entity and
 one canceled destruction per tick alongside transfer and churn. Compare only
 runs of this same workload.
+
+## Indexed two-column query
+
+For repeated joins, create an index with `simulation.queryIndex(for: tick)`,
+then call `simulation.query(first, second, in: index)`. Index construction
+uses O(active) space and time. Each join visits the smallest of the tick's
+active count and either column's stored entry count, then sorts matches into
+the tick's cell and slot order. Stale entries count toward the work bound.
+A column or index from another store is rejected. The index retains a tick
+snapshot, while component values are live. A destroyed or recycled handle
+does not match an old index. The two-column API does not provide persistent
+identities, parallel scheduling, or a general predicate planner.
