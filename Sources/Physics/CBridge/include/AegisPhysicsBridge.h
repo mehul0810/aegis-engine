@@ -37,6 +37,8 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector posi
 uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector position,
                                AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
                                int dynamic, float mass, float friction, float restitution);
+uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector position, float radius,
+                                  int dynamic, float mass, float friction, float restitution);
 typedef struct {
     AegisPhysicsTransform transform;
     AegisPhysicsVector velocity;

@@ -131,3 +131,26 @@ runs under the [current-device contract](physical-mac-performance-capture.md)
 for the claimed profile, and a reviewed [qualification record](capability-qualification-v1.md).
 The sample does not establish displayed cadence, vehicle or dense-contact
 quality, representative streaming hitches, production UI or a qualified SDK.
+
+## Additional experimental paths
+
+PhysicsWorld.createSphere accepts radii from 0.05 through 1,000 in world
+units and shares the body budget with boxes. PhysicsWorldTests exercises
+a curved sweep, fast wall contact, cloning and invalid radii. The snapshot
+input queue drops only consecutive identical axis samples during normal
+operation. A changed value or intervening event breaks that sequence.
+Caption and hint updates preserve menu scroll while selection stays fixed.
+
+The separate street lab supports opt-in adaptive exposure sampling.
+
+```sh
+AEGIS_ADAPTIVE_METER=1 .build/release/aegis-demo --auto-exposure --window-smoke
+```
+
+Low Power Mode, serious or critical thermal state, or Metal allocation
+at 87.5% of the recommended working set caps the grid at 16×16. An
+unknown working set skips that signal. After 60 consecutive healthy
+sampling attempts the cap returns to 32×32. The same shared buffer
+remains allocated. This changes GPU work and CPU readback processing,
+without reclaiming residency or altering resolution. The thresholds are
+experimental. Validate exposure stability on varied scenes before adoption.

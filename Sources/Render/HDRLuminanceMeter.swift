@@ -39,8 +39,9 @@ package final class HDRLuminanceMeter {
         self.queue = queue
     }
 
-    package func encode(source: any MTLTexture, command: any MTLCommandBuffer) -> Bool {
-        let gridLimit = sampling.gridLimit
+    package func encode(source: any MTLTexture, command: any MTLCommandBuffer,
+                        reducedWork: Bool = false) -> Bool {
+        let gridLimit = reducedWork ? min(16, sampling.gridLimit) : sampling.gridLimit
         let dimensionLimit = Int(UInt32.max) / (8 * gridLimit)
         guard pending == nil, command.commandQueue === queue, command.status == .notEnqueued,
               command.retainedReferences, source.device === queue.device,
@@ -56,9 +57,12 @@ package final class HDRLuminanceMeter {
         encoder.setTexture(source, index: 0)
         encoder.setBuffer(samples, offset: 0, index: 0)
         encoder.setBytes(&grid, length: MemoryLayout<SIMD4<UInt32>>.size, index: 1)
+        // Pack reduced rows into a SIMD group where the pipeline permits it.
+        let lanes = min(pipeline.threadExecutionWidth, pipeline.maxTotalThreadsPerThreadgroup)
+        let columns = min(width, lanes)
+        let rows = reducedWork ? min(height, lanes / columns) : 1
         encoder.dispatchThreads(MTLSize(width: width, height: height, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: min(width, pipeline.threadExecutionWidth),
-                                                               height: 1, depth: 1))
+                                threadsPerThreadgroup: MTLSize(width: columns, height: rows, depth: 1))
         encoder.endEncoding()
         pending = (command, width * height)
         return true

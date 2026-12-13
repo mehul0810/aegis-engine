@@ -173,6 +173,10 @@ private final class OverlaySurface: NSView {
         }
         scroll.isHidden = false
         guard content != laidOut || bounds.size != lastSize else { return }
+        let preserveScroll = laidOut.map {
+            $0.heading == content.heading && $0.items == content.items && $0.selection == content.selection
+        } ?? false
+        let previousScrollY = scroll.contentView.bounds.minY
         lastSize = bounds.size
         laidOut = content
         document.subviews.forEach { $0.removeFromSuperview() }
@@ -229,6 +233,12 @@ private final class OverlaySurface: NSView {
                               y: menu ? floor((bounds.height - height) / 2) : 16,
                               width: width, height: height)
         document.frame = NSRect(x: 0, y: 0, width: width, height: top + 10)
-        document.scrollToVisible(menu ? focus.insetBy(dx: 0, dy: -6) : NSRect(x: 0, y: 0, width: 1, height: 1))
+        if preserveScroll {
+            let limit = max(0, document.bounds.height - scroll.contentView.bounds.height)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, min(limit, previousScrollY))))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        } else {
+            document.scrollToVisible(menu ? focus.insetBy(dx: 0, dy: -6) : NSRect(x: 0, y: 0, width: 1, height: 1))
+        }
     }
 }

@@ -564,7 +564,7 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries. Box creation accepts bounded friction and restitution and preserves both when cloning a world. The snapshot interaction lab replays dynamic box contacts and cell transfers.",
+      "summary": "Experimental planar character and vehicle steps coexist with bounded Jolt box and sphere worlds and virtual capsule controllers for walking, turning, jumping, and ground-state queries. Box creation accepts bounded friction and restitution and preserves both when cloning a world. The snapshot interaction lab replays dynamic box contacts and cell transfers.",
       "limitations": "The Jolt bridge is not production validated. Swift serializes individual operations per world and synchronously hands off one fixed step at a time; callers own thread scheduling and must order a whole multi-call tick themselves. A process-wide cap of eight active worlds bounds the fixed 16 MiB scratch-buffer reservation per world (128 MiB at the cap), and world creation/cloning fail with capacityReached at admission limits. This does not account for all Jolt world/body memory or unqualified low-level allocator failures, and the scratch allocator still aborts if a single update exceeds its buffer. Process-global factory coexistence is unresolved. Virtual controllers are limited to 16 per world, world-Y gravity, and non-clonable characters. Vehicle traction, dense-contact recovery, game animation integration, and route performance remain open.",
       "evidence": [
         "Documentation/development/repository-and-stack.md",
@@ -844,7 +844,7 @@
       "area": "performance",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Interactive native labs request 30, 60 or 120 FPS using active display, power, thermal, memory, CPU, GPU and presentation feedback. A separate advisor checks measured profiles against the active display and caller budgets. Optional work uses a memory pressure policy.",
+      "summary": "Interactive native labs request 30, 60 or 120 FPS using active display, power, thermal, memory, CPU, GPU and presentation feedback. A separate advisor checks measured profiles against the active display and caller budgets. Optional work uses a memory pressure policy. Opt-in native exposure metering adjusts Metal sample counts under thermal, power or working-set pressure.",
       "limitations": "Cadence controls scheduling only. Existing host entry points and recordings stay fixed. The advisor does not apply image settings. Visible transitions, sustained frame delivery, dynamic quality selection and representative game measurements remain open.",
       "evidence": [
         "Sources/Core/QualityProfileAdvisor.swift",
@@ -991,7 +991,7 @@
       "area": "input",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The generic snapshot host optionally collects keyboard and extended gamepad transitions for game-owned action bindings. The interaction lab consumes taps, remaps its launch controls and pauses on focus loss or disconnect.",
+      "summary": "The generic snapshot host optionally collects keyboard and extended gamepad transitions for game-owned action bindings. The queue collapses adjacent identical axis readings. The interaction lab consumes taps, remaps its launch controls and pauses on focus loss or disconnect.",
       "limitations": "Up to four extended controllers and 256 queued events per drain. Overflow discards the partial batch and resets held state. The host temporarily owns element handlers. Synthetic replay and AppKit event injection do not verify physical controllers, reconnect behavior, sleep recovery or end-to-end latency.",
       "evidence": [
         "Sources/Core/ActionInput.swift",

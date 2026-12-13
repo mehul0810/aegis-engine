@@ -48,7 +48,7 @@ public struct PhysicsCharacterState: Equatable, Sendable {
 
 public enum PhysicsMotion: Sendable { case stationary, dynamic, kinematic, queryOnly }
 
-/// Dimensionless per-box contact properties. Values must be finite and in 0...1.
+/// Dimensionless contact properties. Values must be finite and in 0...1.
 /// Jolt combines two bodies' friction using the geometric mean and restitution
 /// using the maximum. These values do not apply a force to query-only sensors.
 public struct PhysicsSurface: Equatable, Sendable {
@@ -106,6 +106,34 @@ public final class PhysicsWorld: @unchecked Sendable {
     }
 
     deinit { aegis_physics_destroy(native) }
+
+    /// Creates a sphere with a radius between 0.05 and 1,000 metres.
+    public func createSphere(position: SIMD3<Float>, radius: Float, motion: PhysicsMotion,
+                             mass: Float = 1, surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard Self.valid(position, limit: 100_000), radius.isFinite, (0.05...1_000).contains(radius),
+              mass.isFinite, (0.001...100_000).contains(mass),
+              surface.friction.isFinite, (0...1).contains(surface.friction),
+              surface.restitution.isFinite, (0...1).contains(surface.restitution) else {
+            throw PhysicsError.invalidInput
+        }
+        guard records.count < maximumBodies, nextGeneration < .max else { throw PhysicsError.capacityReached }
+        let kind: Int32
+        switch motion {
+        case .stationary: kind = 0
+        case .dynamic: kind = 1
+        case .kinematic: kind = 2
+        case .queryOnly: kind = 3
+        }
+        let id = aegis_physics_add_sphere(native, Self.vector(position), radius, kind, mass,
+                                          surface.friction, surface.restitution)
+        guard id != 0 else { throw PhysicsError.capacityReached }
+        nextGeneration += 1
+        records[nextGeneration] = Record(native: id, motion: motion)
+        return PhysicsBody(world: identity, generation: nextGeneration)
+    }
 
     public func createBox(position: SIMD3<Float>, halfExtent: SIMD3<Float>,
                           motion: PhysicsMotion, mass: Float = 1,

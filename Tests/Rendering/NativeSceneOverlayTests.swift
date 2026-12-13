@@ -121,4 +121,19 @@ final class NativeSceneOverlayTests: XCTestCase {
         XCTAssertNotNil(overflowingSurface.hitTest(overflowPoint))
         XCTAssertTrue(overflow.scroll(forward: true))
     }
+
+    func testCaptionUpdatesPreserveManualScrollAndSelectionChangesRevealRow() throws {
+        let items = (0..<12).map { "Item \($0)" }
+        let initial = try XCTUnwrap(SceneOverlayContent(heading: "Menu", items: items, selection: 0))
+        let (overlay, parent, scroll, document) = fixture(initial, size: .init(width: 320, height: 200))
+        XCTAssertTrue(overlay.scroll(forward: true))
+        let offset = scroll.contentView.bounds.minY
+        overlay.present(SceneOverlayContent(heading: "Menu", items: items, selection: 0, caption: "Updated"))
+        parent.subviews[0].layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 0.5)
+        overlay.present(SceneOverlayContent(heading: "Menu", items: items, selection: 11, caption: "Updated"))
+        parent.subviews[0].layoutSubtreeIfNeeded()
+        let last = try XCTUnwrap(document.subviews.compactMap { $0 as? NSButton }.last)
+        XCTAssertTrue(scroll.contentView.bounds.intersects(last.frame))
+    }
 }

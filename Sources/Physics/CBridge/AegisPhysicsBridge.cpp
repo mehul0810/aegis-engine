@@ -11,6 +11,7 @@
 #include <Jolt/Physics/StateRecorder.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
@@ -175,9 +176,9 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                int dynamic, float mass) {
     return aegis_physics_add_box_with_surface(world, p, extent, orientation, dynamic, mass, 0.2f, 0.0f);
 }
-uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector p,
+static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
-                               int dynamic, float mass, float friction, float restitution) {
+                               int dynamic, float mass, float friction, float restitution, bool sphere) {
     if (!world || !valid_vector(p, 100000) || !valid_vector(extent, 1000)
         || extent.x < .05f || extent.y < .05f || extent.z < .05f
         || !valid_quaternion(orientation)
@@ -190,8 +191,9 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
     while (token != UINT64_MAX &&
            !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
     if (token == UINT64_MAX) return 0;
-    BoxShapeSettings shape(Vec3(extent.x, extent.y, extent.z));
-    auto result = shape.Create();
+    BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
+    SphereShapeSettings ball(extent.x);
+    auto result = sphere ? ball.Create() : box.Create();
     if (result.HasError()) return 0;
     const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
     BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
@@ -211,6 +213,15 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
     world->bodies.emplace(token, Record{id, dynamic, mass});
     interface.AddBody(id, dynamic ? EActivation::Activate : EActivation::DontActivate);
     return token;
+}
+uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector p,
+                               AegisPhysicsVector extent, AegisPhysicsQuaternion orientation,
+                               int dynamic, float mass, float friction, float restitution) {
+    return add_shape(world, p, extent, orientation, dynamic, mass, friction, restitution, false);
+}
+uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector p, float radius,
+                                  int dynamic, float mass, float friction, float restitution) {
+    return add_shape(world, p, {radius, radius, radius}, {0, 0, 0, 1}, dynamic, mass, friction, restitution, true);
 }
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     if (!world) return 0;

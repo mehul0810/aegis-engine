@@ -5,6 +5,20 @@ import XCTest
 
 @MainActor
 final class NativeSceneInputTests: XCTestCase {
+    func testRepeatedAxisSamplesPreserveTapAndRelease() {
+        let source = NativeSceneInput()
+        source.enqueue(.key(4, down: true))
+        for _ in 0...NativeSceneInput.maximumPendingEvents {
+            source.enqueue(.axis(device: 0, code: 1, value: 1))
+        }
+        source.enqueue(.axis(device: 0, code: 1, value: 0))
+        source.enqueue(.key(4, down: false))
+        XCTAssertEqual(source.overflowCount, 0)
+        let events = source.drain()
+        XCTAssertEqual(events.count, 4)
+        guard case .key(4, false)? = events.last else { return XCTFail("lost key release") }
+    }
+
     private enum Action: Hashable { case select, move }
 
     func testOrderedTapFocusAndDisconnectReplay() throws {

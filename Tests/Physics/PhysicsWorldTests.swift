@@ -461,6 +461,35 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertThrowsError(try world.remove(removed))
     }
 
+    func testSphereSweepUsesCurvedSurface() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        let proxy = try world.createSphere(position: [-2, 0.8, 0], radius: 0.5, motion: .kinematic)
+        let target = try world.createSphere(position: .zero, radius: 0.5, motion: .dynamic)
+        let hit = try XCTUnwrap(world.castDynamic(proxy, displacement: [2, 0, 0]))
+        XCTAssertEqual(hit.body, target)
+        XCTAssertEqual(hit.fraction, 0.7, accuracy: 0.03)
+    }
+
+    func testSphereFastContactAndClone() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        _ = try world.createBox(position: .zero, halfExtent: [0.05, 5, 5], motion: .stationary)
+        let sphere = try world.createSphere(position: [-2, 0, 0], radius: 0.1, motion: .dynamic)
+        try world.applyImpulse([100, 0, 0], to: sphere)
+        let (copy, mapping) = try world.clone()
+        try world.step(seconds: 0.05)
+        try copy.step(seconds: 0.05)
+        XCTAssertLessThan(try world.transform(of: sphere).position.x, 0)
+        XCTAssertLessThan(try copy.transform(of: XCTUnwrap(mapping[sphere])).position.x, 0)
+    }
+
+    func testSphereRejectsInvalidRadius() throws {
+        let world = try PhysicsWorld(maxBodies: 1)
+        for radius: Float in [0, 0.049, 1001, .nan, .infinity] {
+            XCTAssertThrowsError(try world.createSphere(position: .zero, radius: radius, motion: .dynamic))
+        }
+        _ = try world.createSphere(position: .zero, radius: 0.05, motion: .dynamic)
+    }
+
     func testLinearCastPreventsFastBoxTunneling() throws {
         let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
         _ = try world.createBox(position: [0, 0, 0], halfExtent: [0.05, 5, 5], motion: .stationary)

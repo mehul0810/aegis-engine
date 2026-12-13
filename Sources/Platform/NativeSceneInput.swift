@@ -59,7 +59,11 @@ public final class NativeSceneInput {
 
     func enqueue(_ event: ActionInputEvent) {
         switch event {
-        case let .axis(_, _, value) where !value.isFinite: return
+        case let .axis(device, code, value):
+            guard value.isFinite else { return }
+            // Only adjacent identical samples are redundant. Keep every threshold crossing.
+            if case let .axis(previousDevice, previousCode, previousValue)? = events.last,
+               device == previousDevice, code == previousCode, value == previousValue { return }
         case let .focus(value): focused = value
         case let .connected(slot): connections.insert(slot)
         case let .disconnected(slot): connections.remove(slot)

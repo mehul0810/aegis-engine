@@ -1,9 +1,27 @@
 import AegisCore
 import AegisMetal
 import Metal
+import Foundation
+
+struct MeterWorkBudget {
+    private var recoveryFrames = 0
+
+    mutating func reduce(thermal: ProcessInfo.ThermalState, lowPower: Bool,
+                         allocated: UInt64, recommended: UInt64) -> Bool {
+        let tight = recommended > 0 && allocated >= recommended - recommended / 8
+        if tight || lowPower || thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            recoveryFrames = 60
+        } else if recoveryFrames > 0 {
+            recoveryFrames -= 1
+        }
+        return recoveryFrames > 0
+    }
+}
 
 /// One owner, one outstanding reading. Rendering can continue while the meter is busy.
 final class NativeAdaptiveExposure {
+    private let adaptiveWork = ProcessInfo.processInfo.environment["AEGIS_ADAPTIVE_METER"] == "1"
+    private var budget = MeterWorkBudget()
     private let meter: HDRLuminanceMeter
     private var adaptation: ExposureAdaptation
     private var dimensions: SIMD2<Int>?
@@ -41,7 +59,12 @@ final class NativeAdaptiveExposure {
     }
 
     func sample(source: any MTLTexture, command: any MTLCommandBuffer) {
-        if meter.encode(source: source, command: command) {
+        let process = ProcessInfo.processInfo
+        let device = command.device
+        let reduced = adaptiveWork && budget.reduce(
+            thermal: process.thermalState, lowPower: process.isLowPowerModeEnabled,
+            allocated: UInt64(device.currentAllocatedSize), recommended: device.recommendedMaxWorkingSetSize)
+        if meter.encode(source: source, command: command, reducedWork: reduced) {
             elapsedSinceReading = 0
             acceptsPending = true
         }

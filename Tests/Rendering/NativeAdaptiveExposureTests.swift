@@ -6,6 +6,45 @@ import Metal
 import XCTest
 
 final class NativeAdaptiveExposureTests: XCTestCase {
+    func testMeterBackoffAndStableRecovery() {
+        var budget = MeterWorkBudget()
+        func reduced(_ state: ProcessInfo.ThermalState = .nominal, _ low: Bool = false,
+                     _ bytes: UInt64 = 0, _ limit: UInt64 = 0) -> Bool {
+            budget.reduce(thermal: state, lowPower: low, allocated: bytes, recommended: limit)
+        }
+        XCTAssertFalse(reduced(.nominal, false, 100, 0))
+        XCTAssertTrue(reduced(.serious))
+        for _ in 1..<60 { XCTAssertTrue(reduced()) }
+        XCTAssertTrue(reduced(.fair, false, 875, 1000))
+        for _ in 1..<60 { XCTAssertTrue(reduced()) }
+        XCTAssertFalse(reduced())
+        XCTAssertTrue(reduced(.nominal, true))
+    }
+
+    func testMetalBudgetTransitionsReuseMeter() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let meter = try HDRLuminanceMeter(queue: queue, sampling: .stratified)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                  width: 128, height: 128, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        Array(repeating: SIMD4<Float16>(repeating: 1), count: 128 * 128).withUnsafeBytes {
+            texture.replace(region: MTLRegionMake2D(0, 0, 128, 128), mipmapLevel: 0,
+                            withBytes: $0.baseAddress!, bytesPerRow: 128 * 8)
+        }
+        for reduced in [false, true, false] {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            XCTAssertTrue(meter.encode(source: texture, command: command, reducedWork: reduced))
+            command.commit()
+            command.waitUntilCompleted()
+            let reading = try XCTUnwrap(meter.takeReading())
+            XCTAssertEqual(reading.sampledPixels, reduced ? 256 : 1024)
+            XCTAssertEqual(try XCTUnwrap(reading.medianLuminance), 1, accuracy: 0.001)
+        }
+    }
+
     func testNativeResolveChangesWithCompletedMeteringAndRestartsAtInitialExposure() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
