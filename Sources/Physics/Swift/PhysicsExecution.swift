@@ -3,9 +3,20 @@ import Foundation
 /// A shared admission limit for fixed Jolt scratch arenas, including clones.
 /// Body, job system and cooked shape memory are outside this ledger.
 public final class PhysicsScratchBudget: @unchecked Sendable {
+    /// A consistent ledger observation. Rejections count local budget denials,
+    /// not native process-slot failures after a reservation was made.
+    public struct Snapshot: Equatable, Sendable {
+        public let limitBytes: Int
+        public let reservedBytes: Int
+        public let peakReservedBytes: Int
+        public let rejectedAdmissions: UInt64
+    }
+
     public let limitBytes: Int
     private let lock = NSLock()
     private var reserved = 0
+    private var peakReserved = 0
+    private var rejected: UInt64 = 0
 
     public init(limitBytes: Int) throws {
         guard limitBytes >= 0 else { throw PhysicsError.invalidInput }
@@ -16,6 +27,16 @@ public final class PhysicsScratchBudget: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return reserved
+    }
+
+    /// Values are sampled together while holding the ledger lock. Peak records
+    /// admitted capacity, including a reservation later rolled back on native
+    /// creation failure. It is not a measurement of physical memory use.
+    public var snapshot: Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(limitBytes: limitBytes, reservedBytes: reserved,
+                        peakReservedBytes: peakReserved, rejectedAdmissions: rejected)
     }
 
     final class Reservation: Sendable {
@@ -29,8 +50,12 @@ public final class PhysicsScratchBudget: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let bytes = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld
-        guard bytes <= limitBytes - reserved else { throw PhysicsError.capacityReached }
+        guard bytes <= limitBytes - reserved else {
+            if rejected < UInt64.max { rejected += 1 }
+            throw PhysicsError.capacityReached
+        }
         reserved += bytes
+        peakReserved = max(peakReserved, reserved)
         return Reservation(self)
     }
 

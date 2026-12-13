@@ -11,6 +11,8 @@ final class PhysicsExecutionTests: XCTestCase {
             XCTAssertEqual($0 as? PhysicsError, .capacityReached)
         }
         XCTAssertEqual(tooSmall.reservedBytes, 0)
+        XCTAssertEqual(tooSmall.snapshot.peakReservedBytes, 0)
+        XCTAssertEqual(tooSmall.snapshot.rejectedAdmissions, 1)
         let shared = try PhysicsScratchBudget(limitBytes: 2 * arena)
         var parent: PhysicsWorld? = try PhysicsWorld(maxBodies: 2, scheduling: .serial, scratchBudget: shared)
         var child: PhysicsWorld? = try XCTUnwrap(parent).clone().world
@@ -18,6 +20,10 @@ final class PhysicsExecutionTests: XCTestCase {
         XCTAssertThrowsError(try XCTUnwrap(child).clone()) {
             XCTAssertEqual($0 as? PhysicsError, .capacityReached)
         }
+        XCTAssertEqual(shared.snapshot.limitBytes, 2 * arena)
+        XCTAssertEqual(shared.snapshot.reservedBytes, 2 * arena)
+        XCTAssertEqual(shared.snapshot.peakReservedBytes, 2 * arena)
+        XCTAssertEqual(shared.snapshot.rejectedAdmissions, 1)
         try XCTUnwrap(parent).step(seconds: 1 / 60)
         child = nil
         XCTAssertEqual(shared.reservedBytes, arena)
@@ -27,6 +33,8 @@ final class PhysicsExecutionTests: XCTestCase {
         try XCTUnwrap(child).step(seconds: 1 / 60)
         child = nil
         XCTAssertEqual(shared.reservedBytes, 0)
+        XCTAssertEqual(shared.snapshot.peakReservedBytes, 2 * arena)
+        XCTAssertEqual(shared.snapshot.rejectedAdmissions, 1)
     }
 
     func testGlobalAdmissionFailureReleasesLocalReservation() throws {
@@ -35,6 +43,8 @@ final class PhysicsExecutionTests: XCTestCase {
         try withExtendedLifetime(worlds) {
             XCTAssertThrowsError(try PhysicsWorld(maxBodies: 1, scheduling: .serial, scratchBudget: budget))
             XCTAssertEqual(budget.reservedBytes, 0)
+            XCTAssertEqual(budget.snapshot.peakReservedBytes, arena)
+            XCTAssertEqual(budget.snapshot.rejectedAdmissions, 0)
         }
     }
 

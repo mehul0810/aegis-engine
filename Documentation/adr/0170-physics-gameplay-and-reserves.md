@@ -77,3 +77,12 @@ simulates 180 seconds, with periodic impulses and 120 warm-up steps. Four statio
 compares final body and controller positions within 0.0001 metres. The reported
 timing and scratch peak describe the first world. This measures synthetic
 simulation time and scratch usage, not sustained wall-clock load or process RSS.
+
+## Shared ledger observation
+
+`PhysicsScratchBudget.snapshot` samples its limit, current and peak reserved
+bytes, and count of locally rejected admissions under one lock. The peak counts
+capacity granted before a later native admission failure, and remains visible
+after world teardown. The rejection count saturates at `UInt64.max` and does not
+include process-slot or native allocation failures. It is a reservation ledger,
+not a measurement of heap allocation, committed memory or physical RSS.
