@@ -124,3 +124,57 @@ final class InteractionSimulation {
         }
     }
 }
+
+extension InteractionSimulation {
+    /// Exercise the asynchronous loader and the synchronous collision boundary together.
+    /// The game chooses which floor stays mandatory until the next floor is ready.
+    static func verifyStreamedCollision() async throws {
+        typealias Sectors = PhysicsCollisionSectors<Int>
+        typealias Stream = WorldSectorStream<Int, Sectors.Mesh>
+        let bytes = 4 * MemoryLayout<SIMD3<Float>>.stride + 6 * MemoryLayout<UInt32>.stride
+        let base: Double = 1e12
+        guard let origin = WorldPosition(meters: [base, 0, 0]),
+              let left = WorldPosition(meters: [base - 1, 0, 0]),
+              let right = WorldPosition(meters: [base + 1, 0, 0]),
+              let stream = Stream(maximumSectors: 2, maximumSectorBytes: bytes,
+                                  maximumResidentBytes: 2 * bytes, maximumConcurrentLoads: 1,
+                                  load: { _ in
+            Sectors.Mesh(position: .zero, vertices: [[-1, 0, -1], [-1, 0, 1], [1, 0, 1], [1, 0, -1]],
+                         indices: [0, 1, 2, 0, 2, 3], surface: .init(friction: 0))
+        }) else { throw Failure.invalidFixture }
+        let budget = try PhysicsScratchBudget(limitBytes: PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+        let world = try PhysicsWorld(maxBodies: 4, scheduling: .serial, scratchBudget: budget)
+        let sectors = try Sectors(world: world, maximumSectors: 2, maximumEstimatedBytes: 3 * bytes)
+        let a = Stream.Request(id: 1, origin: left, residentBytes: bytes)
+        let b = Stream.Request(id: 2, origin: right, residentBytes: bytes)
+        let tickets = try [sectors.request(a.id), sectors.request(b.id)]
+        try await stream.update([a, b])
+        await stream.waitForLoads()
+        for (request, ticket) in zip([a, b], tickets) {
+            guard let mesh = await stream.payload(for: request),
+                  let local = await stream.localOrigin(for: request, relativeTo: origin,
+                                                       maximumAxisOffsetMeters: 2) else {
+                throw Failure.verificationFailed
+            }
+            try sectors.activate(.init(position: local + mesh.position, vertices: mesh.vertices,
+                                       indices: mesh.indices, rotation: mesh.rotation, surface: mesh.surface),
+                                 using: ticket)
+        }
+        let ball = try world.createSphere(position: [-0.8, 0.3, 0], radius: 0.25, motion: .dynamic,
+                                          surface: .init(friction: 0))
+        try world.applyImpulse([2, 0, 0], to: ball)
+        for _ in 0..<45 {
+            try world.step(seconds: stepSeconds)
+            guard try world.transform(of: ball).position.y > 0.19 else { throw Failure.verificationFailed }
+        }
+        guard try world.transform(of: ball).position.x > 0.3 else { throw Failure.verificationFailed }
+        try sectors.unload(a.id)
+        try await stream.update([b])
+        guard try world.raycast(from: [-1, 2, 0], displacement: [0, -4, 0], filter: .stationary) == nil,
+              try world.raycast(from: [1, 2, 0], displacement: [0, -4, 0], filter: .stationary) != nil else {
+            throw Failure.verificationFailed
+        }
+        try sectors.unload(b.id)
+        try await stream.update([])
+    }
+}

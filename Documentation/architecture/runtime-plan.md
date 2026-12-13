@@ -24,6 +24,10 @@ admission succeeds. When the shared queue is full, resubmit the desired
 window on later ticks while `usage.deferredCount` is nonzero. See
 [ADR 0167](../adr/0167-deferred-sector-queue-admission.md).
 
+The windowless interaction check also streams stationary meshes into a local
+physics frame. See [ADR 0169](../adr/0169-physics-admission-scheduling-and-streaming.md)
+for scratch admission, optional workers and collision replacement.
+
 ## Session and scheduler diagnostics
 
 Run `AEGIS_TEST_WARMED_LIFECYCLE=1 swift test --filter testWarmedGenericHostSessionRetirementAndResize`

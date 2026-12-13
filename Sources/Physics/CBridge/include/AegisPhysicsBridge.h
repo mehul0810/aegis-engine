@@ -70,6 +70,10 @@ int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsV
 int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse, AegisPhysicsVector point);
 int aegis_physics_point_velocity(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector point, AegisPhysicsVector *out);
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsTransform *out);
+uint32_t aegis_physics_reserved_workers(AegisPhysicsWorld *world);
+uint32_t aegis_physics_configure_workers(AegisPhysicsWorld *world, uint32_t requested);
+uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
+    uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used);
 uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds);
 int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
                            AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out);

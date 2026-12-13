@@ -1,0 +1,94 @@
+# ADR 0169: Reserve physics memory, schedule active bodies and replace sector collision
+
+## Status
+
+Experimental for #13 and #75. Extends [ADR 0090](0090-physics-world-lifecycle-budget.md)
+and [ADR 0168](0168-cooked-physics-and-wheel-contacts.md). The default execution
+path remains serial.
+
+## Context
+
+Temporary allocation in the pinned Jolt solver assumes success. Returning a
+null pointer or throwing from a worker after mutation would leave no safe
+way to resume the same step. Each active world needs an arena before it
+starts. Each loaded sector also needs a way to retain its current collision
+until a replacement is usable.
+
+## Decision
+
+Use the existing PhysicsWorld and optionally supply a shared
+[PhysicsScratchBudget and scheduling policy](../../Sources/Physics/Swift/PhysicsExecution.swift).
+
+```swift
+let budget = try PhysicsScratchBudget(limitBytes: 32 * 1024 * 1024)
+let world = try PhysicsWorld(maxBodies: 128,
+                             scheduling: .adaptive(maxWorkers: 2, minimumActiveBodies: 64),
+                             scratchBudget: budget)
+```
+
+### Allocation
+
+Each world and clone reserves 16 MiB before constructing native state.
+The example admits two worlds across the shared budget. Local admission
+failure throws capacityReached before native construction. Native admission
+failure releases the local reservation. Teardown joins workers and destroys
+the native world before releasing its reservation. The eight-world process
+limit still applies to worlds with or without a shared budget.
+
+The aligned arena is part of the checked native world allocation. The stack
+counts alignment in its lifetime peak. The pinned Jolt TempAllocator contract
+orders temporary allocations and reverse-order frees through job dependencies.
+The hard guard still terminates on in-step overflow or an invalid release.
+Reliable admission does not prove every possible 256-body update fits.
+Body, job, cooked mesh, thread stack and external allocator costs are separate.
+
+### Scheduling
+
+An adaptive world admits at most four workers, shared across all physics
+pools, and leaves room for the calling thread and one other logical CPU.
+Thermal states above fair, Low Power Mode and low active CPU counts can
+reduce the worker limit. Below the caller's active rigid-body threshold,
+or when the entire pool no longer fits, Jolt steps on the caller. The
+fixed-step interval and mandatory contacts are unchanged.
+
+A pool releases its slots after 60 consecutive ineligible steps. A world
+without workers retries admission after 60 eligible steps. Pool creation
+and joining happen between updates and can affect tail latency. A partial
+grant stays in place while it remains eligible. The counters report threads
+available to Jolt, not simultaneous CPU utilization. This policy does not
+coordinate with the separate core job system. Select thresholds from
+measurements on the intended workload. The two-worker example is illustrative.
+
+### Streamed collision
+
+The [sector manager](../../Sources/Physics/Swift/PhysicsCollisionSectors.swift)
+bounds pending and active IDs. Request a ticket before launching work, then
+activate or cancel that exact ticket on completion. Superseding a request
+invalidates its earlier ticket. Cancellation preserves the current body.
+Unload removes the body and cancels pending work. Releasing the manager
+also removes its owned bodies. Do not remove those bodies independently.
+
+Mesh activation cooks a replacement and retires the old handle under the
+same world lock. Reserve one spare body slot and enough estimated vertex
+and index bytes for both versions. A failed cook or admission leaves the
+previous mesh and ticket available for retry. The estimate excludes native
+cooked memory and in-flight loader buffers. Static changes wake moving
+bodies within 5 cm of the changed bounds so sleepers can lose support.
+The caller still orders a complete simulation tick and selects mandatory
+sectors. Load and decode asynchronously. Schedule synchronous cooking
+outside time-critical steps and measure its cost.
+
+## Validation and limits
+
+- Run `swift test -c release --filter PhysicsExecutionTests` to compare
+  128 bodies on identical 240-step motion inputs. The first 60 steps are
+  warm-up. Compare all final positions within 1 mm. Inspect the actual
+  worker count, selected steps and per-step p95 before inferring a benefit.
+- Run `swift test --filter PhysicsCollisionSectorTests` for stale loads,
+  cancellation, failed replacement, seam contact and sleeping body recovery.
+- Run `swift run -c release aegis-demo --snapshot-interaction-check` to
+  load two adjacent sectors through WorldSectorStream, rebase from a
+  large coordinate, cross the seam and evict the old floor.
+- The sample is synthetic. Independent game workloads, worst-case scratch
+  proof, sustained thermal transitions, eviction hitch budgets and physical
+  route review remain open.

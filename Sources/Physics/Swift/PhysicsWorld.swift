@@ -90,10 +90,34 @@ public final class PhysicsWorld: @unchecked Sendable {
     private var characterRecords: [UInt64: CharacterRecord] = [:]
     private var failed = false
 
-    public init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0]) throws {
+    private let reservation: PhysicsScratchBudget.Reservation?
+    public let scheduling: PhysicsScheduling
+    public var reservedWorkers: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return Int(aegis_physics_reserved_workers(native))
+    }
+    private var selectedWorkers = 0
+
+    /// Number of worker threads made available to Jolt during the last successful step.
+    public var lastStepWorkerCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return selectedWorkers
+    }
+
+    public convenience init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0]) throws {
+        try self.init(maxBodies: maxBodies, gravity: gravity, scheduling: .serial)
+    }
+
+    public init(maxBodies: Int, gravity: SIMD3<Float> = [0, -9.81, 0],
+                scheduling: PhysicsScheduling, scratchBudget: PhysicsScratchBudget? = nil) throws {
         guard (1...256).contains(maxBodies), Self.valid(gravity, limit: 1000) else {
             throw PhysicsError.invalidInput
         }
+        try scheduling.validate()
+        reservation = try scratchBudget?.reserve()
+        self.scheduling = scheduling
         var result = Int32(AEGIS_PHYSICS_WORLD_CREATE_FAILED)
         guard let world = aegis_physics_create(UInt32(maxBodies), Self.vector(gravity), &result) else {
             if result == AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED {
@@ -102,6 +126,9 @@ public final class PhysicsWorld: @unchecked Sendable {
             throw PhysicsError.simulationFailed
         }
         native = world
+        if case let .adaptive(_, threshold) = scheduling, maxBodies >= threshold {
+            aegis_physics_configure_workers(world, UInt32(scheduling.currentLimit))
+        }
         maximumBodies = maxBodies
         self.gravity = gravity
     }
@@ -121,9 +148,15 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func createStaticMesh(position: SIMD3<Float>, vertices: [SIMD3<Float>], indices: [UInt32],
                                  rotation: SIMD4<Float> = [0, 0, 0, 1],
                                  surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        try replaceStaticMesh(nil, position: position, vertices: vertices, indices: indices,
+                              rotation: rotation, surface: surface)
+    }
+
+    func replaceStaticMesh(_ old: PhysicsBody?, position: SIMD3<Float>, vertices: [SIMD3<Float>],
+                           indices: [UInt32], rotation: SIMD4<Float>, surface: PhysicsSurface) throws -> PhysicsBody {
         guard (3...2048).contains(vertices.count), (3...12288).contains(indices.count),
               indices.count.isMultiple(of: 3) else { throw PhysicsError.invalidInput }
-        return try cook(position, vertices, indices, rotation, 1, surface)
+        return try cook(position, vertices, indices, rotation, 1, surface, replacing: old)
     }
 
     /// Cooks a dynamic hull from 4...128 local positions. Mass is in kilograms.
@@ -135,7 +168,8 @@ public final class PhysicsWorld: @unchecked Sendable {
     }
 
     private func cook(_ position: SIMD3<Float>, _ vertices: [SIMD3<Float>], _ indices: [UInt32],
-                      _ rotation: SIMD4<Float>, _ mass: Float, _ surface: PhysicsSurface) throws -> PhysicsBody {
+                      _ rotation: SIMD4<Float>, _ mass: Float, _ surface: PhysicsSurface,
+                      replacing old: PhysicsBody? = nil) throws -> PhysicsBody {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
@@ -144,6 +178,7 @@ public final class PhysicsWorld: @unchecked Sendable {
               (0...1).contains(surface.restitution),
               vertices.allSatisfy({ Self.valid($0, limit: 1000) }) else { throw PhysicsError.invalidInput }
         guard records.count < maximumBodies else { throw PhysicsError.capacityReached }
+        if let old { _ = try find(old) }
         let dynamic = indices.isEmpty
         let orientation = AegisPhysicsQuaternion(x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w)
         let points = vertices.map(Self.vector)
@@ -153,6 +188,13 @@ public final class PhysicsWorld: @unchecked Sendable {
                                        mass, surface.friction, surface.restitution)
         }
         guard id != 0 else { throw PhysicsError.invalidInput }
+        if let old {
+            guard aegis_physics_remove(native, old.generation) != 0 else {
+                if aegis_physics_remove(native, id) == 0 { failed = true }
+                throw PhysicsError.simulationFailed
+            }
+            records.removeValue(forKey: old.generation)
+        }
         records[id] = Record(native: id, motion: dynamic ? .dynamic : .stationary)
         return PhysicsBody(world: identity, generation: id)
     }
@@ -221,8 +263,14 @@ public final class PhysicsWorld: @unchecked Sendable {
         return PhysicsBody(world: identity, generation: id)
     }
 
-    private init(native: OpaquePointer, maximumBodies: Int, gravity: SIMD3<Float>) {
+    private init(native: OpaquePointer, maximumBodies: Int, gravity: SIMD3<Float>,
+                 scheduling: PhysicsScheduling, reservation: PhysicsScratchBudget.Reservation?) {
         self.native = native
+        self.scheduling = scheduling
+        self.reservation = reservation
+        if case let .adaptive(_, threshold) = scheduling, maximumBodies >= threshold {
+            aegis_physics_configure_workers(native, UInt32(scheduling.currentLimit))
+        }
         self.maximumBodies = maximumBodies
         self.gravity = gravity
     }
@@ -234,6 +282,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard characterRecords.isEmpty else { throw PhysicsError.charactersCannotBeCloned }
+        let cloneReservation = try reservation?.duplicate()
         let keys = records.keys.sorted()
         let old = keys.map { records[$0]!.native }
         var new = [UInt64](repeating: 0, count: keys.count)
@@ -248,7 +297,8 @@ public final class PhysicsWorld: @unchecked Sendable {
             }
             throw PhysicsError.simulationFailed
         }
-        let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity)
+        let clone = PhysicsWorld(native: copy, maximumBodies: maximumBodies, gravity: gravity,
+                                 scheduling: scheduling, reservation: cloneReservation)
         var mapping: [PhysicsBody: PhysicsBody] = [:]
         for (index, key) in keys.enumerated() {
             clone.records[new[index]] = Record(native: new[index], motion: records[key]!.motion)
@@ -447,14 +497,26 @@ public final class PhysicsWorld: @unchecked Sendable {
     /// Runs one synchronous physics tick of at most 50 ms. Jolt may have partially
     /// advanced on an update error; the world is invalidated and must be recreated.
     public func step(seconds: Float) throws {
+        try step(seconds: seconds, workerLimit: scheduling.currentLimit)
+    }
+
+    func step(seconds: Float, workerLimit: Int) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
-        guard aegis_physics_step(native, seconds) == 0 else {
+        let threshold: UInt32
+        switch scheduling {
+        case .serial: threshold = 1
+        case .adaptive(_, let minimum): threshold = UInt32(minimum)
+        }
+        var used: UInt32 = 0
+        guard aegis_physics_step_adaptive(native, seconds, UInt32(clamping: workerLimit),
+                                          threshold, &used) == 0 else {
             failed = true
             throw PhysicsError.simulationFailed
         }
+        selectedWorkers = Int(used)
     }
 
     private func find(_ body: PhysicsBody) throws -> Record {

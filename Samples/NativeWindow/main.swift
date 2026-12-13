@@ -67,6 +67,7 @@ do {
     if routeArguments == ["--snapshot-interaction-check"] {
         try SnapshotInteractionLab.verify()
         try InteractionSimulation.verify()
+        try await InteractionSimulation.verifyStreamedCollision()
         print("Snapshot interaction check passed.")
         exit(EXIT_SUCCESS)
     }

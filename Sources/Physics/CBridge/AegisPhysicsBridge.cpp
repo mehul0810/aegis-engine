@@ -1,6 +1,7 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <exception>
 
 using namespace JPH;
 static constexpr uint32_t maximum_active_worlds = AEGIS_PHYSICS_MAX_ACTIVE_WORLDS;
@@ -69,15 +71,91 @@ struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; };
 // Updates and controller calls are serialized by the world. Jolt orders
 // temporary allocations and releases even when jobs change threads.
 class WorldScratch final : public TempAllocator {
-    TempAllocatorImpl storage{AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES};
+    // Reserve the arena in the same checked, throwing allocation as its world.
+    // A failed reservation is caught by create_world before Jolt starts an update.
+    alignas(JPH_RVECTOR_ALIGNMENT) uint8_t arena[AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES];
+    size_t used = 0;
+
+    static size_t aligned(uint bytes) {
+        return AlignUp(size_t(bytes), size_t(JPH_RVECTOR_ALIGNMENT));
+    }
 public:
     size_t peak = 0;
     void *Allocate(uint bytes) override {
-        auto *block = storage.Allocate(bytes);
-        peak = std::max(peak, storage.GetUsage());
+        if (!bytes) return nullptr;
+        const size_t length = aligned(bytes);
+        // Jolt cannot unwind an in-flight job or accept a failed allocation.
+        // Preserve its hard capacity and LIFO guards rather than corrupting state.
+        if (length > sizeof(arena) - used) std::terminate();
+        void *block = arena + used;
+        used += length;
+        peak = std::max(peak, used);
         return block;
     }
-    void Free(void *block, uint bytes) override { storage.Free(block, bytes); }
+    void Free(void *block, uint bytes) override {
+        if (!block && !bytes) return;
+        const size_t length = aligned(bytes);
+        if (length > used || block != arena + (used - length)) std::terminate();
+        used -= length;
+    }
+};
+
+// Each pool belongs to exactly one serialized world. Bound all pools together.
+static std::atomic<uint32_t> reserved_workers{0};
+static constexpr uint32_t maximum_workers = 4;
+struct PhysicsWorkers {
+    std::unique_ptr<JobSystemThreadPool> pool;
+    uint32_t count = 0;
+
+    uint32_t waiting = 0;
+    uint32_t idle = 0;
+
+    ~PhysicsWorkers() { release(); }
+
+    void release() {
+        pool.reset(); // Join before making the reservation available to another world.
+        reserved_workers.fetch_sub(count, std::memory_order_relaxed);
+        count = 0;
+    }
+
+    // Only resize between completed updates. A single power or workload change
+    // immediately falls back to serial without starting or joining threads.
+    void reconcile(uint32_t limit, bool busy) {
+        if (!busy || limit < count || !limit) {
+            waiting = 0;
+            if (pool && ++idle >= 60) {
+                release();
+                idle = 0;
+            }
+            return;
+        }
+        idle = 0;
+        if (!pool && ++waiting >= 60) {
+            configure(limit);
+            waiting = 0;
+        }
+    }
+
+    void configure(uint32_t requested) {
+        if (pool || !requested || requested > maximum_workers) return;
+        uint32_t current = reserved_workers.load(std::memory_order_relaxed);
+        for (;;) {
+            if (current >= maximum_workers) return;
+            const uint32_t slots = std::min(requested, maximum_workers - current);
+            if (reserved_workers.compare_exchange_weak(current, current + slots, std::memory_order_relaxed)) {
+                count = slots;
+                break;
+            }
+        }
+        try {
+            pool = std::make_unique<JobSystemThreadPool>();
+            pool->Init(cMaxPhysicsJobs, cMaxPhysicsBarriers, int(count));
+        } catch (...) {
+            pool.reset();
+            reserved_workers.fetch_sub(count, std::memory_order_relaxed);
+            count = 0;
+        }
+    }
 };
 
 struct AegisPhysicsWorld {
@@ -87,6 +165,7 @@ struct AegisPhysicsWorld {
     WorldScratch temporary;
     JobSystemSingleThreaded jobs{cMaxPhysicsJobs};
     PhysicsSystem system;
+    PhysicsWorkers workers;
     std::mutex mutex;
     std::unordered_map<uint64_t, Record> bodies;
     std::unordered_map<uint64_t, CharacterRecord> characters;
@@ -198,6 +277,16 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
                                int dynamic, float mass) {
     return aegis_physics_add_box_with_surface(world, p, extent, orientation, dynamic, mass, 0.2f, 0.0f);
 }
+// Static bodies never enter the active set. Refresh nearby moving bodies
+// when their support changes, including sleepers just above the surface.
+static void wake_neighbors(BodyInterface &interface, BodyID id) {
+    auto bounds = interface.GetShape(id)->GetWorldSpaceBounds(
+        interface.GetCenterOfMassTransform(id), Vec3::sReplicate(1.0f));
+    bounds.ExpandBy(Vec3::sReplicate(0.05f));
+    interface.ActivateBodiesInAABox(bounds, SpecifiedBroadPhaseLayerFilter(BroadPhaseLayer(1)),
+                                    SpecifiedObjectLayerFilter(1));
+}
+
 static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
                           AegisPhysicsQuaternion orientation, int dynamic, float mass,
                           float friction, float restitution, const ShapeSettings &shape) {
@@ -239,6 +328,7 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
         return 0;
     }
     interface.AddBody(id, dynamic ? EActivation::Activate : EActivation::DontActivate);
+    if (dynamic == 0) wake_neighbors(interface, id);
     return token;
 }
 uint64_t aegis_physics_add_geometry(AegisPhysicsWorld *world, AegisPhysicsVector p,
@@ -294,6 +384,7 @@ int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     auto it = world->bodies.find(value);
     if (it == world->bodies.end() || world->failed) return 0;
     auto &interface = world->system.GetBodyInterface();
+    if (it->second.motion == 0) wake_neighbors(interface, it->second.native);
     interface.RemoveBody(it->second.native);
     interface.DestroyBody(it->second.native);
     world->bodies.erase(it);
@@ -366,11 +457,35 @@ int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t value, AegisPhysi
             {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}};
     return 1;
 }
+uint32_t aegis_physics_reserved_workers(AegisPhysicsWorld *world) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    return world->workers.count;
+}
+uint32_t aegis_physics_configure_workers(AegisPhysicsWorld *world, uint32_t requested) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    world->workers.configure(requested);
+    return world->workers.count;
+}
 uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds) {
-    if (!world || !std::isfinite(seconds) || seconds <= 0 || seconds > .05f) return UINT32_MAX;
+    uint32_t used = 0;
+    return aegis_physics_step_adaptive(world, seconds, 0, 1, &used);
+}
+uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
+    uint32_t worker_limit, uint32_t threshold, uint32_t *workers_used) {
+    if (!workers_used || !threshold || !world || !std::isfinite(seconds) || seconds <= 0 || seconds > .05f) return UINT32_MAX;
     std::lock_guard guard(world->mutex);
     if (world->failed) return UINT32_MAX;
-    auto result = uint32_t(world->system.Update(seconds, 1, &world->temporary, &world->jobs));
+    JobSystem *jobs = &world->jobs;
+    *workers_used = 0;
+    const bool busy = world->system.GetNumActiveBodies(EBodyType::RigidBody) >= threshold;
+    world->workers.reconcile(worker_limit, busy);
+    if (busy && world->workers.pool && worker_limit >= world->workers.count) {
+        jobs = world->workers.pool.get();
+        *workers_used = world->workers.count;
+    }
+    auto result = uint32_t(world->system.Update(seconds, 1, &world->temporary, jobs));
     if (result != 0) world->failed = true;
     return result;
 }
