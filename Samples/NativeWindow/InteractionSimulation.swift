@@ -253,8 +253,6 @@ extension InteractionSimulation {
     static func verifyOptionalWork() async throws {
         typealias Stream = WorldSectorStream<Int, Int>
         guard let origin = WorldPosition(meters: .zero),
-              let stream = Stream(maximumSectors: 2, maximumSectorBytes: 10,
-                                  maximumResidentBytes: 20, maximumConcurrentLoads: 1, load: { $0.id }),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
                   maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
                   maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
@@ -268,31 +266,80 @@ extension InteractionSimulation {
             throw Failure.invalidFixture
         }
         let ledger = ResourceResidencyBudget(limits: limits)
+        guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: 10,
+                                  maximumResidentBytes: 30, maximumConcurrentLoads: 1,
+                                  residencyBudget: ledger, load: { $0.id }) else {
+            throw Failure.invalidFixture
+        }
         var policy = ResourcePressurePolicy(configuration: configuration)
         let pressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                               monotonicTimeNanoseconds: 1))
         let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
         let mandatory = try world.createBox(position: [0, -2, 0], halfExtent: [1, 0.5, 1], motion: .stationary)
-        let lod = try OptionalPhysicsLOD<Int>(world: world, maximumEntries: 1)
+        let lod = try OptionalPhysicsLOD<Int>(world: world, maximumEntries: 2)
         try lod.register(1, position: .zero, halfExtent: [0.1, 0.1, 0.1])
+        try lod.register(2, position: [10, 0, 0], halfExtent: [0.1, 0.1, 0.1])
         let request = Stream.Request(id: 1, origin: origin, residentBytes: 10)
+        let deferredRequest = Stream.Request(id: 2, origin: origin, residentBytes: 10)
+        let cpuDeferredRequest = Stream.Request(id: 3, origin: origin, residentBytes: 10)
         guard let normal = orchestrator.plan(pressure: pressure, cpuRatio: 0.5, activePhysics: 0,
                                              physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
-              normal.streamingAdmissionBytes == 10 else { throw Failure.verificationFailed }
+              normal.streamingAdmissionBytes == 10,
+              normal.streamingPressureDecision(from: pressure).optionalAdmission == .allow(upToEstimatedBytes: 10) else {
+            throw Failure.verificationFailed
+        }
         let admitted = try lod.update(observer: .zero,
                                       grant: .init(maxActive: normal.physicsMaxActive,
                                                    maxChanges: normal.physicsMaxChanges))
         guard admitted.active == 1 else { throw Failure.verificationFailed }
-        try await stream.update([request])
+        try await stream.update(required: [], optional: [request],
+                                pressure: normal.streamingPressureDecision(from: pressure))
         await stream.waitForLoads()
+        let stressedPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                       monotonicTimeNanoseconds: 2))
         guard await stream.payload(for: request) == 1,
-              let stressed = orchestrator.plan(pressure: pressure, cpuRatio: 1.2, activePhysics: 1,
+              let replacement = orchestrator.plan(pressure: stressedPressure, cpuRatio: 0.5, activePhysics: 1,
+                                                physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+              !replacement.physicsAdmissionGranted,
+              replacement.physicsMaxChanges == 1,
+              replacement.streamingAdmissionBytes == 10 else { throw Failure.verificationFailed }
+        try await stream.update(required: [], optional: [request, deferredRequest],
+                                pressure: replacement.streamingPressureDecision(from: stressedPressure))
+        await stream.waitForLoads()
+        let retired = try lod.update(observer: [10, 0, 0],
+                                     grant: .init(maxActive: replacement.physicsMaxActive,
+                                                  maxChanges: replacement.physicsMaxChanges))
+        guard retired.active == 0, retired.demoted == 1,
+              try lod.activeBody(for: 1) == nil, try lod.activeBody(for: 2) == nil,
+              await stream.payload(for: request) == 1,
+              await stream.payload(for: deferredRequest) == 2 else { throw Failure.verificationFailed }
+
+        let promotionPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                        monotonicTimeNanoseconds: 3))
+        guard let promotion = orchestrator.plan(pressure: promotionPressure, cpuRatio: 0.5, activePhysics: 0,
+                                                 physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+              promotion.physicsAdmissionGranted else { throw Failure.verificationFailed }
+        let promoted = try lod.update(observer: [10, 0, 0],
+                                      grant: .init(maxActive: promotion.physicsMaxActive,
+                                                   maxChanges: promotion.physicsMaxChanges))
+        guard promoted.active == 1, try lod.activeBody(for: 1) == nil,
+              try lod.activeBody(for: 2) != nil else { throw Failure.verificationFailed }
+
+        let cpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                 monotonicTimeNanoseconds: 4))
+        guard let stressed = orchestrator.plan(pressure: cpuPressure, cpuRatio: 1.2, activePhysics: 1,
                                                 physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
               stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
-        let reduced = try lod.update(observer: .zero,
+        let reduced = try lod.update(observer: [10, 0, 0],
                                      grant: .init(maxActive: stressed.physicsMaxActive,
                                                   maxChanges: stressed.physicsMaxChanges))
-        guard reduced.active == 0, try world.transform(of: mandatory).position.y == -2 else {
+        try await stream.update(required: [], optional: [request, deferredRequest, cpuDeferredRequest],
+                                pressure: stressed.streamingPressureDecision(from: cpuPressure))
+        await stream.waitForLoads()
+        guard reduced.active == 0, try world.transform(of: mandatory).position.y == -2,
+              await stream.payload(for: request) == 1,
+              await stream.payload(for: deferredRequest) == 2,
+              await stream.payload(for: cpuDeferredRequest) == nil else {
             throw Failure.verificationFailed
         }
         try await stream.update([])

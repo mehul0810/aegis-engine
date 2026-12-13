@@ -181,6 +181,20 @@ public struct ResourcePressurePolicy: Sendable {
             return result
         }
 
+        /// Narrows an existing admission grant for one owner without widening the
+        /// pressure policy's limit or discarding its independent residency reduction.
+        /// A zero ceiling defers new work while still allowing the owner to retain
+        /// already-resident resources and honor a separate safe-trim request.
+        public func limitingOptionalAdmission(to maximumEstimatedBytes: UInt64,
+                                              whenEmpty reason: AdmissionDeferral = .budgetExhausted) -> Decision {
+            guard case let .allow(upToEstimatedBytes: currentLimit) = optionalAdmission else { return self }
+            let limit = min(currentLimit, maximumEstimatedBytes)
+            let admission: OptionalAdmission = limit > 0
+                ? .allow(upToEstimatedBytes: limit)
+                : .deferAdmission(reason)
+            return scoped(admission, residencyReduction)
+        }
+
         private func scoped(_ admission: OptionalAdmission, _ reduction: ResidencyReduction) -> Decision {
             Decision(priority: priority, observedPriority: observedPriority,
                      activeSignals: activeSignals, missingSignals: missingSignals, status: status,

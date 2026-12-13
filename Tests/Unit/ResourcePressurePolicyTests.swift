@@ -224,6 +224,30 @@ final class ResourcePressurePolicyTests: XCTestCase {
         XCTAssertEqual(incomplete.optionalAdmission, .deferAdmission(.telemetryUnavailable))
     }
 
+    func testOwnerAdmissionLimitPreservesIndependentReductionRequest() throws {
+        var policy = try makePolicy()
+        let allowed = policy.evaluate(try telemetry(estimated: 10, resident: 10,
+            processFootprint: 10, metalAllocation: 5, systemPressure: .normal, time: 1))
+        let residentOnly = allowed.limitingOptionalAdmission(to: 0, whenEmpty: .disabledByPolicy)
+        XCTAssertEqual(residentOnly.optionalAdmission, .deferAdmission(.disabledByPolicy))
+        XCTAssertEqual(residentOnly.residencyReduction, allowed.residencyReduction)
+        XCTAssertEqual(residentOnly.priority, allowed.priority)
+
+        let bounded = allowed.limitingOptionalAdmission(to: 8)
+        XCTAssertEqual(bounded.optionalAdmission, .allow(upToEstimatedBytes: 8))
+        XCTAssertEqual(bounded.residencyReduction, allowed.residencyReduction)
+
+        let critical = policy.evaluate(try telemetry(estimated: 80, resident: 80,
+            processFootprint: 95, metalAllocation: 80, systemPressure: .critical, time: 2))
+        XCTAssertEqual(critical.limitingOptionalAdmission(to: 50).optionalAdmission,
+                       critical.optionalAdmission,
+                       "an owner limit must not widen a pressure policy deferral")
+        XCTAssertEqual(critical.residencyReduction, .request(upToEstimatedBytes: 20))
+        XCTAssertEqual(critical.limitingOptionalAdmission(to: 50).residencyReduction,
+                       .request(upToEstimatedBytes: 20),
+                       "an owner admission limit must preserve an independent pressure trim request")
+    }
+
     func testRapidPressureChangesEscalateImmediatelyAndResetRecovery() throws {
         var policy = try makePolicy(recoverySamples: 2, cooldown: 10)
 
