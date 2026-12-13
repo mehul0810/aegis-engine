@@ -1,4 +1,5 @@
 import AegisCore
+import simd
 
 /// A renderer-neutral identity for one surface sample across rendered frames.
 /// Increment `generation` when an instance is reused or its mesh, LOD, or primitive
@@ -139,5 +140,54 @@ public enum TemporalHistoryContract {
 
     private static func isPixelCenter(_ value: Float) -> Bool {
         abs((value - 0.5) - (value - 0.5).rounded()) <= 0.0001
+    }
+}
+
+/// One generic scene sample projected from a completed mesh or deformation slot.
+/// Coordinates are input pixels, positive down. Depth follows Metal's [0, 1] range.
+/// Keep previous samples only for successfully completed frames.
+public struct SceneTemporalSample: Sendable {
+    public let frame: TemporalHistoryFrameKey
+    public let surface: TemporalSurfaceIdentifier
+    public let mesh: SceneRenderIdentifier
+    public let pixel: SIMD2<Float>
+    public let depth: Float
+    public let jitter: SIMD2<Float>
+
+    /// Use the rendered interpolation alpha and the actual raster shift. Supply
+    /// the same object-space point across rigid frames, or the corresponding
+    /// deformed point from each skinned frame. Change generation on LOD swaps.
+    public init?(frame: TemporalHistoryFrameKey, surface: TemporalSurfaceIdentifier,
+                 view: SceneRenderView, instance: SceneRenderInstance, alpha: Float,
+                 objectPoint: SIMD3<Float>, jitter: SIMD2<Float>) {
+        guard frame.view == view.identifier, frame.worldOrigin == view.worldOrigin,
+              surface.instance == instance.identifier, instance.isVisible(in: view),
+              abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5,
+              let camera = SceneSnapshotCameraMath.uniform(for: view, alpha: alpha),
+              let pose = instance.pose(at: alpha),
+              let local = instance.localPosition(in: view, at: alpha),
+              SceneSnapshotSubmissionPlan.validatedScale(pose, local: local) != nil else { return nil }
+        let rotated = SceneSnapshotCameraMath.rotate(objectPoint * pose.scale, by: pose.orientation.xyzw)
+        let clip = camera.viewProjection * SIMD4<Float>(local + rotated, 1)
+        guard clip.w.isFinite, clip.w > 0, clip.z >= 0, clip.z <= clip.w else { return nil }
+        let x = (clip.x / clip.w + 1) * 0.5 * Float(frame.width) + jitter.x
+        let y = (1 - clip.y / clip.w) * 0.5 * Float(frame.height) + jitter.y
+        guard x >= 0, x < Float(frame.width), y >= 0, y < Float(frame.height) else { return nil }
+        self.frame = frame
+        self.surface = surface
+        self.mesh = instance.meshIdentifier
+        self.pixel = [x, y]
+        self.depth = clip.z / clip.w
+        self.jitter = jitter
+    }
+
+    /// Motion excludes jitter. For raster reprojection add previous jitter
+    /// minus current jitter. Validate sampled visibility with sampleDecision
+    /// before reusing color. Pass an invalidation for skipped or failed frames.
+    public func motion(from previous: Self?, invalidation: TemporalHistoryResetReason? = nil) -> SIMD2<Float>? {
+        guard let previous, previous.surface == surface, previous.mesh == mesh,
+              TemporalHistoryContract.frameDecision(previous: previous.frame, current: frame,
+                  invalidation: invalidation) == .framesCompatible else { return nil }
+        return (previous.pixel - previous.jitter) - (pixel - jitter)
     }
 }

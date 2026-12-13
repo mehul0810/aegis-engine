@@ -86,6 +86,40 @@ final class SkinDeformationPassTests: XCTestCase {
             assertVector(posedVertices[index].texcoord, [source.uv.x, source.uv.y, 0, 0])
             assertVector(tangents[index], SIMD4(t, -1))
         }
+        // A 90-degree square view at four metres maps one metre to 16 pixels.
+        let id = try XCTUnwrap(SceneRenderIdentifier(rawValue: 1))
+        let origin = try XCTUnwrap(WorldPosition(meters: [1_000_000, 0, 0]))
+        let camera = SceneCameraPose(position: origin, orientation: .identity)
+        let projection = try XCTUnwrap(ScenePerspectiveProjection(verticalFieldOfViewRadians: .pi / 2,
+            aspectRatio: 1, nearPlaneMeters: 1, farPlaneMeters: 9))
+        let view = try XCTUnwrap(SceneRenderView(identifier: id, previousCameraPose: camera,
+            currentCameraPose: camera, projection: projection, worldOrigin: origin, maximumAxisOffsetMeters: 20))
+        let start = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -4])), orientation: .identity))
+        let end = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [1, 0, -4])), orientation: .identity))
+        let instance = SceneRenderInstance(identifier: id, entityIdentifier: id, meshIdentifier: id,
+                                           previousPose: start, currentPose: end)
+        func sample(_ vertex: SIMD4<Float>, _ alpha: Float, generation: UInt64 = 1,
+                    epoch: UInt64 = 0) throws -> SceneTemporalSample {
+            let key = try XCTUnwrap(TemporalHistoryFrameKey(view: id, width: 128, height: 128,
+                                                          worldOrigin: origin, cameraCutEpoch: epoch))
+            return try XCTUnwrap(SceneTemporalSample(frame: key,
+                surface: .init(instance: id, generation: generation, primitive: 0),
+                view: view, instance: instance, alpha: alpha, objectPoint: [vertex.x, vertex.y, vertex.z],
+                jitter: alpha == 0 ? [-0.25, 0.25] : [0.25, -0.25]))
+        }
+        let point = restVertices[2].point
+        let before = try sample(point, 0)
+        let rigid = try sample(point, 1)
+        let skinned = try sample(posedVertices[2].point, 1)
+        XCTAssertEqual(before.depth, 0.84375, accuracy: 0.00001)
+        XCTAssertEqual(try XCTUnwrap(rigid.motion(from: before)).x, -16, accuracy: 0.0001)
+        let motion = try XCTUnwrap(skinned.motion(from: before))
+        XCTAssertEqual(motion.x, 16, accuracy: 0.0001)
+        XCTAssertEqual(motion.y, 16, accuracy: 0.0001)
+        XCTAssertNil(skinned.motion(from: nil))
+        XCTAssertNil(skinned.motion(from: before, invalidation: .submissionFailed))
+        XCTAssertNil(try sample(point, 1, generation: 2).motion(from: before))
+        XCTAssertNil(try sample(point, 1, epoch: 1).motion(from: before))
         let retry = try XCTUnwrap(queue.makeCommandBuffer())
         let reused = try pass.encode(pose: posed, slot: 0, command: retry)
         XCTAssertTrue(reused.vertices === rest.vertices)
