@@ -21,12 +21,27 @@ final class InteractionSimulation {
     private var lastPosition: SIMD3<Float>
     private var stationaryTicks = 12
     private var direction: Float = 1
+    private var pedestrianMind: NPCDecision
+    private let pedestrianGrid: NPCNavigationGrid
+    private static let home = SIMD2<Float>(-3, -2)
+    private(set) var pedestrianPosition = InteractionSimulation.home
+    private(set) var pedestrianYaw: Float = 0
+    private var walkingSpeed: Float = 0
+    private var reactionTicks = 0
+    private(set) var observation: NPCDecision.Sense?
+    private(set) var pedestrianWalking = false
+    private(set) var pedestrianAttentive = false
     private(set) var pose: SceneRenderPose
     private(set) var cell: UInt64 = 1
     var tickCount: UInt64 { entities.completedTicks }
     var ready: Bool { stationaryTicks >= 12 }
 
     init() throws {
+        guard let mind = NPCDecision(memoryCapacity: 4, memoryTicks: 70, sightRadius: 8, cosHalfFOV: 0),
+              let grid = NPCNavigationGrid(revision: 1, width: 11, height: 1,
+                                           walkable: Array(repeating: true, count: 11), blockers: []) else {
+            throw Failure.invalidFixture
+        }
         let world = try PhysicsWorld(maxBodies: 4)
         let surface = PhysicsSurface(friction: 1, restitution: 0.15)
         _ = try world.createBox(position: [0, Self.floorHeight - 0.5, -3],
@@ -44,6 +59,8 @@ final class InteractionSimulation {
             maximumCandidatesPerTick: 1, maximumMutationsPerTick: 1, maximumQueuedDestructions: 1)
         let entity = try entities.create(.init(pose: pose, cell: 1, activation: .active))
         self.world = world
+        self.pedestrianMind = mind
+        self.pedestrianGrid = grid
         self.body = body
         self.entities = entities
         self.entity = entity
@@ -54,11 +71,13 @@ final class InteractionSimulation {
     /// A launch is accepted only after the box settles. This prevents key repeat
     /// or input accumulated in flight from adding unbounded energy.
     func step(launch: Bool) throws {
+        var launched = false
         if launch && stationaryTicks >= 12 {
             // Correct slow drift over repeated launches by choosing the inward direction.
             if lastPosition.x < 1.2 { direction = 1 }
             if lastPosition.x > 4.0 { direction = -1 }
             try world.applyImpulse([direction * 3, 2, 0], to: body)
+            launched = true
             direction = -direction
             stationaryTicks = 0
         }
@@ -72,6 +91,41 @@ final class InteractionSimulation {
         let resting = abs(point.y - (Self.floorHeight + Self.boxHalfExtent)) < 0.05 && displacement < 0.001
         stationaryTicks = resting ? min(12, stationaryTicks + 1) : 0
         lastPosition = point
+        // Project a point of interest onto the safe walkway in front of the
+        // display. Never send a pedestrian into the moving body's collision lane.
+        let observer = SIMD2<Int>(Int((pedestrianPosition.x + 4).rounded()), 0)
+        let goal = SIMD2<Int>(Int((point.x + 4).rounded()), 0)
+        if launched { reactionTicks = 12 }
+        let moving = displacement > 0.008
+        let events: [NPCDecision.Stimulus] = [.init(id: 1, cell: goal,
+            visible: moving && !launched, hearingRadius: launched ? 10 : 0, strength: 1)]
+        let eye = pedestrianPosition
+        let decision = try pedestrianMind.advance(tick: entities.completedTicks + 1,
+            observer: observer, facing: [Double(sin(pedestrianYaw)), Double(cos(pedestrianYaw))],
+            stimuli: events, grid: pedestrianGrid, routeExpansionBudget: 11,
+            hasLineOfSight: { _, _ in
+                let ray = SIMD2<Float>(point.x, point.z) - eye
+                let center = SIMD2<Float>(-1.25, -5.5) - eye
+                let t = max(0, min(1, simd_dot(center, ray) / simd_length_squared(ray)))
+                return simd_length_squared(center - ray * t) > 1.25 * 1.25
+            }, utility: { memory, age in memory.strength * max(0, 1 - Double(age) / 70) })
+        observation = decision.attention?.sense
+        pedestrianAttentive = observation != nil
+        var target = Self.home.x
+        if case let .path(cells) = decision.route, let cell = cells.dropFirst().first {
+            target = Float(cell.x - 4)
+        } else if pedestrianAttentive {
+            target = eye.x
+        }
+        let delta = target - eye.x
+        let yaw: Float = abs(delta) < 0.001 ? 0 : (delta > 0 ? .pi / 2 : -.pi / 2)
+        pedestrianYaw += max(-0.12, min(0.12, yaw - pedestrianYaw))
+        let desired: Float = reactionTicks == 0 && abs(yaw - pedestrianYaw) < 0.4 ? 1.2 : 0
+        if reactionTicks > 0 { reactionTicks -= 1 }
+        walkingSpeed += max(-0.1, min(0.07, desired - walkingSpeed))
+        let distance = min(abs(delta), walkingSpeed * Self.stepSeconds)
+        pedestrianWalking = distance > 0.0001
+        pedestrianPosition.x += delta < 0 ? -distance : distance
         guard let absolute = WorldPosition(meters: SIMD3<Double>(point)),
               let orientation = SceneRenderOrientation(xyzw: transform.rotation),
               let nextPose = SceneRenderPose(position: absolute, orientation: orientation,
@@ -92,14 +146,16 @@ final class InteractionSimulation {
     /// Verifies launch, both seam directions, repeated settled launches, bounds,
     /// and exact same-build replay. This does not exercise native presentation.
     static func verify() throws {
-        func replay() throws -> [(SceneRenderPose, UInt64)] {
+        func replay() throws -> [(SceneRenderPose, UInt64, SIMD2<Float>, Bool)] {
             let simulation = try InteractionSimulation()
-            var results: [(SceneRenderPose, UInt64)] = []
+            var results: [(SceneRenderPose, UInt64, SIMD2<Float>, Bool)] = []
             results.reserveCapacity(1_800)
             var visited: Set<UInt64> = [simulation.cell]
             var crossings = 0
             var previous = simulation.cell
             var highestY = simulation.pose.position.meters.y
+            var heard = false, saw = false, forgot = false, walked = false
+            var returnStartDistance: Float = 0, returnEndDistance: Float = 0
             for tick in 0..<1_800 {
                 let launch = tick.isMultiple(of: 180)
                 guard !launch || simulation.ready else { throw Failure.verificationFailed }
@@ -108,10 +164,21 @@ final class InteractionSimulation {
                 previous = simulation.cell
                 visited.insert(simulation.cell)
                 highestY = max(highestY, simulation.pose.position.meters.y)
-                results.append((simulation.pose, simulation.cell))
+                heard = heard || simulation.observation == .hearing
+                saw = saw || simulation.observation == .sight
+                guard simd_distance(simulation.pedestrianPosition, [-1.25, -5.5]) > 1.75,
+                      tick >= 12 || simulation.pedestrianPosition == home else { throw Failure.verificationFailed }
+                forgot = forgot || (heard && !simulation.pedestrianAttentive)
+                walked = walked || simulation.pedestrianWalking
+                let homeDistance = simd_length(simulation.pedestrianPosition - home)
+                if tick == 120 { returnStartDistance = homeDistance }
+                if tick == 179 { returnEndDistance = homeDistance }
+                results.append((simulation.pose, simulation.cell, simulation.pedestrianPosition,
+                                simulation.pedestrianAttentive))
             }
             guard simulation.tickCount == 1_800, visited == Set([1, 2]), crossings >= 2,
-                  highestY > Double(floorHeight + boxHalfExtent) + 0.1 else {
+                  highestY > Double(floorHeight + boxHalfExtent) + 0.1,
+                  heard, saw, forgot, walked, returnStartDistance > 0.1, returnEndDistance < returnStartDistance else {
                 throw Failure.verificationFailed
             }
             return results
@@ -119,7 +186,8 @@ final class InteractionSimulation {
         let first = try replay()
         let second = try replay()
         guard first.count == second.count,
-              zip(first, second).allSatisfy({ $0.0.0 == $0.1.0 && $0.0.1 == $0.1.1 }) else {
+              zip(first, second).allSatisfy({ $0.0.0 == $0.1.0 && $0.0.1 == $0.1.1 &&
+                  $0.0.2 == $0.1.2 && $0.0.3 == $0.1.3 }) else {
             throw Failure.verificationFailed
         }
     }

@@ -173,7 +173,11 @@ final class SnapshotInteractionLab {
                     }
                 }
                 return SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frame,
-                    elapsedSeconds: Double(session.simulation.tickCount) / 60, interactivePose: session.simulation.pose)
+                    elapsedSeconds: Double(session.simulation.tickCount) / 60,
+                    interactivePose: session.simulation.pose,
+                    pedestrianPosition: session.simulation.pedestrianPosition,
+                    pedestrianWalking: session.simulation.pedestrianWalking,
+                    pedestrianYaw: session.simulation.pedestrianYaw)
             }) {
             presentNativeHostStartupFailure(failure)
             throw failure

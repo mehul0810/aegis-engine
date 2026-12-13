@@ -15,15 +15,15 @@ final class SceneEnvironmentTests: XCTestCase {
         let width = 17
         let rowBytes = 256
 
-        init(device: any MTLDevice) throws {
-            let normal = SIMD3<Float>(0, 0, 1)
+        init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false) throws {
             let vertices = [
                 SceneMesh.Vertex(position: [-2, -2, 0], normal: normal),
                 SceneMesh.Vertex(position: [2, -2, 0], normal: normal),
                 SceneMesh.Vertex(position: [0, 2, 0], normal: normal)
             ]
             let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
-                                               linearColor: [0.5, 0.5, 0.5]))
+                                               linearColor: [0.5, 0.5, 0.5],
+                                               metallicRoughness: pbr ? .init(metallic: 0, roughness: 0.9) : nil))
             renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
                 meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)])
             targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .rgba16Float,
@@ -212,6 +212,30 @@ final class SceneEnvironmentTests: XCTestCase {
             let expected = haze.linearHazeColor[channel] * (1 - transmittance) + neutral[channel] * transmittance
             XCTAssertEqual(hazy[channel], expected, accuracy: 0.003)
             XCTAssertEqual(clear[channel], neutral[channel], accuracy: 0.001)
+        }
+    }
+
+    func testWaterFilmMatchesFresnelAndLeavesDryAndVerticalSurfacesAlone() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let color: SIMD3<Float> = [0.3, 0.5, 0.8]
+        func sample(_ harness: Harness, _ wet: Float, _ enabled: Bool) throws -> SIMD3<Float> {
+            let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: color, extinctionPerMeter: 0,
+                                                     wetness: wet, reflectsWetSurfaces: enabled))
+            return try harness.render(snapshot(origin: origin, views: [camera],
+                atmospheres: [id(1): sky]), view: id(1)).0
+        }
+        let tilted = try Harness(device: device, normal: [0, 0.8, 0.6], pbr: true)
+        XCTAssertEqual(try sample(tilted, 0, true), try sample(tilted, 0, false))
+        let wall = try Harness(device: device, pbr: true)
+        XCTAssertEqual(try sample(wall, 1, true), try sample(wall, 1, false))
+        let base = try sample(tilted, 1, false)
+        let result = try sample(tilted, 1, true)
+        let fraction = Float(0.8 * (0.0204 + 0.9796 * pow(0.4, 5)))
+        for channel in 0..<3 {
+            let expected = base[channel] + fraction * (color[channel] - base[channel])
+            XCTAssertEqual(result[channel], expected, accuracy: 0.0002)
         }
     }
 

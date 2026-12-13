@@ -1,0 +1,189 @@
+/// A bounded, caller-authored grid for one loaded navigation area. Coordinates
+/// are local cells, and revision must change when walkability or blockers change.
+public struct NPCNavigationGrid: Sendable {
+    public typealias Cell = SIMD2<Int>
+    public let revision: UInt64
+    private let tile: WalkabilityTile
+    fileprivate let regions: [Cell: Int]
+
+    public init?(revision: UInt64, width: Int, height: Int, walkable: [Bool], blockers: [Cell]) {
+        guard width > 0, height > 0, height <= 4096, width <= 4096 / height,
+              walkable.count == width * height, blockers.count <= 256 else { return nil }
+        var available = walkable
+        var unique = Set<Cell>()
+        for cell in blockers {
+            guard (0..<width).contains(cell.x), (0..<height).contains(cell.y), unique.insert(cell).inserted else {
+                return nil
+            }
+            available[cell.y * width + cell.x] = false
+        }
+        guard let tile = WalkabilityTile(version: 1, width: width, height: height, walkable: available) else {
+            return nil
+        }
+        self.revision = revision
+        self.tile = tile
+        regions = tile.connectedRegions()
+    }
+
+    fileprivate func route(from: Cell, to: Cell, limit: UInt) -> WalkabilityTile.QueryResult {
+        tile.route(from: from, to: to, maximumExpansions: limit)
+    }
+}
+
+/// A deterministic perception and attention primitive. The game supplies
+/// stimuli, occlusion, scores and movement. Call once per simulation tick.
+public struct NPCDecision: Sendable {
+    public typealias Cell = SIMD2<Int>
+    public enum Failure: Swift.Error, Equatable { case invalidInput, invalidUtility }
+    public enum Sense: Sendable, Equatable { case sight, hearing }
+    public struct Stimulus: Sendable {
+        public let id: UInt64
+        public let cell: Cell
+        public let visible: Bool
+        public let hearingRadius: Int
+        public let strength: Double
+
+        public init(id: UInt64, cell: Cell, visible: Bool, hearingRadius: Int, strength: Double) {
+            self.id = id
+            self.cell = cell
+            self.visible = visible
+            self.hearingRadius = hearingRadius
+            self.strength = strength
+        }
+    }
+    public struct Memory: Sendable, Equatable {
+        public let id: UInt64
+        public let cell: Cell
+        public let sense: Sense
+        public let observedAt: UInt64
+        public let strength: Double
+    }
+    public enum Route: Equatable, Sendable {
+        case idle
+        case path([Cell])
+        case deferred
+        case unreachable
+        case unavailable
+    }
+    public struct Result: Sendable, Equatable {
+        public let attention: Memory?
+        public let route: Route
+        public let sightChecks: Int
+    }
+
+    private let capacity: Int
+    private let memoryTicks: UInt64
+    private let sightRadius: Int
+    private let sightCosine: Double
+    private var memories: [UInt64: Memory] = [:]
+    private var previousTick: UInt64?
+    private var path: [Cell] = []
+    private var routeGoal: Cell?
+    private var routeRevision: UInt64?
+
+    /// cosHalfFOV uses -1 for a full circle and 1 for directly ahead.
+    public init?(memoryCapacity: Int, memoryTicks: UInt64, sightRadius: Int, cosHalfFOV: Double) {
+        guard (1...32).contains(memoryCapacity), (1...36000).contains(memoryTicks),
+              (0...4096).contains(sightRadius), cosHalfFOV.isFinite,
+              (-1...1).contains(cosHalfFOV) else { return nil }
+        capacity = memoryCapacity
+        self.memoryTicks = memoryTicks
+        self.sightRadius = sightRadius
+        sightCosine = cosHalfFOV
+    }
+
+    /// Scores are in 0...1. An invalid score rejects the tick without changing
+    /// state. The game owns callback side effects and must serialize calls.
+    /// At most 64 stimuli and 64 sight checks are permitted per tick. A missing
+    /// grid invalidates the route. A zero budget defers a required replan.
+    public mutating func advance(tick: UInt64, observer: Cell, facing: SIMD2<Double>,
+        stimuli: [Stimulus], grid: NPCNavigationGrid?, routeExpansionBudget: UInt,
+        hasLineOfSight: (Cell, Cell) -> Bool,
+        utility: (Memory, UInt64) -> Double) throws -> Result {
+        let forwardLength = (facing.x * facing.x + facing.y * facing.y).squareRoot()
+        guard Self.valid(observer), facing.x.isFinite, facing.y.isFinite,
+              forwardLength.isFinite, forwardLength > 0.000001, stimuli.count <= 64,
+              routeExpansionBudget <= 4096,
+              previousTick.map({ tick > $0 }) ?? true,
+              Set(stimuli.map(\.id)).count == stimuli.count,
+              stimuli.allSatisfy({ Self.valid($0.cell) && (0...4096).contains($0.hearingRadius)
+                  && $0.strength.isFinite && (0...1).contains($0.strength) }) else { throw Failure.invalidInput }
+
+        var next = memories.filter { tick >= $0.value.observedAt && tick - $0.value.observedAt <= memoryTicks }
+        var sightChecks = 0
+        for item in stimuli.sorted(by: { $0.id < $1.id }) {
+            let dx = Double(item.cell.x - observer.x), dy = Double(item.cell.y - observer.y)
+            let distanceSquared = dx * dx + dy * dy
+            let distance = distanceSquared.squareRoot()
+            let insideFOV = distance == 0 || (dx * facing.x + dy * facing.y) / (distance * forwardLength) >= sightCosine
+            var sight = false
+            if item.visible && distanceSquared <= Double(sightRadius * sightRadius) && insideFOV {
+                sightChecks += 1
+                sight = hasLineOfSight(observer, item.cell)
+            }
+            let heard = item.hearingRadius > 0 && distanceSquared <= Double(item.hearingRadius * item.hearingRadius)
+            guard sight || heard else { continue }
+            let observation = Memory(id: item.id, cell: item.cell, sense: sight ? .sight : .hearing,
+                                     observedAt: tick, strength: item.strength)
+            if next[item.id] == nil && next.count == capacity {
+                // Eviction is deterministic and never depends on Dictionary iteration order.
+                let oldest = next.values.min {
+                    $0.observedAt == $1.observedAt ? $0.id < $1.id : $0.observedAt < $1.observedAt
+                }!
+                next.removeValue(forKey: oldest.id)
+            }
+            next[item.id] = observation
+        }
+        var choice: Memory?
+        var highest = 0.0
+        var reachable: Memory?
+        var reachableScore = 0.0
+        let region = grid?.regions[observer]
+        for candidate in next.values.sorted(by: { $0.id < $1.id }) {
+            let score = utility(candidate, tick - candidate.observedAt)
+            guard score.isFinite, (0...1).contains(score) else { throw Failure.invalidUtility }
+            if score > highest { highest = score; choice = candidate }
+            if let region, grid?.regions[candidate.cell] == region, score > reachableScore {
+                reachable = candidate
+                reachableScore = score
+            }
+        }
+
+        // Keep the strongest observation for diagnostics when no goal is
+        // reachable. Search at most one route, even with many observations.
+        choice = reachable ?? choice
+        var nextPath = path
+        var nextGoal = routeGoal
+        var nextRevision = routeRevision
+        let route: Route
+        if let goal = choice?.cell, let grid {
+            if nextGoal != goal || nextRevision != grid.revision { nextPath = [] }
+            if let index = nextPath.firstIndex(of: observer) { nextPath = Array(nextPath[index...]) }
+            else { nextPath = [] }
+            if !nextPath.isEmpty { route = .path(nextPath) }
+            else if routeExpansionBudget == 0 { route = .deferred }
+            else {
+                switch grid.route(from: observer, to: goal, limit: routeExpansionBudget) {
+                case .path(let found): nextPath = found; route = .path(found)
+                case .outOfBudget: route = .deferred
+                case .outsideTile, .unreachable: route = .unreachable
+                }
+            }
+            nextGoal = goal
+            nextRevision = grid.revision
+        } else {
+            nextPath = []; nextGoal = nil; nextRevision = nil
+            route = choice == nil ? .idle : .unavailable
+        }
+        memories = next
+        previousTick = tick
+        path = nextPath
+        routeGoal = nextGoal
+        routeRevision = nextRevision
+        return Result(attention: choice, route: route, sightChecks: sightChecks)
+    }
+
+    private static func valid(_ cell: Cell) -> Bool {
+        (-1_000_000...1_000_000).contains(cell.x) && (-1_000_000...1_000_000).contains(cell.y)
+    }
+}

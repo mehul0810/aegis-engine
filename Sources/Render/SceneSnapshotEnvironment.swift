@@ -23,7 +23,7 @@ struct SceneSnapshotEnvironment {
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
         packed.reserveCapacity(2 + lights.count * 4)
-        packed.append([0, atmosphere == nil ? 0 : 1, haze.wetness, 0])
+        packed.append([0, atmosphere == nil ? 0 : 1, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
         packed.append(SIMD4(haze.linearHazeColor, haze.extinctionPerMeter))
         for selection in lights where selection.light.visibilityMask & visible != 0 {
             let light = selection.light
@@ -54,5 +54,17 @@ struct SceneSnapshotEnvironment {
         vectors.withUnsafeBytes { bytes in
             encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 2)
         }
+    }
+}
+
+extension SceneSnapshotRenderTargetSet {
+    /// Use a view's explicit horizon color only when requested by its author.
+    public func makeRenderPassDescriptor(atmosphere: SceneAtmosphere?,
+                                         fallback: MTLClearColor) -> MTLRenderPassDescriptor {
+        guard let atmosphere, atmosphere.usesHazeBackground else {
+            return makeRenderPassDescriptor(clearColor: fallback)
+        }
+        let rgb = atmosphere.linearHazeColor
+        return makeRenderPassDescriptor(clearColor: MTLClearColorMake(Double(rgb.x), Double(rgb.y), Double(rgb.z), 1))
     }
 }

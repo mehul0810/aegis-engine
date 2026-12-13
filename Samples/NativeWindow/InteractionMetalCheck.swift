@@ -22,12 +22,13 @@ func verifyInteractionMetal() throws {
         return value
     }
 
-    func draw(_ scene: RenderSceneSnapshot, index: SceneSnapshotCameraIndex?, expectIndex: Bool) throws -> [UInt32] {
+    func draw(_ scene: RenderSceneSnapshot, index: SceneSnapshotCameraIndex?, expectIndex: Bool,
+              expectedInstances: Int = 3) throws -> [UInt32] {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let stats = try renderer.encodeScheduled(snapshot: scene, viewIdentifier: id, renderTargets: targets,
             pass: targets.makeRenderPassDescriptor(), frame: frame, cameraIndex: index)
-        guard stats.usedCameraIndex == expectIndex, stats.submittedInstances == 3 else {
+        guard stats.usedCameraIndex == expectIndex, stats.submittedInstances == expectedInstances else {
             throw InteractionSimulation.Failure.verificationFailed
         }
         try frame.withBlitCommandEncoder { blit in
@@ -60,6 +61,21 @@ func verifyInteractionMetal() throws {
     }
     let changed = first.indices.filter { first[$0] != second[$0] }
     guard changed.count > 100, changed.allSatisfy({ $0 % width > width / 2 }) else {
+        throw InteractionSimulation.Failure.verificationFailed
+    }
+    guard let pedestrian = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
+        frameIdentifier: simulation.tickCount, elapsedSeconds: Double(simulation.tickCount) / 60,
+        interactivePose: simulation.pose, pedestrianPosition: simulation.pedestrianPosition,
+        pedestrianWalking: simulation.pedestrianWalking,
+                    pedestrianYaw: simulation.pedestrianYaw) else { throw SnapshotLabSceneError.invalidFixture }
+    // Retain the same sphere rotation as the base snapshot for a matched readback.
+    guard let matched = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
+        frameIdentifier: simulation.tickCount, elapsedSeconds: Double(simulation.tickCount) / 60,
+        interactivePose: simulation.pose) else { throw SnapshotLabSceneError.invalidFixture }
+    let without = try draw(matched, index: nil, expectIndex: false)
+    let with = try draw(pedestrian, index: nil, expectIndex: false, expectedInstances: 9)
+    let pedestrianPixels = with.indices.filter { with[$0] != without[$0] }
+    guard pedestrianPixels.count > 100, pedestrianPixels.contains(where: { $0 % width < width / 2 }) else {
         throw InteractionSimulation.Failure.verificationFailed
     }
     print("Snapshot interaction Metal check passed. Changed pixels: \(changed.count)")

@@ -37,8 +37,10 @@ enum SnapshotLabScene {
     }
 
     static func makeSnapshot(aspectRatio: Float, frameIdentifier: UInt64,
-                             elapsedSeconds: Double, weather: Bool = false,
-                             interactivePose: SceneRenderPose? = nil) -> RenderSceneSnapshot? {
+                             elapsedSeconds: Double, weather: Bool = false, waterFilm: Bool = true,
+                             interactivePose: SceneRenderPose? = nil,
+                             pedestrianPosition: SIMD2<Float>? = nil,
+                             pedestrianWalking: Bool = false, pedestrianYaw: Float = 0) -> RenderSceneSnapshot? {
         guard !weather || (elapsedSeconds.isFinite && elapsedSeconds >= 0) else { return nil }
         let origin = WorldPosition(meters: .zero)!
         let halfPitch = -0.065
@@ -68,7 +70,7 @@ enum SnapshotLabScene {
         )!
         let floorPosition = weather ? weatherOrigin : origin
         let floorPose = SceneRenderPose(position: floorPosition, orientation: .identity)!
-        let instances = [
+        var instances = [
             SceneRenderInstance(identifier: identifier(11), entityIdentifier: identifier(101),
                                 meshIdentifier: floorMeshID,
                                 previousPose: floorPose, currentPose: floorPose),
@@ -79,13 +81,40 @@ enum SnapshotLabScene {
                                 meshIdentifier: boxMeshID,
                                 previousPose: boxPose, currentPose: boxPose)
         ]
-        let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 3,
+        if let position = pedestrianPosition {
+            guard position.x.isFinite, position.y.isFinite, pedestrianYaw.isFinite, elapsedSeconds.isFinite else { return nil }
+            // An intentionally simple articulated stand-in. Each part shares the
+            // existing box mesh; the simulation controls its motion and position.
+            let stride = pedestrianWalking ? Float(sin(elapsedSeconds * 7)) * 0.18 : 0
+            let parts: [(SIMD3<Float>, SIMD3<Float>)] = [
+                ([0, -0.35, 0], [0.23, 0.36, 0.13]), // torso
+                ([0, 0.17, 0], [0.16, 0.16, 0.15]), // head
+                ([-0.34, -0.36, stride], [0.09, 0.31, 0.10]),
+                ([0.34, -0.36, -stride], [0.09, 0.31, 0.10]),
+                ([-0.13, -0.99, -stride], [0.10, 0.26, 0.10]),
+                ([0.13, -0.99, stride], [0.10, 0.26, 0.10])
+            ]
+            let yaw = orientationY(Double(pedestrianYaw))
+            let c = cos(pedestrianYaw), s = sin(pedestrianYaw)
+            for (index, part) in parts.enumerated() {
+                let p = SIMD3<Double>(Double(position.x + c * part.0.x + s * part.0.z), Double(part.0.y),
+                                      Double(position.y - s * part.0.x + c * part.0.z))
+                guard let world = WorldPosition(meters: p),
+                      let pose = SceneRenderPose(position: world, orientation: yaw, scale: part.1) else {
+                    return nil
+                }
+                instances.append(SceneRenderInstance(identifier: identifier(UInt64(30 + index)),
+                    entityIdentifier: identifier(104), meshIdentifier: boxMeshID,
+                    previousPose: pose, currentPose: pose))
+            }
+        }
+        let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: pedestrianPosition == nil ? 3 : 9,
                                                maximumLogicalBytes: 64 * 1_024)!
         if !weather {
             return RenderSceneSnapshot(frameIdentifier: frameIdentifier, interpolationAlpha: 1,
                                        views: [view], instances: instances, budget: budget)
         }
-        guard let atmosphere = weatherAtmosphere(elapsedSeconds), let lights = weatherLights else { return nil }
+        guard let atmosphere = weatherAtmosphere(elapsedSeconds, waterFilm: waterFilm), let lights = weatherLights else { return nil }
         return RenderSceneSnapshot(frameIdentifier: frameIdentifier, interpolationAlpha: 1,
                                    views: [view], instances: instances, budget: budget,
                                    localLights: lights, atmospheres: [viewID: atmosphere])
@@ -104,8 +133,12 @@ enum SnapshotLabScene {
                     halo.append(Float(height))
                 }
             }
-            floor = HeightfieldTile(origin: weatherOrigin, cellsX: 16, cellsZ: 14, spacing: [1, 1], haloHeights: halo)?
-                .mesh(linearColor: [0.24, 0.27, 0.29], metallicRoughness: floorMaterial)
+            guard let grid = HeightfieldTile(origin: weatherOrigin, cellsX: 16, cellsZ: 14,
+                                             spacing: [1, 1], haloHeights: halo)?.mesh(linearColor: [1, 1, 1]),
+                  let paving = pavingTexture() else { throw SnapshotLabSceneError.invalidFixture }
+            floor = SceneMesh(vertices: grid.vertices, indices: grid.indices,
+                              linearColor: [0.46, 0.48, 0.50], baseColor: paving,
+                              metallicRoughness: floorMaterial)
         } else {
             floor = SceneMesh(
                 vertices: [
@@ -124,6 +157,33 @@ enum SnapshotLabScene {
         return [SceneRenderMesh(identifier: floorMeshID, mesh: floor),
                 SceneRenderMesh(identifier: sphereMeshID, mesh: sphere),
                 SceneRenderMesh(identifier: boxMeshID, mesh: box)]
+    }
+
+    // Fixed weather fixture only. Bake stone variation, joints and contact
+    // darkening around the two stationary objects once at mesh creation.
+    private static func pavingTexture() -> SceneMesh.BaseColor? {
+        var rgba = [UInt8]()
+        rgba.reserveCapacity(512 * 448 * 4)
+        var seed: UInt32 = 37
+        for row in 0..<448 {
+            let z = (Float(row) + 0.5) / 32 - 10
+            for column in 0..<512 {
+                let x = (Float(column) + 0.5) / 32 - 8
+                let offset = column + 24 * ((row / 24) % 2)
+                let slab = (offset / 48 * 17 + row / 24 * 13) % 23
+                let joint = row % 24 == 0 || offset % 48 == 0
+                seed = seed &* 1664525 &+ 1013904223
+                let grain = Int(seed >> 28)
+                let stone = Float(164 + slab + grain - (joint ? 36 : 0))
+                let sphere = (x + 1.25) * (x + 1.25) + (z + 5.5) * (z + 5.5)
+                let dx = max(0, abs(x - 1.35) - 0.86)
+                let dz = max(0, abs(z + 5.7) - 0.86)
+                let contact = max(0.8 * exp(-sphere * 1.3), 0.85 * exp(-7 * (dx * dx + dz * dz)))
+                let value = UInt8(stone * (1 - contact))
+                rgba.append(contentsOf: [value, value, value, 255])
+            }
+        }
+        return SceneMesh.BaseColor(width: 512, height: 448, rgba: rgba)
     }
 
     private static let weatherTransitions: (toStorm: EnvironmentTransition, toClear: EnvironmentTransition) = {
@@ -146,12 +206,14 @@ enum SnapshotLabScene {
     }()
 
     /// Sample the 16-second cycle from elapsed time so rounding never accumulates between frames.
-    private static func weatherAtmosphere(_ elapsed: Double) -> SceneAtmosphere? {
+    private static func weatherAtmosphere(_ elapsed: Double, waterFilm: Bool) -> SceneAtmosphere? {
         let phase = elapsed.truncatingRemainder(dividingBy: 16)
         let transition = phase < 8 ? weatherTransitions.toStorm : weatherTransitions.toClear
         let local = phase < 8 ? phase : phase - 8
         let state = transition.sample(elapsedMilliseconds: UInt64((local * 1000).rounded(.down)))
-        return weatherProfile.sample(state: state, outdoorExposure: 1, daylight: 1)
+        guard let sky = weatherProfile.sample(state: state, outdoorExposure: 1, daylight: 1) else { return nil }
+        return SceneAtmosphere(linearHazeColor: sky.linearHazeColor, extinctionPerMeter: sky.extinctionPerMeter,
+                               wetness: sky.wetness, reflectsWetSurfaces: waterFilm, usesHazeBackground: true)
     }
 
     private static let weatherLights: SceneLocalLightSet? = {

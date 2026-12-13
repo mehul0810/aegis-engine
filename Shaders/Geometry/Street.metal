@@ -248,7 +248,7 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
 }
 
 // Generic snapshot fragment slot 2. The header holds count, atmosphere flag,
-// surface wetness and haze. Each selected emitter occupies four float4s.
+// surface wetness and water reflection flag. Each selected emitter occupies four float4s.
 static float3 snapshot_radiance(constant float4 *emitter, float3 world, thread float3 &toward) {
     float3 delta = emitter[0].xyz - world;
     float d2 = dot(delta, delta);
@@ -402,16 +402,35 @@ static float3 material_environment(float3 n, float3 v, float3 base, float metall
     return diffuseIrradiance * base * (1.0f - metallic) * (1.0f - fresnel) + filtered * fresnel;
 }
 
+// Air/water interface. Use the existing GGX specular term with no diffuse
+// component and transmit only the unreflected portion through both interfaces.
+static float water_fresnel(float cosine) {
+    return 0.0204f + 0.9796f * pow(1.0f - cosine, 5.0f);
+}
+
+static float3 surface_direct(float3 n, float3 v, float3 l, float3 base,
+                             float metallic, float roughness, float coverage) {
+    float3 substrate = material_direct(n, v, l, base, metallic, roughness);
+    if (coverage <= 0.0f) return substrate;
+    float transmission = (1.0f - water_fresnel(saturate(dot(n, v))))
+                       * (1.0f - water_fresnel(saturate(dot(n, l))));
+    float3 film = material_direct(n, v, l, float3(0.0204f), 1.0f, mix(0.38f, 0.22f, coverage));
+    return mix(substrate, substrate * transmission + film, coverage);
+}
+
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
                                     float3 sampledColor, float3 n, float sunVisibility,
                                     float3 upper, float3 lower, bool hasEnvironment,
                                     constant float4 *environment = nullptr) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
+    float coverage = 0.0f;
     if (environment) {
         float wet = environment[0].z * saturate(n.y);
         base *= 1.0f - 0.3f * wet * (1.0f - metallic);
-        factors.y *= 1.0f - 0.55f * wet;
+        coverage = environment[0].w * wet;
+        // A distinct top layer replaces the legacy roughness reduction.
+        factors.y *= 1.0f - 0.55f * wet * (1.0f - environment[0].w);
     }
     // Avoid a singular delta highlight in this single-sample reference.
     float roughness = max(factors.y, 0.05f);
@@ -420,7 +439,13 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
                                 : base * (1.0f - metallic) * 0.03f;
-    lit += material_direct(n, v, sun, base, metallic, roughness)
+    if (coverage > 0.0f) {
+        float nv = saturate(dot(n, v));
+        float reflected = coverage * water_fresnel(nv);
+        float sky = smoothstep(-0.02f, 0.12f, reflect(-v, n).y);
+        lit = mix(lit, environment[1].rgb * sky, reflected);
+    }
+    lit += surface_direct(n, v, sun, base, metallic, roughness, coverage)
         * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
         && all(in.world.xz <= camera.lightRegion.zw)) {
@@ -429,7 +454,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         float rangeSquared = camera.lightPositionRange.w * camera.lightPositionRange.w;
         float fade = saturate(1.0f - distanceSquared / rangeSquared);
         float attenuation = fade * fade / (1.0f + distanceSquared);
-        lit += material_direct(n, v, toLight * rsqrt(distanceSquared), base, metallic, roughness)
+        lit += surface_direct(n, v, toLight * rsqrt(distanceSquared), base, metallic, roughness, coverage)
             * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
     }
     if (environment) {
@@ -438,7 +463,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             float3 toward;
             float3 radiance = snapshot_radiance(environment + 2 + 4 * i, in.world, toward);
             if (any(radiance > 0.0f)) {
-                lit += material_direct(n, v, toward, base, metallic, roughness) * radiance;
+                lit += surface_direct(n, v, toward, base, metallic, roughness, coverage) * radiance;
             }
         }
     }

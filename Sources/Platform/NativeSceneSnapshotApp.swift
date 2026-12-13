@@ -578,7 +578,8 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
         do {
             let frame = try renderer.beginFrame()
             sceneFrame = frame
-            let pass = targets.makeRenderPassDescriptor(clearColor: MTLClearColorMake(0.035, 0.055, 0.085, 1))
+            let pass = targets.makeRenderPassDescriptor(atmosphere: snapshot.atmospheres[viewIdentifier],
+                                                        fallback: MTLClearColorMake(0.035, 0.055, 0.085, 1))
             _ = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
                                              renderTargets: targets, pass: pass, frame: frame)
             try renderer.encodeResolve(renderTargets: targets, to: drawable.texture, frame: frame)

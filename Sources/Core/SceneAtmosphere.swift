@@ -8,14 +8,27 @@ public struct SceneAtmosphere: Equatable, Sendable {
     /// Beer–Lambert extinction coefficient in inverse metres.
     public let extinctionPerMeter: Float
     public let wetness: Float
+    /// Opt in to a thin water layer on upward-facing metallic-roughness surfaces.
+    /// The haze color serves as the distant sky radiance approximation.
+    public let reflectsWetSurfaces: Bool
+    /// Request a matching distant background from the native snapshot host.
+    public let usesHazeBackground: Bool
 
     public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float) {
+        self.init(linearHazeColor: linearHazeColor, extinctionPerMeter: extinctionPerMeter,
+                  wetness: wetness, reflectsWetSurfaces: false)
+    }
+
+    public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float,
+                 reflectsWetSurfaces: Bool, usesHazeBackground: Bool = false) {
         guard (0...1).contains(linearHazeColor.x), (0...1).contains(linearHazeColor.y),
               (0...1).contains(linearHazeColor.z), (0...1).contains(extinctionPerMeter),
               (0...1).contains(wetness) else { return nil }
         self.linearHazeColor = linearHazeColor
         self.extinctionPerMeter = extinctionPerMeter
         self.wetness = wetness
+        self.reflectsWetSurfaces = reflectsWetSurfaces
+        self.usesHazeBackground = usesHazeBackground
     }
 
     /// A zero-effect setting suitable for existing scenes.

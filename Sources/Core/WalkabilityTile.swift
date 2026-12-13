@@ -32,6 +32,35 @@ package struct WalkabilityTile: Sendable {
         walkable[cell.y * width + cell.x]
     }
 
+    /// Compute once per loaded grid. The same neighbors as route() determine
+    /// whether two destinations are in the same connected region.
+    func connectedRegions() -> [Cell: Int] {
+        var regions = [Cell: Int]()
+        var queue = [Cell]()
+        for y in 0..<height {
+            for x in 0..<width {
+                let start = Cell(x, y)
+                guard isWalkable(start), regions[start] == nil else { continue }
+                let region = y * width + x
+                regions[start] = region
+                queue.removeAll(keepingCapacity: true)
+                queue.append(start)
+                var index = 0
+                while index < queue.count {
+                    let current = queue[index]
+                    index += 1
+                    for delta in Self.steps {
+                        let cell = current &+ delta
+                        guard contains(cell), isWalkable(cell), regions[cell] == nil else { continue }
+                        regions[cell] = region
+                        queue.append(cell)
+                    }
+                }
+            }
+        }
+        return regions
+    }
+
     // This order resolves ties between shortest paths.
     private static let steps: [Cell] = [[1, 0], [0, 1], [-1, 0], [0, -1]]
 
