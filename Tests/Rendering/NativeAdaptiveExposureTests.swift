@@ -45,6 +45,49 @@ final class NativeAdaptiveExposureTests: XCTestCase {
         }
     }
 
+    func testReducedMeterTracksMovingHDRGradientAndRecoversFromInvalidPixels() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let meter = try HDRLuminanceMeter(queue: queue, sampling: .stratified)
+        let width = 257, height = 131
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ToneMapPass.sceneFormat,
+                                                                  width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        func read(reduced: Bool) throws -> Float? {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            XCTAssertTrue(meter.encode(source: texture, command: command, reducedWork: reduced))
+            command.commit()
+            command.waitUntilCompleted()
+            return try XCTUnwrap(meter.takeReading()).medianLuminance
+        }
+        // Rotate a four-stop ramp across odd dimensions. Its true median stays at 1.
+        for offset in [0, 23, 79, -1, 113, 187, 256] {
+            let row = (0..<width).map { x -> SIMD4<Float16> in
+                let phase = Float((x + offset) % width) / Float(width - 1)
+                let value: Float16 = offset < 0 ? .nan : Float16(exp2(4 * phase - 2))
+                return [value, value, value, 1]
+            }
+            let pixels = Array(Array(repeating: row, count: height).joined())
+            pixels.withUnsafeBytes {
+                texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                                withBytes: $0.baseAddress!, bytesPerRow: width * MemoryLayout<SIMD4<Float16>>.stride)
+            }
+            let full = try read(reduced: false)
+            let reduced = try read(reduced: true)
+            if offset < 0 {
+                XCTAssertNil(full)
+                XCTAssertNil(reduced)
+            } else {
+                let reference = try XCTUnwrap(full)
+                let candidate = try XCTUnwrap(reduced)
+                XCTAssertEqual(log2(reference), 0, accuracy: 0.1)
+                XCTAssertEqual(log2(candidate / reference), 0, accuracy: 0.125)
+            }
+        }
+    }
+
     func testNativeResolveChangesWithCompletedMeteringAndRestartsAtInitialExposure() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let layout = StreetLayout(footprint: Bounds([-8, 120], [8, 136]), buildings: [],
