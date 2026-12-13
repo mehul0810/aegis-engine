@@ -43,6 +43,75 @@ final class ContactDeliveryTests: XCTestCase {
         XCTAssertEqual(try world.drainContactEvents().events.map(\.isSensor), [true])
     }
 
+    func testDenseContactOverflowThenRebaselineAfterBodiesAreRemoved() throws {
+        // A large sensor observes 48 spatially separated bodies. Limit delivery
+        // to eight events to exercise whole-batch rejection during dense contact.
+        let world = try PhysicsWorld(maxBodies: 49, gravity: .zero)
+        try world.enableContactEvents(capacity: 8)
+        let sensor = try world.createBox(position: .zero, halfExtent: [50, 1, 1], motion: .queryOnly)
+        var bodies: [PhysicsBody] = []
+        for index in 0..<48 {
+            bodies.append(try world.createSphere(position: [Float(index * 2 - 47), 0, 0],
+                                                 radius: 0.25, motion: .dynamic))
+        }
+        try world.step(seconds: 0.01)
+        let first = try world.drainContactEvents()
+        XCTAssertTrue(first.events.isEmpty)
+        XCTAssertEqual(first.discardedCount, 48)
+
+        for body in bodies.dropLast(8) { try world.remove(body) }
+        // Ended events for removed bodies exceed the capacity again. Do not
+        // apply an incomplete stream of begins, persists, or ends.
+        try world.step(seconds: 0.01)
+        let transition = try world.drainContactEvents()
+        XCTAssertTrue(transition.events.isEmpty)
+        XCTAssertGreaterThanOrEqual(transition.discardedCount, 40)
+
+        try world.step(seconds: 0.01)
+        let recovered = try world.drainContactEvents()
+        XCTAssertEqual(recovered.discardedCount, 0)
+        XCTAssertEqual(recovered.events.count, 8)
+        XCTAssertTrue(recovered.events.allSatisfy { $0.phase == .persisted && $0.isSensor })
+        let observed = Set(recovered.events.flatMap { [$0.first, $0.second] })
+        XCTAssertEqual(observed, Set(bodies.suffix(8)).union([sensor]))
+    }
+
+    func testDenseContactsSurviveScratchRecoveryWithoutDuplicateTick() throws {
+        let world = try PhysicsWorld(maxBodies: 13, gravity: .zero)
+        try world.enableContactEvents(capacity: 16)
+        let sensor = try world.createBox(position: .zero, halfExtent: [15, 1, 1], motion: .queryOnly)
+        var bodies: [PhysicsBody] = []
+        for index in 0..<12 {
+            bodies.append(try world.createSphere(position: [Float(index * 2 - 11), 0, 0],
+                                                 radius: 0.25, motion: .dynamic))
+        }
+        try world.reserveScratchOverflow()
+        try world.setScratchWorkingLimit(bytes: 1)
+        try world.step(seconds: 0.01)
+        let first = try world.drainContactEvents()
+        XCTAssertEqual(first.discardedCount, 0)
+        XCTAssertEqual(first.events.count, 12)
+        XCTAssertTrue(first.events.allSatisfy { $0.step == 1 && $0.phase == .began })
+        let before = try bodies.map { try world.transform(of: $0) }
+
+        XCTAssertThrowsError(try world.step(seconds: 0.01)) {
+            XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+        }
+        XCTAssertEqual(try bodies.map { try world.transform(of: $0) }, before)
+        let blocked = try world.drainContactEvents()
+        XCTAssertEqual(blocked.discardedCount, 0)
+        XCTAssertTrue(blocked.events.isEmpty)
+
+        try world.setScratchWorkingLimit(bytes: world.peakScratchBytes)
+        try world.step(seconds: 0.01)
+        let resumed = try world.drainContactEvents()
+        XCTAssertEqual(resumed.discardedCount, 0)
+        XCTAssertEqual(resumed.events.count, 12)
+        XCTAssertTrue(resumed.events.allSatisfy { $0.step == 2 && $0.phase == .persisted })
+        let observed = Set(resumed.events.flatMap { [$0.first, $0.second] })
+        XCTAssertEqual(observed, Set(bodies).union([sensor]))
+    }
+
     func testReserveCompletesOnceAndBlocksNextTickUntilRebudgeted() throws {
         let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
         let ball = try world.createSphere(position: .zero, radius: 0.5, motion: .dynamic)

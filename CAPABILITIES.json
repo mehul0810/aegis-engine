@@ -581,6 +581,7 @@
         "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
         "Documentation/adr/0168-cooked-physics-and-wheel-contacts.md",
         "Sources/Physics/Swift/WheelSuspension.swift",
+        "Tests/Physics/ContactDeliveryTests.swift",
         "Tests/Physics/PhysicsSoakTests.swift",
         "Tests/Physics/PhysicsWorldTests.swift",
         "Documentation/adr/0090-physics-world-lifecycle-budget.md",
