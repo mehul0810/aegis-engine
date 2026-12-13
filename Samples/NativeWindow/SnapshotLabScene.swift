@@ -95,9 +95,15 @@ enum SnapshotLabScene {
         let floorMaterial = SceneMesh.MetallicRoughness(metallic: 0, roughness: 0.92)!
         let floor: SceneMesh?
         if weather {
-            let halo = (-1...15).flatMap { z in (-1...17).map { x in
-                Float(0.035 * sin(Double(x) * 0.4) * cos(Double(z) * 0.3))
-            } }
+            var halo: [Float] = []
+            halo.reserveCapacity(17 * 19)
+            for z in -1...15 {
+                let rowScale: Double = cos(Double(z) * 0.3)
+                for x in -1...17 {
+                    let height: Double = 0.035 * sin(Double(x) * 0.4) * rowScale
+                    halo.append(Float(height))
+                }
+            }
             floor = HeightfieldTile(origin: weatherOrigin, cellsX: 16, cellsZ: 14, spacing: [1, 1], haloHeights: halo)?
                 .mesh(linearColor: [0.24, 0.27, 0.29], metallicRoughness: floorMaterial)
         } else {
