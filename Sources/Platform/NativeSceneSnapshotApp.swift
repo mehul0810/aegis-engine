@@ -591,14 +591,21 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
             // Register after submission. This frame rejects completion handlers while it is
             // unsubmitted, and an already-completed command invokes a later registration at once.
             let cpu = load == nil ? 0 : CACurrentMediaTime() - drawStart
-            try frame.addCompletedHandler { [weak self, submissions, ticket] status, error in
-                submissions.complete(ticket)
+            try frame.addCompletedHandler { [weak self, submissions, ticket] status, _ in
+                let acceptedFailure: Bool
+                if status == .error {
+                    acceptedFailure = submissions.failGPUCompletion(ticket)
+                } else {
+                    submissions.complete(ticket)
+                    acceptedFailure = false
+                }
                 if let load, status == .completed {
                     load.record(cpu: cpu, gpuStart: frame.gpuStartTime, gpuEnd: frame.gpuEndTime)
                 }
-                guard status == .error else { return }
-                let message = error?.localizedDescription ?? "Metal command buffer failed without details."
-                Task { @MainActor [weak self] in self?.reportFrameFailure(message) }
+                guard acceptedFailure else { return }
+                Task { @MainActor [weak self] in
+                    self?.reportFrameFailure("Metal command failed; frame admission stopped. Restart the session to recover.")
+                }
             }
         } catch {
             sceneFrame?.abandon()

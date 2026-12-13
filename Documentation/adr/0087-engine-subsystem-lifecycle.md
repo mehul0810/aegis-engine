@@ -55,3 +55,17 @@ captures aggregate submission and completion counters on the main actor. It
 omits driver messages, paths, labels and game data. A later success does not
 erase it. The snapshot does not identify a failed frame or establish that GPU
 work recovered. No record is automatically uploaded or persisted.
+
+## Native GPU completion failures
+
+A Metal command buffer that completes with an error puts its native host frame
+admission into a terminal state. The shared submission tracker closes admission
+and retires the failed ticket under the same lock. Existing submitted commands
+keep their accounting and resources until their completion callbacks run.
+Reserved but unsubmitted frames are rejected. A duplicate, stale or foreign
+completion cannot close a new session. The host reports the terminal failure
+without embedding driver error text. Consumers must stop and restart the session
+before producing more frames. This does not assert recovery of a failed GPU
+command or undo side effects from earlier submissions. Tests inject a completion
+failure into the shared tracker and verify drain, stale callbacks and restart;
+actual Metal command failure injection remains unverified.

@@ -42,6 +42,7 @@ final class NativeFrameSubmissions: @unchecked Sendable {
     private var submittedCount: UInt64 = 0
     private var retiredCount: UInt64 = 0
     private var failedCommitCount: UInt64 = 0
+    private var failedGPUCompletionCount: UInt64 = 0
     private var rejectedCount: UInt64 = 0
     private var peakPendingCount = 0
     private var completionObserverRegistered = false
@@ -155,24 +156,53 @@ final class NativeFrameSubmissions: @unchecked Sendable {
         if retired { completionGroup.leave() }
     }
 
+    /// A failed command makes the current session terminal. Close admission and
+    /// retire its ticket under one lock so no later frame can enter in between.
+    /// Other submitted commands retain their slots until their own completions.
+    /// A stale, duplicate, or foreign callback cannot close a healthy session.
+    @discardableResult
+    func failGPUCompletion(_ ticket: Ticket) -> Bool {
+        guard ticket.owner === owner else { return false }
+        let result = lock.withLock { () -> (Bool, DispatchGroup?) in
+            guard case .submitted(ticket.serial) = slots[ticket.slot] else { return (false, nil) }
+            slots[ticket.slot] = .free
+            increment(&retiredCount)
+            increment(&failedGPUCompletionCount)
+            let group = closeLocked()
+            return (true, group)
+        }
+        if result.0 { completionGroup.leave() }
+        notifyRetirement(result.1)
+        return result.0
+    }
+
     /// Cancels pending reservations. Commit-in-progress and committed work retains its accounting
     /// until the commit fails or Metal completes the command.
     func close() {
-        let groupToNotify = lock.withLock { () -> DispatchGroup? in
-            guard !closed else { return nil }
-            closed = true
-            for index in slots.indices {
-                if case .reserved = slots[index] { slots[index] = .free }
-            }
-            guard !completionObserverRegistered else { return nil }
-            completionObserverRegistered = true
-            completionObserverRegistrationCount += 1
-            return completionGroup
+        let groupToNotify = lock.withLock { closeLocked() }
+        notifyRetirement(groupToNotify)
+    }
+
+    private func closeLocked() -> DispatchGroup? {
+        guard !closed else { return nil }
+        closed = true
+        for index in slots.indices {
+            if case .reserved = slots[index] { slots[index] = .free }
         }
-        groupToNotify?.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
+        guard !completionObserverRegistered else { return nil }
+        completionObserverRegistered = true
+        completionObserverRegistrationCount += 1
+        return completionGroup
+    }
+
+    private func notifyRetirement(_ group: DispatchGroup?) {
+        group?.notify(queue: .global(qos: .utility)) { [signal = retirementSignal] in
             signal.complete()
         }
     }
+
+    /// This session has observed a terminal Metal command-buffer error.
+    var hasGPUFailure: Bool { lock.withLock { failedGPUCompletionCount != 0 } }
 
     var pending: Int {
         metrics.pendingCount

@@ -329,7 +329,13 @@ private final class Driver: NSObject, MTKViewDelegate {
             drawable.addPresentedHandler { load.presented(at: $0.presentedTime) }
         }
         command.addCompletedHandler { [submissions] buffer in
-            submissions.complete(ticket)
+            if buffer.status == .error {
+                if submissions.failGPUCompletion(ticket) {
+                    print("Street Metal command failed; frame admission stopped. Restart the session to recover.")
+                }
+            } else {
+                submissions.complete(ticket)
+            }
             if let load, buffer.status == .completed, outcome == .scene {
                 load.record(cpu: cpu, gpuStart: buffer.gpuStartTime, gpuEnd: buffer.gpuEndTime)
             }
