@@ -16,11 +16,26 @@ enum {
     AEGIS_PHYSICS_WORLD_CREATE_FAILED = 2
 };
 typedef struct { AegisPhysicsVector position; AegisPhysicsQuaternion rotation; } AegisPhysicsTransform;
+int aegis_physics_capsule_clear(AegisPhysicsWorld *world, AegisPhysicsVector feet,
+                                float radius, float halfHeight);
+typedef struct {
+    uint64_t a, b, step;
+    uint32_t subA, subB, phase;
+    AegisPhysicsVector point, normal;
+    float closingSpeed, penetration;
+    int sensor;
+} AegisContact;
+int aegis_physics_start_contacts(AegisPhysicsWorld *world, uint32_t capacity);
+uint32_t aegis_physics_drain_contacts(AegisPhysicsWorld *world, AegisContact *events,
+                                      uint32_t capacity, uint32_t *discarded);
 uint32_t aegis_physics_max_active_worlds(void);
 /* Operations are serialized per world. Raw C callers must ensure destruction
    does not race any other bridge call on the same pointer. */
 AegisPhysicsWorld *aegis_physics_create(uint32_t max_bodies, AegisPhysicsVector gravity,
                                         int32_t *out_result);
+int aegis_physics_fund_reserve(AegisPhysicsWorld *world);
+void aegis_physics_scratch_limit(AegisPhysicsWorld *world, uint32_t bytes);
+uint32_t aegis_physics_reserve_peak(AegisPhysicsWorld *world);
 uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world);
 void aegis_physics_destroy(AegisPhysicsWorld *world);
 AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
@@ -64,10 +79,13 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t character,
                                  float jump_speed, float seconds);
 int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t character,
                                   AegisPhysicsCharacterState *out);
+int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t character, float distance);
 int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t character);
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t body);
 int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse);
 int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse, AegisPhysicsVector point);
+int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t body,
+    const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count);
 int aegis_physics_point_velocity(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector point, AegisPhysicsVector *out);
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsTransform *out);
 uint32_t aegis_physics_reserved_workers(AegisPhysicsWorld *world);
@@ -77,6 +95,11 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
 uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds);
 int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
                            AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out);
+uint64_t aegis_physics_add_joint(AegisPhysicsWorld *, uint64_t, uint64_t, AegisPhysicsVector,
+                                 AegisPhysicsVector, AegisPhysicsVector, float, float, float);
+int aegis_physics_remove_joint(AegisPhysicsWorld *, uint64_t);
+uint32_t aegis_physics_make_chain(AegisPhysicsWorld *, const uint64_t *, uint32_t);
+int aegis_physics_release_chain(AegisPhysicsWorld *, uint32_t);
 #ifdef __cplusplus
 }
 #endif

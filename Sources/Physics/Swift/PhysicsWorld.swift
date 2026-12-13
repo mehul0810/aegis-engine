@@ -75,7 +75,7 @@ public final class PhysicsWorld: @unchecked Sendable {
     private struct Record { let native: UInt64; let motion: PhysicsMotion }
     private struct CharacterRecord { let native: UInt64 }
     public static let maximumCharacters = 16
-    /// Process-wide cap. Each world reserves a fixed scratch buffer of this size.
+    /// Process-wide slot cap. Each world takes one slot plus one for optional overflow.
     public static let maximumActiveWorlds = Int(aegis_physics_max_active_worlds())
     public static let scratchAllocatorCapacityBytesPerWorld = Int(AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES)
     private let lock = NSLock()
@@ -98,6 +98,10 @@ public final class PhysicsWorld: @unchecked Sendable {
         return Int(aegis_physics_reserved_workers(native))
     }
     private var selectedWorkers = 0
+    private var spillReservation: PhysicsScratchBudget.Reservation?
+    private var hasSpillArena = false
+    private var scratchWorkingBytes = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld
+    private var contactStorage: [AegisContact] = []
 
     /// Number of worker threads made available to Jolt during the last successful step.
     public var lastStepWorkerCount: Int {
@@ -133,7 +137,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         self.gravity = gravity
     }
 
-    /// Lifetime high-water mark of this world's fixed Jolt scratch arena, including alignment.
+    /// Lifetime high-water mark of simultaneous Jolt scratch use across both arenas, including alignment.
     /// Excludes body, shape, job, heap and Swift allocations. Clones start their own counter.
     public var peakScratchBytes: Int {
         lock.lock()
@@ -282,6 +286,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard characterRecords.isEmpty else { throw PhysicsError.charactersCannotBeCloned }
+        try admitSolver()
         let cloneReservation = try reservation?.duplicate()
         let keys = records.keys.sorted()
         let old = keys.map { records[$0]!.native }
@@ -305,6 +310,8 @@ public final class PhysicsWorld: @unchecked Sendable {
             mapping[PhysicsBody(world: identity, generation: key)] =
                 PhysicsBody(world: clone.identity, generation: new[index])
         }
+        if hasSpillArena { try clone.reserveScratchOverflow() }
+        try clone.setScratchWorkingLimit(bytes: scratchWorkingBytes)
         return (clone, mapping)
     }
 
@@ -346,6 +353,7 @@ public final class PhysicsWorld: @unchecked Sendable {
               jumpSpeed.isFinite, (0...20).contains(jumpSpeed),
               seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
         let record = try find(character)
+        try admitSolver()
         guard aegis_physics_move_character(native, record.native, Self.vector(horizontalVelocity),
                                             headingRadians, jumpSpeed, seconds) != 0 else {
             throw PhysicsError.simulationFailed
@@ -369,6 +377,18 @@ public final class PhysicsWorld: @unchecked Sendable {
             velocity: [value.velocity.x, value.velocity.y, value.velocity.z],
             groundNormal: [value.ground_normal.x, value.ground_normal.y, value.ground_normal.z],
             groundState: ground)
+    }
+
+    /// Sets maximum downward floor adhesion in metres. Zero disables floor snapping.
+    /// Defaults to the greater of 0.08 metres and the configured step height.
+    public func setCharacterFloorSnap(_ distance: Float, for character: PhysicsCharacter) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard distance.isFinite, (0...0.8).contains(distance) else { throw PhysicsError.invalidInput }
+        let record = try find(character)
+        guard aegis_physics_character_floor_snap(native, record.native, distance) != 0 else {
+            throw PhysicsError.simulationFailed
+        }
     }
 
     public func removeCharacter(_ character: PhysicsCharacter) throws {
@@ -431,6 +451,19 @@ public final class PhysicsWorld: @unchecked Sendable {
                               normal: [result.normal.x, result.normal.y, result.normal.z])
     }
 
+    /// Test a standing capsule against solid rigid bodies. Allows 0.1 mm contact tolerance.
+    /// Callers own virtual character spacing and walkable-ground checks.
+    public func isCapsuleClear(feet: SIMD3<Float>, radius: Float, cylinderHalfHeight: Float) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard Self.valid(feet, limit: 100_000), (0.15...0.8).contains(radius),
+              (0.1...1.2).contains(cylinderHalfHeight) else { throw PhysicsError.invalidInput }
+        let result = aegis_physics_capsule_clear(native, Self.vector(feet), radius, cylinderHalfHeight)
+        guard result >= 0 else { throw PhysicsError.simulationFailed }
+        return result == 1
+    }
+
     public func remove(_ body: PhysicsBody) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -483,6 +516,26 @@ public final class PhysicsWorld: @unchecked Sendable {
         }
     }
 
+    package func applyPointImpulses(_ batch: [(point: SIMD3<Float>, impulse: SIMD3<Float>)],
+                                    to body: PhysicsBody) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard batch.count <= 4, batch.allSatisfy({ Self.valid($0.point, limit: 100_000)
+            && Self.valid($0.impulse, limit: 100_000) }) else { throw PhysicsError.invalidInput }
+        let record = try find(body)
+        guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+        guard !batch.isEmpty else { return }
+        let impulses = batch.map { Self.vector($0.impulse) }
+        let points = batch.map { Self.vector($0.point) }
+        let ok = impulses.withUnsafeBufferPointer { impulseBuffer in
+            points.withUnsafeBufferPointer { pointBuffer in
+                aegis_physics_impulses_at(native, record.native, impulseBuffer.baseAddress,
+                                           pointBuffer.baseAddress, UInt32(batch.count))
+            }
+        }
+        guard ok != 0 else { throw PhysicsError.simulationFailed }
+    }
+
     public func transform(of body: PhysicsBody) throws -> PhysicsTransform {
         lock.lock()
         defer { lock.unlock() }
@@ -496,6 +549,97 @@ public final class PhysicsWorld: @unchecked Sendable {
 
     /// Runs one synchronous physics tick of at most 50 ms. Jolt may have partially
     /// advanced on an update error; the world is invalidated and must be recreated.
+    /// Opt in once, before the first relevant update. Clones start without an observer.
+    public func enableContactEvents(capacity: Int = 512) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard contactStorage.isEmpty, (1...4096).contains(capacity) else { throw PhysicsError.invalidInput }
+        guard aegis_physics_start_contacts(native, UInt32(capacity)) != 0 else {
+            throw PhysicsError.capacityReached
+        }
+        contactStorage = Array(repeating: AegisContact(), count: capacity)
+    }
+
+    /// Drain after stepping and dispatch game callbacks outside the solver locks.
+    /// An overflow rejects the entire batch. Resynchronize any tracked overlap state.
+    public func drainContactEvents() throws -> PhysicsContactBatch {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard !contactStorage.isEmpty else { throw PhysicsError.invalidInput }
+        var discarded: UInt32 = 0
+        let count = contactStorage.withUnsafeMutableBufferPointer {
+            aegis_physics_drain_contacts(native, $0.baseAddress, UInt32($0.count), &discarded)
+        }
+        let events = contactStorage.prefix(Int(count)).map { raw in
+            PhysicsContact(step: raw.step, phase: raw.phase == 0 ? .began : raw.phase == 1 ? .persisted : .ended,
+                           first: PhysicsBody(world: identity, generation: raw.a),
+                           second: PhysicsBody(world: identity, generation: raw.b),
+                           firstSubshape: raw.subA, secondSubshape: raw.subB,
+                           point: [raw.point.x, raw.point.y, raw.point.z],
+                           normal: [raw.normal.x, raw.normal.y, raw.normal.z],
+                           closingSpeed: raw.closingSpeed, penetration: raw.penetration, isSensor: raw.sensor != 0)
+        }
+        return PhysicsContactBatch(events: events, discardedCount: Int(discarded))
+    }
+
+    /// Pre-fund a second 16 MiB stack before stepping. Charges one additional
+    /// process slot and the same shared budget as the primary arena until teardown.
+    /// A block cannot span arenas. Exhausting both stacks remains fatal in Jolt.
+    public func reserveScratchOverflow() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard !hasSpillArena else { return }
+        let charge = try reservation?.duplicate()
+        guard aegis_physics_fund_reserve(native) != 0 else { throw PhysicsError.capacityReached }
+        spillReservation = charge
+        hasSpillArena = true
+    }
+
+    public var peakOverflowBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return Int(aegis_physics_reserve_peak(native))
+    }
+
+    /// The arena above this watermark is reserved for finishing in-flight work.
+    /// If the lifetime peak exceeds the grant, subsequent solver calls fail before
+    /// mutation until the owner grants at least peakScratchBytes. Never replay
+    /// the successful tick that used the reserve.
+    public func setScratchWorkingLimit(bytes: Int) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let capacity = Self.scratchAllocatorCapacityBytesPerWorld * (hasSpillArena ? 2 : 1)
+        guard (1...capacity).contains(bytes) else {
+            throw PhysicsError.invalidInput
+        }
+        aegis_physics_scratch_limit(native, UInt32(bytes))
+        scratchWorkingBytes = bytes
+    }
+
+    public var needsScratchRecovery: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Int(aegis_physics_scratch_peak(native)) > scratchWorkingBytes
+    }
+
+    private func admitSolver() throws {
+        guard Int(aegis_physics_scratch_peak(native)) <= scratchWorkingBytes else {
+            throw PhysicsError.capacityReached
+        }
+    }
+
+    /// Delivers a complete snapshot outside the world lock. Returns the number
+    /// discarded on overflow, in which case no callbacks run.
+    @discardableResult
+    public func dispatchContactEvents(_ receive: (PhysicsContact) -> Void) throws -> Int {
+        let batch = try drainContactEvents()
+        for event in batch.events { receive(event) }
+        return batch.discardedCount
+    }
+
     public func step(seconds: Float) throws {
         try step(seconds: seconds, workerLimit: scheduling.currentLimit)
     }
@@ -505,6 +649,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
+        try admitSolver()
         let threshold: UInt32
         switch scheduling {
         case .serial: threshold = 1
@@ -588,5 +733,84 @@ extension PhysicsWorld {
                              fraction: result.fraction, distance: simd_length(displacement) * result.fraction,
                              position: origin + displacement * result.fraction,
                              normal: [result.normal.x, result.normal.y, result.normal.z])
+    }
+}
+
+/// A world-owned constraint handle. Connected bodies must outlive the joint.
+public struct PhysicsJoint: Hashable, Sendable {
+    fileprivate let world: UUID
+    fileprivate let token: UInt64
+}
+
+extension PhysicsWorld {
+    /// Connects two dynamic bodies using a shared world-space swing/twist frame.
+    /// The caller owns body geometry and collision filtering. Bodies should not overlap.
+    public func createJoint(_ a: PhysicsBody, _ b: PhysicsBody, anchor: SIMD3<Float>,
+                            twistAxis: SIMD3<Float>, planeAxis: SIMD3<Float>,
+                            swingRadians: Float, twistMinimum: Float, twistMaximum: Float) throws -> PhysicsJoint {
+        lock.lock()
+        defer { lock.unlock() }
+        guard Self.valid(anchor, limit: 100_000),
+              Self.valid(twistAxis, limit: 1), Self.valid(planeAxis, limit: 1),
+              abs(simd_length_squared(twistAxis) - 1) <= 0.001,
+              abs(simd_length_squared(planeAxis) - 1) <= 0.001,
+              abs(simd_dot(twistAxis, planeAxis)) <= 0.001,
+              swingRadians.isFinite, (0...Float.pi).contains(swingRadians),
+              twistMinimum.isFinite, twistMaximum.isFinite,
+              (-Float.pi...Float.pi).contains(twistMinimum),
+              (-Float.pi...Float.pi).contains(twistMaximum),
+              twistMinimum <= twistMaximum, a != b else { throw PhysicsError.invalidInput }
+        let left = try find(a), right = try find(b)
+        guard left.motion == .dynamic, right.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+        let token = aegis_physics_add_joint(native, left.native, right.native, Self.vector(anchor),
+                                            Self.vector(twistAxis), Self.vector(planeAxis),
+                                            swingRadians, twistMinimum, twistMaximum)
+        guard token != 0 else { throw PhysicsError.simulationFailed }
+        return PhysicsJoint(world: identity, token: token)
+    }
+
+    public func remove(_ joint: PhysicsJoint) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard joint.world == identity,
+              aegis_physics_remove_joint(native, joint.token) != 0 else { throw PhysicsError.invalidInput }
+    }
+}
+
+/// Opaque self-collision group scoped to one world.
+public struct PhysicsCollisionChain: Hashable, Sendable {
+    fileprivate let world: UUID
+    fileprivate let token: UInt32
+}
+
+extension PhysicsWorld {
+    /// Suppress pairwise collision among a bounded group of dynamic bodies.
+    /// The caller must own the simulation tick while creating or releasing the group.
+    public func createCollisionChain(_ bodies: [PhysicsBody]) throws -> PhysicsCollisionChain {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard (2...64).contains(bodies.count), Set(bodies).count == bodies.count else {
+            throw PhysicsError.invalidInput
+        }
+        let ids = try bodies.map { body -> UInt64 in
+            let record = try find(body)
+            guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+            return record.native
+        }
+        let token = ids.withUnsafeBufferPointer {
+            aegis_physics_make_chain(native, $0.baseAddress, UInt32($0.count))
+        }
+        guard token != 0 else { throw PhysicsError.simulationFailed }
+        return PhysicsCollisionChain(world: identity, token: token)
+    }
+
+    public func remove(_ chain: PhysicsCollisionChain) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { throw PhysicsError.simulationFailed }
+        guard chain.world == identity,
+              aegis_physics_release_chain(native, chain.token) != 0 else { throw PhysicsError.invalidInput }
     }
 }

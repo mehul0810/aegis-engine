@@ -1,0 +1,98 @@
+import AegisPhysics
+import XCTest
+
+final class ContactDeliveryTests: XCTestCase {
+    func testRemovalAndReuseRetainOriginalContactIdentity() throws {
+        let world = try PhysicsWorld(maxBodies: 2)
+        XCTAssertThrowsError(try world.enableContactEvents(capacity: 4097))
+        try world.enableContactEvents()
+        XCTAssertThrowsError(try world.enableContactEvents())
+        let floor = try world.createBox(position: [0, -0.5, 0], halfExtent: [2, 0.5, 2], motion: .stationary)
+        let ball = try world.createSphere(position: [0, 0.49, 0], radius: 0.5, motion: .dynamic)
+        try world.step(seconds: 1 / 60)
+        var received: [PhysicsContact] = []
+        let lost = try world.dispatchContactEvents { event in
+            received.append(event)
+            _ = try? world.transform(of: floor)
+        }
+        XCTAssertEqual(lost, 0)
+        XCTAssertEqual(received.map(\.phase), [.began])
+        try world.step(seconds: 1 / 60)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.phase), [.persisted])
+        try world.remove(ball)
+        _ = try world.createSphere(position: [8, 0, 0], radius: 0.5, motion: .dynamic)
+        try world.step(seconds: 1 / 60)
+        let end = try XCTUnwrap(world.drainContactEvents().events.first)
+        XCTAssertEqual(end.phase, .ended)
+        XCTAssertEqual(Set([end.first, end.second]), Set([floor, ball]))
+    }
+
+    func testOverflowDiscardsWholeBatchThenRecovers() throws {
+        let world = try PhysicsWorld(maxBodies: 3, gravity: .zero)
+        try world.enableContactEvents(capacity: 1)
+        _ = try world.createBox(position: .zero, halfExtent: [4, 1, 1], motion: .queryOnly)
+        _ = try world.createSphere(position: [-2, 0, 0], radius: 0.5, motion: .dynamic)
+        let other = try world.createSphere(position: [2, 0, 0], radius: 0.5, motion: .dynamic)
+        try world.step(seconds: 0.01)
+        let lost = try world.dispatchContactEvents { _ in XCTFail("Partial batch") }
+        XCTAssertEqual(lost, 2)
+        try world.remove(other)
+        try world.step(seconds: 0.01)
+        _ = try world.drainContactEvents()
+        try world.step(seconds: 0.01)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.isSensor), [true])
+    }
+
+    func testReserveCompletesOnceAndBlocksNextTickUntilRebudgeted() throws {
+        let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        let ball = try world.createSphere(position: .zero, radius: 0.5, motion: .dynamic)
+        try world.applyImpulse([1, 0, 0], to: ball)
+        XCTAssertThrowsError(try world.setScratchWorkingLimit(bytes: 0))
+        try world.reserveScratchOverflow()
+        try world.setScratchWorkingLimit(bytes: 1)
+        try world.step(seconds: 0.01)
+        XCTAssertGreaterThan(world.peakOverflowBytes, 0)
+        XCTAssertTrue(world.needsScratchRecovery)
+        XCTAssertThrowsError(try world.clone()) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        let saved = try world.transform(of: ball)
+        XCTAssertThrowsError(try world.step(seconds: 0.01)) { XCTAssertEqual($0 as? PhysicsError, .capacityReached) }
+        XCTAssertEqual(try world.transform(of: ball), saved)
+        try world.setScratchWorkingLimit(bytes: world.peakScratchBytes)
+        XCTAssertNoThrow(try world.clone())
+        try world.step(seconds: 0.01)
+        XCTAssertEqual(try world.transform(of: ball).position.x, 0.02, accuracy: 0.001)
+    }
+
+    func testOverflowAdmissionAndCloneReleaseBothCharges() throws {
+        let unit = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld
+        let budget = try PhysicsScratchBudget(limitBytes: 3 * unit)
+        do {
+            let world = try PhysicsWorld(maxBodies: 2, scheduling: .serial, scratchBudget: budget)
+            try world.reserveScratchOverflow()
+            try world.reserveScratchOverflow()
+            XCTAssertEqual(budget.reservedBytes, 2 * unit)
+            XCTAssertThrowsError(try world.clone())
+            XCTAssertEqual(budget.reservedBytes, 2 * unit)
+            let second = try PhysicsWorld(maxBodies: 1, scheduling: .serial, scratchBudget: budget)
+            XCTAssertThrowsError(try second.reserveScratchOverflow())
+            try world.step(seconds: 0.01)
+            try second.step(seconds: 0.01)
+        }
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
+    func testRealContactFracturesWithoutDebrisSlots() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        try world.enableContactEvents()
+        let assembly = try BreakableAssembly(world: world, position: .zero, halfExtent: [1, 1, 1],
+            fragments: [.init(offset: .zero, halfExtent: [0.5, 0.5, 0.5], mass: 1)],
+            fractureImpulse: 1, fragmentLifetime: 1)
+        let ball = try world.createSphere(position: [0, 1.49, 0], radius: 0.5, motion: .dynamic)
+        try world.applyImpulse([0, -3, 0], to: ball)
+        try world.step(seconds: 0.01)
+        let event = try XCTUnwrap(world.drainContactEvents().events.first)
+        XCTAssertTrue(try assembly.impact(contact: event, effectiveMass: 1, fragmentGrant: 0))
+        XCTAssertFalse(try assembly.impact(contact: event, effectiveMass: 1))
+        _ = try world.createSphere(position: .zero, radius: 0.2, motion: .dynamic)
+    }
+}

@@ -178,3 +178,55 @@ extension InteractionSimulation {
         try await stream.update([])
     }
 }
+
+
+extension InteractionSimulation {
+    /// Deterministic budget replay for optional sector and physics owners.
+    static func verifyOptionalWork() async throws {
+        typealias Stream = WorldSectorStream<Int, Int>
+        guard let origin = WorldPosition(meters: .zero),
+              let stream = Stream(maximumSectors: 2, maximumSectorBytes: 10,
+                                  maximumResidentBytes: 20, maximumConcurrentLoads: 1, load: { $0.id }),
+              let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
+                  maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
+                  maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
+                  maximumTotalLogicalBytes: 100, maximumLiveLeaseCount: 8),
+              let configuration = ResourcePressurePolicy.Configuration(budgetLimits: limits,
+                  engineEstimateThresholds: .init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)!,
+                  maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
+                  minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false),
+              let orchestrator = OptionalWorkOrchestrator(maximumPhysicsBodies: 1, maximumPhysicsChanges: 1,
+                                                           cpuWarningRatio: 0.8, cpuCriticalRatio: 1) else {
+            throw Failure.invalidFixture
+        }
+        let ledger = ResourceResidencyBudget(limits: limits)
+        var policy = ResourcePressurePolicy(configuration: configuration)
+        let pressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                              monotonicTimeNanoseconds: 1))
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        let mandatory = try world.createBox(position: [0, -2, 0], halfExtent: [1, 0.5, 1], motion: .stationary)
+        let lod = try OptionalPhysicsLOD<Int>(world: world, maximumEntries: 1)
+        try lod.register(1, position: .zero, halfExtent: [0.1, 0.1, 0.1])
+        let request = Stream.Request(id: 1, origin: origin, residentBytes: 10)
+        guard let normal = orchestrator.plan(pressure: pressure, cpuRatio: 0.5, activePhysics: 0,
+                                             physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+              normal.streamingAdmissionBytes == 10 else { throw Failure.verificationFailed }
+        let admitted = try lod.update(observer: .zero,
+                                      grant: .init(maxActive: normal.physicsMaxActive,
+                                                   maxChanges: normal.physicsMaxChanges))
+        guard admitted.active == 1 else { throw Failure.verificationFailed }
+        try await stream.update([request])
+        await stream.waitForLoads()
+        guard await stream.payload(for: request) == 1,
+              let stressed = orchestrator.plan(pressure: pressure, cpuRatio: 1.2, activePhysics: 1,
+                                                physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+              stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
+        let reduced = try lod.update(observer: .zero,
+                                     grant: .init(maxActive: stressed.physicsMaxActive,
+                                                  maxChanges: stressed.physicsMaxChanges))
+        guard reduced.active == 0, try world.transform(of: mandatory).position.y == -2 else {
+            throw Failure.verificationFailed
+        }
+        try await stream.update([])
+    }
+}

@@ -74,3 +74,6 @@ The [streamed sample](../../Samples/NativeWindow/SectorRoute.swift) derives a lo
 | **Total** | **4,500** |
 
 Treat these earlier initial envelopes as hypotheses to revisit on the new target, not reserved allocations or a guaranteed process footprint. The 32 GB is shared system memory, not an exclusive GPU budget. Compare process physical footprint, Metal allocation telemetry and system memory pressure together.
+
+[ADR 0170](../adr/0170-physics-gameplay-and-reserves.md) covers post-step
+contacts, controllers, ragdolls, optional collision detail and scratch recovery.

@@ -68,6 +68,7 @@ do {
         try SnapshotInteractionLab.verify()
         try InteractionSimulation.verify()
         try await InteractionSimulation.verifyStreamedCollision()
+        try await InteractionSimulation.verifyOptionalWork()
         print("Snapshot interaction check passed.")
         exit(EXIT_SUCCESS)
     }

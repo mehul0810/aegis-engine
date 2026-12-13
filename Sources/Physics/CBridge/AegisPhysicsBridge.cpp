@@ -5,8 +5,12 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <tuple>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/CastResult.h>
@@ -67,25 +71,59 @@ public:
     bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override { return a == 1 || uint8(b) == 1; }
 };
 struct Record { BodyID native; int motion; float mass; };
-struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; };
+struct JointRecord { Ref<TwoBodyConstraint> constraint; uint64_t bodyA; uint64_t bodyB; };
+static std::atomic<uint64_t> next_joint{1};
+struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; float floorSnap; };
 // Updates and controller calls are serialized by the world. Jolt orders
 // temporary allocations and releases even when jobs change threads.
 class WorldScratch final : public TempAllocator {
     // Reserve the arena in the same checked, throwing allocation as its world.
     // A failed reservation is caught by create_world before Jolt starts an update.
     alignas(JPH_RVECTOR_ALIGNMENT) uint8_t arena[AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES];
-    size_t used = 0;
+    struct Reserve {
+        alignas(JPH_RVECTOR_ALIGNMENT) uint8_t bytes[AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES];
+    };
+    std::unique_ptr<Reserve> reserve;
+    size_t used = 0, spilled = 0;
+    size_t primaryLimit = sizeof(arena);
 
     static size_t aligned(uint bytes) {
         return AlignUp(size_t(bytes), size_t(JPH_RVECTOR_ALIGNMENT));
     }
 public:
-    size_t peak = 0;
+    size_t peak = 0, reservePeak = 0;
+    ~WorldScratch() override {
+        if (reserve) {
+            reserve.reset();
+            release_world_slot();
+        }
+    }
+    bool fundReserve() {
+        if (reserve || !reserve_world_slot()) return false;
+        try {
+            reserve.reset(new Reserve);
+            return true;
+        } catch (...) {
+            release_world_slot();
+            return false;
+        }
+    }
+    void setLimit(size_t bytes) { primaryLimit = std::min(bytes, sizeof(arena)); }
     void *Allocate(uint bytes) override {
         if (!bytes) return nullptr;
         const size_t length = aligned(bytes);
         // Jolt cannot unwind an in-flight job or accept a failed allocation.
         // Preserve its hard capacity and LIFO guards rather than corrupting state.
+        // Keep nested allocations on the same stack until the spill unwinds.
+        // No allocation or reservation on worker threads.
+        if (reserve && (spilled || length > primaryLimit - used)) {
+            if (length > sizeof(arena) - spilled) std::terminate();
+            void *block = reserve->bytes + spilled;
+            spilled += length;
+            reservePeak = std::max(reservePeak, spilled);
+            peak = std::max(peak, used + spilled);
+            return block;
+        }
         if (length > sizeof(arena) - used) std::terminate();
         void *block = arena + used;
         used += length;
@@ -95,6 +133,11 @@ public:
     void Free(void *block, uint bytes) override {
         if (!block && !bytes) return;
         const size_t length = aligned(bytes);
+        if (spilled) {
+            if (length > spilled || block != reserve->bytes + (spilled - length)) std::terminate();
+            spilled -= length;
+            return;
+        }
         if (length > used || block != arena + (used - length)) std::terminate();
         used -= length;
     }
@@ -158,16 +201,73 @@ struct PhysicsWorkers {
     }
 };
 
+// Jolt invokes these callbacks under body locks, potentially on solver workers.
+// Copy values only. Never call back into the game or acquire the world mutex here.
+struct ContactBuffer final : public ContactListener {
+    struct Slot { BodyID id; uint64_t token = 0; bool sensor = false; };
+    Slot previous[256];
+    std::mutex mutex;
+    const uint32_t capacity;
+    std::unique_ptr<AegisContact[]> events;
+    uint32_t count = 0, discarded = 0;
+    uint64_t step = 0;
+
+    explicit ContactBuffer(uint32_t limit) : capacity(limit), events(new AegisContact[limit]) {}
+
+    void append(AegisContact event) {
+        std::lock_guard guard(mutex);
+        if (!event.a || !event.b || count == capacity) {
+            if (discarded != UINT32_MAX) ++discarded;
+            return;
+        }
+        event.step = step;
+        events[count++] = event;
+    }
+    void report(const Body &a, const Body &b, const ContactManifold &m, uint32_t phase) {
+        const auto p = m.mRelativeContactPointsOn1.empty() ? m.mBaseOffset : m.GetWorldSpaceContactPointOn1(0);
+        const Vec3 n = m.mWorldSpaceNormal;
+        const float speed = (a.GetPointVelocity(p) - b.GetPointVelocity(p)).Dot(n);
+        if (!std::isfinite(speed) || !std::isfinite(m.mPenetrationDepth) ||
+            !std::isfinite(p.GetX()) || !std::isfinite(p.GetY()) || !std::isfinite(p.GetZ()) ||
+            !std::isfinite(n.GetX()) || !std::isfinite(n.GetY()) || !std::isfinite(n.GetZ())) {
+            append({});
+            return;
+        }
+        append({a.GetUserData(), b.GetUserData(), 0, m.mSubShapeID1.GetValue(), m.mSubShapeID2.GetValue(),
+                phase, {float(p.GetX()), float(p.GetY()), float(p.GetZ())},
+                {n.GetX(), n.GetY(), n.GetZ()}, std::max(0.0f, speed), m.mPenetrationDepth,
+                a.IsSensor() || b.IsSensor()});
+    }
+    void OnContactAdded(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &) override {
+        report(a, b, m, 0);
+    }
+    void OnContactPersisted(const Body &a, const Body &b, const ContactManifold &m, ContactSettings &) override {
+        report(a, b, m, 1);
+    }
+    void OnContactRemoved(const SubShapeIDPair &pair) override {
+        const auto a = pair.GetBody1ID(), b = pair.GetBody2ID();
+        // The body may already have been removed or its slot reused.
+        if (a.GetIndex() >= 256 || b.GetIndex() >= 256) { append({}); return; }
+        const Slot &left = previous[a.GetIndex()], &right = previous[b.GetIndex()];
+        if (left.id != a || right.id != b) { append({}); return; }
+        append({left.token, right.token, 0, pair.GetSubShapeID1().GetValue(), pair.GetSubShapeID2().GetValue(),
+                2, {}, {}, 0, 0, left.sensor || right.sensor});
+    }
+};
+
 struct AegisPhysicsWorld {
     Layers layers;
     PairFilter pairs;
     BroadFilter filter;
     WorldScratch temporary;
     JobSystemSingleThreaded jobs{cMaxPhysicsJobs};
+    std::unique_ptr<ContactBuffer> contacts;
     PhysicsSystem system;
     PhysicsWorkers workers;
     std::mutex mutex;
     std::unordered_map<uint64_t, Record> bodies;
+    std::unordered_map<uint64_t, JointRecord> joints;
+    std::unordered_map<uint64_t, uint32_t> chainMembership;
     std::unordered_map<uint64_t, CharacterRecord> characters;
     CharacterVsCharacterCollisionSimple characterCollisions;
     uint32_t maximum;
@@ -183,6 +283,9 @@ struct AegisPhysicsWorld {
         characters.reserve(characterLimit);
     }
     ~AegisPhysicsWorld() {
+        system.SetContactListener(nullptr);
+        for (auto &entry : joints) system.RemoveConstraint(entry.second.constraint);
+        joints.clear();
         for (const auto &entry : characters)
             characterCollisions.Remove(entry.second.native.GetPtr());
         characters.clear();
@@ -263,6 +366,21 @@ AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gra
     if (maximum < 1 || maximum > 256 || !valid_vector(gravity, 1000)) return nullptr;
     if (!register_jolt()) return nullptr;
     return create_world(maximum, 16, gravity, out_result).release();
+}
+int aegis_physics_fund_reserve(AegisPhysicsWorld *world) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    return !world->failed && world->temporary.fundReserve();
+}
+void aegis_physics_scratch_limit(AegisPhysicsWorld *world, uint32_t bytes) {
+    if (!world || !bytes) return;
+    std::lock_guard guard(world->mutex);
+    world->temporary.setLimit(bytes);
+}
+uint32_t aegis_physics_reserve_peak(AegisPhysicsWorld *world) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    return uint32_t(world->temporary.reservePeak);
 }
 uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world) {
     if (!world) return 0;
@@ -384,6 +502,9 @@ int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t value) {
     auto it = world->bodies.find(value);
     if (it == world->bodies.end() || world->failed) return 0;
     auto &interface = world->system.GetBodyInterface();
+    if (world->chainMembership.count(value)) return 0;
+    for (const auto &entry : world->joints)
+        if (entry.second.bodyA == value || entry.second.bodyB == value) return 0;
     if (it->second.motion == 0) wake_neighbors(interface, it->second.native);
     interface.RemoveBody(it->second.native);
     interface.DestroyBody(it->second.native);
@@ -445,6 +566,41 @@ int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t value,
     interface.AddImpulse(id, kick, position);
     return 1;
 }
+int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t value,
+    const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count) {
+    if (!world || !impulses || !points || count == 0 || count > 4) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!valid_vector(impulses[i], 100000) || !valid_vector(points[i], 100000)) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(value);
+    if (it == world->bodies.end() || it->second.motion != 1 || world->failed) return 0;
+    auto &interface = world->system.GetBodyInterface();
+    auto id = it->second.native;
+    auto linear = interface.GetLinearVelocity(id);
+    auto angular = interface.GetAngularVelocity(id);
+    const auto center = interface.GetCenterOfMassPosition(id);
+    const auto inverse = interface.GetInverseInertia(id);
+    double x = linear.GetX(), y = linear.GetY(), z = linear.GetZ();
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &impulse = impulses[i];
+        const auto &point = points[i];
+        x += double(impulse.x) / it->second.mass;
+        y += double(impulse.y) / it->second.mass;
+        z += double(impulse.z) / it->second.mass;
+        Vec3 kick(impulse.x, impulse.y, impulse.z);
+        Vec3 lever(RVec3(point.x, point.y, point.z) - center);
+        angular += inverse.Multiply3x3(lever.Cross(kick));
+        double ax = angular.GetX(), ay = angular.GetY(), az = angular.GetZ();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)
+            || x*x + y*y + z*z > 250000.0
+            || !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)
+            || ax*ax + ay*ay + az*az > 250000.0) return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        interface.AddImpulse(id, Vec3(impulses[i].x, impulses[i].y, impulses[i].z),
+                             RVec3(points[i].x, points[i].y, points[i].z));
+    return 1;
+}
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsTransform *out) {
     if (!world || !out) return 0;
     std::lock_guard guard(world->mutex);
@@ -457,6 +613,41 @@ int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t value, AegisPhysi
             {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}};
     return 1;
 }
+int aegis_physics_start_contacts(AegisPhysicsWorld *world, uint32_t capacity) {
+    if (!world || !capacity || capacity > 4096) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed || world->contacts) return 0;
+    try {
+        world->contacts = std::make_unique<ContactBuffer>(capacity);
+        world->system.SetContactListener(world->contacts.get());
+        for (const auto &entry : world->bodies) {
+            const auto &body = entry.second;
+            world->contacts->previous[body.native.GetIndex()] = {body.native, entry.first, body.motion == 3};
+        }
+        return 1;
+    } catch (const std::bad_alloc &) { return 0; }
+}
+
+uint32_t aegis_physics_drain_contacts(AegisPhysicsWorld *world, AegisContact *events,
+                                      uint32_t capacity, uint32_t *discarded) {
+    if (!world || !events || !discarded) return 0;
+    std::lock_guard guard(world->mutex);
+    if (!world->contacts) return 0;
+    auto &buffer = *world->contacts;
+    const uint32_t count = buffer.discarded || capacity < buffer.count ? 0 : buffer.count;
+    *discarded = uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(buffer.discarded) + buffer.count - count));
+    if (count) {
+        std::copy_n(buffer.events.get(), count, events);
+        auto key = [](const AegisContact &e) {
+            return std::tie(e.step, e.a, e.b, e.subA, e.subB, e.phase, e.point.x, e.point.y, e.point.z,
+                            e.normal.x, e.normal.y, e.normal.z, e.closingSpeed, e.penetration);
+        };
+        std::sort(events, events + count, [&](const auto &a, const auto &b) { return key(a) < key(b); });
+    }
+    buffer.count = buffer.discarded = 0;
+    return count;
+}
+
 uint32_t aegis_physics_reserved_workers(AegisPhysicsWorld *world) {
     if (!world) return 0;
     std::lock_guard guard(world->mutex);
@@ -485,7 +676,16 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
         jobs = world->workers.pool.get();
         *workers_used = world->workers.count;
     }
+    if (world->contacts) ++world->contacts->step;
     auto result = uint32_t(world->system.Update(seconds, 1, &world->temporary, jobs));
+    if (world->contacts) {
+        auto &buffer = *world->contacts;
+        for (const auto &entry : world->bodies) {
+            const auto &body = entry.second;
+            buffer.previous[body.native.GetIndex()] = {body.native, entry.first, body.motion == 3};
+        }
+        if (result != 0) buffer.count = 0;
+    }
     if (result != 0) world->failed = true;
     return result;
 }
@@ -536,8 +736,17 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
     if (!character) return 0;
     character->SetCharacterVsCharacterCollision(&world->characterCollisions);
     world->characterCollisions.Add(character.GetPtr());
-    world->characters.emplace(token, CharacterRecord{character, step_height});
+    world->characters.emplace(token, CharacterRecord{character, step_height, std::max(0.08f, step_height)});
     return token;
+}
+
+int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t value, float distance) {
+    if (!world || !std::isfinite(distance) || distance < 0 || distance > 0.8f) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->characters.find(value);
+    if (world->failed || it == world->characters.end()) return 0;
+    it->second.floorSnap = distance;
+    return 1;
 }
 
 int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
@@ -575,7 +784,7 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
     character.SetRotation(Quat::sRotation(Vec3::sAxisY(), heading_radians));
 
     CharacterVirtual::ExtendedUpdateSettings update;
-    update.mStickToFloorStepDown = Vec3(0, -std::max(0.08f, it->second.stepHeight), 0);
+    update.mStickToFloorStepDown = Vec3(0, -it->second.floorSnap, 0);
     update.mWalkStairsStepUp = Vec3(0, it->second.stepHeight, 0);
     update.mWalkStairsStepDownExtra = Vec3(0, -it->second.stepHeight, 0);
     auto broadPhase = world->system.GetDefaultBroadPhaseLayerFilter(1);
@@ -653,7 +862,7 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
     if (!world || (count && (!old_ids || !new_ids))) return nullptr;
     try {
         std::lock_guard guard(world->mutex);
-        if (world->failed || count != world->bodies.size() || !world->characters.empty()) return nullptr;
+        if (world->failed || count != world->bodies.size() || !world->characters.empty() || !world->joints.empty() || !world->chainMembership.empty()) return nullptr;
         // Ensure every ID appears exactly once before constructing anything.
         std::unordered_map<uint64_t, bool> seen;
         for (uint32_t i = 0; i < count; ++i) {
@@ -764,6 +973,27 @@ int aegis_physics_overlap_dynamic(AegisPhysicsWorld *world, uint64_t value, Aegi
         std::isfinite(out->normal.y) && std::isfinite(out->normal.z);
 }
 
+class SolidFilter final : public BodyFilter {
+public:
+    bool ShouldCollideLocked(const Body &body) const override { return !body.IsSensor(); }
+};
+
+int aegis_physics_capsule_clear(AegisPhysicsWorld *world, AegisPhysicsVector feet,
+                                float radius, float halfHeight) {
+    if (!world || !valid_vector(feet, 100000) || !(radius >= 0.15f && radius <= 0.8f)
+        || !(halfHeight >= 0.1f && halfHeight <= 1.2f)) return -1;
+    std::lock_guard guard(world->mutex);
+    if (world->failed) return -1;
+    CapsuleShape shape(halfHeight, radius);
+    shape.SetEmbedded();
+    ClosestHitCollisionCollector<CollideShapeCollector> collector;
+    RVec3 center(feet.x, feet.y + radius + halfHeight, feet.z);
+    world->system.GetNarrowPhaseQuery().CollideShape(&shape, Vec3::sOne(),
+        RMat44::sTranslation(center), CollideShapeSettings(), RVec3::sZero(), collector,
+        BroadPhaseLayerFilter(), ObjectLayerFilter(), SolidFilter());
+    return !collector.HadHit() || collector.mHit.mPenetrationDepth <= 0.0001f;
+}
+
 class RayMotionFilter final : public BodyFilter, public BroadPhaseLayerFilter {
 public:
     explicit RayMotionFilter(uint32_t selected) : mask(selected) {}
@@ -802,4 +1032,120 @@ int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
     out->normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
     return std::isfinite(out->fraction) && std::isfinite(out->normal.x) &&
            std::isfinite(out->normal.y) && std::isfinite(out->normal.z);
+}
+
+
+// Connect two dynamic bodies through a world-space swing/twist frame.
+uint64_t aegis_physics_add_joint(AegisPhysicsWorld *world, uint64_t a, uint64_t b,
+    AegisPhysicsVector point, AegisPhysicsVector twist, AegisPhysicsVector plane,
+    float swing, float twistMin, float twistMax) {
+    if (!world || !valid_vector(point, 100000) || !valid_vector(twist, 1) || !valid_vector(plane, 1)
+        || !std::isfinite(swing) || swing < 0 || swing > JPH_PI
+        || !std::isfinite(twistMin) || !std::isfinite(twistMax)
+        || twistMin < -JPH_PI || twistMax > JPH_PI || twistMin > twistMax || a == b) return 0;
+    Vec3 axis(twist.x, twist.y, twist.z), other(plane.x, plane.y, plane.z);
+    if (std::abs(axis.LengthSq() - 1) > 0.001f || std::abs(other.LengthSq() - 1) > 0.001f
+        || std::abs(axis.Dot(other)) > 0.001f) return 0;
+    std::lock_guard guard(world->mutex);
+    auto left = world->bodies.find(a), right = world->bodies.find(b);
+    if (world->failed || world->joints.size() >= 64 || left == world->bodies.end()
+        || right == world->bodies.end() || left->second.motion != 1 || right->second.motion != 1) return 0;
+    BodyID ids[] = {left->second.native, right->second.native};
+    BodyLockMultiWrite bodyLock(world->system.GetBodyLockInterface(), ids, 2);
+    Body *bodyA = bodyLock.GetBody(0), *bodyB = bodyLock.GetBody(1);
+    if (!bodyA || !bodyB) return 0;
+    RVec3 anchor(point.x, point.y, point.z);
+    if ((anchor - bodyA->GetCenterOfMassPosition()).LengthSq() > 10000
+        || (anchor - bodyB->GetCenterOfMassPosition()).LengthSq() > 10000) return 0;
+    SwingTwistConstraintSettings settings;
+    settings.mPosition1 = settings.mPosition2 = anchor;
+    settings.mTwistAxis1 = settings.mTwistAxis2 = axis;
+    settings.mPlaneAxis1 = settings.mPlaneAxis2 = other;
+    settings.mNormalHalfConeAngle = settings.mPlaneHalfConeAngle = swing;
+    settings.mTwistMinAngle = twistMin;
+    settings.mTwistMaxAngle = twistMax;
+    uint64_t token = 0;
+    bool registered = false;
+    try {
+        Ref<TwoBodyConstraint> joint = settings.Create(*bodyA, *bodyB);
+        if (!joint) return 0;
+        token = next_joint.load(std::memory_order_relaxed);
+        while (token != UINT64_MAX &&
+               !next_joint.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
+        if (token == UINT64_MAX) return 0;
+        world->joints.emplace(token, JointRecord{joint, a, b});
+        registered = true;
+        bodyLock.ReleaseLocks();
+        world->system.AddConstraint(joint);
+        return token;
+    } catch (const std::bad_alloc &) {
+        if (registered) world->joints.erase(token);
+        return 0;
+    }
+}
+
+int aegis_physics_remove_joint(AegisPhysicsWorld *world, uint64_t joint) {
+    if (!world) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->joints.find(joint);
+    if (world->failed || it == world->joints.end()) return 0;
+    world->system.RemoveConstraint(it->second.constraint);
+    world->joints.erase(it);
+    return 1;
+}
+
+#include <Jolt/Physics/Collision/GroupFilterTable.h>
+
+// One subgroup suppresses all self-collisions for the authored chain.
+static std::atomic<uint32_t> next_chain{1};
+
+uint32_t aegis_physics_make_chain(AegisPhysicsWorld *world, const uint64_t *tokens, uint32_t count) {
+    if (!world || !tokens || count < 2 || count > 64) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto it = world->bodies.find(tokens[i]);
+        if (it == world->bodies.end() || it->second.motion != 1 ||
+            world->chainMembership.find(tokens[i]) != world->chainMembership.end()) return 0;
+        for (uint32_t j = 0; j < i; ++j) if (tokens[i] == tokens[j]) return 0;
+    }
+    uint32_t group = next_chain.load(std::memory_order_relaxed);
+    while (group != UINT32_MAX &&
+           !next_chain.compare_exchange_weak(group, group + 1, std::memory_order_relaxed)) {}
+    if (group == UINT32_MAX) return 0;
+    try {
+        Ref<GroupFilterTable> filter = new GroupFilterTable(1);
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.emplace(tokens[i], group);
+        auto &interface = world->system.GetBodyInterface();
+        for (uint32_t i = 0; i < count; ++i) {
+            BodyID id = world->bodies.at(tokens[i]).native;
+            interface.SetCollisionGroup(id, CollisionGroup(filter, group, 0));
+            interface.InvalidateContactCache(id);
+            interface.ActivateBody(id);
+        }
+        return group;
+    } catch (const std::bad_alloc &) {
+        for (uint32_t i = 0; i < count; ++i) world->chainMembership.erase(tokens[i]);
+        return 0;
+    }
+}
+
+int aegis_physics_release_chain(AegisPhysicsWorld *world, uint32_t group) {
+    if (!world || !group) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed) return 0;
+    bool found = false;
+    auto &interface = world->system.GetBodyInterface();
+    for (auto it = world->chainMembership.begin(); it != world->chainMembership.end();) {
+        if (it->second != group) { ++it; continue; }
+        auto body = world->bodies.find(it->first);
+        if (body == world->bodies.end()) return 0;
+        BodyID id = body->second.native;
+        interface.SetCollisionGroup(id, CollisionGroup());
+        interface.InvalidateContactCache(id);
+        interface.ActivateBody(id);
+        it = world->chainMembership.erase(it);
+        found = true;
+    }
+    return found;
 }
