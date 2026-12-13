@@ -13,6 +13,13 @@ public enum GLTFStaticMeshCompilerError: Error, Equatable {
     case unsupported
     case invalidGeometry
 }
+
+private struct LinearMaterialImageCacheKey: Hashable {
+    let imageIndex: Int
+    /// Nil identifies the unmodified linear image used by material data and unit-strength normals.
+    let normalScale: Double?
+}
+
 public enum GLTFStaticMeshCompiler {
     public static let maximumInputBytes = 24 * 1024 * 1024
     public static let maximumBufferBytes = 16 * 1024 * 1024
@@ -566,7 +573,7 @@ public enum GLTFStaticMeshCompiler {
         }
         var usedTextures = Set<Int>()
         var baseColorCache: [Int: SceneMesh.BaseColor] = [:]
-        var materialDataCache: [Int: SceneMesh.LinearTexture] = [:]
+        var materialDataCache: [LinearMaterialImageCacheKey: SceneMesh.LinearTexture] = [:]
         var decodedBaseColorBytes = 0
         var decodedMaterialDataBytes = 0
         let materials = try raw.map { item in
@@ -593,7 +600,8 @@ public enum GLTFStaticMeshCompiler {
                 }
                 let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
                 let texture = textureSources[textureIndex]
-                guard samplers[texture.sampler] == minFilter, materialDataCache[texture.image] == nil else {
+                guard samplers[texture.sampler] == minFilter,
+                      !materialDataCache.keys.contains(where: { $0.imageIndex == texture.image }) else {
                     throw GLTFStaticMeshCompilerError.unsupported
                 }
                 let imageIndex = texture.image
@@ -630,7 +638,8 @@ public enum GLTFStaticMeshCompiler {
                 }
                 let imageIndex = texture.image
                 usedTextures.insert(textureIndex)
-                if let cached = materialDataCache[imageIndex] {
+                let cacheKey = LinearMaterialImageCacheKey(imageIndex: imageIndex, normalScale: nil)
+                if let cached = materialDataCache[cacheKey] {
                     metallicRoughnessMap = cached
                 } else {
                     let image = images[imageIndex]
@@ -643,7 +652,7 @@ public enum GLTFStaticMeshCompiler {
                         throw GLTFStaticMeshCompilerError.tooLarge
                     }
                     decodedMaterialDataBytes = total.partialValue
-                    materialDataCache[imageIndex] = decoded
+                    materialDataCache[cacheKey] = decoded
                     metallicRoughnessMap = decoded
                 }
             } else {
@@ -652,8 +661,11 @@ public enum GLTFStaticMeshCompiler {
             let normalMap: SceneMesh.LinearTexture?
             if let textureInfo = material["normalTexture"] {
                 let info = try object(textureInfo, allowed: ["index", "texCoord", "scale"], required: ["index"])
+                let scale = try info["scale"].map(number) ?? 1
+                // The current RGBA8 material path can bake affine XY scaling without
+                // clamping only when the magnitude stays within one.
                 guard (try optionalInteger(info["texCoord"]) ?? 0) == 0,
-                      (try info["scale"].map(number) ?? 1) == 1 else {
+                      abs(scale) <= 1 else {
                     throw GLTFStaticMeshCompilerError.unsupported
                 }
                 let textureIndex = try accessorIndex(info["index"], count: textureSources.count)
@@ -663,20 +675,23 @@ public enum GLTFStaticMeshCompiler {
                 }
                 let imageIndex = texture.image
                 usedTextures.insert(textureIndex)
-                if let cached = materialDataCache[imageIndex] {
+                let cacheKey = LinearMaterialImageCacheKey(
+                    imageIndex: imageIndex, normalScale: scale == 1 ? nil : scale)
+                if let cached = materialDataCache[cacheKey] {
                     normalMap = cached
                 } else {
                     let image = images[imageIndex]
                     let decoded = try decodeLinearTexture(
                         image.data, mimeType: image.mimeType,
-                        remainingDecodedBytes: Self.maximumDecodedMaterialDataBytes - decodedMaterialDataBytes
+                        remainingDecodedBytes: Self.maximumDecodedMaterialDataBytes - decodedMaterialDataBytes,
+                        normalScale: scale
                     )
                     let total = decodedMaterialDataBytes.addingReportingOverflow(decoded.rgba.count)
                     guard !total.overflow, total.partialValue <= Self.maximumDecodedMaterialDataBytes else {
                         throw GLTFStaticMeshCompilerError.tooLarge
                     }
                     decodedMaterialDataBytes = total.partialValue
-                    materialDataCache[imageIndex] = decoded
+                    materialDataCache[cacheKey] = decoded
                     normalMap = decoded
                 }
             } else {
@@ -825,7 +840,8 @@ public enum GLTFStaticMeshCompiler {
     }
 
     private static func decodeLinearTexture(_ data: Data, mimeType: String,
-                                            remainingDecodedBytes: Int) throws -> SceneMesh.LinearTexture {
+                                            remainingDecodedBytes: Int,
+                                            normalScale: Double? = nil) throws -> SceneMesh.LinearTexture {
         guard mimeType == "image/png", data.count >= 26, data[24] == 8,
               data[25] == 2 || data[25] == 6 else {
             throw GLTFStaticMeshCompilerError.unsupported
@@ -857,8 +873,24 @@ public enum GLTFStaticMeshCompiler {
               cgImage.bitsPerComponent == 8,
               let sourceColorSpace = cgImage.colorSpace,
               sourceColorSpace.model == .rgb, sourceColorSpace.numberOfComponents == 3,
-              let rgba = linearRGBA8Pixels(from: cgImage, width: width, height: height) else {
+              var rgba = linearRGBA8Pixels(from: cgImage, width: width, height: height) else {
             throw GLTFStaticMeshCompilerError.unsupported
+        }
+        if let normalScale, normalScale != 1 {
+            // Store the scaled tangent X/Y vectors as linear data. Metal normalizes
+            // after trilinear filtering, so the affine scale commutes with mip sampling.
+            for offset in stride(from: 0, to: rgba.count, by: 4) {
+                for channel in 0..<2 {
+                    let sample = Double(rgba[offset + channel]) / 255.0
+                    let scaled = (sample * 2.0 - 1.0) * normalScale
+                    let encoded = ((scaled * 0.5 + 0.5) * 255.0)
+                        .rounded(.toNearestOrAwayFromZero)
+                    guard (0...255).contains(encoded) else {
+                        throw GLTFStaticMeshCompilerError.invalidGeometry
+                    }
+                    rgba[offset + channel] = UInt8(encoded)
+                }
+            }
         }
         // Read bounded decoded samples directly. Drawing through a Core Graphics context
         // can premultiply alpha or apply a color transform, both of which alter data channels.

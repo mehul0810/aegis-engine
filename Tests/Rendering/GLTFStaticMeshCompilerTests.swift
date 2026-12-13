@@ -233,7 +233,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         }
     }
 
-    private func normalFixture(green: UInt8 = 245, blue: UInt8 = 176,
+    private func normalFixture(green: UInt8 = 245, blue: UInt8 = 176, scale: Double = 1,
                                tangents: [[Float]]? = Array(repeating: [1, 0, 0, -1], count: 4)) throws -> [String: Any] {
         let png = try makePNG(width: 1, height: 1, rgba: [128, green, blue, 255])
         var root = try syntheticObject(baseColorImages: [png], firstTangents: tangents)
@@ -242,7 +242,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
         pbr.removeValue(forKey: "baseColorTexture")
         materials[0]["pbrMetallicRoughness"] = pbr
-        materials[0]["normalTexture"] = ["index": 0]
+        materials[0]["normalTexture"] = ["index": 0, "scale": scale]
         root["materials"] = materials
         return root
     }
@@ -271,10 +271,33 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(normalFixture(blue: 100))))
 
         var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
-        for info: [String: Any] in [["index": 2], ["index": 0, "texCoord": 1], ["index": 0, "scale": 0.5]] {
+        for info: [String: Any] in [["index": 2], ["index": 0, "texCoord": 1],
+                                    ["index": 0, "scale": 1.01], ["index": 0, "scale": -1.01]] {
             materials[0]["normalTexture"] = info
             root["materials"] = materials
             XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(root)))
+        }
+    }
+
+    func testNormalMapScaleIsBakedIntoLinearXYAndPreservedAcrossPackFormats() throws {
+        let cases: [(Double, [UInt8])] = [
+            (0.5, [128, 186, 176, 255]),
+            (0, [128, 128, 176, 255]),
+            (-0.5, [127, 69, 176, 255]),
+        ]
+        for (scale, expected) in cases {
+            let source = try normalFixture(scale: scale)
+            let sourceJSON = try json(source)
+            let (binaryRoot, binary) = try binaryData(from: source)
+            let jsonPack = try GLTFStaticMeshCompiler.compile(sourceJSON)
+            let glbPack = try GLTFStaticMeshCompiler.compileGLB(makeGLB(json(binaryRoot), binary: binary))
+            XCTAssertEqual(jsonPack, glbPack, "JSON and GLB paths must cook normal strength identically")
+
+            let jsonMesh = try StaticMeshPack.decode(jsonPack)
+            XCTAssertEqual(jsonMesh.materials[0].normalMap?.rgba, expected)
+            let binaryPack = try GLTFStaticMeshCompiler.compileBinary(sourceJSON)
+            XCTAssertEqual(try StaticMeshPack.decode(binaryPack), jsonMesh,
+                           "runtime binary round trips must preserve the cooked normal data")
         }
     }
 
@@ -507,7 +530,7 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
     func testNormalMapSubsetRejectsUnsupportedScaleTexCoordMissingTangentsAndNegativeZ() throws {
         let normal = try makePNG(width: 1, height: 1, rgba: [128, 128, 255, 255])
 
-        let badScale = try addingNormalMapImages([normal], to: syntheticObject(), scale: 0.5)
+        let badScale = try addingNormalMapImages([normal], to: syntheticObject(), scale: 1.5)
         XCTAssertThrowsError(try GLTFStaticMeshCompiler.compile(json(badScale))) {
             XCTAssertEqual($0 as? GLTFStaticMeshCompilerError, .unsupported)
         }
@@ -657,6 +680,10 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let normalRoot = try addingNormalMapImages([normalPNG], to: mappedRoot)
         let normalMappedMesh = try StaticMeshPack.decode(GLTFStaticMeshCompiler.compile(json(normalRoot)))
         XCTAssertEqual(normalMappedMesh.materials[0].normalMap?.rgba, normalPixels)
+        let reducedStrengthRoot = try addingNormalMapImages([normalPNG], to: mappedRoot, scale: 0)
+        let reducedStrengthMesh = try StaticMeshPack.decode(
+            GLTFStaticMeshCompiler.compile(json(reducedStrengthRoot)))
+        XCTAssertEqual(reducedStrengthMesh.materials[0].normalMap?.rgba, [128, 128, 180, 255])
 
         let layout = StreetLayout(footprint: Bounds([-25, -44], [25, 16]), buildings: [],
                                   playerStart: [1, 7], carStart: [1, 2], goal: [1, -32])
@@ -712,16 +739,31 @@ final class GLTFStaticMeshCompilerTests: XCTestCase {
         let scalarPixels = try render(scalarMesh)
         let mappedPixels = try render(mappedMesh)
         let normalMappedPixels = try render(normalMappedMesh)
+        let reducedStrengthPixels = try render(reducedStrengthMesh)
         XCTAssertEqual(normalMappedPixels.count, mappedPixels.count)
         var changedPixels = 0
         var maximumChannelDelta = 0
+        var normalMapChangedPixels = 0
+        var normalStrengthChangedPixels = 0
         for offset in stride(from: 0, to: scalarPixels.count, by: 4) {
             let delta = (0..<3).map { abs(Int(scalarPixels[offset + $0]) - Int(mappedPixels[offset + $0])) }.max() ?? 0
             if delta > 2 { changedPixels += 1 }
             maximumChannelDelta = max(maximumChannelDelta, delta)
+            let normalDelta = (0..<3).map {
+                abs(Int(normalMappedPixels[offset + $0]) - Int(mappedPixels[offset + $0]))
+            }.max() ?? 0
+            if normalDelta > 2 { normalMapChangedPixels += 1 }
+            let strengthDelta = (0..<3).map {
+                abs(Int(reducedStrengthPixels[offset + $0]) - Int(normalMappedPixels[offset + $0]))
+            }.max() ?? 0
+            if strengthDelta > 2 { normalStrengthChangedPixels += 1 }
         }
         XCTAssertGreaterThan(changedPixels, 25, "The imported linear map did not affect the rendered material pixels.")
         XCTAssertGreaterThan(maximumChannelDelta, 8)
+        XCTAssertGreaterThan(normalMapChangedPixels, 25,
+                             "The imported tangent-space normal map did not affect rendered pixels.")
+        XCTAssertGreaterThan(normalStrengthChangedPixels, 25,
+                             "Baked normalTexture.scale did not affect rendered pixels.")
     }
 
     func testEmbeddedOpaqueJPEGCompilesToBoundedBaseColorMap() throws {
