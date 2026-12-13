@@ -129,7 +129,9 @@ final class StreetMultiMaterialTests: XCTestCase {
                 let material = try XCTUnwrap(SceneMesh.Material(
                     handle: .init(rawValue: 12), linearColor: [0.28, 0.065, 0.018],
                     metallicRoughness: factors, clearcoatFactor: clearcoat,
-                    clearcoatRoughnessFactor: 0.12
+                    // Keep the GGX peak within this LDR target so factor interpolation
+                    // is measured before sRGB target clipping.
+                    clearcoatRoughnessFactor: 0.48
                 ))
                 let vertices = Self.vertices().map {
                     SceneMesh.Vertex(position: $0.position, normal: normal, uv: $0.uv)
