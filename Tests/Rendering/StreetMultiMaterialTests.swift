@@ -168,6 +168,33 @@ final class StreetMultiMaterialTests: XCTestCase {
             }
             XCTAssertGreaterThan(changedPixels, 25, "A nonzero clearcoat layer must affect visible material shading.")
             XCTAssertGreaterThan(largestDelta, 8)
+
+            // Test the layer equation before the SDR attachment clips highlights.
+            func radiance(_ factor: Float) throws -> [Float] {
+                let surface = try mesh(clearcoat: factor, normal: coatNormal)
+                let renderer = try StreetRenderer(device: device, color: ToneMapPass.sceneFormat,
+                                                  layout: .testStreet, decoration: surface, pointLight: nil)
+                let data = try readStreetPixels(renderer, device: device, scene: scene, linearHDR: true)
+                return data.withUnsafeBytes { bytes in
+                    bytes.bindMemory(to: Float16.self).map { Float($0) }
+                }
+            }
+            let bare = try radiance(0)
+            let half = try radiance(0.5)
+            let full = try radiance(1)
+            var maximumError: Float = 0
+            var maximumSignal: Float = 0
+            for index in bare.indices where index % 4 != 3 {
+                guard bare[index].isFinite, half[index].isFinite, full[index].isFinite else {
+                    return XCTFail("Nonfinite clearcoat radiance at component \(index)")
+                }
+                let expected = (bare[index] + full[index]) * 0.5
+                let error = abs(half[index] - expected) / max(1, abs(expected))
+                maximumError = max(maximumError, error)
+                maximumSignal = max(maximumSignal, abs(full[index] - bare[index]))
+            }
+            XCTAssertGreaterThan(maximumSignal, 0.01)
+            XCTAssertLessThan(maximumError, 0.002, "Half coat must interpolate linear HDR radiance.")
         }
     }
 

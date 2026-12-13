@@ -5,9 +5,13 @@ import Metal
 import XCTest
 
 func readStreetPixels(_ renderer: StreetRenderer, device: any MTLDevice, scene: SceneSnapshot,
-                      elapsed: Float? = nil, toneMap: ToneMapPass? = nil, usePlan: Bool = false) throws -> Data {
-    let size = 256, rowBytes = size * 4
-    let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm_srgb,
+                      elapsed: Float? = nil, toneMap: ToneMapPass? = nil, usePlan: Bool = false,
+                      linearHDR: Bool = false) throws -> Data {
+    // The planned readback and tone map both require an SDR destination.
+    precondition(!linearHDR || (toneMap == nil && !usePlan))
+    let size = 256, rowBytes = size * (linearHDR ? 8 : 4)
+    let format: MTLPixelFormat = linearHDR ? ToneMapPass.sceneFormat : .bgra8Unorm_srgb
+    let colorDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,
                                                                     width: size, height: size, mipmapped: false)
     colorDescriptor.usage = .renderTarget; colorDescriptor.storageMode = .private
     let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: StreetRenderer.depthFormat,
