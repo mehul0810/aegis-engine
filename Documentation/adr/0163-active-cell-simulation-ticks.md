@@ -65,3 +65,21 @@ same-workload throughput, tail latency, allocations and churn in a pinned game
 before qualifying a supported workload. Revisit the per-store limit and public
 API when component types, cross-sector activation and stable game identity have
 concrete consumers and matching budgets.
+
+## Typed component lookup
+
+Create one `EntitySimulation.Components<Value>(in: simulation)` per consumer
+column. Call `set(_:for:)` between ticks, then read `column[item.entity]` while
+iterating `tick.activeEntities`. This preserves selected cell and slot order
+without scanning the column. Reads check both owner and generation. A retained
+tick is a pose snapshot and does not snapshot components.
+
+Each column holds at most one entry per registry slot. The consumer bounds the
+number of columns and value sizes. Use lightweight values and remove them with
+`set(nil, for:)` before destruction if prompt release matters. Destroyed handles
+immediately read as absent, but their values can remain until overwritten or the
+column is released. Reference-type contents are outside tick rollback.
+
+The release scale test includes one sparse column lookup per active entity and
+one canceled destruction per tick alongside transfer and churn. Compare only
+runs of this same workload.

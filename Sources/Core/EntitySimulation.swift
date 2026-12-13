@@ -181,3 +181,34 @@ public final class EntitySimulation {
         _ = registry.setActivation(state.activation == .active ? .active : .dormant, for: handle)
     }
 }
+
+extension EntitySimulation {
+    /// Owner-serialized, consumer-owned component column. One entry per occupied
+    /// slot at most, including stale entries. Destroy invalidates reads immediately.
+    /// Storage is reclaimed on overwrite, explicit removal before destroy, or
+    /// column teardown. Use lightweight values, not lifetime-sensitive resources.
+    public final class Components<Value> {
+        private weak var owner: EntitySimulation?
+        private var entries: [Int: (entity: SimulationEntity, value: Value)] = [:]
+
+        public init(in simulation: EntitySimulation) {
+            owner = simulation
+        }
+
+        /// Pass nil to remove. Apply edits between ticks so a rejected mutation
+        /// batch cannot leave partial component writes from the update callback.
+        public func set(_ value: Value?, for entity: SimulationEntity) throws {
+            guard let owner, owner.registry.contains(entity.handle) else { throw Error.invalidEntity }
+            guard !owner.stepping else { throw Error.reentrantCall }
+            entries[entity.handle.slot] = value.map { (entity, $0) }
+        }
+
+        /// Join against tick.activeEntities in its existing stable order.
+        /// A tick retains its pose snapshot, while this lookup reads live data.
+        public subscript(entity: SimulationEntity) -> Value? {
+            guard owner?.registry.contains(entity.handle) == true,
+                  let entry = entries[entity.handle.slot], entry.entity == entity else { return nil }
+            return entry.value
+        }
+    }
+}

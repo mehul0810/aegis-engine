@@ -120,6 +120,42 @@ final class EntitySimulationTests: XCTestCase {
         XCTAssertEqual(result.tick.activeEntities.first?.localPosition.x, 0)
     }
 
+    func testColumnDoesNotKeepSimulationAlive() throws {
+        var owner: EntitySimulation? = try makeStore()
+        let column = EntitySimulation.Components<Int>(in: try XCTUnwrap(owner))
+        let entity = try XCTUnwrap(owner?.create(state(1, 1)))
+        try column.set(1, for: entity)
+        owner = nil
+        XCTAssertNil(column[entity])
+        XCTAssertThrowsError(try column.set(2, for: entity))
+    }
+
+    func testComponentsRespectOwnershipTickBoundaryAndRecycledSlots() throws {
+        let sim = try makeStore(1, candidates: 1)
+        let column = EntitySimulation.Components<Int>(in: sim)
+        let entity = try sim.create(state(1, 1))
+        let foreignStore = try makeStore()
+        let foreign = try foreignStore.create(state(1, 1))
+        try column.set(42, for: entity)
+        XCTAssertThrowsError(try column.set(7, for: foreign))
+        XCTAssertNil(column[foreign])
+        try sim.enqueueDestroy(entity)
+        _ = try sim.tick(seconds: 1 / 60, activeCells: [1], origin: position(0),
+                         maximumAxisOffsetMeters: 5) { tick in
+            XCTAssertEqual(tick.activeEntities.compactMap { column[$0.entity] }, [42])
+            XCTAssertThrowsError(try column.set(nil, for: entity))
+            return []
+        }
+        XCTAssertNil(column[entity])
+        let replacement = try sim.create(state(1, 1))
+        XCTAssertNil(column[replacement])
+        XCTAssertThrowsError(try column.set(3, for: entity))
+        try column.set(4, for: replacement)
+        XCTAssertEqual(column[replacement], 4)
+        try column.set(nil, for: replacement)
+        XCTAssertNil(column[replacement])
+    }
+
     func testTickScaleWithChurnAndCellTransfer() throws {
         let origin = try position(0)
         let near = try state(1, 1), other = try state(2, 2), far = try state(1_000_000, 3, .dormant)
@@ -127,19 +163,27 @@ final class EntitySimulationTests: XCTestCase {
             let sim = try EntitySimulation(capacity: registered, maximumCellsPerTick: 2,
                 maximumCandidatesPerTick: active, maximumMutationsPerTick: 1, maximumQueuedDestructions: 1)
             let traveler = try sim.create(near)
+            let tags = EntitySimulation.Components<Int>(in: sim)
+            try tags.set(1, for: traveler)
             for i in 1..<(registered - 1) { _ = try sim.create(i < active - 1 ? near : far) }
             var transient = try sim.create(near)
             var times: [Double] = []
             for index in 0..<120 {
+                var matches = 0
                 let start = DispatchTime.now().uptimeNanoseconds
+                try sim.enqueueDestroy(traveler)
+                let canceled = try sim.cancelQueuedDestructions()
                 try sim.enqueueDestroy(transient)
                 let result = try sim.tick(seconds: 1.0 / 60, activeCells: [1, 2], origin: origin,
-                    maximumAxisOffsetMeters: 5) { _ in
-                    [.set(traveler, index.isMultiple(of: 2) ? other : near)]
+                    maximumAxisOffsetMeters: 5) { tick in
+                    for item in tick.activeEntities { matches += tags[item.entity] ?? 0 }
+                    return [.set(traveler, index.isMultiple(of: 2) ? other : near)]
                 }
                 let old = transient
                 transient = try sim.create(near)
                 let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(matches, 1)
+                XCTAssertEqual(canceled, 1)
                 if index >= 20 { times.append(Double(elapsed) / 1e6) }
                 XCTAssertEqual(result.tick.candidatesExamined, active)
                 XCTAssertEqual(result.tick.activeEntities.count, active)
@@ -150,7 +194,7 @@ final class EntitySimulationTests: XCTestCase {
                 XCTAssertEqual(sim.count, registered)
             }
             let stats = try XCTUnwrap(FrameStatistics(milliseconds: times))
-            print("Entity ticks registered=\(registered) active=\(active) p95_ms=\(stats.p95Milliseconds) p99_ms=\(stats.p99Milliseconds)")
+            print("Entity ticks with component lookup and cancellation registered=\(registered) active=\(active) p95_ms=\(stats.p95Milliseconds) p99_ms=\(stats.p99Milliseconds)")
         }
     }
 
