@@ -18,6 +18,18 @@ class ParserCorpusRunnerTests(unittest.TestCase):
         output = "Suite Executed 3 tests, with 0 failures\nSelected tests Executed 8 tests, with 1 failure"
         self.assertEqual(RUNNER_MODULE.parse_test_summary(output), (8, 1))
 
+    def test_skipped_or_incomplete_aggregate_cannot_inherit_child_success(self):
+        for suffix in ("Executed 3 tests, with 1 test skipped and 0 failures", "Executed 3 tests,"):
+            report = "Executed 2 tests, with 0 failures\n" + suffix
+            self.assertEqual(RUNNER_MODULE.parse_test_summary(report), (None, None))
+
+    def test_multiple_bundles_keep_only_selected_totals(self):
+        header = "Test Suite 'Selected tests' passed at 12:00.\n  "
+        output = "Executed 3 tests, with 0 failures\n" + header + "Executed 3 tests, with 0 failures\n"
+        self.assertEqual(RUNNER_MODULE.parse_test_summary(output + header + "Executed 0 tests, with 0 failures"), (3, 0))
+        self.assertEqual(RUNNER_MODULE.parse_test_summary(output + header + "Executed 1 test, with 1 failure"), (4, 1))
+        self.assertEqual(RUNNER_MODULE.parse_test_summary(output + header + "Executed 2 tests, with 1 skipped"), (None, None))
+
     def test_missing_or_zero_test_summary_fails_closed(self) -> None:
         self.assertEqual(RUNNER_MODULE.parse_test_summary("Build complete!"), (None, None))
         self.assertEqual(RUNNER_MODULE.classify_suite_result(0, 0, 0, False), "failed")

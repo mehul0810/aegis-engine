@@ -45,29 +45,37 @@ SUITES = (
         "parserEdition": "v1",
         "testSuite": "SkinnedMeshPackTests",
     },
+    {"format": "Scene mesh catalog", "parserEdition": "aggregate admission", "testSuite": "SceneMeshAssetCatalogTests"},
+    {"format": "Radiance RGBE", "parserEdition": "unversioned", "testSuite": "RadianceEnvironmentImageTests"},
+    {"format": "Raw RGBA8", "parserEdition": "unversioned", "testSuite": "RawRGBA8RasterTests"},
+    {"format": "glTF/GLB", "parserEdition": "2.0 static subset",
+     "testSuite": "GLTFStaticMeshCompilerTests/test(GLBValidatesChunkStructureAndBinaryPadding|RejectsExternalResourcesTransformsTexturesAndBadRanges|BaseColorImageSubsetRejectsUnsupportedSamplingAlphaAndDecodeBudgets)"},
+    {"format": "Shader manifest", "parserEdition": "ABI and library identity",
+     "testSuite": "SceneSnapshotShaderLibraryLoaderTests/test(ManifestRejectsWrongABIAndShaderIdentity|RewritingManifestCannotBlessChangedLibrary)"},
 )
 
 SKIPPED_FORMATS = (
-    {
-        "format": "glTF/GLB static import",
-        "parserEdition": "glTF 2.0 static subset",
-        "reason": "Compiler and rendering regressions remain in the full test and asset-compiler checks; they are outside this versioned runtime-pack corpus.",
-    },
-    {
-        "format": "Radiance RGBE and raw RGBA8 files",
-        "parserEdition": "unversioned file formats",
-        "reason": "Focused parser and file-boundary tests remain in swift test; this corpus reports versioned scene and asset packs.",
-    },
+    {"format": "Metal hardware readback", "parserEdition": "device-specific",
+     "reason": "Separate full Swift and Metal checks own shader instantiation and rendering."},
 )
 
 
 def parse_test_summary(output: str) -> tuple[int | None, int | None]:
     """Return the final XCTest executed/failure totals, if SwiftPM reported them."""
-    matches = list(SUMMARY_PATTERN.finditer(output))
-    if not matches:
+    # SwiftPM can run multiple XCTest bundles. Later bundles with no matching
+    # tests must not erase the selected bundle's results. Count aggregates
+    # once and reject skipped or incomplete summaries, including the last one.
+    selected = re.findall(r"Test Suite 'Selected tests' (?:passed|failed)[^\n]*\n\s*([^\n]*)", output)
+    if selected:
+        matches = [SUMMARY_PATTERN.match(line) for line in selected]
+        if any(match is None for match in matches):
+            return None, None
+        return tuple(sum(int(m.group(i)) for m in matches) for i in (1, 2))
+    summaries = list(re.finditer(r"Executed\s+\d+\s+tests?\b", output, re.IGNORECASE))
+    if not summaries:
         return None, None
-    tests_run, tests_failed = (int(value) for value in matches[-1].groups())
-    return tests_run, tests_failed
+    match = SUMMARY_PATTERN.match(output, summaries[-1].start())
+    return tuple(map(int, match.groups())) if match else (None, None)
 
 
 def classify_suite_result(
@@ -108,12 +116,12 @@ def stop_process(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def run_suite(suite: dict[str, str], deadline: float) -> dict[str, Any]:
+def run_suite(suite: dict[str, str], deadline: float, built: bool = False) -> dict[str, Any]:
     base = {
         "format": suite["format"],
         "parserEdition": suite["parserEdition"],
         "testSuite": suite["testSuite"],
-        "command": ["swift", "test", "--filter", suite["testSuite"]],
+        "command": ["swift", "test", *(["--skip-build"] if built else []), "--filter", suite["testSuite"]],
     }
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -158,6 +166,8 @@ def run_suite(suite: dict[str, str], deadline: float) -> dict[str, Any]:
 
     tests_run, tests_failed = parse_test_summary(diagnostic)
     status = classify_suite_result(exit_code, tests_run, tests_failed, timed_out)
+    if tests_run is not None and tests_run < suite["testSuite"].count("|") + 1:
+        status = "failed"
     result: dict[str, Any] = {
         **base,
         "status": status,
@@ -207,7 +217,12 @@ def build_report(results: list[dict[str, Any]], elapsed_seconds: float) -> dict[
 def main() -> int:
     started = time.monotonic()
     deadline = started + EXECUTION_BUDGET_SECONDS
-    results = [run_suite(suite, deadline) for suite in SUITES]
+    results = []
+    built = False
+    for suite in SUITES:
+        result = run_suite(suite, deadline, built)
+        results.append(result)
+        built = built or result["status"] == "passed"
     report = build_report(results, time.monotonic() - started)
     print(json.dumps(report, indent=2, sort_keys=True))
     summary = report["summary"]
