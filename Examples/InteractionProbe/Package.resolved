@@ -1,0 +1,22 @@
+{
+  "originHash" : "464ea265dc8ef5b042f5fe0a1d8361173b0f04999bbb5b47f67c84544d407e89",
+  "pins" : [
+    {
+      "identity" : "aegis-engine",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mehul0810/aegis-engine.git",
+      "state" : {
+        "revision" : "bec419394b73ea86c1f54e9763eb36337685b374"
+      }
+    },
+    {
+      "identity" : "joltphysics",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/untoldengine/JoltPhysics.git",
+      "state" : {
+        "revision" : "31563d34c249147beadee0eb61994dc3b65b57bf"
+      }
+    }
+  ],
+  "version" : 3
+}
