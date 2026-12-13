@@ -68,3 +68,12 @@ force spill, reject incomplete delivery, reuse body slots and fracture without
 debris. The sample uses synthetic budgets. Production qualification still needs
 an independently pinned consumer, measured routes, handling and animation
 review, dense-scene fault tests and physical hardware evidence.
+
+## Extended same-build replay
+
+Run `AEGIS_TEST_PHYSICS_SOAK=1 AEGIS_TEST_PHYSICS_LONG=1 swift test -c release --filter PhysicsSoakTests`
+for three independently recreated worlds of 10,800 fixed steps each. Each world
+simulates 180 seconds, with periodic impulses and 120 warm-up steps. Four stationary walls keep rolling bodies on the finite floor in this extended profile. The replay
+compares final body and controller positions within 0.0001 metres. The reported
+timing and scratch peak describe the first world. This measures synthetic
+simulation time and scratch usage, not sustained wall-clock load or process RSS.

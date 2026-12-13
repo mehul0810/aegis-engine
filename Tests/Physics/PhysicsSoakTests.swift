@@ -11,10 +11,19 @@ final class PhysicsSoakTests: XCTestCase {
         let peak: Int
     }
 
-    private func replay() throws -> Run {
+    private func replay(steps: Int) throws -> Run {
         // Sixteen stacks of four bodies share the same floor.
-        let world = try PhysicsWorld(maxBodies: 65)
+        let extended = steps > 600
+        let world = try PhysicsWorld(maxBodies: extended ? 69 : 65)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [20, 0.5, 20], motion: .stationary)
+        if extended {
+            // Repeated impacts can roll spheres off the finite floor. Keep
+            // them in the workload for the full extended measurement.
+            for side: Float in [-19.5, 19.5] {
+                _ = try world.createBox(position: [side, 5, 0], halfExtent: [0.5, 5, 20], motion: .stationary)
+                _ = try world.createBox(position: [0, 5, side], halfExtent: [19, 5, 0.5], motion: .stationary)
+            }
+        }
         var bodies: [PhysicsBody] = []
         for index in 0..<64 {
             let x = Float(index % 4) * 0.52 - 4
@@ -33,9 +42,9 @@ final class PhysicsSoakTests: XCTestCase {
         let character = try world.createCapsuleCharacter(feet: [2, 0.02, 2], radius: 0.35,
                                                          cylinderHalfHeight: 0.55, stepHeight: 0.3)
         var timings: [Double] = []
-        timings.reserveCapacity(480)
+        timings.reserveCapacity(steps - 120)
         XCTAssertEqual(world.peakScratchBytes, 0)
-        for tick in 0..<600 {
+        for tick in 0..<steps {
             // Keep the stacks active throughout the measurement window.
             if tick.isMultiple(of: 60) {
                 for body in bodies.suffix(16) { try world.applyImpulse([0, 1, 0], to: body) }
@@ -66,9 +75,11 @@ final class PhysicsSoakTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["AEGIS_TEST_PHYSICS_SOAK"] == "1" else {
             throw XCTSkip("Set AEGIS_TEST_PHYSICS_SOAK=1 for the dense-contact replay.")
         }
-        let reference = try replay()
+        // Three minutes of simulated time per world in the extended profile.
+        let steps = ProcessInfo.processInfo.environment["AEGIS_TEST_PHYSICS_LONG"] == "1" ? 10_800 : 600
+        let reference = try replay(steps: steps)
         for _ in 0..<2 {
-            let next = try replay()
+            let next = try replay(steps: steps)
             for (a, b) in zip(reference.positions, next.positions) {
                 XCTAssertEqual(a.x, b.x, accuracy: 0.0001)
                 XCTAssertEqual(a.y, b.y, accuracy: 0.0001)
@@ -79,8 +90,8 @@ final class PhysicsSoakTests: XCTestCase {
             XCTAssertEqual(reference.feet.z, next.feet.z, accuracy: 0.0001)
         }
         let sorted = reference.timings.sorted()
-        print("Physics soak: 64 bodies, one controller, 600 steps, 3 recreated worlds, " +
+        print("Physics soak: 64 bodies, one controller, \(steps) steps, 3 recreated worlds, " +
               "first run warm p95=\(sorted[(sorted.count * 95 - 1) / 100]) ms, " +
-              "max=\(sorted.last!) ms, 480 measured steps, scratch peak=\(reference.peak) bytes")
+              "max=\(sorted.last!) ms, \(sorted.count) measured steps, scratch peak=\(reference.peak) bytes")
     }
 }
