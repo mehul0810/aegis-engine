@@ -18,6 +18,22 @@ public enum SceneSnapshotRenderTargetError: Error, Equatable, Sendable {
 public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     public static let defaultAllocationBudgetBytes = 128 * 1_024 * 1_024
 
+    /// Readings for this generation's Metal heap at the time of observation.
+    /// These are separate Metal counters, not process footprint or a measure of
+    /// all driver allocations. External Metal users must serialize allocations
+    /// against this observation when they require a consistent reading.
+    public struct HeapSnapshot: Equatable, Sendable {
+        public let heapSizeBytes: Int
+        public let usedSizeBytes: Int
+        public let currentAllocatedSizeBytes: Int
+        public let largestAvailableAllocationBytes: Int
+        public let requestedAlignment: Int
+        public let plannedHeapBytes: Int
+        /// Charge established when this generation was created. Later allocations
+        /// made directly by a caller through an exposed Metal heap are not charged.
+        public let reservedHeapBytes: Int
+    }
+
     public let device: any MTLDevice
     public let colorPixelFormat: MTLPixelFormat
     public let width: Int
@@ -37,6 +53,21 @@ public final class SceneSnapshotRenderTargetSet: @unchecked Sendable {
     private let presentationTextureDescriptor: RenderGraphTextureDescriptor
     private let allocation: RenderGraphTextureAllocation
     private let residencyReservation: SceneSnapshotRenderTargetResidencyBudget.Reservation
+
+    /// Ask Metal for the largest allocation available at a power-of-two byte
+    /// alignment. A small largest allocation may result from alignment or heap
+    /// layout, and by itself does not prove fragmentation. Callers can compare
+    /// snapshots across resize/recovery while retaining each generation.
+    public func heapSnapshot(alignment: Int) -> HeapSnapshot? {
+        guard alignment > 0, alignment <= SceneSnapshotRenderTargetResidencyBudget.maximumBytes,
+              alignment.nonzeroBitCount == 1 else { return nil }
+        let heap = allocation.heap
+        return HeapSnapshot(heapSizeBytes: heap.size, usedSizeBytes: heap.usedSize,
+                            currentAllocatedSizeBytes: heap.currentAllocatedSize,
+                            largestAvailableAllocationBytes: heap.maxAvailableSize(alignment: alignment),
+                            requestedAlignment: alignment, plannedHeapBytes: plannedHeapByteCount,
+                            reservedHeapBytes: allocatedByteCount)
+    }
 
     public convenience init(device: any MTLDevice, colorPixelFormat: MTLPixelFormat,
                             width: Int, height: Int,

@@ -37,6 +37,20 @@ textures, process footprint, or untracked allocations. The ledger rejects work
 rather than evicting required resources. A caller can release other reservations
 and retry.
 
+## Heap observations
+
+An owner can sample a target generation with `heapSnapshot(alignment:)`.
+The alignment must be a positive power of two up to 1 GiB. The snapshot reports
+Metal's heap size, used size, current allocated size and largest available
+allocation at that alignment, alongside the planned and admitted heap charges.
+Hold the old and new generations to observe resize overlap. Sampling does not
+change reservation ownership or admission. Counters can change between reads,
+so serialize external heap mutations when consistent readings are required.
+Comparing largest available space across phases is a diagnostic for this heap,
+not proof of fragmentation, a physical residency measurement, or a total of
+process-wide allocations. A caller that creates resources directly through an
+exposed Metal heap must budget those allocations separately.
+
 ## Validation
 
 [Tests](../../Tests/Rendering/NativeSnapshotWorkingSetTests.swift) cover shared

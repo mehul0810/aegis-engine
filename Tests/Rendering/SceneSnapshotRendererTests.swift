@@ -1209,6 +1209,35 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(budgetedFrame.statistics.submittedTriangles, fullMesh.indices.count / 3)
     }
 
+    func testHeapSnapshotsTrackActualGenerationsWithoutChangingReservations() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let budget = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 * 1_024 * 1_024)
+        var original: SceneSnapshotRenderTargetSet? = try SceneSnapshotRenderTargetSet(
+            device: device, colorPixelFormat: .bgra8Unorm_srgb, width: 64, height: 64, residencyBudget: budget)
+        let first = try XCTUnwrap(original?.heapSnapshot(alignment: 256))
+        XCTAssertEqual(first.requestedAlignment, 256)
+        XCTAssertEqual(first.plannedHeapBytes, original?.plannedHeapByteCount)
+        XCTAssertEqual(first.reservedHeapBytes, original?.allocatedByteCount)
+        XCTAssertGreaterThanOrEqual(first.heapSizeBytes, first.usedSizeBytes)
+        XCTAssertGreaterThanOrEqual(first.heapSizeBytes, first.largestAvailableAllocationBytes)
+        XCTAssertGreaterThan(first.usedSizeBytes, 0)
+        XCTAssertNil(original?.heapSnapshot(alignment: 0))
+        XCTAssertNil(original?.heapSnapshot(alignment: 3))
+        XCTAssertNil(original?.heapSnapshot(alignment: Int.max))
+        var replacement: SceneSnapshotRenderTargetSet? = try XCTUnwrap(original).resized(width: 96, height: 96)
+        let second = try XCTUnwrap(replacement?.heapSnapshot(alignment: 256))
+        XCTAssertEqual(budget.reservedByteCount, first.reservedHeapBytes + second.reservedHeapBytes)
+        XCTAssertEqual(budget.peakReservedByteCount, budget.reservedByteCount)
+        print("Target heaps device=\(device.name) alignment=256 " +
+              "first=\(first.heapSizeBytes)/\(first.usedSizeBytes)/\(first.currentAllocatedSizeBytes)/\(first.largestAvailableAllocationBytes) " +
+              "replacement=\(second.heapSizeBytes)/\(second.usedSizeBytes)/\(second.currentAllocatedSizeBytes)/\(second.largestAvailableAllocationBytes) " +
+              "overlapReserved=\(budget.reservedByteCount)")
+        original = nil
+        XCTAssertEqual(budget.reservedByteCount, second.reservedHeapBytes)
+        replacement = nil
+        XCTAssertEqual(budget.reservedByteCount, 0)
+    }
+
     func testGraphTargetGenerationRendersResizesAndFollowsFrameLifetime() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for graph target image validation.")
