@@ -315,6 +315,27 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testSeamBoundsRequireReciprocalTopologyAndPositiveAreaFace() throws {
+        let first = try FixtureFactory.manifest(index: 0, count: 5)
+        let adjacent = try FixtureFactory.manifest(index: 1, count: 5)
+        XCTAssertTrue(first.sharesBoundaryFace(with: adjacent))
+        XCTAssertTrue(adjacent.sharesBoundaryFace(with: first))
+
+        func neighbor(_ x: Double, _ y: Double, seamID: UInt64 = 1) throws -> WorldSectorManifest {
+            let origin = try XCTUnwrap(WorldPosition(meters: [Self.baseX + x, y, 0]))
+            return try WorldSectorManifest(sectorID: 1, generationID: 1, origin: origin,
+                localBounds: adjacent.localBounds, residentBytes: 64,
+                seams: [WorldSectorSeam(id: seamID, neighborSectorID: 0)])
+        }
+        let gap = try neighbor(101, 0)
+        XCTAssertTrue(first.connects(to: gap))
+        XCTAssertFalse(first.sharesBoundaryFace(with: gap))
+        XCTAssertFalse(first.sharesBoundaryFace(with: try neighbor(99, 0)))
+        XCTAssertFalse(first.sharesBoundaryFace(with: try neighbor(100, 2)))
+        XCTAssertFalse(first.sharesBoundaryFace(with: try neighbor(100, 0, seamID: 99)))
+        XCTAssertTrue(first.sharesBoundaryFace(with: try neighbor(100, 1)))
+    }
+
     func testForwardAndReversePlaybackKeepsSeamsAndRebasesContinuousAtDifferentWorldSizes() throws {
         for count in [5, 5_000] {
             let forward = try playRoute(count: count, indices: Array(0..<count))
@@ -689,6 +710,7 @@ final class WorldSectorGenerationTests: XCTestCase, @unchecked Sendable {
             for pair in zip(residentGenerations, residentGenerations.dropFirst()) {
                 let (left, right) = pair
                 XCTAssertTrue(left.manifest.connects(to: right.manifest))
+                XCTAssertTrue(left.manifest.sharesBoundaryFace(with: right.manifest))
                 XCTAssertEqual(left.render.payload.maximumX, right.render.payload.minimumX)
                 XCTAssertEqual(left.collision.payload.maximumX, right.collision.payload.minimumX)
                 XCTAssertEqual(left.walkability.payload.maximumX, right.walkability.payload.minimumX)

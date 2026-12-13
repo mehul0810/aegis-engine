@@ -117,6 +117,28 @@ public struct WorldSectorManifest: Equatable, Sendable {
         }
     }
 
+    /// Checks reciprocal topology and whether the declared world-space AABBs
+    /// touch on a face with positive area. Coordinates are compared exactly in
+    /// Double precision. This validates bounds, not the geometry or walkability
+    /// authored inside them. Games using overlapping bounds or portals can use
+    /// `connects(to:)` and apply their own seam validation instead.
+    public func sharesBoundaryFace(with other: Self) -> Bool {
+        guard connects(to: other) else { return false }
+        let aMin = origin.meters + localBounds.minimum
+        let aMax = origin.meters + localBounds.maximum
+        let bMin = other.origin.meters + other.localBounds.minimum
+        let bMax = other.origin.meters + other.localBounds.maximum
+        for axis in 0..<3 where aMax[axis] == bMin[axis] || bMax[axis] == aMin[axis] {
+            let first = (axis + 1) % 3
+            let second = (axis + 2) % 3
+            if min(aMax[first], bMax[first]) > max(aMin[first], bMin[first]),
+               min(aMax[second], bMax[second]) > max(aMin[second], bMin[second]) {
+                return true
+            }
+        }
+        return false
+    }
+
     public func matchesRequest(sectorID: UInt64, generationID: UInt64,
                                origin: WorldPosition, residentBytes: Int) -> Bool {
         self.sectorID == sectorID && self.generationID == generationID &&
