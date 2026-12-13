@@ -1,7 +1,38 @@
 @testable import AegisPlatform
 import XCTest
+import Foundation
 
 final class WindowProbeDiagnosticsTests: XCTestCase {
+    func testGPUFailureReceiptIsSingleBoundedSnapshotAndPersistsAfterCompletion() throws {
+        var diagnostics = WindowProbeDiagnostics()
+        XCTAssertNil(diagnostics.lastGPUFailure)
+        XCTAssertFalse(diagnostics.report.contains("Last GPU failure receipt"))
+        diagnostics.record(.submitted)
+        diagnostics.record(.workOnlySubmitted)
+        diagnostics.record(.gpuFailed)
+        let first = try XCTUnwrap(diagnostics.lastGPUFailure)
+        XCTAssertEqual(first.schemaVersion, 1)
+        XCTAssertEqual(first.kind, .gpuCommandCompletionFailed)
+        XCTAssertEqual(first.observedSceneSubmissions, 1)
+        XCTAssertEqual(first.observedWorkOnlySubmissions, 1)
+        XCTAssertEqual(first.pendingCompletions, 1)
+        diagnostics.record(.gpuCompleted)
+        XCTAssertEqual(diagnostics.lastGPUFailure, first)
+        XCTAssertEqual(diagnostics.pendingGPUCompletions, 0)
+        let data = try JSONEncoder().encode(first)
+        XCTAssertLessThan(data.count, 256)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(decoded.keys), Set(["schemaVersion", "kind", "observedFailedCommands",
+                                               "observedSceneSubmissions", "observedWorkOnlySubmissions",
+                                               "pendingCompletions"]))
+        XCTAssertEqual(decoded["kind"] as? String, "gpuCommandCompletionFailed")
+        XCTAssertTrue(diagnostics.report.contains("Last GPU failure receipt:"))
+        for _ in 0..<10_000 { diagnostics.record(.gpuFailed) }
+        XCTAssertEqual(diagnostics.lastGPUFailure?.observedFailedCommands, 10_001)
+        XCTAssertEqual(diagnostics.lastGPUFailure?.pendingCompletions, 0)
+        XCTAssertLessThan(try JSONEncoder().encode(XCTUnwrap(diagnostics.lastGPUFailure)).count, 256)
+    }
+
     func testWorkOnlyCommandsDoNotExpectPresentationCallbacks() {
         var diagnostics = WindowProbeDiagnostics()
         diagnostics.record(.workOnlySubmitted)

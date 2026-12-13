@@ -32,3 +32,26 @@ resources. The graph remains synchronous: lifecycle calls should use one executo
 not call runtime lifecycle methods recursively. Native-host integration, asynchronous resource
 draining, GPU completion waits, configuration loading, and byte-level memory accounting remain
 separate work.
+
+## Bounded startup failure evidence
+
+When a subsystem start throws, `EngineSubsystemStartFailure.receipt` provides an
+encodable version 1 record with the failed identifier and the rollback hook order.
+`EngineSubsystemRuntime.lastStartFailureReceipt` retains the most recent record
+across a successful retry and shutdown. The graph admits at most 64 identifiers of
+at most 64 UTF-8 bytes. Calls and reads remain confined to the lifecycle executor.
+
+The record says that synchronous rollback hooks returned. It does not assert that
+asynchronous jobs, GPU resources, or external operations retired safely. Subsystem
+identifiers are supplied by the caller and must be safe to include in local evidence.
+The receipt excludes the underlying error and its potentially sensitive text. The
+existing thrown error still exposes that error to the caller, which is responsible
+for handling it securely. This record does not capture process termination or a GPU
+failure, and it does not establish crash containment or Level 3 qualification.
+
+The opt-in window probe also retains a single versioned [GPU failure
+snapshot](../../Sources/Platform/WindowProbeDiagnostics.swift). A failed completion
+captures aggregate submission and completion counters on the main actor. It
+omits driver messages, paths, labels and game data. A later success does not
+erase it. The snapshot does not identify a failed frame or establish that GPU
+work recovered. No record is automatically uploaded or persisted.

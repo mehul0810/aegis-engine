@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 @testable import AegisCore
 
 final class EngineSubsystemRuntimeTests: XCTestCase {
@@ -78,6 +79,7 @@ final class EngineSubsystemRuntimeTests: XCTestCase {
             XCTAssertEqual(failure?.subsystemIdentifier, "audio")
             XCTAssertEqual(failure?.underlyingError as? StartFailure, .expected)
             XCTAssertEqual(failure?.rolledBackSubsystems, ["audio", "renderer", "platform"])
+            XCTAssertEqual(failure?.receipt, runtime.lastStartFailureReceipt)
         }
         XCTAssertEqual(events.values, ["+platform", "+renderer", "+audio", "-audio", "-renderer", "-platform"])
         XCTAssertEqual(runtime.state, .created)
@@ -85,8 +87,46 @@ final class EngineSubsystemRuntimeTests: XCTestCase {
 
         try runtime.start()
         XCTAssertEqual(runtime.state, .running)
+        XCTAssertEqual(runtime.lastStartFailureReceipt?.failedSubsystem, "audio")
         XCTAssertEqual(events.values.suffix(3), ["+platform", "+renderer", "+audio"])
         runtime.shutdown()
+        XCTAssertEqual(runtime.lastStartFailureReceipt?.rollbackOrder, ["audio", "renderer", "platform"])
+    }
+
+    func testReceiptsBoundedAndRedactedForFailureAtEveryStartupStage() throws {
+        struct SensitiveError: Error, CustomStringConvertible {
+            var description: String { "private-user-path-and-secret" }
+        }
+        let count = EngineSubsystemRuntime.maximumSubsystems
+        let names = (0..<count).map { "s\($0)" + String(repeating: "x", count: 61 - String($0).count) }
+        for failed in names.indices {
+            let log = EventLog()
+            let shouldFail = LockedFlag(true)
+            let graph = try EngineSubsystemRuntime(names.enumerated().map { index, name in
+                EngineSubsystem(identifier: name, dependencies: index == 0 ? [] : [names[index - 1]],
+                    start: {
+                        log.append("+" + name)
+                        if index == failed && shouldFail.takeIfSet() { throw SensitiveError() }
+                    }, stop: { log.append("-" + name) })
+            })
+            XCTAssertThrowsError(try graph.start()) { error in
+                let receipt = (error as? EngineSubsystemStartFailure)?.receipt
+                XCTAssertEqual(receipt, graph.lastStartFailureReceipt)
+                XCTAssertEqual(receipt?.schemaVersion, 1)
+                XCTAssertEqual(receipt?.failedSubsystem, names[failed])
+                XCTAssertEqual(receipt?.rollbackOrder, Array(names[0...failed].reversed()))
+                XCTAssertEqual(receipt?.outcome, .rollbackHooksReturned)
+            }
+            let receipt = try XCTUnwrap(graph.lastStartFailureReceipt)
+            let json = try JSONEncoder().encode(receipt)
+            XCTAssertLessThan(json.count, 5_000)
+            XCTAssertFalse(String(decoding: json, as: UTF8.self).contains("private-user-path-and-secret"))
+            XCTAssertEqual(Array(log.values.suffix(failed + 1)), names[0...failed].reversed().map { "-" + $0 })
+            XCTAssertEqual(graph.state, .created)
+            try graph.start()
+            XCTAssertEqual(graph.lastStartFailureReceipt, receipt)
+            graph.shutdown()
+        }
     }
 
     func testRejectsInvalidGraphsBeforeRunningAnySubsystem() {

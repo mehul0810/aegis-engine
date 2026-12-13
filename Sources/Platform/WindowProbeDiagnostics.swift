@@ -4,6 +4,19 @@ import Foundation
 struct WindowProbeDiagnostics {
     static let requiredPresentations = 3
 
+    /// Last observed command completion failure. These counts are a probe
+    /// snapshot and cannot identify the failing frame or prove recovery.
+    /// There are no driver error descriptions, labels, paths, or game data.
+    struct GPUFailureReceipt: Encodable, Equatable, Sendable {
+        enum Kind: String, Encodable, Sendable { case gpuCommandCompletionFailed }
+        let schemaVersion: Int
+        let kind: Kind
+        let observedFailedCommands: Int
+        let observedSceneSubmissions: Int
+        let observedWorkOnlySubmissions: Int
+        let pendingCompletions: Int
+    }
+
     private let requiresReplayIdentity: Bool
     private var presentedReplaySteps: Set<UInt64> = []
 
@@ -30,6 +43,7 @@ struct WindowProbeDiagnostics {
     private(set) var gpuCompleted = 0
     private(set) var gpuFailed = 0
     private(set) var gpuOther = 0
+    private(set) var lastGPUFailure: GPUFailureReceipt?
     private(set) var callbacks = 0
     private(set) var presented = 0
     private(set) var zeroTimestamp = 0
@@ -54,7 +68,11 @@ struct WindowProbeDiagnostics {
         case .submitted: increment(&submitted)
         case .workOnlySubmitted: increment(&workOnlySubmitted)
         case .gpuCompleted: increment(&gpuCompleted)
-        case .gpuFailed: increment(&gpuFailed)
+        case .gpuFailed:
+            increment(&gpuFailed)
+            lastGPUFailure = GPUFailureReceipt(schemaVersion: 1, kind: .gpuCommandCompletionFailed,
+                observedFailedCommands: gpuFailed, observedSceneSubmissions: submitted,
+                observedWorkOnlySubmissions: workOnlySubmitted, pendingCompletions: pendingGPUCompletions)
         case .gpuOther: increment(&gpuOther)
         }
     }
@@ -101,12 +119,21 @@ struct WindowProbeDiagnostics {
 
     var report: String {
         let replay = requiresReplayIdentity ? " Distinct presented replay steps: \(acceptedPresentations)." : ""
+        // Only fixed-schema numeric data is serialized. Keep a single latest
+        // receipt so repeated failed callbacks cannot grow retained evidence.
+        let failure: String
+        if let receipt = lastGPUFailure, let data = try? JSONEncoder().encode(receipt),
+           let encoded = String(data: data, encoding: .utf8) {
+            failure = "\nLast GPU failure receipt: \(encoded)"
+        } else {
+            failure = ""
+        }
         return """
         Native presentation probe diagnostics at finish (counts are a snapshot):
         Draw callbacks: \(draws); invalid drawable size: \(invalidSize); no submission slot: \(noSlot).
         Missing render pass: \(noRenderPass); missing drawable: \(noDrawable); invalid frame attachments: \(invalidAttachments); rejected scene updates: \(invalidSceneUpdate); missing command buffer: \(noCommand); encoding failed: \(encodingFailed).
         Committed presentation requests: \(submitted); work-only commands: \(workOnlySubmitted); GPU completed: \(gpuCompleted); GPU failed: \(gpuFailed); other completion: \(gpuOther); GPU completions not yet observed by probe: \(pendingGPUCompletions).
-        Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).\(replay)
+        Presentation callbacks: \(callbacks); valid timestamps: \(presented); zero (not presented or dropped): \(zeroTimestamp); invalid nonzero timestamps: \(invalidTimestamp); presentation callbacks not yet observed by probe: \(pendingPresentationCallbacks); unexpected callbacks: \(unexpectedCallbacks).\(replay)\(failure)
         """
     }
 }

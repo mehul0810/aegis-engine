@@ -43,12 +43,38 @@ public enum EngineSubsystemLifecycleError: Error, Equatable, Sendable {
     public enum Operation: Equatable, Sendable { case start, shutdown }
 }
 
+/// A bounded local record of a failed graph start after all synchronous rollback
+/// hooks returned. No error descriptions, paths, game data, or stack traces are
+/// copied from the underlying error. Subsystem names are caller-supplied and
+/// must themselves be public-safe. This is not a crash or GPU failure receipt.
+public struct EngineSubsystemStartupReceipt: Encodable, Equatable, Sendable {
+    public enum Outcome: String, Encodable, Sendable { case rollbackHooksReturned }
+    public let schemaVersion: Int
+    public let failedSubsystem: String
+    public let rollbackOrder: [String]
+    public let outcome: Outcome
+
+    fileprivate init(subsystemIdentifier: String, rolledBackSubsystems: [String]) {
+        schemaVersion = 1
+        failedSubsystem = subsystemIdentifier
+        rollbackOrder = rolledBackSubsystems
+        outcome = .rollbackHooksReturned
+    }
+}
+
 /// A start failure after the failing subsystem and previously started subsystems were stopped.
 public struct EngineSubsystemStartFailure: Error {
     public let subsystemIdentifier: String
     public let underlyingError: any Error
     /// Stop order: the failing subsystem first, then prior subsystems in reverse start order.
     public let rolledBackSubsystems: [String]
+
+    /// Structured, redacted evidence of the hooks that returned. Hooks still
+    /// own their resource-specific cleanup and may have incomplete async work.
+    public var receipt: EngineSubsystemStartupReceipt {
+        EngineSubsystemStartupReceipt(subsystemIdentifier: subsystemIdentifier,
+                                      rolledBackSubsystems: rolledBackSubsystems)
+    }
 
     fileprivate init(subsystemIdentifier: String, underlyingError: any Error,
                      rolledBackSubsystems: [String]) {
@@ -70,6 +96,10 @@ public final class EngineSubsystemRuntime {
     public static let maximumIdentifierLength = 64
 
     public private(set) var state: EngineSubsystemRuntimeState = .created
+
+    /// Most recent failed-start receipt, retained across a successful retry and
+    /// shutdown. Single-executor access follows the graph's lifecycle contract.
+    public private(set) var lastStartFailureReceipt: EngineSubsystemStartupReceipt?
 
     private let orderedSubsystems: [EngineSubsystem]
     private var startedSubsystems: [EngineSubsystem] = []
@@ -99,9 +129,11 @@ public final class EngineSubsystemRuntime {
                 let failedIdentifier = subsystem.identifier
                 subsystem.stop()
                 let rolledBack = [failedIdentifier] + stopStartedSubsystems()
-                throw EngineSubsystemStartFailure(subsystemIdentifier: failedIdentifier,
-                                                  underlyingError: error,
-                                                  rolledBackSubsystems: rolledBack)
+                let failure = EngineSubsystemStartFailure(subsystemIdentifier: failedIdentifier,
+                                                          underlyingError: error,
+                                                          rolledBackSubsystems: rolledBack)
+                lastStartFailureReceipt = failure.receipt
+                throw failure
             }
         }
         state = .running
