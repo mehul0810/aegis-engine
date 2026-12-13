@@ -173,16 +173,16 @@ def main():
             if result.returncode != 0:
                 raise SystemExit(f"valid fixture failed: {result.stdout}{result.stderr}")
             compiled = json.loads(output.read_text(encoding="utf-8"))
-            if (compiled.get("version") != 5 or len(compiled.get("vertices", [])) != 8
+            if (compiled.get("version") != 6 or len(compiled.get("vertices", [])) != 8
                     or len(compiled.get("indices", [])) != 12
                     or len(compiled.get("materials", [])) != 2
                     or len(compiled.get("submeshes", [])) != 2):
-                raise SystemExit("compiled output did not contain the expected V5 shared geometry and material ranges")
+                raise SystemExit("compiled output did not contain the expected V6 shared geometry and material ranges")
             if compiled["submeshes"] != [
                 {"indexCount": 6, "indexStart": 0, "material": 0},
                 {"indexCount": 6, "indexStart": 6, "material": 1},
             ]:
-                raise SystemExit("compiled V5 material ranges were not stable or correctly partitioned")
+                raise SystemExit("compiled V6 material ranges were not stable or correctly partitioned")
         if outputs[0].read_bytes() != outputs[1].read_bytes():
             raise SystemExit("compiler output changed across identical input runs")
 
@@ -193,7 +193,7 @@ def main():
         if result.returncode != 0:
             raise SystemExit(f"valid GLB fixture failed: {result.stdout}{result.stderr}")
         if glb_output.read_bytes() != outputs[0].read_bytes():
-            raise SystemExit("GLB and JSON glTF did not compile to identical V5 bytes")
+            raise SystemExit("GLB and JSON glTF did not compile to identical V6 bytes")
 
         textured_document, expected_pixels = textured_fixture()
         textured_json = root / "textured.gltf"
@@ -208,7 +208,7 @@ def main():
         compact = compact_outputs[0].read_bytes()
         if (not compact.startswith(b"AEGMSHBN") or compact != compact_outputs[1].read_bytes()
                 or len(compact) >= len(outputs[0].read_bytes())):
-            raise SystemExit("binary outputs mismatched or were larger than the synthetic V5 pack")
+            raise SystemExit("binary outputs mismatched or were larger than the synthetic V6 pack")
 
         textured_json_output = root / "textured-json.mesh.json"
         textured_glb_output = root / "textured-glb.mesh.json"
@@ -315,7 +315,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic V5 and both binary formats, embedded sRGB/linear/normal channels, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic V6 and both binary formats, embedded sRGB/linear/normal channels, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":
