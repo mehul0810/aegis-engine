@@ -109,10 +109,10 @@ def main() -> None:
         require(entry["packSha256"] == hashlib.sha256(pack_bytes).hexdigest()
                 and entry["packBytes"] == len(pack_bytes), "compiled pack hash or byte count was incorrect")
         require(entry["provenance"]["origin"] == "original", "fixture provenance was not preserved")
-        require(pack.get("version") == 5 and len(pack.get("vertices", [])) == 8
+        require(pack.get("version") == 6 and len(pack.get("vertices", [])) == 8
                 and len(pack.get("indices", [])) == 12 and len(pack.get("materials", [])) == 2
                 and len(pack.get("submeshes", [])) == 2,
-                "compiled V5 pack did not contain the expected two-surface street-corner fixture")
+                "compiled V6 pack did not contain the expected two-surface street-corner fixture")
 
         unsupported_root = root / "unsupported-input"
         unsupported_manifest, unsupported_source = copy_fixture(unsupported_root)
