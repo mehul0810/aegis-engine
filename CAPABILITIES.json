@@ -759,8 +759,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
-      "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No GPU visibility, occlusion, indirect rendering, automatic LOD generation, integrated hysteresis or production workload qualification. Shadow selection remains independent.",
+      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. One camera can opt into V1 LOD hysteresis with 10% headroom for coarsening and immediate refinement. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
+      "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No GPU visibility, occlusion, indirect rendering, automatic LOD generation or production workload qualification. Shadow selection remains independent.",
       "evidence": [
         "Sources/Render/StreetFrustum.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift",

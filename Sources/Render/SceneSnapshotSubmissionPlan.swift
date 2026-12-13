@@ -296,7 +296,14 @@ struct SceneSnapshotCameraFrustum {
     }
 }
 
+struct SceneLODHistoryKey: Hashable {
+    let instance: SceneRenderIdentifier
+    let entity: SceneRenderIdentifier
+    let mesh: SceneRenderIdentifier
+}
+
 struct SceneSnapshotSubmissionPlan {
+    let lodSelections: [SceneLODHistoryKey: SceneRenderIdentifier]
     let view: SceneRenderView
     let camera: SceneSnapshotCameraUniform
     let environment: SceneSnapshotEnvironment
@@ -322,6 +329,8 @@ struct SceneSnapshotSubmissionPlan {
                         maximumDrawCalls: Int,
                         lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration] = [:],
                         maximumProjectedErrorPixels: Float? = nil,
+                        lodPolicy: SceneSnapshotLODSelectionPolicy? = nil,
+                        previousSelections: [SceneLODHistoryKey: SceneRenderIdentifier] = [:],
                         meshBoundingRadii: [SceneRenderIdentifier: Double] = [:],
                         cameraFrustumCullingEnabled: Bool = false,
                         cameraIndex: SceneSnapshotCameraIndex? = nil,
@@ -367,6 +376,7 @@ struct SceneSnapshotSubmissionPlan {
         } else {
             lodProjection = nil
         }
+        var selections: [SceneLODHistoryKey: SceneRenderIdentifier] = [:]
         var records: [Record] = []
         var usedCameraIndex = false
         if visibleMask != 0 {
@@ -411,12 +421,18 @@ struct SceneSnapshotSubmissionPlan {
                     + (pose.scale.y < 0 ? 1 : 0)
                     + (pose.scale.z < 0 ? 1 : 0)
                 let tangentHandedness: Float = negativeScaleAxes.isMultiple(of: 2) ? 1 : -1
+                let key = SceneLODHistoryKey(instance: instance.identifier, entity: instance.entityIdentifier,
+                                             mesh: instance.meshIdentifier)
                 let physicalMeshIdentifier = Self.selectedMeshIdentifier(
                     logicalIdentifier: instance.meshIdentifier, pose: pose, localPosition: local,
                     camera: camera, projection: lodProjection,
                     minimumCameraDepth: Double(view.projection.nearPlaneMeters),
-                    maximumProjectedErrorPixels: maximumProjectedErrorPixels, lodGroups: lodGroups
+                    maximumProjectedErrorPixels: maximumProjectedErrorPixels, lodGroups: lodGroups,
+                    policy: lodPolicy, previous: lodPolicy == nil ? nil : previousSelections[key]
                 )
+                if lodPolicy != nil, lodGroups[instance.meshIdentifier] != nil {
+                    selections[key] = physicalMeshIdentifier
+                }
 
                 records.append(Record(
                     instanceIdentifier: instance.identifier,
@@ -470,7 +486,7 @@ struct SceneSnapshotSubmissionPlan {
 
         let environment = try SceneSnapshotEnvironment(snapshot: snapshot, view: view, layerMask: layerMask,
                                                        frustum: frustum)
-        return Self(view: view, camera: camera, environment: environment,
+        return Self(lodSelections: selections, view: view, camera: camera, environment: environment,
                     instances: instanceUniforms, groups: groups, drawCalls: drawCalls,
                     usedCameraIndex: usedCameraIndex)
     }
@@ -481,7 +497,8 @@ struct SceneSnapshotSubmissionPlan {
         projection: (focalPixels: Double, halfFOVTangent: Double, aspectRatio: Double)?,
         minimumCameraDepth: Double,
         maximumProjectedErrorPixels: Float?,
-        lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
+        lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration],
+        policy: SceneSnapshotLODSelectionPolicy?, previous: SceneRenderIdentifier?
     ) -> SceneRenderIdentifier {
         guard let maximumProjectedErrorPixels,
               let group = lodGroups[logicalIdentifier] else { return logicalIdentifier }
@@ -522,7 +539,8 @@ struct SceneSnapshotSubmissionPlan {
               maximumHorizontalDistance.isFinite else { return fullDetailIdentifier }
 
         var selected = fullDetailIdentifier
-        for level in group.levels.dropFirst() {
+        let previousLevel = previous.flatMap { id in group.levels.firstIndex { $0.meshIdentifier == id } }
+        for (index, level) in group.levels.enumerated().dropFirst() {
             let geometricError = Double(level.geometricErrorMeters) * largestScale
                 + 2 * transformRoundoffMeters
             let nearestCoarseDepth = nearestDepth - geometricError
@@ -541,7 +559,9 @@ struct SceneSnapshotSubmissionPlan {
             let projectedError = projection.focalPixels * geometricError
                 * maximumPositionDistance / denominator * roundoffSafety
             guard projectedError.isFinite else { return fullDetailIdentifier }
-            if projectedError <= Double(maximumProjectedErrorPixels) {
+            let limit = policy?.threshold(for: index, previousLevel: previousLevel)
+                ?? Double(maximumProjectedErrorPixels)
+            if projectedError <= limit {
                 selected = level.meshIdentifier
             } else {
                 break

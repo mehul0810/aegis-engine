@@ -59,6 +59,17 @@ public final class SceneSnapshotRenderer {
         let hasTangents: Bool
     }
 
+    private var hysteresisView: SceneRenderIdentifier?
+    private var previousLOD: [SceneLODHistoryKey: SceneRenderIdentifier] = [:]
+
+    /// Opt one view into V1 LOD hysteresis on the render thread. Coarser levels
+    /// require 10% headroom. Call again after a camera cut or pass nil to disable.
+    /// History tracks the last successfully encoded selection, not presentation.
+    public func setLODHistoryView(_ view: SceneRenderIdentifier?) {
+        hysteresisView = view
+        previousLOD.removeAll()
+    }
+
     private let budget: SceneSnapshotRendererBudget
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
@@ -440,11 +451,16 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.invalidRenderTarget
         }
 
+        let tracksLOD = hysteresisView == viewIdentifier
+        let policy = tracksLOD ? maximumProjectedErrorPixels.flatMap {
+            SceneSnapshotLODSelectionPolicy(maximumProjectedErrorPixels: Double($0))
+        } : nil
         let plan = try SceneSnapshotSubmissionPlan.compile(
             snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
             resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
             maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls,
             lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+            lodPolicy: policy, previousSelections: previousLOD,
             meshBoundingRadii: meshBoundingRadii,
             cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
             cameraIndex: cameraIndex, rendererIdentity: frameIdentity,
@@ -540,6 +556,7 @@ public final class SceneSnapshotRenderer {
             }
         }
         encoder.endEncoding()
+        if tracksLOD { previousLOD = plan.lodSelections }
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,

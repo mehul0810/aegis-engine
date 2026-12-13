@@ -12,7 +12,7 @@ Add flat `SceneRenderLODGroup` metadata to the generic Metal renderer. Each grou
 
 The game may pass `maximumProjectedErrorPixels` on an encode call. `nil` preserves the existing full-detail behavior. A finite value from 0 through 64 pixels selects the coarsest level whose estimated projected error is within the budget. The planner uses the target dimensions, view vertical field of view, largest absolute instance scale, and a sphere centered at the mesh pivot that encloses all registered levels. For each level it estimates perspective-projected displacement with `f_max × e × sqrt(d_min² + (ρ + R)²) / (d_min × (d_min − e))`, where `e` is its scaled geometric error plus a coordinate-dependent Float-transform allowance, `R` is the scaled sphere radius inflated for Float arithmetic, `ρ` is the pivot's camera-space distance from the optical axis, and `d_min` is the nearest possible mesh depth. For the current normalized-quaternion vertex transform and four-term camera transform, the allowance uses `16 × gamma(32) × coordinateMagnitude`, where `gamma(n) = n × u / (1 − n × u)` and `u` is Float unit roundoff; coordinate magnitude includes the local camera eye, instance origin and transformed mesh radius. This is a conservative finite-operation estimate for the current path, not a universal guarantee across compilers or GPUs, and must be revalidated when that path changes. It covers off-axis depth displacement and makes the planner fail open in the tested large-local-origin case. If the level can reach the near plane, the bound is non-finite, or projection inputs are invalid, the planner selects full detail. A zero-pixel budget selects full detail.
 
-Selection stays in the CPU submission planner. The existing immutable mesh table continues to own all resolved buffers; no content paths or dynamic code are introduced. The API adds no automatic level generation, hierarchy traversal, transition fade, hysteresis, frustum or occlusion culling, shadow-caster policy, or background asset processing.
+Selection stays in the CPU submission planner. The existing immutable mesh table continues to own all resolved buffers; no content paths or dynamic code are introduced. The API adds no automatic level generation, hierarchy traversal, transition fade, frustum or occlusion culling, shadow-caster policy, or background asset processing.
 
 ## Alternatives
 
@@ -34,3 +34,26 @@ Selection stays in the CPU submission planner. The existing immutable mesh table
 ## Reconsider when
 
 An independent consuming game has representative original assets and can compare full-detail and selected-LOD shots in motion. Measure CPU submission and GPU time on the same scene, target configuration and Apple Silicon device; add transition handling only if visible changes or temporal instability warrant it.
+
+
+## V1 transition policy for one camera
+
+Call `renderer.setLODHistoryView(viewIdentifier)` on the render thread to track
+one camera. Pass the usual projected-error ceiling when encoding. A new
+instance starts with the ordinary selection. Entering a coarser level requires
+10% headroom. Refinement is immediate if the previous level exceeds the
+ceiling. The direct and scheduled paths share this rule. With a 36 px limit
+a previously finer mesh needs at most 32.4 px projected error to coarsen.
+
+Only the last successful opaque encode for that view supplies history. This is
+a geometry hint, independent of submission and presentation. A failed encode
+does not replace it. Call the setter again after a cut or abandoned frame to
+clear it, or pass nil to disable it. Each generation retains identifiers only,
+keyed by instance, entity and logical mesh. Old and candidate tables each hold
+at most one entry per admitted instance. Missing or culled objects drop out on
+the next tracked encode. Other views and shadow selection do not use the table.
+
+The Metal regression uses distances 4.7, 5, 4.7, 5, 5.5, 5 and 4.7 metres at
+128×128. Require triangle counts 2/1/2/1/1/1/2 without history and
+2/2/2/2/1/1/2 with history. Invalid policy, replacement identity, reset and
+disable controls cover recovery. This does not qualify temporal image quality.

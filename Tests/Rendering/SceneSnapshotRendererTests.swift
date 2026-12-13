@@ -1157,6 +1157,29 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(coarseFrame.statistics.submittedTriangles, coarseMesh.indices.count / 3)
         XCTAssertGreaterThan(countDominant(coarseFrame.pixels, size: 128, channel: 1, leftHalf: false), 100)
         XCTAssertEqual(countDominant(coarseFrame.pixels, size: 128, channel: 2, leftHalf: false), 0)
+
+        // The middle distance meets the hard 36 px ceiling but lacks 10% entry headroom.
+        func triangles(_ distance: Double, id: UInt64 = 20, limit: Float = 36) throws -> Int {
+            let scene = makeSnapshot(views: [makeView(1)], instances: [
+                makeInstance(id, mesh: fullID.rawValue, x: 0, mask: 1, z: -distance)
+            ])
+            return try render(renderer, snapshot: scene, view: identifier(1), layerMask: 1,
+                              device: device, size: 128, maximumProjectedErrorPixels: limit)
+                .statistics.submittedTriangles
+        }
+        let route = [4.7, 5, 4.7, 5, 5.5, 5, 4.7]
+        XCTAssertEqual(try route.map { try triangles($0) }, [2, 1, 2, 1, 1, 1, 2])
+        renderer.setLODHistoryView(identifier(1))
+        XCTAssertEqual(try route.map { try triangles($0) }, [2, 2, 2, 2, 1, 1, 2])
+        XCTAssertThrowsError(try triangles(5.5, limit: .nan))
+        XCTAssertEqual(try triangles(5), 2)
+        XCTAssertEqual(try triangles(5, id: 21), 1)
+        XCTAssertEqual(try triangles(4.7), 2)
+        renderer.setLODHistoryView(identifier(1))
+        XCTAssertEqual(try triangles(5), 1)
+        renderer.setLODHistoryView(nil)
+        XCTAssertEqual(try triangles(4.7), 2)
+        XCTAssertEqual(try triangles(5), 1)
     }
 
     func testMetalPathKeepsFullLODWhenLargeOriginMakesFloatRoundingVisible() throws {

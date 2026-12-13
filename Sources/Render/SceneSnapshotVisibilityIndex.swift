@@ -193,8 +193,7 @@ struct SceneSnapshotVisibilityIndex: Sendable {
 }
 
 /// Versioned CPU policy for caller-supplied projected geometric-error estimates.
-/// It is intentionally separate from planner and frame execution so callers can
-/// validate transition behavior before carrying state into a renderer.
+/// The renderer uses the same entry threshold without allocating per-instance error arrays.
 struct SceneSnapshotLODSelectionPolicy: Sendable {
     static let currentVersion: UInt16 = 1
 
@@ -211,6 +210,11 @@ struct SceneSnapshotLODSelectionPolicy: Sendable {
         self.version = version
         self.maximumProjectedErrorPixels = maximumProjectedErrorPixels
         self.hysteresisFraction = hysteresisFraction
+    }
+
+    func threshold(for level: Int, previousLevel: Int?) -> Double {
+        guard let previousLevel, level > previousLevel else { return maximumProjectedErrorPixels }
+        return maximumProjectedErrorPixels * (1 - hysteresisFraction)
     }
 
     /// `projectedErrorsPixels` starts at full detail (zero error) and must be
@@ -241,7 +245,7 @@ struct SceneSnapshotLODSelectionPolicy: Sendable {
             return SceneSnapshotLODSelectionState(version: version, levelIndex: baseline)
         }
 
-        let enterThreshold = maximumProjectedErrorPixels * (1 - hysteresisFraction)
+        let enterThreshold = threshold(for: baseline, previousLevel: previous.levelIndex)
         let coarserCandidate = Self.coarsestLevel(atMost: enterThreshold, errors: projectedErrorsPixels)
         let selected = coarserCandidate > previous.levelIndex ? coarserCandidate : previous.levelIndex
         return SceneSnapshotLODSelectionState(version: version, levelIndex: selected)
