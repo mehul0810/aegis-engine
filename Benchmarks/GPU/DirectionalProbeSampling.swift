@@ -4,7 +4,7 @@ import simd
 // A fixed sampling budget for the bounded analytic probe fixtures. The CPU
 // supplies proposal directions; Metal evaluates the view-dependent BRDF.
 struct DirectionalProbeSampling {
-    static let samplesPerProposal = 32
+    static let samplesPerProposal = 12
     static let maximumSamplesPerProposal = 48
     static func logicalSampleBytes(lobeCount: Int) -> Int {
         (3 + lobeCount) * (samplesPerProposal + maximumSamplesPerProposal)
@@ -152,7 +152,8 @@ struct DirectionalProbeSampling {
                 float3 reflection = float3(0.0f - view.x, 0.0f - view.y, nv);
                 float alignment = max(dot(reflection, axis0),
                                       light.lobeCount.x > 1 ? dot(reflection, axis1) : -1.0f);
-                uint count = roughness <= 0.1f && alignment >= 0.92f ? maximumCount : baseCount;
+                bool difficultPolishedView = roughness <= 0.1f && (alignment >= 0.92f || nv <= 0.2f);
+                uint count = difficultPolishedView ? maximumCount : baseCount;
                 uint sampleOffset = count == maximumCount ? baseCount : 0;
                 float3 sum = 0.0f;
                 for (uint i = 0; i < count; ++i) {
