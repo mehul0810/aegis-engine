@@ -94,6 +94,14 @@ package final class SkinDeformationPass {
 
     /// After a successful encode the caller must submit the command. A slot becomes
     /// available again when Metal reports completion or failure.
+    /// Release a slot only when its command was never submitted.
+    package func abandonUnsubmitted(_ command: any MTLCommandBuffer) {
+        guard command.status == .notEnqueued else { return }
+        for index in slots.indices where slots[index].command === command {
+            slots[index].command = nil
+        }
+    }
+
     package func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer) throws -> Output {
         guard command.commandQueue === queue, command.status == .notEnqueued else { throw Rejection.wrongCommand }
         guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }

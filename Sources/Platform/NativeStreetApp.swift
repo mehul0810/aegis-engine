@@ -94,7 +94,8 @@ private final class Driver: NSObject, MTKViewDelegate {
     private var lastFrame = CACurrentMediaTime()
     var cadenceController: NativeCadenceController?
     private let passEncoder: NativeStreetPassEncoder
-    private let submissions = NativeFrameSubmissions()
+    private let lifecycle: NativeHostLifecycle
+    private var submissions: NativeFrameSubmissions { lifecycle.submissions }
     private var submissionClock = CameraSubmissionClock()
     private var lastDriving: Bool?
     private var lastStatus: StreetCameraStatus?
@@ -107,6 +108,7 @@ private final class Driver: NSObject, MTKViewDelegate {
          colorPath: NativeStreetColorPath, explicitScene: NativeStreetScene?) throws {
         self.rendererHandle = rendererHandle
         self.runtime = runtime
+        lifecycle = NativeHostLifecycle(runtime: runtime)
         passEncoder = try NativeStreetPassEncoder(path: colorPath, device: renderer.device, queue: renderer.queue,
                                                   enableTemporalReference: explicitScene?.temporalReferenceEnabled == true)
         self.title = title
@@ -134,11 +136,30 @@ private final class Driver: NSObject, MTKViewDelegate {
     var renderer: StreetRenderer? { rendererHandle.resource }
     var replayDrawDiagnostics: NativeReplayDrawDiagnostics? { explicitSession?.replayDrawDiagnostics }
 
+    var lifecycleSubmissions: NativeFrameSubmissions { submissions }
+
     func closeFrameAdmission() { submissions.close() }
 
     func stopSubmissions() {
-        closeFrameAdmission()
-        _ = runtime.shutdown()
+        lifecycle.stopAdmission()
+        // Preserve the synchronous fast path for an idle session. Pending GPU
+        // frames and non-cooperative jobs retain this driver and its owners.
+        if submissions.metrics.pendingCount == 0, runtime.shutdown().completed { return }
+        Task { @MainActor [self] in
+            var interval: TimeInterval = 1
+            while true {
+                switch await lifecycle.shutdown(timeout: interval) {
+                case let .waitingForFrames(frames):
+                    print("Street shutdown waiting for \(frames.pendingCount) GPU frame(s).")
+                case let .waitingForJobs(count, _):
+                    print("Street shutdown waiting for \(count) job(s).")
+                case .stopped:
+                    return
+                }
+                try? await Task.sleep(for: .seconds(interval))
+                interval = min(interval * 2, 30)
+            }
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -271,7 +292,12 @@ private final class Driver: NSObject, MTKViewDelegate {
             probe?.record(.noCommand); return
         }
         var committed = false
-        defer { if !committed { passEncoder.abandonUnsubmitted(command) } }
+        defer {
+            if !committed {
+                passEncoder.abandonUnsubmitted(command)
+                renderer.abandonUnsubmittedSkin(command)
+            }
+        }
         let outcome = passEncoder.encode(renderer: renderer, input: input, frame: frame, slot: ticket.slot,
                                          command: command, elapsed: submissionClock.elapsed(at: CACurrentMediaTime()))
         if let diagnostic = renderer.cameraDiagnostic, !diagnostic.rejections.isEmpty || diagnostic.hold != nil {
@@ -286,12 +312,8 @@ private final class Driver: NSObject, MTKViewDelegate {
         // An application callback above can synchronously stop this driver. Promote the
         // reservation only after callbacks finish, immediately before submission.
         guard submissions.submit(ticket) else {
-            // A skinned command already owns deformation buffers. Retire them without presenting
-            // even if an application callback closed this driver.
-            if input.usesSkin {
-                command.commit()
-                committed = true
-            }
+            // A reentrant close invalidates this reservation. Drop the command
+            // and release any unsubmitted skin slot before returning.
             return
         }
         do {
@@ -474,6 +496,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     fileprivate var replayCaptureRun: NativeReplayCaptureRun?
     private(set) var startupFailure: NativeHostStartupFailure?
 
+    // Internal observability for native lifecycle diagnostics.
+    var lifecycleSubmissions: NativeFrameSubmissions? { session.resource?.lifecycleSubmissions }
+    var lifecycleRenderer: StreetRenderer? { session.resource?.renderer }
+
     init(layout: StreetLayout, title: String, presentation: NativeStreetPresentation?, decoration: SceneMesh?,
          pointLight: ScenePointLight?, probe: WindowProbe? = nil, intervalsURL: URL? = nil,
          frameRate: NativeStreetFrameRate = .thirty, cameraOccluders: CameraOccluders = .empty,
@@ -595,6 +621,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             scene.delegate = coordinator
             let w = NSWindow(contentRect: scene.frame, styleMask: [.titled,.closable,.resizable,.miniaturizable],
                              backing: .buffered, defer: false)
+            // The host owns the window until session teardown, including after close.
+            w.isReleasedWhenClosed = false
             w.minSize = NSSize(width: 640, height: 400)
             w.title = title
             w.center()

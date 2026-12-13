@@ -69,3 +69,31 @@ stability or a visible Metal window's resize, close, and reopen behavior on phys
 Non-cooperative jobs and unretired GPU work can keep a session alive indefinitely; early release
 would violate ownership. Copy-on-write staging of sector state is bounded by the configured resident
 set, but its cost under a representative streaming workload has not been measured.
+
+## Street session retirement
+
+The street driver now uses the same host lifecycle as the generic scene.
+Closing frame admission precedes runtime cancellation. If GPU frames or jobs
+are still running, the driver and its runtime remain alive while bounded drain
+attempts report progress. When no work is pending, the existing synchronous
+close behavior remains available. A new session owns separate submissions and
+can start while the old session drains.
+
+A callback can stop the session while a skinned frame is being encoded. A
+rejected frame reservation now abandons the unsubmitted command and releases
+its skin slot rather than submitting GPU work outside the lifecycle tracker.
+Submitted skin slots remain reserved until their command completes.
+
+Run `AEGIS_TEST_VISIBLE_LIFECYCLE=1 swift test --filter NativeStreetLifecycleTests/testVisibleStreetResizeCloseAndRestart`
+on a logged-in Mac to exercise real visible windows. The diagnostic uses two
+warmup sessions and four measured sessions, with three drawable sizes in each.
+It checks GPU submissions retire and renderer owners release after closing. It
+reports Metal and process memory samples without treating them as an exact
+resource census or proof of sustained thermal stability.
+
+A visible close exposed an over-release in AppKit teardown. The street and
+snapshot hosts now keep ARC ownership of the window after close and release
+their strong references during session cleanup. The opt-in visible test
+exercises this path with the real close callback, three sizes per session and
+an explicit stop. Every measured session must retire all submitted frames
+within five seconds and leave no pending frames or live renderer owner.

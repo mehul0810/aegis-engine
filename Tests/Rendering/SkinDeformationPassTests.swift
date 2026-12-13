@@ -28,6 +28,32 @@ final class SkinDeformationPassTests: XCTestCase {
         for lane in 0..<4 { XCTAssertEqual(actual[lane], expected[lane], accuracy: 0.00001, file: file, line: line) }
     }
 
+    func testAbandonedCommandReleasesOnlyItsUnsubmittedSkinSlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
+        else { throw XCTSkip("Metal unavailable") }
+        let skin = try fixture()
+        let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 4096)
+        let abandoned = try XCTUnwrap(queue.makeCommandBuffer())
+        _ = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: abandoned)
+        let next = try XCTUnwrap(queue.makeCommandBuffer())
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        next.encodeWaitForEvent(gate, value: 1)
+        XCTAssertThrowsError(try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: next))
+        pass.abandonUnsubmitted(abandoned)
+        _ = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: next)
+        next.commit()
+        pass.abandonUnsubmitted(next)
+        let blocked = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertThrowsError(try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: blocked))
+        gate.signaledValue = 1
+        next.waitUntilCompleted()
+        XCTAssertEqual(next.status, .completed)
+        let third = try XCTUnwrap(queue.makeCommandBuffer())
+        _ = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: third)
+        pass.abandonUnsubmitted(third)
+    }
+
     func testOverlappedSlotsAndNonuniformPoseMatchIndependentFrames() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())

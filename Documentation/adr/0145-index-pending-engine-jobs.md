@@ -59,3 +59,18 @@ The 64-job cancellation case had a slower median post-release drain (327 to 410 
 and a faster cancellation phase (215 to 68 µs). Five sequential trials cannot isolate
 the cause. Multi-producer contention, peak metadata cost, sustained gameplay, frame
 delivery and independent consumer qualification remain unmeasured by this probe.
+
+## Contention and failure fan-out
+
+Run `python3 Benchmarks/CPU/job-backlog.py --contention`. This mode compiles the
+unmodified scheduler. It does not read the serial producer's lock timer.
+One or four concurrent producers submit 1,024 dependent reductions behind a
+single gate, with two workers and 256 estimated bytes per dependent. One
+warmup precedes five trials per condition. Each trial verifies the results
+or all dependency failures, and zero outstanding jobs and reserved bytes.
+The elapsed interval includes admission and collection. Drain measures gate
+release through result collection, including dependency failure propagation.
+The heap delta at the full-queue barrier includes handles, harness data and
+other process allocations. It is a proxy for queue cost, not isolated metadata
+or peak process footprint. The output is diagnostic and does not establish
+throughput for an independently authored game.

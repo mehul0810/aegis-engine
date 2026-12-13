@@ -346,6 +346,7 @@ final class SnapshotApplication: NSObject, NSApplicationDelegate, NSWindowDelega
             let window = NSWindow(contentRect: sceneView.frame,
                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                   backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
             window.minSize = NSSize(width: 640, height: 400)
             window.title = title
             window.center()

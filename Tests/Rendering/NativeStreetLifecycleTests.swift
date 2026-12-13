@@ -4,9 +4,24 @@ import AegisMetal
 import AppKit
 import Foundation
 import Metal
+import MetalKit
 import XCTest
 
 private final class NativeStreetStartupDelegateSentinel: NSObject, NSApplicationDelegate {}
+private actor StreetShutdownGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    func pause() async {
+        if released { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private enum StartupResourceReservationError: Error { case runtimeMissing }
 
 private final class StartupResourceReservation: @unchecked Sendable {
@@ -131,6 +146,126 @@ final class NativeStreetLifecycleTests: XCTestCase {
                 host.stopSession()
             }
         }
+    }
+
+    @MainActor
+    func testStreetStopRetainsRendererUntilCanceledLoadRetires() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let configuration = try XCTUnwrap(EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                                                                        maximumQueuedJobs: 2))
+        let runtime = EngineRuntime(configuration: .nativeLab, jobSystemConfiguration: configuration)
+        let host = Application(layout: .testStreet, title: "Drain fixture", presentation: nil,
+                               decoration: nil, pointLight: nil)
+        weak let renderer = try host.startSession(device: device, runtimeFactory: { runtime })
+        let gate = StreetShutdownGate()
+        let started = expectation(description: "loader running")
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+            return 42
+        }
+        await fulfillment(of: [started], timeout: 3)
+        host.stopSession()
+        XCTAssertEqual(runtime.state, .stopping)
+        XCTAssertNotNil(renderer)
+        XCTAssertThrowsError(try runtime.submitJob(estimatedMemoryBytes: 1) { 1 })
+        // A new session may start while the old job is still retiring.
+        weak let replacement = try host.startSession(device: device)
+        XCTAssertNotNil(replacement)
+        await gate.release()
+        _ = try? await job.value()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while runtime.state != .stopped && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(runtime.state, .stopped)
+        XCTAssertNil(renderer)
+        XCTAssertNotNil(replacement)
+        host.stopSession()
+        XCTAssertNil(replacement)
+    }
+
+    /// Opt-in visible diagnostic. It opens six native windows in sequence.
+    @MainActor
+    func testVisibleStreetResizeCloseAndRestart() async throws {
+        guard ProcessInfo.processInfo.environment["AEGIS_TEST_VISIBLE_LIFECYCLE"] == "1" else {
+            throw XCTSkip("Set AEGIS_TEST_VISIBLE_LIFECYCLE=1 for visible native lifecycle validation.")
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let app = NSApplication.shared
+        let oldDelegate = app.delegate
+        let oldPolicy = app.activationPolicy()
+        defer {
+            app.delegate = oldDelegate
+            _ = app.setActivationPolicy(oldPolicy)
+        }
+        guard app.setActivationPolicy(.regular) else { throw XCTSkip("Unable to activate an AppKit window") }
+        let warmups = 2
+        let measured = 4
+        var submitted: UInt64 = 0
+        var retired: UInt64 = 0
+        var peakPending = 0
+        var sampleAfterWarmup: MetalMemorySample?
+        var finalSample: MetalMemorySample?
+
+        for index in 0..<(warmups + measured) {
+            let title = "AEGIS lifecycle diagnostic \(index)"
+            let host = Application(layout: .testStreet, title: title, presentation: nil,
+                                   decoration: nil, pointLight: nil, startupDevice: device)
+            host.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+            XCTAssertNil(host.startupFailure)
+            let window = try XCTUnwrap(app.windows.first { $0.title == title && $0.isVisible })
+            let view = try XCTUnwrap(window.contentView as? MTKView)
+            let tracker = try XCTUnwrap(host.lifecycleSubmissions)
+            weak let renderer = host.lifecycleRenderer
+            XCTAssertNotNil(renderer)
+            view.isPaused = true
+            for size in [NSSize(width: 640, height: 400), NSSize(width: 960, height: 600),
+                         NSSize(width: 720, height: 480)] {
+                window.setContentSize(size)
+                view.drawableSize = NSSize(width: size.width * window.backingScaleFactor,
+                                           height: size.height * window.backingScaleFactor)
+                let before = tracker.metrics.submittedCount
+                view.draw()
+                let deadline = ContinuousClock.now + .seconds(3)
+                while tracker.metrics.submittedCount == before && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                    view.draw()
+                }
+                XCTAssertGreaterThan(tracker.metrics.submittedCount, before)
+            }
+            // The close callback and explicit stop follow the public host lifecycle.
+            window.close()
+            host.stopSession()
+            XCTAssertTrue(tracker.metrics.isClosed)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (tracker.metrics.pendingCount > 0 || renderer != nil) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let result = tracker.metrics
+            XCTAssertEqual(result.pendingCount, 0)
+            XCTAssertEqual(result.submittedCount, result.retiredCount)
+            XCTAssertEqual(result.failedCommitCount, 0)
+            XCTAssertNil(renderer)
+            XCTAssertFalse(window.isVisible)
+            if index >= warmups {
+                submitted += result.submittedCount
+                retired += result.retiredCount
+                peakPending = max(peakPending, result.peakPendingCount)
+            }
+            let memory = MetalMemorySample(device: device)
+            if index == warmups - 1 { sampleAfterWarmup = memory }
+            if index == warmups + measured - 1 { finalSample = memory }
+        }
+        XCTAssertEqual(submitted, retired)
+        XCTAssertGreaterThanOrEqual(submitted, UInt64(measured * 3))
+        let first = try XCTUnwrap(sampleAfterWarmup)
+        let last = try XCTUnwrap(finalSample)
+        print("Visible street lifecycle device=\(device.name) warmups=\(warmups) sessions=\(measured) " +
+              "submitted=\(submitted) retired=\(retired) peakPending=\(peakPending) liveRenderers=0 " +
+              "metalWarm=\(first.metalAllocatedBytes) metalEnd=\(last.metalAllocatedBytes) " +
+              "processWarm=\(first.processPhysicalFootprintBytes.map(String.init) ?? "unavailable") " +
+              "processEnd=\(last.processPhysicalFootprintBytes.map(String.init) ?? "unavailable")")
     }
 
     @MainActor

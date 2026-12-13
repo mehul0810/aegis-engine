@@ -890,6 +890,10 @@ public final class StreetRenderer {
     /// Encodes deformation followed by the explicit scene. Commit the supplied command
     /// after this method returns. Present a drawable only for `.sceneEncoded`.
     /// A throw means no deformation slot was acquired by this call.
+    package func abandonUnsubmittedSkin(_ command: any MTLCommandBuffer) {
+        skinnedMesh?.pass.abandonUnsubmitted(command)
+    }
+
     public func encodeSkinned(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int, aspect: Float,
                               pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer) throws -> StreetSkinSubmissionResult {
         guard let skinnedMesh, aspect.isFinite, aspect > 0, activeMotionDiagnostic == nil,
