@@ -379,7 +379,9 @@ public actor WorldSectorStream<ID: Hashable & Sendable, Payload: Sendable> {
             guard !window.contains(request.id, generationID: request.generationID),
                   jobs[key] == nil, failures[key] == nil else { continue }
             let remaining = maximumResidentBytes - window.residentBytes - reservedBytes
-            guard request.residentBytes <= remaining else { return }
+            // Canceled jobs retain their charge until retirement. Keep scanning
+            // in priority order for smaller requests that fit in the meantime.
+            guard request.residentBytes <= remaining else { continue }
             let lease: ResourceResidencyLease?
             do {
                 lease = try residencyBudget?.admit(estimate(for: request), to: .staging)

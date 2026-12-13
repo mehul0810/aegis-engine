@@ -532,6 +532,35 @@ final class WorldSectorStreamTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(shared.snapshot.liveLeaseCount, 0)
     }
 
+    func testSmallSectorLoadsWhileCanceledReservationBlocksLargerSector() async throws {
+        let loader = Loader()
+        let started = expectation(description: "initial load holds 100 bytes")
+        let smallStarted = expectation(description: "small load fits before retirement")
+        let signal = ExpectationSignal(smallStarted)
+        let stream = try XCTUnwrap(Stream(maximumSectors: 3, maximumSectorBytes: 100,
+                                         maximumResidentBytes: 150, maximumConcurrentLoads: 2) {
+            if $0.id == 4 { signal.fulfill() }
+            return try await loader.load($0.id, start: $0.id == 1 ? started : nil)
+        })
+        let first = try request(1)
+        let small = Stream.Request(id: 4, origin: first.origin, residentBytes: 50)
+        try await stream.update([first])
+        await fulfillment(of: [started], timeout: 3)
+        try await stream.update([request(3), small])
+        await fulfillment(of: [smallStarted], timeout: 3)
+        let early = await loader.attempts(3)
+        XCTAssertEqual(early, 0)
+        await loader.release()
+        await stream.waitForLoads()
+        let settled = await stream.usage
+        XCTAssertEqual(settled.residentBytes, 150)
+        XCTAssertEqual(settled.loadingBytes, 0)
+        let largePayload = await stream.payload(for: 3)
+        let smallPayload = await stream.payload(for: 4)
+        XCTAssertEqual(largePayload, 301)
+        XCTAssertEqual(smallPayload, 401)
+    }
+
     func testCanceledLoaderKeepsBudgetAndItsResultIsNeverAdmitted() async throws {
         let loader = Loader()
         let started = expectation(description: "the initial load has started")
