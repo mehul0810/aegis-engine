@@ -192,6 +192,66 @@ final class EntitySimulationTests: XCTestCase {
         XCTAssertTrue(try sim.query(first, second, in: index).isEmpty)
     }
 
+    func testPersistentIdentityBindingsRejectDuplicatesAndStaleHandles() throws {
+        let sim = try makeStore(2, candidates: 2)
+        let ids = EntitySimulation.PersistentIdentities<UInt64>(in: sim)
+        let first = try sim.create(state(0, 1))
+        let second = try sim.create(state(1, 1))
+        try ids.bind(10, to: first)
+        try ids.bind(20, to: second)
+        XCTAssertThrowsError(try ids.bind(10, to: second))
+        XCTAssertEqual(ids.entity(for: 10), first)
+        XCTAssertEqual(ids.id(for: second), 20)
+        _ = try sim.tick(seconds: 1 / 60, activeCells: [1], origin: position(0),
+                         maximumAxisOffsetMeters: 5) { _ in
+            XCTAssertThrowsError(try ids.bind(30, to: first))
+            XCTAssertThrowsError(try ids.unbind(10))
+            return []
+        }
+        try sim.destroy(first)
+        XCTAssertNil(ids.entity(for: 10))
+        XCTAssertNil(ids.id(for: first))
+        let replacement = try sim.create(state(0, 1))
+        try ids.bind(30, to: replacement)
+        XCTAssertNil(ids.entity(for: 10))
+        try ids.bind(10, to: second)
+        XCTAssertNil(ids.entity(for: 20))
+        XCTAssertEqual(ids.id(for: second), 10)
+        try ids.unbind(30)
+        XCTAssertNil(ids.id(for: replacement))
+        XCTAssertThrowsError(try ids.bind(40, to: first))
+    }
+
+    func testReplayActivationAcrossFreshStores() throws {
+        func replay() throws -> [[UInt64]] {
+            let sim = try makeStore()
+            let ids = EntitySimulation.PersistentIdentities<UInt64>(in: sim)
+            let a = try sim.create(state(1, 1))
+            let b = try sim.create(state(2, 2))
+            let c = try sim.create(state(3, 1, .dormant))
+            try ids.bind(100, to: a)
+            try ids.bind(200, to: b)
+            try ids.bind(300, to: c)
+            var trace: [[UInt64]] = []
+            for step in 0..<90 {
+                let result = try sim.tick(seconds: 1 / 60, activeCells: [1, 2], origin: position(0),
+                                          maximumAxisOffsetMeters: 8) { tick in
+                    trace.append(tick.activeEntities.compactMap { ids.id(for: $0.entity) })
+                    return [.set(a, try state(1, step.isMultiple(of: 2) ? 2 : 1)),
+                            .set(c, try state(3, 1, step.isMultiple(of: 3) ? .active : .dormant))]
+                }
+                XCTAssertEqual(result.tick.index, UInt64(step))
+            }
+            return trace
+        }
+        let first = try replay()
+        let second = try replay()
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.count, 90)
+        XCTAssertEqual(first[0], [100, 200])
+        XCTAssertEqual(first[1], [300, 100, 200])
+    }
+
     func testTickScaleWithChurnAndCellTransfer() throws {
         let origin = try position(0)
         let near = try state(1, 1), other = try state(2, 2), far = try state(1_000_000, 3, .dormant)
@@ -231,6 +291,42 @@ final class EntitySimulationTests: XCTestCase {
             }
             let stats = try XCTUnwrap(FrameStatistics(milliseconds: times))
             print("Entity ticks with component lookup and cancellation registered=\(registered) active=\(active) p95_ms=\(stats.p95Milliseconds) p99_ms=\(stats.p99Milliseconds)")
+        }
+    }
+
+    func testIndexedTwoColumnScaleWithFixedAndGrowingActiveSets() throws {
+        let origin = try position(0)
+        let near = try state(1, 1), far = try state(1_000_000, 3, .dormant)
+        for active in [128, 1_024] {
+            let sim = try EntitySimulation(capacity: 10_000, maximumCellsPerTick: 1,
+                maximumCandidatesPerTick: active, maximumMutationsPerTick: 1, maximumQueuedDestructions: 1)
+            let first = EntitySimulation.Components<Int>(in: sim)
+            let second = EntitySimulation.Components<Int>(in: sim)
+            for index in 0..<10_000 {
+                let entity = try sim.create(index < active ? near : far)
+                if index < active {
+                    try first.set(index, for: entity)
+                    try second.set(index * 2, for: entity)
+                }
+            }
+            var times: [Double] = []
+            for iteration in 0..<120 {
+                let start = DispatchTime.now().uptimeNanoseconds
+                let result = try sim.tick(seconds: 1.0 / 60, activeCells: [1], origin: origin,
+                                          maximumAxisOffsetMeters: 5) { tick in
+                    let index = try sim.queryIndex(for: tick)
+                    let matches = try sim.query(first, second, in: index)
+                    XCTAssertEqual(matches.count, active)
+                    XCTAssertEqual(matches.first?.first, 0)
+                    XCTAssertEqual(matches.last?.second, (active - 1) * 2)
+                    return []
+                }
+                let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                XCTAssertEqual(result.tick.candidatesExamined, active)
+                if iteration >= 20 { times.append(Double(elapsed) / 1e6) }
+            }
+            let stats = try XCTUnwrap(FrameStatistics(milliseconds: times))
+            print("Entity indexed join registered=10000 active=\(active) p95_ms=\(stats.p95Milliseconds) p99_ms=\(stats.p99Milliseconds)")
         }
     }
 
@@ -335,5 +431,56 @@ extension EntitySimulationTests {
         XCTAssertEqual(reset.tick.activeEntities.map(\.localPosition), held.tick.activeEntities.map(\.localPosition))
         XCTAssertNil(window.payload(for: 2))
         XCTAssertEqual(window.residentBytes, 10)
+    }
+}
+
+extension EntitySimulationTests {
+    @MainActor
+    func testSnapshotJobsMatchSerialAndRejectUnfundedWork() async throws {
+        let sim = try makeStore()
+        let a = EntitySimulation.Components<Int>(in: sim)
+        let b = EntitySimulation.Components<Int>(in: sim)
+        for number in 0..<7 {
+            let entity = try sim.create(state(Double(number), 1))
+            try a.set(number, for: entity)
+            try b.set(2 * number, for: entity)
+        }
+        let tick = try sim.tick(seconds: 1 / 60, activeCells: [1], origin: position(0),
+                                maximumAxisOffsetMeters: 10) { _ in [] }.tick
+        let rows = try sim.query(a, b, in: sim.queryIndex(for: tick))
+        let jobs = EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 2, maximumQueuedJobs: 4, maximumOutstandingMemoryBytes: 65536,
+            activeProcessorCount: 2)))
+        let sum: @Sendable (EntitySimulation.QueryMatch<Int, Int>) -> Int = { $0.first + $0.second }
+        let serial = try await EntitySimulation.mapSnapshot(rows, on: jobs, partitions: 1,
+            estimatedBytesPerJob: 4096, transform: sum)
+        XCTAssertEqual(serial, [0, 3, 6, 9, 12, 15, 18])
+        do {
+            _ = try await EntitySimulation.mapSnapshot(rows, on: jobs, partitions: 3,
+                estimatedBytesPerJob: 65537, transform: sum)
+            XCTFail("Oversized job accepted")
+        } catch let error as EngineJobSystemError {
+            XCTAssertEqual(error, .invalidMemoryEstimate)
+        }
+        let single = Array(rows.prefix(1))
+        do {
+            _ = try await EntitySimulation.mapSnapshot(single, on: jobs, partitions: 3,
+                estimatedBytesPerJob: 65537, transform: sum)
+            XCTFail("A single row bypassed job admission")
+        } catch let error as EngineJobSystemError {
+            XCTAssertEqual(error, .invalidMemoryEstimate)
+        }
+        do {
+            _ = try await EntitySimulation.mapSnapshot(single, on: jobs, partitions: 1,
+                estimatedBytesPerJob: 4096) { row in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return row.first
+            }
+            XCTFail("Canceled final row published a result")
+        } catch is CancellationError {}
+        let parallel = try await EntitySimulation.mapSnapshot(rows, on: jobs, partitions: 3,
+            estimatedBytesPerJob: 4096, transform: sum)
+        XCTAssertEqual(parallel, serial)
+        _ = await jobs.shutdown()
     }
 }

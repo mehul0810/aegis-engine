@@ -277,3 +277,111 @@ extension EntitySimulation {
         return matches.map { $0.1 }
     }
 }
+
+extension EntitySimulation {
+    /// Maps game-owned IDs to live handles within one store. The game owns ID
+    /// serialization and global uniqueness across stores. Calls are serialized
+    /// with the store. A destroyed handle immediately stops resolving.
+    /// There is at most one retained binding per registry slot, including stale
+    /// bindings. IDs should have bounded storage and inexpensive hashing.
+    public final class PersistentIdentities<ID: Hashable> {
+        private weak var owner: EntitySimulation?
+        private var byID: [ID: SimulationEntity] = [:]
+        private var bySlot: [Int: ID] = [:]
+
+        public enum BindingError: Swift.Error, Equatable { case idAlreadyBound }
+
+        public init(in simulation: EntitySimulation) { owner = simulation }
+
+        /// A live ID may not be assigned to a second entity. Rebinding one
+        /// entity replaces its old ID. Stale bindings are reclaimed on reuse.
+        public func bind(_ id: ID, to entity: SimulationEntity) throws {
+            guard let owner, owner.registry.contains(entity.handle) else { throw Error.invalidEntity }
+            guard !owner.stepping else { throw Error.reentrantCall }
+            if let existing = byID[id], existing != entity, owner.registry.contains(existing.handle) {
+                throw BindingError.idAlreadyBound
+            }
+            if let stale = byID[id], stale != entity {
+                bySlot.removeValue(forKey: stale.handle.slot)
+            }
+            if let previous = bySlot[entity.handle.slot], previous != id {
+                byID.removeValue(forKey: previous)
+            }
+            byID[id] = entity
+            bySlot[entity.handle.slot] = id
+        }
+
+        public func unbind(_ id: ID) throws {
+            guard let owner else { throw Error.invalidEntity }
+            guard !owner.stepping else { throw Error.reentrantCall }
+            if let entity = byID.removeValue(forKey: id) {
+                bySlot.removeValue(forKey: entity.handle.slot)
+            }
+        }
+
+        public func entity(for id: ID) -> SimulationEntity? {
+            guard let entity = byID[id], owner?.registry.contains(entity.handle) == true else { return nil }
+            return entity
+        }
+
+        public func id(for entity: SimulationEntity) -> ID? {
+            guard owner?.registry.contains(entity.handle) == true,
+                  let id = bySlot[entity.handle.slot], byID[id] == entity else { return nil }
+            return id
+        }
+    }
+}
+
+extension EntitySimulation.QueryMatch: Sendable where First: Sendable, Second: Sendable {}
+
+extension EntitySimulation {
+    /// Run a pure read-only operation on a joined snapshot outside the tick.
+    /// The owner applies results after checking that the entities are still live.
+    /// Choose one partition for serial execution. Parallel admission errors are
+    /// propagated without publishing partial results or silently bypassing budgets.
+    /// Include captures, scratch and output storage in the per-job estimate.
+    /// Invoke from the owner, never a worker waiting on its own scheduler.
+    public static func mapSnapshot<A: Sendable, B: Sendable, Output: Sendable>(
+        _ rows: [QueryMatch<A, B>], on jobs: EngineJobSystem,
+        partitions: Int, estimatedBytesPerJob: Int,
+        transform: @escaping @Sendable (QueryMatch<A, B>) throws -> Output
+    ) async throws -> [Output] {
+        guard rows.count <= maximumStoreCapacity, estimatedBytesPerJob > 0,
+              (1...EngineJobSystemConfiguration.maximumWorkerCountLimit).contains(partitions)
+        else { throw Error.invalidConfiguration }
+        try Task.checkCancellation()
+        if rows.isEmpty { return [] }
+        let count = min(rows.count, partitions)
+        let apply: @Sendable (ArraySlice<QueryMatch<A, B>>) throws -> [Output] = { slice in
+            let output = try slice.map {
+                try Task.checkCancellation()
+                return try transform($0)
+            }
+            try Task.checkCancellation()
+            return output
+        }
+        var handles: [EngineJobHandle<[Output]>] = []
+        do {
+            for part in 0..<count {
+                try Task.checkCancellation()
+                let slice = rows[(part * rows.count / count)..<((part + 1) * rows.count / count)]
+                handles.append(try jobs.submit(estimatedMemoryBytes: estimatedBytesPerJob) {
+                    try apply(slice)
+                })
+            }
+            let submitted = handles
+            return try await withTaskCancellationHandler {
+                var output: [Output] = []
+                output.reserveCapacity(rows.count)
+                for handle in submitted { output.append(contentsOf: try await handle.value()) }
+                try Task.checkCancellation()
+                return output
+            } onCancel: {
+                for handle in submitted { handle.cancel() }
+            }
+        } catch {
+            for handle in handles { handle.cancel() }
+            throw error
+        }
+    }
+}

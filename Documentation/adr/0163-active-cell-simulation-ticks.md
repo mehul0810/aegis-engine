@@ -95,3 +95,40 @@ A column or index from another store is rejected. The index retains a tick
 snapshot, while component values are live. A destroyed or recycled handle
 does not match an old index. The two-column API does not provide persistent
 identities, parallel scheduling, or a general predicate planner.
+
+## Mapping game-owned persistent IDs
+
+`PersistentIdentities<ID>` maps game-owned IDs to live entities in one store.
+The game persists IDs and decides global uniqueness across stores. Bind and unbind
+between ticks. A live ID cannot be bound to two entities in the same mapping.
+A destroyed entity stops resolving immediately. Binding a reused slot replaces
+its stale binding. Storage is bounded by one binding per store slot, including
+stale entries, and the caller bounds the number and size of maps and IDs.
+The map does not serialize game state or perform cross-store migration.
+
+The replay test compares a 90-tick ordered activation and cell-transfer trace
+between fresh stores using the game IDs. The release indexed join scale fixture
+uses 10,000 registered entities with 128 and 1,024 active entities, two dense
+columns, 20 warm-up ticks and 100 measured ticks. Each timed tick constructs
+one index and joins once, including test assertions. Candidate work is capped
+at the active count. Results are diagnostic and do not establish a frozen frame
+time budget or represent a pinned consumer.
+
+## Read-only snapshot work
+
+A join declares two read-only component inputs. The owner builds the snapshot
+and is the sole writer. Use value-semantic Sendable inputs and a pure transform
+without shared mutable captures. One partition runs serially. All nonempty jobs
+use EngineJobSystem with explicit work and memory admission. Failed admission
+or a transform error cancels siblings and publishes no partial result. The
+owner must validate handles and tick freshness before applying any output.
+An owner can explicitly retry a pure operation serially after admission fails.
+Do not await work from within the same worker pool.
+
+For the local M1 Max release check, freeze the joined tick and churn profiles
+above at p95 <= 1 ms each for 128 and 1,024 active rows out of 10,000.
+Require exact serial/parallel order and values, no partial result on denial,
+and exact same-build replay. This diagnostic allocation of a 60 Hz tick is
+specific to these fixtures. It does not qualify consumer performance. Keep
+parallel execution opt-in until #159 measures representative SIMD and locality
+tradeoffs. Cross-system conflict scheduling is outside this two-input API.
