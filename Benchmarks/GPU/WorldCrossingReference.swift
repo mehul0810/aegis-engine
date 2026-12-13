@@ -200,7 +200,65 @@ func runWorldCrossingReference() throws {
     let thirdChanged = difference(thirdBaseline, pixels(from: replacementTargets)).changed
     guard thirdChanged > 100 else { throw WorldCrossingError.meshReplacementMismatch }
 
-    let report = ["width": size, "height": size, "samePoseRebaseChangedPixels": rebased.changed,
+    // Paired offscreen control. Both paths submit the same visible frame and
+    // readback. The second additionally uploads one unused eight-vertex sector
+    // mesh before submission. Keeping the upload out of view isolates the CPU
+    // upload/admission cost from a content change. This is a microbenchmark,
+    // not a display cadence or physical-memory measurement.
+    let measuredScene = try snapshot(position: crossing, frameOrigin: newOrigin, ids: 1...3)
+    // Release the previous route's third mesh before measuring admission.
+    // The fourth charge is reserved for retirement, not a fourth active mesh.
+    try session.evictMesh(streamed)
+    let probeHandle = streamed
+    let warmupPairs = 10, measuredPairs = 60
+    var baselineCPU: [Double] = [], uploadCPU: [Double] = [], admissionCPU: [Double] = []
+    var baselineGPU: [Double] = [], uploadGPU: [Double] = []
+    func elapsedMS(_ start: UInt64) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    }
+    func measure(upload: Bool) throws -> (cpu: Double, admission: Double, gpu: Double) {
+        guard let command = session.makeCommandBuffer() else { throw WorldCrossingError.invalidFixture }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var admission = 0.0
+        if upload {
+            try session.addMesh(.init(handle: probeHandle, mesh: streamedMesh))
+            admission = elapsedMS(start)
+            guard session.logicalBytesInUse() == activeMeshBudget else { throw WorldCrossingError.meshReplacementMismatch }
+        }
+        try session.submit(measuredScene, to: replacementTargets, command: command)
+        let cpu = elapsedMS(start)
+        command.waitUntilCompleted()
+        guard command.status == .completed, command.gpuEndTime >= command.gpuStartTime,
+              command.gpuStartTime > 0, pixels(from: replacementTargets) == crossingNew else {
+            throw WorldCrossingError.meshReplacementMismatch
+        }
+        let gpu = (command.gpuEndTime - command.gpuStartTime) * 1000
+        if upload { try session.evictMesh(probeHandle) }
+        guard session.logicalBytesInUse() == table.estimatedLogicalBytes else { throw WorldCrossingError.meshReplacementMismatch }
+        return (cpu, admission, gpu)
+    }
+    for index in 0..<(warmupPairs + measuredPairs) {
+        let control = try measure(upload: false)
+        let candidate = try measure(upload: true)
+        if index >= warmupPairs {
+            baselineCPU.append(control.cpu); baselineGPU.append(control.gpu)
+            uploadCPU.append(candidate.cpu); uploadGPU.append(candidate.gpu)
+            admissionCPU.append(candidate.admission)
+        }
+    }
+    func p95(_ samples: [Double]) -> Double { samples.sorted()[(samples.count * 95 - 1) / 100] }
+    let pairedCPUDelta = zip(uploadCPU, baselineCPU).map { $0.0 - $0.1 }
+    let pairedGPUDelta = zip(uploadGPU, baselineGPU).map { $0.0 - $0.1 }
+    let uploadReport: [String: Any] = ["warmupPairs": warmupPairs, "measuredPairs": measuredPairs,
+        "uploadLogicalBytes": SceneMeshResourceTable.logicalBytes(for: streamedMesh),
+        "controlCpuP95Ms": p95(baselineCPU), "uploadFrameCpuP95Ms": p95(uploadCPU),
+        "uploadAdmissionCpuP95Ms": p95(admissionCPU), "uploadAdmissionCpuMaxMs": admissionCPU.max()!,
+        "controlGpuP95Ms": p95(baselineGPU), "uploadFrameGpuP95Ms": p95(uploadGPU),
+        "pairedCpuDeltaP95Ms": p95(pairedCPUDelta), "pairedGpuDeltaP95Ms": p95(pairedGPUDelta),
+        "cpuFrameBudgetMs": 16.667, "uploadFrameCpuOverBudget": uploadCPU.filter { $0 > 16.667 }.count]
+
+    let report: [String: Any] = ["uploadMicrobenchmark": uploadReport,
+                  "width": size, "height": size, "samePoseRebaseChangedPixels": rebased.changed,
                   "samePoseRebaseMaxChannelDelta": rebased.maxChannelDelta,
                   "originOnlyChangedPixels": originOnly.changed, "sectorSetOnlyChangedPixels": sectorOnly.changed,
                   "crossingMotionChangedPixels": moved.changed, "crossingMotionMaxChannelDelta": moved.maxChannelDelta, "residentSectors": window.residentCount,

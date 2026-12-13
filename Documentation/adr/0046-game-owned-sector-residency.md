@@ -59,6 +59,18 @@ charge was 2,240 logical bytes during overlap and 1,680 after completion.
 The upload is synchronous and offscreen. Native scheduling and physical
 memory measurements remain open.
 
+The crossing check additionally reports a fixed 256 × 256 paired upload
+microbenchmark. Ten warmup pairs precede 60 measured pairs. Each pair renders
+the same visible scene and reads it back. The candidate first admits an unused
+eight-vertex sector mesh, then renders the same frame. Each candidate removes
+that mesh after completion. A 16.667 ms CPU submission budget and count of
+candidate frames over it are reported alongside CPU admission and frame p95,
+maximum admission time, and control and candidate GPU p95. Logical mesh charge,
+image equality and resident ownership are checked each iteration. The frame
+budget is a reporting threshold for this microbenchmark and does not establish
+an end-to-end game frame budget. Measurements exclude presentation, loader I/O,
+larger production assets, memory pressure and sustained thermal effects.
+
 ## Playable native reference
 
 `aegis-demo --sector-route` uses the native session reducer, a shared PBR tile,
