@@ -95,6 +95,8 @@ uint32_t aegis_physics_step_adaptive(AegisPhysicsWorld *world, float seconds,
 uint32_t aegis_physics_step(AegisPhysicsWorld *world, float seconds);
 int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
                            AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out);
+int aegis_physics_cast_ray_excluding(AegisPhysicsWorld *world, AegisPhysicsVector start,
+                           AegisPhysicsVector displacement, uint32_t mask, uint64_t excluded, AegisPhysicsHit *out);
 uint64_t aegis_physics_add_joint(AegisPhysicsWorld *, uint64_t, uint64_t, AegisPhysicsVector,
                                  AegisPhysicsVector, AegisPhysicsVector, float, float, float);
 int aegis_physics_remove_joint(AegisPhysicsWorld *, uint64_t);

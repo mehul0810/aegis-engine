@@ -22,6 +22,10 @@ fragment half4 proceduralSkyFragment(float4 position [[position]],
     float altitude = clamp(ray.y, -1.0, 1.0);
     float3 sky = altitude >= 0 ? mix(u.horizon.xyz, u.zenith.xyz, sqrt(altitude))
                                : mix(u.horizon.xyz, u.ground.xyz, sqrt(-altitude));
-    float disc = smoothstep(u.sun.w, min(1.0, u.sun.w + 0.0002), dot(ray, u.sun.xyz));
-    return half4(half3(min(sky + disc * u.sunColor.xyz, float3(65504))), 1);
+    float sunCosine = dot(ray, u.sun.xyz);
+    float disc = smoothstep(u.sun.w, min(1.0, u.sun.w + 0.0002), sunCosine);
+    // A bounded artistic approximation of forward scattering. Exclude the
+    // disc itself so halo strength does not change its calibrated radiance.
+    float halo = u.sunColor.w * exp(-80.0 * max(0.0, 1.0 - sunCosine)) * (1.0 - disc);
+    return half4(half3(min(sky + (disc + halo) * u.sunColor.xyz, float3(65504))), 1);
 }

@@ -714,6 +714,12 @@ extension PhysicsWorld {
     /// Equal-distance hits have unspecified ordering. Virtual characters are excluded.
     public func raycast(from origin: SIMD3<Float>, displacement: SIMD3<Float>,
                         filter: PhysicsRayFilter = .all) throws -> PhysicsRayHit? {
+        try raycast(from: origin, displacement: displacement, filter: filter, excluding: nil)
+    }
+
+    /// Excludes one live body in this world, such as the caller's own collider.
+    public func raycast(from origin: SIMD3<Float>, displacement: SIMD3<Float>,
+                        filter: PhysicsRayFilter = .all, excluding: PhysicsBody?) throws -> PhysicsRayHit? {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
@@ -721,8 +727,9 @@ extension PhysicsWorld {
               simd_length_squared(displacement) >= 1e-12,
               filter.rawValue != 0, filter.rawValue & ~UInt32(15) == 0 else { throw PhysicsError.invalidInput }
         var result = AegisPhysicsHit()
-        guard aegis_physics_cast_ray(native, Self.vector(origin), Self.vector(displacement),
-                                     filter.rawValue, &result) != 0 else {
+        let excluded = try excluding.map { try find($0).native } ?? 0
+        guard aegis_physics_cast_ray_excluding(native, Self.vector(origin), Self.vector(displacement),
+                                     filter.rawValue, excluded, &result) != 0 else {
             throw PhysicsError.simulationFailed
         }
         guard result.body != 0 else { return nil }

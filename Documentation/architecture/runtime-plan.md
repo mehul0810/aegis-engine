@@ -77,3 +77,6 @@ Treat these earlier initial envelopes as hypotheses to revisit on the new target
 
 [ADR 0170](../adr/0170-physics-gameplay-and-reserves.md) covers post-step
 contacts, controllers, ragdolls, optional collision detail and scratch recovery.
+
+[ADR 0173](../adr/0173-open-world-production-primitives.md) records the
+research, bounded interaction primitives and remaining production gates.

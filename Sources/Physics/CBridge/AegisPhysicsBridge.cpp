@@ -996,7 +996,7 @@ int aegis_physics_capsule_clear(AegisPhysicsWorld *world, AegisPhysicsVector fee
 
 class RayMotionFilter final : public BodyFilter, public BroadPhaseLayerFilter {
 public:
-    explicit RayMotionFilter(uint32_t selected) : mask(selected) {}
+    explicit RayMotionFilter(uint32_t selected, BodyID excluded = BodyID()) : mask(selected), excluded(excluded) {}
     bool ShouldCollide(BroadPhaseLayer layer) const override {
         return (mask & (layer == BroadPhaseLayer(0) ? 1u : 14u)) != 0;
     }
@@ -1004,22 +1004,35 @@ public:
         uint32_t bit = body.IsSensor() ? 8 : body.IsDynamic() ? 2 : body.IsKinematic() ? 4 : 1;
         return (mask & bit) != 0;
     }
+    bool ShouldCollide(const BodyID &body) const override { return body != excluded; }
 private:
     uint32_t mask;
+    BodyID excluded;
 };
 
 int aegis_physics_cast_ray(AegisPhysicsWorld *world, AegisPhysicsVector start,
                            AegisPhysicsVector displacement, uint32_t mask, AegisPhysicsHit *out) {
+    return aegis_physics_cast_ray_excluding(world, start, displacement, mask, 0, out);
+}
+
+int aegis_physics_cast_ray_excluding(AegisPhysicsWorld *world, AegisPhysicsVector start,
+                           AegisPhysicsVector displacement, uint32_t mask, uint64_t excluded, AegisPhysicsHit *out) {
     if (!world || !out || !valid_vector(start, 100000) || !valid_vector(displacement, 1000)
         || mask == 0 || (mask & ~15u) != 0) return 0;
     Vec3 delta(displacement.x, displacement.y, displacement.z);
     if (delta.LengthSq() < 1.0e-12f) return 0;
     std::lock_guard guard(world->mutex);
     if (world->failed) return 0;
+    BodyID excludedID;
+    if (excluded) {
+        auto it = world->bodies.find(excluded);
+        if (it == world->bodies.end()) return 0;
+        excludedID = it->second.native;
+    }
     *out = {0, 1, {0, 0, 0}};
     RRayCast ray(RVec3(start.x, start.y, start.z), delta);
     RayCastResult hit;
-    RayMotionFilter filter(mask);
+    RayMotionFilter filter(mask, excludedID);
     if (!world->system.GetNarrowPhaseQuery().CastRay(ray, hit, filter,
                                                       ObjectLayerFilter(), filter)) return 1;
     BodyLockRead body(world->system.GetBodyLockInterface(), hit.mBodyID);

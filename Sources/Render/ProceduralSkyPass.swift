@@ -10,10 +10,12 @@ public final class ProceduralSkyPass {
 
         /// Directions must be an orthonormal camera basis and a unit sun direction.
         /// Colors are linear radiance in 0...1000. A zero sun color disables the disc.
+        /// Sun halo strength controls an authored wide aureole around the disc.
         public init?(forward: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>,
                      verticalFieldOfView: Float, aspectRatio: Float,
                      zenith: SIMD3<Float>, horizon: SIMD3<Float>, ground: SIMD3<Float>,
-                     sunDirection: SIMD3<Float>, sunColor: SIMD3<Float>, sunAngularRadius: Float) {
+                     sunDirection: SIMD3<Float>, sunColor: SIMD3<Float>, sunAngularRadius: Float,
+                     sunHaloStrength: Float = 0) {
             func unit(_ v: SIMD3<Float>) -> Bool {
                 v.x.isFinite && v.y.isFinite && v.z.isFinite && abs(simd_length_squared(v) - 1) < 0.001
             }
@@ -26,6 +28,7 @@ public final class ProceduralSkyPass {
                   verticalFieldOfView.isFinite, (0.05...3.0).contains(verticalFieldOfView),
                   aspectRatio.isFinite, (0.05...20).contains(aspectRatio),
                   sunAngularRadius.isFinite, (0.002...0.2).contains(sunAngularRadius),
+                  sunHaloStrength.isFinite, (0...1).contains(sunHaloStrength),
                   validColor(zenith), validColor(horizon), validColor(ground), validColor(sunColor)
             else { return nil }
             let t = tan(verticalFieldOfView * 0.5)
@@ -36,7 +39,7 @@ public final class ProceduralSkyPass {
             self.horizon = SIMD4(horizon, 0)
             self.ground = SIMD4(ground, 0)
             self.sun = SIMD4(sunDirection, cos(sunAngularRadius))
-            self.sunColor = SIMD4(sunColor, 0)
+            self.sunColor = SIMD4(sunColor, sunHaloStrength)
         }
     }
 
