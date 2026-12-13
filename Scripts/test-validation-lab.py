@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+path = Path(__file__).with_name("validation-lab.py")
+spec = importlib.util.spec_from_file_location("validation_lab", path)
+lab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lab)
+
+
+class LabTests(unittest.TestCase):
+    def test_discovery_and_inspection(self):
+        catalog = json.loads(subprocess.check_output([sys.executable, path, "list"]))
+        ids = {i["id"] for i in json.loads((lab.ROOT / "CAPABILITIES.json").read_bytes())["capabilities"]}
+        self.assertEqual(len(catalog["scenarios"]), len(lab.CATALOG))
+        for scenario in catalog["scenarios"]:
+            self.assertIn(scenario["capability"], ids)
+            self.assertGreater(scenario["issue"], 0)
+        pair = json.loads(subprocess.check_output([sys.executable, path, "inspect", "recovery", "rig"]))
+        self.assertEqual([x["id"] for x in pair["scenarios"]], ["recovery", "rig"])
+
+    def test_requests_are_only_selections(self):
+        request = dict(schemaVersion=1, scenarios=["recovery"])
+        self.assertEqual(lab.manifest(lab.encode(request)), ["recovery"])
+        for data in (b"{", b" " * 4097, b'{"schemaVersion":1,"schemaVersion":1,"scenarios":["rig"]}',
+                     lab.encode(dict(request, command="ignored")), lab.encode(dict(request, schemaVersion=True))):
+            with self.assertRaises(ValueError):
+                lab.manifest(data)
+        for ids in ([], ["rig", "rig"], ["../rig"], [None], [["rig"]]):
+            with self.assertRaises(ValueError):
+                lab.select(ids)
+
+    def test_workload_failure_deadline_and_bounds(self):
+        for code, error in (("raise SystemExit(2)", ValueError), ("print('x'*65536)", ValueError),
+                            ("import time; time.sleep(5)", TimeoutError)):
+            with self.assertRaises(error):
+                lab.capture([sys.executable, "-c", code], timeout=0.5)
+
+    def test_interruption_reaps_the_active_process(self):
+        spawned = []
+        popen = subprocess.Popen
+
+        def track(*args, **kwargs):
+            spawned.append(popen(*args, **kwargs))
+            return spawned[-1]
+
+        with patch.object(lab.subprocess, "Popen", side_effect=track), \
+             patch.object(lab.selectors.DefaultSelector, "select", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                lab.capture([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.assertIsNotNone(spawned[0].returncode)
+
+    def test_skip_and_failure_never_pass(self):
+        with patch.object(lab, "capture") as capture:
+            self.assertEqual(lab.run("navigation")["status"], "unavailable")
+            self.assertEqual(lab.run("vehicles")["status"], "blocked")
+            capture.assert_not_called()
+        with patch.object(lab, "BIN", path.parent), patch.dict(lab.CATALOG, {
+                "recovery": dict(lab.CATALOG["recovery"], command=[path.name, "--fixture"])}):
+            with patch.object(lab, "capture", return_value=b"[]"):
+                self.assertEqual(lab.run("recovery")["status"], "failed")
+
+    def test_compare_requires_equivalent_inputs(self):
+        result = {"a": 1}
+        row = dict(id="temporal", status="passed", result=result, binarySHA256="a"*64,
+                   workloadSHA256="b"*64, resultSHA256=lab.digest(lab.encode(result)))
+        baseline = dict(schemaVersion=1, catalogSHA256="c"*64, device={}, evidenceScope="synthetic",
+                        status="passed", scenarios=[row])
+        candidate = dict(baseline, scenarios=[dict(row, resultSHA256="d"*64)])
+        lab.compare(baseline, candidate)
+        self.assertEqual(candidate["status"], "different")
+        with self.assertRaises(ValueError):
+            lab.compare(dict(baseline, device={"chip": "other"}), baseline)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -41,6 +41,7 @@ jobs:
       - run: python3 Scripts/test-report-physical-mac-captures.py
       - run: python3 Scripts/test-physical-mac-frame-ledger.py
       - run: python3 Scripts/test-parser-corpus-runner.py
+      - run: python3 Scripts/test-validation-lab.py
       - run: python3 Scripts/test-pinned-scene-packaging.py
       - name: Run Swift tests and HDR/SDR color readbacks
         run: swift test

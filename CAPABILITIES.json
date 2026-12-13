@@ -28,11 +28,15 @@
     {
       "id": "repository.ai_tool_workflow",
       "area": "tooling",
-      "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout.",
+      "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout. A development-only validation lab exposes a shared CLI and AppKit scenario catalog.",
       "limitations": "No agent gateway, model service, game generator, or automated cross-tool compatibility matrix is provided.",
       "evidence": [
         "AGENTS.md",
         "GEMINI.md",
+        "Scripts/validation-lab.py",
+        "Scripts/ValidationLab.swift",
+        "Scripts/test-validation-lab.py",
+        "Documentation/development/validation-lab.md",
         ".github/copilot-instructions.md",
         "Documentation/architecture/ai-compatible-development.md"
       ],

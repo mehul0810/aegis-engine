@@ -17,6 +17,14 @@
   },
   "workflows": [
     {
+      "topic": "AEGIS Validation Lab",
+      "status": "Implemented",
+      "entry": "Scripts/validation-lab.py",
+      "tests": "Scripts/test-validation-lab.py",
+      "docs": "Documentation/development/validation-lab.md",
+      "scope": "Development-only CLI and AppKit launcher for bounded synthetic checks and exact replay comparisons."
+    },
+    {
       "topic": "Core job backlog benchmark",
       "status": "Implemented",
       "entry": "Benchmarks/CPU/job-backlog.py",
