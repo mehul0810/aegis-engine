@@ -246,11 +246,11 @@
         "Scripts/test-asset-manifest.py",
         "Scripts/test-asset-material-dedup.py",
         "Scripts/test-blender-static-manifest.py",
-        "Scripts/test-storefront-asset-cook.py",
+        "Scripts/test-snapshot-metallib-consumer.py",
         "Tests/Fixtures/AssetMaterialDedupV1/manifest.v1.json",
-        "Tests/Fixtures/AssetMaterialDedupV1/room-corner.gltf",
         "Documentation/development/asset-manifest-v1.md",
-        "Documentation/adr/0098-versioned-offline-asset-manifest.md"
+        "Documentation/adr/0098-versioned-offline-asset-manifest.md",
+        "Documentation/adr/0132-snapshot-metal-library-artifact.md"
       ],
       "maturityLevel": 2,
       "maturity": "integrated",
@@ -1207,7 +1207,7 @@
       "technicalDebt": "V7 is a bootstrap pack; the compiler omits general production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance. Finite Float glTF normalTexture.scale remains material data in V6/V7 JSON and sectioned binary V3/V4; the bounded core emissiveFactor selects V7 JSON, binary V4 and compact binary V3 only when nonzero, preserving older output versions for zero-emission assets. Values outside the documented factor range and out-of-Float-range normal strengths remain unsupported. Binary V1–V4 plus JSON V1–V7 remain readable. The current container is still one mesh with no cross-file material/image sharing, compression, LOD, animation, incremental build graph, or provenance manifest. The 16 MiB format and 256 MiB standard renderer budgets are engineering bounds, not a production asset pipeline or measured residency target.",
       "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks. Preservation-branch evidence and remaining work: JSON and binary structure, offsets, cross-references, aggregate image budgets and input files are bounded; the binary CRC is corruption detection, not authentication. Import-time image decoding remains platform-backed, and future archives or compressed formats need separate expansion budgets and path isolation.",
       "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup, registered mesh setup phases and offscreen draws. The same report samples process footprint and Metal allocation through startup, draw and teardown. Representative asset costs and resource attribution remain open. Preservation-branch evidence and remaining work: One release synthetic CPU report measured the matched 128x128 JSON and binary decode paths at p50/p95 5.760/5.947 ms and 0.521/0.538 ms; a one-map 1024x1024 V2 binary decoded at p50/p95 10.824/11.019 ms. These single-run fixtures are not representative asset baselines. GPU upload time, physical residency, mip-generation timing, and render cost remain unmeasured for authored game assets.",
-      "hardwareValidationGaps": "An original synthetic storefront passed deterministic compilation, asset memory sampling and two offscreen views in a pinned native consumer. Apple M1 Max Metal-backed synthetic readbacks verify that the imported normal map, zero and maximum finite normal strengths, and nonzero emissive factors change rendered pixels; representative original-art views, visible native presentation, and isolated material-cost comparisons remain open. Emissive light transport is unsupported. No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
+      "hardwareValidationGaps": "An original synthetic storefront passed deterministic compilation, asset memory sampling and two offscreen views in a pinned native consumer. On arm64 macOS 27.0.1 with Apple M1 Max, an exact pinned predecessor consumer verified ABI 5 source/staged Metal pixel parity across three 64x64 BGRA8 sRGB readbacks (SHA-256 5b057ab0da42fd6227c2763eeca131e6bbc3d7431fcf618cd89a7c408ba38f87); missing library, manifest, digest-mismatch and ABI-mismatch states recovered through source fallback with emissive pixels. These are synthetic visual-path checks only. Representative original-art views, visible native presentation, and isolated material-cost comparisons remain open. Emissive light transport is unsupported. No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
       "evidence": [
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Benchmarks/GPU/AssetPipelineReport.swift",
