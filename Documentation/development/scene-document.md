@@ -90,5 +90,37 @@ with the cumulative maximum across child commands as an upper bound.
 
 On Apple M1 Max, macOS 27.0.1, the release CLI regression with
 `--measure` took 9.86 ms for the edit, with child RSS bounded above by
-9,912,320 bytes. This is an offline source change. Live resource handoff
-for edited documents remains unverified.
+9,912,320 bytes. The CLI edits source offline.
+
+### Runtime check of authored variants
+
+The follow-up used a disposable SwiftPM consumer of the engine at
+`9ab696f7ec441ef6ae0c8e97904e1a957f40b1f3` with the release CLI from
+`821e5cb57eee2118dc8b30cc5d83400cdc0f6cf0`. Sources, Tools and Examples
+match between these revisions. Use the original scene and mesh from
+Examples/SceneDocumentConsumer. Bind mesh 9 to the original and mesh 12
+to the output of `color-v1 mesh-9.json 0.9 0.08 0.1`. Run the following
+operations on the initial document with both mappings in the manifest.
+
+| State | Operations after edit-v1 SCENE --assets MANIFEST |
+| --- | --- |
+| Color | `--set 3 7 12 1000000000000 0 999999999997` |
+| Move | Append `--set 3 17 12 999999999999 0 999999999997` |
+| Undo | Append `--undo --undo` to the move sequence |
+
+In one process the example's snapshot capture functions rendered each
+state into one 320 × 180 sRGB target set. Each renderer had a 4 MiB
+budget and the shared targets a separate 4 MiB budget. Keep the original
+and moved renderers alive while attempting to load the moved document
+with a resolver that returns nil for mesh 12. Require a missing asset
+error and unchanged readbacks from both renderers. Require the undo
+document to match the original file and image exactly. Release the
+renderers and targets and check weak references and the target ledger.
+
+The two edits changed 1,485 and 2,970 pixels respectively against a
+500-pixel minimum. Rejection and undo preserved the expected frames,
+both weak renderer references cleared and zero target bytes remained
+reserved. Runtime took 0.75 s with peak RSS of 24,838,144 bytes against
+5 s and 256 MiB limits. This tests separate renderer instances for
+authored states of one triangle. In-place live editing, GUI behavior
+and independent game validation remain outside the result.
