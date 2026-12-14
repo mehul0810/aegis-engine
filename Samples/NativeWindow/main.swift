@@ -306,9 +306,9 @@ do {
         let title = "AEGIS · Diagnostic locomotion"
         if flags.contains("--window-smoke") {
             let count = try NativeStreetApp.probeWindow(layout: RigLab.layout, title: title, pointLight: lab.light,
-                                                         diffuseProbe: lab.lighting?.probe, colorPath: lab.colorPath,
-                                                         explicitScene: try lab.scene())
-            print("Locomotion lab presented \(count) Metal drawables.")
+                                                         frameRate: .sixty, diffuseProbe: lab.lighting?.probe, colorPath: lab.colorPath,
+                                                         explicitScene: try lab.replayScene())
+            print("Locomotion lab presented \(count) distinct pose steps.")
             exit(EXIT_SUCCESS)
         }
         if let failure = NativeStreetApp.runReportingStartupFailure(

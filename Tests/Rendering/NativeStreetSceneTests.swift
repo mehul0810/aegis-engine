@@ -166,6 +166,29 @@ final class NativeStreetSceneTests: XCTestCase {
             XCTAssertEqual(session.advance(.init(elapsedSeconds: 0, reset: true)), .updated)
             XCTAssertEqual(session.pose?.locals, initial.pose.locals)
 
+            let change = NativeStreetSceneInput(elapsedSeconds: 0, horizontal: 1)
+            let idle = NativeStreetSceneInput(elapsedSeconds: 0)
+            let reset = NativeStreetSceneInput(elapsedSeconds: 0, reset: true)
+            XCTAssertFalse(config.requiresReplayIdentity)
+            XCTAssertNil(session.advanceFrame(liveInput: change).frame.routeFrameID)
+            XCTAssertEqual(session.advance(reset), .updated)
+            XCTAssertThrowsError(try config.replayingForWindowProbe([]))
+            let trace = try config.replayingForWindowProbe([change, change, idle, .init(elapsedSeconds: 0, action: true), reset, change])
+            XCTAssertTrue(trace.requiresReplayIdentity)
+            let playback = NativeStreetSceneSession(scene: trace)
+            let expected: [(NativeStreetSceneSession.AdvanceResult, UInt64?)] = [
+                (.updated, 1), (.updated, nil), (.unchanged, nil), (.rejectedResource, nil), (.updated, 5), (.updated, 6),
+                (.unchanged, nil)
+            ]
+            for (index, item) in expected.enumerated() {
+                let frame = playback.advanceFrame(liveInput: reset)
+                XCTAssertEqual(frame.result, item.0)
+                XCTAssertEqual(frame.frame.routeFrameID, item.1)
+                guard case let .skinned(view, held, _) = frame.frame else { return XCTFail("Lost skinned frame") }
+                XCTAssertEqual(view, snapshot)
+                XCTAssertEqual(held.locals, index == 4 ? initial.pose.locals : pose.locals)
+            }
+
             guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
             let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
                                                         budgetBytes: 2 * 1024 * 1024))

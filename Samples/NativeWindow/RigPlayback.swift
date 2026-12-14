@@ -202,6 +202,13 @@ final class RigPlayback {
         } catch { return nil }
     }
 
+    /// One bounded take for both the short drawable probe and its offscreen
+    /// control. The ordinary interactive lab continues to use live elapsed time.
+    func replayScene() throws -> NativeStreetScene {
+        let step = NativeStreetSceneInput(elapsedSeconds: RigMotion.delta)
+        return try scene().replayingForWindowProbe(Array(repeating: step, count: initial.end * (slow ? 2 : 1)))
+    }
+
     func scene() throws -> NativeStreetScene {
         guard let start = frame(initial),
               let scene = NativeStreetScene(meshTable: table, initialFrame: start, skin: skin,

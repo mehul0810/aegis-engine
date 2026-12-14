@@ -141,6 +141,25 @@ distance divided by cycle length. Fade time advances in seconds even if
 a step is blocked. An invalid update preserves the previous phase and pose.
 Use a separate clip for reversing or stepping sideways.
 
+### Short presentation check
+
+    .build/release/aegis-demo --rig-lab --locomotion --course level --lighting overcast --curb --study --performance --phonemes --volume --secondary --reaction --window-smoke
+
+Run with an unobstructed desktop. The short probe requests 60 Hz and advances
+one scripted input per draw attempt. Within five seconds it requires three
+distinct replay indices with changed joint transforms and three distinct
+positive presentation times. Each drawable must pair with its own completed
+command and a finite positive GPU interval. Both callbacks must report times
+at or after registration. The probe prints up to three joined samples even
+if it times out. A rejected update, repeated pose or exhausted
+take has no presentation ID. Exhaustion retains the final skinned frame.
+The interactive lab without the smoke flag still consumes live input.
+
+The matching `--rig-clip-check` reports `taggedPoseSteps` for the same trace.
+It exercises input, pose identity, encoding and readback offscreen. Only a
+drawable callback supplies a presentation time. The short probe does not measure sustained cadence or prove that pixels changed.
+The longer resource and timing capture remains restricted to its rigid route.
+
 ### Mapped surfaces during locomotion
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course ramp

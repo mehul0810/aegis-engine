@@ -155,7 +155,7 @@ package final class NativeStreetPassEncoder {
                 case let .explicit(snapshot, _):
                     guard renderer.encode(snapshot: snapshot, aspect: frame.aspect, pass: scenePass, command: command)
                     else { return .rejected }
-                case let .skinned(snapshot, pose):
+                case let .skinned(snapshot, pose, _):
                     guard let result = try? renderer.encodeSkinned(snapshot: snapshot, pose: pose, slot: slot,
                                                                    aspect: frame.aspect, pass: scenePass, command: command)
                     else { return .rejected }

@@ -17,8 +17,44 @@ struct WindowProbeDiagnostics {
         let pendingCompletions: Int
     }
 
+    struct JoinedPose: Encodable {
+        let step: UInt64
+        let gpuStart, gpuEnd, presented: Double
+    }
+
+    /// One object per tagged submission. Its two callbacks close over the
+    /// same object regardless of invocation order. Nothing is joined by time.
+    @MainActor final class PoseSubmission {
+        let step: UInt64
+        let registered: Double
+        private var gpu: (Double, Double)?
+        private var presented: Double?
+
+        init(step: UInt64, registered: Double) {
+            self.step = step
+            self.registered = registered
+        }
+
+        func complete(start: Double, end: Double) {
+            guard start.isFinite, end.isFinite, start >= registered, end > start else { return }
+            gpu = (start, end)
+        }
+
+        func present(at timestamp: Double) {
+            guard timestamp.isFinite, timestamp >= registered else { return }
+            presented = timestamp
+        }
+
+        var joined: JoinedPose? {
+            guard registered.isFinite, registered > 0, let gpu, let presented else { return nil }
+            return JoinedPose(step: step, gpuStart: gpu.0, gpuEnd: gpu.1, presented: presented)
+        }
+    }
+
+    private(set) var joinedPoses = [JoinedPose]()
     private let requiresReplayIdentity: Bool
     private var presentedReplaySteps: Set<UInt64> = []
+    private var replayTimestamps: Set<Double> = []
 
     init(requiresReplayIdentity: Bool = false) {
         self.requiresReplayIdentity = requiresReplayIdentity
@@ -94,10 +130,22 @@ struct WindowProbeDiagnostics {
             return false
         }
         increment(&presented)
-        if requiresReplayIdentity, let routeFrameID, presentedReplaySteps.count < Self.requiredPresentations {
-            presentedReplaySteps.insert(routeFrameID)
-        }
+        if let routeFrameID { accept(step: routeFrameID, at: timestamp) }
         return true
+    }
+
+    private mutating func accept(step: UInt64, at timestamp: Double) {
+        guard requiresReplayIdentity, presentedReplaySteps.count < Self.requiredPresentations,
+              !presentedReplaySteps.contains(step), !replayTimestamps.contains(timestamp) else { return }
+        presentedReplaySteps.insert(step)
+        replayTimestamps.insert(timestamp)
+    }
+
+    @MainActor mutating func recordJoin(_ submission: PoseSubmission) {
+        guard let sample = submission.joined else { return }
+        let previous = presentedReplaySteps.count
+        accept(step: sample.step, at: sample.presented)
+        if presentedReplaySteps.count != previous { joinedPoses.append(sample) }
     }
 
     var acceptedPresentations: Int { requiresReplayIdentity ? presentedReplaySteps.count : presented }

@@ -125,7 +125,9 @@ public struct NativeStreetScene: Sendable {
     /// Fixed input for the opt-in window probe. Ordinary scenes still consume live input.
     package func replayingForWindowProbe(_ inputs: [NativeStreetSceneInput],
                                          capture: NativeFrameDiagnosticCaptureSession? = nil) throws -> NativeStreetScene {
-        guard skin == nil, !inputs.isEmpty else { throw RenderError.resources }
+        // A short probe can observe pose IDs. Full diagnostic capture still
+        // requires the rigid route's resource and timing contract.
+        guard !inputs.isEmpty, skin == nil || capture == nil else { throw RenderError.resources }
         var copy = self
         copy.diagnosticReplay = inputs
         copy.diagnosticCapture = capture
@@ -290,7 +292,10 @@ public final class NativeStreetSceneSession {
         let input: NativeStreetSceneInput
         let step: UInt64?
         if let replay = scene.diagnosticReplay {
-            guard nextReplayIndex < replay.count else { return (.explicit(snapshot), .unchanged) }
+            guard nextReplayIndex < replay.count else {
+                if let pose { return (.skinned(snapshot, pose), .unchanged) }
+                return (.explicit(snapshot), .unchanged)
+            }
             input = replay[nextReplayIndex]
             nextReplayIndex += 1
             step = UInt64(nextReplayIndex)
@@ -298,8 +303,14 @@ public final class NativeStreetSceneSession {
             input = liveInput
             step = nil
         }
+        let priorPose = step == nil ? nil : pose
         let result = meshStream?.advance(self, input: input) ?? advance(input)
-        if let pose { return (.skinned(snapshot, pose), result) }
+        if let pose {
+            // An accepted step may still be a hold. Only distinct pose
+            // updates can reach the short probe as fresh replay inputs.
+            let changed = step != nil && result == .updated && priorPose?.locals != pose.locals
+            return (.skinned(snapshot, pose, routeFrameID: changed ? step : nil), result)
+        }
         let acceptedStep = result == .updated || result == .unchanged ? step : nil
         return (.explicit(snapshot, routeFrameID: acceptedStep), result)
     }
@@ -349,11 +360,13 @@ public final class NativeStreetSceneSession {
 package enum NativeStreetFrameInput {
     case gameplay(SceneSnapshot)
     case explicit(BoxSceneSnapshot, routeFrameID: UInt64? = nil)
-    case skinned(BoxSceneSnapshot, Skeleton.Pose)
+    case skinned(BoxSceneSnapshot, Skeleton.Pose, routeFrameID: UInt64? = nil)
 
     var routeFrameID: UInt64? {
-        if case let .explicit(_, id) = self { return id }
-        return nil
+        switch self {
+        case let .explicit(_, id), let .skinned(_, _, id): return id
+        case .gameplay: return nil
+        }
     }
 
     var usesSkin: Bool {

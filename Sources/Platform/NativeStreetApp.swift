@@ -85,7 +85,7 @@ private final class Driver: NSObject, MTKViewDelegate {
     private let title: String
     private let presentation: NativeStreetPresentation?
     private var displayedStage: String?
-    var inspectDrawable: ((CAMetalDrawable, PresentationIntervals.RenderPath, UInt64?) -> Void)?
+    var inspectDrawable: ((CAMetalDrawable, any MTLCommandBuffer, PresentationIntervals.RenderPath, UInt64?) -> Void)?
     weak var probe: WindowProbe?
     private var simulation: StreetSimulation?
     private let explicitSession: NativeStreetSceneSession?
@@ -355,7 +355,7 @@ private final class Driver: NSObject, MTKViewDelegate {
         if outcome == .scene {
             let path: PresentationIntervals.RenderPath = passEncoder.usesTemporalReference
                 ? .temporal(paired: passEncoder.usedTemporalPreviousFrame) : .currentOnly
-            inspectDrawable?(drawable, path, input.routeFrameID)
+            inspectDrawable?(drawable, command, path, input.routeFrameID)
             let prepared = manualPreviewReceipts.preparePresentationAttempts()
             previewPresentationAttempts = prepared.attempts
             for result in prepared.results { recordManualPreviewResult(result) }
@@ -641,9 +641,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 presentationCapture = NativePresentationCapture(device: renderer.device)
             }
             if presentationCapture != nil || probe != nil {
-                coordinator.inspectDrawable = { [weak probe, presentationCapture] drawable, path, routeFrameID in
+                coordinator.inspectDrawable = { [weak probe, presentationCapture] drawable, command, path, routeFrameID in
                     presentationCapture?.observe(drawable, renderPath: path)
-                    probe?.observe(drawable, routeFrameID: routeFrameID)
+                    probe?.observe(drawable, command: command, routeFrameID: routeFrameID)
                 }
             }
             if probe != nil {
@@ -938,8 +938,11 @@ final class WindowProbe {
     private(set) var result: Result<Int, any Error>?
     private(set) var diagnostics: WindowProbeDiagnostics
 
-    init(requiresReplayIdentity: Bool = false) {
-        diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: requiresReplayIdentity)
+    private let joinPoseGPU: Bool
+
+    init(requiresReplayIdentity: Bool = false, joinPoseGPU: Bool = false) {
+        self.joinPoseGPU = joinPoseGPU
+        diagnostics = WindowProbeDiagnostics(requiresReplayIdentity: requiresReplayIdentity || joinPoseGPU)
     }
 
     func record(_ event: WindowProbeDiagnostics.Event) {
@@ -947,16 +950,37 @@ final class WindowProbe {
         diagnostics.record(event)
     }
 
-    func observe(_ drawable: CAMetalDrawable, routeFrameID: UInt64?) {
+    func observe(_ drawable: CAMetalDrawable, command: any MTLCommandBuffer, routeFrameID: UInt64?) {
+        let pose = joinPoseGPU ? routeFrameID.map {
+            WindowProbeDiagnostics.PoseSubmission(step: $0, registered: CACurrentMediaTime())
+        } : nil
+        if let pose {
+            command.addCompletedHandler { [weak self] buffer in
+                guard buffer.status == .completed else { return }
+                let start = buffer.gpuStartTime, end = buffer.gpuEndTime
+                Task { @MainActor [weak self] in
+                    guard let self, self.result == nil else { return }
+                    pose.complete(start: start, end: end)
+                    self.check(pose)
+                }
+            }
+        }
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             let timestamp = presentedDrawable.presentedTime
             Task { @MainActor [weak self] in
                 guard let self, self.result == nil else { return }
-                guard self.diagnostics.recordPresentation(timestamp, routeFrameID: routeFrameID) else { return }
-                if self.diagnostics.enoughPresentations {
-                    self.finish(.success(self.diagnostics.acceptedPresentations))
-                }
+                let id = self.joinPoseGPU ? nil : routeFrameID
+                guard self.diagnostics.recordPresentation(timestamp, routeFrameID: id) else { return }
+                pose?.present(at: timestamp)
+                self.check(pose)
             }
+        }
+    }
+
+    private func check(_ pose: WindowProbeDiagnostics.PoseSubmission?) {
+        if let pose { diagnostics.recordJoin(pose) }
+        if diagnostics.enoughPresentations {
+            finish(.success(diagnostics.acceptedPresentations))
         }
     }
 
@@ -1030,7 +1054,8 @@ extension NativeStreetApp {
             throw RenderError.badCommand("The short window smoke cannot run a full replay capture")
         }
         let app = NSApplication.shared
-        let probe = WindowProbe(requiresReplayIdentity: explicitScene?.requiresReplayIdentity == true)
+        let replay = explicitScene?.requiresReplayIdentity == true
+        let probe = WindowProbe(requiresReplayIdentity: replay, joinPoseGPU: replay && explicitScene?.skin != nil)
         let delegate = Application(layout: layout, title: title, presentation: nil, decoration: decoration,
                                    pointLight: pointLight, probe: probe, intervalsURL: intervalsURL,
                                    frameRate: frameRate, cameraOccluders: cameraOccluders,
@@ -1049,6 +1074,9 @@ extension NativeStreetApp {
         delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
         if probe.result == nil { withExtendedLifetime(delegate) { app.run() } }
         let result = probe.result ?? .failure(NativeStreetWindowProbeError.presentationTimedOut)
+        if !probe.diagnostics.joinedPoses.isEmpty, let event = try? JSONEncoder().encode(probe.diagnostics.joinedPoses) {
+            print("Joined pose samples \(String(decoding: event, as: UTF8.self))")
+        }
         if case .failure = result {
             print(probe.diagnostics.report)
             print(delegate.probeContext())

@@ -99,9 +99,56 @@ final class WindowProbeDiagnosticsTests: XCTestCase {
         XCTAssertEqual(diagnostics.acceptedPresentations, 2)
         XCTAssertFalse(diagnostics.enoughPresentations)
         diagnostics.record(.submitted)
+        XCTAssertTrue(diagnostics.recordPresentation(4, routeFrameID: 2))
+        XCTAssertEqual(diagnostics.acceptedPresentations, 2)
+        XCTAssertFalse(diagnostics.enoughPresentations)
+        diagnostics.record(.submitted)
         XCTAssertTrue(diagnostics.recordPresentation(5, routeFrameID: 2))
         XCTAssertEqual(diagnostics.acceptedPresentations, 3)
         XCTAssertTrue(diagnostics.enoughPresentations)
+    }
+
+    func testPoseJoinRequiresBothCallbacksOnOneSubmissionAndValidTimes() async {
+        await MainActor.run {
+            typealias Pose = WindowProbeDiagnostics.PoseSubmission
+            var probe = WindowProbeDiagnostics(requiresReplayIdentity: true)
+            let lost = Pose(step: 1, registered: 10)
+            lost.complete(start: 10.1, end: 10.2)
+            let other = Pose(step: 1, registered: 10)
+            other.present(at: 10.3)
+            probe.recordJoin(lost)
+            probe.recordJoin(other)
+            for (start, end, presented) in [(9, 10.2, 10.3), (10.1, 10.1, 10.3), (10.1, Double.nan, 10.3),
+                                             (10.1, 10.2, 0), (10.1, 10.2, 9), (10.1, 10.2, Double.infinity)] {
+                let bad = Pose(step: 2, registered: 10)
+                bad.complete(start: start, end: end)
+                bad.present(at: presented)
+                probe.recordJoin(bad)
+            }
+            XCTAssertEqual(probe.acceptedPresentations, 0)
+            lost.present(at: 10.3)
+            probe.recordJoin(lost)
+            probe.recordJoin(lost)
+            let first = Pose(step: 2, registered: 11)
+            first.present(at: 11.3)
+            probe.recordJoin(first)
+            XCTAssertEqual(probe.acceptedPresentations, 1)
+            first.complete(start: 11.1, end: 11.2)
+            probe.recordJoin(first)
+            let duplicate = Pose(step: 3, registered: 11)
+            duplicate.complete(start: 11.1, end: 11.2)
+            duplicate.present(at: 11.3)
+            probe.recordJoin(duplicate)
+            XCTAssertFalse(probe.enoughPresentations)
+            for i in 4...16 {
+                let sample = Pose(step: UInt64(i), registered: 10)
+                sample.present(at: Double(i + 10))
+                sample.complete(start: 12, end: 12.1)
+                probe.recordJoin(sample)
+            }
+            XCTAssertEqual(probe.joinedPoses.map(\.step), [1,2,4])
+            XCTAssertTrue(probe.enoughPresentations)
+        }
     }
 
     func testDisplayContextDistinguishesUnavailableFromZeroAndOcclusion() {

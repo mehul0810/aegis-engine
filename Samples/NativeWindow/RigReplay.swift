@@ -10,7 +10,7 @@ import simd
 /// angles radians, durations milliseconds. No drawable or display is involved.
 struct RigMeasurements: Encodable {
     typealias V = SIMD3<Float>
-    var frames = 0, samples = 0, plants = 0, stances = 0
+    var frames = 0, samples = 0, plants = 0, stances = 0, taggedPoseSteps = 0
     var stanceDrift: Float = 0
     var vertices = 0, indices = 0, joints = 0, keys = 0, logicalSkinBytes = 0, paletteBytes = 0
     var plant: Float = 0, uncontrolled: Float = 0, clearance: Float = 0, penetration: Float = 0
@@ -302,7 +302,7 @@ extension RigLab {
               let plan = OffscreenFramePlan(width: 640, height: 360, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 8 * 1024 * 1024, hdr: lab.lighting != nil),
               plan.readbackBytes == 640 * 360 * 4 else { throw RenderError.resources }
-        let session = NativeStreetSceneSession(scene: try lab.scene())
+        let session = NativeStreetSceneSession(scene: try lab.replayScene())
         let resolve = try lab.lighting.map { try ToneMapPass(device: device, style: .pbrNeutral(exposure: $0.exposure)) }
         let format = resolve == nil ? ToneMapPass.outputFormat : ToneMapPass.sceneFormat
         let renderer = try StreetRenderer(device: device, color: format, layout: layout,
@@ -440,8 +440,13 @@ extension RigLab {
         for i in 0...(lab.initial.end * stride) {
             if i > 0 {
                 let before = DispatchTime.now().uptimeNanoseconds
-                guard session.advance(input) == .updated else { throw RenderError.badCommand("Pose rejected") }
+                let update = session.advanceFrame(liveInput: .init(elapsedSeconds: 0))
                 cpu.append(Double(DispatchTime.now().uptimeNanoseconds - before) / 1e6)
+                guard update.result == .updated, case let .skinned(_, pose, id) = update.frame,
+                      pose.locals == lab.displayed.pose.locals,
+                      id == (pose.locals != previous.pose.locals ? UInt64(i) : nil)
+                else { throw RenderError.badCommand("Skinned replay step mismatch") }
+                if id != nil { result.taggedPoseSteps += 1 }
             }
             let current = lab.displayed
             guard current.sampleTime == Float(i) / Float(stride),
@@ -512,6 +517,10 @@ extension RigLab {
             }
             if frames { try FileHandle.standardOutput.write(contentsOf: pixels) }
         }
+        let exhausted = session.advanceFrame(liveInput: reset)
+        guard result.taggedPoseSteps >= 3, exhausted.result == .unchanged,
+              case let .skinned(_, held, nil) = exhausted.frame, held.locals == previous.pose.locals
+        else { throw RenderError.badCommand("Missing or stale skinned replay steps") }
         if let reaction = previous.reaction {
             result.contactTick = reaction.onset
             result.contactSpeed = reaction.speed

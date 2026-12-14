@@ -710,6 +710,8 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(data["course"], course)
                     self.assertEqual(data["stances"], 12)
                     self.assertEqual(data["keys"], 1170)
+                    self.assertGreaterEqual(data["taggedPoseSteps"], 3)
+                    self.assertLess(data["taggedPoseSteps"], data["frames"])
                     self.assertLessEqual(data["stanceDrift"], 0.002)
                     self.assertLessEqual(data["penetration"], 0.002)
                     self.assertLessEqual(data["footTiltError"], 0.001)
