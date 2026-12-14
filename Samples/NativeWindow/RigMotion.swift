@@ -46,6 +46,7 @@ struct RigMotion {
     static let delta = 1.0 / 60
     let rig: Skeleton
     let performance: FacialPerformance?
+    private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
     let keyCount: Int
     let transferMS: Double
@@ -201,10 +202,11 @@ struct RigMotion {
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, walk: SkeletalClip? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
         self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
+        self.neighbor = try social ? RigNeighbor() : nil
         self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
         let skeleton = try Self.skeleton(performance: performance, secondary: secondary)
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
@@ -336,6 +338,10 @@ struct RigMotion {
         if fraction == 1 { tick += 1 } else { self.fraction = Float(fraction) }
         if fraction == 1 { try reaction?.accept(tick) }
         let dt = Self.delta * fraction
+        if var other = neighbor {
+            try other.step(tick: priorTick + 1, from: before, to: travel, fraction: fraction)
+            neighbor = other
+        }
         if var control = secondary {
             try control.step(tick: priorTick, travel: travel, height: elevation,
                              speed: (travel-before)/Float(dt), yawRate: (heading-priorHeading)/Float(dt),
@@ -355,6 +361,13 @@ struct RigMotion {
         if let performance {
             guard let sample = performance.sample(at: Double(sampleTime)) else { throw RenderError.resources }
             try RigExpression.apply(sample, to: &locals)
+        }
+        if let other = neighbor {
+            let i = Bone.head.rawValue, original = locals[i]
+            let glance = simd_quatf(angle: other.glance, axis: Self.y) * simd_quatf(vector: original.rotationXYZW)
+            guard let pose = Skeleton.Transform(translation: original.translation, rotationXYZW: glance.vector)
+            else { throw RenderError.resources }
+            locals[i] = pose
         }
         try secondary?.apply(to: &locals)
         if let roll = reaction?.roll(at: sampleTime), roll != 0 {

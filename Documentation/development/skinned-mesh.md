@@ -268,6 +268,30 @@ comparison at 24-tick intervals. It does not produce a visibility buffer,
 resolve hidden mesh surfaces, or enable temporal accumulation. The normal
 skinned path keeps drawing the current pose only.
 
+### One nearby observer
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --study --performance --volume --social
+
+The flat level study has one priority passer and one observer. Omit
+`--curb`, `--portrait` and `--history`. The open lane uses an unobstructed
+sight assumption. The observer uses `NPCDecision` to retain a sighting for
+12 ticks and `NPCLocalAvoidance` to detect a conflict with remaining still.
+A conflict starts a 24 cm sidestep. The passer glances toward the observer.
+The observer returns once the passer is clear and the sighting expires.
+
+Two discs of radius 0.28 m must remain separate over each synchronized
+linear interval. The still-observer control must violate the clearance.
+The scene checks attention, time spent yielding, recovery, placement
+movement and a matched render with the observer omitted.
+
+At spawn, a camera distance of at most 3.85 m selects seven baked
+sidestep poses with the detailed head and hair. The farther view uses
+three poses and the plain head. The observer uses discrete static meshes
+within the same eight-entry table. This choice does not change the
+60 Hz simulation. It does not establish continuous mesh animation, live
+distance switching, close hand contact, general pedestrian navigation or
+crowd capacity.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

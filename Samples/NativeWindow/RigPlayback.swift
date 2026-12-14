@@ -14,6 +14,7 @@ final class RigPlayback {
     let initial: RigMotion
     let skin: StreetMeshSkin
     let table: SceneMeshResourceTable
+    let neighbor: RigNeighbor.Poses?
     let slow: Bool
     let light: ScenePointLight
     let lighting: RigLighting?
@@ -38,14 +39,14 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool,
-         lighting: RigLighting?, imported: SkinnedMeshPack.Asset? = nil) throws {
+         lighting: RigLighting?, social: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
-                                   fixed: fixed, walk: imported?.clip)
+                                   fixed: fixed, social: social, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
@@ -57,6 +58,9 @@ final class RigPlayback {
             binding = try RigFigure.binding(motion.rig, study: study, wetness: lighting?.wetness ?? 0)
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
+        let startEye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34,1.62]
+        neighbor = try social ? RigNeighbor.Poses(eye: startEye) : nil
+        if let neighbor { entries += neighbor.entries }
         if course == .ramp {
             let points: [SIMD3<Float>] = [[-4,0,-3],[-4,0,6],[4,0,6],[4,0,-3]]
             let vertices = points.map {
@@ -101,6 +105,10 @@ final class RigPlayback {
             boxes.append(slider)
         }
         var placements = [actor]
+        if let neighbor, let observer = motion.neighbor {
+            guard let placement = neighbor.placement(observer) else { return nil }
+            placements.append(placement)
+        }
         if motion.course == .ramp {
             guard let ramp = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: Self.rampHandle) else { return nil }
             placements.append(ramp)

@@ -20,6 +20,10 @@ struct RigMeasurements: Encodable {
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = "", rootSHA256 = ""
     var history: RigHistory.Report?
+    var neighborPoses = 0, attentionTicks = 0, yieldTicks = 0, tableBytes = 0
+    var closest: Float?, unresponsive: Float?
+    var neighborStep: Float = 0, glanceStep: Float = 0, peakGlance: Float = 0
+    var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
     var secondaryUpdates = 0, reducedTicks = 0
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
@@ -96,6 +100,20 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        if let observer = motion.neighbor, let prior = previous.neighbor {
+            let dz = RigNeighbor.lane - motion.travel
+            let separation = simd_length(SIMD2(observer.x,dz))
+            closest = min(closest ?? separation,separation)
+            let still = simd_length(SIMD2(RigNeighbor.home,dz))
+            unresponsive = min(unresponsive ?? still,still)
+            neighborStep = max(neighborStep,abs(observer.x-prior.x))
+            peakGlance = max(peakGlance,abs(observer.glance))
+            glanceStep = max(glanceStep,abs(observer.glance-prior.glance))
+            if motion.sampleTime == Float(motion.tick) {
+                if observer.attention { attentionTicks += 1 }
+                if observer.phase == 64 { yieldTicks += 1 }
+            }
+        }
         if let secondary = motion.secondary {
             secondaryUpdates = secondary.updates
             if secondary.reduced && motion.sampleTime == Float(motion.tick) { reducedTicks += 1 }
@@ -301,6 +319,8 @@ extension RigLab {
                                             budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation)
         var result = RigMeasurements()
         result.slow = lab.slow
+        result.neighborPoses = lab.neighbor?.entries.count ?? 0
+        result.tableBytes = lab.table.estimatedLogicalBytes
         result.fixed = lab.fixed
         result.course = lab.initial.course.rawValue
         result.lighting = lab.lighting?.setup.rawValue
@@ -356,10 +376,12 @@ extension RigLab {
             return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
         }
 
-        @MainActor func background(_ shift: SIMD2<Float> = .zero) throws -> Data {
+        @MainActor func background(_ shift: SIMD2<Float> = .zero, omitNeighbor: Bool = false) throws -> Data {
             let view = session.snapshot
             guard let empty = BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes,
-                                               meshPlacements: view.meshPlacements?.filter { $0.resource != lab.skin.handle }),
+                                               meshPlacements: view.meshPlacements?.filter {
+                                                   $0.resource != lab.skin.handle && (!omitNeighbor || $0.actorID?.rawValue != 2)
+                                               }),
                   let cmd = renderer.queue.makeCommandBuffer(),
                   renderer.encodeBoxRasterReference(snapshot: empty, pass: frame.makeScenePass(), command: cmd, rasterShiftPixels: shift)
             else { throw RenderError.resources }
@@ -477,6 +499,14 @@ extension RigLab {
                 }
                 result.visibleIrisPixels.append(visible)
             }
+            if lab.neighbor != nil && current.sampleTime == 110 {
+                let a = try background(), b = try background(omitNeighbor: true)
+                for p in Swift.stride(from: 0, to: a.count, by: 4) {
+                    if (0..<3).contains(where: { abs(Int(a[p+$0])-Int(b[p+$0])) > 3 }) {
+                        result.neighborPixels += 1
+                    }
+                }
+            }
             if [0, 110, 390].contains(current.sampleTime) {
                 try result.surface(tick: current.tick, drawn: pixels, empty: background())
             }
@@ -520,6 +550,14 @@ extension RigLab {
             guard motionCheck.report.passed else { throw RenderError.badCommand("Skinned history controls failed") }
         }
         result.bodySHA256 = body.finalize().map { String(format: "%02x", $0) }.joined()
+        if let observer = previous.neighbor {
+            guard observer.avoided, observer.resumed, observer.phase == 0, !observer.attention,
+                  result.attentionTicks >= 20, result.yieldTicks >= 10, result.neighborPixels >= 500,
+                  Double(result.closest ?? 0) >= 2 * RigNeighbor.radius, (result.unresponsive ?? 1) < 0.55,
+                  result.neighborStep <= 0.018, result.glanceStep <= 0.06, result.peakGlance > 0.1,
+                  result.neighborPoses == (lab.fixed ? 3 : 7), result.tableBytes <= 8 * 1024 * 1024
+            else { throw RenderError.badCommand("Neighbor did not yield, clear and resume") }
+        }
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
                   result.secondaryStep <= 0.003,

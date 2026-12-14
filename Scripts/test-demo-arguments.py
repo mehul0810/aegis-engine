@@ -897,8 +897,36 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(h["naiveGhosts"], 20)
         self.assertEqual(h["fallbackGhosts"], 0)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_crossing_yields_at_two_detail_levels(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--lighting", "overcast", "--study", "--performance", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        control = play()
+        near, far = play("--social"), play("--social", "--fixed")
+        slow = play("--social", "--slow")
+        self.assertEqual(control["rootSHA256"], near["rootSHA256"])
+        self.assertNotEqual(control["poseSHA256"], near["poseSHA256"])
+        self.assertEqual(near["poseSHA256"], far["poseSHA256"])
+        self.assertEqual(near["poseSHA256"], slow["poseSHA256"])
+        self.assertEqual([near["neighborPoses"],far["neighborPoses"]], [7,3])
+        self.assertGreater(near["tableBytes"], far["tableBytes"])
+        for run in (near,far,slow):
+            self.assertGreaterEqual(run["closest"], 0.56)
+            self.assertLess(run["unresponsive"], 0.55)
+            self.assertGreaterEqual(run["neighborPixels"], 500)
+            self.assertEqual(run["attentionTicks"], near["attentionTicks"])
+            self.assertEqual(run["yieldTicks"], near["yieldTicks"])
+            self.assertGreaterEqual(run["yieldTicks"], 10)
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--history"],
+        cases = [["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--social"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
+                 ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "unknown", "--study"],
