@@ -46,9 +46,30 @@ def check_checkpoint(executable, route):
             raise SystemExit(f"Invalid checkpoint returned {result.returncode}: {result.stderr!r}")
 
 
+def check_upgrade(previous, candidate):
+    if previous.samefile(candidate):
+        raise SystemExit("Use distinct previous and candidate products")
+    # Keep source state private to the two subprocesses and this checker.
+    for writer, reader in ((previous, candidate), (candidate, previous)):
+        saved = subprocess.run([writer, "--checkpoint"], timeout=5, capture_output=True, check=True).stdout
+        if not 1 <= len(saved) <= 1024:
+            raise SystemExit("Checkpoint outside the compatibility budget")
+        payload = json.loads(saved)
+        if payload.get("version") != 1 or payload["state"]["completed"] is not False:
+            raise SystemExit("Expected the V1 approach checkpoint")
+        restored = subprocess.run([reader, "--resume-check"], input=saved,
+                                  timeout=5, capture_output=True, check=True)
+        report = json.loads(restored.stdout)
+        state = payload["state"]
+        if (report["restored"] != state or abs(report["restoredCameraOffset"] - state["offset"]) > 1e-5
+                or report["afterAction"] != dict(state, completed=True) or report["snapshotChanged"] is not True):
+            raise SystemExit("Checkpoint changed during upgrade or rollback")
+    print("V1 checkpoint upgrade and rollback passed.")
+
+
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: check.py /path/to/PinnedScene")
+    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2] == "--previous"):
+        raise SystemExit("usage: check.py /path/to/PinnedScene [--previous OLD]")
     executable = Path(sys.argv[1]).resolve(strict=True)
     good = subprocess.run([str(executable), "--inspect"], check=True, capture_output=True, text=True, timeout=5)
     report = json.loads(good.stdout)
@@ -87,6 +108,8 @@ def main():
         if frame["leftMargin"] < 17.9 or frame["topMargin"] < 17.9 or frame["rightMargin"] < 17.9:
             raise SystemExit(f"Objective overlay escaped its host margins during resize: {layout}")
     check_checkpoint(executable, route)
+    if len(sys.argv) == 4:
+        check_upgrade(Path(sys.argv[3]).resolve(strict=True), executable)
     bad = subprocess.run([str(executable), "--unknown"], capture_output=True, text=True, timeout=5)
     if bad.returncode == 0 or "Usage: PinnedScene" not in bad.stderr:
         raise SystemExit("Unknown argument did not fail with usage")

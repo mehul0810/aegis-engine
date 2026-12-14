@@ -114,3 +114,32 @@ Only for a macOS 14 runtime claim, place that same app on a macOS 14 arm64 host,
 executable SHA-256, verify it with `codesign --verify --strict`, then run `Scripts/check.py`
 against its packaged executable from an unrelated directory. Window presentation and Metal
 readbacks have their own checks.
+
+## Upgrading a development pin
+
+For AEGIS 0.1.0 the compatibility unit for this sample is one exact
+reviewed SwiftPM revision and its resolved dependencies. No floating
+version range or binary ABI is guaranteed. This sample consumes scene
+schema 1, V5 panel packs and panel checkpoint version 1. Checkpoint state
+belongs to the sample. Unknown versions fail closed. Keep the previous
+package lock, executable, content and original state available separately.
+
+Before replacing a public call used here, document its replacement and
+migration in the engine changelog, exercise both forms when available and
+retain the old pin as the rollback path. Require separate review for
+removal or incompatible format changes. Do not infer compatibility from
+the deployment target, package version or successful compilation.
+
+Build the unchanged sample with each candidate in a disposable directory,
+then run the following headless check against the two release products.
+
+```sh
+python3 Scripts/check.py /path/to/new/PinnedScene --previous /path/to/old/PinnedScene
+```
+
+The check passes at most 1,024 checkpoint bytes through a pipe, first
+forward, then backward. Each child gets five seconds. This upgrade keeps
+the same V1 wire format and therefore requires no state conversion. The
+consumer must handle migration separately if the schema changes. Only
+the pinned sample build and ordinary engine regression checks run in
+hosted verification. The paired executable check is local.
