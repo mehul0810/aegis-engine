@@ -896,6 +896,28 @@ public final class StreetRenderer {
 
     public func encodeSkinned(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int, aspect: Float,
                               pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer) throws -> StreetSkinSubmissionResult {
+        try encodeSkin(snapshot: snapshot, pose: pose, slot: slot, aspect: aspect, pass: pass,
+                       command: command, raster: nil)
+    }
+
+    /// Serial reference for measuring jitter on the same deformation and camera.
+    package func encodeSkinRasterReference(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int,
+                                            pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer,
+                                            shift: SIMD2<Float>) throws -> StreetSkinSubmissionResult {
+        guard let color = pass.colorAttachments[0].texture, color.pixelFormat == sceneColorFormat,
+              let transform = StreetReferenceRasterShift.matrix(shift, width: color.width, height: color.height)
+        else { throw RenderError.badCommand("Invalid skin reference target or shift") }
+        return try encodeSkin(snapshot: snapshot, pose: pose, slot: slot, aspect: Float(color.width)/Float(color.height),
+                              pass: pass, command: command, raster: transform)
+    }
+
+    package static func skinReferenceProjection(_ snapshot: BoxSceneSnapshot, aspect: Float) -> simd_float4x4 {
+        projection(aspect) * lookAt(snapshot.eye, snapshot.target)
+    }
+
+    private func encodeSkin(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int, aspect: Float,
+                            pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer,
+                            raster: simd_float4x4?) throws -> StreetSkinSubmissionResult {
         guard let skinnedMesh, aspect.isFinite, aspect > 0, activeMotionDiagnostic == nil,
               let placements = snapshot.meshPlacements,
               placements.contains(where: { $0.resource == skinnedMesh.handle }),
@@ -905,7 +927,7 @@ public final class StreetRenderer {
               }) else { throw RenderError.badCommand("Invalid explicit skin submission") }
         let output = try skinnedMesh.pass.encode(pose: pose, slot: slot, command: command)
         let encoded = encodeImpl(input: .boxes(snapshot), aspect: aspect, pass: pass, command: command, elapsed: nil,
-                                 motionDiagnostic: nil, referenceRasterTransform: nil, skinOutput: output)
+                                 motionDiagnostic: nil, referenceRasterTransform: raster, skinOutput: output)
         return encoded ? .sceneEncoded : .deformationOnly
     }
 

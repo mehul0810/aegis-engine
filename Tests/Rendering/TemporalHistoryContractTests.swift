@@ -1,6 +1,7 @@
 import AegisCore
 import AegisMetal
 import XCTest
+import simd
 
 final class TemporalHistoryContractTests: XCTestCase {
     private let view = SceneRenderIdentifier(rawValue: 1)!
@@ -11,6 +12,26 @@ final class TemporalHistoryContractTests: XCTestCase {
                      origin: WorldPosition? = nil, cameraCutEpoch: UInt64 = 3) -> TemporalHistoryFrameKey {
         TemporalHistoryFrameKey(view: view ?? self.view, width: width, height: height,
                                 worldOrigin: origin ?? self.origin, cameraCutEpoch: cameraCutEpoch)!
+    }
+
+    func testSkinnedVertexMotionRemovesJitterAndRejectsDiscontinuities() throws {
+        func make(_ x: Float, _ shift: Float, generation: UInt64 = 1, cut: UInt64 = 1) -> SkinnedVertexHistory? {
+            SkinnedVertexHistory(frame: key(cameraCutEpoch: cut), generation: generation,
+                                 points: [[x,0,0.5,1], [2,0,0.5,1]], projection: matrix_identity_float4x4,
+                                 jitter: [shift,-shift])
+        }
+        let current = try XCTUnwrap(make(0.25, 0.25))
+        let old = try XCTUnwrap(make(0,-0.25))
+        let motion = try XCTUnwrap(current.motion(from: old))
+        XCTAssertEqual(motion[0], [-16,0])
+        XCTAssertNil(motion[1])
+        XCTAssertNil(current.motion(from: nil))
+        XCTAssertNil(current.motion(from: old, invalidation: .submissionFailed))
+        XCTAssertNil(current.motion(from: make(0,0,generation: 2)))
+        XCTAssertNil(current.motion(from: make(0,0,cut: 2)))
+        XCTAssertNil(make(.nan,0))
+        XCTAssertNil(make(0,0.5))
+        XCTAssertEqual(current.motion(from: current)?[0], .zero)
     }
 
     func testFrameContinuityFallsBackAfterViewResizeOriginAndCameraCutChanges() {

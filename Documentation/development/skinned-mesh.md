@@ -230,6 +230,27 @@ those with all three channels at most 3 or all at least 252. This measure
 does not detect individual-channel clipping. Both paths use the same
 lighting parameters and tone map.
 
+### Vertex history reference
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --fixed --study --performance --secondary --volume --history
+
+`--history` requires a fixed-camera extended study in the serial check.
+It copies the GPU-deformed vertices at three pairs of ticks (72/96,
+264/288 and 360/384) after completion. It retains one reference pose,
+never a borrowed buffer pointer. Vectors are previous minus current in
+top-left pixels after removing opposing quarter-pixel jitter. Compare
+against an independent double-precision camera calculation. The extra
+shifted skin and empty-stage draws check raster response. Do not include
+these diagnostic comparisons in a gameplay frame-cost claim.
+
+The reveal control compares static background pixels with matched renders
+without the actor. It uses color differences above three codes to construct
+an earlier coverage mask. It compares a half-history blend to the existing
+current-only rejection policy on that mask. This is an oracle-assisted
+comparison at 24-tick intervals. It does not produce a visibility buffer,
+resolve hidden mesh surfaces, or enable temporal accumulation. The normal
+skinned path keeps drawing the current pose only.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

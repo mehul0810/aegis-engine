@@ -874,8 +874,33 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreater(c["meanRGB"][2] - c["meanRGB"][0], 3)
             self.assertLess(sum(c["meanRGB"]), sum(a["meanRGB"]))
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_vertex_history_keeps_current_only_output(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--lighting",
+                   "overcast", "--curb", "--study", "--performance", "--phonemes", "--secondary", "--volume"]
+        rejected = subprocess.run([*command, "--history"], capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("Usage:", rejected.stderr)
+        def play(*flags):
+            proc = subprocess.run([*command, "--fixed", *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        base, checked = play(), play("--history")
+        self.assertEqual(checked["surfaces"], base["surfaces"])
+        self.assertEqual(checked["poseSHA256"], base["poseSHA256"])
+        h = checked["history"]
+        self.assertEqual(h, play("--history", "--slow")["history"])
+        self.assertEqual(h["pairs"], 3)
+        self.assertGreaterEqual(h["movingVertices"], 100)
+        self.assertGreaterEqual(h["minimumShiftedPixels"], 20)
+        self.assertLessEqual(h["jitterError"], 0.002)
+        self.assertGreaterEqual(h["naiveGhosts"], 20)
+        self.assertEqual(h["fallbackGhosts"], 0)
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--lighting", "rain"],
+        cases = [["--rig-clip-check", "--locomotion", "--history"],
+                 ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
+                 ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "unknown", "--study"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "interior", "--study", "--warm"],
                  ["--rig-clip-check", "--locomotion", "--secondary"],

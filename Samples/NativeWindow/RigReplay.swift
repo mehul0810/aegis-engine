@@ -19,6 +19,7 @@ struct RigMeasurements: Encodable {
     var positionError: Float = 0, basisError: Float = 0
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = "", rootSHA256 = ""
+    var history: RigHistory.Report?
     var bodySHA256 = "", expressionSHA256 = ""
     var secondaryUpdates = 0, reducedTicks = 0
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
@@ -278,7 +279,7 @@ struct RigMeasurements: Encodable {
 }
 
 extension RigLab {
-    static func replay(_ lab: RigPlayback, frames: Bool) throws -> RigMeasurements {
+    static func replay(_ lab: RigPlayback, frames: Bool, history: Bool) throws -> RigMeasurements {
         guard let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 640, height: 360, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 8 * 1024 * 1024, hdr: lab.lighting != nil),
@@ -343,12 +344,24 @@ extension RigLab {
             return (Data(bytes: frame.readback.contents(), count: plan.readbackBytes), ms)
         }
 
-        @MainActor func background() throws -> Data {
+        @MainActor func shiftedDraw(_ shift: SIMD2<Float>) throws -> Data {
+            guard let pose = session.pose, let cmd = renderer.queue.makeCommandBuffer(),
+                  try renderer.encodeSkinRasterReference(snapshot: session.snapshot, pose: pose, slot: 0,
+                    pass: frame.makeScenePass(), command: cmd, shift: shift) == .sceneEncoded
+            else { throw RenderError.resources }
+            try readback(cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw RenderError.resources }
+            return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+        }
+
+        @MainActor func background(_ shift: SIMD2<Float> = .zero) throws -> Data {
             let view = session.snapshot
             guard let empty = BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes,
                                                meshPlacements: view.meshPlacements?.filter { $0.resource != lab.skin.handle }),
                   let cmd = renderer.queue.makeCommandBuffer(),
-                  renderer.encode(snapshot: empty, aspect: 640.0 / 360, pass: frame.makeScenePass(), command: cmd)
+                  renderer.encodeBoxRasterReference(snapshot: empty, pass: frame.makeScenePass(), command: cmd, rasterShiftPixels: shift)
             else { throw RenderError.resources }
             try readback(cmd)
             cmd.commit()
@@ -376,6 +389,7 @@ extension RigLab {
         var step = SIMD3<Float>.zero
         let stride = lab.slow ? 2 : 1
         var anchors = [Int: simd_float4x4]()
+        var motionCheck = RigHistory()
         var hash = SHA256(), rootHash = SHA256(), body = SHA256(), expression = SHA256()
         for i in 0...(lab.initial.end * stride) {
             if i > 0 {
@@ -402,6 +416,8 @@ extension RigLab {
                     }
                 }
             }
+            var points = [SIMD4<Float>]()
+            let shift = history && i.isMultiple(of: stride) ? RigHistory.shift(current.tick) : nil
             if i.isMultiple(of: 24 * stride) {
                 guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
                 let output = try probe.encode(pose: current.pose, slot: 0, command: cmd)
@@ -409,9 +425,17 @@ extension RigLab {
                 cmd.waitUntilCompleted()
                 guard cmd.status == .completed else { throw RenderError.resources }
                 try result.compare(output, skin: binding, pose: current.pose)
+                if shift != nil {
+                    let v = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+                    points = binding.mesh.vertices.indices.map { v[$0].point }
+                }
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if let shift {
+                try motionCheck.measure(points: points, view: session.snapshot, shift: shift, color: pixels,
+                                        empty: background(), shifted: shiftedDraw(shift), shiftedEmpty: background(shift))
+            }
             if lab.portrait, current.performance != nil, [80,84,346].contains(current.sampleTime) {
                 // Compare the same view with only the iris patches tucked
                 // inside the skull. A fully closed lid must hide both patches.
@@ -467,6 +491,10 @@ extension RigLab {
         guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
               try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
+        if history {
+            result.history = motionCheck.report
+            guard motionCheck.report.passed else { throw RenderError.badCommand("Skinned history controls failed") }
+        }
         result.bodySHA256 = body.finalize().map { String(format: "%02x", $0) }.joined()
         if previous.secondary != nil {
             guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
