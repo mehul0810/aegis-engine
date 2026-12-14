@@ -172,6 +172,14 @@ do {
         print(String(decoding: try await SectorRoute.verifyAsync(), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
+    if routeArguments == ["--snapshot-route-check", "--offscreen"] {
+        try await ContinuityRoute(visible: false).traverse()
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments == ["--snapshot-route-check"] {
+        try ContinuityRoute.run()
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--sector-route-check"] {
         let route = try SectorRoute()
         print(String(decoding: try route.verify(), as: UTF8.self))
