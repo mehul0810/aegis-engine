@@ -40,3 +40,12 @@ compare both sharing policies. Wall measurements include CPU encode,
 submission and completion waits. Preserve the original steady-state
 no-readback timings separately. The measured workload uses a 256 × 256
 offscreen target. A fresh process does not guarantee a cold driver cache.
+
+At `e40c58451f49118cf565f7bfeae446de55670a3d` on Apple M1 Max,
+macOS 27.0.1, Swift 6.4 release, four material requests created two
+shared pipelines. Loaded setup took 1.064 ms (limit 2 s) and increased
+Metal allocation by 196,608 bytes (limit 128 MiB). First draw took
+2.976 ms. No frame in either traversal exceeded 33.34 ms (maxima
+0.428 and 0.377 ms). Both policies produced the same orbit digest.
+The camera route starts after first use. Gameplay hitches on a physical
+display remain unmeasured.

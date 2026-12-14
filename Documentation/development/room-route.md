@@ -145,3 +145,11 @@ lookup, then copies the first texel for a changing input. Require identical
 vertex bytes and texel values and GPU p95 below 33.34 ms on the reference
 Mac. CPU times cover encoding and submission. No concurrent execution on
 separate GPU queues or independent consumer qualification is inferred.
+
+On Apple M1 Max with macOS 27.0.1 and Swift 6.4 at
+`e40c58451f49118cf565f7bfeae446de55670a3d`,
+`AEGIS_MEASURE_COMPUTE=1 swift test -j 2` produced matching output for
+24 commands at each depth. CPU submission and GPU p95 were 0.0494 and
+0.1906 ms at depth one, 0.0395 and 0.0620 ms at depth two. Both GPU
+tails were within 33.34 ms. The small paired fixture does not establish
+an advantage for concurrent execution in a game.

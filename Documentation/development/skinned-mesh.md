@@ -624,3 +624,18 @@ expression, gaze and blink. The rig lab uses 800 frames per tick on its
 synthetic 48 kHz timeline and interpolates between accepted ticks. This is
 silent timing evidence. It establishes neither audio-device synchronization
 nor a rendered distance policy.
+
+#### Local replay measurements
+
+On Apple M1 Max, macOS 27.0.1, Swift 6.4, the combined source at
+`e40c58451f49118cf565f7bfeae446de55670a3d` passed the release commands
+above. Normal, slow fixed-camera and portrait takes each delivered 13
+ordered markers and matched all seven recovery images exactly. The
+synthetic jaw peak occurred at tick 334. Over ten separate walk exports
+and stair-course reloads with `--long-legs --volume`, pack, pose and root
+hashes repeated. Maximum export wall time was 19.912 ms including launch,
+setup 9.603 ms and transfer 0.0441 ms. Each was below its respective
+2 s, 2 s and 10 ms limit. Maximum process RSS was 29,163,520 bytes
+(limit 256 MiB). Maximum stance drift and hand error were below 0.001 mm
+(limits 2 and 3 mm). Worst run p95 was 0.0105 ms CPU and 0.255 ms GPU
+(limits 3 and 33.34 ms). These are offscreen lab measurements.

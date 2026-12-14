@@ -507,7 +507,7 @@
     {
       "id": "queued_hdr_lighting_lookup",
       "area": "lighting",
-      "summary": "The room relights a crop using a same-command lookup and verifies denied update retention. AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.",
+      "summary": "The lookup and deformation passes share bounded same-queue compute admission. The room relights a crop using a same-command lookup and verifies denied update retention. AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.",
       "limitations": "The caller encodes and reads on one retaining command from the owning queue. The pass exposes no historical texture versions, cross-queue synchronization, lighting model or projection policy. Logical bytes exclude driver alignment.",
       "evidence": [
         "Documentation/development/room-route.md",
@@ -582,7 +582,7 @@
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback.",
+      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. The rig check compares recovered poses and preview seeks with continuous playback. Facial sampling accepts absolute PCM frames and an articulation weight. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback.",
       "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Offline Blender and OpenUSD tools compile documented subsets of one linear rig and timeline. General DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
@@ -724,7 +724,7 @@
       "area": "assets",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The sample replaces a panel under a held frame while checking retained frame and unchanged companion output. Its explicit street projection shares the trim texture upload. Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge.",
+      "summary": "The asset benchmark reports first draw and repeated camera passes with a bounded pipeline inventory. The sample replaces a panel under a held frame while checking retained frame and unchanged companion output. Its explicit street projection shares the trim texture upload. Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge.",
       "limitations": "Registered mesh textures can share identical renderer-local uploads. An independent opt-in reuses exact registered material pipelines within one renderer. A physical Metal test verifies in-flight draws across replacement of a whole renderer with a table that reuses a handle. There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
       "evidence": [
         "Samples/NativeWindow/RouteInterior.swift",
