@@ -4,6 +4,7 @@ import AegisPlatform
 import CryptoKit
 import Foundation
 import Metal
+import ImageIO
 import simd
 
 /// Diagnostics for the original lab figure only. All distances are metres,
@@ -297,18 +298,93 @@ struct RigMeasurements: Encodable {
 }
 
 extension RigLab {
-    static func replay(_ lab: RigPlayback, frames: Bool, history: Bool) throws -> RigMeasurements {
+    struct Photo {
+        let tick: Int
+        let yaw, pitch, scale: Float
+
+        init?(_ values: [String]) {
+            guard values.count == 4, let tick = Int(values[0]), (0...576).contains(tick),
+                  let yaw = Float(values[1]), (-45...45).contains(yaw),
+                  let pitch = Float(values[2]), (-10...20).contains(pitch),
+                  let scale = Float(values[3]), (0.65...1.5).contains(scale) else { return nil }
+            self.tick = tick
+            self.yaw = yaw
+            self.pitch = pitch
+            self.scale = scale
+        }
+    }
+
+    private static func prepare(_ lab: RigPlayback) throws ->
+        (OffscreenFramePlan, ToneMapPass?, StreetRenderer, StreetOffscreenBindings) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 640, height: 360, maximumBufferBytes: device.maxBufferLength,
                                             budgetBytes: 8 * 1024 * 1024, hdr: lab.lighting != nil),
               plan.readbackBytes == 640 * 360 * 4 else { throw RenderError.resources }
-        let session = NativeStreetSceneSession(scene: try lab.replayScene())
         let resolve = try lab.lighting.map { try ToneMapPass(device: device, style: .pbrNeutral(exposure: $0.exposure)) }
         let format = resolve == nil ? ToneMapPass.outputFormat : ToneMapPass.sceneFormat
         let renderer = try StreetRenderer(device: device, color: format, layout: layout,
                                           pointLight: lab.light, diffuseProbe: lab.lighting?.probe,
                                           meshTable: lab.table, skin: lab.skin)
         let frame = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        return (plan, resolve, renderer, frame)
+    }
+
+    static func still(_ lab: RigPlayback, _ photo: Photo) throws -> Data {
+        guard photo.tick <= lab.initial.end else { throw RenderError.badCommand("Tick outside take") }
+        let session = NativeStreetSceneSession(scene: try lab.scene())
+        let step = NativeStreetSceneInput(elapsedSeconds: RigMotion.delta)
+        for _ in 0..<photo.tick {
+            guard session.advance(step) == .updated else { throw RenderError.resources }
+        }
+        let original = session.snapshot
+        let toggle = NativeStreetSceneInput(elapsedSeconds: 0, action: true)
+        guard session.advance(toggle) == .unchanged, session.advance(step) == .unchanged,
+              lab.displayed.tick == photo.tick, let pose = session.pose else { throw RenderError.resources }
+        var paused = true
+        defer { if paused { session.advance(toggle) } }
+        let offset = original.eye - original.target
+        let right = simd_normalize(simd_cross(RigMotion.y, offset))
+        let tilt = simd_quatf(angle: -photo.pitch * .pi / 180, axis: right)
+        let orbit = simd_quatf(angle: photo.yaw * .pi / 180, axis: RigMotion.y)
+        let eye = photo.yaw == 0 && photo.pitch == 0 && photo.scale == 1
+            ? original.eye : original.target + orbit.act(tilt.act(offset)) * photo.scale
+        let (plan, resolve, renderer, frame) = try prepare(lab)
+        guard let view = BoxSceneSnapshot(eye: eye, target: original.target, boxes: original.boxes,
+                                         meshPlacements: original.meshPlacements),
+              let command = renderer.queue.makeCommandBuffer(),
+              try renderer.encodeSkinned(snapshot: view, pose: pose, slot: 0, aspect: 640.0 / 360,
+                  pass: frame.makeScenePass(), command: command) == .sceneEncoded else { throw RenderError.resources }
+        if let resolve {
+            guard let source = frame.radiance,
+                  resolve.encode(source: source, output: frame.output, command: command) else { throw RenderError.resources }
+        }
+        try frame.encodeReadback(command)
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed, session.snapshot.eye == original.eye,
+              session.pose?.locals == pose.locals else { throw RenderError.resources }
+        let pixels = Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+        let png = NSMutableData()
+        let bitmap = CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: 640, height: 360, bitsPerComponent: 8, bitsPerPixel: 32,
+                  bytesPerRow: 2560, space: space, bitmapInfo: bitmap, provider: provider,
+                  decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let destination = CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil)
+        else { throw RenderError.resources }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination), png.length <= 2 * 1024 * 1024 else { throw RenderError.resources }
+        let resumed = session.advance(toggle)
+        paused = false
+        guard photo.tick == lab.initial.end || (resumed == .updated && session.advance(step) == .updated
+              && lab.displayed.tick == photo.tick + 1) else { throw RenderError.resources }
+        return png as Data
+    }
+
+    static func replay(_ lab: RigPlayback, frames: Bool, history: Bool) throws -> RigMeasurements {
+        let (plan, resolve, renderer, frame) = try prepare(lab)
+        let session = NativeStreetSceneSession(scene: try lab.replayScene())
         let binding = lab.skin.binding
         do {
             _ = try SkinDeformationPass(skin: binding, queue: renderer.queue, framesInFlight: 3, budgetBytes: 1)

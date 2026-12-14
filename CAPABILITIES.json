@@ -1122,7 +1122,7 @@
       "area": "motion",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The snapshot sample binds lab geometry to a route-owned hierarchy and bakes nine Metal poses checked against CPU skinning. An opt-in native scene can draw a game-supplied rig through Metal skinning and use a game-owned pose update.",
+      "summary": "The separate rig check can pause one take and export one 640 by 360 sRGB PNG from an independent camera. The snapshot sample binds lab geometry to a route-owned hierarchy and bakes nine Metal poses checked against CPU skinning. An opt-in native scene can draw a game-supplied rig through Metal skinning and use a game-owned pose update.",
       "limitations": "The bounded rig pack and headless Blender exporter cover one linear rig and sampled timeline. General character import, clip blending, facial animation, and production validation remain open.",
       "evidence": [
         "Samples/NativeWindow/RouteRig.swift",

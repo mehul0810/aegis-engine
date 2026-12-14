@@ -608,6 +608,30 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual([phase["elapsedMS"] for phase in teardown],
                          sorted(phase["elapsedMS"] for phase in teardown))
 
+    def test_photo_argument_rejections(self):
+        for flags in (["1", "nan", "0", "1"], ["1", "0", "0", "0"], ["0", "0", "0"],
+                      ["577", "0", "0", "1"], ["1", "0", "0", "1", "--frames"]):
+            rejected = subprocess.run([DEMO, "--rig-clip-check", "--locomotion", "--photo", *flags],
+                                      capture_output=True, timeout=5)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(rejected.stdout, b"")
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_frozen_photo(self):
+        def capture(orbit):
+            result = subprocess.run([DEMO, "--rig-clip-check", "--locomotion", "--course", "level",
+                                     "--photo", "370", str(orbit), "0", "1", "--curb", "--study"],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLessEqual(len(result.stdout), 2 * 1024 * 1024)
+            self.assertEqual(result.stdout[:8], bytes.fromhex("89504e470d0a1a0a"))
+            self.assertEqual(result.stdout[16:24], bytes.fromhex("0000028000000168"))
+            return result.stdout
+
+        reference = capture(0)
+        self.assertNotEqual(reference, capture(20))
+        self.assertEqual(reference, capture(0))
+
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,
                                 capture_output=True, text=True, timeout=5)

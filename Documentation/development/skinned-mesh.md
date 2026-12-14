@@ -548,3 +548,40 @@ See [transfer rejection and recovery](../../Tests/Unit/SkeletalTransitionTests.s
 [the cursor](../../Sources/Core/SkeletalEventCursor.swift),
 [its delivery tests](../../Tests/Unit/SkeletalEventCursorTests.swift)
 and [the sample consumer](../../Samples/NativeWindow/RigReaction.swift).
+
+### Single frame photography
+
+From a release build, redirect to a new disposable file.
+
+```sh
+.build/release/aegis-demo --rig-clip-check --locomotion --course level --photo 370 20 5 1 --curb --study > frame.png
+```
+
+The parameters are an integer tick within the take, horizontal orbit
+in degrees (−45 through 45), elevation change (−10 through 20 degrees)
+and distance multiplier (0.65 through 1.5). Place the option after course
+and lighting and before boolean flags. Use ordinary speed and a moving
+camera. No history replay, raw frame stream, window or desktop capture.
+The diagnostic session steps to the requested pose and pauses. The still
+uses a separate camera, then the session resumes and is discarded. The
+caller owns stdout and must discard failed output.
+
+Acceptance on the level take requires one 640 × 360 SDR sRGB PNG,
+exact RGB parity with the normal BGRA replay at zero offset, a changed
+view after orbit, identical repeated pixels and recovery from invalid
+coordinates. Allow 8 MiB for the existing frame plan, 2 MiB for encoded
+output, 5 s and 256 MiB process peak RSS per still. No video recording,
+live display, UI or production camera qualification is implied.
+
+On the Apple M1 Max with macOS 27.0.1, Swift 6.4, the release binary
+SHA-256 was `840df360d53fb8f40226018eb1470dd149a0e9082d9558368942923f690925df`.
+With pitch zero, scale one and yaw 0 or 20, the level example took 0.06 s
+each with peak RSS of 28,213,248 and 28,278,784 bytes respectively.
+Run `python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal`
+for invalid inputs, repeatability and image dimensions. For the pixel
+control, run the same take without the four photo parameters and flag,
+adding `--frames`. Compare the 921,600 bytes at zero-based frame 370
+with `ffmpeg -i frame.png -pix_fmt bgra -f rawvideo -` from the zero-yaw
+capture. The two blocks matched exactly with SHA-256
+`1e4928ae60a233715013aa1b901b28c575e65587977fa1ead20f364fdec1d469`.
+The rotated view changes the framing and partly obscures the hand.
