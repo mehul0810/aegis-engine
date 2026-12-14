@@ -88,15 +88,16 @@ struct RigStudy {
     var groups: [SceneMesh.Submesh]
     var influences: [SkinBinding.Influences]
     let lift: Float
+    let performance: Bool
 
     /// Increasing U and V define the outward direction. Duplicate UV seams
     /// retain the same shading normal on closed profiles.
     private mutating func patch(_ surface: Surface, _ bone: Bone, _ w: Int, _ h: Int,
-                                closed: Bool = false, point: (Float, Float) -> V) throws {
+                                closed: Bool = false, control: RigExpression? = nil,
+                                weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) -> V) throws {
         let start = indices.count, offset = vertices.count
         guard (1...48).contains(w), (1...32).contains(h), groups.count < SceneMesh.submeshLimit,
-              (w+1)*(h+1) <= SceneMesh.vertexLimit - offset, w*h*6 <= SceneMesh.indexLimit - start,
-              let row = SkinBinding.Influences(jointIndices: [UInt16(bone.rawValue),0,0,0], weights: [1,0,0,0])
+              (w+1)*(h+1) <= SceneMesh.vertexLimit - offset, w*h*6 <= SceneMesh.indexLimit - start
         else { throw RenderError.badCommand("Study surface budget exceeded") }
         func unit(_ v: V) -> V { v / simd_length(v) }
         for j in 0...h {
@@ -112,6 +113,15 @@ struct RigStudy {
                 let normal = unit(simd_cross(tangent, up))
                 vertices.append(.init(position: point(t,v) + V(0,lift,0), normal: normal,
                                       uv: [u,v], tangent: SIMD4(tangent,1)))
+                var joint = bone.rawValue, parent = bone.rawValue
+                var amount: Float = 1
+                if let control, performance {
+                    joint = control.rawValue
+                    amount = weight(u,v)
+                    if control == .lower || control == .upper { parent = RigExpression.corner.rawValue }
+                }
+                guard let row = SkinBinding.Influences(jointIndices: [UInt16(joint),UInt16(parent),0,0],
+                    weights: [amount,1-amount,0,0]) else { throw RenderError.resources }
                 influences.append(row)
                 if j < h && i < w {
                     let p = UInt16(offset + j*(w+1) + i), q = p + UInt16(w+1)
@@ -220,33 +230,36 @@ struct RigStudy {
                 return [x,y,z]
             }
             try patch(.sclera, .head, 5, 2, point: eye)
-            try patch(.iris, .head, 3, 2) { u,v in
+            try patch(.iris, .head, 3, 2, control: .gaze) { u,v in
                 let t = 2*u-1, s = 2*v-1
                 return [cx+0.006*t,1.619+0.0053*s,0.108-0.0021*side*t-0.00052*(s*s+t*t)]
             }
             try patch(.tear, .head, 5, 1) { u,v in
                 eye(u,0) + V(0,0.0026*(v-1),0.0004)
             }
-            try patch(.skin, .head, 6, 2) { u,v in
+            try patch(.skin, .head, 6, 2, control: .lid, weight: { _,v in 1-v }) { u,v in
                 let p = eye(u,1)
-                return p + V(0,0.012*v,0.004-0.003*v)
+                // Clear the highest iris point throughout the closed lid,
+                // including the off-centre gaze at the second blink.
+                return p + V(0,0.012*v,0.008-0.003*v)
             }
-            try patch(.hair, .head, 4, 1) { u,v in
-                eye(u,1) + V(0,0.0018*(v-0.5),0.0044)
+            try patch(.hair, .head, 4, 1, control: .lid) { u,v in
+                eye(u,1) + V(0,0.0018*(v-0.5),0.0084)
             }
-            try patch(.hair, .head, 6, 1) { u,v in
+            try patch(.hair, .head, 6, 1, control: .brow) { u,v in
                 let t = 2*u-1
                 return [cx + 0.022*t,1.639 + 0.005*v - 0.004*t*t,0.106 - 0.009*side*t-0.003*t*t]
             }
         }
-        try patch(.mouth, .head, 6, 1) { u,v in
+        try patch(.mouth, .head, 6, 1, control: .lower, weight: { u,v in (1-v)*(1-pow(2*u-1,2)) }) { u,v in
             [0.048*(u-0.5),1.545+0.006*v,0.109-0.004*pow(2*u-1,2)]
         }
         try patch(.enamel, .head, 4, 1) { u,v in
             [0.034*(u-0.5),1.549+0.003*v,0.110-0.002*pow(2*u-1,2)]
         }
         for sign: Float in [-1,1] {
-            try patch(.lip, .head, 8, 2) { u,v in
+            try patch(.lip, .head, 8, 2, control: sign < 0 ? .lower : .upper,
+                      weight: { u,_ in 1-pow(2*u-1,2) }) { u,v in
                 let t = 2*u-1
                 let y = 1.548 + 0.001*t*t + (sign*0.0036+0.0064*(v-0.5))*(1-0.38*t*t)
                 return [0.025*t,y,0.114-0.006*t*t-0.002*pow(2*v-1,2)]

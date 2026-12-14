@@ -269,7 +269,9 @@ do {
         }
         let flags = Set(options)
         let frames = flags.contains("--frames")
-        guard flags.count == options.count, flags.isSubset(of: ["--slow", "--curb", "--warm", "--fixed", "--volume", "--long-legs", "--reaction", "--study", "--portrait", "--frames", "--window-smoke"]),
+        guard flags.count == options.count, flags.isSubset(of: ["--slow", "--curb", "--warm", "--fixed", "--volume", "--long-legs", "--reaction", "--study", "--portrait", "--performance", "--phonemes", "--frames", "--window-smoke"]),
+              !flags.contains("--performance") || flags.contains("--study"),
+              !flags.contains("--phonemes") || flags.contains("--performance"),
               !flags.contains("--study") || walkURL == nil,
               !flags.contains("--portrait") || (flags.contains("--study") && !flags.contains("--fixed")),
               !flags.contains("--reaction") || course != .legacy,
@@ -280,7 +282,8 @@ do {
                                   warm: flags.contains("--warm"), fixed: flags.contains("--fixed"), course: course,
                                   volume: flags.contains("--volume"), longLegs: flags.contains("--long-legs"),
                                   reaction: flags.contains("--reaction"), study: flags.contains("--study"),
-                                  portrait: flags.contains("--portrait"),
+                                  portrait: flags.contains("--portrait"), performance: flags.contains("--performance"),
+                                  phonemes: flags.contains("--phonemes"),
                                   imported: try walkURL.map { try SkinnedMeshPack.read(from: $0) })
         if check {
             let result = try RigLab.replay(lab, frames: frames)
@@ -573,7 +576,7 @@ do {
         }
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --snapshot-weather-check | --snapshot-interaction-lab | --snapshot-interaction-check | --snapshot-interaction-metal-check | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check [--locomotion --export-walk | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--portrait]] [--slow] [--curb] [--warm] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--portrait]] [--slow] [--curb] [--warm] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --snapshot-weather-check | --snapshot-interaction-lab | --snapshot-interaction-check | --snapshot-interaction-metal-check | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check [--locomotion --export-walk | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--portrait] [--performance [--phonemes]]] [--slow] [--curb] [--warm] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--portrait] [--performance [--phonemes]]] [--slow] [--curb] [--warm] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

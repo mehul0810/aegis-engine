@@ -19,6 +19,12 @@ struct RigMeasurements: Encodable {
     var positionError: Float = 0, basisError: Float = 0
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = "", rootSHA256 = ""
+    var bodySHA256 = "", expressionSHA256 = ""
+    var faceKeys = 0, blinks = 0
+    var visibleIrisPixels = [Int]()
+    var facialStep: Float = 0, jawDrop: Float = 0, roundPeak: Float = 0
+    var gazeMin: Float = 0, gazeMax: Float = 0, smileError: Float = 0
+    var jawPeakTick = 0
     var transferMS = 0.0
     var contactTick: Int?
     var contactSpeed: Float?
@@ -81,6 +87,24 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        if motion.performance != nil {
+            func delta(_ part: RigExpression, _ state: RigMotion) -> V {
+                state.pose.locals[part.rawValue].translation
+            }
+            for part in RigExpression.allCases {
+                facialStep = max(facialStep, simd_distance(delta(part, motion), delta(part, previous)))
+            }
+            if delta(.lid,motion).y <= -0.0125 && delta(.lid,previous).y > -0.0125 { blinks += 1 }
+            let gaze = delta(.gaze,motion).x
+            gazeMin = min(gazeMin,gaze)
+            gazeMax = max(gazeMax,gaze)
+            let lower = delta(.lower,motion)
+            if -lower.y > jawDrop { jawDrop = -lower.y; jawPeakTick = motion.tick }
+            roundPeak = max(roundPeak, lower.z)
+            if (324...377).contains(motion.sampleTime) {
+                smileError = max(smileError,abs(delta(.corner,motion).y - 0.004))
+            }
+        }
         if let reaction = motion.reaction {
             let i = RigMotion.Bone.chest.rawValue
             let relative = simd_quatf(vector: motion.pose.locals[i].rotationXYZW)
@@ -250,13 +274,14 @@ extension RigLab {
         result.vertices = binding.mesh.vertices.count
         result.indices = binding.mesh.indices.count
         result.joints = binding.skeleton.joints.count
-        result.legSegment = binding.skeleton.id == 14081 ? 0.4725 : 0.45
+        result.legSegment = -binding.skeleton.joints[RigMotion.Bone.leftKnee.rawValue].restLocal.translation.y
         result.keys = lab.initial.keyCount
+        result.faceKeys = lab.initial.performance?.keyCount ?? 0
         result.transferMS = lab.initial.transferMS
         result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
 
-        @MainActor func draw(_ slot: Int) throws -> (Data, Double) {
-            guard let pose = session.pose, let cmd = renderer.queue.makeCommandBuffer(),
+        @MainActor func draw(_ slot: Int, override: Skeleton.Pose? = nil) throws -> (Data, Double) {
+            guard let pose = override ?? session.pose, let cmd = renderer.queue.makeCommandBuffer(),
                   try renderer.encodeSkinned(snapshot: session.snapshot, pose: pose, slot: slot, aspect: 640.0 / 360,
                                              pass: frame.makeScenePass(), command: cmd) == .sceneEncoded
             else { throw RenderError.badCommand("Missing skinned draw") }
@@ -301,7 +326,7 @@ extension RigLab {
         var step = SIMD3<Float>.zero
         let stride = lab.slow ? 2 : 1
         var anchors = [Int: simd_float4x4]()
-        var hash = SHA256(), rootHash = SHA256()
+        var hash = SHA256(), rootHash = SHA256(), body = SHA256(), expression = SHA256()
         for i in 0...(lab.initial.end * stride) {
             if i > 0 {
                 let before = DispatchTime.now().uptimeNanoseconds
@@ -320,6 +345,12 @@ extension RigLab {
                 guard let globals = current.rig.globalMatrices(for: current.pose) else { throw RenderError.resources }
                 withUnsafeBytes(of: globals[0]) { rootHash.update(bufferPointer: $0) }
                 globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
+                globals.prefix(RigMotion.Bone.allCases.count).withUnsafeBytes { body.update(bufferPointer: $0) }
+                if current.performance != nil {
+                    for part in [RigExpression.gaze, .lid, .brow, .corner] {
+                        withUnsafeBytes(of: globals[part.rawValue]) { expression.update(bufferPointer: $0) }
+                    }
+                }
             }
             if i.isMultiple(of: 24 * stride) {
                 guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
@@ -331,6 +362,23 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if lab.portrait, current.performance != nil, [80,84,346].contains(current.sampleTime) {
+                // Compare the same view with only the iris patches tucked
+                // inside the skull. A fully closed lid must hide both patches.
+                var locals = current.pose.locals
+                guard let hidden = Skeleton.Transform(translation: [0,0,-0.04]) else { throw RenderError.resources }
+                locals[RigExpression.gaze.rawValue] = hidden
+                guard let control = current.rig.pose(localTransforms: locals) else { throw RenderError.resources }
+                let other = try draw(i % 3, override: control).0
+                var visible = 0
+                for p in Swift.stride(from: 0, to: pixels.count, by: 4) {
+                    for k in 0..<3 where abs(Int(pixels[p+k]) - Int(other[p+k])) > 3 {
+                        visible += 1
+                        break
+                    }
+                }
+                result.visibleIrisPixels.append(visible)
+            }
             if [0, 110, 390].contains(current.sampleTime) {
                 try result.surface(tick: current.tick, drawn: pixels, empty: background())
             }
@@ -369,6 +417,22 @@ extension RigLab {
         guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
               try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
+        result.bodySHA256 = body.finalize().map { String(format: "%02x", $0) }.joined()
+        if let take = previous.performance {
+            if lab.portrait {
+                let counts = result.visibleIrisPixels
+                guard counts.count == 3, counts[0] >= 20, counts[1] == 0, counts[2] == 0 else {
+                    throw RenderError.badCommand("Iris visibility mismatch \(counts)")
+                }
+            }
+            let voiced = (take.sample(at: 334)?.jaw ?? 0) > 0
+            guard result.faceKeys <= 64, result.blinks == 2, result.gazeMin < -0.001, result.gazeMax > 0.001,
+                  result.facialStep <= 0.006, result.smileError <= 0.00001,
+                  voiced ? (result.jawPeakTick == 334 && (0.004...0.012).contains(result.jawDrop)
+                            && result.roundPeak >= 0.003) : (result.jawDrop == 0 && result.roundPeak == 0)
+            else { throw RenderError.badCommand("Expression, blink or visual speech timing mismatch") }
+            result.expressionSHA256 = expression.finalize().map { String(format: "%02x", $0) }.joined()
+        }
         result.rootSHA256 = rootHash.finalize().map { String(format: "%02x", $0) }.joined()
         result.poseSHA256 = hash.finalize().map { String(format: "%02x", $0) }.joined()
         func percentile(_ values: [Double], _ p: Double) -> Double {

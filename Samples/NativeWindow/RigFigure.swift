@@ -148,7 +148,8 @@ enum RigFigure {
         }
         if study {
             var detail = RigStudy(vertices: vertices, indices: indices, groups: groups,
-                                  influences: influences, lift: hipHeight - 0.9)
+                                  influences: influences, lift: hipHeight - 0.9,
+                                  performance: rig.joints.count > RigMotion.Bone.allCases.count)
             try detail.hands()
             try detail.head()
             vertices = detail.vertices

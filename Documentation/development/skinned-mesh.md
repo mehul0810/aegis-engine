@@ -165,6 +165,32 @@ only with `--study` and omit `--fixed`. The original walk pack describes a
 different mesh and remains incompatible with the study. The same replay
 checks still cover deformation, camera continuity and planted contacts.
 
+### Independent expression and visual speech tracks
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --study --portrait --performance --phonemes --volume
+    .build/release/aegis-demo --rig-lab --locomotion --course stairs --long-legs --study --performance --slow
+
+`FacialPerformance` validates two strictly increasing UInt32 tick tracks
+within one caller limit of 1–4,096 keys. Use normalized gaze and brow in
+−1…1 and blink, smile, jaw and rounding in 0…1. A missing track contributes
+neutral values. Samples hold endpoints and interpolate with smoothstep.
+The caller supplies nonnegative finite fractional ticks. Two binary searches
+give random access, so a seek needs no decoder or playback history.
+Reject bad input before replacing a known-good take.
+
+`--performance` adds six head-relative controls to the study. The original
+60 Hz take layers gaze, two blinks and a held smile onto the breathing and
+movement clips. Add `--phonemes` for six silent mouth keys. The caller owns
+phoneme alignment and any audio clock. The lab measures the lower-lip
+control, with peak displacement of 8 mm at tick 334. It compares separate
+body and expression digests across playback variants. At close range a
+matched draw with the irises hidden must change at least 20 pixels with
+eyes open and no pixels above three code values at either blink peak.
+
+These controls are a joint-driven articulation example. Audio synchronization,
+anatomical jaw and tongue motion, arbitrary face rigs and blendshape import
+remain unverified.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

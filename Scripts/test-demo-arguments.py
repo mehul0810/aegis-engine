@@ -797,8 +797,41 @@ class DemoArgumentsTest(unittest.TestCase):
         for reading in close["surfaces"]:
             self.assertGreater(reading["pixels"], 1000)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_visual_speech_preserves_expression_and_body(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
+                   "--curb", "--reaction", "--study", "--portrait", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        plain, silent = play(), play("--performance")
+        layered = play("--performance", "--phonemes")
+        slow = play("--performance", "--phonemes", "--slow")
+        self.assertEqual(plain["bodySHA256"], layered["bodySHA256"])
+        self.assertEqual(silent["expressionSHA256"], layered["expressionSHA256"])
+        self.assertNotEqual(silent["poseSHA256"], layered["poseSHA256"])
+        self.assertEqual(slow["poseSHA256"], layered["poseSHA256"])
+        self.assertEqual(silent["jawDrop"], 0)
+        self.assertEqual(layered["jawPeakTick"], 334)
+        self.assertAlmostEqual(layered["jawDrop"], 0.008)
+        self.assertEqual(layered["blinks"], 2)
+        self.assertGreaterEqual(layered["visibleIrisPixels"][0], 20)
+        self.assertEqual(layered["visibleIrisPixels"][1:], [0, 0])
+        self.assertLessEqual(layered["facialStep"], 0.006)
+        self.assertLessEqual(layered["paletteBytes"], 1536)
+        tall = play("--long-legs")
+        talk = play("--long-legs", "--performance", "--phonemes")
+        half = play("--long-legs", "--performance", "--phonemes", "--slow")
+        self.assertEqual(tall["bodySHA256"], talk["bodySHA256"])
+        self.assertEqual(talk["poseSHA256"], half["poseSHA256"])
+        self.assertEqual(talk["jawPeakTick"], layered["jawPeakTick"])
+        self.assertEqual(talk["visibleIrisPixels"][1:], [0, 0])
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--portrait"],
+        cases = [["--rig-clip-check", "--locomotion", "--performance"],
+                 ["--rig-clip-check", "--locomotion", "--study", "--phonemes"],
+                 ["--rig-clip-check", "--locomotion", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--study", "--portrait", "--fixed"],
                  ["--rig-clip-check", "--locomotion", "--walk-pack", "unused", "--study"],
                  ["--rig-clip-check", "--locomotion", "--reaction"],

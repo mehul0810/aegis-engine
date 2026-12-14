@@ -45,6 +45,7 @@ struct RigMotion {
     }
     static let delta = 1.0 / 60
     let rig: Skeleton
+    let performance: FacialPerformance?
     let keyCount: Int
     let transferMS: Double
     let curb: Bool
@@ -167,8 +168,8 @@ struct RigMotion {
         return clip
     }
 
-    static func skeleton(longLegs: Bool = false) throws -> Skeleton {
-        let joints = try Bone.allCases.map { bone -> Skeleton.Joint in
+    static func skeleton(longLegs: Bool = false, performance: Bool = false) throws -> Skeleton {
+        var joints = try Bone.allCases.map { bone -> Skeleton.Joint in
             var offset = bone.bind.1
             if longLegs {
                 switch bone {
@@ -179,14 +180,24 @@ struct RigMotion {
             guard let local = Skeleton.Transform(translation: offset) else { throw RenderError.resources }
             return .init(id: UInt32(bone.rawValue), parentIndex: bone.bind.0?.rawValue, restLocal: local)
         }
-        guard let skeleton = Skeleton(id: longLegs ? 14081 : 14080, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
+        if performance {
+            guard let rest = Skeleton.Transform() else { throw RenderError.resources }
+            for joint in RigExpression.allCases {
+                guard joint.rawValue == joints.count else { throw RenderError.resources }
+                joints.append(.init(id: UInt32(joint.rawValue), parentIndex: Bone.head.rawValue, restLocal: rest))
+            }
+        }
+        let id: UInt64 = (longLegs ? 14081 : 14080) + (performance ? 2 : 0)
+        guard let skeleton = Skeleton(id: id, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
         return skeleton
     }
 
-    init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false, walk: SkeletalClip? = nil) throws {
+    init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
+         performance: Bool, phonemes: Bool, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
-        let skeleton = try Self.skeleton()
+        self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
+        let skeleton = try Self.skeleton(performance: performance)
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
@@ -204,7 +215,7 @@ struct RigMotion {
             }
             return try Self.clip(motion, rig: skeleton)
         }
-        let destination = try Self.skeleton(longLegs: longLegs)
+        let destination = try Self.skeleton(longLegs: longLegs, performance: performance)
         let transferStart = DispatchTime.now().uptimeNanoseconds
         let clips = try originals.map { original in
             guard longLegs else { return original }
@@ -326,6 +337,10 @@ struct RigMotion {
     private mutating func evaluate() throws {
         let yaw = simd_quatf(angle: heading, axis: Self.y)
         var locals = player.pose.locals
+        if let performance {
+            guard let sample = performance.sample(at: Double(sampleTime)) else { throw RenderError.resources }
+            try RigExpression.apply(sample, to: &locals)
+        }
         if let roll = reaction?.roll(at: sampleTime), roll != 0 {
             let chest = Bone.chest.rawValue
             let source = locals[chest]
