@@ -5,7 +5,7 @@
     "AegisPhysics": "Swift physics wrapper and bounded world handles.",
     "AegisPhysicsTests": "Regression tests for the public physics wrapper.",
     "AegisCore": "Platform-independent simulation, input, world coordinates, streaming, coordinated optional work, and runtime contracts.",
-    "AegisAssets": "Bounded data-only scene and mesh readers, indexed file and LZFSE range reads, asset validation and catalog APIs.",
+    "AegisAssets": "Bounded data-only scene and mesh readers, indexed file and LZFSE range reads, asset validation, catalog APIs and a bounded two-generation checkpoint store.",
     "AegisMetal": "Metal rendering implementation and canonical shader resources.",
     "AegisMetal4Support": "SDK-gated Objective-C bridge for the opt-in Metal 4 diagnostic.",
     "AegisPlatform": "AppKit host, native input collection, presentation, and lifecycle integration.",

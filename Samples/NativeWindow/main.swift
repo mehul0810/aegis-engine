@@ -116,6 +116,12 @@ do {
         }
         exit(EXIT_SUCCESS)
     }
+    if routeArguments.first == "--sector-checkpoint" {
+        guard routeArguments.count == 3 else { throw RenderError.badCommand("Expected action and a private slot directory") }
+        let result = try SectorRoute.checkpointCommand(routeArguments[1], directory: URL(fileURLWithPath: routeArguments[2]))
+        print(String(decoding: result, as: UTF8.self))
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--exposure-transition-check"] {
         print(String(decoding: try runExposureRouteCheck(), as: UTF8.self))
         exit(EXIT_SUCCESS)

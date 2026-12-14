@@ -45,6 +45,22 @@
       "dependencies": []
     },
     {
+      "id": "bounded_checkpoint_store",
+      "area": "assets",
+      "summary": "A serialized owner can publish two checksummed save generations. The native sector sample restores player position, objective and resident sector IDs and migrates a legacy payload.",
+      "limitations": "Private single-writer directory, 64 KiB payload. Process interruption only. No power-loss, concurrent writer, arbitrary entity or independent game guarantee.",
+      "evidence": [
+        "Sources/Assets/CheckpointStore.swift",
+        "Tests/Unit/CheckpointStoreTests.swift",
+        "Samples/NativeWindow/SectorRoute.swift",
+        "Scripts/test-sector-checkpoint.py",
+        "Documentation/development/sector-checkpoint.md"
+      ],
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "dependencies": []
+    },
+    {
       "id": "external_game_consumer",
       "area": "tooling",
       "summary": "The pinned standalone scene sample exercises a game-owned interaction and version-1 checkpoint across headless processes. A separate clean-room fixture exercises the street simulation and a candidate scene and asset path.",

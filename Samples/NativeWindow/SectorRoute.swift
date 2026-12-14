@@ -1128,3 +1128,83 @@ private actor SectorRouteCheckGate {
         waiters.removeValue(forKey: sector)?.resume()
     }
 }
+
+extension SectorRoute {
+    // Persist semantic state only. Rebuild mesh bindings through the same window
+    // reconciliation as the playable --sector-route sample.
+    private struct Save: Codable, Equatable {
+        let version: Int
+        let playerMeters: Double
+        let beaconComplete: Bool
+        let sectorIDs: [Int]
+    }
+
+    private static func decodeSave(_ data: Data) throws -> Save {
+        struct Version: Decodable { let version: Int }
+        struct Legacy: Decodable { let distance: Double; let complete: Bool }
+        let decoder = JSONDecoder()
+        let version = try decoder.decode(Version.self, from: data).version
+        let value: Save
+        switch version {
+        case 1:
+            let old = try decoder.decode(Legacy.self, from: data)
+            guard (0.5...collisionLimit).contains(old.distance) else { throw CheckpointStore.Failure.invalid }
+            let id = Int(old.distance / sectorWidth)
+            value = Save(version: 2, playerMeters: old.distance, beaconComplete: old.complete,
+                         sectorIDs: Array(max(0, id - 1)...min(2, id + 1)))
+        case 2:
+            value = try decoder.decode(Save.self, from: data)
+        default: throw CheckpointStore.Failure.invalid
+        }
+        guard (0.5...collisionLimit).contains(value.playerMeters) else { throw CheckpointStore.Failure.invalid }
+        let id = Int(value.playerMeters / sectorWidth)
+        guard value.sectorIDs == Array(max(0, id - 1)...min(2, id + 1)) else { throw CheckpointStore.Failure.invalid }
+        return value
+    }
+
+    private var saveState: Save {
+        Save(version: 2, playerMeters: distance, beaconComplete: complete,
+             sectorIDs: (0...2).filter { window.payload(for: $0) != nil })
+    }
+
+    static func checkpointCommand(_ operation: String, directory: URL) throws -> Data {
+        struct Receipt: Encodable {
+            let state: Save
+            let operationMS: Double
+            let pid: Int32
+        }
+        let store = try CheckpointStore(directory: directory)
+        let route = try SectorRoute()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let start: Double
+        switch operation {
+        case "restore", "migrate":
+            start = CACurrentMediaTime()
+            guard let payload = try store.load() else { throw CheckpointStore.Failure.unavailable }
+            let value = try decodeSave(payload)
+            route.distance = value.playerMeters
+            route.complete = value.beaconComplete
+            let session = NativeStreetSceneSession(scene: try route.scene())
+            guard route.saveState == value, session.snapshot.meshPlacements?.count == value.sectorIDs.count
+            else { throw CheckpointStore.Failure.invalid }
+            if operation == "migrate" {
+                try store.save(encoder.encode(value), validate: { _ = try decodeSave($0) })
+            }
+        case "middle", "goal", "interrupt":
+            let session = NativeStreetSceneSession(scene: try route.scene())
+            let goal = operation != "middle"
+            for _ in 0..<(goal ? 170 : 80) {
+                session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1))
+            }
+            session.advance(.init(elapsedSeconds: 0, action: true))
+            guard route.sector == (goal ? 2 : 1), route.complete == goal else { throw RenderError.resources }
+            start = CACurrentMediaTime()
+            try store.save(encoder.encode(route.saveState), validate: { _ = try decodeSave($0) },
+                           beforePublish: { if operation == "interrupt" { _exit(73) } })
+        default: throw RenderError.badCommand("Unknown checkpoint action")
+        }
+        return try encoder.encode(Receipt(state: route.saveState,
+                                          operationMS: (CACurrentMediaTime() - start) * 1000, pid: getpid()))
+    }
+}
