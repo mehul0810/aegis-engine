@@ -1,0 +1,79 @@
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+bridge = runpy.run_path(str(Path(__file__).with_name("qualification-report.py")))
+lab = bridge["LAB"]
+encode, digest = lab["encode"], lab["digest"]
+engine = "1" * 40
+binary = "b" * 64
+
+
+def row(name, status):
+    item = lab["CATALOG"][name]
+    return dict(id=name, status=status, workloadSHA256=digest(encode(item)), command=item["command"])
+
+
+def fixture(records, status="incomplete"):
+    return encode(dict(schemaVersion=1, evidenceScope="synthetic", checkoutRevision=engine,
+                       device=dict(os="test", architecture="arm64", chip="test"),
+                       catalogSHA256=digest(encode(lab["CATALOG"])), status=status, scenarios=records))
+
+
+class BridgeTests(unittest.TestCase):
+    def test_outcomes_and_bounds(self):
+        cases = [row("recovery", "failed"), row("vehicles", "blocked"), row("weather", "unsupported")]
+        result = bridge["report"](fixture(cases), engine, binary)
+        values = {r["id"]: r["lab"] for r in result["rows"]}
+        self.assertEqual([values[x] for x in ("temporal", "recovery", "vehicles", "weather")],
+                         ["missing", "fail", "skipped", "unsupported"])
+        for data in (fixture(cases * 2), fixture(cases, "passed"), b" " * 65537 + fixture(cases)):
+            with self.assertRaises(ValueError):
+                bridge["report"](data, engine, binary)
+
+    def test_mixed_products(self):
+        record = dict(row("materials", "passed"), binarySHA256=binary, elapsedMS=3,
+                      result={}, resultSHA256=digest(encode({})))
+        data = fixture([record], "passed")
+        for expected, status in [(binary, "diagnostic-only"), (None, "unsupported")]:
+            matrix = bridge["report"](data, engine, binary, benchmark=expected)
+            self.assertEqual(next(x for x in matrix["rows"] if x["id"] == "materials")["lab"], status)
+        with self.assertRaises(ValueError):
+            bridge["report"](data, engine, binary, benchmark="c" * 64)
+
+    def test_consumer_contract(self):
+        helper = runpy.run_path(str(Path(__file__).with_name("test-capabilities.py")))
+        cap = bridge["CAPABILITY"]
+        q = helper["synthetic_qualification"](cap)
+        q["workload"]["id"] = bridge["WORKLOAD"]["id"]
+        t = q["tierResults"][0]
+        capture = encode(dict(engine=engine, consumer="2"*40, scope=q["supportedScope"],
+                              budget=q["acceptanceBudgets"], hardware=t["hardwareReport"]["report"],
+                              capturedAtUTC=t["capturedAtUTC"]))
+        t["runEvidenceSha256"] = digest(capture)
+        t.pop("resultSha256")
+        t["resultSha256"] = helper["canonical_digest"](t)
+        for evidence in q["evidence"]:
+            if "workloadId" in evidence:
+                evidence["workloadId"] = q["workload"]["id"]
+            if evidence["role"] == "runtime_run":
+                evidence.update(sha256=digest(capture), resultSha256=t["resultSha256"])
+        entry = dict(id=cap, maturityLevel=3, qualification=q)
+        data = encode(entry)
+        args = [data, capture, engine, "2"*40, q["acceptanceBudgets"]["sha256"], digest(data)]
+        self.assertEqual(bridge["consumer"](*args)["consumer"], "pass")
+        for index in range(1, 6):
+            bad = args.copy()
+            bad[index] = capture + b" " if index == 1 else "3" * len(args[index])
+            with self.assertRaises(ValueError):
+                bridge["consumer"](*bad)
+        del q["review"]
+        args[0] = encode(entry)
+        args[-1] = digest(args[0])
+        with self.assertRaises(ValueError):
+            bridge["consumer"](*args)
+
+
+if __name__ == "__main__":
+    unittest.main()

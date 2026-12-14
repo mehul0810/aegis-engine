@@ -88,3 +88,45 @@ The v1 mapping requires a reviewed runtime workload named
 `aegis.issue-<issue number>.<scenario ID>` at version `1`. The registry validator
 checks the workload revision against its consumer pin. Other scopes and offline
 tools retain their separate capability evidence and leave this runtime gate missing.
+
+## Functional report bridge v1 (#184)
+
+Generate a receipt from a clean, pinned release checkout with the catalog command
+`python3 Scripts/validation-lab.py run recovery > lab.json`. From a checkout at
+the same HEAD, run the following with independently recorded expectations.
+
+    python3 Scripts/qualification-report.py lab.json --binary-sha256 DEMO_SHA256 \
+      --candidate STATIC_ENTRY.json --capture PRIVATE_RUN.json \
+      --consumer CONSUMER_COMMIT --budget FROZEN_BUDGET_SHA256 \
+      --reviewed-sha256 APPROVED_ENTRY_SHA256
+
+Add --table for a readable matrix. Use --benchmark-sha256 for benchmark-backed
+scenarios. Missing product pins yield unsupported for those passing rows.
+Omit all five consumer arguments for a lab-only report. The CLI accepts one
+regular lab file up to 64 KiB and two regular consumer files up to 256 KiB
+each. Use private trusted directories. Final symlinks and duplicate JSON
+fields are rejected. Capture v1 here means the private functional run already
+bound to the single tier's runEvidenceSha256. It must repeat engine, consumer,
+scope, hardware, budget and capturedAtUTC. Do not commit private files.
+
+Mapping v1 reads lab workload IDs, capability IDs and issue owners from the
+existing catalog and adds the independent static_scene_v5 runtime workload
+version 1.0 for static_mesh_and_material_pack under #6. Its gates are the
+externally pinned frozen budget and all required measurements, review and
+recovery checks. The candidate is evaluated through the existing registry
+validator in memory. The lab and consumer can exercise different capabilities.
+Neither supplies the other's missing rows. Prior reviewed candidate and binary
+hashes are caller trust anchors. The bridge cannot authenticate a reviewer or
+establish source provenance from a binary alone. Keep build records separately.
+
+A successful lab check is diagnostic-only. Failed and timed-out scenarios
+map to fail, blocked and unavailable to skipped, missing inputs to missing,
+and unsupported devices to unsupported. A pass applies only to the reviewed
+consumer scope. Exit 0 means a report was generated without a failed lab row,
+1 indicates a failed lab row, and 2 rejects invalid input. Consult each row and
+its owner link even for exit 0. No issue or registry is updated.
+
+Performance is always unsupported here. Use report-physical-mac-captures.py
+and the frame ledger producer for complete independent physical bundles,
+including frame identities, visual review, memory, timings and thermal gates.
+This bridge cannot qualify 4K, a new hardware tier or an offline workflow.

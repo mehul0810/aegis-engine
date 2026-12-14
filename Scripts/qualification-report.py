@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Read-only functional evidence bridge for the validation lab and one static game route."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+LAB = runpy.run_path(str(ROOT / "Scripts/validation-lab.py"))
+VALIDATOR = runpy.run_path(str(ROOT / "Scripts/validate-capabilities.py"))
+CAPABILITY = "static_mesh_and_material_pack"
+WORKLOAD = dict(id="static_scene_v5", version="1.0", kind="runtime")
+LIMIT = 256 * 1024
+digest = LAB["digest"]
+
+
+def require(test, reason):
+    if not test:
+        raise ValueError(reason)
+
+
+def read(path, limit=LIMIT):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "file bounds")
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size, "file changed")
+        return data
+
+
+def parse(data):
+    obj = json.loads(data, object_pairs_hook=LAB["unique"])
+    require(type(obj) is dict, "object required")
+    LAB["encode"](obj)  # Reject non-finite values, even in unused fields.
+    return obj
+
+
+def consumer(entry_bytes, capture_bytes, engine, revision, budget, reviewed):
+    entry, capture = parse(entry_bytes), parse(capture_bytes)
+    registry, error = VALIDATOR["load_registry"]()
+    require(not error, "registry")
+    current = next(c for c in registry["capabilities"] if c["id"] == CAPABILITY)
+    q = entry["qualification"]
+    require(entry["id"] == CAPABILITY and entry["maturityLevel"] == 3, "wrong capability")
+    current.update(maturityLevel=3, maturity="production_validated", qualification=q)
+    require(not VALIDATOR["validate_document"](registry), "qualification contract")
+    require(q["engineRevision"] == engine == capture["engine"] and
+            q["consumer"]["revision"] == revision == capture["consumer"] and
+            q["workload"] == dict(WORKLOAD, revision=revision), "mixed revisions or workload")
+    require(q["acceptanceBudgets"]["sha256"] == budget and
+            capture["budget"] == q["acceptanceBudgets"], "stale budget")
+    require(len(q["tierResults"]) == 1, "one functional tier required")
+    tier = q["tierResults"][0]
+    require(tier["runEvidenceSha256"] == digest(capture_bytes) and
+            capture["hardware"] == tier["hardwareReport"]["report"] and
+            capture["capturedAtUTC"] == tier["capturedAtUTC"] and
+            capture["scope"] == q["supportedScope"], "capture mismatch")
+    require(tier["result"] == "passed" and all(g["status"] == "passed" for g in tier["gateResults"])
+            and all(r["result"] == "passed" for r in q["failureRecoveryChecks"]), "incomplete gates")
+    require(digest(entry_bytes) == reviewed, "untrusted candidate")
+    return dict(id=WORKLOAD["id"], capability=CAPABILITY, issue=6, consumer="pass", lab="missing",
+                scope="functional-only", consumerRevision=revision, budgetSHA256=budget,
+                entrySHA256=reviewed, captureSHA256=digest(capture_bytes),
+                hardwareSHA256=tier["hardwareReport"]["sha256"], resultSHA256=tier["resultSha256"],
+                workloadVersion=WORKLOAD["version"], reviewedAtUTC=q["review"]["reviewedAtUTC"])
+
+
+def report(data, engine, binary, game=None, benchmark=None):
+    receipt = parse(data)
+    require(set(receipt) <= {"schemaVersion", "catalogSHA256", "checkoutRevision", "device",
+                             "evidenceScope", "scenarios", "status", "thermalState"}, "lab fields")
+    matrix = LAB["matrix"](data, engine)
+    rows = []
+    for item in matrix["rows"]:
+        # Do not emit raw lab results, caller paths or unreviewed registry content.
+        row = {key: item[key] for key in ("id", "capability", "issue", "lab")}
+        row["consumer"] = "missing"
+        record = item["diagnostic"]
+        if record and row["lab"] == "diagnostic-only":
+            product = record["command"][0]
+            expected_binary = {"aegis-demo": binary, "aegis-benchmark": benchmark}[product]
+            if expected_binary is None:
+                row.update(lab="unsupported", reason="missing trusted binary digest")
+                rows.append(row)
+                continue
+            require(record["binarySHA256"] == expected_binary, "wrong lab product")
+            elapsed = record["elapsedMS"]
+            require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0, "elapsed")
+            if row["id"] in ("temporal", "recovery"):
+                LAB["check"](row["id"], LAB["encode"](record["result"]))
+            row.update(binarySHA256=expected_binary, resultSHA256=record["resultSHA256"],
+                       workloadSHA256=record["workloadSHA256"], elapsedMS=elapsed)
+        rows.append(row)
+    expected = "passed" if all(r["status"] == "passed" for r in receipt["scenarios"]) else "incomplete"
+    require(receipt["status"] == expected, "lab status")
+    rows.append(game or dict(id=WORKLOAD["id"], capability=CAPABILITY, issue=6,
+                             consumer="missing", lab="missing"))
+    for row in rows:
+        row["owner"] = "https://github.com/mehul0810/aegis-engine/issues/" + str(row["issue"])
+    return dict(schemaVersion=1, mappingVersion=1, engineRevision=engine, rows=rows,
+                labReceiptSHA256=matrix["receiptSHA256"], catalogSHA256=matrix["catalogSHA256"],
+                labDeviceSHA256=digest(LAB["encode"](receipt["device"])),
+                performance="unsupported", promotion=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    parser.add_argument("lab")
+    parser.add_argument("--binary-sha256", required=True)
+    parser.add_argument("--benchmark-sha256")
+    for option in ("candidate", "capture", "consumer", "budget", "reviewed-sha256"):
+        parser.add_argument("--" + option)
+    parser.add_argument("--table", action="store_true")
+    args = parser.parse_args()
+    try:
+        engine = LAB["capture"](["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip()
+        game = None
+        fields = [args.candidate, args.capture, args.consumer, args.budget, args.reviewed_sha256]
+        require(re.fullmatch("[0-9a-f]{64}", args.binary_sha256), "binary digest")
+        if args.benchmark_sha256 is not None:
+            require(re.fullmatch("[0-9a-f]{64}", args.benchmark_sha256), "benchmark digest")
+        if any(v is not None for v in fields):
+            require(all(fields), "incomplete expectation")
+            game = consumer(read(args.candidate), read(args.capture), engine, args.consumer,
+                            args.budget, args.reviewed_sha256)
+        result = report(read(args.lab, LAB["LIMIT"]), engine, args.binary_sha256, game, args.benchmark_sha256)
+        if args.table:
+            print("Workload | Issue | Lab | Consumer | Owner")
+            for row in result["rows"]:
+                print("{id} | #{issue} | {lab} | {consumer} | {owner}".format(**row))
+            print("Functional evidence only. No performance decision or promotion.")
+        else:
+            print(LAB["encode"](result).decode())
+        return int(any(r["lab"] == "fail" for r in result["rows"]))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError,
+            subprocess.TimeoutExpired):
+        print('{"schemaVersion":1,"status":"rejected","check":"pins, budget, review and receipt hashes"}')
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
