@@ -140,7 +140,8 @@ final class ContinuityRoute {
     }
 
     func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false,
-              ready: (any MTLEvent)? = nil, selection: Selection? = nil) async throws -> Data {
+              ready: (any MTLEvent)? = nil, selection: Selection? = nil,
+              historyRow: RoutePixelHistory.Row? = nil) async throws -> Data {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         if let ready { try frame.wait(for: ready, value: 1) }
@@ -158,12 +159,17 @@ final class ContinuityRoute {
             }
         }
         let bytes = width * height * 4
-        let charge = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
+        if let row = historyRow {
+            guard (0..<height).contains(row.y), row.bytes.count == width * 4 else { throw RenderError.resources }
+        }
+        // The upload occupies a disjoint tail after the complete image readback.
+        let capacity = bytes + (historyRow?.bytes.count ?? 0)
+        let charge = ResourceResidencyEstimate(logicalByteCount: capacity, estimatedByteCount: capacity)!
         let readback = try assets.ledger.admit(charge, to: .staging)
         defer { withExtendedLifetime(readback) {} }
         guard stats.submittedInstances == (selection == nil ? snapshot.instances.count : 1),
               stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
-              let buffer = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
+              let buffer = renderer.device.makeBuffer(length: capacity, options: .storageModeShared)
         else { throw RenderError.resources }
         if display && !hasPresented {
             for _ in 0..<100 {
@@ -182,6 +188,14 @@ final class ContinuityRoute {
         }
         guard !display || drawable != nil else { throw RenderError.badCommand("No drawable") }
         try frame.withBlitCommandEncoder { blit in
+            if let row = historyRow {
+                row.bytes.withUnsafeBytes { source in
+                    buffer.contents().advanced(by: bytes).copyMemory(from: source.baseAddress!, byteCount: source.count)
+                }
+                blit.copy(from: buffer, sourceOffset: bytes, sourceBytesPerRow: width * 4, sourceBytesPerImage: width * 4,
+                          sourceSize: .init(width: width, height: 1, depth: 1), to: targets.colorTexture,
+                          destinationSlice: 0, destinationLevel: 0, destinationOrigin: .init(x: 0, y: row.y, z: 0))
+            }
             let size = MTLSize(width: width, height: height, depth: 1)
             blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
                       sourceSize: size, to: buffer, destinationOffset: 0, destinationBytesPerRow: width * 4,
@@ -330,9 +344,9 @@ final class ContinuityRoute {
                 if targets.width != width { try await resize(snapshot, width: width, height: width * 9 / 16) }
             }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
-            let presented = try await draw(snapshot, display: window != nil, scheduled: true)
-            guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
-            try visual?.inspect(tick: tick, width: targets.width, height: targets.height, pixels: presented,
+            let raw = try await draw(snapshot, display: false, scheduled: true)
+            guard reference == raw, raw != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
+            try visual?.inspect(tick: tick, width: targets.width, height: targets.height, pixels: raw,
                                 changed: withoutCut, cycle: cycle)
             guard let background = RenderSceneSnapshot(frameIdentifier: snapshot.frameIdentifier,
                 interpolationAlpha: 1, views: snapshot.views,
@@ -340,8 +354,15 @@ final class ContinuityRoute {
                 budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 8, maximumLogicalBytes: 65536)!)
             else { throw RenderError.resources }
             let emptyLane = try await draw(background, display: false, scheduled: true)
-            try history.consume(snapshot, width: targets.width, height: targets.height,
-                                image: presented, background: emptyLane, cut: cut)
+            let row = try history.consume(snapshot, width: targets.width, height: targets.height,
+                                image: raw, background: emptyLane, cut: cut)
+            var expected = raw
+            if let row {
+                let start = row.y * targets.width * 4
+                expected.replaceSubrange(start..<(start + row.bytes.count), with: row.bytes)
+            }
+            guard try await draw(snapshot, display: window != nil, scheduled: true, historyRow: row) == expected
+            else { throw RenderError.badCommand("Motion output mismatch") }
             try motion.step(snapshot, cut: cut)
             if [1, 8, 16, 25, 32].contains(tick) {
                 try await weather(tick: tick, position: point, hit: worldHit, sector: active.manifest)
@@ -367,16 +388,16 @@ final class ContinuityRoute {
             if tick == 8 || tick == 25 {
                 for i in ground.tiles.indices {
                     let omitted = try scene(tick, position: point, origin: frameOrigin, hidingTile: i)
-                    guard try await draw(omitted, display: false) != presented
+                    guard try await draw(omitted, display: false) != raw
                     else { throw RenderError.badCommand("Invisible ground tile") }
                 }
             }
             reached = reached || x >= 3
             if case .record = checkpoint, tick == 8 || tick == 16 {
                 saves.append((RouteCheckpoint(tick: tick, player: entity.position.meters,
-                    sector: active.manifest.sectorID, reached: reached), presented))
+                    sector: active.manifest.sectorID, reached: reached), raw))
             }
-            previous = presented
+            previous = raw
         }
         try history.verify()
         try motion.verify()

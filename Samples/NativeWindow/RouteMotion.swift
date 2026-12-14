@@ -124,8 +124,13 @@ final class RouteMotion {
 
 /// A second, sparse consumer of the actual scheduled route pixels. Use a
 /// matched no-actor draw to identify revealed background without estimating
-/// visibility from motion alone. This diagnostic never feeds display colour.
+/// visibility from motion alone. Preserve raw history to avoid recursive blending.
 struct RoutePixelHistory {
+    struct Row {
+        let y: Int
+        let bytes: [UInt8]
+    }
+
     private struct Frame {
         let sample: SceneTemporalSample
         let image: Data
@@ -136,7 +141,8 @@ struct RoutePixelHistory {
     private var pairs = 0, resets = 0, revealed = 0, sampled = 0, changed = 0
 
     mutating func consume(_ scene: RenderSceneSnapshot, width: Int, height: Int,
-                          image: Data, background: Data, cut: Bool) throws {
+                          image: Data, background: Data, cut: Bool) throws -> Row? {
+        var result: Row?
         let view = scene.views[0]
         guard image.count == width * height * 4, image.count == background.count,
               let actor = scene.instances.first(where: { $0.entityIdentifier.rawValue == 103 }),
@@ -218,10 +224,12 @@ struct RoutePixelHistory {
                 }
             }
             guard count > 0 else { throw RenderError.badCommand("No revealed lane pixels") }
+            result = Row(y: y, bytes: resolved)
             revealed += count
             pairs += 1
         }
         last = current
+        return result
     }
 
     func verify() throws {

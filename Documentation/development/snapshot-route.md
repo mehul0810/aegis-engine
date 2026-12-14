@@ -207,7 +207,11 @@ It does not add those passes to the generic snapshot API.
   supply a seven-pixel front-face history blend. Per session, 25 frame
   pairs passed the projection comparison, seven resets suppressed reuse,
   71 newly exposed samples retained the current background and four
-  channel values changed after blending. This CPU row is never presented.
+  channel values changed after blending. The CPU row now feeds a second scheduled draw before readback and
+  optional drawable copy. Reset frames have no overlay. Require every byte
+  to equal the original frame plus the expected row. Preserve the raw frame
+  for subsequent history, capture comparisons and checkpoint recovery.
+  The window still needs a positive presentation timestamp.
   A separate axis-aligned GPU
   diagnostic projects the actor and panel with controlled subpixel shifts
   and the mixed temporal resolver. Its five resets, 27 exposed samples
@@ -279,6 +283,6 @@ The callback result above only diagnoses the attempted run.
 | PBR materials and HDR | Fixed-exposure SDR material separation, eight transitions and reset |
 | Skeletal animation runtime | Deformation through the blend and return to the initial pose |
 | Render graph and resource lifetimes | Scheduled frames across both resize generations and denial recovery |
-| Rigid motion vectors | Motion history consumed in presented output across cuts and newly revealed background. The existing diagnostic row remains offscreen. |
+| Rigid motion vectors | Motion history consumed in presented output across cuts and newly revealed background. The bounded blend now reaches the output texture. Its presentation remains unverified. |
 | Environment simulation | Presented rain transition synchronized to the lane grip query |
 | Snapshot atmosphere | After environment verification, run the [room route](room-route.md) through shelter, return and cut reset |
