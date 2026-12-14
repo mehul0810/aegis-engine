@@ -152,3 +152,5 @@ Run `swift run -c release aegis-benchmark --skinning-reference` on Metal for the
 `StreetMeshSkin` and `encodeSkinned` for one registered mesh and an explicit pose. See [the skinning reference](Documentation/adr/0048-skeleton-and-skin-binding.md).
 
 Run `swift run -c release aegis-demo --rig-lab` for the game-owned pose sample. Use A/D or arrows to scrub the arm clip, E to switch pose, and R to reset. Run `--rig-clip-check` for the headless control check. See the [rig authoring pack](Documentation/development/skinned-mesh.md) for the format, Blender export command, and loading API.
+
+For a single [diagnostic mannequin](Documentation/development/skinned-mesh.md#diagnostic-locomotion), run `swift run -c release aegis-demo --rig-lab --locomotion --curb`. E pauses or resumes and R restarts. Use `--rig-clip-check --locomotion --curb` for the offscreen Metal replay. Add `--slow` for half speed or `--warm` for the alternate light.

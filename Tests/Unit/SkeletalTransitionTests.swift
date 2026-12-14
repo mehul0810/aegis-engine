@@ -86,3 +86,119 @@ final class SkeletalTransitionTests: XCTestCase {
         XCTAssertEqual(midpoint.locals[0].scale, scale)
     }
 }
+
+extension SkeletalTransitionTests {
+    func testPlaybackBudgetInterruptionAndReset() throws {
+        let (rig, a, b) = try transitionFixture()
+        func make(_ clips: [SkeletalClip], keys: Int = 4) -> SkeletalClipPlayer? {
+            SkeletalClipPlayer(skeleton: rig, clips: clips, maximumClips: 2, maximumKeyframes: keys)
+        }
+        XCTAssertNil(make([]))
+        XCTAssertNil(make([a, b, a]))
+        XCTAssertNil(make([a, b], keys: 3))
+        let stale = try XCTUnwrap(Skeleton(id: rig.id, joints: rig.joints.dropLast() + [
+            .init(id: 31, parentIndex: 0, restLocal: rig.joints[2].restLocal)
+        ], maximumJoints: 3))
+        XCTAssertNil(SkeletalClipPlayer(skeleton: stale, clips: [a], maximumClips: 1, maximumKeyframes: 2))
+        var player = try XCTUnwrap(make([a, b]))
+        let initial = player.pose
+        XCTAssertTrue(player.advance(seconds: 0.25))
+        let source = player.pose
+        XCTAssertTrue(player.play(1, fadeSeconds: 0.5))
+        XCTAssertTrue(player.advance(seconds: 0.25))
+        let mid = try XCTUnwrap(rig.blendedPose(from: source, to: XCTUnwrap(b.sample(at: 0.25)), weight: 0.5))
+        XCTAssertEqual(mid.locals, player.pose.locals)
+        XCTAssertTrue(player.play(0, at: 0.5, wrap: .clamp, fadeSeconds: 0.125))
+        XCTAssertTrue(player.advance(seconds: 0))
+        XCTAssertEqual(mid.locals, player.pose.locals)
+        XCTAssertFalse(player.play(-1, fadeSeconds: 0))
+        XCTAssertFalse(player.play(1, at: .nan, fadeSeconds: 0))
+        XCTAssertFalse(player.play(1, fadeSeconds: .infinity))
+        XCTAssertFalse(player.advance(seconds: -.infinity))
+        XCTAssertFalse(player.advance(seconds: -0.1))
+        XCTAssertTrue(player.isTransitioning)
+        XCTAssertEqual(player.timeSeconds, 0.5)
+        XCTAssertTrue(player.advance(seconds: 2))
+        XCTAssertFalse(player.isTransitioning)
+        XCTAssertEqual(player.pose.locals, a.sample(at: 1)?.locals)
+        XCTAssertTrue(player.play(0, fadeSeconds: 0))
+        XCTAssertEqual(player.pose.locals, initial.locals)
+        for _ in 0..<32 {
+            XCTAssertTrue(player.advance(seconds: 1.25))
+        }
+        XCTAssertEqual(player.pose.locals, initial.locals)
+        XCTAssertEqual(player.timeSeconds, 0)
+    }
+
+    func testFittingUsesLocalRotationsAndPreservesTheChain() throws {
+        let (rig, _, _) = try transitionFixture()
+        let pose = rig.restPose
+        let bend: SIMD3<Float> = [0, 1, 0]
+        let rotation = simd_quatf(angle: 0.3, axis: [0, 1, 0])
+        XCTAssertNil(rig.fitting(pose, tip: 1, to: .zero, bendDirection: bend))
+        XCTAssertNil(rig.fitting(pose, tip: 3, to: .zero, bendDirection: bend))
+        XCTAssertNil(rig.fitting(pose, tip: 2, to: [.nan, 0, 0], bendDirection: bend))
+        XCTAssertNil(rig.fitting(pose, tip: 2, to: [1, 0, 0], bendDirection: bend, tipOrientation: .zero))
+        var scaled = pose.locals
+        scaled[0] = try XCTUnwrap(.init(scale: [2, 1, 1]))
+        XCTAssertNil(rig.fitting(try XCTUnwrap(rig.pose(localTransforms: scaled)), tip: 2,
+                                 to: [1, 0, 0], bendDirection: bend))
+        for target: SIMD3<Float> in [[1, 0, 1], [-3, 0, 0], [0, 0, 1]] {
+            let fitted = try XCTUnwrap(rig.fitting(pose, tip: 2, to: target, bendDirection: bend,
+                                                   tipOrientation: rotation.vector))
+            XCTAssertEqual(fitted.locals.map(\.translation), pose.locals.map(\.translation))
+            let m = try XCTUnwrap(rig.globalMatrices(for: fitted))
+            let expected = simd_normalize(target) * min(simd_length(target), 2)
+            XCTAssertLessThan(simd_distance(m[2].columns.3, SIMD4(expected, 1)), 0.00001)
+            XCTAssertEqual(abs(simd_dot(simd_quatf(m[2]).vector, rotation.vector)), 1, accuracy: 0.00001)
+        }
+    }
+}
+
+extension SkeletalTransitionTests {
+    func testSameClipInterruptionContinuesFromPublishedPoseAfterRejection() throws {
+        let (rig, a, b) = try transitionFixture()
+        var player = try XCTUnwrap(SkeletalClipPlayer(skeleton: rig, clips: [a, b],
+                                                       maximumClips: 2, maximumKeyframes: 4))
+        XCTAssertTrue(player.play(1, fadeSeconds: 0.5))
+        XCTAssertTrue(player.advance(seconds: 0.25))
+        let published = player.pose
+        XCTAssertTrue(player.play(1, at: 0.5, wrap: .clamp, fadeSeconds: 0.5))
+        let destination = try XCTUnwrap(b.sample(at: 0.75))
+        let midpoint = try XCTUnwrap(rig.blendedPose(from: published, to: destination, weight: 0.5))
+        for invalid: Double in [.nan, .infinity, -0.1] {
+            XCTAssertFalse(player.advance(seconds: invalid))
+            XCTAssertEqual(player.pose.locals, published.locals)
+            XCTAssertEqual(player.index, 1)
+            XCTAssertEqual(player.timeSeconds, 0.5)
+        }
+        XCTAssertTrue(player.advance(seconds: 0.25))
+        XCTAssertEqual(player.pose.locals, midpoint.locals)
+        XCTAssertTrue(player.advance(seconds: 0.25))
+        XCTAssertEqual(player.pose.locals, b.sample(at: 1)?.locals)
+        XCTAssertFalse(player.isTransitioning)
+    }
+
+    func testFitUnderMovingRotatedParentPreservesSegmentsAndWorldOrientation() throws {
+        let yaw = simd_quatf(angle: 1.2, axis: [0,1,0])
+        let roll = simd_quatf(angle: 0.5, axis: [0,0,1])
+        let bend = simd_quatf(angle: -0.6, axis: [1,0,0])
+        let parent = try XCTUnwrap(Skeleton.Transform(translation: [2,3,4], rotationXYZW: yaw.vector))
+        let upper = try XCTUnwrap(Skeleton.Transform(translation: [0.2,1,0], rotationXYZW: roll.vector))
+        let lower = try XCTUnwrap(Skeleton.Transform(translation: [0,-0.5,0], rotationXYZW: bend.vector))
+        let end = try XCTUnwrap(Skeleton.Transform(translation: [0,-0.4,0]))
+        let rig = try XCTUnwrap(Skeleton(id: 80, joints: [
+            .init(id: 1, parentIndex: nil, restLocal: parent), .init(id: 2, parentIndex: 0, restLocal: upper),
+            .init(id: 3, parentIndex: 1, restLocal: lower), .init(id: 4, parentIndex: 2, restLocal: end)
+        ], maximumJoints: 4))
+        let target = parent.translation + yaw.act(upper.translation) + SIMD3<Float>(0.15,-0.7,0.1)
+        let fitted = try XCTUnwrap(rig.fitting(rig.restPose, tip: 3, to: target, bendDirection: [0,0,1],
+                                               tipOrientation: roll.vector))
+        let m = try XCTUnwrap(rig.globalMatrices(for: fitted))
+        XCTAssertEqual(fitted.locals[0], parent)
+        XCTAssertEqual(simd_distance(m[1].columns.3, m[2].columns.3), 0.5, accuracy: 0.00001)
+        XCTAssertEqual(simd_distance(m[2].columns.3, m[3].columns.3), 0.4, accuracy: 0.00001)
+        XCTAssertLessThan(simd_distance(m[3].columns.3, SIMD4(target, 1)), 0.00001)
+        XCTAssertEqual(abs(simd_dot(simd_quatf(m[3]).vector, roll.vector)), 1, accuracy: 0.00001)
+    }
+}

@@ -56,3 +56,44 @@ public struct TwoBoneReach: Equatable, Sendable {
         return Self(joint: bentJoint, tip: reachedTip)
     }
 }
+
+extension Skeleton {
+    /// Fit the two immediate ancestors of a wrist or ankle. All targets and
+    /// the optional tip orientation are in skeleton space. Unreachable points
+    /// clamp to the chain's reach. Only rigid, unscaled chains are supported.
+    /// The caller owns contact lifetime and root movement.
+    public func fitting(_ pose: Pose, tip: Int, to target: SIMD3<Float>,
+                        bendDirection: SIMD3<Float>, tipOrientation: SIMD4<Float>? = nil) -> Pose? {
+        guard joints.indices.contains(tip), let joint = joints[tip].parentIndex,
+              let root = joints[joint].parentIndex, let matrices = globalMatrices(for: pose) else { return nil }
+        var ancestor: Int? = tip
+        while let index = ancestor {
+            guard pose.locals[index].scale == SIMD3<Float>(repeating: 1) else { return nil }
+            ancestor = joints[index].parentIndex
+        }
+        func position(_ index: Int) -> SIMD3<Float> {
+            let p = matrices[index].columns.3
+            return [p.x, p.y, p.z]
+        }
+        let a = position(root), b = position(joint), c = position(tip)
+        guard let solve = TwoBoneReach.solve(root: a, joint: b, tip: c, target: target,
+                                             bendDirection: bendDirection) else { return nil }
+        let parent = joints[root].parentIndex.map { simd_quatf(matrices[$0]) } ?? simd_quatf(real: 1, imag: .zero)
+        let upper = simd_quatf(from: simd_normalize(b - a), to: simd_normalize(solve.joint - a))
+            * simd_quatf(matrices[root])
+        let lower = simd_quatf(from: simd_normalize(c - b), to: simd_normalize(solve.tip - solve.joint))
+            * simd_quatf(matrices[joint])
+        var locals = pose.locals
+        func setRotation(_ index: Int, _ rotation: simd_quatf) -> Bool {
+            guard let value = Transform(translation: locals[index].translation, rotationXYZW: rotation.vector)
+            else { return false }
+            locals[index] = value
+            return true
+        }
+        guard setRotation(root, parent.inverse * upper), setRotation(joint, upper.inverse * lower) else { return nil }
+        if let tipOrientation {
+            guard setRotation(tip, lower.inverse * simd_quatf(vector: tipOrientation)) else { return nil }
+        }
+        return self.pose(localTransforms: locals)
+    }
+}

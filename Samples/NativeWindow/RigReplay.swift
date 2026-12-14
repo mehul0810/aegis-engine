@@ -1,0 +1,270 @@
+import AegisCore
+import AegisMetal
+import AegisPlatform
+import CryptoKit
+import Foundation
+import Metal
+import simd
+
+/// Diagnostics for the original lab figure only. All distances are metres,
+/// angles radians, durations milliseconds. No drawable or display is involved.
+struct RigMeasurements: Encodable {
+    typealias V = SIMD3<Float>
+    var frames = 0, samples = 0, plants = 0, stances = 0
+    var stanceDrift: Float = 0
+    var vertices = 0, indices = 0, joints = 0, keys = 0, logicalSkinBytes = 0, paletteBytes = 0
+    var plant: Float = 0, uncontrolled: Float = 0, clearance: Float = 0, penetration: Float = 0
+    var jointStep: Float = 0, rotationStep: Float = 0, rootStep: Float = 0
+    var cameraStep: Float = 0, cameraDelta: Float = 0
+    var positionError: Float = 0, basisError: Float = 0
+    var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
+    var poseSHA256 = ""
+    var slow = false, curb = false, warm = false
+    struct Surface: Encodable {
+        let tick, pixels: Int
+        let meanRGB: [Double]
+    }
+    var surfaces = [Surface]()
+
+    // Same stage without the actor. Ignore edge noise smaller than 4 codes.
+    mutating func surface(tick: Int, drawn: Data, empty: Data) throws {
+        var rgb = SIMD3<Double>.zero
+        var count = 0
+        for i in stride(from: 0, to: drawn.count, by: 4) {
+            let color = SIMD3(Double(drawn[i+2]), Double(drawn[i+1]), Double(drawn[i]))
+            let background = SIMD3(Double(empty[i+2]), Double(empty[i+1]), Double(empty[i]))
+            if simd_reduce_max(simd_abs(color - background)) > 3 {
+                rgb += color
+                count += 1
+            }
+        }
+        guard count >= 1000 else { throw RenderError.badCommand("Actor missing at checkpoint") }
+        let mean = rgb / Double(count)
+        surfaces.append(Surface(tick: tick, pixels: count, meanRGB: [mean.x, mean.y, mean.z]))
+    }
+    var handError: Float = 0, releasedDistance: Float = 0
+    var heldTicks = 0, highContacts = 0, lowContacts = 0
+
+    var passed: Bool {
+        (!curb || (heldTicks >= 30 && handError <= 0.003 && releasedDistance > 0.1 && highContacts > 0 && lowContacts > 0))
+            && stances == 10 && stanceDrift <= 0.002
+            && plant <= 0.002 && penetration <= 0.002 && clearance >= 0.05 && uncontrolled > 0.02 && plants > 0
+            && jointStep <= 0.09 && rotationStep <= 0.3 && rootStep <= 0.025
+            && cameraStep <= 0.025 && cameraDelta <= 0.004
+            && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
+            && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
+            && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= 1024
+            && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
+    }
+
+    private static func error(_ ankle: simd_float4x4, sole: V, anchor: SIMD4<Float>) -> Float {
+        simd_distance(ankle * SIMD4(sole, 1), anchor)
+    }
+
+    mutating func measure(_ motion: RigMotion, previous: RigMotion, eyeStep: V, priorStep: V,
+                          anchors: inout [Int: simd_float4x4]) throws {
+        guard let current = motion.rig.globalMatrices(for: motion.pose),
+              let prior = motion.rig.globalMatrices(for: previous.pose),
+              let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        cameraStep = max(cameraStep, simd_length(eyeStep))
+        cameraDelta = max(cameraDelta, simd_distance(eyeStep, priorStep))
+        rootStep = max(rootStep, simd_distance(current[0].columns.3, prior[0].columns.3))
+        for i in current.indices {
+            let delta = simd_distance(current[i].columns.3, prior[i].columns.3)
+            let dot = simd_dot(motion.pose.locals[i].rotationXYZW, previous.pose.locals[i].rotationXYZW)
+            guard delta.isFinite, dot.isFinite else { throw RenderError.resources }
+            jointStep = max(jointStep, delta)
+            rotationStep = max(rotationStep, 2 * acos(min(1, abs(dot))))
+        }
+        if motion.curb {
+            let hand = current[RigMotion.Bone.rightHand.rawValue] * SIMD4(RigMotion.palmOffset, 1)
+            let distance = simd_distance(hand, SIMD4(RigMotion.handTarget, 1))
+            if (370...415).contains(motion.sampleTime) {
+                if motion.sampleTime == Float(motion.tick) { heldTicks += 1 }
+                handError = max(handError, distance)
+            }
+            if motion.tick == RigMotion.end { releasedDistance = distance }
+        }
+        for foot in motion.feet {
+            let i = foot.ankle.rawValue
+            // Independent take-off schedule. Latch the measured ankle on first
+            // contact and keep it fixed until lift-off, even if a target moves.
+            let starts: [Float] = foot.ankle == .rightAnkle ? [30, 94, 158, 246] : [62, 126, 190, 278]
+            let swinging = starts.contains { motion.sampleTime > $0 && motion.sampleTime < $0 + 32 }
+            guard foot.planted != swinging else { throw RenderError.badCommand("Contact schedule mismatch") }
+            if swinging {
+                anchors[i] = nil
+            } else if anchors[i] == nil {
+                anchors[i] = current[i]
+                stances += 1
+            }
+            for z: Float in [-0.081, 0, 0.165] {
+                let sole = V(0,-0.08,z)
+                let p = current[i] * SIMD4(sole, 1)
+                let ground: Float = motion.curb && p.z >= 0.90 ? 0.10 : 0
+                penetration = max(penetration, ground - p.y)
+                if foot.planted {
+                    if ground == 0 { lowContacts += 1 } else { highContacts += 1 }
+                    plant = max(plant, abs(p.y - ground))
+                    let anchor = SIMD4(foot.target + simd_quatf(angle: foot.angle, axis: RigMotion.y).act(sole), 1)
+                    plant = max(plant, Self.error(current[i], sole: sole, anchor: anchor))
+                    if plants == 0 {
+                        var displaced = current[i]
+                        displaced.columns.3.x += 0.02
+                        guard Self.error(displaced, sole: sole, anchor: anchor) > 0.002
+                        else { throw RenderError.badCommand("Missed displaced contact") }
+                    }
+                    guard let first = anchors[i] else { throw RenderError.resources }
+                    stanceDrift = max(stanceDrift, simd_distance(p, first * SIMD4(sole, 1)))
+                    uncontrolled = max(uncontrolled, simd_distance(raw[i] * SIMD4(sole, 1), anchor))
+                    plants += 1
+                } else if motion.tick < 94 { clearance = max(clearance, p.y) }
+            }
+        }
+        frames += 1
+    }
+
+    mutating func compare(_ output: SkinDeformationPass.Output, skin: SkinBinding, pose: Skeleton.Pose) throws {
+        guard let palette = skin.palette(for: pose) else { throw RenderError.resources }
+        let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        let tangents = output.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        for (i, rest) in skin.mesh.vertices.enumerated() {
+            let row = skin.influences[i]
+            var expected = SIMD4<Float>.zero
+            for k in 0..<4 {
+                expected += (palette[Int(row.jointIndices[k])] * SIMD4(rest.position, 1)) * row.weights[k]
+            }
+            let error = simd_distance(expected, vertices[i].point)
+            let n = vertices[i].normal, t = tangents[i]
+            let tangent = V(t.x,t.y,t.z)
+            guard error.isFinite, simd_length(n).isFinite, simd_length(tangent).isFinite,
+                  n.w == 0, t.w == rest.tangent?.w else { throw RenderError.resources }
+            positionError = max(positionError, error)
+            basisError = max(basisError, abs(simd_length(n) - 1), abs(simd_length(tangent) - 1), abs(simd_dot(V(n.x,n.y,n.z), tangent)))
+        }
+        samples += 1
+    }
+}
+
+extension RigLab {
+    static func replay(_ lab: RigPlayback, frames: Bool) throws -> RigMeasurements {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let plan = OffscreenFramePlan(width: 640, height: 360, maximumBufferBytes: device.maxBufferLength,
+                                            budgetBytes: 8 * 1024 * 1024),
+              plan.readbackBytes == 640 * 360 * 4 else { throw RenderError.resources }
+        let session = NativeStreetSceneSession(scene: try lab.scene())
+        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
+                                          pointLight: lab.light, meshTable: lab.table, skin: lab.skin)
+        let frame = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+        let binding = lab.skin.binding
+        do {
+            _ = try SkinDeformationPass(skin: binding, queue: renderer.queue, framesInFlight: 3, budgetBytes: 1)
+            throw RenderError.badCommand("Undersized skin budget accepted")
+        } catch SkinDeformationPass.Rejection.invalidBudget {}
+        // Separate readback probe. It never lends a slot to the live renderer.
+        let probe = try SkinDeformationPass(skin: binding, queue: renderer.queue, framesInFlight: 3,
+                                            budgetBytes: lab.skin.budgetBytes)
+        var result = RigMeasurements()
+        result.slow = lab.slow
+        result.warm = lab.warm
+        result.curb = lab.initial.curb
+        result.logicalSkinBytes = probe.logicalBufferBytes
+        result.vertices = binding.mesh.vertices.count
+        result.indices = binding.mesh.indices.count
+        result.joints = binding.skeleton.joints.count
+        result.keys = lab.initial.keyCount
+        result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
+
+        @MainActor func draw(_ slot: Int) throws -> (Data, Double) {
+            guard let pose = session.pose, let cmd = renderer.queue.makeCommandBuffer(),
+                  try renderer.encodeSkinned(snapshot: session.snapshot, pose: pose, slot: slot, aspect: 640.0 / 360,
+                                             pass: frame.makeScenePass(), command: cmd) == .sceneEncoded
+            else { throw RenderError.badCommand("Missing skinned draw") }
+            try frame.encodeReadback(cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            let ms = (cmd.gpuEndTime - cmd.gpuStartTime) * 1000
+            guard cmd.status == .completed, ms > 0, ms.isFinite else { throw RenderError.resources }
+            return (Data(bytes: frame.readback.contents(), count: plan.readbackBytes), ms)
+        }
+
+        @MainActor func background() throws -> Data {
+            let view = session.snapshot
+            guard let empty = BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes, meshPlacements: []),
+                  let cmd = renderer.queue.makeCommandBuffer(),
+                  renderer.encode(snapshot: empty, aspect: 640.0 / 360, pass: frame.makeScenePass(), command: cmd)
+            else { throw RenderError.resources }
+            try frame.encodeReadback(cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw RenderError.resources }
+            return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+        }
+
+        for _ in 0..<5 { _ = try draw(0) }
+        let start = try draw(0).0
+        let input = NativeStreetSceneInput(elapsedSeconds: RigMotion.delta)
+        let reset = NativeStreetSceneInput(elapsedSeconds: 0, reset: true)
+        // Exercise native action, pause, restart inside a transition and bounded catch-up.
+        guard session.advance(.init(elapsedSeconds: 10)) == .updated, lab.displayed.tick == (lab.slow ? 3 : 6),
+              session.advance(.init(elapsedSeconds: 0, action: true)) == .unchanged,
+              session.advance(input) == .unchanged,
+              session.advance(.init(elapsedSeconds: 0, action: true)) == .updated else { throw RenderError.resources }
+        for _ in 0..<(35 * (lab.slow ? 2 : 1)) where lab.displayed.tick < 35 {
+            guard session.advance(input) == .updated else { throw RenderError.resources }
+        }
+        guard try draw(1).0 != start, session.advance(reset) == .updated,
+              try draw(2).0 == start else { throw RenderError.badCommand("Interrupted reset failed") }
+        var cpu = [Double](), gpu = [Double]()
+        var previous = lab.initial, eye = session.snapshot.eye
+        var step = SIMD3<Float>.zero
+        let stride = lab.slow ? 2 : 1
+        var anchors = [Int: simd_float4x4]()
+        var hash = SHA256()
+        for i in 0...(RigMotion.end * stride) {
+            if i > 0 {
+                let before = DispatchTime.now().uptimeNanoseconds
+                guard session.advance(input) == .updated else { throw RenderError.badCommand("Pose rejected") }
+                cpu.append(Double(DispatchTime.now().uptimeNanoseconds - before) / 1e6)
+            }
+            let current = lab.displayed
+            guard current.sampleTime == Float(i) / Float(stride),
+                  session.pose?.locals == current.pose.locals else { throw RenderError.badCommand("Replay clock mismatch") }
+            let displacement = session.snapshot.eye - eye
+            try result.measure(current, previous: previous, eyeStep: displacement, priorStep: step, anchors: &anchors)
+            step = displacement
+            previous = current
+            eye = session.snapshot.eye
+            if i.isMultiple(of: stride) {
+                guard let globals = current.rig.globalMatrices(for: current.pose) else { throw RenderError.resources }
+                globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
+            }
+            if i.isMultiple(of: 24 * stride) {
+                guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
+                let output = try probe.encode(pose: current.pose, slot: 0, command: cmd)
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                guard cmd.status == .completed else { throw RenderError.resources }
+                try result.compare(output, skin: binding, pose: current.pose)
+            }
+            let (pixels, ms) = try draw(i % 3)
+            gpu.append(ms)
+            if [0, 110, 390].contains(current.sampleTime) {
+                try result.surface(tick: current.tick, drawn: pixels, empty: background())
+            }
+            if frames { try FileHandle.standardOutput.write(contentsOf: pixels) }
+        }
+        guard abs(previous.travel - 1.8) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
+              session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
+              try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
+        result.poseSHA256 = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        func percentile(_ values: [Double], _ p: Double) -> Double {
+            values.sorted()[Int(ceil(Double(values.count) * p)) - 1]
+        }
+        result.cpuP95 = percentile(cpu, 0.95)
+        result.cpuP99 = percentile(cpu, 0.99)
+        result.gpuP95 = percentile(gpu, 0.95)
+        result.gpuP99 = percentile(gpu, 0.99)
+        return result
+    }
+}

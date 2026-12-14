@@ -94,3 +94,85 @@ public struct SkeletalClip: Sendable {
         return left.transform.interpolated(to: right.transform, weight: weight)
     }
 }
+
+extension SkeletalClip {
+    // Validate once when admitting a clip. IDs alone cannot distinguish stale
+    // data with the same number of joints but a different bind space.
+    func matches(_ rig: Skeleton) -> Bool {
+        skeleton.id == rig.id && skeleton.joints == rig.joints
+    }
+}
+
+/// One sampled destination and at most one frozen source pose. The caller
+/// chooses the clip, playback time, wrapping policy and controller motion.
+public struct SkeletalClipPlayer: Sendable {
+    public private(set) var pose: Skeleton.Pose
+    public private(set) var index: Int
+    public private(set) var timeSeconds: Double = 0
+    public var isTransitioning: Bool { source != nil }
+
+    private let skeleton: Skeleton
+    private let clips: [SkeletalClip]
+    private var source: Skeleton.Pose?
+    private var wrap: SkeletalClip.Wrap
+    private var fadeSeconds: Double = 0
+    private var elapsed: Double = 0
+
+    public init?(skeleton: Skeleton, clips: [SkeletalClip], initialIndex: Int = 0,
+                 wrap: SkeletalClip.Wrap = .loop, maximumClips: Int, maximumKeyframes: Int) {
+        guard clips.indices.contains(initialIndex), clips.count <= maximumClips else { return nil }
+        var remaining = maximumKeyframes
+        for clip in clips {
+            guard clip.keyframeCount <= remaining, clip.matches(skeleton) else { return nil }
+            remaining -= clip.keyframeCount
+        }
+        guard let first = clips[initialIndex].sample(at: 0) else { return nil }
+        self.skeleton = skeleton
+        self.clips = clips
+        self.index = initialIndex
+        self.wrap = wrap
+        pose = first
+    }
+
+    /// Interrupting a fade starts at the last pose actually returned. A zero
+    /// duration is an explicit cut, including on reset to the same clip.
+    @discardableResult
+    public mutating func play(_ next: Int, at offset: Double = 0, wrap: SkeletalClip.Wrap = .loop,
+                              fadeSeconds duration: Double) -> Bool {
+        guard clips.indices.contains(next), duration.isFinite, duration >= 0,
+              (0...clips[next].durationSeconds).contains(offset),
+              let initial = clips[next].sample(at: offset, wrap: wrap) else { return false }
+        index = next
+        self.wrap = wrap
+        source = duration > 0 ? pose : nil
+        if duration == 0 { pose = initial }
+        timeSeconds = wrap == .loop && offset == clips[next].durationSeconds ? 0 : offset
+        elapsed = 0
+        fadeSeconds = duration
+        return true
+    }
+
+    /// A rejected step leaves both the published pose and playback state intact.
+    @discardableResult
+    public mutating func advance(seconds delta: Double) -> Bool {
+        guard delta.isFinite, delta >= 0 else { return false }
+        if delta == 0 { return true }
+        let clip = clips[index]
+        let sum = timeSeconds + delta
+        guard sum.isFinite, let destination = clip.sample(at: sum, wrap: wrap) else { return false }
+        let progress = min(fadeSeconds, elapsed + delta)
+        if let source, progress < fadeSeconds {
+            let u = Float(progress / fadeSeconds)
+            guard let blend = skeleton.blendedPose(from: source, to: destination, weight: u * u * (3 - 2 * u))
+            else { return false }
+            pose = blend
+        } else {
+            source = nil
+            pose = destination
+        }
+        elapsed = progress
+        timeSeconds = wrap == .loop ? sum.truncatingRemainder(dividingBy: clip.durationSeconds)
+                                    : min(sum, clip.durationSeconds)
+        return true
+    }
+}

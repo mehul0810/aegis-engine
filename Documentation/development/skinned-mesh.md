@@ -54,6 +54,61 @@ This is an engine-specific authoring format. Direct glTF skin and animation
 import, Blender integration, clip libraries and production asset profiling
 remain open.
 
+## Diagnostic locomotion
+
+Use the existing lab with its original, procedural 16-joint mannequin.
+Run these from the engine checkout on a Mac with Metal.
+
+    swift build -c release -j 2
+    .build/release/aegis-demo --rig-lab --locomotion --curb
+    .build/release/aegis-demo --rig-clip-check --locomotion
+    .build/release/aegis-demo --rig-clip-check --locomotion --curb --slow
+    .build/release/aegis-demo --rig-clip-check --locomotion --curb --warm
+
+The window follows one sequence and holds the last pose. E pauses or
+resumes, R resets and Esc closes the window. The separate
+`--rig-lab --locomotion --window-smoke` uses the short background
+presentation probe. Only a positive drawable callback is presentation
+evidence. The legacy arm mode and its controls remain available without
+`--locomotion`.
+
+The offscreen check drives the same native scene session at 60 Hz for 480
+fixed ticks. `--slow` samples an additional half tick on a disposable copy.
+Compare the SHA-256 of the 481 accepted joint-matrix arrays on the same
+build and hardware. `--curb` adds a 10 cm step and right-palm reach,
+hold and release. `--warm` changes the local light. For a raw frame stream,
+pipe the check with `--frames` to a BGRA consumer at 640 × 360, 60 fps.
+The JSON report moves to stderr in that mode. The check exits nonzero
+if a measured limit fails.
+
+The route uses four original clips with 780 keys. The controller supplies
+local travel, heading and explicit contact intervals. The sole checks
+sample heel, centre and toe against fixed plants with 2 mm tolerance.
+The palm tolerance is 3 mm over at least 30 ticks. The check compares
+Metal deformation with CPU positions every 24 ticks, including reset and
+end poses. Position tolerance is 0.1 mm and unit and orthogonality errors
+must stay within 0.002. Each three-slot deformation buffer set has a 2 MiB
+logical limit. The offscreen comparison uses a separate probe. CPU p95/p99
+limits are 3/8 ms for the scene update. Serial GPU draw and readback p95
+must stay within 33.34 ms. The explicit Metal test also compares the
+mannequin against the empty stage under both lights.
+
+    python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal DemoArgumentsTest.test_rig_locomotion_at_matching_ticks_and_lighting
+
+Use [SkeletalClipPlayer](../../Sources/Core/SkeletalClip.swift) for a
+bounded set with matching bind transforms. `play` takes a clip index and
+fade duration. An interrupt starts at the last published pose. A zero
+duration resets immediately. `advance(seconds:)` rejects invalid time
+without changing that pose. Supply the resulting pose to
+[Skeleton.fitting](../../Sources/Core/TwoBoneReach.swift) with a wrist or
+ankle index, skeleton-space target and bend direction. The tip and all
+its ancestors must have unit scale. An unreachable target can clamp.
+Check the reached point before accepting a plant.
+
+The example is a single diagnostic figure with authored contacts. Arbitrary
+terrain, impact recovery, motion matching, facial animation, crowd capacity
+and production human rendering remain open.
+
 ## Blender export
 
 Use an installed Blender to export one mesh and its armature from a trusted

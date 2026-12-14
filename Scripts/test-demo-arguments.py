@@ -615,6 +615,43 @@ class DemoArgumentsTest(unittest.TestCase):
         for actual, expected in zip(angles, [0, 0.65, -0.975, 0]):
             self.assertAlmostEqual(actual, expected, places=3)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_locomotion_at_matching_ticks_and_lighting(self):
+        def replay(*flags):
+            result = subprocess.run([str(DEMO), "--rig-clip-check", "--locomotion", *flags],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["frames"], 961 if "--slow" in flags else 481)
+            self.assertEqual(data["slow"], "--slow" in flags)
+            self.assertEqual(data["curb"], "--curb" in flags)
+            self.assertEqual(data["warm"], "--warm" in flags)
+            self.assertEqual(data["stances"], 10)
+            self.assertLessEqual(data["stanceDrift"], 0.002)
+            self.assertLessEqual(data["plant"], 0.002)
+            self.assertLessEqual(data["penetration"], 0.002)
+            self.assertGreater(data["uncontrolled"], 0.02)
+            self.assertGreaterEqual(data["samples"], 16)
+            self.assertLessEqual(data["positionError"], 0.0001)
+            self.assertLessEqual(data["basisError"], 0.002)
+            self.assertEqual(data["heldTicks"], 46 if data["curb"] else 0)
+            self.assertLessEqual(data["handError"], 0.003)
+            self.assertRegex(data["poseSHA256"], r"^[a-f0-9]{64}$")
+            self.assertEqual([s["tick"] for s in data["surfaces"]], [0, 110, 390])
+            return data
+
+        flat = replay()
+        self.assertEqual(flat["poseSHA256"], replay("--slow")["poseSHA256"])
+        curb = replay("--curb")
+        self.assertNotEqual(flat["poseSHA256"], curb["poseSHA256"])
+        self.assertEqual(curb["poseSHA256"], replay("--curb", "--slow")["poseSHA256"])
+        warm = replay("--curb", "--warm")
+        self.assertEqual(curb["poseSHA256"], warm["poseSHA256"])
+        for a, b in zip(curb["surfaces"], warm["surfaces"]):
+            self.assertGreaterEqual(min(a["pixels"], b["pixels"]), 1000)
+            self.assertGreater(b["meanRGB"][0] - a["meanRGB"][0], 3)
+            self.assertGreater(a["meanRGB"][2] - b["meanRGB"][2], 3)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
@@ -668,6 +705,10 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--temporal-lab", "--record-presentation", "--window-smoke"],
                  ["--temporal-lab", "--record-presentation", "a", "--record-presentation", "b"],
                  ["--temporal-lab", "--current-only", "--current-only"],
+                 ["--rig-clip-check", "--locomotion", "--window-smoke"],
+                 ["--rig-lab", "--locomotion", "--frames"],
+                 ["--rig-lab", "--locomotion", "--slow", "--slow"],
+                 ["--rig-clip-check", "--locomotion", "--unknown"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):
