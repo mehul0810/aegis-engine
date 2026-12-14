@@ -74,3 +74,12 @@ successfully prepared replacement if `finishRenderTransition` returns no rank.
 The game remains responsible for providing supported measured profiles in rank
 order and for treating mandatory work independently. A session serializes all
 coordinator calls and holds a separate coordinator for each renderer.
+
+The offer issue time is a lower bound for beginning work. Expiry uses the oldest
+input timestamp. A changed active rank or a preference below a pending upgrade
+invalidates that offer. Late upgrades require a new evaluation even if the renderer
+finished preparing the target. A pressure-driven downgrade may still complete.
+Use `swift test --filter OptionalWorkOrchestratorTests` for transition replay and
+`.build/release/aegis-demo --snapshot-interaction-check` for a shared simulation,
+sector and Metal target allocation exercise. The latter skips allocation on hosts
+without Metal.

@@ -75,8 +75,11 @@ public final class AssetFileStore: @unchecked Sendable {
         var indexed: [UInt64: IndexedEntry] = [:]
         for entry in entries {
             let path = entry.relativePath
+            guard path.utf8.prefix(Self.maximumPathBytes + 1).count <= Self.maximumPathBytes else {
+                throw Failure.invalidManifest
+            }
             let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-            guard path.utf8.count <= Self.maximumPathBytes, !path.utf8.contains(0),
+            guard !path.utf8.contains(0),
                   !path.hasPrefix("/"), (1...32).contains(components.count),
                   components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 255 }),
                   (0...Self.maximumAssetBytes).contains(entry.byteCount),

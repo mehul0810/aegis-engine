@@ -34,6 +34,7 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
         XCTAssertEqual(overloaded.bottleneck, .gpu)
         let offer = try XCTUnwrap(overloaded.renderOffer)
         XCTAssertEqual(offer.toRank, 1)
+        XCTAssertFalse(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 64, at: 1))
         XCTAssertFalse(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 63, at: 2))
         XCTAssertTrue(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 64, at: 2))
         XCTAssertNil(coordinator.finishRenderTransition(offer, succeeded: false, at: 2))
@@ -68,6 +69,13 @@ final class OptionalWorkOrchestratorTests: XCTestCase {
             storageRatio: 0.2, thermalLimited: false, sampledAt: 21, now: 21,
             maximumAge: 100, activePhysics: 2, physicsBytes: 10, streamingBytes: 10)
         XCTAssertFalse(coordinator.beginRenderTransition(manual, reservedOverlapBytes: 64, at: 21))
+        let pending = try XCTUnwrap(sample(22, rank: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(pending, reservedOverlapBytes: 64, at: 22))
+        _ = try sample(23, preferred: 1, rank: 1)
+        XCTAssertNil(coordinator.finishRenderTransition(pending, succeeded: true, at: 23))
+        let delayed = try XCTUnwrap(sample(30, rank: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(delayed, reservedOverlapBytes: 64, at: 30))
+        XCTAssertNil(coordinator.finishRenderTransition(delayed, succeeded: true, at: 102))
     }
 
     func testCoordinatedRecoveryAndExpiry() throws {

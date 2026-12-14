@@ -256,6 +256,7 @@ extension OptionalWorkOrchestrator {
             public let toRank: Int
             public let overlapBytes: UInt64
             public let reason: RenderReason
+            fileprivate let issuedAt: UInt64
             fileprivate let generation: UInt64
             fileprivate let sampledAt: UInt64
             fileprivate let maximumAge: UInt64
@@ -281,6 +282,11 @@ extension OptionalWorkOrchestrator {
             transitionCooldown: UInt64) -> Decision? {
             guard (0...64).contains(minimumRank), (minimumRank...64).contains(currentRank),
                   (minimumRank...64).contains(preferredRank), overlapBytes > 0 else { return nil }
+            if let pending = pendingRenderOffer,
+               currentRank != pending.fromRank ||
+                (pending.toRank > pending.fromRank && preferredRank < pending.toRank) {
+                pendingRenderInvalidated = true
+            }
             let fresh = sampledAt <= now && now - sampledAt <= maximumAge &&
                 (lastSample.map { sampledAt > $0 } ?? true) &&
                 pressure.isFresh(at: now, maximumAgeNanoseconds: maximumAge) &&
@@ -332,7 +338,7 @@ extension OptionalWorkOrchestrator {
                 return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil)
             }
             let offer = RenderOffer(fromRank: currentRank, toRank: target, overlapBytes: overlapBytes,
-                reason: reason, generation: renderGeneration,
+                reason: reason, issuedAt: now, generation: renderGeneration,
                 sampledAt: min(sampledAt, pressure.sampledAtMonotonicNanoseconds), maximumAge: maximumAge)
             latestRenderOffer = offer
             return Decision(plan: plan, bottleneck: bottleneck, renderOffer: offer)
@@ -343,7 +349,7 @@ extension OptionalWorkOrchestrator {
         public mutating func beginRenderTransition(_ offer: RenderOffer, reservedOverlapBytes: UInt64,
                                                    at now: UInt64) -> Bool {
             guard pendingRenderOffer == nil, latestRenderOffer == offer,
-                  reservedOverlapBytes >= offer.overlapBytes, now >= offer.sampledAt,
+                  reservedOverlapBytes >= offer.overlapBytes, now >= offer.issuedAt,
                   now - offer.sampledAt <= offer.maximumAge else { return false }
             pendingRenderOffer = offer
             pendingRenderStartedAt = now
@@ -366,7 +372,10 @@ extension OptionalWorkOrchestrator {
             pendingRenderOffer = nil
             pendingRenderStartedAt = nil
             lastRenderTransitionAt = now
-            let permitted = succeeded && !pendingRenderInvalidated
+            // Never publish a delayed upgrade using expired cost or memory evidence.
+            let fresh = now - pending.sampledAt <= pending.maximumAge
+            let permitted = succeeded && !pendingRenderInvalidated &&
+                (pending.toRank < pending.fromRank || fresh)
             pendingRenderInvalidated = false
             return permitted ? pending.toRank : nil
         }

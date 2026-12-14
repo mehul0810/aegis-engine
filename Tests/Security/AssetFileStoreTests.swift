@@ -48,6 +48,8 @@ final class AssetFileStoreTests: XCTestCase, @unchecked Sendable {
         for path in ["../outside", "/absolute", "a/../b", "a//b", "a/./b", "x\0y"] {
             XCTAssertThrowsError(try AssetFileStore(root: root, entries: [entry(1, path, Data())], jobs: jobs))
         }
+        let oversized = String(repeating: "x/", count: AssetFileStore.maximumPathBytes)
+        XCTAssertThrowsError(try AssetFileStore(root: root, entries: [entry(1, oversized, Data())], jobs: jobs))
         let item = entry(1, "mesh", Data())
         XCTAssertThrowsError(try AssetFileStore(root: root, entries: [item, item], jobs: jobs))
         XCTAssertThrowsError(try AssetFileStore(root: root, entries: [

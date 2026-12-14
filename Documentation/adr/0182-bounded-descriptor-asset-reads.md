@@ -72,3 +72,24 @@ a 1 MiB job reservation ceiling and zero remaining reservations. Report p95 and
 maximum end-to-end read and mesh parsing times in microseconds, and count combined
 samples over 16.67 ms. Timings are diagnostic on a warm filesystem. They exclude
 presentation, cold storage, GPU transfer and the system decoder's private workspace.
+
+## Storage path selection
+
+The caller can index multiple representations of the same cooked asset using
+separate IDs and the same authenticated decoded length and digest. Choose a
+representation before dispatch, using observed latency for that storage and
+priority class. An integrity error must never authorize a different payload.
+Keep speculative work off the deadline path. Reserve queue slots for foreground
+work and retain staging charges until upload retirement. A saturated memory
+budget may still reject a foreground job.
+
+At engine revision `52b81f6bf963bbbb23da35c9f4c069f300f89e44` on an M1 Max,
+the warm 4 MiB CPU-destination comparison alternated 64 samples per API after
+two warmups. Reads included SHA-256. The p95 was 1.981 ms for pread and
+2.063 ms for Metal I/O. The latter missed the predeclared 10% improvement
+threshold. Keep the descriptor path for this workload. Direct GPU delivery
+and cold storage remain unmeasured.
+
+Run `swift test --filter 'AssetFileStoreTests|BinaryStaticMeshPackTests|EngineJobSystemTests'`
+for the public fixtures. The separate private route and its data remain with
+the consumer. A warm synthetic result does not predict concurrent decompression.
