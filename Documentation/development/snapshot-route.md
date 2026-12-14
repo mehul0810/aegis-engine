@@ -12,3 +12,14 @@ rejects a distant origin before switching. Every frame checks the floor ray
 within 1 mm and compares all BGRA bytes against the unshifted frame.
 Only the window mode requires a positive presentation timestamp for each tick.
 Offscreen parity passed on M1 Max. The window was occluded, leaving presentation open.
+
+## Lifecycle
+
+Two sessions each fail after the lane and mesh hooks start, unwind in reverse,
+retry, reject a second live owner and reset a half-tick remainder. Hold a
+submitted frame on a Metal event and a started job on a separate gate. A 10 ms
+drain must time out with the registered target retained. The host releases
+the gates, waits for Metal, drains jobs within five seconds and checks zero
+runtime owners. On M1 Max the first two debug offscreen setups including rollback
+took 61.84 and 5.92 ms. Host shutdown took 1.76 and 1.90 ms. These are short
+diagnostic samples. Crash containment and long-duration stability remain open.

@@ -92,9 +92,10 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "Core has an experimental EngineRuntime for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The street and generic snapshot hosts close frame admission and wait for committed Metal commands and runtime jobs before releasing resources. The generic host can hold the renderer and submitted frames against a shared residency budget through retirement.",
+      "summary": "The native snapshot route exercises rollback and repeat sessions with a held job and host-managed frame drain. EngineRuntime provides session ownership for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The street and generic snapshot hosts close frame admission and wait for committed Metal commands and runtime jobs before releasing resources. The generic host can hold the renderer and submitted frames against a shared residency budget through retirement.",
       "limitations": "Subsystem hooks remain synchronous on the lifecycle caller's executor; hooks must not reenter lifecycle methods. Timed drain reports unfinished jobs and retains owners. Bounded startup and GPU probe failure records do not establish crash containment. Synthetic startup, retirement, and repeated-session tests pass on the tested revision. Copy-on-write sector-state staging has not been benchmarked against a representative streaming workload; the visible street lifecycle test covers twelve paced sessions over three minutes on M1 Max. Long-duration game stability remains open.",
       "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RuntimeSession.swift",
         "Sources/Platform/NativeStreetApp.swift",
@@ -109,11 +110,10 @@
         "Documentation/adr/0096-native-host-session-shutdown.md",
         "Sources/Platform/NativeHostLifecycle.swift",
         "Tests/Rendering/NativeHostLifecycleTests.swift",
-        "Package.swift",
         "Tests/Rendering/NativeSnapshotWorkingSetTests.swift"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math"
       ]

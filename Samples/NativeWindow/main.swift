@@ -173,7 +173,7 @@ do {
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-route-check", "--offscreen"] {
-        try await ContinuityRoute(visible: false).traverse()
+        try await ContinuityRoute.sessions(visible: false)
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-route-check"] {

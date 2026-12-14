@@ -5,6 +5,7 @@ import AppKit
 import Metal
 import QuartzCore
 import simd
+import os
 
 /// A bounded visible route. The game owns its coordinate frame and collision scene.
 @MainActor
@@ -12,6 +13,7 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
+    let runtime: EngineRuntime
     let renderer: SceneSnapshotRenderer
     let targets: SceneSnapshotRenderTargetSet
     let window: NSWindow?
@@ -34,9 +36,11 @@ final class ContinuityRoute {
         frameOrigin = origin
     }
 
-    init(visible: Bool) throws {
-        (collision, floor) = try Self.lane(Self.base)
-        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: SnapshotLabScene.makeMeshes())
+    init(visible: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
+         meshes: [SceneRenderMesh]) throws {
+        self.runtime = runtime
+        (collision, floor) = lane
+        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                                                     width: width, height: height)
         guard visible else { window = nil; return }
@@ -121,7 +125,7 @@ final class ContinuityRoute {
         var crossings = 0
         var previous: Data?
         for tick in 1...32 {
-            guard clock.advance(elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
+            guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
             let x = Double(min(tick, 32 - tick)) / 8 + 1
             let point = Self.base.offset(by: [x, -0.375, -5.75])!
             let origin = Self.base.offset(by: [x >= 2 ? 4 : 0, 0, 0])!
@@ -151,6 +155,10 @@ final class ContinuityRoute {
             previous = presented
         }
         guard crossings == 2, frameOrigin == Self.base else { throw RenderError.resources }
+        guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 120).interpolationAlpha > 0
+        else { throw RenderError.resources }
+        try runtime.resetClock(&clock)
+        guard clock.interpolationAlpha == 0 else { throw RenderError.resources }
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
     }
 
@@ -160,9 +168,7 @@ final class ContinuityRoute {
         var result: Result<Void, Error>?
         Task { @MainActor in
             do {
-                let route = try ContinuityRoute(visible: true)
-                defer { route.window?.close() }
-                try await route.traverse()
+                try await sessions(visible: true)
                 result = .success(())
             } catch { result = .failure(error) }
             app.stop(nil)
@@ -174,5 +180,104 @@ final class ContinuityRoute {
         app.run()
         guard let result else { throw RenderError.resources }
         try result.get()
+    }
+}
+
+extension ContinuityRoute {
+    private enum StartupFault: Error { case injected }
+
+    static func sessions(visible: Bool) async throws {
+        let owner = RuntimeSession<ContinuityRoute>()
+        for cycle in 0..<2 {
+            let started = CACurrentMediaTime()
+            let lane = OSAllocatedUnfairLock<(PhysicsWorld, PhysicsBody)?>(initialState: nil)
+            let meshes = OSAllocatedUnfairLock<[SceneRenderMesh]?>(initialState: nil)
+            let history = OSAllocatedUnfairLock(initialState: [String]())
+            let graph = ["world", "scene", "display"].enumerated().map { i, id in
+                EngineSubsystem(identifier: id, dependencies: i == 0 ? [] : [i == 1 ? "world" : "scene"],
+                    start: {
+                        if i == 0 {
+                            let value = try MainActor.assumeIsolated { try Self.lane(Self.base) }
+                            lane.withLock { $0 = value }
+                        } else if i == 1 {
+                            let value = try MainActor.assumeIsolated { try SnapshotLabScene.makeMeshes() }
+                            meshes.withLock { $0 = value }
+                        }
+                        let first = history.withLock { events in
+                            events.append("+" + id)
+                            return events.count == 3
+                        }
+                        if first { throw StartupFault.injected }
+                    }, stop: {
+                        if i == 1 { meshes.withLock { $0 = nil } }
+                        if i == 0 { lane.withLock { $0 = nil } }
+                        history.withLock { $0.append("-" + id) }
+                    })
+            }
+            let runtime = try EngineRuntime(configuration: .nativeLab, subsystems: graph,
+                jobSystemConfiguration: EngineJobSystemConfiguration(maximumConcurrentJobs: 1, maximumQueuedJobs: 2))
+            let order = ["+world", "+scene", "+display", "-display", "-scene", "-world"]
+            do {
+                try runtime.start()
+                throw RenderError.resources
+            } catch let fault as EngineSubsystemStartFailure where fault.underlyingError is StartupFault { }
+            guard history.withLock({ $0 }) == order, lane.withLock({ $0 == nil }),
+                  meshes.withLock({ $0 == nil }), runtime.state == .created else { throw RenderError.resources }
+            try runtime.start()
+            var failure: Error?
+            var pending: SceneSnapshotFrame?
+            var retained: EngineResourceHandle<SceneSnapshotRenderTargetSet>?
+            do {
+                let route = try owner.start {
+                    guard let collision = lane.withLock({ $0 }), let assets = meshes.withLock({ $0 })
+                    else { throw RenderError.resources }
+                    return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets)
+                }
+                print("Setup including rollback ms", (CACurrentMediaTime() - started) * 1000)
+                do {
+                    try owner.start { route }
+                    throw RenderError.resources
+                } catch RuntimeSession<ContinuityRoute>.StartError.busy(.running) { }
+                retained = try runtime.retainResource(route.targets)
+                try await route.traverse()
+                let frame = try route.renderer.beginFrame()
+                guard let fence = route.renderer.device.makeSharedEvent() else { throw RenderError.resources }
+                defer { fence.signaledValue = 1 }
+                try frame.wait(for: fence, value: 1)
+                let snapshot = try route.scene(33, position: Self.base.offset(by: [1, -0.375, -5.75])!, origin: Self.base)
+                _ = try route.renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                                             pass: route.targets.makeRenderPassDescriptor(), frame: frame)
+                try frame.submit()
+                pending = frame
+                let gate = OSAllocatedUnfairLock(initialState: (started: false, release: false))
+                defer { gate.withLock { $0.release = true } }
+                _ = try runtime.submitJob {
+                    gate.withLock { $0.started = true }
+                    let deadline = ContinuousClock.now + .seconds(3)
+                    while !gate.withLock({ $0.release }), ContinuousClock.now < deadline { await Task.yield() }
+                }
+                for _ in 0..<200 where !gate.withLock({ $0.started }) {
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                guard gate.withLock({ $0.started }), frame.status != .completed,
+                      await runtime.shutdownAndDrain(timeout: 0.01) == .timedOut(runningJobCount: 1),
+                      !runtime.shutdown().completed, runtime.ownedResourceCount == 1
+                else { throw RenderError.badCommand("Early route retirement") }
+            } catch { failure = error }
+            let stopTime = CACurrentMediaTime()
+            runtime.stopAdmission()
+            try pending?.waitUntilCompleted()
+            guard await runtime.shutdownAndDrain(timeout: 5) == .drained, runtime.shutdown().completed else {
+                throw RenderError.badCommand("Route drain incomplete")
+            }
+            owner.stop { $0.window?.close() }
+            print("Host drain and shutdown ms", (CACurrentMediaTime() - stopTime) * 1000)
+            if let failure { throw failure }
+            guard retained?.resource == nil, pending?.status == .completed, owner.phase == .idle, runtime.state == .stopped,
+                  lane.withLock({ $0 == nil }), meshes.withLock({ $0 == nil }),
+                  runtime.ownedResourceCount == 0, runtime.jobMetrics?.runningJobCount == 0,
+                  history.withLock({ $0 }) == order + order else { throw RenderError.resources }
+            print("Session \(cycle + 1) rolled back, restarted, reset and drained")
+        }
     }
 }
