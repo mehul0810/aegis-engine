@@ -3,7 +3,9 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import sys
 
 
@@ -46,6 +48,24 @@ def check_checkpoint(executable, route):
             raise SystemExit(f"Invalid checkpoint returned {result.returncode}: {result.stderr!r}")
 
 
+def migrate(candidate, source):
+    def convert(option, data):
+        result = subprocess.run([candidate, option], input=data, capture_output=True, timeout=5, check=True)
+        if not 1 <= len(result.stdout) <= 1024:
+            raise SystemExit("Migration exceeded the checkpoint limit")
+        return result.stdout
+
+    state = json.loads(source)["state"]
+    exported = convert("--export-v2", source)
+    if json.loads(exported) != {"version": 2, "positionMeters": state["offset"],
+                                "objective": "complete" if state["completed"] else "pending"}:
+        raise SystemExit("Unexpected V2 transfer")
+    restored = convert("--restore-v1", exported)
+    if json.loads(restored) != json.loads(source):
+        raise SystemExit("Migration changed checkpoint state")
+    return restored
+
+
 def check_upgrade(previous, candidate):
     if previous.samefile(candidate):
         raise SystemExit("Use distinct previous and candidate products")
@@ -57,7 +77,7 @@ def check_upgrade(previous, candidate):
         payload = json.loads(saved)
         if payload.get("version") != 1 or payload["state"]["completed"] is not False:
             raise SystemExit("Expected the V1 approach checkpoint")
-        restored = subprocess.run([reader, "--resume-check"], input=saved,
+        restored = subprocess.run([reader, "--resume-check"], input=migrate(candidate, saved),
                                   timeout=5, capture_output=True, check=True)
         report = json.loads(restored.stdout)
         state = payload["state"]
@@ -67,9 +87,28 @@ def check_upgrade(previous, candidate):
     print("V1 checkpoint upgrade and rollback passed.")
 
 
+def check_candidate(previous, engine):
+    # Keep both the checked-in pin and the checkout untouched.
+    sample = Path(__file__).resolve().parents[1]
+    manifest = (sample / "Package.swift").read_text()
+    start = manifest.index('.package(url: "https://github.com/mehul0810/aegis-engine.git"')
+    end = manifest.index(")", start) + 1
+    with tempfile.TemporaryDirectory(prefix="panel-compat-") as directory:
+        root = Path(directory)
+        (root / "engine").symlink_to(engine.resolve(strict=True), target_is_directory=True)
+        replacement = '.package(name: "aegis-engine", path: "engine")'
+        (root / "Package.swift").write_text(manifest[:start] + replacement + manifest[end:])
+        for name in ("Sources", "Tests"):
+            shutil.copytree(sample / name, root / name)
+        subprocess.run(["swift", "build", "-c", "release", "-j", "2"], cwd=root, check=True, timeout=600)
+        candidate = root / ".build/release/PinnedScene"
+        subprocess.run([sys.executable, str(Path(__file__).resolve()), str(candidate),
+                        "--previous", str(previous)], check=True, timeout=120)
+
+
 def main():
-    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2] == "--previous"):
-        raise SystemExit("usage: check.py /path/to/PinnedScene [--previous OLD]")
+    if len(sys.argv) != 2 and not (len(sys.argv) == 4 and sys.argv[2] in ("--previous", "--candidate")):
+        raise SystemExit("usage: check.py /path/to/PinnedScene [--previous OLD | --candidate ENGINE]")
     executable = Path(sys.argv[1]).resolve(strict=True)
     good = subprocess.run([str(executable), "--inspect"], check=True, capture_output=True, text=True, timeout=5)
     report = json.loads(good.stdout)
@@ -108,7 +147,17 @@ def main():
         if frame["leftMargin"] < 17.9 or frame["topMargin"] < 17.9 or frame["rightMargin"] < 17.9:
             raise SystemExit(f"Objective overlay escaped its host margins during resize: {layout}")
     check_checkpoint(executable, route)
-    if len(sys.argv) == 4:
+    for malformed in [b'{"version":1}', b'{"version":2}', b"x"*1025,
+                      b'{"version":2,"positionMeters":0,"objective":"complete"}',
+                      b'{"version":2,"positionMeters":2,"objective":"unknown"}']:
+        rejected = subprocess.run([executable, "--restore-v1"], input=malformed, capture_output=True, timeout=5)
+        if rejected.returncode <= 0 or rejected.stdout:
+            raise SystemExit("Invalid V2 transfer was accepted")
+    for offset, done in [(-3, False), (3, False), (2, True), (2, False)]:
+        migrate(executable, json.dumps({"version": 1, "state": {"offset": offset, "completed": done}}).encode())
+    if len(sys.argv) == 4 and sys.argv[2] == "--candidate":
+        check_candidate(executable, Path(sys.argv[3]))
+    elif len(sys.argv) == 4:
         check_upgrade(Path(sys.argv[3]).resolve(strict=True), executable)
     bad = subprocess.run([str(executable), "--unknown"], capture_output=True, text=True, timeout=5)
     if bad.returncode == 0 or "Usage: PinnedScene" not in bad.stderr:

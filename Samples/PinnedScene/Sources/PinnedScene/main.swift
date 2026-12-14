@@ -159,8 +159,20 @@ private struct PanelCheckpoint: Codable {
     let version: Int
     let state: PanelChallenge.State
 
+    // Opt-in interchange only. The ordinary reader and writer stay on V1.
+    struct Transfer: Codable {
+        enum Phase: String, Codable { case pending, complete }
+        let version: Int
+        let positionMeters: Float
+        let objective: Phase
+    }
+
+    var transfer: Transfer {
+        Transfer(version: 2, positionMeters: state.offset, objective: state.completed ? .complete : .pending)
+    }
+
     @MainActor
-    static func read() throws -> PanelCheckpoint {
+    static func read(transfer: Bool = false) throws -> PanelCheckpoint {
         let data = try readBounded(.standardInput, limit: 1024, name: "Panel checkpoint")
         guard !data.contains(0), String(data: data, encoding: .utf8) != nil else {
             throw SceneError("Panel checkpoint must be UTF-8 JSON")
@@ -168,8 +180,15 @@ private struct PanelCheckpoint: Codable {
         struct Header: Decodable { let version: Int }
         let decoder = JSONDecoder()
         let version = try decoder.decode(Header.self, from: data).version
-        guard version == 1 else { throw SceneError("Unsupported panel checkpoint version \(version)") }
-        let checkpoint = try decoder.decode(Self.self, from: data)
+        guard version == (transfer ? 2 : 1) else { throw SceneError("Unsupported panel checkpoint version \(version)") }
+        let checkpoint: Self
+        if transfer {
+            let migrated = try decoder.decode(Transfer.self, from: data)
+            checkpoint = Self(version: 1, state: .init(offset: migrated.positionMeters,
+                                                       completed: migrated.objective == .complete))
+        } else {
+            checkpoint = try decoder.decode(Self.self, from: data)
+        }
         let state = checkpoint.state
         guard PanelChallengeState.movementRange.contains(state.offset),
               !state.completed || PanelChallengeState.canActivate(at: state.offset) else {
@@ -253,8 +272,9 @@ do {
     let args = Array(CommandLine.arguments.dropFirst())
     guard args.isEmpty || args == ["--inspect"] || args == ["--play-check"] || args == ["--play-render-check"]
             || args == ["--checkpoint"] || args == ["--resume-check"] || args == ["--window-smoke"]
+            || args == ["--export-v2"] || args == ["--restore-v1"]
             || args == ["--overlay-layout-check"] else {
-        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--window-smoke|--overlay-layout-check]")
+        throw SceneError("Usage: PinnedScene [--inspect|--play-check|--play-render-check|--checkpoint|--resume-check|--export-v2|--restore-v1|--window-smoke|--overlay-layout-check]")
     }
     let (table, snapshot, inspection) = try loadScene()
     let layout = StreetLayout(footprint: Bounds([-30, -40], [30, 25]), buildings: [],
@@ -268,6 +288,10 @@ do {
         let session = NativeStreetSceneSession(scene: try game.scene(table: table))
         approachPanel(session)
         try printJSON(PanelCheckpoint(version: 1, state: game.state))
+    } else if args == ["--export-v2"] {
+        try printJSON(PanelCheckpoint.read().transfer)
+    } else if args == ["--restore-v1"] {
+        try printJSON(PanelCheckpoint.read(transfer: true))
     } else if args == ["--resume-check"] {
         let checkpoint = try PanelCheckpoint.read()
         let game = PanelChallenge(initial: snapshot, state: checkpoint.state)

@@ -137,9 +137,23 @@ then run the following headless check against the two release products.
 python3 Scripts/check.py /path/to/new/PinnedScene --previous /path/to/old/PinnedScene
 ```
 
-The check passes at most 1,024 checkpoint bytes through a pipe, first
-forward, then backward. Each child gets five seconds. This upgrade keeps
-the same V1 wire format and therefore requires no state conversion. The
-consumer must handle migration separately if the schema changes. Only
-the pinned sample build and ordinary engine regression checks run in
-hosted verification. The paired executable check is local.
+The check exchanges only trusted products' synthetic state. Every
+checkpoint is limited to 1,024 bytes with five seconds per command.
+The ordinary V1 reader still rejects V2. The opt-in `--export-v2`
+command translates the V1 nested state to a position in metres and a
+pending or complete objective. `--restore-v1` validates the V2 transfer
+and emits V1 for either product. Both read stdin and write stdout.
+Keep the original until restore, camera and objective checks succeed.
+
+The existing verification workflow builds the exact locked consumer
+and runs the same sample against the candidate engine in a temporary
+package. The sample manifest and lock remain unchanged. To reproduce
+from the repository root after building the pinned product, run
+
+```sh
+python3 Samples/PinnedScene/Scripts/check.py Samples/PinnedScene/.build/release/PinnedScene --candidate .
+```
+
+The candidate build has a 600-second limit. This checks one public
+API surface with a sample-owned transfer format. It confers no general
+SDK compatibility guarantee or independent game qualification.

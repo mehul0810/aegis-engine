@@ -49,6 +49,8 @@ jobs:
       - run: swift build -c release
       - name: Build the pinned scene against its exact engine revision
         run: swift build -c release --force-resolved-versions --package-path Samples/PinnedScene
+      - name: Check pinned panel migration and rollback against the candidate
+        run: python3 Samples/PinnedScene/Scripts/check.py Samples/PinnedScene/.build/release/PinnedScene --candidate .
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources

@@ -65,7 +65,7 @@
     {
       "id": "external_game_consumer",
       "area": "tooling",
-      "summary": "The pinned standalone scene sample exercises a game-owned interaction and version-1 checkpoint across headless processes. A separate clean-room fixture exercises the street simulation and a candidate scene and asset path.",
+      "summary": "The pinned standalone scene sample exercises a game-owned interaction and version-1 checkpoint across headless processes with opt-in V2 export and rollback. A separate clean-room fixture exercises the street simulation and a candidate scene and asset path.",
       "limitations": "The pinned sample includes headless checks and locally signed packaging; the candidate fixture submits a synthetic frame when Metal is available. Neither is a stable game SDK, distribution workflow, or independent-agent production trial.",
       "evidence": [
         "Package.swift",
