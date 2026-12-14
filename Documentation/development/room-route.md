@@ -88,3 +88,36 @@ compare to a pinhole reference within 0.001 pixel and the rendered silhouette
 within one pixel. Reject an eye behind the mirror and reproduce the first
 image exactly. This excludes intersecting geometry and material compositing.
 See the [planar view contract](../adr/0078-planar-reflection-view.md).
+
+## Current device compatibility matrix
+
+The sample owns its report, command queue and room resources until drain.
+Treat an absent device or display as unknown. Never infer availability from
+the model string. If the optional event is unavailable, use the ordinary
+direct path. Recheck after device, OS, executable or workload changes.
+
+| Layer | Observed for engine e2dbcd913ba075c0c8ab23912b9f2829d099adb4 | Boundary |
+| --- | --- | --- |
+| Build | arm64 Swift 6.4 release, Mach-O minimum macOS 14.0 | Deployment floor only |
+| Runtime | Apple M1 Max, 32 GiB, macOS 27.0.1 (26A434) | One physical host |
+| Display | ID 1, 3456 × 2234 mode, reported 120 Hz, advertised maximum 120 FPS | No measured presentation |
+| Feature discovery | Metal 4 OS available and device family reported, ordinary Metal event available | No Metal 4 execution or selection claim |
+| Fallback | Scheduled draw with event, direct draw with injected absence, identical offscreen result | 640 × 360 only |
+| Selection | Missing, stale, hardware mismatch and resource denial selected direct. Matching trial selected scheduled | Temporary fixture evidence only |
+
+Use the release build and Blender 5.3.0 command at the top of this document,
+prefixing the Python invocation with `/usr/bin/time -l`. Also run
+`xcrun vtool -show-build .build/release/aegis-demo`,
+`/usr/bin/time -l .build/release/aegis-demo --hardware-report` and
+`swift test --filter NativeHardwareReportTests`.
+The release demo SHA-256 was
+`9e22c186a06b3c10bab65ac85524a7d8249eeb655140e3c10f0e70e2ac63e86e`.
+
+The report measured 605 bytes, 0.48 s and 19,447,808 peak resident bytes
+against limits of 1 MiB, 2 s and 128 MiB. The two-export room command
+measured 2.73 s and 263,487,488 peak resident bytes against limits of 90 s
+and 512 MiB. The process measurement is distinct from the room's 31,317,776
+estimated peak bytes and zero outstanding at teardown. Four hardware
+tests passed including missing-device and missing-display inputs.
+These checks cover engine discovery and fallback. A separately pinned
+game needs its own measurements for any technique qualification.
