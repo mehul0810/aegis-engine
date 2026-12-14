@@ -2,6 +2,74 @@ import AegisCore
 import XCTest
 
 final class OptionalWorkOrchestratorTests: XCTestCase {
+    func testRenderOffersRespectPressureCooldownAndReservation() throws {
+        let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
+            maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,
+            maximumInFlightRetirementEstimatedBytes: 100, maximumTotalEstimatedBytes: 100,
+            maximumTotalLogicalBytes: 100, maximumLiveLeaseCount: 8))
+        let config = try XCTUnwrap(ResourcePressurePolicy.Configuration(budgetLimits: limits,
+            engineEstimateThresholds: XCTUnwrap(.init(lowWaterBytes: 20, warningBytes: 60, criticalBytes: 80)),
+            maximumOptionalAdmissionEstimatedBytes: 25, maximumResidencyReductionEstimatedBytes: 20,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 0, observesSystemPressure: false))
+        var pressurePolicy = ResourcePressurePolicy(configuration: config)
+        let normal = pressurePolicy.evaluate(.init(residency: ResourceResidencyBudget(limits: limits).snapshot,
+            systemPressure: nil, monotonicTimeNanoseconds: 1))
+        let policy = try XCTUnwrap(OptionalWorkOrchestrator(maximumPhysicsBodies: 4,
+            maximumPhysicsChanges: 2, cpuWarningRatio: 0.8, cpuCriticalRatio: 1))
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: policy)
+        func sample(_ time: UInt64, cpu: Double? = 0.2, gpu: Double? = 0.2,
+                    preferred: Int = 2, rank: Int = 2, thermal: Bool = false)
+            throws -> OptionalWorkOrchestrator.Coordinator.Decision {
+            try XCTUnwrap(coordinator.evaluateDetailed(pressure: normal, cpuRatio: cpu,
+                gpuRatio: gpu, storageRatio: 0.2, thermalLimited: thermal,
+                sampledAt: time, now: time, maximumAge: 100, activePhysics: 2,
+                physicsBytes: 10, streamingBytes: 10, currentRank: rank,
+                minimumRank: 0, preferredRank: preferred, overlapBytes: 64,
+                transitionCooldown: 4))
+        }
+        let cpuOnly = try sample(1, cpu: 1)
+        XCTAssertEqual(cpuOnly.bottleneck, .cpu)
+        XCTAssertNil(cpuOnly.renderOffer)
+        let overloaded = try sample(2, gpu: 1)
+        XCTAssertEqual(overloaded.bottleneck, .gpu)
+        let offer = try XCTUnwrap(overloaded.renderOffer)
+        XCTAssertEqual(offer.toRank, 1)
+        XCTAssertFalse(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 63, at: 2))
+        XCTAssertTrue(coordinator.beginRenderTransition(offer, reservedOverlapBytes: 64, at: 2))
+        XCTAssertNil(coordinator.finishRenderTransition(offer, succeeded: false, at: 2))
+        XCTAssertNil(try sample(3, gpu: 1).renderOffer)
+        XCTAssertNil(try sample(4, gpu: nil).renderOffer)
+        XCTAssertNil(try sample(5).renderOffer)
+        let retry = try XCTUnwrap(sample(6, gpu: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(retry, reservedOverlapBytes: 64, at: 6))
+        XCTAssertNil(coordinator.finishRenderTransition(offer, succeeded: false, at: 6))
+        XCTAssertNil(coordinator.finishRenderTransition(retry, succeeded: true, at: 5))
+        XCTAssertEqual(coordinator.finishRenderTransition(retry, succeeded: true, at: 6), 1)
+        XCTAssertNil(try sample(7, rank: 1).renderOffer)
+        XCTAssertNil(try sample(8, rank: 1).renderOffer)
+        let recovered = try XCTUnwrap(sample(10, rank: 1).renderOffer)
+        XCTAssertEqual(recovered.reason, .recovery)
+        XCTAssertEqual(recovered.toRank, 2)
+        XCTAssertTrue(coordinator.beginRenderTransition(recovered, reservedOverlapBytes: 64, at: 10))
+        XCTAssertNil(try sample(11, rank: 1, thermal: true).renderOffer)
+        XCTAssertFalse(coordinator.isRenderTransitionValid(recovered))
+        XCTAssertNil(coordinator.finishRenderTransition(recovered, succeeded: true, at: 11))
+        XCTAssertNil(try sample(12, rank: 1).renderOffer)
+        XCTAssertNil(try sample(13, rank: 1).renderOffer)
+        let anotherUpgrade = try XCTUnwrap(sample(15, rank: 1).renderOffer)
+        XCTAssertTrue(coordinator.beginRenderTransition(anotherUpgrade, reservedOverlapBytes: 64, at: 15))
+        XCTAssertNil(try sample(16, gpu: nil, rank: 1).renderOffer)
+        XCTAssertFalse(coordinator.isRenderTransitionValid(anotherUpgrade))
+        XCTAssertNil(coordinator.finishRenderTransition(anotherUpgrade, succeeded: true, at: 16))
+        let manual = try XCTUnwrap(sample(20, cpu: 1, preferred: 0).renderOffer)
+        XCTAssertEqual(manual.reason, .manualPreference)
+        XCTAssertFalse(coordinator.beginRenderTransition(manual, reservedOverlapBytes: 64, at: 102))
+        _ = coordinator.evaluate(pressure: normal, cpuRatio: 0.2, gpuRatio: 0.2,
+            storageRatio: 0.2, thermalLimited: false, sampledAt: 21, now: 21,
+            maximumAge: 100, activePhysics: 2, physicsBytes: 10, streamingBytes: 10)
+        XCTAssertFalse(coordinator.beginRenderTransition(manual, reservedOverlapBytes: 64, at: 21))
+    }
+
     func testCoordinatedRecoveryAndExpiry() throws {
         let limits = try XCTUnwrap(ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
             maximumStagingEstimatedBytes: 100, maximumResidentEstimatedBytes: 100,

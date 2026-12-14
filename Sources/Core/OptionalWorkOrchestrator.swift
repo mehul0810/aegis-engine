@@ -232,8 +232,144 @@ extension OptionalWorkOrchestrator {
         private var lastSample: UInt64?
         private var heldLoad: Double?
         private var healthySamples = 0
+        private var renderHeld = false
+        private var renderHealthySamples = 0
+        private var renderGeneration: UInt64 = 0
+        private var latestRenderOffer: RenderOffer?
+        private var pendingRenderOffer: RenderOffer?
+        private var pendingRenderStartedAt: UInt64?
+        private var pendingRenderInvalidated = false
+        private var lastRenderTransitionAt: UInt64?
+
+        public enum Bottleneck: Equatable, Sendable {
+            case telemetryUnavailable, memory, thermal, gpu, cpu, storage, none
+        }
+
+        public enum RenderReason: Equatable, Sendable {
+            case memory, thermal, gpu, manualPreference, recovery
+        }
+
+        /// A request to reserve overlap for an authored adjacent quality rank.
+        /// The rank has meaning only within the calling renderer's profile list.
+        public struct RenderOffer: Equatable, Sendable {
+            public let fromRank: Int
+            public let toRank: Int
+            public let overlapBytes: UInt64
+            public let reason: RenderReason
+            fileprivate let generation: UInt64
+            fileprivate let sampledAt: UInt64
+            fileprivate let maximumAge: UInt64
+        }
+
+        public struct Decision: Sendable {
+            public let plan: Plan
+            public let bottleneck: Bottleneck
+            public let renderOffer: RenderOffer?
+        }
 
         public init(policy: OptionalWorkOrchestrator) { self.policy = policy }
+
+        /// Combines existing physics and streaming grants with a renderer recommendation.
+        /// The renderer owns its authored profile mapping and memory reservation. Each rank
+        /// must correspond to a supported profile, and the provided overlap is a conservative
+        /// estimate of extra bytes needed while both generations coexist.
+        public mutating func evaluateDetailed(pressure: ResourcePressurePolicy.Decision,
+            cpuRatio: Double?, gpuRatio: Double?, storageRatio: Double?, thermalLimited: Bool?,
+            sampledAt: UInt64, now: UInt64, maximumAge: UInt64, activePhysics: Int,
+            physicsBytes: UInt64, streamingBytes: UInt64, currentRank: Int,
+            minimumRank: Int, preferredRank: Int, overlapBytes: UInt64,
+            transitionCooldown: UInt64) -> Decision? {
+            guard (0...64).contains(minimumRank), (minimumRank...64).contains(currentRank),
+                  (minimumRank...64).contains(preferredRank), overlapBytes > 0 else { return nil }
+            let fresh = sampledAt <= now && now - sampledAt <= maximumAge &&
+                (lastSample.map { sampledAt > $0 } ?? true) &&
+                pressure.isFresh(at: now, maximumAgeNanoseconds: maximumAge) &&
+                pressure.status != .telemetryUnavailable &&
+                cpuRatio != nil && gpuRatio != nil && storageRatio != nil && thermalLimited != nil
+            guard let plan = evaluate(pressure: pressure, cpuRatio: cpuRatio, gpuRatio: gpuRatio,
+                storageRatio: storageRatio, thermalLimited: thermalLimited, sampledAt: sampledAt,
+                now: now, maximumAge: maximumAge, activePhysics: activePhysics,
+                physicsBytes: physicsBytes, streamingBytes: streamingBytes) else { return nil }
+            let bottleneck: Bottleneck
+            if !fresh { bottleneck = .telemetryUnavailable }
+            else if pressure.priority != .normal { bottleneck = .memory }
+            else if thermalLimited == true { bottleneck = .thermal }
+            else if gpuRatio! >= policy.cpuWarningRatio { bottleneck = .gpu }
+            else if cpuRatio! >= policy.cpuWarningRatio { bottleneck = .cpu }
+            else if storageRatio! >= policy.cpuWarningRatio { bottleneck = .storage }
+            else { bottleneck = .none }
+
+            let renderPressure = bottleneck == .memory || bottleneck == .thermal || bottleneck == .gpu
+            if renderPressure {
+                renderHeld = true
+                renderHealthySamples = 0
+            } else if bottleneck == .none && renderHeld {
+                renderHealthySamples += 1
+                if renderHealthySamples >= 2 { renderHeld = false }
+            } else if bottleneck != .none {
+                renderHealthySamples = 0
+            }
+            // Any newer evaluation invalidates an unstarted offer, including one whose
+            // telemetry disappeared or whose preference changed.
+            renderGeneration &+= 1
+            latestRenderOffer = nil
+            let cooled = lastRenderTransitionAt.map { now >= $0 && now - $0 >= transitionCooldown } ?? true
+            guard fresh, cooled, pendingRenderOffer == nil else {
+                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil)
+            }
+            let target: Int
+            let reason: RenderReason
+            if renderPressure && currentRank > minimumRank {
+                target = currentRank - 1
+                reason = bottleneck == .memory ? .memory : bottleneck == .thermal ? .thermal : .gpu
+            } else if preferredRank < currentRank {
+                target = currentRank - 1
+                reason = .manualPreference
+            } else if !renderHeld && bottleneck == .none && preferredRank > currentRank {
+                target = currentRank + 1
+                reason = .recovery
+            } else {
+                return Decision(plan: plan, bottleneck: bottleneck, renderOffer: nil)
+            }
+            let offer = RenderOffer(fromRank: currentRank, toRank: target, overlapBytes: overlapBytes,
+                reason: reason, generation: renderGeneration,
+                sampledAt: min(sampledAt, pressure.sampledAtMonotonicNanoseconds), maximumAge: maximumAge)
+            latestRenderOffer = offer
+            return Decision(plan: plan, bottleneck: bottleneck, renderOffer: offer)
+        }
+
+        /// Call only after the renderer has acquired its own overlap reservation. A stale,
+        /// superseded, underfunded or concurrent offer is rejected without side effects.
+        public mutating func beginRenderTransition(_ offer: RenderOffer, reservedOverlapBytes: UInt64,
+                                                   at now: UInt64) -> Bool {
+            guard pendingRenderOffer == nil, latestRenderOffer == offer,
+                  reservedOverlapBytes >= offer.overlapBytes, now >= offer.sampledAt,
+                  now - offer.sampledAt <= offer.maximumAge else { return false }
+            pendingRenderOffer = offer
+            pendingRenderStartedAt = now
+            pendingRenderInvalidated = false
+            latestRenderOffer = nil
+            return true
+        }
+
+        /// A pending upgrade can be invalidated by later pressure or missing telemetry.
+        /// The renderer can use this check to cancel expensive preparation early.
+        public func isRenderTransitionValid(_ offer: RenderOffer) -> Bool {
+            pendingRenderOffer == offer && !pendingRenderInvalidated
+        }
+
+        /// The caller publishes the returned rank only after successful renderer creation.
+        /// Failure returns nil, so the caller retains the previously active generation.
+        public mutating func finishRenderTransition(_ offer: RenderOffer, succeeded: Bool, at now: UInt64) -> Int? {
+            guard let pending = pendingRenderOffer, pending == offer,
+                  let startedAt = pendingRenderStartedAt, now >= startedAt else { return nil }
+            pendingRenderOffer = nil
+            pendingRenderStartedAt = nil
+            lastRenderTransitionAt = now
+            let permitted = succeeded && !pendingRenderInvalidated
+            pendingRenderInvalidated = false
+            return permitted ? pending.toRank : nil
+        }
 
         /// Two distinct healthy samples are required to reopen shared admissions.
         /// Use the oldest measurement timestamp and revalidate grants at application.
@@ -241,6 +377,20 @@ extension OptionalWorkOrchestrator {
             cpuRatio: Double?, gpuRatio: Double?, storageRatio: Double?, thermalLimited: Bool?,
             sampledAt: UInt64, now: UInt64, maximumAge: UInt64,
             activePhysics: Int, physicsBytes: UInt64, streamingBytes: UInt64) -> Plan? {
+            // An untaken offer cannot outlive a new sample, including a plain evaluation.
+            latestRenderOffer = nil
+            if let pending = pendingRenderOffer, pending.toRank > pending.fromRank {
+                let fresh = sampledAt <= now && now - sampledAt <= maximumAge &&
+                    (lastSample.map { sampledAt > $0 } ?? true) &&
+                    pressure.isFresh(at: now, maximumAgeNanoseconds: maximumAge) &&
+                    pressure.status != .telemetryUnavailable
+                if !fresh || pressure.priority != .normal || thermalLimited != false ||
+                    cpuRatio.map({ !$0.isFinite || $0 < 0 || $0 >= policy.cpuWarningRatio }) != false ||
+                    gpuRatio.map({ !$0.isFinite || $0 < 0 || $0 >= policy.cpuWarningRatio }) != false ||
+                    storageRatio.map({ !$0.isFinite || $0 < 0 || $0 >= policy.cpuWarningRatio }) != false {
+                    pendingRenderInvalidated = true
+                }
+            }
             guard (0...policy.maximumPhysicsBodies).contains(activePhysics),
                   [cpuRatio, gpuRatio, storageRatio].allSatisfy({
                       $0.map { $0.isFinite && (0...10).contains($0) } ?? true

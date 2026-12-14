@@ -46,5 +46,31 @@ Two consecutive fresh healthy load samples reopen the shared gate. Memory has it
 own recovery policy. Revalidate timed grants on application.
 
 Keep one coordinator per session and mandatory work outside these optional grants.
-This opt-in API does not sample devices, estimate energy, arbitrate renderer quality
+This opt-in API does not sample devices, estimate energy, apply renderer quality
 or establish representative multi-owner throughput.
+
+## Renderer coordination
+
+The detailed coordinator reports the bottleneck together with the existing physics
+and streaming grants. CPU-only or storage-only pressure does not request a quality
+reduction. GPU, memory and thermal pressure can request one adjacent authored rank
+down to the caller's quality floor. A manual preference can request a lower rank.
+Recovery waits for two distinct healthy samples and a caller-configured cooldown.
+Missing telemetry invalidates an unstarted offer and holds the current profile.
+
+The renderer supplies the conservative additional memory needed while the old and
+new profiles coexist, acquires that reservation through its own ledger, and then
+passes the offer and reserved byte count to `beginRenderTransition`. It must retain
+the reservation through creation and retirement as appropriate. A superseded,
+expired, underfunded or concurrent offer is refused. On successful construction,
+`finishRenderTransition` accepts the same offer and returns the rank the renderer
+can publish. A callback for another offer or a time before begin leaves the active
+transition untouched. Failure
+returns no rank, so the renderer keeps its last working generation. The byte count
+is a caller assertion and this policy does not validate or own a ledger lease.
+New pressure, unavailable telemetry or a repeated timestamp invalidates a pending
+upgrade. The renderer can poll `isRenderTransitionValid` and must discard a
+successfully prepared replacement if `finishRenderTransition` returns no rank.
+The game remains responsible for providing supported measured profiles in rank
+order and for treating mandatory work independently. A session serializes all
+coordinator calls and holds a separate coordinator for each renderer.

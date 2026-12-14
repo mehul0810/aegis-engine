@@ -1,5 +1,7 @@
 import AegisCore
 import AegisPhysics
+import AegisMetal
+import Metal
 import simd
 
 /// Small game-owned fixed-step fixture shared by the interactive sample and its
@@ -282,11 +284,17 @@ extension InteractionSimulation {
         let request = Stream.Request(id: 1, origin: origin, residentBytes: 10)
         let deferredRequest = Stream.Request(id: 2, origin: origin, residentBytes: 10)
         let cpuDeferredRequest = Stream.Request(id: 3, origin: origin, residentBytes: 10)
-        guard let normal = orchestrator.plan(pressure: pressure, cpuRatio: 0.5,
-                                             cpuSampledAtMonotonicNanoseconds: 1,
-                                             atMonotonicTimeNanoseconds: 1,
-                                             maximumSampleAgeNanoseconds: 0, activePhysics: 0,
-                                             physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+        var coordinator = OptionalWorkOrchestrator.Coordinator(policy: orchestrator)
+        func tick(_ pressure: ResourcePressurePolicy.Decision, _ time: UInt64, active: Int,
+                  cpu: Double = 0.5, gpu: Double = 0.5)
+            -> OptionalWorkOrchestrator.Coordinator.Decision? {
+            coordinator.evaluateDetailed(pressure: pressure, cpuRatio: cpu, gpuRatio: gpu,
+                storageRatio: 0.5, thermalLimited: false, sampledAt: time, now: time,
+                maximumAge: 0, activePhysics: active, physicsBytes: 10, streamingBytes: 10,
+                currentRank: 1, minimumRank: 0, preferredRank: 1,
+                overlapBytes: 32_768, transitionCooldown: 2)
+        }
+        guard let normal = tick(pressure, 1, active: 0)?.plan,
               normal.streamingAdmissionBytes == 10,
               normal.streamingPressureDecision(atMonotonicTimeNanoseconds: 1).optionalAdmission ==
                 .allow(upToEstimatedBytes: 10) else {
@@ -305,11 +313,7 @@ extension InteractionSimulation {
         let stressedPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                        monotonicTimeNanoseconds: 2))
         guard await stream.payload(for: request) == 1,
-              let replacement = orchestrator.plan(pressure: stressedPressure, cpuRatio: 0.5,
-                                                cpuSampledAtMonotonicNanoseconds: 2,
-                                                atMonotonicTimeNanoseconds: 2,
-                                                maximumSampleAgeNanoseconds: 0, activePhysics: 1,
-                                                physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+              let replacement = tick(stressedPressure, 2, active: 1)?.plan,
               !replacement.physicsAdmissionGranted,
               replacement.physicsMaxChanges == 1,
               replacement.streamingAdmissionBytes == 10 else { throw Failure.verificationFailed }
@@ -328,11 +332,7 @@ extension InteractionSimulation {
 
         let promotionPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                         monotonicTimeNanoseconds: 3))
-        guard let promotion = orchestrator.plan(pressure: promotionPressure, cpuRatio: 0.5,
-                                                 cpuSampledAtMonotonicNanoseconds: 3,
-                                                 atMonotonicTimeNanoseconds: 3,
-                                                 maximumSampleAgeNanoseconds: 0, activePhysics: 0,
-                                                 physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
+        guard let promotion = tick(promotionPressure, 3, active: 0)?.plan,
               promotion.physicsAdmissionGranted else { throw Failure.verificationFailed }
         let promotionGrant = promotion.physicsGrant(atMonotonicTimeNanoseconds: 3)
         guard promotionGrant.admissionGranted else { throw Failure.verificationFailed }
@@ -345,12 +345,12 @@ extension InteractionSimulation {
 
         let cpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
                                                  monotonicTimeNanoseconds: 4))
-        guard let stressed = orchestrator.plan(pressure: cpuPressure, cpuRatio: 1.2,
-                                                cpuSampledAtMonotonicNanoseconds: 4,
-                                                atMonotonicTimeNanoseconds: 4,
-                                                maximumSampleAgeNanoseconds: 0, activePhysics: 1,
-                                                physicsAdmissionBytes: 10, streamingAdmissionBytes: 10),
-              stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
+        guard let cpuDecision = tick(cpuPressure, 4, active: 1, cpu: 1.2),
+              cpuDecision.bottleneck == .cpu, cpuDecision.renderOffer == nil else {
+            throw Failure.verificationFailed
+        }
+        let stressed = cpuDecision.plan
+        guard stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
         let stressedGrant = stressed.physicsGrant(atMonotonicTimeNanoseconds: 4)
         let reduced = try lod.update(observer: [10, 0, 0],
                                      grant: .init(maxActive: stressedGrant.maxActive,
@@ -366,5 +366,24 @@ extension InteractionSimulation {
             throw Failure.verificationFailed
         }
         try await stream.update([])
+
+        // The renderer owns its separate heap budget, including old/new overlap.
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let heaps = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: 4 << 20)
+        let current = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 96, height: 96, residencyBudget: heaps)
+        let gpuPressure = policy.evaluate(.init(residency: ledger.snapshot, systemPressure: nil,
+                                                monotonicTimeNanoseconds: 5))
+        guard let decision = tick(gpuPressure, 5, active: 0, gpu: 1.1),
+              decision.bottleneck == .gpu, let offer = decision.renderOffer,
+              decision.plan.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
+        let candidate = try current.resized(width: 64, height: 64)
+        guard heaps.reservedByteCount >= current.allocatedByteCount + candidate.allocatedByteCount,
+              coordinator.beginRenderTransition(offer, reservedOverlapBytes: UInt64(candidate.allocatedByteCount),
+                                                at: 5),
+              coordinator.finishRenderTransition(offer, succeeded: true, at: 5) == 0,
+              candidate.width == 64, try world.transform(of: mandatory).position.y == -2 else {
+            throw Failure.verificationFailed
+        }
     }
 }
