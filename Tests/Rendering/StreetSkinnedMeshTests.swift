@@ -19,6 +19,86 @@ final class StreetSkinnedMeshTests: XCTestCase {
                                        linearColor: [0.8, 0.22, 0.06], metallicRoughness: factors, normalMap: normal))
     }
 
+    func testSurfaceGradientsPreserveMappedDetailAndFilterObliqueSkin() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let plane = try mesh()
+        let root = try XCTUnwrap(Skeleton.Transform())
+        let rig = try XCTUnwrap(Skeleton(id: 42, joints: [.init(id: 1, parentIndex: nil, restLocal: root)], maximumJoints: 1))
+        let row = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1, 0, 0, 0]))
+        let handle = SceneMeshResourceTable.Handle(rawValue: 1)
+        let other = SceneMeshResourceTable.Handle(rawValue: 2)
+        let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128, maximumBufferBytes: device.maxBufferLength,
+                                                    budgetBytes: 1024 * 1024))
+        let probe = try XCTUnwrap(StreetDiffuseEnvironmentProbe(width: 8, height: 4,
+                                    linearRGB: Array(repeating: [0.2, 0.2, 0.2], count: 32)))
+
+        func draw(_ size: Int, probe: StreetDiffuseEnvironmentProbe?) throws -> Data {
+            // The one-texel oracle is the linear-light mean of every 2x2
+            // cell in the checker. Only the colour map is sRGB.
+            var color = [UInt8](), surface = [UInt8](), normals = [UInt8]()
+            for i in 0..<(size * size) {
+                let dark = (i / size + i % size).isMultiple(of: 2)
+                let c: UInt8 = size == 1 ? 188 : (dark ? 0 : 255)
+                let v: UInt8 = size == 1 ? 128 : (dark ? 64 : 192)
+                color += [c, c, c, 255]
+                surface += [255, v, 0, 255]
+                normals += [v, 128, 240, 255]
+            }
+            let asset = try XCTUnwrap(SceneMesh(vertices: plane.vertices, indices: plane.indices, linearColor: [1,1,1],
+                baseColor: try XCTUnwrap(.init(width: size, height: size, rgba: color)),
+                metallicRoughness: plane.metallicRoughness,
+                metallicRoughnessMap: try XCTUnwrap(.init(width: size, height: size, rgba: surface)),
+                normalMap: try XCTUnwrap(.init(width: size, height: size, rgba: normals))))
+            let binding = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: asset, influences: Array(repeating: row, count: 4)))
+            let table = try XCTUnwrap(SceneMeshResourceTable([.init(handle: handle, mesh: asset), .init(handle: other, mesh: asset)],
+                                                              shareMaterialPipelines: true))
+            var skin = StreetMeshSkin(handle: handle, binding: binding, framesInFlight: 2, budgetBytes: 4096)
+            skin.usesSurfaceGradients = true
+            let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                               diffuseProbe: probe, meshTable: table, skin: skin)
+            func render(_ resource: SceneMeshResourceTable.Handle, _ slot: Int? = nil) throws -> Data {
+                let placement = try XCTUnwrap(BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: resource))
+                let scene = try XCTUnwrap(BoxSceneSnapshot(eye: [1, 0.4, 4], target: .zero, boxes: [], meshPlacements: [placement]))
+                let frame = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+                let cmd = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                if let slot {
+                    XCTAssertEqual(try renderer.encodeSkinned(snapshot: scene, pose: rig.restPose, slot: slot,
+                        aspect: 1, pass: frame.makeScenePass(), command: cmd), .sceneEncoded)
+                } else {
+                    XCTAssertTrue(renderer.encode(snapshot: scene, aspect: 1, pass: frame.makeScenePass(), command: cmd))
+                }
+                try frame.encodeReadback(cmd)
+                cmd.commit()
+                cmd.waitUntilCompleted()
+                XCTAssertEqual(cmd.status, .completed)
+                return Data(bytes: frame.readback.contents(), count: plan.readbackBytes)
+            }
+            let reference = try render(other)
+            XCTAssertEqual(try render(handle), reference)
+            let first = try render(handle, 0)
+            XCTAssertEqual(try render(handle, 1), first)
+            return first
+        }
+
+        for lighting in [nil, probe] {
+            let mean = try draw(1, probe: lighting)
+            let distant = try draw(256, probe: lighting)
+            let close = try draw(4, probe: lighting)
+            var maxError = 0, contrast = 0
+            for y in 60..<68 {
+                for x in 52..<76 {
+                    let i = (y * 128 + x) * 4
+                    for c in i..<(i+3) {
+                        maxError = max(maxError, abs(Int(mean[c]) - Int(distant[c])))
+                        contrast = max(contrast, abs(Int(mean[c]) - Int(close[c])))
+                    }
+                }
+            }
+            XCTAssertLessThanOrEqual(maxError, 2)
+            XCTAssertGreaterThan(contrast, 20)
+        }
+    }
+
     func testLitSkinnedDrawKeepsStaticAndBindControlsAcrossQueuedFrames() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let rest = try XCTUnwrap(Skeleton.Transform())

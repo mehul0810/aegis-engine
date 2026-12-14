@@ -783,14 +783,47 @@ static float3 decode_scaled_tangent_normal(float3 encoded, float scale) {
     return lengthSquared > 1e-8f ? local * rsqrt(lengthSquared) : float3(0, 0, 1);
 }
 
+// Evaluate the same primitive at symmetric subpixel offsets. This keeps
+// the mip footprint local to the surface, including at occluding silhouettes.
+struct SkinSurface {
+    float4 position [[position]];
+    float3 world;
+    float3 eyeRelative;
+    float3 normal;
+    float4 color;
+    float material;
+    interpolant<float2, interpolation::perspective> uv;
+    uint surface [[flat]];
+    float4 tangent;
+
+    Varying center() const thread {
+        return {position, world, eyeRelative, normal, color, material, uv.interpolate_at_center(), surface, tangent};
+    }
+
+    float4 gradients() const thread {
+        float2 dx = uv.interpolate_at_offset(float2(0.75f, 0.5f)) - uv.interpolate_at_offset(float2(0.25f, 0.5f));
+        float2 dy = uv.interpolate_at_offset(float2(0.5f, 0.75f)) - uv.interpolate_at_offset(float2(0.5f, 0.25f));
+        float4 delta = 2.0f * float4(dx, dy);
+        // A neighbouring sample can cross the perspective singularity on
+        // a clipped edge. Bound the footprint at the coarsest mip there.
+        return all(isfinite(delta)) ? clamp(delta, -65536.0f, 65536.0f) : float4(1.0f);
+    }
+};
+
+static float4 sample_mapped(texture2d<float> map, sampler s, float2 uv, thread const float4 *gradients) {
+    if (gradients) return map.sample(s, uv, gradient2d(gradients->xy, gradients->zw));
+    return map.sample(s, uv);
+}
+
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,
                                  texture2d<float> baseColor, texture2d<float> metallicRoughness,
                                  texture2d<float> normalMap, float sunVisibility,
                                  constant float4 *coefficients,
                                  float3 emissiveFactor = float3(0.0f),
-                                 float2 clearcoat = float2(0.0f)) {
+                                 float2 clearcoat = float2(0.0f),
+                                 thread const float4 *gradients = nullptr) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
-    float4 data = metallicRoughness.sample(uvSampler, in.uv);
+    float4 data = sample_mapped(metallicRoughness, uvSampler, in.uv, gradients);
     float2 sampledFactors = factors.xy * float2(data.b, data.g);
     float3 n = environment_normal(in.normal);
     if (factors.z > 0.5f) {
@@ -803,13 +836,13 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
         }
         tangent *= rsqrt(max(t2, 1e-8f));
         float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
-        float3 local = decode_scaled_tangent_normal(normalMap.sample(uvSampler, in.uv).rgb,
+        float3 local = decode_scaled_tangent_normal(sample_mapped(normalMap, uvSampler, in.uv, gradients).rgb,
                                                     factors.w);
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
-    return shade_material_probe(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb,
+    return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb,
                                 n, sunVisibility, coefficients, emissiveFactor, clearcoat);
 }
 
@@ -906,6 +939,15 @@ fragment float4 street_fragment_material_textured_probe_shadow_hdr(Varying in [[
                                 emissiveFactor.xyz, clearcoatLayer);
 }
 
+fragment float4 street_fragment_skin_mapped_probe(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        constant float4 *coefficients [[buffer(6)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
+    float4 gradients = in.gradients();
+    return shade_mapped_probe(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
+                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients);
+}
+
 fragment float4 street_fragment_material_mapped_probe(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
@@ -968,8 +1010,9 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
                            float3 upper, float3 lower, bool hasEnvironment,
                            constant float4 *environment = nullptr,
                            float3 emissiveFactor = float3(0.0f),
-                           float2 clearcoat = float2(0.0f)) {
-    float4 data = metallicRoughness.sample(uvSampler, in.uv);
+                           float2 clearcoat = float2(0.0f),
+                           thread const float4 *gradients = nullptr) {
+    float4 data = sample_mapped(metallicRoughness, uvSampler, in.uv, gradients);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
     float n2 = dot(in.normal, in.normal);
     float3 n = n2 > 1e-8f ? in.normal * rsqrt(n2) : float3(0, 1, 0);
@@ -983,14 +1026,26 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
         }
         tangent *= rsqrt(max(t2, 1e-8f));
         float3 bitangent = cross(n, tangent) * (in.tangent.w < 0 ? -1.0f : 1.0f);
-        float3 local = decode_scaled_tangent_normal(normalMap.sample(uvSampler, in.uv).rgb,
+        float3 local = decode_scaled_tangent_normal(sample_mapped(normalMap, uvSampler, in.uv, gradients).rgb,
                                                     factors.w);
         float3 mapped = tangent * local.x + bitangent * local.y + n * local.z;
         float mapped2 = dot(mapped, mapped);
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
-    return shade_material_normal(in, camera, sampledFactors, baseColor.sample(uvSampler, in.uv).rgb, n,
+    return shade_material_normal(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb, n,
                                  sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat);
+}
+
+fragment float4 street_fragment_skin_mapped(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                constant float4 &factors [[buffer(1)]],
+                                                texture2d<float> baseColor [[texture(0)]],
+                                                texture2d<float> metallicRoughness [[texture(1)]],
+                                                texture2d<float> normalMap [[texture(2)]],
+                                                constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float4 gradients = in.gradients();
+    return shade_mapped(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, uvSampler, 1.0f,
+                        float3(0), float3(0), false, nullptr, emissiveFactor.xyz, clearcoatLayer, &gradients);
 }
 
 fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],

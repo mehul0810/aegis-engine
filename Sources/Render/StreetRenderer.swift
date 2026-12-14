@@ -116,6 +116,7 @@ public final class StreetRenderer {
         let metallicRoughnessMap: (any MTLTexture)?
         let normalMap: (any MTLTexture)?
         let materialPipeline: (any MTLRenderPipelineState)?
+        let skinPipeline: (any MTLRenderPipelineState)?
         let metallicRoughness: SIMD2<Float>?
         let mapped: Bool
         let hasNormalMap: Bool
@@ -351,7 +352,7 @@ public final class StreetRenderer {
         var registeredPipelines = SceneMeshPipelineCache(share: meshTable?.shareMaterialPipelines == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
                         textureUploads: inout SceneMeshTextureUploads, registered: Bool = false,
-                        timer: SceneMeshUploadTimer? = nil) throws -> Decoration {
+                        skinned: Bool = false, timer: SceneMeshUploadTimer? = nil) throws -> Decoration {
             let staging: ResourceResidencyLease?
             if registered, let uploadBudget {
                 let bytes = SceneMeshResourceTable.estimatedUploadBytes(for: meshData)
@@ -461,24 +462,29 @@ public final class StreetRenderer {
                     pipelineLabel = "Street / legacy decoration"
                 }
                 let vertexFunction = tangentBuffer == nil ? "street_vertex" : "street_vertex_tangent"
-                func makePipeline() throws -> any MTLRenderPipelineState {
-                    guard let fragment = library.makeFunction(name: function),
-                          let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
-                    d.label = pipelineLabel
-                    d.vertexFunction = vertex
-                    d.fragmentFunction = fragment
-                    return try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
+                func pipeline(for name: String) throws -> any MTLRenderPipelineState {
+                    func makePipeline() throws -> any MTLRenderPipelineState {
+                        guard let fragment = library.makeFunction(name: name),
+                              let vertex = library.makeFunction(name: vertexFunction) else { throw RenderError.resources }
+                        d.label = pipelineLabel
+                        d.vertexFunction = vertex
+                        d.fragmentFunction = fragment
+                        return try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
+                    }
+                    guard registered else { return try makePipeline() }
+                    return try registeredPipelines.pipeline(vertex: vertexFunction, fragment: name, create: makePipeline)
                 }
-                let materialPipeline: any MTLRenderPipelineState
-                if registered {
-                    materialPipeline = try registeredPipelines.pipeline(vertex: vertexFunction, fragment: function,
-                                                                        create: makePipeline)
+                let materialPipeline = try pipeline(for: function)
+                let skinPipeline: (any MTLRenderPipelineState)?
+                if skinned && mapped && directionalShadow == nil && environment == nil {
+                    skinPipeline = try pipeline(for: diffuseProbe == nil ? "street_fragment_skin_mapped" : "street_fragment_skin_mapped_probe")
                 } else {
-                    materialPipeline = try makePipeline()
+                    skinPipeline = nil
                 }
                 resources[material.handle] = DecorationMaterial(
                     tint: material.linearColor, texture: texture, metallicRoughnessMap: materialMap,
-                    normalMap: normalMap, materialPipeline: materialPipeline, metallicRoughness: factors,
+                    normalMap: normalMap, materialPipeline: materialPipeline, skinPipeline: skinPipeline,
+                    metallicRoughness: factors,
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
                     normalScale: material.normalScale,
                     emissiveFactor: material.emissiveFactor,
@@ -496,7 +502,8 @@ public final class StreetRenderer {
         meshResourceOrder = entries.map(\.handle)
         meshResources = try Dictionary(uniqueKeysWithValues: entries.map {
             ($0.handle, try uploadMesh($0.mesh, distribution: nil, textureUploads: &registeredTextureUploads,
-                                       registered: true, timer: uploadTimer))
+                                       registered: true, skinned: skin?.usesSurfaceGradients == true && $0.handle == skin?.handle,
+                                       timer: uploadTimer))
         })
         meshTextureUploads = registeredTextureUploads.statistics
         meshPipelines = registeredPipelines.statistics
@@ -1289,7 +1296,8 @@ public final class StreetRenderer {
             if let tangents = decoration.tangents { view.setVertexBuffer(deformation?.tangents ?? tangents, offset: 0, index: 3) }
             for draw in decoration.draws {
                 let material = decoration.materials[draw.material]!
-                view.setRenderPipelineState(material.materialPipeline ?? pipeline)
+                let skinPipeline = deformation == nil ? nil : material.skinPipeline
+                view.setRenderPipelineState(skinPipeline ?? material.materialPipeline ?? pipeline)
                 var emissiveFactor = SIMD4(material.emissiveFactor, 0)
                 view.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD4<Float>>.stride, index: 7)
                 var clearcoat = material.clearcoat

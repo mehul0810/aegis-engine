@@ -372,8 +372,31 @@ extension RigLab {
 
         for _ in 0..<5 { _ = try draw(0) }
         let start = try draw(0).0
-        let input = NativeStreetSceneInput(elapsedSeconds: RigMotion.delta)
+        // Compare across all allocations before the first state change.
+        for slot in [1, 2, 0] {
+            guard try draw(slot).0 == start else { throw RenderError.badCommand("Unstable initial skin draw") }
+        }
         let reset = NativeStreetSceneInput(elapsedSeconds: 0, reset: true)
+        let initialView = session.snapshot
+        @MainActor func verifyReset(_ label: String, slot: Int) throws {
+            guard session.advance(reset) == .updated, lab.displayed.tick == 0,
+                  session.pose?.locals == lab.initial.pose.locals else {
+                throw RenderError.badCommand("\(label) reset did not restore the pose")
+            }
+            guard session.snapshot.eye == initialView.eye, session.snapshot.target == initialView.target,
+                  session.snapshot.boxes == initialView.boxes, session.snapshot.meshPlacements == initialView.meshPlacements
+            else { throw RenderError.badCommand("\(label) reset changed camera or geometry") }
+            let image = try draw(slot).0
+            if image != start {
+                var count = 0, first = 0
+                for i in start.indices where image[i] != start[i] {
+                    if count == 0 { first = i }
+                    count += 1
+                }
+                throw RenderError.badCommand("\(label) reset differed in \(count) bytes starting at byte \(first), \(start[first]) to \(image[first])")
+            }
+        }
+        let input = NativeStreetSceneInput(elapsedSeconds: RigMotion.delta)
         // Exercise native action, pause, restart inside a transition and bounded catch-up.
         guard session.advance(.init(elapsedSeconds: 10)) == .updated, lab.displayed.tick == (lab.slow ? 3 : 6),
               session.advance(.init(elapsedSeconds: 0, action: true)) == .unchanged,
@@ -382,8 +405,9 @@ extension RigLab {
         for _ in 0..<(35 * (lab.slow ? 2 : 1)) where lab.displayed.tick < 35 {
             guard session.advance(input) == .updated else { throw RenderError.resources }
         }
-        guard try draw(1).0 != start, session.advance(reset) == .updated,
-              try draw(2).0 == start else { throw RenderError.badCommand("Interrupted reset failed") }
+        guard lab.displayed.tick == 35, session.pose?.locals != lab.initial.pose.locals, try draw(1).0 != start
+        else { throw RenderError.badCommand("Interrupted transition did not move") }
+        try verifyReset("Interrupted", slot: 2)
         var cpu = [Double](), gpu = [Double]()
         var previous = lab.initial, eye = session.snapshot.eye
         var step = SIMD3<Float>.zero
@@ -488,9 +512,9 @@ extension RigLab {
                 throw RenderError.badCommand("Catch-up duplicated or lost events")
             }
         }
-        guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
-              session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
-              try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
+        guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001,
+              abs(previous.heading - .pi / 2) <= 0.001 else { throw RenderError.badCommand("Endpoint mismatch") }
+        try verifyReset("Endpoint", slot: 0)
         if history {
             result.history = motionCheck.report
             guard motionCheck.report.passed else { throw RenderError.badCommand("Skinned history controls failed") }

@@ -141,6 +141,23 @@ distance divided by cycle length. Fade time advances in seconds even if
 a step is blocked. An invalid update preserves the previous phase and pose.
 Use a separate clip for reversing or stepping sideways.
 
+### Mapped surfaces during locomotion
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course ramp
+
+The locomotion stream opts into a local texture footprint for unshadowed
+mapped skin draws, including diffuse probes. Each fragment measures UV
+change across half a pixel in each axis on its own triangle. Colour,
+metallic/roughness and tangent normals use those gradients with the
+existing mip chains. Static draws, disabled deformation, directional
+shadows and the analytic environment keep their existing sampling paths.
+
+The replay compares all three deformation slots at rest. It requires the
+same initial pose, camera, placements and exact image bytes on interrupted
+and endpoint resets within the run. The Metal test uses a tilted checker
+and independently averaged colour and surface maps. These are local
+repeatability checks. Pixel identity across devices is outside the test.
+
 ### Original clothed surface study
 
     .build/release/aegis-demo --rig-lab --locomotion --course level --curb --study --volume

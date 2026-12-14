@@ -78,8 +78,10 @@ final class RigPlayback {
         accepted = motion
         displayed = motion
         self.table = table
-        skin = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024,
-                              deformation: volume ? .rigidDualQuaternion : .linear)
+        var stream = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024,
+                                    deformation: volume ? .rigidDualQuaternion : .linear)
+        stream.usesSurfaceGradients = true
+        skin = stream
     }
 
     private func frame(_ motion: RigMotion) -> Frame? {
