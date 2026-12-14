@@ -54,7 +54,7 @@ match the two frame changes in both sessions.
 ## Generic snapshots
 
 At tick 12 a camera cut has matching previous and current camera poses and
-must change the matched image. At tick 16 a shared event holds an old frame
+must change the matched image. At each crossing a shared event holds an old frame
 while a new immutable mesh table is registered. The old frame must complete
 after release and the replacement must change the same snapshot's pixels.
 The check does not assert temporal reconstruction history or inspect the
@@ -68,3 +68,15 @@ without changing the reservation and resize between 640×360 and 512×288.
 Require overlapping reservations, old frame completion and successful drawing
 at the new dimensions. Both directions passed offscreen on M1 Max. Visible
 presentation remains open.
+
+## Sector activation (#11)
+
+At ticks 8 and 25 decode the destination's authored lane pack on the job
+queue. The first attempt injects truncated JSON. Check unchanged pixels,
+old lane ray and tile path before retrying. Stage the replacement renderer,
+Jolt box and walkability tile under a common manifest revision, then switch
+together on the main actor without suspending. Each two-metre cell uses
+a different bundled material on an eight-metre mesh at the cell origin. Collision
+and navigation cover only the active lane, with 1 cm collision padding at
+its ends. Both directions passed offscreen. This exercises sample-owned
+activation, not general asset discovery or asynchronous streaming latency.

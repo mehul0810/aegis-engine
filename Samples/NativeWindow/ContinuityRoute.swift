@@ -1,3 +1,4 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 import AegisPhysics
@@ -24,15 +25,30 @@ final class ContinuityRoute {
     private var collision: PhysicsWorld
     private var floor: PhysicsBody
 
-    static func lane(_ origin: WorldPosition) throws -> (PhysicsWorld, PhysicsBody) {
-        guard let center = base.offset(by: [0, -1.75, -3])?.relative(to: origin, maximumAxisOffsetMeters: 16)
+    typealias Sector = WorldSectorGeneration<RouteResidency.Asset, WorldPosition, WalkabilityTile>
+    private var active: Sector
+
+    static func sector(_ asset: RouteResidency.Asset, index: Int, generation: UInt64) throws -> Sector {
+        guard let origin = base.offset(by: [Double(index * 2), -1.25, -5.75]),
+              let bounds = WorldSectorLocalBounds(minimum: [0, -1, -3], maximum: [2, 2, 3]),
+              let navigation = WalkabilityTile(version: 1, width: 2, height: 1, walkable: [true, true]),
+              let center = origin.offset(by: [1, -0.5, 0]) else { throw RenderError.resources }
+        let manifest = try WorldSectorManifest(sectorID: UInt64(index), generationID: generation,
+            origin: origin, localBounds: bounds, residentBytes: 4096)
+        return try Sector(manifest: manifest, render: .init(manifest: manifest, payload: asset),
+            collision: .init(manifest: manifest, payload: center),
+            walkability: .init(manifest: manifest, payload: navigation))
+    }
+
+    static func lane(_ origin: WorldPosition, center position: WorldPosition? = nil) throws -> (PhysicsWorld, PhysicsBody) {
+        guard let center = (position ?? base.offset(by: [1, -1.75, -5.75]))?.relative(to: origin, maximumAxisOffsetMeters: 16)
         else { throw RenderError.badCommand("Invalid route origin") }
         let world = try PhysicsWorld(maxBodies: 4)
-        return (world, try world.createBox(position: center, halfExtent: [8, 0.5, 7], motion: .stationary))
+        return (world, try world.createBox(position: center, halfExtent: [1.01, 0.5, 3], motion: .stationary))
     }
 
     func rebase(_ origin: WorldPosition) throws {
-        let replacement = try Self.lane(origin)
+        let replacement = try Self.lane(origin, center: active.collision.payload)
         (collision, floor) = replacement
         frameOrigin = origin
     }
@@ -42,7 +58,9 @@ final class ContinuityRoute {
         self.runtime = runtime
         (collision, floor) = lane
         self.assets = assets
-        guard let floorMesh = assets.required?.mesh else { throw RouteResidency.Failure.missing }
+        guard let first = assets.required else { throw RouteResidency.Failure.missing }
+        active = try Self.sector(first, index: 0, generation: 1)
+        let floorMesh = active.render.payload.mesh
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
         renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes, sharedBudget: assets.ledger)
@@ -79,8 +97,9 @@ final class ContinuityRoute {
             maximumAxisOffsetMeters: 32, directionalLight: view.directionalLight) else { throw RenderError.resources }
         let instances = try source.instances.map { item in
             let old = item.currentPose
-            let offset: Point = item.entityIdentifier.rawValue == 101 ? [0, -1.25, -5.75] : old.position.meters
-            let point = item.entityIdentifier == Self.boxID ? position : Self.base.offset(by: offset)
+            let offset = old.position.meters
+            let point = item.entityIdentifier == Self.boxID ? position :
+                (item.entityIdentifier.rawValue == 101 ? active.manifest.origin : Self.base.offset(by: offset))
             guard let point, let pose = SceneRenderPose(position: point, orientation: old.orientation, scale: old.scale)
             else { throw RenderError.resources }
             return SceneRenderInstance(identifier: item.identifier,
@@ -165,10 +184,27 @@ final class ContinuityRoute {
                     throw RenderError.resources
                 } catch RenderError.badCommand { }
                 guard frameOrigin == before else { throw RenderError.resources }
-                try rebase(origin)
+                let snapshot = try scene(tick, position: point, origin: origin)
+                let index = x >= 2 ? 1 : 0
+                let last = active.manifest
+                let pixels = try await draw(snapshot, display: false)
+                do {
+                    try await switchSector(index, origin: origin, snapshot: snapshot, corrupt: true)
+                    throw RenderError.resources
+                } catch StaticMeshPackError.malformed { }
+                guard active.manifest == last, frameOrigin == before,
+                      let probe = last.origin.offset(by: [1, 1, 0])?.relative(to: before, maximumAxisOffsetMeters: 16),
+                      try collision.raycast(from: probe, displacement: [0, -2, 0])?.body == floor,
+                      case .path = active.walkability.payload.route(from: [0, 0], to: [1, 0], maximumExpansions: 2),
+                      try await draw(snapshot, display: false) == pixels else { throw RenderError.resources }
+                try await switchSector(index, origin: origin, snapshot: snapshot, corrupt: false)
                 crossings += 1
             }
-            guard let local = point.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
+            let cell = Int(x) - Int(active.manifest.sectorID) * 2
+            guard active.manifest.contains(point), active.manifest.generationID == UInt64(crossings + 1),
+                  active.render.payload.lease === assets.required?.lease,
+                  case .path = active.walkability.payload.route(from: [0, 0], to: [cell, 0], maximumExpansions: 2),
+                  let local = point.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
                   frameOrigin.offset(by: Point(local)) == point,
                   let hit = try collision.raycast(from: local, displacement: [0, -2, 0]),
                   hit.body == floor, abs(hit.position.y + 1.25) <= 0.001,
@@ -178,13 +214,17 @@ final class ContinuityRoute {
             guard let renderID = entity.renderID else { throw RenderError.resources }
             let cut = (12...20).contains(tick)
             let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID, cut: cut)
+            guard let lane = snapshot.instances.first(where: { $0.entityIdentifier.rawValue == 101 }),
+                  lane.currentPose.position == active.manifest.origin,
+                  lane.currentPose.position.offset(by: [1, -0.5, 0]) == active.collision.payload,
+                  point.meters.x - lane.currentPose.position.meters.x == x.truncatingRemainder(dividingBy: 2)
+            else { throw RenderError.badCommand("Sector alignment mismatch") }
             if tick == 12 {
                 let uncut = try await draw(scene(tick, position: point, origin: frameOrigin), display: false)
                 let changed = try await draw(snapshot, display: false)
                 guard uncut != changed, snapshot.views[0].previousCameraPose == snapshot.views[0].currentCameraPose
                 else { throw RenderError.badCommand("Camera cut pose or output mismatch") }
             }
-            if tick == 16 { try await replaceFloor(snapshot) }
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
             if tick == 22 || tick == 28 {
@@ -340,9 +380,16 @@ extension ContinuityRoute {
 
 extension ContinuityRoute {
     /// Replace the immutable mesh table as a generation, never mutate buffers in use.
-    func replaceFloor(_ snapshot: RenderSceneSnapshot) async throws {
+    func switchSector(_ index: Int, origin: WorldPosition, snapshot: RenderSceneSnapshot, corrupt: Bool) async throws {
+        let job = try runtime.submitJob(estimatedMemoryBytes: 4 << 20) { [ledger = assets.ledger] in
+            if corrupt { _ = try StaticMeshPack.decode(Data("{".utf8)) }
+            return try RouteResidency.decode(index, ledger: ledger)
+        }
+        let next = try Self.sector(await job.value(), index: index, generation: active.manifest.generationID + 1)
+        let lane = try Self.lane(origin, center: next.collision.payload)
+        let asset = next.render.payload
         let before = try await draw(snapshot, display: false)
-        guard let asset = assets.prefetch, let event = renderer.device.makeSharedEvent()
+        guard let event = renderer.device.makeSharedEvent()
         else { throw RenderError.resources }
         let old = try renderer.beginFrame()
         defer { old.abandon() }
@@ -361,6 +408,9 @@ extension ContinuityRoute {
         let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
             meshes: meshes, sharedBudget: assets.ledger)
         guard old.status != .completed else { throw RenderError.resources }
+        active = next
+        frameOrigin = origin
+        (collision, floor) = lane
         renderer = replacement
         assets.prefetch = assets.required
         assets.required = asset
