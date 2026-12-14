@@ -149,9 +149,11 @@ enum RigFigure {
         if study {
             var detail = RigStudy(vertices: vertices, indices: indices, groups: groups,
                                   influences: influences, lift: hipHeight - 0.9,
-                                  performance: rig.joints.count > RigMotion.Bone.allCases.count)
+                                  performance: rig.joints.count > RigMotion.Bone.allCases.count,
+                                  secondary: rig.joints.count > RigSecondary.Joint.fringe.rawValue)
             try detail.hands()
             try detail.head()
+            if detail.secondary { try detail.jacketFlap() }
             vertices = detail.vertices
             indices = detail.indices
             groups = detail.groups
@@ -164,7 +166,7 @@ enum RigFigure {
             else { throw RenderError.resources }
             return m
         }
-        if study { materials += try RigStudy.materials() }
+        if study { materials += try RigStudy.materials(secondary: rig.joints.count > RigSecondary.Joint.fringe.rawValue) }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }
         guard let binding = SkinBinding(skeleton: rig, mesh: mesh, influences: influences)

@@ -46,6 +46,7 @@ struct RigMotion {
     static let delta = 1.0 / 60
     let rig: Skeleton
     let performance: FacialPerformance?
+    private(set) var secondary: RigSecondary?
     let keyCount: Int
     let transferMS: Double
     let curb: Bool
@@ -168,7 +169,7 @@ struct RigMotion {
         return clip
     }
 
-    static func skeleton(longLegs: Bool = false, performance: Bool = false) throws -> Skeleton {
+    static func skeleton(longLegs: Bool = false, performance: Bool = false, secondary: Bool = false) throws -> Skeleton {
         var joints = try Bone.allCases.map { bone -> Skeleton.Joint in
             var offset = bone.bind.1
             if longLegs {
@@ -187,17 +188,25 @@ struct RigMotion {
                 joints.append(.init(id: UInt32(joint.rawValue), parentIndex: Bone.head.rawValue, restLocal: rest))
             }
         }
-        let id: UInt64 = (longLegs ? 14081 : 14080) + (performance ? 2 : 0)
+        if secondary {
+            guard let rest = Skeleton.Transform() else { throw RenderError.resources }
+            for joint in RigSecondary.Joint.allCases {
+                guard joint.rawValue == joints.count else { throw RenderError.resources }
+                joints.append(.init(id: UInt32(joint.rawValue), parentIndex: joint.parent.rawValue, restLocal: rest))
+            }
+        }
+        let id: UInt64 = (longLegs ? 14081 : 14080) + (secondary ? 4 : (performance ? 2 : 0))
         guard let skeleton = Skeleton(id: id, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
         return skeleton
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, walk: SkeletalClip? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
         self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
-        let skeleton = try Self.skeleton(performance: performance)
+        self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
+        let skeleton = try Self.skeleton(performance: performance, secondary: secondary)
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
@@ -215,7 +224,7 @@ struct RigMotion {
             }
             return try Self.clip(motion, rig: skeleton)
         }
-        let destination = try Self.skeleton(longLegs: longLegs, performance: performance)
+        let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary)
         let transferStart = DispatchTime.now().uptimeNanoseconds
         let clips = try originals.map { original in
             guard longLegs else { return original }
@@ -323,10 +332,16 @@ struct RigMotion {
         if let next, !player.play(next.rawValue, at: next == .walk && extended ? 32 * Self.delta : 0,
                                   wrap: next == .idle || next == .walk ? .loop : .clamp,
                                   fadeSeconds: 0.18) { throw RenderError.resources }
-        let before = travel
+        let before = travel, priorHeading = heading, priorTick = tick
         if fraction == 1 { tick += 1 } else { self.fraction = Float(fraction) }
         if fraction == 1 { try reaction?.accept(tick) }
         let dt = Self.delta * fraction
+        if var control = secondary {
+            try control.step(tick: priorTick, travel: travel, height: elevation,
+                             speed: (travel-before)/Float(dt), yawRate: (heading-priorHeading)/Float(dt),
+                             seconds: Float(dt))
+            secondary = control
+        }
         if extended && player.index == Motion.walk.rawValue {
             guard player.advance(seconds: dt, distanceMetres: Double(abs(travel - before)), metresPerCycle: 0.72)
             else { throw RenderError.resources }
@@ -341,6 +356,7 @@ struct RigMotion {
             guard let sample = performance.sample(at: Double(sampleTime)) else { throw RenderError.resources }
             try RigExpression.apply(sample, to: &locals)
         }
+        try secondary?.apply(to: &locals)
         if let roll = reaction?.roll(at: sampleTime), roll != 0 {
             let chest = Bone.chest.rawValue
             let source = locals[chest]

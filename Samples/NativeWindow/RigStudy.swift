@@ -9,9 +9,10 @@ struct RigStudy {
     typealias Bone = RigMotion.Bone
     // Material handles 0–3 belong to the original work clothes and boots.
     enum Surface: UInt16, CaseIterable {
-        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face
+        case skin = 4, hair, lip, sclera, iris, tear, mouth, enamel, face, flap
         var finish: (V, Float, Float) {
             switch self {
+            case .flap: ([0.43,0.086,0.014], 0.77, 0)
             case .skin, .face: ([0.49,0.228,0.135], 1, 0)
             case .hair: ([0.033,0.017,0.012], 0.69, 0)
             case .lip: ([0.33,0.10,0.081], 0.47, 0.10)
@@ -49,7 +50,7 @@ struct RigStudy {
         return map
     }
 
-    static func materials() throws -> [SceneMesh.Material] {
+    static func materials(secondary: Bool) throws -> [SceneMesh.Material] {
         var pores = [UInt8](), roughness = [UInt8](), iris = [UInt8]()
         for y in 0..<64 {
             for x in 0..<64 {
@@ -68,7 +69,7 @@ struct RigStudy {
         guard let normal = SceneMesh.LinearTexture(width: 64, height: 64, rgba: pores),
               let data = SceneMesh.LinearTexture(width: 64, height: 64, rgba: roughness),
               let eye = SceneMesh.BaseColor(width: 64, height: 64, rgba: iris) else { throw RenderError.resources }
-        return try Surface.allCases.map { surface in
+        return try Surface.allCases.filter { $0 != .flap || secondary }.map { surface in
             let (color, rough, coat) = surface.finish
             let skin = surface == .skin || surface == .face
             let tint = try surface == .face ? complexion() : (surface == .iris ? eye : nil)
@@ -89,11 +90,13 @@ struct RigStudy {
     var influences: [SkinBinding.Influences]
     let lift: Float
     let performance: Bool
+    let secondary: Bool
 
     /// Increasing U and V define the outward direction. Duplicate UV seams
     /// retain the same shading normal on closed profiles.
     private mutating func patch(_ surface: Surface, _ bone: Bone, _ w: Int, _ h: Int,
                                 closed: Bool = false, control: RigExpression? = nil,
+                                panel: RigSecondary.Joint? = nil,
                                 weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) -> V) throws {
         let start = indices.count, offset = vertices.count
         guard (1...48).contains(w), (1...32).contains(h), groups.count < SceneMesh.submeshLimit,
@@ -120,6 +123,10 @@ struct RigStudy {
                     amount = weight(u,v)
                     if control == .lower || control == .upper { parent = RigExpression.corner.rawValue }
                 }
+                if let panel, secondary {
+                    joint = panel.rawValue
+                    amount = weight(u,v)
+                }
                 guard let row = SkinBinding.Influences(jointIndices: [UInt16(joint),UInt16(parent),0,0],
                     weights: [amount,1-amount,0,0]) else { throw RenderError.resources }
                 influences.append(row)
@@ -132,6 +139,16 @@ struct RigStudy {
         guard let group = SceneMesh.Submesh(indexRange: start..<indices.count,
                                              material: .init(rawValue: surface.rawValue)) else { throw RenderError.resources }
         groups.append(group)
+    }
+
+    mutating func jacketFlap() throws {
+        // A folded pocket cover held by its upper seam. The existing front
+        // panel reaches at most z = 0.140 in the short and tall bind meshes.
+        try patch(.flap, .chest, 10, 5, panel: .flap, weight: { _,v in 1-v }) { u,v in
+            let x = 0.11*(u-0.5)
+            let fold = 0.003*sin(6*Float.pi*u + 2*v)*(1-v)
+            return [x,1.231+0.113*v+0.009*abs(u-0.5),0.146+fold]
+        }
     }
 
     mutating func hands() throws {
@@ -204,7 +221,7 @@ struct RigStudy {
         // Overlapping tapered locks break up the part and the front edge.
         for i in 0..<9 {
             let x = Float(i-4)*0.016
-            try patch(.hair, .head, 3, 3) { u,v in
+            try patch(.hair, .head, 3, 3, panel: .fringe, weight: { _,v in 1-v }) { u,v in
                 let offset = (x + (u-0.5)*(0.014+0.010*v))*(1-0.27*v) + 0.010*v
                 let y = 1.668 + 0.011*sin(Float(i)*0.8) + 0.056*v - 0.003*cos(.pi*u)
                 let arch = (offset/0.095)*(offset/0.095) + pow(max(0,y-1.659)/0.106,2)

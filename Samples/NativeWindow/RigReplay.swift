@@ -20,6 +20,9 @@ struct RigMeasurements: Encodable {
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = "", rootSHA256 = ""
     var bodySHA256 = "", expressionSHA256 = ""
+    var secondaryUpdates = 0, reducedTicks = 0
+    var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
+    var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
     var visibleIrisPixels = [Int]()
     var facialStep: Float = 0, jawDrop: Float = 0, roundPeak: Float = 0
@@ -87,6 +90,20 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        if let secondary = motion.secondary {
+            secondaryUpdates = secondary.updates
+            if secondary.reduced && motion.sampleTime == Float(motion.tick) { reducedTicks += 1 }
+            for part in RigSecondary.Joint.allCases {
+                let offset = motion.pose.locals[part.rawValue].translation
+                let value = simd_length(offset)
+                if part == .fringe { fringePeak = max(fringePeak,value) }
+                else { flapPeak = max(flapPeak,value) }
+                secondaryStep = max(secondaryStep,simd_distance(offset,previous.pose.locals[part.rawValue].translation))
+                if motion.tick == motion.end && value > 0.001 {
+                    throw RenderError.badCommand("Secondary movement did not settle")
+                }
+            }
+        }
         if motion.performance != nil {
             func delta(_ part: RigExpression, _ state: RigMotion) -> V {
                 state.pose.locals[part.rawValue].translation
@@ -203,8 +220,22 @@ struct RigMeasurements: Encodable {
         guard let palette = skin.palette(for: pose) else { throw RenderError.resources }
         let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
         let tangents = output.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        // Transform sampled GPU positions back into the rigid parent frame
+        // to compare against the chest front and maximum brow envelopes.
+        guard let globals = skin.skeleton.globalMatrices(for: pose) else { throw RenderError.resources }
+        let head = globals[RigMotion.Bone.head.rawValue].inverse
+        let chest = globals[RigMotion.Bone.chest.rawValue].inverse
         for (i, rest) in skin.mesh.vertices.enumerated() {
             let row = skin.influences[i]
+            if let part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x)) {
+                if part == .fringe {
+                    let gap = (head * vertices[i].point).y - 0.120
+                    fringeClearance = min(fringeClearance ?? gap, gap)
+                } else {
+                    let gap = (chest * vertices[i].point).z - 0.140
+                    flapClearance = min(flapClearance ?? gap, gap)
+                }
+            }
             var expected = SIMD4<Float>.zero
             if volume {
                 // Double-precision reference from the ordinary affine palette.
@@ -418,6 +449,14 @@ extension RigLab {
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
               try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
         result.bodySHA256 = body.finalize().map { String(format: "%02x", $0) }.joined()
+        if previous.secondary != nil {
+            guard (0.001...0.008).contains(result.fringePeak), (0.001...0.015).contains(result.flapPeak),
+                  result.secondaryStep <= 0.003,
+                  (result.fringeClearance ?? 0) >= 0.001, (result.flapClearance ?? 0) >= 0.001,
+                  lab.fixed ? (result.reducedTicks > 0 && result.reducedTicks < previous.end
+                               && result.secondaryUpdates < previous.end) : result.secondaryUpdates == previous.end
+            else { throw RenderError.badCommand("Secondary movement or clearance mismatch") }
+        }
         if let take = previous.performance {
             if lab.portrait {
                 let counts = result.visibleIrisPixels

@@ -191,6 +191,25 @@ These controls are a joint-driven articulation example. Audio synchronization,
 anatomical jaw and tongue motion, arbitrary face rigs and blendshape import
 remain unverified.
 
+### Secondary panels on the original study
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --study --performance --secondary --fixed --volume
+
+On an extended course, `--study --performance --secondary` uses the remaining
+two joint slots. Nine opaque hair cards and a folded pocket flap pin their
+upper rows to the head and chest. A pair of damped offsets drives the other
+rows. The input comes from accepted forward speed and turn rate. The fixed
+camera reduces target updates to every other tick beyond 3.45 m, returning
+to full cadence below 3.35 m. The spring integration and body clocks continue
+on every tick. Interpolated render samples use discarded copies.
+
+The replay checks peak displacement, quiet release and per-step movement.
+Every 24 ticks it compares actual GPU vertices with a conservative brow
+height and the jacket front plane in parent space. These sampled envelopes
+do not measure all intersections with the head, arms or other garments.
+General cloth constraints, transparent strands and body pose LOD remain
+separate. Omit the flag for the rigid study surfaces.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

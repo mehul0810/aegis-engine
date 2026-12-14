@@ -828,8 +828,31 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(talk["jawPeakTick"], layered["jawPeakTick"])
         self.assertEqual(talk["visibleIrisPixels"][1:], [0, 0])
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_secondary_panels_release_and_adapt(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                   "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        base = play()
+        near = play("--secondary")
+        far = play("--secondary", "--fixed")
+        slowed = play("--secondary", "--fixed", "--slow")
+        self.assertEqual(far["poseSHA256"], slowed["poseSHA256"])
+        self.assertEqual(base["bodySHA256"], near["bodySHA256"])
+        self.assertEqual(base["expressionSHA256"], far["expressionSHA256"])
+        self.assertGreater(near["secondaryUpdates"], far["secondaryUpdates"])
+        self.assertGreaterEqual(far["fringeClearance"], 0.001)
+        self.assertGreaterEqual(far["flapClearance"], 0.001)
+        self.assertGreater(near["flapPeak"], 0.001)
+        self.assertGreater(near["fringePeak"], 0.001)
+        self.assertEqual(far["joints"], 24)
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--performance"],
+        cases = [["--rig-clip-check", "--locomotion", "--secondary"],
+                 ["--rig-clip-check", "--locomotion", "--performance"],
                  ["--rig-clip-check", "--locomotion", "--study", "--phonemes"],
                  ["--rig-clip-check", "--locomotion", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--study", "--portrait", "--fixed"],

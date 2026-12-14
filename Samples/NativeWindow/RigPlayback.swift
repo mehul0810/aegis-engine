@@ -33,12 +33,13 @@ final class RigPlayback {
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
-         performance: Bool, phonemes: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
-                                   performance: performance, phonemes: phonemes, walk: imported?.clip)
+                                   performance: performance, phonemes: phonemes, secondary: secondary,
+                                   fixed: fixed, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
