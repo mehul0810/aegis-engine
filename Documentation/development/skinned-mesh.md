@@ -141,6 +141,28 @@ distance divided by cycle length. Fade time advances in seconds even if
 a step is blocked. An invalid update preserves the previous phase and pose.
 Use a separate clip for reversing or stepping sideways.
 
+### Transfer to the longer-legged figure
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --volume --long-legs
+
+`SkeletalClip.retargeted(to:maximumJoints:maximumKeyframes:)` creates a
+bounded new take offline or at load. Use rigid source and destination
+skeletons with matching joint IDs, order, parent links and directions of
+nonzero local bind offsets. A changed bind pose needs a new skeleton ID.
+The transfer applies each key's rotation relative to its old bind frame
+in the destination bind frame. Local translation deltas stay in metres.
+An incompatible take returns nil. Keep the prior binding and clip together
+until a new set is admitted.
+
+`--long-legs` transfers the original takes and fits the corresponding
+second bind mesh. The two leg segments each change from 450 to 472.5 mm.
+The lab refits feet and hands after transfer. Compare accepted root digests
+with the original course and check each segment within 0.1 mm. The
+transfer timer covers only clip conversion, excluding file reads, mesh
+construction, stage setup and rendering. This pair does not establish
+support for unrelated skeleton naming, arbitrary rest axes or general
+humanoid mapping.
+
 ### Reproduce the diagnostic walk pack
 
 The original mannequin, jacket maps, bind weights and sampled walk are

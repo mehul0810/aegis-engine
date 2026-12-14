@@ -226,3 +226,42 @@ extension SkeletalTransitionTests {
         XCTAssertEqual(player.pose.locals, b.sample(at: 0.5)?.locals)
     }
 }
+
+extension SkeletalTransitionTests {
+    func testProportionalRigTransferUsesBindRelativeRotationsAndRejectsIncompatibleChains() throws {
+        let (source, _, scaled) = try transitionFixture()
+        let spin = simd_quatf(angle: 0.62, axis: [0,0,1])
+        let bias = simd_quatf(angle: 0.35, axis: [0,1,0])
+        let key = try XCTUnwrap(Skeleton.Transform(translation: [1,0,0], rotationXYZW: spin.vector))
+        let clip = try XCTUnwrap(SkeletalClip(skeleton: source, durationSeconds: 1, tracks: [
+            .init(jointIndex: 1, keyframes: [.init(timeSeconds: 0, transform: source.joints[1].restLocal),
+                                            .init(timeSeconds: 1, transform: key)])
+        ], maximumKeyframes: 2))
+        func rig(id: UInt64 = 88, parent: Int = 1, jointID: UInt32 = 20,
+                 axis: SIMD3<Float> = [1.3,0,0]) throws -> Skeleton {
+            let offset = try XCTUnwrap(Skeleton.Transform(translation: axis, rotationXYZW: bias.vector))
+            return try XCTUnwrap(Skeleton(id: id, joints: [
+                source.joints[0], .init(id: jointID, parentIndex: 0, restLocal: offset),
+                .init(id: 30, parentIndex: parent, restLocal: source.joints[2].restLocal)
+            ], maximumJoints: 3))
+        }
+        let target = try rig()
+        XCTAssertNil(clip.retargeted(to: target, maximumJoints: 2, maximumKeyframes: 2))
+        XCTAssertNil(clip.retargeted(to: target, maximumJoints: 3, maximumKeyframes: 1))
+        XCTAssertNil(scaled.retargeted(to: target, maximumJoints: 3, maximumKeyframes: 2))
+        for bad in try [rig(id: source.id), rig(parent: 0), rig(jointID: 27), rig(axis: [0,1,0])] {
+            XCTAssertNil(clip.retargeted(to: bad, maximumJoints: 3, maximumKeyframes: 2))
+        }
+        let result = try XCTUnwrap(clip.retargeted(to: target, maximumJoints: 3, maximumKeyframes: 2))
+        for i in 0...60 {
+            let time = Double(i) / 60
+            let frame = try XCTUnwrap(result.sample(at: time))
+            XCTAssertEqual(frame.skeletonID, target.id)
+            XCTAssertEqual(frame.locals[1].translation.x, 1.3, accuracy: 0.0001)
+            let expected = simd_quatf(angle: 0.62 * Float(time), axis: [0,0,1])
+            let actual = bias.inverse * simd_quatf(vector: frame.locals[1].rotationXYZW)
+            let relative = expected.inverse * actual
+            XCTAssertLessThan(2 * atan2(simd_length(relative.imag), abs(relative.real)), 0.001)
+        }
+    }
+}

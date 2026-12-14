@@ -1,5 +1,6 @@
 import AegisCore
 import AegisMetal
+import Dispatch
 import simd
 
 /// Original Y-up diagnostic figure. The controller owns displacement, heading
@@ -45,6 +46,7 @@ struct RigMotion {
     static let delta = 1.0 / 60
     let rig: Skeleton
     let keyCount: Int
+    let transferMS: Double
     let curb: Bool
     static let edge: Float = 0.90
     static let rise: Float = 0.10
@@ -161,20 +163,27 @@ struct RigMotion {
         return clip
     }
 
-    static func skeleton() throws -> Skeleton {
+    static func skeleton(longLegs: Bool = false) throws -> Skeleton {
         let joints = try Bone.allCases.map { bone -> Skeleton.Joint in
-            guard let local = Skeleton.Transform(translation: bone.bind.1) else { throw RenderError.resources }
+            var offset = bone.bind.1
+            if longLegs {
+                switch bone {
+                case .hips, .leftKnee, .rightKnee, .leftAnkle, .rightAnkle: offset.y *= 1.05
+                default: break
+                }
+            }
+            guard let local = Skeleton.Transform(translation: offset) else { throw RenderError.resources }
             return .init(id: UInt32(bone.rawValue), parentIndex: bone.bind.0?.rawValue, restLocal: local)
         }
-        guard let skeleton = Skeleton(id: 14080, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
+        guard let skeleton = Skeleton(id: longLegs ? 14081 : 14080, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
         return skeleton
     }
 
-    init(curb: Bool, course: Course, walk: SkeletalClip? = nil) throws {
+    init(curb: Bool, course: Course, longLegs: Bool, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
         let skeleton = try Self.skeleton()
-        let clips = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
+        let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
                 // key count do not rule out a scaled limb late in the clip.
@@ -191,10 +200,19 @@ struct RigMotion {
             }
             return try Self.clip(motion, rig: skeleton)
         }
-        guard let playback = SkeletalClipPlayer(skeleton: skeleton, clips: clips,
+        let destination = try Self.skeleton(longLegs: longLegs)
+        let transferStart = DispatchTime.now().uptimeNanoseconds
+        let clips = try originals.map { original in
+            guard longLegs else { return original }
+            guard let transferred = original.retargeted(to: destination, maximumJoints: 24, maximumKeyframes: 256)
+            else { throw RenderError.badCommand("Incompatible body proportions") }
+            return transferred
+        }
+        transferMS = longLegs ? Double(DispatchTime.now().uptimeNanoseconds - transferStart) / 1e6 : 0
+        guard let playback = SkeletalClipPlayer(skeleton: destination, clips: clips,
                                                 maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
-        rig = skeleton
+        rig = destination
         player = playback
         pose = playback.pose
         uncorrected = playback.pose

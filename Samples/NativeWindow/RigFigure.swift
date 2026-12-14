@@ -46,6 +46,15 @@ enum RigFigure {
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
         var influences: [SkinBinding.Influences] = []
+        // The second bind mesh lengthens only the two leg segments.
+        // Both figures retain the original shoe depth, sole and hand offsets.
+        let hipHeight = rig.joints[Bone.hips.rawValue].restLocal.translation.y
+        func height(_ y: Float) -> Float {
+            guard hipHeight != 0.9 else { return y }
+            if y <= 0 { return y }
+            if y < 0.9 { return y * (hipHeight / 0.9) }
+            return y + (hipHeight - 0.9)
+        }
         let sides = 16
         let columns = sides + 1
         // A reciprocal square root can round a cardinal component above 1.
@@ -65,7 +74,7 @@ enum RigFigure {
                 for j in 0...sides {
                     let theta = Float(j % sides) * 2 * .pi / Float(sides)
                     let c = cos(theta), s = sin(theta)
-                    func point(_ r: Ring) -> V { [x + r.rx*c, r.y, r.z + r.rz*s] }
+                    func point(_ r: Ring) -> V { [x + r.rx*c, height(r.y), r.z + r.rz*s] }
                     let tangent = unit(V(-ring.rx*s, 0, ring.rz*c))
                     let up = point(rings[min(i+1, rings.count-1)]) - point(rings[max(i-1,0)])
                     let normal = unit(simd_cross(up, tangent))

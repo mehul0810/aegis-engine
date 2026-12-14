@@ -731,6 +731,22 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotEqual(rigid["surfaces"], linear["surfaces"])
         self.assertLessEqual(rigid["positionError"], 0.0001)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_retarget_preserves_root_and_contacts(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        base, tall = play(), play("--long-legs")
+        self.assertEqual(base["rootSHA256"], tall["rootSHA256"])
+        self.assertNotEqual(base["poseSHA256"], tall["poseSHA256"])
+        self.assertAlmostEqual(tall["legSegment"], 1.05 * base["legSegment"], places=5)
+        self.assertLessEqual(tall["boneLengthError"], 0.0001)
+        self.assertLessEqual(tall["stanceDrift"], 0.002)
+        self.assertLessEqual(tall["handError"], 0.003)
+        self.assertEqual(tall["poseSHA256"], play("--long-legs", "--slow", "--fixed")["poseSHA256"])
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],

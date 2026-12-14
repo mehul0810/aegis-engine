@@ -18,10 +18,12 @@ struct RigMeasurements: Encodable {
     var cameraStep: Float = 0, cameraDelta: Float = 0
     var positionError: Float = 0, basisError: Float = 0
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
-    var poseSHA256 = ""
+    var poseSHA256 = "", rootSHA256 = ""
+    var transferMS = 0.0
     var slow = false, curb = false, warm = false, fixed = false
     var course = "legacy"
     var volume = false
+    var legSegment: Float = 0, boneLengthError: Float = 0
     var footTiltError: Float = 0
     var strideError = 0.0
     private var extended: Bool { course != "legacy" }
@@ -58,7 +60,7 @@ struct RigMeasurements: Encodable {
             && plant <= 0.002 && penetration <= 0.002 && clearance >= 0.05 && uncontrolled > 0.02 && plants > 0
             && jointStep <= 0.09 && rotationStep <= 0.3 && rootStep <= 0.025
             && cameraStep <= 0.025 && cameraDelta <= 0.004
-            && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
+            && boneLengthError <= 0.0001 && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
             && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
@@ -83,6 +85,12 @@ struct RigMeasurements: Encodable {
             guard delta.isFinite, dot.isFinite else { throw RenderError.resources }
             jointStep = max(jointStep, delta)
             rotationStep = max(rotationStep, 2 * acos(min(1, abs(dot))))
+        }
+        for tip in [RigMotion.Bone.leftKnee, .leftAnkle, .rightKnee, .rightAnkle] {
+            let joint = tip.rawValue
+            guard let parent = motion.rig.joints[joint].parentIndex else { throw RenderError.resources }
+            let length = simd_distance(current[parent].columns.3, current[joint].columns.3)
+            boneLengthError = max(boneLengthError, abs(length - legSegment))
         }
         if motion.curb || motion.extended {
             let holding = (370...415).contains(motion.sampleTime)
@@ -220,7 +228,9 @@ extension RigLab {
         result.vertices = binding.mesh.vertices.count
         result.indices = binding.mesh.indices.count
         result.joints = binding.skeleton.joints.count
+        result.legSegment = binding.skeleton.id == 14081 ? 0.4725 : 0.45
         result.keys = lab.initial.keyCount
+        result.transferMS = lab.initial.transferMS
         result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
 
         @MainActor func draw(_ slot: Int) throws -> (Data, Double) {
@@ -269,7 +279,7 @@ extension RigLab {
         var step = SIMD3<Float>.zero
         let stride = lab.slow ? 2 : 1
         var anchors = [Int: simd_float4x4]()
-        var hash = SHA256()
+        var hash = SHA256(), rootHash = SHA256()
         for i in 0...(lab.initial.end * stride) {
             if i > 0 {
                 let before = DispatchTime.now().uptimeNanoseconds
@@ -286,6 +296,7 @@ extension RigLab {
             eye = session.snapshot.eye
             if i.isMultiple(of: stride) {
                 guard let globals = current.rig.globalMatrices(for: current.pose) else { throw RenderError.resources }
+                withUnsafeBytes(of: globals[0]) { rootHash.update(bufferPointer: $0) }
                 globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
             }
             if i.isMultiple(of: 24 * stride) {
@@ -306,6 +317,7 @@ extension RigLab {
         guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
               try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
+        result.rootSHA256 = rootHash.finalize().map { String(format: "%02x", $0) }.joined()
         result.poseSHA256 = hash.finalize().map { String(format: "%02x", $0) }.joined()
         func percentile(_ values: [Double], _ p: Double) -> Double {
             values.sorted()[Int(ceil(Double(values.count) * p)) - 1]

@@ -190,3 +190,52 @@ public struct SkeletalClipPlayer: Sendable {
         return true
     }
 }
+
+extension SkeletalClip {
+    /// Transfer a rigid take between compatible rigs with different segment
+    /// lengths. Joint IDs, order, parents and local bone axes must match.
+    /// Motion is relative to each bind pose. Local translation deltas stay
+    /// in metres. The caller refits contacts after sampling the new take.
+    public func retargeted(to target: Skeleton, maximumJoints: Int, maximumKeyframes: Int) -> Self? {
+        guard skeleton.joints.count <= maximumJoints, keyframeCount <= maximumKeyframes,
+              skeleton.joints.count == target.joints.count,
+              skeleton.id != target.id || skeleton.joints == target.joints else { return nil }
+        let one = SIMD3<Float>(repeating: 1)
+        for (source, destination) in zip(skeleton.joints, target.joints) {
+            guard source.id == destination.id, source.parentIndex == destination.parentIndex,
+                  source.restLocal.scale == one, destination.restLocal.scale == one else { return nil }
+            if source.parentIndex != nil {
+                let a = source.restLocal.translation, b = destination.restLocal.translation
+                if a != b {
+                    guard simd_length(a).isFinite, simd_length(b).isFinite,
+                          simd_length(a) > 0, simd_length(b) > 0,
+                          simd_distance(simd_normalize(a), simd_normalize(b)) < 0.0001 else { return nil }
+                }
+            }
+        }
+
+        var output: [Track] = []
+        output.reserveCapacity(tracks.count)
+        for track in tracks {
+            let joint = track.jointIndex
+            let source = skeleton.joints[joint].restLocal
+            let destination = target.joints[joint].restLocal
+            let toBind = simd_quatf(vector: destination.rotationXYZW)
+                * simd_quatf(vector: source.rotationXYZW).inverse
+            var keys: [Keyframe] = []
+            keys.reserveCapacity(track.keyframes.count)
+            for key in track.keyframes {
+                let pose = key.transform
+                let offset = pose.translation - source.translation
+                let rotation = toBind * simd_quatf(vector: pose.rotationXYZW)
+                guard pose.scale == one,
+                      let local = Skeleton.Transform(translation: destination.translation + offset,
+                                                     rotationXYZW: rotation.vector) else { return nil }
+                keys.append(.init(timeSeconds: key.timeSeconds, transform: local))
+            }
+            output.append(.init(jointIndex: joint, keyframes: keys))
+        }
+        return Self(skeleton: target, durationSeconds: durationSeconds, tracks: output,
+                    maximumKeyframes: maximumKeyframes)
+    }
+}

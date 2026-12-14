@@ -30,16 +30,16 @@ final class RigPlayback {
     }
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
-         volume: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         volume: Bool, longLegs: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.fixed = fixed
-        let motion = try RigMotion(curb: curb, course: course, walk: imported?.clip)
+        let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
-            let author = try RigFigure.binding(motion.rig)
+            let author = try RigFigure.binding(RigMotion.skeleton())
             guard imported.binding.mesh == author.mesh,
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
-            binding = imported.binding
+            binding = try longLegs ? RigFigure.binding(motion.rig) : imported.binding
         } else {
             binding = try RigFigure.binding(motion.rig)
         }
