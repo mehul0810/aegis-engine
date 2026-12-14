@@ -225,16 +225,18 @@
     {
       "id": "axis_aligned_interior_geometry",
       "area": "simulation",
-      "summary": "Core can construct a ground-floor room with a doorway in any of its four axis-aligned walls and provide wall rectangles to the lab pedestrian collision path.",
+      "summary": "The room sample pairs two doorway orientations with collision, navigation and rendering across a rebase. Core can construct a ground-floor room with a doorway in any of its four axis-aligned walls and provide wall rectangles to the lab pedestrian collision path.",
       "limitations": "This is not a general interior, physics, navigation, or rendering system. StreetPack keeps its original X-facing lab-only wire format; the initializer rejects dimensions or Float coordinates that cannot represent the walls and opening.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomTraversal.swift",
         "Sources/Core/StreetInterior.swift",
         "Sources/Core/Simulation.swift",
         "Tests/Unit/StreetInteriorTests.swift",
         "Documentation/development/street-pack.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math"
       ]
@@ -465,9 +467,11 @@
     {
       "id": "large_world_position_math",
       "area": "world",
-      "summary": "WorldPosition stores finite absolute metres in Double precision and converts to caller-budgeted local Float coordinates. The street sector window and generic scene snapshots have separate game-selected origin paths.",
+      "summary": "The room restores a distant entity once under a changed origin. WorldPosition stores finite absolute metres in Double precision and converts to caller-budgeted local Float coordinates. The street sector window and generic scene snapshots have separate game-selected origin paths.",
       "limitations": "Finite floating-point precision applies at extreme coordinates. Simulation and generic-scene sector continuity, physical residency and representative traversal remain open.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomPersistence.swift",
         "Sources/Core/WorldPosition.swift",
         "Tests/Unit/WorldPositionTests.swift",
         "Documentation/adr/0025-game-defined-world-coordinates.md",
@@ -476,8 +480,8 @@
         "Examples/SceneDocumentConsumer/main.swift",
         "Tests/Unit/RenderSceneSnapshotTests.swift"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math"
       ]
@@ -485,30 +489,34 @@
     {
       "id": "bounded_metal_cube_array_upload",
       "area": "rendering",
-      "summary": "AegisMetal creates bounded mipmapped RGBA8 cube-array textures from exact-sized faces in Metal slice order, with linear or sRGB interpretation.",
+      "summary": "The room samples two probe slots and retains the previous upload on rejection. AegisMetal creates bounded mipmapped RGBA8 cube-array textures from exact-sized faces in Metal slice order, with linear or sRGB interpretation.",
       "limitations": "This synchronous upload uses shared storage, reports logical texel bytes rather than driver allocation, and filters each cube face independently. It does not capture scenes, manage probe lifetimes or provide seam-aware filtering.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomProbes.swift",
         "Sources/Render/CubeArrayTexture.swift",
         "Sources/Render/MaterialMipChain.swift",
         "Tests/Rendering/CubeArrayTextureTests.swift",
         "Documentation/adr/0082-bounded-cube-array-upload.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": ["core_math"]
     },
     {
       "id": "queued_hdr_lighting_lookup",
       "area": "lighting",
-      "summary": "AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.",
+      "summary": "The room relights a crop using a same-command lookup and verifies denied update retention. AegisMetal updates a reusable bounded RGBA16Float lookup texture with a trusted consumer compute kernel and finite float4 parameters.",
       "limitations": "The caller encodes and reads on one retaining command from the owning queue. The pass exposes no historical texture versions, cross-queue synchronization, lighting model or projection policy. Logical bytes exclude driver alignment.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomLookup.swift",
         "Sources/Render/HDRLightingLookupPass.swift",
         "Tests/Rendering/HDRLightingLookupPassTests.swift",
         "Documentation/adr/0083-queued-hdr-lighting-lookup.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math"
       ]
@@ -516,15 +524,17 @@
     {
       "id": "rectangular_opening_diffuse_visibility",
       "area": "lighting",
-      "summary": "Core computes normalized diffuse visibility of a double-sided rectangular opening, clipping its visible polygon at the receiver horizon before spherical edge integration.",
+      "summary": "The room scales lighting using a doorway integral checked against quadrature. Core computes normalized diffuse visibility of a double-sided rectangular opening, clipping its visible polygon at the receiver horizon before spherical edge integration.",
       "limitations": "This CPU geometry reference excludes scene blockers, material transport and interreflection. The caller supplies finite orthogonal axes and a unit receiving normal; invalid or coplanar queries return zero.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomOpening.swift",
         "Sources/Core/RectangularLightOpening.swift",
         "Tests/Unit/RectangularLightOpeningTests.swift",
         "Documentation/adr/0081-rectangular-opening-diffuse-visibility.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": ["core_math"]
     },
     {
@@ -601,10 +611,10 @@
     {
       "id": "production_physics",
       "area": "simulation",
-      "summary": "Experimental Jolt worlds support primitive and cooked collision, virtual capsule traversal, post-step contacts, four-wheel raycast vehicles, swing-twist ragdolls with local pose blending, authored fracture and compliant props. Optional box detail and sector streaming share a sample pressure plan. An opt-in coordinator accepts synchronized GPU, CPU, storage and thermal inputs and offers adjacent renderer ranks with caller-owned overlap reservations. Adaptive workers and pre-funded scratch overflow are opt-in. Point traces can exclude one live body, and wind-relative vehicle loads are available as caller-applied impulses.",
+      "summary": "Integration covers a cooked room floor, capsule traversal and recoverable Swift body admission only. Experimental Jolt worlds support primitive and cooked collision, virtual capsule traversal, post-step contacts, four-wheel raycast vehicles, swing-twist ragdolls with local pose blending, authored fracture and compliant props. Optional box detail and sector streaming share a sample pressure plan. An opt-in coordinator accepts synchronized GPU, CPU, storage and thermal inputs and offers adjacent renderer ranks with caller-owned overlap reservations. Adaptive workers and pre-funded scratch overflow are opt-in. Point traces can exclude one live body, and wind-relative vehicle loads are available as caller-applied impulses.",
       "limitations": "Callers serialize whole ticks. Scratch snapshots report reservations, peaks and local denials, excluding RSS. Eight 16 MiB scratch slots cover worlds and optional overflow stacks, excluding other allocations. Exhausting the final stack can terminate the process. Dense contact failure and global factory coexistence remain unresolved. Up to 16 virtual characters use world-Y gravity. Character and joint worlds cannot be cloned. Vehicles sample stationary and kinematic roads. Visual blending, one-axis compliance and authored fragments do not provide active animation drives or general deformable bodies. Point traces exclude virtual characters and approximate curved flight. Vehicle handling, optional work estimates, pool latency and production routes remain unqualified.",
       "evidence": [
-        "Documentation/architecture/runtime-plan.md",
+        "Documentation/development/room-route.md",
         "Sources/Physics/Swift/PhysicsWorld.swift",
         "Sources/Physics/CBridge/AegisPhysicsBridge.cpp",
         "Documentation/adr/0168-cooked-physics-and-wheel-contacts.md",
@@ -621,8 +631,8 @@
         "Samples/NativeWindow/InteractionSimulation.swift",
         "Documentation/adr/0176-expire-stale-adaptive-telemetry.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math",
         "job_system"
@@ -631,11 +641,13 @@
     {
       "id": "platform_capability_detection",
       "area": "platform",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "The native hardware report queries GPU capabilities, memory, active logical CPUs, OS, thermal state and display. The adaptive report separates OS API availability, device support and starting cadence limits.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The room uses device events with an injected direct-render fallback. The native hardware report queries GPU capabilities, memory, active logical CPUs, OS, thermal state and display. The adaptive report separates OS API availability, device support and starting cadence limits.",
       "limitations": "These are point-in-time facts. A Metal 4 queue needs a separate bound diagnostic. The report does not establish delivered FPS, storage performance or a qualified rendering path.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomSelection.swift",
         "Sources/Platform/NativeStreetApp.swift",
         "Sources/Render/RenderCapacity.swift",
         "Sources/Platform/NativeHardwareReport.swift",
@@ -734,11 +746,13 @@
     {
       "id": "production_asset_pipeline",
       "area": "assets",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "A bounded static glTF/GLB subset, experimental binary mesh formats, matched synthetic reports, and one Blender-exported synthetic storefront fixture form an initial asset pipeline.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The native room integrates repeat Blender export, static compilation, material checks and failed reload retention. A bounded static glTF/GLB subset, experimental binary mesh formats, matched synthetic reports, and one Blender-exported synthetic storefront fixture form an initial asset pipeline.",
       "limitations": "The importer is not general glTF; the Blender path accepts only its embedded glTF JSON output, and the fixture does not qualify a general artist workflow. Finite glTF normalTexture.scale values and bounded core emissiveFactor values are stored as material data and applied at runtime; unsupported textures/extensions, values outside the documented ranges and out-of-Float-range normal strengths remain unsupported. Emission does not light other surfaces. Vertex COLOR_0, compression, LOD, animation, shared cross-file material lifecycle, representative art and production content pipelines remain open. Synthetic readback verifies normal strength and emissive factors change rendered pixels, but does not establish representative visual quality, indirect light transport or isolated cost.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomRoute.swift",
         "Sources/Assets/GLTFStaticMeshCompiler.swift",
         "Documentation/development/static-mesh.md",
         "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
@@ -1014,9 +1028,11 @@
     {
       "id": "snapshot_atmosphere",
       "area": "atmosphere",
-      "summary": "Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading. Optional camera state smooths exposure, integrates wetting and drying separately, suppresses enclosed rain immediately and resets history on cuts.",
+      "summary": "The room replays enclosed and outdoor rain offscreen while environment presentation remains pending. Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading. Optional camera state smooths exposure, integrates wetting and drying separately, suppresses enclosed rain immediately and resets history on cuts.",
       "limitations": "One homogeneous setting applies to the entire view. The caller supplies enclosure and exposure. The rain signal does not render particles. Sky scattering and visual acceptance remain open.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomAtmosphere.swift",
         "Sources/Core/SceneAtmosphere.swift",
         "Tests/Unit/SceneAtmosphereTests.swift",
         "Sources/Render/SceneSnapshotEnvironment.swift",
@@ -1141,11 +1157,13 @@
     {
       "id": "qualified_technique_discovery_contract",
       "area": "core",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "A bounded, versioned Core registry contract validates technique requirements and chooses only qualified paths or explicitly opted-in experiments, returning a machine-readable reason with engine, workload, and hardware-scope provenance.",
-      "limitations": "The contract does not provide production technique entries, feed renderer or residency decisions, or establish physical hardware qualification. The existing hardware adapter queries native facts; callers must supply current resource, revision, workload, and matching hardware-scope evidence.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "A session-local room registry selects scheduled or direct rendering with matched readback. A bounded, versioned Core registry contract validates technique requirements and chooses only qualified paths or explicitly opted-in experiments, returning a machine-readable reason with engine, workload, and hardware-scope provenance.",
+      "limitations": "The contract does not provide production technique entries, drive default renderer or residency decisions, or establish physical hardware qualification. The existing hardware adapter queries native facts; callers must supply current resource, revision, workload, and matching hardware-scope evidence.",
       "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomSelection.swift",
         "Sources/Core/TechniqueDiscovery.swift",
         "Tests/Unit/TechniqueCatalogTests.swift",
         "Documentation/adr/0144-versioned-technique-discovery-contract.md",

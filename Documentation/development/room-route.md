@@ -1,0 +1,70 @@
+# Native room route
+
+This opt-in sample owns a six-metre room, adjoining slab and deterministic camera path.
+Run from the repository root on a Metal Mac with Blender installed.
+
+```sh
+swift build -c release --force-resolved-versions -j 2
+python3 Scripts/test-room-route.py /Applications/Blender.app/Contents/MacOS/Blender .build/release
+```
+
+The script starts two factory-clean Blender processes, compares SHA-256 for GLB,
+embedded glTF and cooked output, then runs the native demo offscreen. To check
+presentation separately, keep a disposable export and run without the offscreen flag.
+
+```sh
+work=$(mktemp -d)
+/Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python Scripts/export-route-room.py -- "$work/room"
+.build/release/aegis-benchmark --compile-static-gltf "$work/room/room.gltf" "$work/room/room.mesh.json"
+.build/release/aegis-demo --room-route-check "$work/room/room.mesh.json"
+```
+
+## Acceptance and limits
+
+These observations apply to the engine sample on an M1 Max, macOS 27.0.1,
+640 by 360 SDR Metal readback. Frame equality is within a run. Machine-dependent
+timings and hashes are diagnostics. No independent consumer qualification,
+display quality, throughput or default renderer change follows from this check.
+
+1. **Static assets (#6).** Blender 5.3 generated the original geometry. The
+   existing storefront conversion removes unsupported exporter metadata before
+   compilation. The pack has 192 vertices and three ranges of 180, 72 and 36
+   indices. A malformed pack leaves the same renderer and identical frame.
+   Only the supported static subset is exercised.
+2. **Platform (#158).** Report Metal 4 OS availability and device support
+   separately. An ordinary Metal event gates the scheduled draw. Injecting its
+   absence selects the direct draw with identical pixels. This does not run Metal 4.
+3. **Selection (#132).** A temporary registry selects a real draw using the
+   executable digest, reference frame, OS and device identity. Missing, stale,
+   hardware-mismatched and unavailable-resource cases require explicit rejection
+   reasons and identical fallback output. One trial per path exercises the
+   selection contract only. It cannot establish a speedup or qualify a rollout.
+4. **Interior (#145).** Two orientations and two origins exercise the centre
+   and both sides of the doorway at camera height. Check mesh triangles,
+   rigid-body rays, navigation and rendered views through the opening.
+   The ground-plane model excludes overhead clearance.
+5. **Coordinates (#71, #88).** Destroy the runtime entity, reload sector 901
+   under a shifted origin, preserve ID 700, tick and exact absolute position,
+   and reject a duplicate. Mesh resources remain loaded in this process.
+6. **Physics (#13).** Match all 120 capsule ticks on the cooked floor against
+   an uninterrupted run. Reject body eight at the seven-body Swift limit and
+   reuse the released slot. Native exhaustion and fatal paths remain untested.
+7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
+   128 by 128 midpoint integral within 0.002. The directional light changes the
+   interior readback. Disabled means zero contribution. GI is outside scope.
+8. **Probes (#7).** Check 36 linear RGB samples across two authored slots, six
+   faces and three mip levels within 0.01. A short replacement must leave the
+   probe samples and rendered room unchanged.
+9. **Lookup (#7).** A compute pass supplies a 2 by 2 RGBA16Float table to a
+   fragment pass in the same command buffer. Compare all 1,024 pixels of a
+   linearized 8-bit SDR room crop against linear-light multiplication within 0.01 per RGB channel.
+   A nonfinite update retains the exact image and a valid update changes it.
+10. **Atmosphere (#84).** Reuse the route's storm at tick 32. Enclosure stops
+    rain immediately. Haze and wetness fall indoors and rise outside. Cuts
+    reset both. Replay six readbacks exactly and isolate haze and wetness with
+    separate controls. The earlier environment presentation gate remains open.
+
+The December 14 local release run used Blender 5.3.0. Both clean builds yielded
+pack SHA-256 `b7c0d530faeaadcc432bbb5fb42d03747f0fdce4b53daf4614325ac4b8bbdf40`.
+The visible launch timed out waiting for a positive drawable presentation time.
+The window reported visible. Only the offscreen Metal checks passed.

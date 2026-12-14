@@ -130,9 +130,11 @@ final class ContinuityRoute {
         return result
     }
 
-    func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false) async throws -> Data {
+    func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false,
+              ready: (any MTLEvent)? = nil) async throws -> Data {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
+        if let ready { try frame.wait(for: ready, value: 1) }
         let width = targets.width, height = targets.height
         let pass = targets.makeRenderPassDescriptor()
         let stats = try scheduled
@@ -348,13 +350,13 @@ final class ContinuityRoute {
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
     }
 
-    static func run() throws {
+    static func run(room: URL? = nil) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         var result: Result<Void, Error>?
         Task { @MainActor in
             do {
-                try await sessions(visible: true)
+                try await sessions(visible: true, room: room)
                 result = .success(())
             } catch { result = .failure(error) }
             app.stop(nil)
@@ -372,11 +374,12 @@ final class ContinuityRoute {
 extension ContinuityRoute {
     private enum StartupFault: Error { case injected }
 
-    static func sessions(visible: Bool, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false) async throws {
-        let visual = checkpoint == nil ? try RouteVisualCheck(export: export) : nil
+    static func sessions(visible: Bool, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false,
+                         room: URL? = nil) async throws {
+        let visual = checkpoint == nil && room == nil ? try RouteVisualCheck(export: export) : nil
         var mismatches = Set<String>()
         let owner = RuntimeSession<ContinuityRoute>()
-        for cycle in 0..<(checkpoint == nil ? 2 : 1) {
+        for cycle in 0..<(checkpoint == nil && room == nil ? 2 : 1) {
             let started = CACurrentMediaTime()
             let lane = OSAllocatedUnfairLock<(PhysicsWorld, PhysicsBody)?>(initialState: nil)
             let meshes = OSAllocatedUnfairLock<[SceneRenderMesh]?>(initialState: nil)
@@ -431,7 +434,8 @@ extension ContinuityRoute {
                     throw RenderError.resources
                 } catch RuntimeSession<ContinuityRoute>.StartError.busy(.running) { }
                 retained = try runtime.retainResource(route.targets)
-                try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle)
+                if let room { try await RoomRoute(host: route).run(pack: room) }
+                else { try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle) }
                 mismatches.formUnion(route.mismatches)
                 let frame = try route.renderer.beginFrame()
                 guard let fence = route.renderer.device.makeSharedEvent() else { throw RenderError.resources }

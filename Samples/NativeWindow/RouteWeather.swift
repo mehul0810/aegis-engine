@@ -13,9 +13,8 @@ struct RouteWeather: Equatable {
         return 7.5 * 7.5 / (2 * deceleration) <= 4
     }
 
-    init(tick: Int, hit: WorldPosition, sector: WorldSectorManifest) throws {
-        guard sector.contains(hit),
-              let dry = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
+    static func stormSample(tick: Int) throws -> (SceneAtmosphereProfile, EnvironmentState) {
+        guard let dry = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
                                            rainPermille: 0, wetnessPermille: 0),
               let rain = EnvironmentWeather(windXCentimetersPerSecond: 120, windZCentimetersPerSecond: 0,
                                             rainPermille: 1000, wetnessPermille: 900),
@@ -26,7 +25,12 @@ struct RouteWeather: Equatable {
               let storm = SceneAtmosphereProfile.Endpoint(dayHazeColor: [0.25, 0.3, 0.35], nightHazeColor: .zero,
                                                          extinctionPerMeter: 0.065) else { throw RenderError.resources }
         let state = timeline.sample(elapsedMilliseconds: UInt64((tick - 1) * 1000 / 60))
-        let profile = SceneAtmosphereProfile(clear: clear, storm: storm)
+        return (SceneAtmosphereProfile(clear: clear, storm: storm), state)
+    }
+
+    init(tick: Int, hit: WorldPosition, sector: WorldSectorManifest) throws {
+        guard sector.contains(hit) else { throw RenderError.resources }
+        let (profile, state) = try Self.stormSample(tick: tick)
         guard let air = profile.sample(state: state, outdoorExposure: 1, daylight: 1) else { throw RenderError.resources }
         atmosphere = air
         gripPermille = 1000 - state.weather.wetnessPermille / 2

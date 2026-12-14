@@ -97,6 +97,10 @@ def export(name, source, out):
     if bpy.ops.export_scene.gltf(filepath=str(glb), export_format="GLB", export_animations=False,
                                  use_selection=True, export_yup=True) != {"FINISHED"}:
         raise ValueError("Could not export glTF")
+    write_static_gltf(name, glb, out)
+
+
+def write_static_gltf(name, glb, out):
     # Blender 5.3 removed GLTF_EMBEDDED. This fixture has no image chunks:
     # transfer its single GLB buffer to a self-contained glTF data URI.
     raw = glb.read_bytes()

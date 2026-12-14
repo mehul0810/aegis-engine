@@ -1,0 +1,57 @@
+import AegisCore
+import AegisMetal
+import AegisPhysics
+import simd
+
+extension RoomRoute {
+    func physics(_ mesh: SceneMesh) async throws {
+        // Cook only the upward triangles of the authored floor submesh.
+        let indices = mesh.indices[mesh.submeshes[2].indexRange].filter {
+            mesh.vertices[Int($0)].normal.y == 1
+        }
+        guard indices.count == 6 else { throw RenderError.badCommand("Missing floor") }
+        let floor = indices.map { mesh.vertices[Int($0)].position }
+        var reference: [SIMD3<Float>] = []
+        for refuse in [false, true] {
+            let world = try PhysicsWorld(maxBodies: 7)
+            try Self.walls(Self.interior(false), world: world, offset: .zero)
+            _ = try world.createStaticMesh(position: .zero, vertices: floor, indices: [0, 1, 2, 3, 4, 5])
+            let actor = try world.createCapsuleCharacter(feet: [0, 0.01, 5], radius: 0.3, cylinderHalfHeight: 0.5)
+            func reserve() throws -> PhysicsBody {
+                try world.createBox(position: [10, 1, 0], halfExtent: [0.2, 0.2, 0.2], motion: .stationary)
+            }
+            let spare = try reserve()
+            var clock = FixedStepClock()
+            for tick in 0..<120 {
+                if tick == 24 {
+                    if refuse {
+                        do {
+                            _ = try reserve()
+                            throw RenderError.badCommand("Unexpected body admission")
+                        } catch PhysicsError.capacityReached { }
+                    }
+                    try world.remove(spare)
+                    _ = try reserve()
+                }
+                guard try host.runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1
+                else { throw RenderError.resources }
+                try world.moveCharacter(actor, horizontalVelocity: [0, 0, tick < 60 ? -4 : 4],
+                                        headingRadians: 0, seconds: 1.0 / 60)
+                try world.step(seconds: 1.0 / 60)
+                let state = try world.characterState(of: actor)
+                let p = state.transform.position
+                guard abs(p.x) < 0.001, abs(p.y) < 0.05, tick < 5 || state.groundState == .onGround,
+                      tick != 59 || p.z < 1.2, tick != 119 || p.z > 4.8 else {
+                    throw RenderError.badCommand("Capsule traversal at \(tick), \(p)")
+                }
+                if refuse {
+                    guard p == reference[tick] else { throw RenderError.badCommand("Lost physics step") }
+                    if [0, 24, 59, 90, 119].contains(tick) {
+                        _ = try await draw(scene(distance: Double(p.z)), display: true)
+                    }
+                } else { reference.append(p) }
+            }
+        }
+        print("Room capsule 120 matched ticks, eighth body refused before native allocation")
+    }
+}

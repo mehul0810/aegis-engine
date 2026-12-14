@@ -56,6 +56,13 @@ do {
         exit(report.status == .passed ? EXIT_SUCCESS : EXIT_FAILURE)
     }
     let routeArguments = Array(CommandLine.arguments.dropFirst())
+    if routeArguments.first == "--room-route-check", routeArguments.count == 2 ||
+        (routeArguments.count == 3 && routeArguments.last == "--offscreen") {
+        let pack = URL(fileURLWithPath: routeArguments[1])
+        if routeArguments.count == 2 { try ContinuityRoute.run(room: pack) }
+        else { try await ContinuityRoute.sessions(visible: false, room: pack) }
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--snapshot-weather-check"] {
         try verifyWeatherMetal()
         exit(EXIT_SUCCESS)
