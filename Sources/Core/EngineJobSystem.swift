@@ -32,19 +32,27 @@ public struct EngineJobSystemConfiguration: Sendable, Equatable {
     public let maximumQueuedJobs: Int
     /// Caller-estimated working-set budget for queued and running operations combined.
     public let maximumOutstandingMemoryBytes: Int
+    /// Slots reserved for user-initiated queued work. Running work and memory
+    /// remain subject to the same limits as all other requests.
+    public let reservedUserInitiatedQueueSlots: Int
+    /// Choose higher QoS ready jobs first, with one oldest-ready dispatch in four.
+    public var prioritizesQoS = false
     /// Enable before constructing the scheduler to time dispatched operations.
     public var measuresExecutionTime = false
 
     public init?(maximumConcurrentJobs: Int, maximumQueuedJobs: Int,
                  maximumOutstandingMemoryBytes: Int = 256 * 1_024 * 1_024,
+                 reservedUserInitiatedQueueSlots: Int = 0,
                  activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount) {
         guard activeProcessorCount > 0,
               (1...min(Self.maximumWorkerCountLimit, activeProcessorCount)).contains(maximumConcurrentJobs),
               (1...Self.maximumPendingQueueLimit).contains(maximumQueuedJobs),
+              (0..<maximumQueuedJobs).contains(reservedUserInitiatedQueueSlots),
               (1...Self.maximumOutstandingMemoryLimit).contains(maximumOutstandingMemoryBytes) else { return nil }
         self.maximumConcurrentJobs = maximumConcurrentJobs
         self.maximumQueuedJobs = maximumQueuedJobs
         self.maximumOutstandingMemoryBytes = maximumOutstandingMemoryBytes
+        self.reservedUserInitiatedQueueSlots = reservedUserInitiatedQueueSlots
     }
 
     /// Uses a conservative worker count and caller-owned queue and memory bounds.
@@ -215,7 +223,7 @@ public final class EngineJobSystem: @unchecked Sendable {
     }
 
     /// Admits a job or fails immediately when the queue or declared memory budget is full.
-    /// Ready jobs preserve submission order; jobs with unresolved dependencies yield to later
+    /// By default ready jobs preserve submission order; jobs with unresolved dependencies yield to later
     /// independent work. A failed dependency prevents the dependent operation from running.
     /// Source-compatible entry point using the documented default working-set estimate.
     /// Pass an explicit estimate for larger or unusually memory-intensive operations. The fallback
@@ -271,9 +279,11 @@ public final class EngineJobSystem: @unchecked Sendable {
             increment(&rejectedCount)
             throw EngineJobSystemError.foreignDependency
         }
-        guard queue.count < configuration.maximumQueuedJobs else {
+        let queueLimit = qos == .userInitiated ? configuration.maximumQueuedJobs :
+            configuration.maximumQueuedJobs - configuration.reservedUserInitiatedQueueSlots
+        guard queue.count < queueLimit else {
             increment(&rejectedCount)
-            throw EngineJobSystemError.queueFull(limit: configuration.maximumQueuedJobs)
+            throw EngineJobSystemError.queueFull(limit: queueLimit)
         }
         guard reservedMemoryBytes <= configuration.maximumOutstandingMemoryBytes - estimatedMemoryBytes else {
             increment(&rejectedCount)
@@ -352,7 +362,7 @@ public final class EngineJobSystem: @unchecked Sendable {
                 dependents[dependency.identifier, default: []].insert(identifier)
                 blocked = true
             }
-            if !blocked { ready.insert(identifier) }
+            if !blocked { ready.insert(identifier, qos: job.qos) }
             scheduleLocked()
         }
         return handle
@@ -467,7 +477,7 @@ public final class EngineJobSystem: @unchecked Sendable {
 
     private func removePending(_ identifier: UInt64) -> Job? {
         guard let job = queue.removeValue(forKey: identifier) else { return nil }
-        ready.remove(identifier)
+        ready.remove(identifier, qos: job.qos)
         for dependency in job.dependencies {
             let parent = dependency.identifier
             dependents[parent]?.remove(identifier)
@@ -500,10 +510,11 @@ public final class EngineJobSystem: @unchecked Sendable {
 
     private func scheduleLocked() {
         guard !isShutDown else { return }
-        while running.count < configuration.maximumConcurrentJobs, let identifier = ready.first {
-            ready.remove(identifier)
+        while running.count < configuration.maximumConcurrentJobs,
+              let identifier = ready.next(prioritized: configuration.prioritizesQoS) {
             // Transfer the reservation to runningMemory without changing the total.
             let job = queue.removeValue(forKey: identifier)!
+            ready.remove(identifier, qos: job.qos)
             let queueWait = nanoseconds(job.enqueuedAt.duration(to: clock.now))
             cumulativeQueueWaitNanoseconds = saturatedAdd(cumulativeQueueWaitNanoseconds, queueWait)
             maximumQueueWaitNanoseconds = max(maximumQueueWaitNanoseconds, queueWait)
@@ -555,7 +566,7 @@ public final class EngineJobSystem: @unchecked Sendable {
                     for child in children {
                         if let waiting = queue[child],
                            waiting.dependencies.allSatisfy({ $0.completion.outcome != nil }) {
-                            ready.insert(child)
+                            ready.insert(child, qos: waiting.qos)
                         }
                     }
                 }
@@ -601,6 +612,43 @@ public final class EngineJobSystem: @unchecked Sendable {
 /// Indexed min-heap of submission IDs. An older job becoming ready takes precedence
 /// over newer pending work. Cancellation removes its entry without leaving tombstones.
 private struct ReadyJobs {
+    private var all = ReadyJobHeap()
+    private var background = ReadyJobHeap()
+    private var utility = ReadyJobHeap()
+    private var urgent = ReadyJobHeap()
+    private var priorityDispatches = 0
+
+    mutating func insert(_ id: UInt64, qos: EngineJobQoS) {
+        all.insert(id)
+        switch qos {
+        case .background: background.insert(id)
+        case .utility: utility.insert(id)
+        case .userInitiated: urgent.insert(id)
+        }
+    }
+
+    mutating func remove(_ id: UInt64, qos: EngineJobQoS) {
+        all.remove(id)
+        switch qos {
+        case .background: background.remove(id)
+        case .utility: utility.remove(id)
+        case .userInitiated: urgent.remove(id)
+        }
+    }
+
+    mutating func next(prioritized: Bool) -> UInt64? {
+        guard let oldest = all.first else { return nil }
+        guard prioritized else { return oldest }
+        if priorityDispatches == 3 {
+            priorityDispatches = 0
+            return oldest
+        }
+        priorityDispatches += 1
+        return urgent.first ?? utility.first ?? background.first
+    }
+}
+
+private struct ReadyJobHeap {
     private var heap: [UInt64] = []
     private var positions: [UInt64: Int] = [:]
     var first: UInt64? { heap.first }

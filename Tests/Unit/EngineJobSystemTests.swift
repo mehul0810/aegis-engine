@@ -566,6 +566,64 @@ final class EngineJobSystemTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(system.metrics.runningJobCount, 0)
     }
 
+    func testPriorityDispatchAndReservedQueueSlots() async throws {
+        actor Recorder {
+            private(set) var order = [Int]()
+            func record(_ index: Int) { order.append(index) }
+        }
+        var configuration = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 7,
+            reservedUserInitiatedQueueSlots: 2, activeProcessorCount: 1))
+        configuration.prioritizesQoS = true
+        let system = EngineJobSystem(configuration: configuration)
+        let gate = JobGate()
+        let started = expectation(description: "blocker started")
+        let blocker = try system.submit(estimatedMemoryBytes: 1) {
+            started.fulfill()
+            await gate.pause()
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let recorder = Recorder()
+        var jobs = [EngineJobHandle<Void>]()
+        for index in 0..<5 {
+            jobs.append(try system.submit(qos: .background, estimatedMemoryBytes: 1) {
+                await recorder.record(index)
+            })
+        }
+        XCTAssertThrowsError(try system.submit(qos: .utility, estimatedMemoryBytes: 1) {}) {
+            XCTAssertEqual($0 as? EngineJobSystemError, .queueFull(limit: 5))
+        }
+        for index in 5..<7 {
+            jobs.append(try system.submit(qos: .userInitiated, estimatedMemoryBytes: 1) {
+                await recorder.record(index)
+            })
+        }
+        XCTAssertThrowsError(try system.submit(qos: .userInitiated, estimatedMemoryBytes: 1) {}) {
+            XCTAssertEqual($0 as? EngineJobSystemError, .queueFull(limit: 7))
+        }
+        jobs[5].cancel()
+        jobs.append(try system.submit(qos: .userInitiated, estimatedMemoryBytes: 1) {
+            await recorder.record(7)
+        })
+        await gate.release()
+        try await blocker.value()
+        for (index, job) in jobs.enumerated() {
+            do {
+                try await job.value()
+                XCTAssertNotEqual(index, 5)
+            } catch is CancellationError {
+                XCTAssertEqual(index, 5)
+            }
+        }
+        let order = await recorder.order
+        XCTAssertEqual(order.count, 7)
+        XCTAssertEqual(Array(order.prefix(2)), [6, 7])
+        XCTAssertEqual(order[2], 0)
+        XCTAssertEqual(Array(order.suffix(4)), [1, 2, 3, 4])
+        XCTAssertEqual(system.metrics.reservedMemoryBytes, 0)
+        await system.shutdown()
+    }
+
     func testUnblockedJobsKeepSubmissionOrderAcrossQoSAndArbitraryCancellation() async throws {
         actor Recorder {
             private(set) var order = [Int]()

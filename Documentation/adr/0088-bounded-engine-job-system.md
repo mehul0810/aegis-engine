@@ -32,3 +32,17 @@ resources used by jobs. Work-stealing, CPU-core placement, execution-time budget
 pressure integration are deferred until representative workloads provide evidence. Running
 operations must check cancellation at bounded intervals. This implementation has not been built
 or tested at the owner's direction, so the capability remains experimental and unverified.
+
+## Optional priority scheduling
+
+A caller can set `prioritizesQoS` before constructing an executor. Three dispatches
+select the highest ready QoS, followed by one oldest ready job. This provides
+progress for older ready work under sustained high-priority load while preserving
+submission order within each QoS. Unresolved dependencies are not ready and do
+not receive a dispatch guarantee until their prerequisites complete.
+
+`reservedUserInitiatedQueueSlots` reserves queue capacity for urgent requests.
+Queue and memory admission stay bounded. Reserved queue slots do not reserve
+memory, preempt running jobs, or guarantee a deadline. A full memory budget can
+reject urgent work. With both options left at their defaults, the executor retains
+its original submission ordering and admission behavior.
