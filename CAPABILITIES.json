@@ -47,17 +47,19 @@
     {
       "id": "bounded_checkpoint_store",
       "area": "assets",
-      "summary": "A serialized owner can publish two checksummed save generations. The native sector sample restores player position, objective and resident sector IDs and migrates a legacy payload.",
+      "summary": "The offscreen snapshot route reconstructs two outbound inspection frames across fresh processes and falls back after a truncated newest generation. A serialized owner can publish two checksummed save generations. The native sector sample restores player position, objective and resident sector IDs and migrates a legacy payload.",
       "limitations": "Private single-writer directory, 64 KiB payload. Process interruption only. No power-loss, concurrent writer, arbitrary entity or independent game guarantee.",
       "evidence": [
+        "Scripts/test-snapshot-restart.py",
+        "Documentation/development/snapshot-route.md",
         "Sources/Assets/CheckpointStore.swift",
         "Tests/Unit/CheckpointStoreTests.swift",
         "Samples/NativeWindow/SectorRoute.swift",
         "Scripts/test-sector-checkpoint.py",
         "Documentation/development/sector-checkpoint.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": []
     },
     {
@@ -363,15 +365,17 @@
     {
       "id": "directional_shadows",
       "area": "rendering",
-      "summary": "The opt-in directional path supports one fixed or texel-snapped map and two texel-snapped maps with either nested coverage or camera-depth fitting and blended selection.",
+      "summary": "A native offscreen projection compares receiver masks for one rigid box proxy at five camera depths against a fixed map. The opt-in directional path supports one fixed or texel-snapped map and two texel-snapped maps with either nested coverage or camera-depth fitting and blended selection.",
       "limitations": "The camera-depth path uses two game-configured ranges and fixed caster padding. An independent opt-in culls static instances against each light clip volume. Mesh and dynamic caster selection, automatic distance selection and production-scene acceptance remain open.",
       "evidence": [
+        "Samples/NativeWindow/RouteLighting.swift",
+        "Documentation/development/snapshot-route.md",
         "Sources/Render/StreetDirectionalShadow.swift",
         "Benchmarks/GPU/ShadowReference.swift",
         "Documentation/adr/0006-directional-shadow-reference.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "pbr_materials_and_hdr"
       ]
@@ -379,17 +383,19 @@
     {
       "id": "diffuse_image_based_lighting",
       "area": "rendering",
-      "summary": "An opt-in bounded equirectangular probe is reduced to nine diffuse spherical-harmonic coefficients for selected material paths. The coefficients can be rotated around world Y without resampling.",
+      "summary": "The sample blends two authored skies at nine weights in a controlled PBR projection and checks translated-view parity offscreen. An opt-in bounded equirectangular probe is reduced to nine diffuse spherical-harmonic coefficients for selected material paths. The coefficients can be rotated around world Y without resampling.",
       "limitations": "The native lab can load bounded linear-sRGB RGBE, and direct renderer clients can crossfade global diffuse coefficients. Specular image lighting, local probe selection, residency, and production environment validation remain open.",
       "evidence": [
+        "Samples/NativeWindow/RouteLighting.swift",
+        "Documentation/development/snapshot-route.md",
         "Sources/Assets/RadianceEnvironmentImage.swift",
         "Documentation/adr/0051-bounded-rgbe-diffuse-input.md",
         "Sources/Render/StreetDiffuseEnvironmentProbe.swift",
         "Documentation/adr/0021-diffuse-image-probe.md",
         "Documentation/architecture/render-capability-audit.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "pbr_materials_and_hdr"
       ]
@@ -703,11 +709,13 @@
     {
       "id": "material_registry_and_multi_material_assets",
       "area": "assets",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The sample replaces a panel under a held frame while checking retained frame and unchanged companion output. Its explicit street projection shares the trim texture upload. Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge.",
       "limitations": "Registered mesh textures can share identical renderer-local uploads. An independent opt-in reuses exact registered material pipelines within one renderer. A physical Metal test verifies in-flight draws across replacement of a whole renderer with a table that reuses a handle. There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
       "evidence": [
+        "Samples/NativeWindow/RouteInterior.swift",
+        "Documentation/development/snapshot-route.md",
         "Sources/Render/SceneMeshTextureUploads.swift",
         "Sources/Render/SceneMeshPipelineCache.swift",
         "Documentation/adr/0054-renderer-local-mesh-pipelines.md",
@@ -830,11 +838,13 @@
     {
       "id": "visual_quality_assurance",
       "area": "tooling",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "Synthetic Metal readbacks and benchmark comparators cover bounded renderer paths.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The native route compares eight fixed offscreen frames across sessions and exports BGRA captures with exact digests. A missing camera cut must fail comparison. Synthetic Metal readbacks and benchmark comparators cover bounded renderer paths.",
       "limitations": "There is no production camera-route capture suite across a complete game, no agent-inspectable gameplay state contract, and no perceptual acceptance corpus.",
       "evidence": [
+        "Scripts/test-route-captures.py",
+        "Documentation/development/snapshot-route.md",
         "Documentation/architecture/render-capability-audit.md",
         "Benchmarks/GPU/main.swift",
         "TESTING.md"
@@ -930,9 +940,11 @@
     {
       "id": "snapshot_working_set",
       "area": "platform",
-      "summary": "The generic macOS host accepts explicit renderer and target limits. Callers can share one Core ledger across the renderer, in-flight frames and overlapping target generations. After submissions drain, an opt-in host can retry once without overlapping target generations when the new heap fits alone.",
+      "summary": "The native sample checks shared-ledger denial at valid sizes, preserves offscreen pixels and retries through a held submission before draining. The generic macOS host accepts explicit renderer and target limits. Callers can share one Core ledger across the renderer, in-flight frames and overlapping target generations. After submissions drain, an opt-in host can retry once without overlapping target generations when the new heap fits alone.",
       "limitations": "Retained textures and other owners keep their charges. A failed retry can leave no current target if the previous extent cannot be restored. Driver overhead, physical pressure and visible resize recovery still need measurement.",
       "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
         "Sources/Platform/NativeSceneSnapshotApp.swift",
         "Sources/Render/SceneSnapshotRenderer.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
@@ -943,8 +955,8 @@
         "Sources/Render/SceneSnapshotRenderTargetSet.swift",
         "Documentation/development/snapshot-recovery-evidence.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "resource_accounting_and_residency",
         "generic_scene_render_snapshots"
@@ -974,9 +986,11 @@
     {
       "id": "snapshot_local_lights",
       "area": "lighting",
-      "summary": "Generic scene snapshots select up to 32 unshadowed point and spot lights per view from 256 candidates. Metal evaluates the selected lights in view-relative coordinates. Optional camera culling rejects range spheres outside the interpolated view before packing.",
+      "summary": "The native interior checks 32 selected emitters, point and spot controls and exact offscreen parity across a camera cut and origin change. Generic scene snapshots select up to 32 unshadowed point and spot lights per view from 256 candidates. Metal evaluates the selected lights in view-relative coordinates. Optional camera culling rejects range spheres outside the interpolated view before packing.",
       "limitations": "Layer selection rejects overflow. The shader evaluates each submitted emitter per fragment. Dense-scene cost, clustered culling, local shadows and authored interior quality remain open.",
       "evidence": [
+        "Samples/NativeWindow/RouteInterior.swift",
+        "Documentation/development/snapshot-route.md",
         "Sources/Core/SceneLocalLight.swift",
         "Sources/Core/RenderSceneSnapshot.swift",
         "Sources/Render/SceneSnapshotEnvironment.swift",
@@ -991,8 +1005,8 @@
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Documentation/development/snapshot-recovery-evidence.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "generic_scene_render_snapshots"
       ]

@@ -172,6 +172,16 @@ do {
         print(String(decoding: try await SectorRoute.verifyAsync(), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
+    if routeArguments == ["--snapshot-route-check", "--record-slot"] ||
+        routeArguments == ["--snapshot-route-check", "--restore-slot"] {
+        let mode = try RouteCheckpoint.Mode.open(record: routeArguments.last == "--record-slot")
+        try await ContinuityRoute.sessions(visible: false, checkpoint: mode)
+        exit(EXIT_SUCCESS)
+    }
+    if routeArguments == ["--snapshot-route-check", "--capture"] {
+        try await ContinuityRoute.sessions(visible: false, export: true)
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--snapshot-route-check", "--offscreen"] {
         try await ContinuityRoute.sessions(visible: false)
         exit(EXIT_SUCCESS)

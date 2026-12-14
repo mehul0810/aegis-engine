@@ -112,8 +112,110 @@ retargeting coverage.
 
 On Apple M1 Max, macOS 27.0.1 (26A434), Swift 6.4, the release executable
 passed two 32-tick offscreen sessions including the final reset comparison.
-The combined ledger peaked at 22,979,384 estimated bytes in each session
+Before the denial test was added the ledger peaked at 22,979,384 estimated bytes per session
 and ended with zero leases. This excludes driver overhead and CPU copies.
 The earlier residency-only measurement above predates the later integrations.
 The windowed attempt timed out with the window occluded. No visible motion,
 presentation cadence or independent game qualification is asserted.
+
+## Integrated route diagnostics
+
+The following checks extend the same 32-tick route. They use only original
+sample meshes, the bundled lane and a two-panel corner with shared painted
+trim. The opt-in route runs these serially on a Metal device. It is a
+diagnostic with synchronous readbacks and no frame-rate target.
+
+```sh
+swift build -c release --force-resolved-versions -j 2
+.build/release/aegis-demo --snapshot-route-check --offscreen
+python3 Scripts/test-snapshot-restart.py .build/release/aegis-demo
+python3 Scripts/test-route-captures.py .build/release/aegis-demo
+```
+
+Use the window command above to require positive presentation timestamps.
+For an inspectable export run the release binary with
+`--snapshot-route-check --capture` in a fresh working directory. It creates
+`aegis-route-captures` exclusively, with tightly packed top-down BGRA8 sRGB
+frames and a JSON digest manifest. Require successful process exit before
+accepting an export. Use the restart script for the disposable slot commands.
+It creates its own temporary working directory and never opens a game save.
+
+### Persistence, resize and materials
+
+* **#146** Save tick 8 and tick 16 after the outbound crossing. Compare
+  absolute position, sector 1, the reach-three-metres objective and image
+  hash in a new process. Truncate the latest record and require the first
+  one back in a third process. The slot limit is 4096 bytes and each
+  child has 15 seconds. This reconstructs an inspection frame. Continuing
+  play from arbitrary state, concurrent writers and power loss are excluded.
+* **#4** Fill the shared 64 MiB estimate limit before each valid resize.
+  Require shared-budget rejection, unchanged reservation, the identical
+  old texture and pixels, then successful retry under a pending submission.
+  The retained target reservations on M1 Max were 3,997,696 and 3,325,952
+  bytes. Both sessions drained to zero. The synthetic reservation drives
+  the peak. Separate lighting and motion diagnostics, CPU images, driver
+  resources and physical memory pressure are outside the ledger.
+* **#55** At both crossings replace a panel material with a previous frame
+  blocked on a Metal event. Read the old submitted panel back and compare
+  the second panel in isolation before and after replacement. Both trim
+  submeshes use one authored material value. The explicit street projection
+  requests its texture twice and uploads it once. Generic snapshots still
+  have mesh-local material handles. This is no global registry or hot reload.
+
+### Lighting and weather
+
+The explicit street path projects selected live route positions into an
+HDR intermediate at 640×360. It has its own renderer and camera controls.
+It does not add those passes to the generic snapshot API.
+
+* **#73** Compare repeated zero-stop SDR output, a clearcoat-off control
+  and eight manual 0.125-stop increments up to +1. Require every increment
+  to change output and a zero-stop reset to reproduce it. The offscreen
+  reference passed. Window presentation is still unverified. No automatic
+  exposure or HDR display qualification follows.
+* **#31** Use 33 point and spot candidates with one excluded by the view
+  mask. Require 32 ordered selections and submissions. Reject 33 matching
+  emitters. At ticks 8, 12, 21 and 25 remove each type independently and
+  require changed pixels. Compare the full image before and after origin
+  translation. An initial one-channel difference at tick 12 disappeared
+  after interpolating eye-relative positions for local lighting.
+* **#74** Compare the moving actor's box proxy at tick 8 against the same scene with
+  the caster removed on each of two shadow paths. Outside the silhouette,
+  require a green-channel drop of at least eight codes on at least 16
+  pixels, at least 50% overlap relative to the larger mask and no more
+  than 0.25 variation in the candidate/reference area ratio near the split.
+  At 9, 12.99, 13, 13.01 and 17 m the fixed and two-range maps overlapped
+  on 580, 271, 281, 278 and 136 pixels respectively. This samples one
+  receiver region. It cannot rule out artifacts elsewhere.
+* **#74** Blend two authored 8×4 sky probes at nine weights. Compare
+  diffuse radiance on three axes within 0.00001, each nonzero SDR change
+  against twice the mean change, an exact reset and a four-metre rebase.
+  The first projection accidentally included fixed street lamps. The
+  corrected PBR room is translated 64 m beyond those fixtures. This
+  covers the controlled diffuse projection only.
+* **#17** Sample one weather timeline at ticks 1, 8, 16, 25 and 32.
+  Replay each state and its image. Removing haze or wetness independently
+  must change the final image. A stopping-distance query at the lane hit
+  changes from true to false as grip falls from 1000 to 550 per mille.
+  This is an authored gameplay estimate. Jolt friction and the trajectory
+  are unchanged.
+
+### Motion and visual checks
+
+* **#10** Compare projected rigid motion with a pinhole calculation to
+  0.01 pixel. The actual scheduled images and matched no-actor frames
+  supply a seven-pixel front-face history blend. Per session, 25 frame
+  pairs passed the projection comparison, seven resets suppressed reuse,
+  71 newly exposed samples retained the current background and four
+  channel values changed after blending. This CPU row is never presented.
+  A separate axis-aligned GPU
+  diagnostic projects the actor and panel with controlled subpixel shifts
+  and the mixed temporal resolver. Its five resets, 27 exposed samples
+  and 12 accepted foreground taps belong to that projection. Neither path
+  establishes full-screen reconstruction, skinned motion or MetalFX quality.
+* **#184** Compare two sessions at ticks 1, 8, 12, 16, 22, 25, 28 and 32
+  with zero differing bytes allowed. Ticks 22 and 25 use 512×288. The rest
+  use 640×360. Deliberately omit the camera cut at 12 and require rejection.
+  The export script checks independent processes, immutable output folders
+  and one changed byte. This is a repeatability check on one device, not
+  an independent visual baseline or human art review.

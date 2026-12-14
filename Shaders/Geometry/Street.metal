@@ -39,7 +39,7 @@ struct DirectionalShadow {
     float4 depthSelection;
 };
 struct Environment { float4 upper; float4 lower; };
-struct Varying { float4 position [[position]]; float3 world; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
+struct Varying { float4 position [[position]]; float3 world; float3 eyeRelative; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
 static float3 instance_normal(float3 normal, float3 scale) {
     bool3 collapsed = abs(scale) < 1e-8f;
@@ -64,6 +64,7 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
+    out.eyeRelative = world - camera.eye.xyz;
     out.normal = float3(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
     out.color = prop.color;
     out.material = prop.scaleMaterial.w;
@@ -87,6 +88,7 @@ static Varying snapshot_transform(Vertex meshVertex, SnapshotInstance instance, 
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0f);
     out.world = world;
+    out.eyeRelative = world - camera.eye.xyz;
     out.normal = normalize(normal);
     out.color = materialTint;
     out.material = 0.0f;
@@ -132,6 +134,7 @@ vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
+    out.eyeRelative = world - camera.eye.xyz;
     out.normal = float3(cs*n.x-sn*n.z, n.y, sn*n.x+cs*n.z);
     out.color = prop.color;
     out.material = prop.scaleMaterial.w;
@@ -260,8 +263,10 @@ static float shadow_visibility(float3 world, constant DirectionalShadow &shadow,
 
 // Generic snapshot fragment slot 2. The header holds count, atmosphere flag,
 // surface wetness and water reflection flag. Each selected emitter occupies four float4s.
-static float3 snapshot_radiance(constant float4 *emitter, float3 world, thread float3 &toward) {
-    float3 delta = emitter[0].xyz - world;
+// Interpolate the eye-relative position to limit roundoff
+// in the local light subtraction.
+static float3 snapshot_radiance(constant float4 *emitter, float3 eye, float3 relative, thread float3 &toward) {
+    float3 delta = (emitter[0].xyz - eye) - relative;
     float d2 = dot(delta, delta);
     float r2 = emitter[0].w * emitter[0].w;
     toward = float3(0.0f);
@@ -297,7 +302,7 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
     float3 base = in.color.rgb * sampledColor * grain;
     if (environment) base *= 1.0f - 0.3f * environment[0].z * saturate(n.y);
-    float3 v = normalize(camera.eye.xyz - in.world);
+    float3 v = normalize(environment && environment[0].x > 0 ? -in.eyeRelative : camera.eye.xyz - in.world);
     float specular = pow(max(0.0, dot(n, normalize(light + v))), 34.0);
     float3 lit = base * 0.40
         + base * (0.67 * diffuse * sunVisibility) * lightRadiance
@@ -318,7 +323,7 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
         uint count = min(uint(environment[0].x), 32u);
         for (uint i = 0; i < count; ++i) {
             float3 toward;
-            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, in.world, toward);
+            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, camera.eye.xyz, in.eyeRelative, toward);
             lit += base * radiance * saturate(dot(n, toward));
         }
     }
@@ -503,7 +508,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     }
     // Avoid a singular delta highlight in this single-sample reference.
     float roughness = max(factors.y, 0.05f);
-    float3 toEye = camera.eye.xyz - in.world;
+    float3 toEye = environment && environment[0].x > 0 ? -in.eyeRelative : camera.eye.xyz - in.world;
     float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
@@ -537,7 +542,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         uint count = min(uint(environment[0].x), 32u);
         for (uint i = 0; i < count; ++i) {
             float3 toward;
-            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, in.world, toward);
+            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, camera.eye.xyz, in.eyeRelative, toward);
             if (any(radiance > 0.0f)) {
                 lit += surface_direct(n, v, toward, base, metallic, roughness, coverage,
                                       clearcoatNormal, clearcoat) * radiance;

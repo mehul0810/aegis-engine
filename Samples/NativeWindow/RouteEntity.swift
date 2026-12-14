@@ -20,13 +20,14 @@ final class RouteEntity {
         speed = .init(in: simulation)
         appearance = .init(in: simulation)
         state = .init(pose: SceneRenderPose(position: start, orientation: .identity,
-                                           scale: .init(repeating: 0.86))!, cell: 1, activation: .active)
+                                           scale: .init(repeating: 0.86))!, cell: start.meters.x >= ContinuityRoute.base.meters.x + 2 ? 2 : 1, activation: .active)
         handle = try simulation.create(state)
         try identity.bind(103, to: handle)
         try speed.set(7.5, for: handle)
         try appearance.set(ContinuityRoute.boxID, for: handle)
     }
 
+    var position: WorldPosition { state.pose.position }
     var renderID: SceneRenderIdentifier? { appearance[handle] }
 
     func advance(_ tick: Int, origin: WorldPosition, runtime: EngineRuntime) async throws -> SceneRenderPose {

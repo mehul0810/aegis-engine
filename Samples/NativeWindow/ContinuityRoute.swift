@@ -14,6 +14,7 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
+    var mismatches = Set<String>()
     let rig: RouteRig
     let ground: RouteGround
     let assets: RouteResidency
@@ -68,6 +69,7 @@ final class ContinuityRoute {
         let floorMesh = active.render.payload.mesh
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
+        meshes += try RouteInterior.meshes(alternate: false)
         renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
@@ -92,14 +94,14 @@ final class ContinuityRoute {
     }
 
     func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
-               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false, hidingTile: Int? = nil, rigTick: Int? = nil) throws -> RenderSceneSnapshot {
+               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false, hidingTile: Int? = nil, rigTick: Int? = nil, emitters: RouteInterior.Emitters? = nil, atmosphere: SceneAtmosphere? = nil) throws -> RenderSceneSnapshot {
         guard let source = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
                 frameIdentifier: UInt64(tick), elapsedSeconds: 0), let view = source.views.first,
               let eye = Self.base.offset(by: [cut ? 0.5 : 0, 1.5, 7.5]) else { throw RenderError.resources }
         let camera = SceneCameraPose(position: eye, orientation: view.currentCameraPose.orientation)
         guard let shifted = SceneRenderView(identifier: view.identifier, previousCameraPose: camera,
             currentCameraPose: camera, projection: view.projection, worldOrigin: origin,
-            maximumAxisOffsetMeters: 32, directionalLight: view.directionalLight) else { throw RenderError.resources }
+            maximumAxisOffsetMeters: 32, visibilityMask: 1, directionalLight: view.directionalLight) else { throw RenderError.resources }
         let instances = try source.instances.map { item in
             let old = item.currentPose
             let point = item.entityIdentifier == Self.boxID ? position :
@@ -112,9 +114,19 @@ final class ContinuityRoute {
         }
         guard let result = RenderSceneSnapshot(frameIdentifier: UInt64(tick), interpolationAlpha: 1,
             views: [shifted], instances: instances + (try ground.instances(excluding: hidingTile))
-                + [rig.instance(tick: rigTick ?? tick)],
-            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 6, maximumLogicalBytes: 65536)!)
+                + [rig.instance(tick: rigTick ?? tick)] + (try RouteInterior.instances(base: Self.base)),
+            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 8, maximumLogicalBytes: 65536)!,
+            localLights: try emitters.map { try RouteInterior.lights(base: Self.base, mode: $0) },
+            atmospheres: atmosphere.map { [view.identifier: $0] } ?? [:])
         else { throw RenderError.resources }
+        if emitters == .all {
+            guard let lights = result.lightsByView[view.identifier], lights.count == 32,
+                  lights.enumerated().allSatisfy({ i, entry in
+                      entry.light.identifier.rawValue == UInt64(200 + i) &&
+                      (entry.light.spotCone == nil) == i.isMultiple(of: 2) &&
+                      origin.offset(by: Point(entry.localPosition)) == entry.light.position
+                  }) else { throw RenderError.badCommand("Emitter selection mismatch") }
+        }
         return result
     }
 
@@ -132,6 +144,7 @@ final class ContinuityRoute {
         let readback = try assets.ledger.admit(charge, to: .staging)
         defer { withExtendedLifetime(readback) {} }
         guard stats.submittedInstances == snapshot.instances.count,
+              stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
               let buffer = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
         else { throw RenderError.resources }
         let drawable = display ? layer.nextDrawable() : nil
@@ -163,7 +176,27 @@ final class ContinuityRoute {
         return Data(bytes: buffer.contents(), count: bytes)
     }
 
-    func traverse() async throws {
+    func traverse(checkpoint: RouteCheckpoint.Mode?, visual: RouteVisualCheck?, cycle: Int) async throws {
+        if case .restore(let state) = checkpoint {
+            guard let position = WorldPosition(meters: state.player),
+                  let origin = Self.base.offset(by: [4, 0, 0]) else { throw RenderError.resources }
+            let player = try RouteEntity(start: position)
+            let first = try scene(state.tick, position: player.position, origin: origin)
+            try await switchSector(Int(state.sector), origin: origin, snapshot: first, corrupt: false)
+            guard let identity = player.renderID, active.manifest.contains(player.position),
+                  let local = player.position.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
+                  try collision.raycast(from: local, displacement: [0, -2, 0])?.body == floor else { throw RenderError.resources }
+            let restored = try scene(state.tick, position: player.position, origin: frameOrigin,
+                renderID: identity, cut: state.reached)
+            let pixels = try await draw(restored, display: false, scheduled: true)
+            try RouteCheckpoint(tick: state.tick, player: player.position.meters,
+                sector: active.manifest.sectorID, reached: state.reached).report(pixels)
+            return
+        }
+        var history = RoutePixelHistory()
+        let motion = try RouteMotion(device: renderer.device)
+        var saves: [(RouteCheckpoint, Data)] = []
+        var reached = false
         let start = Self.base.offset(by: [1, -0.375, -5.75])!
         func sample(_ tick: Int) async throws -> Data {
             try await draw(scene(1, position: start, origin: Self.base, rigTick: tick), display: false)
@@ -231,8 +264,16 @@ final class ContinuityRoute {
                   lane.currentPose.position.offset(by: [1, -0.5, 0]) == active.collision.payload,
                   point.meters.x - lane.currentPose.position.meters.x == x.truncatingRemainder(dividingBy: 2)
             else { throw RenderError.badCommand("Sector alignment mismatch") }
+            if tick == 8 {
+                let lighting = try RouteLighting(device: renderer.device, snapshot: snapshot)
+                try await lighting.exposure(layer: window == nil ? nil : layer)
+                try await lighting.shadows()
+                if try await !lighting.skyBlend() { mismatches.insert("probe") }
+            }
+            var withoutCut: Data?
             if tick == 12 {
                 let uncut = try await draw(scene(tick, position: point, origin: frameOrigin), display: false)
+                withoutCut = uncut
                 let changed = try await draw(snapshot, display: false)
                 guard uncut != changed, snapshot.views[0].previousCameraPose == snapshot.views[0].currentCameraPose
                 else { throw RenderError.badCommand("Camera cut pose or output mismatch") }
@@ -240,11 +281,43 @@ final class ContinuityRoute {
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
             if tick == 22 || tick == 28 {
-                try resize(snapshot, width: tick == 22 ? 512 : 640, height: tick == 22 ? 288 : 360)
+                try await resize(snapshot, width: tick == 22 ? 512 : 640, height: tick == 22 ? 288 : 360)
             }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
             let presented = try await draw(snapshot, display: window != nil, scheduled: true)
             guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
+            try visual?.inspect(tick: tick, width: targets.width, height: targets.height, pixels: presented,
+                                changed: withoutCut, cycle: cycle)
+            guard let background = RenderSceneSnapshot(frameIdentifier: snapshot.frameIdentifier,
+                interpolationAlpha: 1, views: snapshot.views,
+                instances: snapshot.instances.filter { $0.entityIdentifier != Self.boxID },
+                budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 8, maximumLogicalBytes: 65536)!)
+            else { throw RenderError.resources }
+            let emptyLane = try await draw(background, display: false, scheduled: true)
+            try history.consume(snapshot, width: targets.width, height: targets.height,
+                                image: presented, background: emptyLane, cut: cut)
+            try motion.step(snapshot, cut: cut)
+            if [1, 8, 16, 25, 32].contains(tick) {
+                try await weather(tick: tick, position: point, hit: worldHit, sector: active.manifest)
+            }
+            if [8, 12, 21, 25].contains(tick) {
+                let lit = try scene(tick, position: point, origin: frameOrigin, cut: cut, emitters: .all)
+                let full = try await draw(lit, display: window != nil, scheduled: true)
+                let anchor = try scene(tick, position: point, origin: Self.base, cut: cut, emitters: .all)
+                let control = try await draw(anchor, display: false)
+                guard try await draw(lit, display: false) == full else { throw RenderError.resources }
+                if full != control {
+                    mismatches.insert("lights")
+                    let deltas = zip(full, control).compactMap { $0 == $1 ? nil : abs(Int($0) - Int($1)) }
+                    print("Local-light parity failed", tick, deltas.count, "maximum code difference", deltas.max() ?? 0)
+                }
+                guard try RouteInterior.lights(base: Self.base, mode: .overflow)
+                    .selected(in: snapshot.views[0], maximumLights: 32) == nil else { throw RenderError.resources }
+                for mode in [RouteInterior.Emitters.point, .spot] {
+                    let partial = try scene(tick, position: point, origin: frameOrigin, cut: cut, emitters: mode)
+                    guard try await draw(partial, display: false) != full else { throw RenderError.resources }
+                }
+            }
             if tick == 8 || tick == 25 {
                 for i in ground.tiles.indices {
                     let omitted = try scene(tick, position: point, origin: frameOrigin, hidingTile: i)
@@ -252,7 +325,20 @@ final class ContinuityRoute {
                     else { throw RenderError.badCommand("Invisible ground tile") }
                 }
             }
+            reached = reached || x >= 3
+            if case .record = checkpoint, tick == 8 || tick == 16 {
+                saves.append((RouteCheckpoint(tick: tick, player: entity.position.meters,
+                    sector: active.manifest.sectorID, reached: reached), presented))
+            }
             previous = presented
+        }
+        try history.verify()
+        try motion.verify()
+        if case .record(let store) = checkpoint {
+            for (state, pixels) in saves {
+                try store.save(JSONEncoder().encode(state), validate: { _ = try RouteCheckpoint.decode($0) })
+                try state.report(pixels)
+            }
         }
         guard crossings == 2, entity.crossings == crossings, frameOrigin == Self.base else { throw RenderError.resources }
         guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 120).interpolationAlpha > 0
@@ -286,9 +372,11 @@ final class ContinuityRoute {
 extension ContinuityRoute {
     private enum StartupFault: Error { case injected }
 
-    static func sessions(visible: Bool) async throws {
+    static func sessions(visible: Bool, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false) async throws {
+        let visual = checkpoint == nil ? try RouteVisualCheck(export: export) : nil
+        var mismatches = Set<String>()
         let owner = RuntimeSession<ContinuityRoute>()
-        for cycle in 0..<2 {
+        for cycle in 0..<(checkpoint == nil ? 2 : 1) {
             let started = CACurrentMediaTime()
             let lane = OSAllocatedUnfairLock<(PhysicsWorld, PhysicsBody)?>(initialState: nil)
             let meshes = OSAllocatedUnfairLock<[SceneRenderMesh]?>(initialState: nil)
@@ -343,7 +431,8 @@ extension ContinuityRoute {
                     throw RenderError.resources
                 } catch RuntimeSession<ContinuityRoute>.StartError.busy(.running) { }
                 retained = try runtime.retainResource(route.targets)
-                try await route.traverse()
+                try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle)
+                mismatches.formUnion(route.mismatches)
                 let frame = try route.renderer.beginFrame()
                 guard let fence = route.renderer.device.makeSharedEvent() else { throw RenderError.resources }
                 defer { fence.signaledValue = 1 }
@@ -394,6 +483,10 @@ extension ContinuityRoute {
             else { throw RouteResidency.Failure.leak }
             print("Session \(cycle + 1) rolled back, restarted, reset and drained")
         }
+        try visual?.finish()
+        if !mismatches.isEmpty {
+            throw RenderError.badCommand("Unmatched lighting references: " + mismatches.sorted().joined(separator: ", "))
+        }
     }
 }
 
@@ -407,14 +500,33 @@ extension ContinuityRoute {
         let next = try Self.sector(await job.value(), index: index, generation: active.manifest.generationID + 1)
         let lane = try Self.lane(origin, center: next.collision.payload)
         let asset = next.render.payload
-        let before = try await draw(snapshot, display: false)
+        let priorScene = try await draw(snapshot, display: false)
+        let wall = try RouteInterior.panel(40, in: snapshot)
+        let companion = try RouteInterior.panel(41, in: snapshot)
+        let before = try await draw(wall, display: false)
+        let unchanged = try await draw(companion, display: false)
+        guard let empty = RenderSceneSnapshot(frameIdentifier: snapshot.frameIdentifier, interpolationAlpha: 1,
+            views: snapshot.views, instances: [],
+            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1, maximumLogicalBytes: 65536)!),
+              try await draw(empty, display: false) != unchanged else { throw RenderError.resources }
+        let bytes = targets.width * targets.height * 4
+        let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
+        let lease = try assets.ledger.admit(estimate, to: .inFlightRetirement)
+        defer { withExtendedLifetime(lease) {} }
+        guard let copy = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
+        else { throw RenderError.resources }
         guard let event = renderer.device.makeSharedEvent()
         else { throw RenderError.resources }
         let old = try renderer.beginFrame()
         defer { old.abandon() }
         try old.wait(for: event, value: 1)
-        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+        _ = try renderer.encode(snapshot: wall, viewIdentifier: SnapshotLabScene.viewID,
                                 pass: targets.makeRenderPassDescriptor(), frame: old)
+        try old.withBlitCommandEncoder {
+            $0.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                sourceSize: MTLSize(width: targets.width, height: targets.height, depth: 1),
+                to: copy, destinationOffset: 0, destinationBytesPerRow: targets.width * 4, destinationBytesPerImage: bytes)
+        }
         try old.submit()
         defer {
             if event.signaledValue == 0 {
@@ -424,6 +536,7 @@ extension ContinuityRoute {
         }
         var meshes = try SnapshotLabScene.makeMeshes()
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: asset.mesh)
+        meshes += try RouteInterior.meshes(alternate: index == 1)
         let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
             meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
         guard old.status != .completed else { throw RenderError.resources }
@@ -435,13 +548,35 @@ extension ContinuityRoute {
         assets.required = asset
         event.signaledValue = 1
         try old.waitUntilCompleted()
-        guard old.status == .completed, try await draw(snapshot, display: false) != before
+        guard old.status == .completed, Data(bytes: copy.contents(), count: bytes) == before,
+              try await draw(wall, display: false) != before,
+              try await draw(companion, display: false) == unchanged,
+              try await draw(snapshot, display: false) != priorScene
         else { throw RenderError.badCommand("Mesh generation did not change output") }
     }
 }
 
 extension ContinuityRoute {
-    func resize(_ scene: RenderSceneSnapshot, width: Int, height: Int) throws {
+    func resize(_ scene: RenderSceneSnapshot, width: Int, height: Int) async throws {
+        let prior = try await draw(scene, display: false, scheduled: true)
+        let retained = targets.colorTexture
+        let budget = targets.residencyBudget
+        let current = assets.ledger.snapshot.currentEstimatedByteCount
+        let charge = ResourceResidencyEstimate(logicalByteCount: 0,
+                                               estimatedByteCount: RouteResidency.limit - current)!
+        let pressure = try assets.ledger.admit(charge, to: .resident)
+        let reserved = budget.reservedByteCount
+        do {
+            _ = try targets.resized(width: width, height: height)
+            throw RenderError.badCommand("Shared target admission unexpectedly succeeded")
+        } catch SceneSnapshotRenderTargetError.sharedResidencyBudgetExceeded { }
+        guard assets.ledger.release(pressure), budget.reservedByteCount == reserved,
+              assets.ledger.snapshot.currentEstimatedByteCount == current,
+              targets.colorTexture === retained,
+              try await draw(scene, display: false, scheduled: true) == prior
+        else { throw RenderError.badCommand("Denied resize changed the old view") }
+        defer { withExtendedLifetime(retained) {} }
+        print("Recovered denied resize", width, height, "retained bytes", reserved)
         guard let event = renderer.device.makeSharedEvent() else { throw RenderError.resources }
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
