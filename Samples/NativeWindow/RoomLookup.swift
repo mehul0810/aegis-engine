@@ -65,9 +65,7 @@ extension RoomRoute {
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
             var pixels = [Float16](repeating: 0, count: 4096)
-            pixels.withUnsafeMutableBytes {
-                target.getBytes($0.baseAddress!, bytesPerRow: 256, from: region, mipmapLevel: 0)
-            }
+            target.getBytes(&pixels, bytesPerRow: 256, from: region, mipmapLevel: 0)
             for i in 0..<1024 {
                 let factors = [gain + Float(i % 32 / 16) / 4, 0.75 + Float(i / 512) / 4, 1.25]
                 for c in 0..<3 {
