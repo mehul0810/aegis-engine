@@ -132,8 +132,15 @@ final class ContinuityRoute {
         return result
     }
 
+    struct Selection {
+        let index: SceneSnapshotCameraIndex
+        let error: Float
+        let triangles: Int
+        let used: Bool
+    }
+
     func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false,
-              ready: (any MTLEvent)? = nil) async throws -> Data {
+              ready: (any MTLEvent)? = nil, selection: Selection? = nil) async throws -> Data {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         if let ready { try frame.wait(for: ready, value: 1) }
@@ -142,12 +149,19 @@ final class ContinuityRoute {
         let stats = try scheduled
             ? renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
                                        renderTargets: targets, pass: pass, frame: frame)
-            : renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID, pass: pass, frame: frame)
+            : renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID, pass: pass, frame: frame,
+                              maximumProjectedErrorPixels: selection?.error, cameraFrustumCullingEnabled: selection != nil,
+                              cameraIndex: selection?.index)
+        if let selection {
+            guard stats.usedCameraIndex == selection.used, stats.submittedTriangles == selection.triangles else {
+                throw RenderError.badCommand("Room selection \(stats)")
+            }
+        }
         let bytes = width * height * 4
         let charge = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
         let readback = try assets.ledger.admit(charge, to: .staging)
         defer { withExtendedLifetime(readback) {} }
-        guard stats.submittedInstances == snapshot.instances.count,
+        guard stats.submittedInstances == (selection == nil ? snapshot.instances.count : 1),
               stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
               let buffer = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
         else { throw RenderError.resources }
@@ -230,6 +244,7 @@ final class ContinuityRoute {
         let initial = try await sample(1), middle = try await sample(8), end = try await sample(16)
         guard initial != middle, middle != end, initial != end, try await sample(32) == initial else { throw RenderError.badCommand("Hidden rig") }
         var clock = FixedStepClock()
+        var quality: RouteQuality?
         var crossings = 0
         var previous: Data?
         let entity = try RouteEntity(start: Self.base.offset(by: [1, -0.375, -5.75])!)
@@ -306,8 +321,13 @@ final class ContinuityRoute {
             }
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
-            if tick == 22 || tick == 28 {
-                try await resize(snapshot, width: tick == 22 ? 512 : 640, height: tick == 22 ? 288 : 360)
+            if tick == 21 { quality = try RouteQuality(device: renderer.device, ledger: assets.ledger) }
+            if [21, 22, 27, 28].contains(tick) {
+                guard let width = try quality?.extent(device: renderer.device, ledger: assets.ledger, load: tick == 22),
+                      width == ((22...27).contains(tick) ? 512 : 640) else {
+                    throw RenderError.badCommand("Unexpected quality transition")
+                }
+                if targets.width != width { try await resize(snapshot, width: width, height: width * 9 / 16) }
             }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
             let presented = try await draw(snapshot, display: window != nil, scheduled: true)

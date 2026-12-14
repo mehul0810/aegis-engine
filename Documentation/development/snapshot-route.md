@@ -242,3 +242,43 @@ The December 14 M1 Max run reported an online internal screen and a visible
 640×360 layer. The first drawable callback returned zero. The route stopped
 at that gate. Visible origin, graph, pose, motion, PBR and weather checks
 remain open. Offscreen readback cannot satisfy them.
+
+## Allocation-driven sample quality (#70)
+
+At tick 21 use the current Metal allocation as the baseline for a controlled
+test. Warning begins 8 MiB above it, critical at 24 MiB and recovery requires
+two fresh samples below baseline plus 4 MiB. At tick 22 hold a temporary
+16 MiB Metal buffer during sampling. The pressure policy requests a smaller
+view through the sample's choice of 512×288 under pressure and 640×360 at
+normal priority. Require the reduced size through tick 27 and full resolution
+at tick 28. Both changes must still pass the denied resize and retirement
+checks. The measured device readings are separate from the 64 MiB ledger.
+An initial tick 25 sample included transient allocations and prevented
+recovery. The final check samples at 27 and 28 after the intervening work.
+Driver allocation lifetimes may still affect this deliberately narrow test.
+
+This is an offscreen policy fixture. It does not select production profiles,
+alter the [host cadence policy](../adr/0153-adaptive-host-cadence.md) or
+establish OS pressure, sustained performance or a visual quality improvement.
+
+On the M1 Max release run the four Metal readings were 59,850,752,
+76,627,968, 59,179,008 and 59,179,008 bytes. The two independent capture
+exports matched and the changed-pixel control was rejected. The new rig has
+a different pivot and two authored clip endpoints, so its capture digest
+differs from the earlier bundled clip run.
+
+## Outstanding presentation evidence
+
+Keep the following scopes experimental until the windowed routes complete
+with positive presentation timestamps and the corresponding visible checks.
+The callback result above only diagnoses the attempted run.
+
+| Scope | Required visible evidence |
+| --- | --- |
+| Core math | Stable moving entity across both origin changes with no jump |
+| PBR materials and HDR | Fixed-exposure SDR material separation, eight transitions and reset |
+| Skeletal animation runtime | Deformation through the blend and return to the initial pose |
+| Render graph and resource lifetimes | Scheduled frames across both resize generations and denial recovery |
+| Rigid motion vectors | Motion history consumed in presented output across cuts and newly revealed background. The existing diagnostic row remains offscreen. |
+| Environment simulation | Presented rain transition synchronized to the lane grip query |
+| Snapshot atmosphere | After environment verification, run the [room route](room-route.md) through shelter, return and cut reset |

@@ -772,9 +772,9 @@
     {
       "id": "specular_image_lighting_and_reflections",
       "area": "rendering",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and arbitrary-HDR alias MIS estimators against numerical controls. A frozen held-out smooth-metal gate compares NDF-GGX with view-aware visible-normal GGX MIS against an independent Double hemisphere oracle. PlanarReflectionView supplies an experimental mirrored projection and clip plane for local geometry.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The room renders a full-view planar reflection with CPU column reversal and checks the wall silhouette. Benchmark references evaluate prefiltered and analytic directional estimators, an image-weighted proposal, and arbitrary-HDR alias MIS estimators against numerical controls. A frozen held-out smooth-metal gate compares NDF-GGX with view-aware visible-normal GGX MIS against an independent Double hemisphere oracle. PlanarReflectionView supplies an experimental mirrored projection and clip plane for local geometry.",
       "limitations": "The lower-budget image estimator misses a smooth-metal case. Both arbitrary-HDR MIS candidates miss the frozen 48-case synthetic gate at 1,024 samples per proposal. The optional M1 Max Metal profile includes the Owen-scrambled candidate and measures only BRDF evaluation with CPU-precomputed directions/PDFs, not GPU proposal generation or a full renderer workload. The analytic MIS path has high isolated 4K cost. The planar view supplies transforms. Consumers own scene submission, clipping, targets and material sampling. Integrated specular IBL, probe blending and residency, SSR and ray tracing remain open.",
       "evidence": [
         "Documentation/architecture/render-capability-audit.md",
@@ -792,7 +792,7 @@
         "Documentation/development/heldout-hdr-specular-reference.svg",
         "Sources/Core/PlanarReflectionView.swift",
         "Tests/Unit/PlanarReflectionViewTests.swift",
-        "Documentation/adr/0078-planar-reflection-view.md"
+        "Samples/NativeWindow/RoomMirror.swift"
       ],
       "dependencies": [
         "pbr_materials_and_hdr",
@@ -802,11 +802,12 @@
     {
       "id": "gpu_visibility_and_lod",
       "area": "rendering",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. One camera can opt into V1 LOD hysteresis with 10% headroom for coarsening and immediate refinement. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
-      "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No GPU visibility, occlusion, indirect rendering, automatic LOD generation or production workload qualification. Shadow selection remains independent.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The room compares a Metal two-sphere visibility mask, indexed CPU culling and CPU-selected geometric levels with direct draw references. The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. One camera can opt into V1 LOD hysteresis with 10% headroom for coarsening and immediate refinement. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
+      "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No general GPU visibility pipeline, occlusion, indirect rendering, automatic LOD generation or production workload qualification. Shadow selection remains independent.",
       "evidence": [
+        "Samples/NativeWindow/RoomVisibility.swift",
         "Sources/Render/StreetFrustum.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift",
         "Sources/Render/SceneSnapshotRenderer.swift",
@@ -904,10 +905,10 @@
     {
       "id": "hardware_adaptive_quality",
       "area": "performance",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "Interactive native labs request 30, 60 or 120 FPS using active display, power, thermal, memory, CPU, GPU and presentation feedback. A separate advisor checks measured profiles against the active display and caller budgets. Optional work uses a memory pressure policy. Opt-in native exposure metering adjusts Metal sample counts under thermal, power or working-set pressure.",
-      "limitations": "Cadence controls scheduling only. Existing host entry points and recordings stay fixed. The advisor does not apply image settings. Visible transitions, sustained frame delivery, dynamic quality selection and representative game measurements remain open.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The snapshot route uses measured Metal allocation to reduce and restore its target size under controlled load. Interactive native labs request 30, 60 or 120 FPS using active display, power, thermal, memory, CPU, GPU and presentation feedback. A separate advisor checks measured profiles against the active display and caller budgets. Optional work uses a memory pressure policy. Opt-in native exposure metering adjusts Metal sample counts under thermal, power or working-set pressure.",
+      "limitations": "Cadence controls scheduling only. Existing host entry points and recordings stay fixed. The advisor does not apply image settings. Visible transitions, sustained frame delivery, production profile selection and representative game measurements remain open.",
       "evidence": [
         "Sources/Core/QualityProfileAdvisor.swift",
         "Tests/Unit/QualityProfileAdvisorTests.swift",
@@ -924,7 +925,7 @@
         "Tests/Rendering/SerialRenderPassProfilerTests.swift",
         "Tests/Rendering/NativeFrameCadenceTests.swift",
         "Sources/Platform/NativeSceneSnapshotApp.swift",
-        "Documentation/adr/0153-adaptive-host-cadence.md"
+        "Samples/NativeWindow/RouteQuality.swift"
       ],
       "dependencies": [
         "platform_capability_detection",

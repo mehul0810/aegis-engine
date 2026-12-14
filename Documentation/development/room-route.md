@@ -68,3 +68,23 @@ The December 14 local release run used Blender 5.3.0. Both clean builds yielded
 pack SHA-256 `b7c0d530faeaadcc432bbb5fb42d03747f0fdce4b53daf4614325ac4b8bbdf40`.
 The visible launch timed out waiting for a positive drawable presentation time.
 The window reported visible. Only the offscreen Metal checks passed.
+
+## Visibility and planar reflection
+
+The room route also checks a two-instance camera query. A Metal kernel tests
+bounding spheres against an axis-aligned symmetric frustum. The sample reads
+the two flags synchronously and submits the survivor. Compare the result to
+an unculled draw and the renderer's CPU camera index. Reusing a mismatched
+index must fall back to scanning, then a matching index must work again.
+At 7 m the full mesh carries a 2 cm facet (98 triangles). At 24 m the
+two-pixel projected error budget selects the original 96 triangles and the
+frame must match a direct draw of that level. The GPU test covers visibility
+only. LOD selection stays on the CPU. No indirect drawing or occlusion claim.
+
+For a full-view planar mirror, all room vertices must lie on the retained
+side of the plane at z = −9 m. Render from the reflected eye and reverse
+columns on the CPU. At two lateral positions, project the back-wall edges,
+compare to a pinhole reference within 0.001 pixel and the rendered silhouette
+within one pixel. Reject an eye behind the mirror and reproduce the first
+image exactly. This excludes intersecting geometry and material compositing.
+See the [planar view contract](../adr/0078-planar-reflection-view.md).

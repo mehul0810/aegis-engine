@@ -80,6 +80,8 @@ final class RoomRoute {
         try await doorwayLight()
         try await probes()
         try await lookup()
+        try await visibility(mesh, reference: first)
+        try await mirror(mesh)
         try await shelter()
     }
 }
