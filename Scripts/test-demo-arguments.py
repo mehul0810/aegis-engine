@@ -652,6 +652,40 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreater(b["meanRGB"][0] - a["meanRGB"][0], 3)
             self.assertGreater(a["meanRGB"][2] - b["meanRGB"][2], 3)
 
+    def test_walk_pack_export_and_import(self):
+        base = [str(DEMO), "--rig-clip-check", "--locomotion"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "walk.rig.json"
+            def export():
+                return subprocess.run([*base, "--export-walk"], check=True, capture_output=True, timeout=15).stdout
+            first = export()
+            self.assertEqual(first, export())
+            self.assertLessEqual(len(first), 2 * 1024 * 1024)
+            path.write_bytes(first[:-1])
+            inspect = [str(DEMO), "--rig-pack-check", str(path)]
+            self.assertNotEqual(subprocess.run(inspect, capture_output=True, timeout=10).returncode, 0)
+            stale = json.loads(first)
+            stale["joints"][-1]["id"] += 100
+            path.write_text(json.dumps(stale))
+            replay = [*base, "--walk-pack", str(path), "--curb"]
+            rejected = subprocess.run(replay, capture_output=True, timeout=10)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"Incompatible walk clip", rejected.stderr)
+            altered = json.loads(first)
+            altered["clip"]["tracks"][0]["keys"][-2]["local"][7] = 2
+            path.write_text(json.dumps(altered))
+            subprocess.run(inspect, check=True, capture_output=True, timeout=10)
+            rejected = subprocess.run(replay, capture_output=True, timeout=10)
+            self.assertIn(b"Incompatible walk clip", rejected.stderr)
+            self.assertNotEqual(rejected.returncode, 0)
+            path.write_bytes(first)
+            found = json.loads(subprocess.run(inspect, check=True, capture_output=True, timeout=10).stdout)
+            self.assertEqual((found["joints"], found["vertices"], found["keyframes"]), (16, 1377, 195))
+            if WITH_METAL:
+                actual = json.loads(subprocess.run(replay, check=True, capture_output=True, timeout=60).stdout)
+                self.assertEqual(actual["stances"], 10)
+                self.assertEqual(actual["heldTicks"], 46)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
@@ -706,6 +740,9 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--temporal-lab", "--record-presentation", "a", "--record-presentation", "b"],
                  ["--temporal-lab", "--current-only", "--current-only"],
                  ["--rig-clip-check", "--locomotion", "--window-smoke"],
+                 ["--rig-clip-check", "--locomotion", "--walk-pack"],
+                 ["--rig-lab", "--locomotion", "--walk-pack", "--warm"],
+                 ["--rig-clip-check", "--locomotion", "--export-walk", "--frames"],
                  ["--rig-lab", "--locomotion", "--frames"],
                  ["--rig-lab", "--locomotion", "--slow", "--slow"],
                  ["--rig-clip-check", "--locomotion", "--unknown"],

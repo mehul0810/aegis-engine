@@ -99,6 +99,46 @@ public enum SkinnedMeshPack {
         return Asset(binding: binding, clip: clip)
     }
 
+    /// Deterministic V1 authoring output for a trusted in-memory binding and
+    /// one clip. Keep both the original file limits and any smaller caller limits.
+    public static func encode(binding: SkinBinding, clip: SkeletalClip, limits: Limits = .lab) throws -> Data {
+        let rig = binding.skeleton
+        guard rig.joints.count <= min(limits.maximumJoints, Limits.lab.maximumJoints),
+              clip.keyframeCount <= min(limits.maximumKeyframes, Limits.lab.maximumKeyframes)
+        else { throw Rejection.tooLarge }
+        guard clip.matches(rig) else { throw Rejection.invalidRig }
+        let mesh: Data
+        do { mesh = try StaticMeshPack.encodeBinary(binding.mesh) }
+        catch StaticMeshPackError.tooLarge { throw Rejection.tooLarge }
+        catch { throw Rejection.invalidMesh }
+        let bytes = min(limits.maximumBytes, Limits.lab.maximumBytes)
+        guard (mesh.count + 2) / 3 * 4 <= bytes else { throw Rejection.tooLarge }
+        func row(_ t: Skeleton.Transform) -> [Float] {
+            let p = t.translation, r = t.rotationXYZW, s = t.scale
+            return [p.x, p.y, p.z, r.x, r.y, r.z, r.w, s.x, s.y, s.z]
+        }
+        let joints = rig.joints.map { Pack.Joint(id: $0.id, parent: $0.parentIndex, rest: row($0.restLocal)) }
+        let influences = binding.influences.map { value -> Pack.Influence in
+            let j = value.jointIndices, w = value.weights
+            return .init(joints: [j.x,j.y,j.z,j.w], weights: [w.x,w.y,w.z,w.w])
+        }
+        let tracks = clip.tracks.map { track in
+            Pack.Clip.Track(joint: track.jointIndex, keys: track.keyframes.map {
+                .init(time: $0.timeSeconds, local: row($0.transform))
+            })
+        }
+        let pack = Pack(version: 1, skeletonID: rig.id, mesh: mesh.base64EncodedString(), joints: joints,
+                        influences: influences, clip: .init(duration: clip.durationSeconds, tracks: tracks))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let result = try encoder.encode(pack)
+        guard result.count <= bytes else { throw Rejection.tooLarge }
+        do { try JSONPackShape.validate(result, maximumTokens: min(limits.maximumJSONTokens, Limits.lab.maximumJSONTokens)) }
+        catch JSONPackShape.Rejection.tooLarge { throw Rejection.tooLarge }
+        catch { throw Rejection.malformed }
+        return result
+    }
+
     private static func transform(_ row: [Float], error: Rejection) throws -> Skeleton.Transform {
         guard row.count == 10 else { throw error }
         let translation = SIMD3(row[0], row[1], row[2])
@@ -109,21 +149,21 @@ public enum SkinnedMeshPack {
         return transform
     }
 
-    private struct Pack: Decodable {
-        struct Joint: Decodable {
+    private struct Pack: Codable {
+        struct Joint: Codable {
             let id: UInt32
             let parent: Int?
             let rest: [Float]
         }
 
-        struct Influence: Decodable {
+        struct Influence: Codable {
             let joints: [UInt16]
             let weights: [Float]
         }
 
-        struct Clip: Decodable {
-            struct Track: Decodable {
-                struct Key: Decodable {
+        struct Clip: Codable {
+            struct Track: Codable {
+                struct Key: Codable {
                     let time: Double
                     let local: [Float]
                 }

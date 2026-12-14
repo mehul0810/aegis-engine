@@ -109,14 +109,35 @@ struct RigMotion {
         return clip
     }
 
-    init(curb: Bool) throws {
-        self.curb = curb
+    static func skeleton() throws -> Skeleton {
         let joints = try Bone.allCases.map { bone -> Skeleton.Joint in
             guard let local = Skeleton.Transform(translation: bone.bind.1) else { throw RenderError.resources }
             return .init(id: UInt32(bone.rawValue), parentIndex: bone.bind.0?.rawValue, restLocal: local)
         }
         guard let skeleton = Skeleton(id: 14080, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
-        let clips = try Motion.allCases.map { try Self.clip($0, rig: skeleton) }
+        return skeleton
+    }
+
+    init(curb: Bool, walk: SkeletalClip? = nil) throws {
+        self.curb = curb
+        let skeleton = try Self.skeleton()
+        let clips = try Motion.allCases.map { motion in
+            if motion == .walk, let walk {
+                // Landmarks and timing belong to this take. A matching ID and
+                // key count do not rule out a scaled limb late in the clip.
+                let source = try Self.clip(.walk, rig: skeleton)
+                guard walk.durationSeconds == source.durationSeconds, walk.matches(skeleton),
+                      walk.tracks.elementsEqual(source.tracks, by: { a, b in
+                          a.jointIndex == b.jointIndex && a.keyframes.elementsEqual(b.keyframes, by: { x, y in
+                              x.timeSeconds == y.timeSeconds && x.transform.translation == y.transform.translation
+                                  && x.transform.scale == y.transform.scale
+                                  && simd_distance(x.transform.rotationXYZW, y.transform.rotationXYZW) < 0.000002
+                          })
+                      }) else { throw RenderError.badCommand("Incompatible walk clip") }
+                return walk
+            }
+            return try Self.clip(motion, rig: skeleton)
+        }
         guard let playback = SkeletalClipPlayer(skeleton: skeleton, clips: clips,
                                                 maximumClips: 4, maximumKeyframes: 1024) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }

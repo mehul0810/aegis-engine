@@ -109,6 +109,36 @@ The example is a single diagnostic figure with authored contacts. Arbitrary
 terrain, impact recovery, motion matching, facial animation, crowd capacity
 and production human rendering remain open.
 
+### Reproduce the diagnostic walk pack
+
+The original mannequin, jacket maps, bind weights and sampled walk are
+authored in `RigFigure.swift` and `RigMotion.swift`. They require no
+download or external input. From the engine checkout, use a new temporary
+directory and the release executable.
+
+    demo=.build/release/aegis-demo
+    work=$(mktemp -d)
+    "$demo" --rig-clip-check --locomotion --export-walk > "$work/first.rig.json"
+    "$demo" --rig-clip-check --locomotion --export-walk > "$work/second.rig.json"
+    cmp "$work/first.rig.json" "$work/second.rig.json"
+    "$demo" --rig-pack-check "$work/first.rig.json"
+    "$demo" --rig-clip-check --locomotion --walk-pack "$work/first.rig.json" --curb
+
+Use `--rig-lab` in the last command to inspect the same import in a window.
+The pack carries one walk. The lab still supplies the other clips and the
+controller. Its scripted landmarks require this exact bind layout,
+influences, mesh and walk take. The walk uses 195 keys over 64 simulation ticks.
+The lab allows only a 0.000002 quaternion component-vector distance for
+renormalization. It rejects altered translations, scale or timing.
+Use the generic reader for other rigs.
+
+`SkinnedMeshPack.encode(binding:clip:limits:)` emits sorted-key V1 JSON
+with a binary mesh from trusted, validated values. It rejects a mismatched
+bind layout and caps output at the smaller of the given and lab limits.
+Byte equality applies to repeat exports of the same in-memory source on
+the same toolchain. Decoding may renormalize quaternions and weights.
+The original source and rig format remain independent of Blender.
+
 ## Blender export
 
 Use an installed Blender to export one mesh and its armature from a trusted

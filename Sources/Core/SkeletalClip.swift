@@ -29,7 +29,7 @@ public struct SkeletalClip: Sendable {
     public let durationSeconds: Double
     public let keyframeCount: Int
     private let skeleton: Skeleton
-    private let tracks: [Track]
+    package let tracks: [Track]
     private let restPose: Skeleton.Pose
 
     public init?(skeleton: Skeleton, durationSeconds: Double, tracks: [Track], maximumKeyframes: Int) {
@@ -98,7 +98,7 @@ public struct SkeletalClip: Sendable {
 extension SkeletalClip {
     // Validate once when admitting a clip. IDs alone cannot distinguish stale
     // data with the same number of joints but a different bind space.
-    func matches(_ rig: Skeleton) -> Bool {
+    package func matches(_ rig: Skeleton) -> Bool {
         skeleton.id == rig.id && skeleton.joints == rig.joints
     }
 }

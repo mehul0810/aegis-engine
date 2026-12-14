@@ -1,6 +1,8 @@
+import AegisAssets
 import AegisCore
 import AegisMetal
 import AegisPlatform
+import Foundation
 import simd
 
 /// One playback per native lab session. Both the interactive view and the
@@ -20,9 +22,23 @@ final class RigPlayback {
     private var accepted: RigMotion
     private(set) var displayed: RigMotion
 
-    init(slow: Bool, curb: Bool, warm: Bool) throws {
-        let motion = try RigMotion(curb: curb)
-        let binding = try RigFigure.binding(motion.rig)
+    static func exportWalk() throws -> Data {
+        let rig = try RigMotion.skeleton()
+        return try SkinnedMeshPack.encode(binding: RigFigure.binding(rig), clip: RigMotion.clip(.walk, rig: rig))
+    }
+
+    init(slow: Bool, curb: Bool, warm: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+        let motion = try RigMotion(curb: curb, walk: imported?.clip)
+        let binding: SkinBinding
+        if let imported {
+            // The sole and palm landmarks belong to this exact mesh and bind layout.
+            let author = try RigFigure.binding(motion.rig)
+            guard imported.binding.mesh == author.mesh,
+                  imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
+            binding = imported.binding
+        } else {
+            binding = try RigFigure.binding(motion.rig)
+        }
         guard let table = SceneMeshResourceTable([.init(handle: Self.handle, mesh: binding.mesh)])
         else { throw RenderError.resources }
         guard let light = ScenePointLight(position: [1.30,2.05,2.46],

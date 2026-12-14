@@ -96,3 +96,46 @@ final class SkinnedMeshPackTests: XCTestCase {
         }
     }
 }
+
+extension SkinnedMeshPackTests {
+    func testDeterministicExportReadbackRejectsStaleClipsAndSmallerBudgets() throws {
+        let raw = try pack()
+        let original = try SkinnedMeshPack.decode(JSONSerialization.data(withJSONObject: raw))
+        let bytes = try SkinnedMeshPack.encode(binding: original.binding, clip: original.clip)
+        let restored = try SkinnedMeshPack.decode(bytes)
+        XCTAssertEqual(try SkinnedMeshPack.encode(binding: restored.binding, clip: restored.clip), bytes)
+        XCTAssertEqual(original.binding.mesh, restored.binding.mesh)
+        XCTAssertEqual(original.binding.influences, restored.binding.influences)
+        XCTAssertEqual(original.binding.skeleton.joints, restored.binding.skeleton.joints)
+        XCTAssertEqual(original.clip.sample(at: 0.25)?.locals, restored.clip.sample(at: 0.25)?.locals)
+
+        var stale = raw
+        var joints = try XCTUnwrap(stale["joints"] as? [[String: Any]])
+        joints[1]["id"] = 99
+        stale["joints"] = joints
+        let other = try SkinnedMeshPack.decode(JSONSerialization.data(withJSONObject: stale))
+        XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: original.binding, clip: other.clip)) {
+            XCTAssertEqual($0 as? SkinnedMeshPack.Rejection, .invalidRig)
+        }
+        for (size, jointCount, keyCount, tokens) in [(bytes.count - 1,2,2,500), (bytes.count,1,2,500),
+                                                     (bytes.count,2,1,500), (bytes.count,2,2,10)] {
+            let limits = try XCTUnwrap(SkinnedMeshPack.Limits(maximumBytes: size, maximumJoints: jointCount,
+                                                             maximumKeyframes: keyCount, maximumJSONTokens: tokens))
+            XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: original.binding, clip: original.clip, limits: limits)) {
+                XCTAssertEqual($0 as? SkinnedMeshPack.Rejection, .tooLarge)
+            }
+        }
+        // Texture bytes alone consume the inner binary mesh budget.
+        let rgba = [UInt8](repeating: 128, count: StaticMeshPack.maximumBytes)
+        let texture = try XCTUnwrap(SceneMesh.BaseColor(width: 512, height: 384, rgba: rgba))
+        let mesh = try XCTUnwrap(SceneMesh(vertices: original.binding.mesh.vertices, indices: [0,1,2],
+                                           linearColor: [1,1,1], baseColor: texture))
+        let large = try XCTUnwrap(SkinBinding(skeleton: original.binding.skeleton, mesh: mesh,
+                                              influences: original.binding.influences))
+        XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: large, clip: original.clip)) {
+            XCTAssertEqual($0 as? SkinnedMeshPack.Rejection, .tooLarge)
+        }
+        XCTAssertThrowsError(try SkinnedMeshPack.decode(Data(bytes.dropLast())))
+        XCTAssertEqual(try SkinnedMeshPack.decode(bytes).binding.mesh, original.binding.mesh)
+    }
+}
