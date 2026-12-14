@@ -10,6 +10,7 @@ final class RouteMotion {
     private let renderer: StreetRenderer
     private let targets: StreetOffscreenBindings
     private let vectors: RegisteredMeshMotionDiagnostic
+    private let post: RouteResolve
     private let resolve: MixedTemporalResolve
     private let readback: any MTLBuffer
     private var previous: RegisteredMeshMotionDiagnostic.Frame?
@@ -33,6 +34,7 @@ final class RouteMotion {
         renderer = try StreetRenderer(device: device, color: ToneMapPass.sceneFormat, layout: RigLab.layout, meshTable: table)
         targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         vectors = try RegisteredMeshMotionDiagnostic(device: device, width: 640, height: 360)
+        post = try RouteResolve(device: device)
         resolve = try MixedTemporalResolve(device: device, width: 640, height: 360, policy: .copy)
     }
 
@@ -53,6 +55,7 @@ final class RouteMotion {
         // 1/8 pixel history window. Exercise both acceptance and rejection.
         let shift: Float = snapshot.frameIdentifier.isMultiple(of: 2) ? 0.0625 : 0.125
         let pass = targets.makeScenePass()
+        pass.depthAttachment.texture = post.depth
         pass.depthAttachment.storeAction = .store
         guard let scene = BoxSceneSnapshot(eye: [eyeX - offset, -0.375, 7.5],
                 target: [eyeX - offset, -0.375, -5.75], boxes: [],
@@ -62,6 +65,8 @@ final class RouteMotion {
                   diagnostic: vectors, previous: reset ? nil : previous, rasterShiftPixels: [shift, 0]) else { throw RenderError.badCommand("Motion frame") }
         try resolve.encode(primary: hdr, motion: vectors.texture, shift: [shift, 0],
                            useHistory: frame.hasPreviousFrame, command: command)
+        let deny = snapshot.frameIdentifier == 12
+        try post.encode(raw: hdr, resolved: resolve.output, baseline: targets.output, command: command, deny: deny)
         guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
         for (texture, stride, start) in [(vectors.texture, 16, 0), (resolve.contribution, 2, Self.count * 16)] {
             blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
@@ -75,6 +80,7 @@ final class RouteMotion {
         resolve.completed(producedHistory: true)
         let velocity = readback.contents().assumingMemoryBound(to: SIMD4<Float>.self)
         let used = readback.contents().advanced(by: Self.count * 16).assumingMemoryBound(to: UInt16.self)
+        try post.check(reset: reset, deny: deny, vectors: velocity, used: used, shift: shift)
         let x = actor.translation.x + offset - eyeX
         let focal = Float(180) / tan(Float.pi / 6)
         let scale = actor.uniformScale
@@ -110,6 +116,7 @@ final class RouteMotion {
     }
 
     func verify() throws {
+        try post.verify()
         print("Motion resets", resets, "exposed", exposed, "foreground reuse", reused)
         guard resets == 5, exposed == 27, reused > 0 else { throw RenderError.resources }
     }

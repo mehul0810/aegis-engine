@@ -12,7 +12,15 @@ struct RouteRig {
 
     init(base: WorldPosition, device: any MTLDevice) throws {
         let asset = try SkinnedMeshPack.bundledLab()
-        let skin = asset.binding, skeleton = skin.skeleton
+        let source = asset.binding
+        // Rebind the sample geometry to a route-owned hierarchy and clip pair.
+        guard let root = Skeleton.Transform(), let pivot = Skeleton.Transform(translation: [-0.22, 0, 0]),
+              let skeleton = Skeleton(id: 120, joints: [
+                  .init(id: 120, parentIndex: nil, restLocal: root),
+                  .init(id: 121, parentIndex: 0, restLocal: pivot)
+              ], maximumJoints: 2),
+              let skin = SkinBinding(skeleton: skeleton, mesh: source.mesh, influences: source.influences)
+        else { throw RenderError.resources }
         guard skeleton.joints.count == 2, skin.mesh.vertices.count == 8,
               let position = base.offset(by: [1.2, 1.05, -5.75]),
               let pose = SceneRenderPose(position: position, orientation: .identity),
@@ -26,19 +34,36 @@ struct RouteRig {
         ])
         guard SkeletalClip(skeleton: skeleton, durationSeconds: 0.5, tracks: [track], maximumKeyframes: 2) == nil,
               let lift = SkeletalClip(skeleton: skeleton, durationSeconds: 1, tracks: [track], maximumKeyframes: 2),
-              let a = asset.clip.sample(at: 0.25), let b = lift.sample(at: 1)
+              let lowered = Skeleton.Transform(translation: rest.translation,
+                  rotationXYZW: simd_quatf(angle: -0.4, axis: [0, 0, 1]).vector),
+              let lower = SkeletalClip(skeleton: skeleton, durationSeconds: 1, tracks: [
+                  .init(jointIndex: 1, keyframes: [.init(timeSeconds: 0, transform: rest),
+                                                   .init(timeSeconds: 1, transform: lowered)])
+              ], maximumKeyframes: 2),
+              let a = lower.sample(at: 1), let b = lift.sample(at: 1)
         else { throw RenderError.badCommand("Clip rejection or recovery failed") }
         let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 8192)
         meshes = try (0...8).map { step in
             guard let blend = skeleton.blendedPose(from: a, to: b, weight: Float(step) / 8),
+                  let palette = skin.palette(for: blend),
                   let command = queue.makeCommandBuffer() else { throw RenderError.badCommand("Rig blend failed") }
             let output = try pass.encode(pose: blend, slot: 0, command: command)
             command.commit()
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.badCommand("Rig deformation failed") }
             let buffer = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
-            let vertices = skin.mesh.vertices.indices.map { i in
+            let vertices = try skin.mesh.vertices.indices.map { i in
                 let v = buffer[i]
+                let influences = skin.influences[i]
+                let point = SIMD4<Float>(skin.mesh.vertices[i].position, 1)
+                var expected = SIMD4<Float>.zero
+                for slot in 0..<4 {
+                    let joint = Int(influences.jointIndices[slot])
+                    expected += (palette[joint] * point) * influences.weights[slot]
+                }
+                guard simd_distance(SIMD3<Float>(expected.x, expected.y, expected.z), SIMD3<Float>(v.point.x, v.point.y, v.point.z)) < 0.00001 else {
+                    throw RenderError.badCommand("Rig CPU/GPU disagreement")
+                }
                 let normal = SIMD3<Float>(v.normal.x, v.normal.y, v.normal.z)
                 return SceneMesh.Vertex(position: [v.point.x, v.point.y, v.point.z],
                                         normal: simd_normalize(normal), uv: skin.mesh.vertices[i].uv)

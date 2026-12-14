@@ -228,7 +228,7 @@ final class ContinuityRoute {
             try await draw(scene(1, position: start, origin: Self.base, rigTick: tick), display: false)
         }
         let initial = try await sample(1), middle = try await sample(8), end = try await sample(16)
-        guard initial != middle, middle != end, initial != end else { throw RenderError.badCommand("Hidden rig") }
+        guard initial != middle, middle != end, initial != end, try await sample(32) == initial else { throw RenderError.badCommand("Hidden rig") }
         var clock = FixedStepClock()
         var crossings = 0
         var previous: Data?

@@ -349,16 +349,17 @@
     {
       "id": "screen_space_contact_occlusion",
       "area": "rendering",
-      "summary": "An experimental Metal pass derives a bounded ambient contact visibility mask and linear view depth from an opaque perspective depth buffer.",
+      "summary": "The rigid lane projection applies the opaque depth mask to an additive ambient term and checks RGB readback. A Metal pass derives a bounded ambient contact visibility mask and linear view depth from an opaque perspective depth buffer.",
       "limitations": "The caller owns the opaque depth pass and uses the mask for ambient lighting. One symmetric non-reversed perspective view is supported. Screen edges, thin geometry and hidden occluders limit coverage; there is no temporal accumulation or global illumination.",
       "evidence": [
+        "Samples/NativeWindow/RouteResolve.swift",
         "Sources/Render/ScreenSpaceContactOcclusionPass.swift",
         "Shaders/PostProcessing/ContactOcclusion.metal",
         "Tests/Rendering/ScreenSpaceContactOcclusionPassTests.swift",
         "Documentation/adr/0079-screen-space-contact-occlusion.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "pbr_materials_and_hdr",
         "render_graph_and_resource_lifetimes"
@@ -405,7 +406,7 @@
     {
       "id": "temporal_reconstruction_and_metalfx",
       "area": "rendering",
-      "summary": "Static and rigid history feed an opt-in native HDR temporal lab. SceneTemporalSample projects corresponding rigid or deformed points with shared camera math for motion diagnostics. Offscreen references include mixed-scene controls and MetalFX encodes. Serial HDR spatial passes include legacy and Metal 4 MetalFX APIs with an HDR device readback test.",
+      "summary": "The rigid lane projection checks mixed HDR history against CPU color and uses MetalFX spatial scaling with a native-size fallback. Static and rigid history feed an opt-in native HDR temporal lab. SceneTemporalSample projects corresponding rigid or deformed points with shared camera math for motion diagnostics. Offscreen references include mixed-scene controls and MetalFX encodes. Serial HDR spatial passes include legacy and Metal 4 MetalFX APIs with an HDR device readback test.",
       "limitations": "The generic sample API does not rasterize a skinned motion buffer. The mixed temporal benchmarks verify GPU color against a CPU reference and report offscreen cost. The native temporal lab restarts jitter when its predecessor has not completed successfully and remains limited to the explicit rigid sample path. The mixed MetalFX reveal quality gate was rejected on both synthetic fixtures. The Metal 4 spatial pass is not yet wired into the main renderer or native presentation path. Production history and interactive MetalFX remain open.",
       "evidence": [
         "Benchmarks/GPU/MetalFXPilot.swift",
@@ -423,10 +424,10 @@
         "Sources/Platform/PresentationIntervals.swift",
         "Benchmarks/GPU/MixedTemporalOverlap.swift",
         "Documentation/adr/0016-metalfx-offscreen-pilot.md",
-        "Documentation/architecture/render-capability-audit.md"
+        "Samples/NativeWindow/RouteResolve.swift"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "generic_scene_render_snapshots",
         "rigid_motion_vectors"
@@ -1118,11 +1119,12 @@
     {
       "id": "skeletal_skinning_and_character_animation",
       "area": "motion",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "An opt-in native scene can draw a game-supplied rig through Metal skinning and use a game-owned pose update.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The snapshot sample binds lab geometry to a route-owned hierarchy and bakes nine Metal poses checked against CPU skinning. An opt-in native scene can draw a game-supplied rig through Metal skinning and use a game-owned pose update.",
       "limitations": "The bounded rig pack and headless Blender exporter cover one linear rig and sampled timeline. General character import, clip blending, facial animation, and production validation remain open.",
       "evidence": [
+        "Samples/NativeWindow/RouteRig.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Assets/SkinnedMeshPack.swift",
         "Scripts/export-blender-rig.py",

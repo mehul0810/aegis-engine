@@ -95,7 +95,7 @@ collision are outside this check.
 
 ## Rig samples (#14)
 
-Use the bundled two-joint rig and a sample-owned lift track. Reject the
+Bind the bundled mesh and weights to a route-owned two-joint hierarchy and two tracks. Compare all 72 GPU positions with CPU skinning within 0.00001 m. Reject the
 track with a key beyond the clip duration, then accept its valid duration.
 Blend one pose from each clip at nine weights and run the Metal deformation
 pass during setup. Register the resulting eight-vertex meshes in the same
@@ -219,3 +219,26 @@ It does not add those passes to the generic snapshot API.
   The export script checks independent processes, immutable output folders
   and one changed byte. This is a repeatability check on one device, not
   an independent visual baseline or human art review.
+
+## Rigid projection output (#10)
+
+Run `.build/release/aegis-demo --snapshot-route-check --offscreen`.
+In each 32-tick session, the opaque pass stores the 640×360 depth used for
+contact visibility. Reject a 320×180 output before encoding the correct mask.
+Require covered pixels above 0.99 and below 0.95. Check the added ambient
+term in all RGB channels within 0.01. On M1 Max there were 800 covered
+samples below 0.95 per session across the frame sequence.
+
+Compare resolved RGB with a CPU reconstruction using the recorded motion and
+contribution mask within 0.001 per channel. Require zero contributions at
+all five resets. On tick 12 reject a mismatched MetalFX input and resolve
+at native size. The tested device produced 31 spatially upscaled 960×540
+frames and one 640×360 fallback. Unsupported devices use native size throughout.
+The SDR output must vary spatially. This does not measure MetalFX fidelity
+or temporal upscaling. These serial diagnostic textures, readbacks and CPU
+history are outside the shared route ledger and never drive the main display.
+
+The December 14 M1 Max run reported an online internal screen and a visible
+640×360 layer. The first drawable callback returned zero. The route stopped
+at that gate. Visible origin, graph, pose, motion, PBR and weather checks
+remain open. Offscreen readback cannot satisfy them.
