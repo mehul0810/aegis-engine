@@ -147,7 +147,11 @@ extension RouteLighting {
 extension RouteLighting {
     func skyBlend() async throws -> Bool {
         func probe(zenith: SIMD3<Float>, ground: SIMD3<Float>) throws -> StreetDiffuseEnvironmentProbe {
-            let sky = (0..<32).map { i in ground + (zenith - ground) * (1 - Float(i / 8) / 3) }
+            let delta: SIMD3<Float> = zenith - ground
+            let sky: [SIMD3<Float>] = (0..<32).map { i in
+                let weight: Float = 1 - Float(i / 8) / 3
+                return ground + delta * weight
+            }
             guard let probe = StreetDiffuseEnvironmentProbe(width: 8, height: 4, linearRGB: sky)
             else { throw RenderError.resources }
             return probe
