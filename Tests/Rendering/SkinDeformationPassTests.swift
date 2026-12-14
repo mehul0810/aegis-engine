@@ -33,6 +33,13 @@ final class SkinDeformationPassTests: XCTestCase {
         else { throw XCTSkip("Metal unavailable") }
         let skin = try fixture()
         let pass = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 4096)
+        XCTAssertNil(SerialComputeGrid(queue: queue, width: Int.max, height: Int.max))
+        XCTAssertNil(SerialComputeGrid(queue: queue, width: 4096, height: 257))
+        XCTAssertNotNil(SerialComputeGrid(queue: queue, width: 4096, height: 256))
+        let unsafe = try XCTUnwrap(queue.makeCommandBufferWithUnretainedReferences())
+        XCTAssertThrowsError(try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: unsafe)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .wrongCommand)
+        }
         let abandoned = try XCTUnwrap(queue.makeCommandBuffer())
         _ = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: abandoned)
         let next = try XCTUnwrap(queue.makeCommandBuffer())
@@ -52,6 +59,68 @@ final class SkinDeformationPassTests: XCTestCase {
         let third = try XCTUnwrap(queue.makeCommandBuffer())
         _ = try pass.encode(pose: skin.skeleton.restPose, slot: 0, command: third)
         pass.abandonUnsubmitted(third)
+    }
+
+    func testSharedQueueComputeMatchesSerialAcrossTwoSlots() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let library = try device.makeLibrary(source: HDRLightingLookupPassTests.shader, options: nil)
+        let lookup = try HDRLightingLookupPass(queue: queue, kernel: XCTUnwrap(library.makeFunction(name: "writeLookup")),
+                                               width: 13, height: 7, maximumTextureBytes: 728)
+        let skin = try fixture()
+        let deform = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 2, budgetBytes: 904)
+        let rest = skin.skeleton.restPose
+        let move = try XCTUnwrap(Skeleton.Transform(translation: [1, 0, 0]))
+        let posed = try XCTUnwrap(skin.skeleton.pose(localTransforms: [rest.locals[0], move]))
+        let reads = try (0..<2).map { _ in try XCTUnwrap(device.makeBuffer(length: 256, options: .storageModeShared)) }
+
+        func run(depth: Int) throws -> [Data] {
+            var samples = [Data](), cpu = [Double](), gpu = [Double]()
+            for start in stride(from: 0, to: 24, by: depth) {
+                var pending = [(any MTLCommandBuffer, SkinDeformationPass.Output)]()
+                for slot in 0..<depth {
+                    let before = DispatchTime.now().uptimeNanoseconds
+                    let index = start + slot
+                    let command = try XCTUnwrap(queue.makeCommandBuffer())
+                    let output = try deform.encode(pose: index.isMultiple(of: 2) ? rest : posed,
+                                                   slot: slot, command: command)
+                    let map = try XCTUnwrap(lookup.encode(parameters: [Float(index), 0, 0, 1], command: command))
+                    let blit = try XCTUnwrap(command.makeBlitCommandEncoder())
+                    blit.copy(from: map, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                              sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: reads[slot],
+                              destinationOffset: 0, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
+                    blit.endEncoding()
+                    command.commit()
+                    cpu.append(Double(DispatchTime.now().uptimeNanoseconds - before) / 1e6)
+                    pending.append((command, output))
+                }
+                for (slot, item) in pending.enumerated() {
+                    let (command, output) = item
+                    command.waitUntilCompleted()
+                    XCTAssertEqual(command.status, .completed)
+                    XCTAssertTrue(command.gpuStartTime.isFinite && command.gpuEndTime.isFinite)
+                    XCTAssertGreaterThan(command.gpuStartTime, 0)
+                    XCTAssertGreaterThan(command.gpuEndTime, command.gpuStartTime)
+                    gpu.append((command.gpuEndTime - command.gpuStartTime) * 1000)
+                    let value = reads[slot].contents().load(as: Float16.self)
+                    XCTAssertEqual(value, Float16(start + slot))
+                    var sample = Data(bytes: reads[slot].contents(), count: 8)
+                    sample.append(Data(bytes: output.vertices.contents(), count: output.vertices.length))
+                    samples.append(sample)
+                    XCTAssertNil(lookup.encode(parameters: .zero, command: command))
+                }
+            }
+            if ProcessInfo.processInfo.environment["AEGIS_MEASURE_COMPUTE"] == "1" {
+                XCTAssertLessThan(gpu.sorted()[22], 33.34)
+            }
+            print("Compute depth", depth, "24 commands, p95 ms CPU submit", cpu.sorted()[22],
+                  "GPU", gpu.sorted()[22], "skin bytes", deform.logicalBufferBytes, "lookup bytes", lookup.logicalBytes)
+            return samples
+        }
+        let serial = try run(depth: 1)
+        let queued = try run(depth: 2)
+        XCTAssertEqual(serial, queued)
+        XCTAssertNotEqual(serial[0].dropFirst(8), serial[1].dropFirst(8))
     }
 
     func testOverlappedSlotsAndNonuniformPoseMatchIndependentFrames() throws {

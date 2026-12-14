@@ -3,7 +3,7 @@ import Metal
 import XCTest
 
 final class HDRLightingLookupPassTests: XCTestCase {
-    private let shader = """
+    static let shader = """
         #include <metal_stdlib>
         using namespace metal;
         kernel void writeLookup(texture2d<half,access::write> lookup [[texture(0)]],
@@ -21,7 +21,7 @@ final class HDRLightingLookupPassTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let other = try XCTUnwrap(device.makeCommandQueue())
-        let library = try device.makeLibrary(source: shader, options: nil)
+        let library = try device.makeLibrary(source: Self.shader, options: nil)
         let kernel = try XCTUnwrap(library.makeFunction(name: "writeLookup"))
         for (w,h,bytes,error): (Int,Int,Int,HDRLightingLookupPass.Failure) in [
             (0,7,4096,.invalidExtent), (Int.max,7,4096,.invalidExtent),
@@ -50,7 +50,7 @@ final class HDRLightingLookupPassTests: XCTestCase {
     func testQueuedUpdatesAndReadsKeepEachCommandsLighting() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Requires Metal") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let library = try device.makeLibrary(source: shader, options: nil)
+        let library = try device.makeLibrary(source: Self.shader, options: nil)
         let kernel = try XCTUnwrap(library.makeFunction(name: "writeLookup"))
         let read = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "readLookup")))
         let width = 13, height = 7

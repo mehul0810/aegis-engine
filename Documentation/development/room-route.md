@@ -121,3 +121,27 @@ estimated peak bytes and zero outstanding at teardown. Four hardware
 tests passed including missing-device and missing-display inputs.
 These checks cover engine discovery and fallback. A separately pinned
 game needs its own measurements for any technique qualification.
+
+## Compute admission and retirement
+
+The internal SerialComputeGrid is shared by the HDR lookup and deformation
+passes. Both keep their existing tighter resource limits and require a
+retaining, unsubmitted command on the original queue. Width is 1–4,096,
+height 1–2,048, depth one and total threads at most 1,048,576. The lookup
+binds its tracked private RGBA16Float texture for writing. Encode consumers
+before the next update. Deformation reads immutable geometry and influences
+and writes slot-owned vertices and tangents from the slot palette. Keep
+each slot until its command completes or fails. To cancel, abandon an
+unsubmitted skin command and never commit it. Submitted work must drain.
+An invalid request does not authorize reuse of an in-flight slot.
+
+```sh
+AEGIS_MEASURE_COMPUTE=1 swift test -j 2 --filter 'HDRLightingLookupPassTests|SkinDeformationPassTests'
+```
+
+The combined test compares 24 one-at-a-time submissions with 24 at depth
+two on one queue. Each command skins three vertices and writes a 13 × 7
+lookup, then copies the first texel for a changing input. Require identical
+vertex bytes and texel values and GPU p95 below 33.34 ms on the reference
+Mac. CPU times cover encoding and submission. No concurrent execution on
+separate GPU queues or independent consumer qualification is inferred.

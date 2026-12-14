@@ -32,7 +32,7 @@ package final class SkinDeformationPass {
     private static let maximumFramesInFlight = 3
     private let skin: SkinBinding
     private let deformation: StreetMeshSkin.Deformation
-    private let queue: any MTLCommandQueue
+    private let grid: SerialComputeGrid
     private let pipeline: any MTLComputePipelineState
     private let positions: any MTLBuffer
     private let tangents: any MTLBuffer
@@ -98,7 +98,10 @@ package final class SkinDeformationPass {
             return Slot(palette: palette, output: Output(vertices: vertices, tangents: tangents))
         }
         self.skin = skin
-        self.queue = queue
+        guard let grid = SerialComputeGrid(queue: queue, width: vertexCount, height: 1) else {
+            throw Rejection.invalidBudget
+        }
+        self.grid = grid
     }
 
     /// After a successful encode the caller must submit the command. A slot becomes
@@ -112,7 +115,7 @@ package final class SkinDeformationPass {
     }
 
     package func encode(pose: Skeleton.Pose, slot: Int, command: any MTLCommandBuffer) throws -> Output {
-        guard command.commandQueue === queue, command.status == .notEnqueued else { throw Rejection.wrongCommand }
+        guard grid.accepts(command) else { throw Rejection.wrongCommand }
         guard slots.indices.contains(slot) else { throw Rejection.invalidSlot }
         if let previous = slots[slot].command, previous.status != .completed, previous.status != .error {
             throw Rejection.slotBusy
@@ -129,9 +132,7 @@ package final class SkinDeformationPass {
             encoder.setBuffer(buffer, offset: 0, index: index)
         }
         let count = skin.mesh.vertices.count
-        encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: min(count, pipeline.threadExecutionWidth),
-                                                               height: 1, depth: 1))
+        grid.dispatch(encoder, group: MTLSize(width: min(count, pipeline.threadExecutionWidth), height: 1, depth: 1))
         encoder.endEncoding()
         slots[slot].command = command
         return buffers.output
