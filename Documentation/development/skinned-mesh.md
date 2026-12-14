@@ -500,3 +500,51 @@ Use `--output-dir NEW_DIRECTORY` to retain the generated original fixture and
 pack. Set `AEGIS_TEST_IMPORTED_RIG_PACK` to that pack when running the native
 Metal test described above. These tests cover a small two-joint panel; they do
 not establish broad USD compatibility or production character quality.
+
+### Replaying the transfer and marker checks
+
+Engine revision `30f7c1ef07f25ef8b088525fdedf069ad9d640e5`, Apple M1 Max,
+macOS 27.0.1 (26A434), Swift 6.4. These checks use the original diagnostic
+rig and an offscreen Metal target. Both algorithms run on caller-owned
+data. No external game or presentation result is inferred.
+
+Run the following after a release build. Repeat the last ordinary stairs
+transfer nine more times to measure ten conversions of the six takes.
+The ramp and stairs supply their own support geometry.
+
+```sh
+swift test --filter 'SkeletalTransitionTests|SkeletalEventCursorTests'
+for course in level ramp stairs; do
+    set -- .build/release/aegis-demo --rig-clip-check --locomotion --course "$course" --reaction --volume
+    if [ "$course" = level ]; then set -- "$@" --curb; fi
+    "$@"
+    "$@" --long-legs
+done
+"$@" --long-legs --slow
+```
+
+The original budgets and worst observed values across these 16 processes
+were as follows. For ten conversions the maximum bounds nearest-rank p95.
+
+| Check | Limit | Observed upper bound |
+| --- | ---: | ---: |
+| Clip conversion | 10 ms | 0.059 ms |
+| CPU pose p95 / p99 | 3 / 8 ms | 0.026 / 0.056 ms |
+| GPU command p95 | 33.34 ms | 0.842 ms |
+| Logical deformation storage | 2 MiB | 388,632 bytes |
+| Segment error | 0.1 mm | 0.00027 mm |
+| Stance drift / palm error | 2 / 3 mm | 0.00057 / 0.00033 mm |
+| Joint step / rotation | 90 mm / 0.30 rad | 52.28 mm / 0.162 rad |
+
+The two proportions produced identical accepted root digests per course.
+All reports had the same 13 ordered event IDs and ticks. The reaction
+started at tick 461. Ordinary runs sampled 577 frames and half speed
+sampled 1,153. The native take is one-shot. The cursor regression replays
+the recorded sequence twice with rollback, a rejected oversized interval
+and a forward seek. The procedural pose itself is not restored from a
+network snapshot.
+
+See [transfer rejection and recovery](../../Tests/Unit/SkeletalTransitionTests.swift),
+[the cursor](../../Sources/Core/SkeletalEventCursor.swift),
+[its delivery tests](../../Tests/Unit/SkeletalEventCursorTests.swift)
+and [the sample consumer](../../Samples/NativeWindow/RigReaction.swift).
