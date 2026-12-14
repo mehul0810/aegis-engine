@@ -59,3 +59,12 @@ while a new immutable mesh table is registered. The old frame must complete
 after release and the replacement must change the same snapshot's pixels.
 The check does not assert temporal reconstruction history or inspect the
 retired frame's pixels. Output comparisons are offscreen on the sampled Mac.
+
+## Scheduled rendering
+
+Every scheduled frame matches the direct reference byte for byte offscreen.
+At ticks 22 and 28 hold a scheduled submission pending, reject a zero width
+without changing the reservation and resize between 640×360 and 512×288.
+Require overlapping reservations, old frame completion and successful drawing
+at the new dimensions. Both directions passed offscreen on M1 Max. Visible
+presentation remains open.

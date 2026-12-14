@@ -94,11 +94,15 @@ final class ContinuityRoute {
         return result
     }
 
-    func draw(_ snapshot: RenderSceneSnapshot, display: Bool) async throws -> Data {
+    func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false) async throws -> Data {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
-        let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
-                                        pass: targets.makeRenderPassDescriptor(), frame: frame)
+        let width = targets.width, height = targets.height
+        let pass = targets.makeRenderPassDescriptor()
+        let stats = try scheduled
+            ? renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                                       renderTargets: targets, pass: pass, frame: frame)
+            : renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID, pass: pass, frame: frame)
         let bytes = width * height * 4
         let charge = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
         let readback = try assets.ledger.admit(charge, to: .staging)
@@ -183,8 +187,11 @@ final class ContinuityRoute {
             if tick == 16 { try await replaceFloor(snapshot) }
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
+            if tick == 22 || tick == 28 {
+                try resize(snapshot, width: tick == 22 ? 512 : 640, height: tick == 22 ? 288 : 360)
+            }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
-            let presented = try await draw(snapshot, display: window != nil)
+            let presented = try await draw(snapshot, display: window != nil, scheduled: true)
             guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
             previous = presented
         }
@@ -361,5 +368,37 @@ extension ContinuityRoute {
         try old.waitUntilCompleted()
         guard old.status == .completed, try await draw(snapshot, display: false) != before
         else { throw RenderError.badCommand("Mesh generation did not change output") }
+    }
+}
+
+extension ContinuityRoute {
+    func resize(_ scene: RenderSceneSnapshot, width: Int, height: Int) throws {
+        guard let event = renderer.device.makeSharedEvent() else { throw RenderError.resources }
+        let frame = try renderer.beginFrame()
+        defer { frame.abandon() }
+        try frame.wait(for: event, value: 1)
+        _ = try renderer.encodeScheduled(snapshot: scene, viewIdentifier: SnapshotLabScene.viewID,
+            renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame)
+        try frame.submit()
+        defer {
+            if event.signaledValue == 0 {
+                event.signaledValue = 1
+                try? frame.waitUntilCompleted()
+            }
+        }
+        let before = targets.residencyBudget.reservedByteCount
+        do {
+            _ = try targets.resized(width: 0, height: height)
+            throw RenderError.resources
+        } catch SceneSnapshotRenderTargetError.invalidDimensions { }
+        guard targets.residencyBudget.reservedByteCount == before else { throw RouteResidency.Failure.leak }
+        let replacement = try targets.resized(width: width, height: height)
+        guard frame.status != .completed, replacement.residencyBudget.reservedByteCount > before
+        else { throw RenderError.badCommand("No resize overlap") }
+        targets = replacement
+        if window != nil { layer.drawableSize = CGSize(width: width, height: height) }
+        event.signaledValue = 1
+        try frame.waitUntilCompleted()
+        guard frame.status == .completed else { throw RenderError.resources }
     }
 }
