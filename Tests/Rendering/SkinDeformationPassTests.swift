@@ -191,3 +191,49 @@ final class SkinDeformationPassTests: XCTestCase {
         assertVector(vertices[2].normal, SIMD4(skin.mesh.vertices[2].normal, 0))
     }
 }
+
+extension SkinDeformationPassTests {
+    func testRigidTwistKeepsRadiusAndRejectsScaleBeforeAcquiringSlot() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
+        else { throw XCTSkip("Metal unavailable") }
+        let skin = try fixture()
+        let linear = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1, budgetBytes: 4096)
+        let rigid = try SkinDeformationPass(skin: skin, queue: queue, framesInFlight: 1,
+                                            budgetBytes: linear.logicalBufferBytes, deformation: .rigidDualQuaternion)
+        XCTAssertEqual(linear.logicalBufferBytes, rigid.logicalBufferBytes)
+        func pose(_ first: Float, _ second: Float, scale: Float = 1) throws -> Skeleton.Pose {
+            let parent = try XCTUnwrap(Skeleton.Transform(translation: [3,1,0],
+                rotationXYZW: simd_quatf(angle: first, axis: [0,0,1]).vector))
+            let child = try XCTUnwrap(Skeleton.Transform(
+                rotationXYZW: simd_quatf(angle: second, axis: [0,0,1]).vector, scale: [scale,1,1]))
+            return try XCTUnwrap(skin.skeleton.pose(localTransforms: [parent, child]))
+        }
+        func point(_ pass: SkinDeformationPass, _ value: Skeleton.Pose) throws -> SIMD4<Float> {
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            let output = try pass.encode(pose: value, slot: 0, command: cmd)
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            XCTAssertEqual(cmd.status, .completed)
+            let t = output.tangents.contents().assumingMemoryBound(to: SIMD4<Float>.self)[1]
+            XCTAssertEqual(t.w, -1)
+            return output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)[1].point
+        }
+        let twist = try pose(0, 2 * .pi / 3)
+        let axis = SIMD4<Float>(3,1,0,1)
+        XCTAssertEqual(simd_distance(try point(linear, twist), axis), 0.5, accuracy: 0.0001)
+        let invalid = try pose(0, 1, scale: 1.1)
+        let rejected = try XCTUnwrap(queue.makeCommandBuffer())
+        XCTAssertThrowsError(try rigid.encode(pose: invalid, slot: 0, command: rejected)) {
+            XCTAssertEqual($0 as? SkinDeformationPass.Rejection, .invalidPose)
+        }
+        let actual = try point(rigid, twist)
+        XCTAssertEqual(simd_distance(actual, axis), 1, accuracy: 0.0001)
+        assertVector(actual, [3.5, 1 + sqrt(3) / 2, 0, 1])
+        // Crossing the quaternion seam must take the short arc.
+        let across = try pose(100 * .pi / 180, -200 * .pi / 180)
+        let palette = try XCTUnwrap(skin.palette(for: across))
+        XCTAssertLessThan(simd_dot(simd_quatf(palette[0]).vector, simd_quatf(palette[1]).vector), 0)
+        assertVector(try point(rigid, across), [2,1,0,1])
+        assertVector(try point(rigid, skin.skeleton.restPose), [1,0,0,1])
+    }
+}

@@ -184,7 +184,7 @@ public struct NativeStreetScene: Sendable {
               meshTable.entries.first(where: { $0.handle == skin.handle })?.mesh == skin.binding.mesh,
               Self.valid(initialFrame.snapshot, handles: handles),
               Self.valid(initialFrame, skin: skin),
-              skin.binding.palette(for: initialFrame.pose) != nil else { return nil }
+              skin.deformation.palette(skin: skin.binding, pose: initialFrame.pose) != nil else { return nil }
         self.meshTable = meshTable
         snapshot = initialFrame.snapshot
         manualMeshPreview = nil
@@ -198,7 +198,7 @@ public struct NativeStreetScene: Sendable {
     fileprivate func supports(_ frame: SkinnedFrame) -> Bool {
         guard let skin else { return false }
         return supports(frame.snapshot) && Self.valid(frame, skin: skin)
-            && skin.binding.palette(for: frame.pose) != nil
+            && skin.deformation.palette(skin: skin.binding, pose: frame.pose) != nil
     }
 
     private static func valid(_ frame: SkinnedFrame, skin: StreetMeshSkin) -> Bool {

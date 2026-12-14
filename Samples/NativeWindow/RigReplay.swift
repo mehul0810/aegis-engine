@@ -21,6 +21,7 @@ struct RigMeasurements: Encodable {
     var poseSHA256 = ""
     var slow = false, curb = false, warm = false, fixed = false
     var course = "legacy"
+    var volume = false
     var footTiltError: Float = 0
     var strideError = 0.0
     private var extended: Bool { course != "legacy" }
@@ -155,8 +156,28 @@ struct RigMeasurements: Encodable {
         for (i, rest) in skin.mesh.vertices.enumerated() {
             let row = skin.influences[i]
             var expected = SIMD4<Float>.zero
-            for k in 0..<4 {
-                expected += (palette[Int(row.jointIndices[k])] * SIMD4(rest.position, 1)) * row.weights[k]
+            if volume {
+                // Double-precision reference from the ordinary affine palette.
+                var real = SIMD4<Double>.zero, dual = SIMD4<Double>.zero
+                let weight = simd_reduce_max(row.weights)
+                guard let lane = (0..<4).first(where: { row.weights[$0] == weight }) else { throw RenderError.resources }
+                let pivot = simd_quatf(palette[Int(row.jointIndices[lane])]).vector
+                for k in 0..<4 where row.weights[k] > 0 {
+                    let m = palette[Int(row.jointIndices[k])]
+                    let q = simd_quatd(vector: SIMD4<Double>(simd_quatf(m).vector)).normalized
+                    let t = m.columns.3
+                    let signed = simd_dot(q.vector, SIMD4<Double>(pivot)) < 0 ? -row.weights[k] : row.weights[k]
+                    let offset = simd_quatd(real: 0, imag: SIMD3<Double>(SIMD3(t.x,t.y,t.z)))
+                    real += Double(signed) * q.vector
+                    dual += Double(signed) * (offset * q).vector / 2
+                }
+                let rotation = simd_quatd(vector: real).normalized
+                let offset = (simd_quatd(vector: dual) * rotation.inverse).imag * (2 / simd_length(real))
+                expected = SIMD4(SIMD3<Float>(rotation.act(SIMD3<Double>(rest.position)) + offset), 1)
+            } else {
+                for k in 0..<4 {
+                    expected += (palette[Int(row.jointIndices[k])] * SIMD4(rest.position, 1)) * row.weights[k]
+                }
             }
             let error = simd_distance(expected, vertices[i].point)
             let n = vertices[i].normal, t = tangents[i]
@@ -187,11 +208,12 @@ extension RigLab {
         } catch SkinDeformationPass.Rejection.invalidBudget {}
         // Separate readback probe. It never lends a slot to the live renderer.
         let probe = try SkinDeformationPass(skin: binding, queue: renderer.queue, framesInFlight: 3,
-                                            budgetBytes: lab.skin.budgetBytes)
+                                            budgetBytes: lab.skin.budgetBytes, deformation: lab.skin.deformation)
         var result = RigMeasurements()
         result.slow = lab.slow
         result.fixed = lab.fixed
         result.course = lab.initial.course.rawValue
+        result.volume = lab.skin.deformation == .rigidDualQuaternion
         result.warm = lab.warm
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes

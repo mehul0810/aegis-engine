@@ -1,8 +1,11 @@
 import AegisCore
+import simd
 
 /// Binds one registered mesh to an opt-in pose stream. Every placement of that
 /// handle uses the same pose when a skinned submission is encoded.
 public struct StreetMeshSkin: Sendable {
+    public enum Deformation: Sendable { case linear, rigidDualQuaternion }
+    public let deformation: Deformation
     public let handle: SceneMeshResourceTable.Handle
     public let binding: SkinBinding
     public let framesInFlight: Int
@@ -10,6 +13,13 @@ public struct StreetMeshSkin: Sendable {
 
     public init(handle: SceneMeshResourceTable.Handle, binding: SkinBinding,
                 framesInFlight: Int, budgetBytes: Int) {
+        self.init(handle: handle, binding: binding, framesInFlight: framesInFlight, budgetBytes: budgetBytes,
+                  deformation: .linear)
+    }
+
+    public init(handle: SceneMeshResourceTable.Handle, binding: SkinBinding, framesInFlight: Int, budgetBytes: Int,
+                deformation: Deformation) {
+        self.deformation = deformation
         self.handle = handle
         self.binding = binding
         self.framesInFlight = framesInFlight
@@ -21,4 +31,27 @@ public struct StreetMeshSkin: Sendable {
 public enum StreetSkinSubmissionResult: Equatable, Sendable {
     case sceneEncoded
     case deformationOnly
+}
+
+extension StreetMeshSkin.Deformation {
+    /// Use the same admission in the native session and command encoder.
+    /// Reject scale before acquiring a GPU slot, keeping the previous pose.
+    package func palette(skin: SkinBinding, pose: Skeleton.Pose) -> [simd_float4x4]? {
+        guard var matrices = skin.palette(for: pose) else { return nil }
+        if self == .linear { return matrices }
+        let one = SIMD3<Float>(repeating: 1)
+        for i in matrices.indices {
+            guard skin.skeleton.joints[i].restLocal.scale == one, pose.locals[i].scale == one else { return nil }
+            let m = matrices[i], t = m.columns.3
+            // Leave headroom for quaternion multiplication, normalization
+            // and the four-weight sum on the GPU.
+            let xyz = SIMD3(t.x,t.y,t.z)
+            guard simd_reduce_max(simd_abs(xyz)) < Float.greatestFiniteMagnitude / 256 else { return nil }
+            let rotation = simd_normalize(simd_quatf(m))
+            guard simd_length_squared(rotation.vector).isFinite else { return nil }
+            let dual = (simd_quatf(real: 0, imag: xyz) * rotation).vector * 0.5
+            matrices[i] = simd_float4x4(columns: (rotation.vector, dual, .zero, .zero))
+        }
+        return matrices
+    }
 }

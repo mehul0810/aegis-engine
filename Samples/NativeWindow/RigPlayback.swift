@@ -29,7 +29,8 @@ final class RigPlayback {
         return try SkinnedMeshPack.encode(binding: RigFigure.binding(rig), clip: RigMotion.clip(.walk, rig: rig))
     }
 
-    init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course, imported: SkinnedMeshPack.Asset? = nil) throws {
+    init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
+         volume: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.fixed = fixed
         let motion = try RigMotion(curb: curb, course: course, walk: imported?.clip)
         let binding: SkinBinding
@@ -64,7 +65,8 @@ final class RigPlayback {
         accepted = motion
         displayed = motion
         self.table = table
-        skin = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024)
+        skin = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024,
+                              deformation: volume ? .rigidDualQuaternion : .linear)
     }
 
     private func frame(_ motion: RigMotion) -> Frame? {

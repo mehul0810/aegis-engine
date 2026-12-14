@@ -56,3 +56,48 @@ kernel void deform_skin(
     vertices[index] = posed;
     tangents[index] = tangent;
 }
+
+// Rigid palette entries store XYZW real and dual quaternions in the first
+// two columns. Keeping the original stride preserves the three-slot budget.
+static float3 rotate_rigid(float4 q, float3 p) {
+    return p + 2.0f * cross(q.xyz, cross(q.xyz, p) + q.w * p);
+}
+
+kernel void deform_rigid_skin(
+    device const SkinVertex *rest [[buffer(0)]],
+    device const float4 *restTangents [[buffer(1)]],
+    device const ushort4 *joints [[buffer(2)]],
+    device const float4 *weights [[buffer(3)]],
+    device const float4x4 *palette [[buffer(4)]],
+    device SkinVertex *vertices [[buffer(5)]],
+    device float4 *tangents [[buffer(6)]],
+    uint index [[thread_position_in_grid]]
+) {
+    const float4 w = weights[index];
+    const ushort4 j = joints[index];
+    uint dominant = 0;
+    for (uint i = 1; i < 4; ++i) {
+        if (w[i] > w[dominant]) dominant = i;
+    }
+    const float4 reference = palette[j[dominant]][0];
+    float4 real = 0, dual = 0;
+    for (uint i = 0; i < 4; ++i) {
+        if (w[i] == 0) continue;
+        const float4 r = palette[j[i]][0];
+        const float signedWeight = dot(reference, r) < 0 ? -w[i] : w[i];
+        real += signedWeight * r;
+        dual += signedWeight * palette[j[i]][1];
+    }
+    // The largest influence is at least 1/4 and all other contributions
+    // project nonnegatively onto it. Only rigid, finite inputs are admitted.
+    const float scale = rsqrt(dot(real, real));
+    real *= scale;
+    dual *= scale;
+    const float3 translation = 2.0f * (real.w * dual.xyz - dual.w * real.xyz + cross(real.xyz, dual.xyz));
+    SkinVertex result = rest[index];
+    result.point = float4(rotate_rigid(real, result.point.xyz) + translation, 1);
+    result.normal = float4(rotate_rigid(real, result.normal.xyz), 0);
+    const float4 t = restTangents[index];
+    vertices[index] = result;
+    tangents[index] = float4(rotate_rigid(real, t.xyz), t.w);
+}

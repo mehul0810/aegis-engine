@@ -716,6 +716,21 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(normal, play("--slow"))
                 self.assertEqual(normal, play("--slow", "--fixed"))
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_rigid_volume_has_independent_reference_and_identical_pose(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        linear, rigid = play(), play("--volume")
+        self.assertFalse(linear["volume"])
+        self.assertTrue(rigid["volume"])
+        self.assertEqual(rigid["poseSHA256"], linear["poseSHA256"])
+        self.assertEqual(rigid["logicalSkinBytes"], linear["logicalSkinBytes"])
+        self.assertNotEqual(rigid["surfaces"], linear["surfaces"])
+        self.assertLessEqual(rigid["positionError"], 0.0001)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],

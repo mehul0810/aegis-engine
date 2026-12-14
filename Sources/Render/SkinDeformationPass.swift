@@ -2,6 +2,7 @@ import AegisCore
 import Foundation
 import Metal
 import simd
+import simd
 
 /// Serial CPU access to one queue's skinned mesh buffers. Slot outputs may be read
 /// by subsequent encoders on the returned command buffer.
@@ -30,6 +31,7 @@ package final class SkinDeformationPass {
     // Matches the native submission ring. Each slot owns a palette and both output buffers.
     private static let maximumFramesInFlight = 3
     private let skin: SkinBinding
+    private let deformation: StreetMeshSkin.Deformation
     private let queue: any MTLCommandQueue
     private let pipeline: any MTLComputePipelineState
     private let positions: any MTLBuffer
@@ -39,7 +41,13 @@ package final class SkinDeformationPass {
     private var slots: [Slot]
     package let logicalBufferBytes: Int
 
-    package init(skin: SkinBinding, queue: any MTLCommandQueue, framesInFlight: Int, budgetBytes: Int) throws {
+    package init(skin: SkinBinding, queue: any MTLCommandQueue, framesInFlight: Int, budgetBytes: Int,
+                 deformation: StreetMeshSkin.Deformation = .linear) throws {
+        self.deformation = deformation
+        if deformation == .rigidDualQuaternion {
+            guard skin.skeleton.joints.allSatisfy({ $0.restLocal.scale == SIMD3(repeating: 1) })
+            else { throw Rejection.invalidPose }
+        }
         let vertexCount = skin.mesh.vertices.count
         let vertexBytes = vertexCount * MemoryLayout<Vertex>.stride
         let tangentBytes = vertexCount * MemoryLayout<SIMD4<Float>>.stride
@@ -63,7 +71,8 @@ package final class SkinDeformationPass {
         if #available(macOS 15, *) { options.mathMode = .safe }
         else { options.fastMathEnabled = false }
         let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
-        guard let function = library.makeFunction(name: "deform_skin") else { throw RenderError.resources }
+        let kernel = deformation == .linear ? "deform_skin" : "deform_rigid_skin"
+        guard let function = library.makeFunction(name: kernel) else { throw RenderError.resources }
         pipeline = try device.makeComputePipelineState(function: function)
 
         func upload<T>(_ values: [T]) throws -> any MTLBuffer {
@@ -108,7 +117,7 @@ package final class SkinDeformationPass {
         if let previous = slots[slot].command, previous.status != .completed, previous.status != .error {
             throw Rejection.slotBusy
         }
-        guard let palette = skin.palette(for: pose) else { throw Rejection.invalidPose }
+        guard let palette = deformation.palette(skin: skin, pose: pose) else { throw Rejection.invalidPose }
         guard let encoder = command.makeComputeCommandEncoder() else { throw RenderError.resources }
         let buffers = slots[slot]
         palette.withUnsafeBytes { bytes in
