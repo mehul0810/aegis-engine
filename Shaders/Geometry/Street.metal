@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#ifndef AEGIS_SURFACE_LIBRARY
 struct Vertex { float4 point; float4 normal; float4 texcoord; };
 struct Instance { float4 originHeading; float4 scaleMaterial; float4 color; };
 struct SnapshotInstance { float4 origin; float4 orientation; float4 scale; };
@@ -376,6 +377,9 @@ fragment float4 street_snapshot_fragment_textured_hdr(
     return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment);
 }
 
+#else
+namespace aegis {
+#endif
 // Experimental opaque direct-light metallic–roughness reference. Base color is
 // linear at this point (the sRGB texture format decodes it on sampling).
 static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness) {
@@ -487,6 +491,105 @@ static float3 surface_direct(float3 n, float3 v, float3 l, float3 base,
     return clearcoat_over_direct(substrate, clearcoatNormal, v, l, clearcoat);
 }
 
+#ifdef AEGIS_SURFACE_LIBRARY
+// The caller supplies unit vectors and finite scene-linear reflectance.
+// Coverage represents an air/water interface, independent of substrate roughness.
+struct Surface {
+    float3 base;
+    float metal;
+    float roughness;
+    float water;
+    float brush;
+};
+
+static Surface surface(float3 base, float metallic, float roughness,
+                       float water = 0, float brush = 0) {
+    if (!all(isfinite(base)) || !all(isfinite(float4(metallic,roughness,water,brush))))
+        return {float3(0), 0, 1, 0, 0};
+    return {saturate(base), saturate(metallic), clamp(roughness, 0.075f, 1.0f),
+            saturate(water), clamp(brush, 0.0f, 0.9f)};
+}
+
+// Anisotropic GGX for a dry conductor. A degenerate tangent returns to the
+// regular material path. Stretching one axis contracts the other.
+static float3 direct(Surface s, float3 n, float3 v, float3 l, float3 grain = float3(0)) {
+    if (!all(isfinite(n)) || !all(isfinite(v)) || !all(isfinite(l))) return 0;
+    if (!all(isfinite(grain))) grain = 0;
+    float3 t = grain - n * dot(grain, n);
+    float tt = dot(t,t);
+    if (s.brush <= 0 || s.metal < 1 || s.water > 0 || tt < 1e-6f)
+        return surface_direct(n, v, l, s.base, s.metal, s.roughness, s.water, n, float2(0));
+    float nl = saturate(dot(n,l)), nv = saturate(dot(n,v));
+    if (nl <= 0 || nv <= 0 || length_squared(l+v) < 1e-8f) return 0;
+    t *= rsqrt(tt);
+    float3 b = cross(n,t), h = normalize(l+v);
+    float stretch = sqrt(1.0f - 0.9f*s.brush);
+    float2 alpha = s.roughness*s.roughness * float2(stretch, 1.0f/stretch);
+    float2 slope = float2(dot(t,h),dot(b,h))/alpha;
+    float d = dot(slope,slope) + dot(h,n)*dot(h,n);
+    float distribution = 1.0f / (M_PI_F * alpha.x*alpha.y * d*d);
+    float2 al = alpha * float2(dot(t,l),dot(b,l));
+    float2 av = alpha * float2(dot(t,v),dot(b,v));
+    float visibility = 1.0f / max((nl+sqrt(nl*nl+dot(al,al))) * (nv+sqrt(nv*nv+dot(av,av))),1e-8f);
+    float3 fresnel = s.base + (1-s.base) * powr(1-saturate(dot(v,h)),5.0f);
+    return fresnel * (nl * distribution * visibility);
+}
+
+static float3 indirect(Surface s, float3 n, float3 v, float3 upper, float3 lower) {
+    if (!all(isfinite(n)) || !all(isfinite(v)) || !all(isfinite(upper)) || !all(isfinite(lower))) return 0;
+    return material_environment(n, v, s.base, s.metal, s.roughness, upper, lower);
+}
+
+static float glass_fresnel(float cosine) {
+    if (!isfinite(cosine)) return 0;
+    return 0.04f + 0.96f * powr(1.0f - saturate(abs(cosine)), 5.0f);
+}
+
+// Visibility between a receiver and an emitter across a local z=0 opening.
+// The center is the origin and halfSize contains the positive half extents.
+// The penumbra shrinks as the receiver approaches the opening.
+static float aperture(float3 receiver, float3 emitter, float2 halfSize, float radius) {
+    if (!all(isfinite(receiver)) || !all(isfinite(emitter)) || !all(isfinite(halfSize))
+        || !isfinite(radius) || radius < 0 || any(halfSize <= 0) || receiver.z * emitter.z > 0) return 0;
+    float dz = receiver.z - emitter.z;
+    if (abs(dz) < 1e-6f) return 0;
+    float t = saturate(receiver.z / dz);
+    float2 distance = halfSize - abs(mix(receiver.xy,emitter.xy,t));
+    float feather = max(0.001f,t * radius);
+    float2 transmission = smoothstep(-feather,feather,distance);
+    return transmission.x * transmission.y;
+}
+
+// Approximate reflection of a finite rectangular emitter in its local xy plane.
+// Smooth the projected footprint by the roughness of the reflecting surface.
+static float reflected_panel(float3 p, float3 ray, float2 halfSize, float roughness) {
+    if (!all(isfinite(p)) || !all(isfinite(ray)) || !all(isfinite(halfSize))
+        || !isfinite(roughness) || roughness < 0 || any(halfSize <= 0) || abs(ray.z) < 1e-5f) return 0;
+    float t = -p.z / ray.z;
+    if (t <= 0) return 0;
+    float2 q = abs(p.xy+t*ray.xy);
+    float width = max(0.005f, t*roughness*roughness);
+    float2 contribution = 1-smoothstep(halfSize-width,halfSize+width,q);
+    return contribution.x * contribution.y;
+}
+
+static float3 planar_film(float3 under, float3 reflected, float cosine, float coverage) {
+    if (!all(isfinite(under))) return 0;
+    if (!all(isfinite(reflected)) || !isfinite(cosine) || !isfinite(coverage)) return under;
+    return mix(under, max(reflected,0.0f), saturate(coverage)*water_fresnel(saturate(cosine)));
+}
+
+// Premultiplied, scene-linear sheet. Parallel interfaces and neutral
+// absorption only. Blend one / oneMinusSourceAlpha against opaque depth.
+static float4 pane(float3 reflection, float cosine, float absorption) {
+    if (!all(isfinite(reflection)) || !isfinite(cosine) || !isfinite(absorption)) return 0;
+    float f = glass_fresnel(cosine);
+    float film = 2*f / (1+f);
+    return float4(clamp(reflection,0.0f,65504.0f)*film, film+(1-film)*saturate(absorption));
+}
+
+} // namespace aegis
+#else
 static float4 shade_material_normal(Varying in, constant Camera &camera, float2 factors,
                                     float3 sampledColor, float3 n, float sunVisibility,
                                     float3 upper, float3 lower, bool hasEnvironment,
@@ -1262,3 +1365,5 @@ fragment float4 street_fragment_frontage_shadow_environment_hdr(
     constant Environment &environment [[buffer(3)]]) {
     return shade_frontage(in, camera, palette, settings, baseColor, dataMap, true, shadow_visibility(in.world, shadow, shadowMap), environment.upper.rgb, environment.lower.rgb, true);
 }
+
+#endif // AEGIS_SURFACE_LIBRARY

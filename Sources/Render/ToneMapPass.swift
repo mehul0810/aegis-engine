@@ -2,7 +2,7 @@ import AegisCore
 import Foundation
 import Metal
 
-/// A bounded, one-to-one reference resolve from linear HDR into an SDR sRGB render target.
+/// A one-to-one resolve from scene-linear Rec.709 to sRGB or bounded extended linear values.
 public final class ToneMapPass {
     public struct Exposure: Equatable, Sendable {
         public let stops: Float
@@ -26,7 +26,47 @@ public final class ToneMapPass {
     private let pipeline: any MTLRenderPipelineState
     private let exposure: Exposure?
 
-    public init(device: any MTLDevice, style: Style = .reference) throws {
+    /// Linear headroom is relative to SDR white. The caller owns the
+    /// display color space, the capability check and the SDR fallback.
+    public struct DisplayTarget: Sendable {
+        public static let sRGB = DisplayTarget(format: .bgra8Unorm_srgb, headroom: 1)
+        public let format: MTLPixelFormat
+        public let headroom: Float
+
+        private init(format: MTLPixelFormat, headroom: Float) {
+            self.format = format
+            self.headroom = headroom
+        }
+
+        /// Use the current available headroom, never a display's potential maximum.
+        /// A missing, nonfinite or SDR reading always selects the sRGB attachment.
+        public static func select(availableHeadroom: Float?) -> Self {
+            guard let value = availableHeadroom, value.isFinite, value > 1 else { return .sRGB }
+            return Self(extendedLinearHeadroom: min(value, 8)) ?? .sRGB
+        }
+
+        public init?(extendedLinearHeadroom: Float) {
+            guard extendedLinearHeadroom.isFinite, (1...8).contains(extendedLinearHeadroom) else { return nil }
+            // A rounded-up FP16 white would exceed the supplied display limit.
+            let nearest = Float16(extendedLinearHeadroom)
+            let limit = Float(nearest) > extendedLinearHeadroom ? nearest.nextDown : nearest
+            self.init(format: .rgba16Float, headroom: Float(limit))
+        }
+    }
+
+    private let display: DisplayTarget?
+
+    public convenience init(device: any MTLDevice, style: Style = .reference) throws {
+        try self.init(device: device, style: style, display: nil)
+    }
+
+    /// Linear Rec.709 below the shoulder, continuous peak compression above.
+    public convenience init(device: any MTLDevice, display: DisplayTarget, exposure: Exposure) throws {
+        try self.init(device: device, style: .pbrNeutral(exposure: exposure), display: display)
+    }
+
+    private init(device: any MTLDevice, style: Style, display: DisplayTarget?) throws {
+        self.display = display
         guard let shader = Bundle.module.url(forResource: "ToneMap", withExtension: "metal",
                                              subdirectory: "PostProcessing") else { throw RenderError.resources }
         let fragment: String
@@ -38,17 +78,17 @@ public final class ToneMapPass {
             options = nil
         case let .pbrNeutral(value):
             exposure = value
-            fragment = "tone_map_pbr_neutral"
+            fragment = display == nil ? "tone_map_pbr_neutral" : "tone_map_display"
             let strictMath = MTLCompileOptions()
             strictMath.fastMathEnabled = false
             options = strictMath
         }
         let library = try device.makeLibrary(source: String(contentsOf: shader, encoding: .utf8), options: options)
         let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = "HDR → SDR resolve"
+        descriptor.label = "HDR display resolve"
         descriptor.vertexFunction = library.makeFunction(name: "tone_map_vertex")
         descriptor.fragmentFunction = library.makeFunction(name: fragment)
-        descriptor.colorAttachments[0].pixelFormat = Self.outputFormat
+        descriptor.colorAttachments[0].pixelFormat = display?.format ?? Self.outputFormat
         pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
     }
 
@@ -62,8 +102,17 @@ public final class ToneMapPass {
                        command: any MTLCommandBuffer, exposureOverride: Exposure? = nil,
                        profiler: SerialRenderPassProfiler?) -> Bool {
         guard exposureOverride == nil || exposure != nil else { return false }
+        // Extended output shares the input pixel format. Require distinct,
+        // non-view attachments rather than sampling the active color target.
+        if display?.format == Self.sceneFormat {
+            guard source !== output, source.parent == nil, output.parent == nil,
+                  source.buffer == nil, output.buffer == nil,
+                  source.heap == nil, output.heap == nil,
+                  source.iosurface == nil, output.iosurface == nil else { return false }
+        }
         // Explicitly reject mismatches; the shader does not scale or sample outside its source.
-        guard source.pixelFormat == Self.sceneFormat, output.pixelFormat == Self.outputFormat,
+        guard source.pixelFormat == Self.sceneFormat, output.pixelFormat == (display?.format ?? Self.outputFormat),
+              source.sampleCount == 1, output.sampleCount == 1,
               source.textureType == .type2D, output.textureType == .type2D,
               source.usage.contains(.shaderRead), output.usage.contains(.renderTarget),
               source.width == output.width, source.height == output.height,
@@ -76,11 +125,14 @@ public final class ToneMapPass {
         pass.colorAttachments[0].storeAction = .store
         guard profiler?.attach(to: pass, command: command) != false else { return false }
         guard let render = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        render.label = "HDR to SDR resolve"
+        render.label = display?.format == Self.sceneFormat ? "Extended linear resolve" : "HDR to SDR resolve"
         render.setRenderPipelineState(pipeline)
         render.setFragmentTexture(source, index: 0)
         if var multiplier = (exposureOverride ?? exposure)?.multiplier {
             render.setFragmentBytes(&multiplier, length: MemoryLayout<Float>.size, index: 0)
+        }
+        if var headroom = display?.headroom {
+            render.setFragmentBytes(&headroom, length: MemoryLayout<Float>.size, index: 1)
         }
         render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         render.endEncoding()

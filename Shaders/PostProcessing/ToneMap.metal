@@ -62,3 +62,23 @@ kernel void hdr_luminance_samples(texture2d<float, access::read> radiance [[text
         ? dot(max(rgb, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f))
         : -1.0f;
 }
+
+// Linear Rec.709 display transform. Preserve midtones, then compress the
+// brightest channel with continuous first derivative. No sRGB encoding here.
+fragment float4 tone_map_display(float4 position [[position]],
+                                 texture2d<float, access::read> radiance [[texture(0)]],
+                                 constant float& exposure [[buffer(0)]],
+                                 constant float& headroom [[buffer(1)]]) {
+    float3 raw = radiance.read(uint2(position.xy)).rgb;
+    float3 rgb = max(select(float3(0), raw, isfinite(raw)), 0.0f) * exposure;
+    float peak = max(rgb.x, max(rgb.y, rgb.z));
+    float knee = 0.60f * headroom;
+    if (peak <= knee) return float4(rgb, 1);
+    float span = headroom - knee;
+    float compressed = headroom - span * span / (peak - knee + span);
+    float3 scaled = rgb * (compressed / peak);
+    float bleach = 1.0f - 1.0f / (1.0f + 0.12f * (peak - compressed) / headroom);
+    // Round to the attachment precision explicitly before the store.
+    float3 result = min(mix(scaled, float3(compressed), bleach), headroom);
+    return float4(float3(half3(result)), 1);
+}
