@@ -5,6 +5,31 @@ import Metal
 import XCTest
 
 final class SceneMeshTextureSharingTests: XCTestCase {
+    func testAttachmentMismatchCannotBorrowCachedVariant() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let library = try device.makeLibrary(source: """
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v(uint i [[vertex_id]]) { return float4(0,0,0,1); }
+            fragment float4 f() { return float4(1); }
+            """, options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "v")
+        descriptor.fragmentFunction = library.makeFunction(name: "f")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
+        var cache = SceneMeshPipelineCache(share: true)
+        let original = try cache.pipeline(vertex: "v", fragment: "f", color: .bgra8Unorm_srgb) {
+            try device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        XCTAssertThrowsError(try cache.pipeline(vertex: "v", fragment: "f", color: .rgba16Float) {
+            throw RenderError.resources
+        })
+        let retained = try cache.pipeline(vertex: "v", fragment: "f", color: .bgra8Unorm_srgb) {
+            throw RenderError.resources
+        }
+        XCTAssertTrue(retained === original)
+    }
+
     func testRendererSharesMatchingTexturesAndPipelinesWithPixelParity() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let vertices = [

@@ -123,6 +123,13 @@ def check(executable, directory):
             or pipeline_shared["visibleChangedPixels"] != report["visibleChangedPixels"]
             or pipeline_shared["textureUploads"] != report["textureUploads"]):
         raise SystemExit(f"Unexpected storefront pipeline reuse: {pipeline_shared}")
+    for row in (report, pipeline_shared):
+        if (row["pipelineInventoryTruncated"] or len(row["pipelineVariants"]) != 2 or len(row["repeatSceneWallMS"]) != 12
+                or not all(t > 0 for t in [row["firstSceneWallMS"], row["firstSceneGPUMS"], *row["repeatSceneWallMS"]])
+                or row["previewSHA256"] != report["previewSHA256"]
+                or row["orbitSHA256"] != report["orbitSHA256"]
+                or any(len(row[k]) != 12 or min(row[k]) <= 0 for k in ("orbitWallMS", "repeatedOrbitWallMS"))):
+            raise SystemExit("First and warmed pipeline controls disagree")
     reports.append(pipeline_shared)
 
     charge = report["logicalMeshBytes"]

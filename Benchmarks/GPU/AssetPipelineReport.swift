@@ -1,6 +1,7 @@
 import AegisAssets
 import AegisCore
 import AegisMetal
+import CryptoKit
 import Dispatch
 import Foundation
 import Metal
@@ -53,6 +54,15 @@ private struct AssetReport: Encodable {
     let shareMaterialPipelines: Bool
     let pipelineRequests: Int
     let pipelineCreations: Int
+    let pipelineVariants: [String]
+    let pipelineInventoryTruncated: Bool
+    let firstSceneWallMS: Double
+    let firstSceneGPUMS: Double
+    let repeatSceneWallMS: [Double]
+    let previewSHA256: String
+    let orbitSHA256: String
+    let orbitWallMS: [Double]
+    let repeatedOrbitWallMS: [Double]
     let textureRequests: Int
     let textureUploads: Int
     let logicalTextureUploadedBytes: Int
@@ -181,10 +191,38 @@ private func measureAssetRendering(
         return (cpuTime, gpuTime)
     }
 
+    // First draw of this renderer. No attempt to flush OS/driver caches.
+    let (first, firstWall) = try measured { try draw(scene, readback: true) }
+    let meshPixels = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+    var repeated = [Double]()
+    for _ in 0..<12 {
+        let (_, wall) = try measured { try draw(scene, readback: true) }
+        guard meshPixels == Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
+        else { throw AssetPipelineError.invalidPreview }
+        repeated.append(wall)
+    }
+    // An identical camera excursion twice, including readback on each draw.
+    // Keep hashes instead of buffering the sequence. This is independent of
+    // the original steady-state no-readback measurements below.
+    func orbit() throws -> (String, [Double]) {
+        var digest = SHA256()
+        var wallTimes = [Double]()
+        for step in 0..<12 {
+            guard let view = BoxSceneSnapshot(eye: [3 - Float(step) * 0.25, 2, 6], target: .zero,
+                                              boxes: [], meshPlacements: [placement]) else {
+                throw AssetPipelineError.invalidPreview
+            }
+            let (_, wall) = try measured { try draw(view, readback: true) }
+            digest.update(data: Data(bytes: targets.readback.contents(), count: plan.readbackBytes))
+            wallTimes.append(wall)
+        }
+        return (digest.finalize().map { String(format: "%02x", $0) }.joined(), wallTimes)
+    }
+    let firstOrbit = try orbit()
+    let secondOrbit = try orbit()
+    guard firstOrbit.0 == secondOrbit.0 else { throw AssetPipelineError.invalidPreview }
     _ = try draw(empty, readback: true)
     let emptyPixels = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
-    _ = try draw(scene, readback: true)
-    let meshPixels = Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
     let visible = stride(from: 0, to: meshPixels.count, by: 4).reduce(into: 0) { count, index in
         if !meshPixels[index..<(index + 4)].elementsEqual(emptyPixels[index..<(index + 4)]) { count += 1 }
     }
@@ -204,6 +242,10 @@ private func measureAssetRendering(
         logicalMeshBytes: table.estimatedLogicalBytes, logicalMeshBudgetBytes: table.logicalByteBudget,
         shareIdenticalTextures: table.shareIdenticalTextures, shareMaterialPipelines: table.shareMaterialPipelines,
         pipelineRequests: renderer.meshPipelines.requests, pipelineCreations: renderer.meshPipelines.creations,
+        pipelineVariants: renderer.meshPipelines.variants, pipelineInventoryTruncated: renderer.meshPipelines.inventoryTruncated,
+        firstSceneWallMS: firstWall, firstSceneGPUMS: first.1,
+        repeatSceneWallMS: repeated, previewSHA256: SHA256.hash(data: meshPixels).map { String(format: "%02x", $0) }.joined(),
+        orbitSHA256: firstOrbit.0, orbitWallMS: firstOrbit.1, repeatedOrbitWallMS: secondOrbit.1,
         textureRequests: renderer.meshTextureUploads.requests, textureUploads: renderer.meshTextureUploads.uploads,
         logicalTextureUploadedBytes: renderer.meshTextureUploads.logicalUploadedBytes, vertices: mesh.vertices.count, triangles: mesh.indices.count / 3,
         materials: mesh.materials.count, compileV5: AssetTiming(compileTimes), decodeV5: AssetTiming(jsonTimes),

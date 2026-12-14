@@ -479,7 +479,7 @@ public final class StreetRenderer {
                         return try measure(\.materialPipelinesMS) { try device.makeRenderPipelineState(descriptor: d) }
                     }
                     guard registered else { return try makePipeline() }
-                    return try registeredPipelines.pipeline(vertex: vertexFunction, fragment: name, create: makePipeline)
+                    return try registeredPipelines.pipeline(vertex: vertexFunction, fragment: name, color: color, create: makePipeline)
                 }
                 let materialPipeline = try pipeline(for: function)
                 let skinPipeline: (any MTLRenderPipelineState)?
