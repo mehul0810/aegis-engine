@@ -14,6 +14,7 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
+    let rig: RouteRig
     let ground: RouteGround
     let assets: RouteResidency
     let runtime: EngineRuntime
@@ -58,6 +59,8 @@ final class ContinuityRoute {
          meshes: [SceneRenderMesh], assets: RouteResidency) throws {
         self.runtime = runtime
         (collision, floor) = lane
+        guard let device = MTLCreateSystemDefaultDevice() else { throw RenderError.resources }
+        rig = try RouteRig(base: Self.base, device: device)
         ground = try RouteGround(base: Self.base)
         self.assets = assets
         guard let first = assets.required else { throw RouteResidency.Failure.missing }
@@ -65,7 +68,7 @@ final class ContinuityRoute {
         let floorMesh = active.render.payload.mesh
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
-        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes, sharedBudget: assets.ledger)
+        renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
@@ -89,7 +92,7 @@ final class ContinuityRoute {
     }
 
     func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
-               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false, hidingTile: Int? = nil) throws -> RenderSceneSnapshot {
+               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false, hidingTile: Int? = nil, rigTick: Int? = nil) throws -> RenderSceneSnapshot {
         guard let source = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
                 frameIdentifier: UInt64(tick), elapsedSeconds: 0), let view = source.views.first,
               let eye = Self.base.offset(by: [cut ? 0.5 : 0, 1.5, 7.5]) else { throw RenderError.resources }
@@ -99,9 +102,8 @@ final class ContinuityRoute {
             maximumAxisOffsetMeters: 32, directionalLight: view.directionalLight) else { throw RenderError.resources }
         let instances = try source.instances.map { item in
             let old = item.currentPose
-            let offset = old.position.meters
             let point = item.entityIdentifier == Self.boxID ? position :
-                (item.entityIdentifier.rawValue == 101 ? active.manifest.origin : Self.base.offset(by: offset))
+                (item.entityIdentifier.rawValue == 101 ? active.manifest.origin : Self.base.offset(by: old.position.meters))
             guard let point, let pose = SceneRenderPose(position: point, orientation: old.orientation, scale: old.scale)
             else { throw RenderError.resources }
             return SceneRenderInstance(identifier: item.identifier,
@@ -109,8 +111,9 @@ final class ContinuityRoute {
                 meshIdentifier: item.meshIdentifier, previousPose: pose, currentPose: pose)
         }
         guard let result = RenderSceneSnapshot(frameIdentifier: UInt64(tick), interpolationAlpha: 1,
-            views: [shifted], instances: instances + (try ground.instances(excluding: hidingTile)),
-            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 5, maximumLogicalBytes: 65536)!)
+            views: [shifted], instances: instances + (try ground.instances(excluding: hidingTile))
+                + [rig.instance(tick: rigTick ?? tick)],
+            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 6, maximumLogicalBytes: 65536)!)
         else { throw RenderError.resources }
         return result
     }
@@ -161,6 +164,12 @@ final class ContinuityRoute {
     }
 
     func traverse() async throws {
+        let start = Self.base.offset(by: [1, -0.375, -5.75])!
+        func sample(_ tick: Int) async throws -> Data {
+            try await draw(scene(1, position: start, origin: Self.base, rigTick: tick), display: false)
+        }
+        let initial = try await sample(1), middle = try await sample(8), end = try await sample(16)
+        guard initial != middle, middle != end, initial != end else { throw RenderError.badCommand("Hidden rig") }
         var clock = FixedStepClock()
         var crossings = 0
         var previous: Data?
@@ -249,7 +258,7 @@ final class ContinuityRoute {
         guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 120).interpolationAlpha > 0
         else { throw RenderError.resources }
         try runtime.resetClock(&clock)
-        guard clock.interpolationAlpha == 0 else { throw RenderError.resources }
+        guard clock.interpolationAlpha == 0, previous == initial else { throw RenderError.resources }
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
     }
 
@@ -416,7 +425,7 @@ extension ContinuityRoute {
         var meshes = try SnapshotLabScene.makeMeshes()
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: asset.mesh)
         let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
-            meshes: meshes + ground.meshes, sharedBudget: assets.ledger)
+            meshes: meshes + ground.meshes + rig.meshes, sharedBudget: assets.ledger)
         guard old.status != .completed else { throw RenderError.resources }
         active = next
         frameOrigin = origin

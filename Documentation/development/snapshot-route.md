@@ -92,3 +92,28 @@ Both directions passed offscreen with explicit metallic-roughness materials.
 The default procedural shading failed exact origin parity in the first trial.
 Collision follows only the trough centre. Mixed corners and general terrain
 collision are outside this check.
+
+## Rig samples (#14)
+
+Use the bundled two-joint rig and a sample-owned lift track. Reject the
+track with a key beyond the clip duration, then accept its valid duration.
+Blend one pose from each clip at nine weights and run the Metal deformation
+pass during setup. Register the resulting eight-vertex meshes in the same
+snapshot table. The route advances to the second pose at tick 16 and back
+at tick 32. With all other inputs fixed, start, midpoint and end images must
+differ. The final scheduled frame must match the initial direct image.
+
+This covers precomputed poses. Temporary deformation buffers have a separate
+8192-byte limit and are excluded from the shared route ledger. This is a lab
+rig, without independent game content, continuous skinning, import or
+retargeting coverage.
+
+## Combined release check
+
+On Apple M1 Max, macOS 27.0.1 (26A434), Swift 6.4, the release executable
+passed two 32-tick offscreen sessions including the final reset comparison.
+The combined ledger peaked at 22,979,384 estimated bytes in each session
+and ended with zero leases. This excludes driver overhead and CPU copies.
+The earlier residency-only measurement above predates the later integrations.
+The windowed attempt timed out with the window occluded. No visible motion,
+presentation cadence or independent game qualification is asserted.
