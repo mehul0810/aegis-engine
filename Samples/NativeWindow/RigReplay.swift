@@ -37,6 +37,7 @@ struct RigMeasurements: Encodable {
     var slow = false, curb = false, warm = false, fixed = false
     var course = "legacy"
     var volume = false, study = false, portrait = false
+    var lighting: String?, exposureStops: Float?, wetness: Float?
     var materialCount = 0, submeshCount = 0
     var legSegment: Float = 0, boneLengthError: Float = 0
     var footTiltError: Float = 0
@@ -45,24 +46,28 @@ struct RigMeasurements: Encodable {
     struct Surface: Encodable {
         let tick, pixels: Int
         let meanRGB: [Double]
+        let nearBlack, clippedWhite: Int
     }
     var surfaces = [Surface]()
 
     // Same stage without the actor. Ignore edge noise smaller than 4 codes.
     mutating func surface(tick: Int, drawn: Data, empty: Data) throws {
         var rgb = SIMD3<Double>.zero
-        var count = 0
+        var count = 0, black = 0, white = 0
         for i in stride(from: 0, to: drawn.count, by: 4) {
             let color = SIMD3(Double(drawn[i+2]), Double(drawn[i+1]), Double(drawn[i]))
             let background = SIMD3(Double(empty[i+2]), Double(empty[i+1]), Double(empty[i]))
             if simd_reduce_max(simd_abs(color - background)) > 3 {
+                if simd_reduce_max(color) <= 3 { black += 1 }
+                if simd_reduce_min(color) >= 252 { white += 1 }
                 rgb += color
                 count += 1
             }
         }
         guard count >= 1000 else { throw RenderError.badCommand("Actor missing at checkpoint") }
         let mean = rgb / Double(count)
-        surfaces.append(Surface(tick: tick, pixels: count, meanRGB: [mean.x, mean.y, mean.z]))
+        surfaces.append(Surface(tick: tick, pixels: count, meanRGB: [mean.x, mean.y, mean.z],
+                                nearBlack: black, clippedWhite: white))
     }
     var handError: Float = 0, handAngle: Float = 0, releasedDistance: Float = 0
     var heldTicks = 0, highContacts = 0, lowContacts = 0
@@ -276,11 +281,14 @@ extension RigLab {
     static func replay(_ lab: RigPlayback, frames: Bool) throws -> RigMeasurements {
         guard let device = MTLCreateSystemDefaultDevice(),
               let plan = OffscreenFramePlan(width: 640, height: 360, maximumBufferBytes: device.maxBufferLength,
-                                            budgetBytes: 8 * 1024 * 1024),
+                                            budgetBytes: 8 * 1024 * 1024, hdr: lab.lighting != nil),
               plan.readbackBytes == 640 * 360 * 4 else { throw RenderError.resources }
         let session = NativeStreetSceneSession(scene: try lab.scene())
-        let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: layout,
-                                          pointLight: lab.light, meshTable: lab.table, skin: lab.skin)
+        let resolve = try lab.lighting.map { try ToneMapPass(device: device, style: .pbrNeutral(exposure: $0.exposure)) }
+        let format = resolve == nil ? ToneMapPass.outputFormat : ToneMapPass.sceneFormat
+        let renderer = try StreetRenderer(device: device, color: format, layout: layout,
+                                          pointLight: lab.light, diffuseProbe: lab.lighting?.probe,
+                                          meshTable: lab.table, skin: lab.skin)
         let frame = try StreetOffscreenBindings.allocate(plan: plan, device: device)
         let binding = lab.skin.binding
         do {
@@ -294,6 +302,9 @@ extension RigLab {
         result.slow = lab.slow
         result.fixed = lab.fixed
         result.course = lab.initial.course.rawValue
+        result.lighting = lab.lighting?.setup.rawValue
+        result.exposureStops = lab.lighting?.exposure.stops
+        result.wetness = lab.lighting?.wetness
         result.study = lab.study
         result.portrait = lab.portrait
         result.materialCount = binding.mesh.materials.count
@@ -311,12 +322,20 @@ extension RigLab {
         result.transferMS = lab.initial.transferMS
         result.paletteBytes = result.joints * MemoryLayout<simd_float4x4>.stride
 
+        @MainActor func readback(_ cmd: any MTLCommandBuffer) throws {
+            if let resolve {
+                guard let source = frame.radiance,
+                      resolve.encode(source: source, output: frame.output, command: cmd) else { throw RenderError.resources }
+            }
+            try frame.encodeReadback(cmd)
+        }
+
         @MainActor func draw(_ slot: Int, override: Skeleton.Pose? = nil) throws -> (Data, Double) {
             guard let pose = override ?? session.pose, let cmd = renderer.queue.makeCommandBuffer(),
                   try renderer.encodeSkinned(snapshot: session.snapshot, pose: pose, slot: slot, aspect: 640.0 / 360,
                                              pass: frame.makeScenePass(), command: cmd) == .sceneEncoded
             else { throw RenderError.badCommand("Missing skinned draw") }
-            try frame.encodeReadback(cmd)
+            try readback(cmd)
             cmd.commit()
             cmd.waitUntilCompleted()
             let ms = (cmd.gpuEndTime - cmd.gpuStartTime) * 1000
@@ -331,7 +350,7 @@ extension RigLab {
                   let cmd = renderer.queue.makeCommandBuffer(),
                   renderer.encode(snapshot: empty, aspect: 640.0 / 360, pass: frame.makeScenePass(), command: cmd)
             else { throw RenderError.resources }
-            try frame.encodeReadback(cmd)
+            try readback(cmd)
             cmd.commit()
             cmd.waitUntilCompleted()
             guard cmd.status == .completed else { throw RenderError.resources }

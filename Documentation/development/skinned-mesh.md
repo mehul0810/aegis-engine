@@ -210,6 +210,26 @@ do not measure all intersections with the head, arms or other garments.
 General cloth constraints, transparent strands and body pose LOD remain
 separate. Omit the flag for the rigid study surfaces.
 
+### Relight the same study
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --study --performance --secondary --volume
+    .build/release/aegis-demo --rig-lab --locomotion --course level --lighting rain --curb --study --portrait --volume
+
+Use `--lighting overcast`, `--lighting interior` or `--lighting rain` before
+the standalone study flags. Omit the legacy direct-SDR `--warm` flag.
+Each preset supplies an original 16 × 8 diffuse environment, point light
+and locked PBR Neutral exposure, respectively 0, −0.25 or −1.25 stops.
+The scene uses linear RGBA16Float and resolves to SDR. Rain uses a cool
+night setup and the storm endpoint's jacket wetness at 900 permille.
+Precipitation, wetting transitions and HDR display output are outside this
+comparison.
+
+The serial check compares actor and empty-stage renders at ticks 0, 110
+and 390. It counts pixels differing by more than three codes, including
+those with all three channels at most 3 or all at least 252. This measure
+does not detect individual-channel clipping. Both paths use the same
+lighting parameters and tone map.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

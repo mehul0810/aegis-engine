@@ -16,6 +16,10 @@ final class RigPlayback {
     let table: SceneMeshResourceTable
     let slow: Bool
     let light: ScenePointLight
+    let lighting: RigLighting?
+    var colorPath: NativeStreetColorPath {
+        lighting.map { .pbrNeutral(exposure: $0.exposure) } ?? .directSDR
+    }
     let warm: Bool
     let fixed: Bool
     let study: Bool
@@ -33,7 +37,9 @@ final class RigPlayback {
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
-         performance: Bool, phonemes: Bool, secondary: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool,
+         lighting: RigLighting?, imported: SkinnedMeshPack.Asset? = nil) throws {
+        self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
@@ -48,7 +54,7 @@ final class RigPlayback {
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
             binding = try longLegs ? RigFigure.binding(motion.rig) : imported.binding
         } else {
-            binding = try RigFigure.binding(motion.rig, study: study)
+            binding = try RigFigure.binding(motion.rig, study: study, wetness: lighting?.wetness ?? 0)
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
         if course == .ramp {
@@ -66,7 +72,7 @@ final class RigPlayback {
                 linearColor: warm ? [1,0.49,0.21] : [0.36,0.72,1], range: 6, intensity: 6,
                 region: Bounds([-8,-8],[8,8])) else { throw RenderError.resources }
         self.warm = warm
-        self.light = light
+        self.light = lighting?.key ?? light
         self.slow = slow
         initial = motion
         accepted = motion

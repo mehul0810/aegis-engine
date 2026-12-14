@@ -18,7 +18,7 @@ enum RigFigure {
 
     // Paint storm panels, a narrow light band and a less rough taped
     // seam in the jacket UVs. Colour is sRGB. Surface data is linear.
-    private static func jacket() throws -> SceneMesh.Material {
+    private static func jacket(wetness: Float) throws -> SceneMesh.Material {
         var color = [UInt8](), data = [UInt8]()
         for y in 0..<64 {
             for x in 0..<96 {
@@ -36,12 +36,14 @@ enum RigFigure {
               let surface = SceneMesh.LinearTexture(width: 96, height: 64, rgba: data),
               let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: 1),
               let fabric = SceneMesh.Material(handle: .init(rawValue: 0), linearColor: [1,1,1], baseColor: base,
-                                               metallicRoughness: factors, metallicRoughnessMap: surface)
+                                               metallicRoughness: factors, metallicRoughnessMap: surface,
+                                               emissiveFactor: .zero, clearcoatFactor: wetness*0.78,
+                                               clearcoatRoughnessFactor: wetness > 0 ? 0.2 : 0)
         else { throw RenderError.resources }
         return fabric
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, wetness: Float = 0) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -160,7 +162,7 @@ enum RigFigure {
             influences = detail.influences
         }
         let colors: [V] = [[0.045,0.082,0.13], [0.62,0.58,0.47], [0.035,0.038,0.05]]
-        var materials = try [jacket()] + colors.enumerated().map { i, color -> SceneMesh.Material in
+        var materials = try [jacket(wetness: wetness)] + colors.enumerated().map { i, color -> SceneMesh.Material in
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
                   let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color, metallicRoughness: factors)
             else { throw RenderError.resources }

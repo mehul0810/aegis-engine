@@ -850,8 +850,35 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreater(near["fringePeak"], 0.001)
         self.assertEqual(far["joints"], 24)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_lighting_preserves_pose_and_resolves_to_sdr(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--lighting"]
+        def play(setup, *flags):
+            proc = subprocess.run([*command, setup, "--curb", "--study", "--performance", "--phonemes",
+                                   "--secondary", "--volume", "--reaction", *flags],
+                                  capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["lighting"], setup)
+            for surface in report["surfaces"]:
+                self.assertLess(max(surface["nearBlack"], surface["clippedWhite"]), 0.03 * surface["pixels"])
+            return report
+        sky, room, night = [play(s) for s in ("overcast", "interior", "rain")]
+        self.assertEqual(sky["poseSHA256"], room["poseSHA256"])
+        self.assertEqual(sky["poseSHA256"], night["poseSHA256"])
+        self.assertEqual(night["surfaces"], play("rain", "--slow")["surfaces"])
+        self.assertEqual([r["exposureStops"] for r in (sky,room,night)], [0,-0.25,-1.25])
+        self.assertEqual([r["wetness"] for r in (sky,room,night)], [0,0,0.9])
+        for a,b,c in zip(sky["surfaces"],room["surfaces"],night["surfaces"]):
+            self.assertGreater(b["meanRGB"][0] - b["meanRGB"][2], 4)
+            self.assertGreater(c["meanRGB"][2] - c["meanRGB"][0], 3)
+            self.assertLess(sum(c["meanRGB"]), sum(a["meanRGB"]))
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--secondary"],
+        cases = [["--rig-clip-check", "--locomotion", "--lighting", "rain"],
+                 ["--rig-clip-check", "--locomotion", "--lighting", "unknown", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--lighting", "interior", "--study", "--warm"],
+                 ["--rig-clip-check", "--locomotion", "--secondary"],
                  ["--rig-clip-check", "--locomotion", "--performance"],
                  ["--rig-clip-check", "--locomotion", "--study", "--phonemes"],
                  ["--rig-clip-check", "--locomotion", "--portrait"],
