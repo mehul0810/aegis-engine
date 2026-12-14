@@ -33,9 +33,15 @@ struct RigMotion {
         }
     }
 
-    enum Motion: Int, CaseIterable { case idle, walk, stop, turn }
+    enum Motion: Int, CaseIterable { case idle, walk, stop, turn, start, sidestep }
     static let x: V = [1, 0, 0], y: V = [0, 1, 0], z: V = [0, 0, 1]
-    static let end = 480
+    enum Course: String { case legacy, level, ramp, stairs }
+    let course: Course
+    var extended: Bool { course != .legacy }
+    var end: Int { extended ? 576 : 480 }
+    var tilt: simd_quatf {
+        simd_quatf(angle: course == .ramp ? -atan(0.08) : 0, axis: Self.x)
+    }
     static let delta = 1.0 / 60
     let rig: Skeleton
     let keyCount: Int
@@ -43,14 +49,53 @@ struct RigMotion {
     static let edge: Float = 0.90
     static let rise: Float = 0.10
     static let palmOffset = V(0,-0.09,0.018)
-    static let handTarget = V(0.50,1.36,1.48)
+    var hands: [Bone] { course == .stairs ? [.rightHand, .leftHand] : [.rightHand] }
 
-    func ground(_ z: Float) -> Float { curb && z >= Self.edge ? Self.rise : 0 }
-    var elevation: Float { curb ? Self.rise * Self.ease((sampleTime - 126) / 32) : 0 }
+    func handTarget(_ hand: Bone) -> V {
+        let level = ground(1.8)
+        switch course {
+        case .legacy: return [0.50, 1.36, 1.48]
+        case .level: return [0.50, 1.26 + level, 1.48]
+        case .ramp: return [0.42, 1.08 + level, 1.51]
+        case .stairs: return [0.50, 1.28 + level, 1.80 + (hand == .rightHand ? -0.25 : 0.25)]
+        }
+    }
+
+    func palmOrientation(_ hand: Bone) -> simd_quatf {
+        let base = simd_quatf(angle: heading, axis: Self.y) * simd_quatf(angle: -.pi / 2, axis: Self.x)
+        let roll: Float
+        switch course {
+        case .legacy: return base
+        case .level: roll = .pi / 2
+        case .ramp: roll = 0
+        case .stairs: roll = hand == .rightHand ? .pi / 2 : -.pi / 2
+        }
+        return simd_quatf(angle: roll, axis: Self.x) * base
+    }
+
+    func ground(_ z: Float) -> Float {
+        if course == .ramp { return 0.08 * z }
+        if course == .stairs && z >= 1.26 { return 2 * Self.rise }
+        return curb && z >= Self.edge ? Self.rise : 0
+    }
+
+    var elevation: Float {
+        if course == .ramp { return ground(travel) }
+        guard curb else { return 0 }
+        let second = course == .stairs ? Self.ease((sampleTime - 158) / 32) : 0
+        return Self.rise * (Self.ease((sampleTime - 126) / 32) + second)
+    }
     private var player: SkeletalClipPlayer
     private(set) var tick = 0
     private var fraction: Float = 0
     var sampleTime: Float { Float(tick) + fraction }
+    var strideError: Double {
+        guard extended, player.index == Motion.walk.rawValue else { return 0 }
+        let phase = player.timeSeconds / (64 * Self.delta)
+        let expected = 0.5 + (Double(travel) - 0.18) / 0.72
+        let difference = phase - expected
+        return abs(difference - difference.rounded()) * 0.72
+    }
     private(set) var pose: Skeleton.Pose
     private(set) var feet: [Foot] = []
     private(set) var uncorrected: Skeleton.Pose
@@ -59,7 +104,8 @@ struct RigMotion {
         let duration: Double
         switch motion {
         case .idle: duration = 3.2
-        case .walk, .turn: duration = 64 * delta
+        case .walk, .turn, .sidestep: duration = 64 * delta
+        case .start: duration = 32 * delta
         case .stop: duration = 30 * delta
         }
         var tracks: [SkeletalClip.Track] = []
@@ -67,7 +113,9 @@ struct RigMotion {
             let keys: [SkeletalClip.Keyframe] = try (0...12).map { i in
                 let unit = Float(i) / 12
                 let a = (i == 12 ? 0 : unit) * 2 * Float.pi
-                let swing: Float = motion == .walk ? cos(a) : 0
+                let launch: Float = motion == .start ? sin(unit * .pi) : 0
+                let shift: Float = motion == .sidestep ? sin(a) : 0
+                let swing: Float = motion == .walk ? cos(a) : (motion == .start ? -Self.ease(unit) : 0)
                 let twist: Float = motion == .turn ? sin(unit * .pi) : 0
                 let settle: Float = motion == .stop ? sin(unit * .pi) : 0
                 let breath: Float = motion == .idle ? sin(a) : 0
@@ -81,16 +129,20 @@ struct RigMotion {
                     p.y += (motion == .walk ? 0.044 : 0.065) + 0.004 * breath - 0.025 * settle
                     if motion == .turn { p.x -= 0.032 * sin(a) }
                     if motion == .walk { p.y -= 0.012 * cos(2 * a) }
+                    p.x -= 0.034 * launch + 0.038 * shift
+                    p.y -= 0.031 * launch + 0.033 * abs(shift)
                     q = simd_quatf(angle: 0.085 * swing, axis: y)
                 case .chest:
                     q = simd_quatf(angle: -0.19 * swing + 0.17 * twist, axis: y)
-                        * simd_quatf(angle: 0.035 + 0.025 * breath + 0.07 * settle, axis: x)
+                        * simd_quatf(angle: 0.035 + 0.025 * breath + 0.07 * settle + 0.06 * launch, axis: x)
+                        * simd_quatf(angle: -0.05 * shift, axis: z)
                 case .head:
                     q = simd_quatf(angle: 0.10 * swing + 0.19 * twist, axis: y)
                         * simd_quatf(angle: -0.03 - 0.02 * breath, axis: x)
                 case .leftShoulder, .rightShoulder:
                     let side: Float = bone == .rightShoulder ? 1 : -1
                     q = simd_quatf(angle: 0.13 - side * (0.36 * swing + 0.095 * twist) - 0.08 * settle, axis: x)
+                        * simd_quatf(angle: side * 0.12 * abs(shift), axis: z)
                 case .leftElbow, .rightElbow:
                     q = simd_quatf(angle: -0.24 - 0.09 * abs(swing), axis: x)
                 case .leftHip, .rightHip:
@@ -118,10 +170,11 @@ struct RigMotion {
         return skeleton
     }
 
-    init(curb: Bool, walk: SkeletalClip? = nil) throws {
+    init(curb: Bool, course: Course, walk: SkeletalClip? = nil) throws {
         self.curb = curb
+        self.course = course
         let skeleton = try Self.skeleton()
-        let clips = try Motion.allCases.map { motion in
+        let clips = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
                 // key count do not rule out a scaled limb late in the clip.
@@ -139,7 +192,7 @@ struct RigMotion {
             return try Self.clip(motion, rig: skeleton)
         }
         guard let playback = SkeletalClipPlayer(skeleton: skeleton, clips: clips,
-                                                maximumClips: 4, maximumKeyframes: 1024) else { throw RenderError.resources }
+                                                maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
         rig = skeleton
         player = playback
@@ -156,14 +209,14 @@ struct RigMotion {
     struct Foot {
         let ankle: Bone
         let target: V
-        let angle: Float
+        let orientation: simd_quatf
         let planted: Bool
     }
 
     var travel: Float {
         let u = min(6, max(0, (sampleTime - 30) / 32))
         let distance = u < 1 ? u * u / 2 : (u > 5 ? 5 - (6-u)*(6-u)/2 : u - 0.5)
-        return distance * 0.36
+        return distance * 0.36 - (extended ? 0.24 * Self.ease((sampleTime - 480) / 64) : 0)
     }
 
     var heading: Float { Self.ease((sampleTime - 246) / 64) * .pi / 2 }
@@ -171,15 +224,17 @@ struct RigMotion {
     private func foot(right: Bool) -> Foot {
         var forward: Float = 0, height: Float = 0, angle: Float = 0
         var planted = true
+        var lift: Float = 0
         for step in stride(from: right ? 0 : 1, to: 6, by: 2) {
             let phase = (sampleTime - 30 - Float(step * 32)) / 32
             let next = min(1.8, Float(step + 1) * 0.36)
             if phase <= 0 { break }
             if phase < 1 {
                 // Lift before advancing the trailing toe across the riser.
-                let delay: Float = curb && step == 3 ? 0.29 : 0.06
+                let delay: Float = (curb && step == 3) || (course == .stairs && step == 4) ? 0.29 : 0.06
                 let rise = ground(next) - ground(forward)
-                height += rise * Self.ease(phase / 0.25) + 0.105 * pow(sin(.pi * phase), 2)
+                lift = 0.105 * pow(sin(.pi * phase), 2)
+                height += rise * Self.ease(phase / 0.25)
                 forward += (next - forward) * Self.ease((phase - delay) / (0.94 - delay))
                 planted = false
                 break
@@ -190,37 +245,69 @@ struct RigMotion {
         let turn = min(1, max(0, (sampleTime - (right ? 246 : 278)) / 32))
         if turn > 0 {
             angle = Self.ease(turn) * .pi / 2
-            height += 0.07 * pow(sin(.pi * turn), 2)
+            lift = 0.07 * pow(sin(.pi * turn), 2)
             planted = turn == 1
         }
         let offset = simd_quatf(angle: angle, axis: Self.y).act([right ? 0.10 : -0.10, 0, 0])
-        return Foot(ankle: right ? .rightAnkle : .leftAnkle, target: offset + V(0, 0.08 + height, forward),
-                    angle: angle, planted: planted)
+        if sampleTime > 480 {
+            let phase = min(1, max(0, (sampleTime - (right ? 480 : 512)) / 32))
+            forward -= 0.24 * Self.ease(phase)
+            lift = 0.075 * pow(sin(.pi * phase), 2)
+            planted = phase == 0 || phase == 1
+        }
+        let rotation = simd_quatf(angle: angle, axis: Self.y)
+        let orientation = course == .ramp ? tilt * rotation : rotation
+        if course == .ramp {
+            height = ground(forward + offset.z)
+        }
+        let target = offset + V(0, height + lift, forward) + tilt.act([0,0.08,0])
+        return Foot(ankle: right ? .rightAnkle : .leftAnkle, target: target,
+                    orientation: orientation, planted: planted)
     }
 
     // Fractional samples are made on a disposable copy. They can never feed
     // back into a subsequent fixed update.
     mutating func step(fraction: Double = 1) throws {
         guard self.fraction == 0, fraction > 0, fraction <= 1 else { throw RenderError.resources }
-        guard tick < Self.end else { return }
+        guard tick < end else { return }
         let next: Motion?
         switch tick {
-        case 30: next = .walk
+        case 30: next = extended ? .start : .walk
+        case 62 where extended: next = .walk
+        case 480: next = .sidestep
+        case 544: next = .idle
         case 190: next = .stop
-        case 220, 310: next = .idle
+        case 220: next = .idle
         case 246: next = .turn
+        case 310: next = extended ? .stop : .idle
+        case 334 where extended: next = .idle
         default: next = nil
         }
-        if let next, !player.play(next.rawValue, wrap: next == .idle || next == .walk ? .loop : .clamp,
+        if let next, !player.play(next.rawValue, at: next == .walk && extended ? 32 * Self.delta : 0,
+                                  wrap: next == .idle || next == .walk ? .loop : .clamp,
                                   fadeSeconds: 0.18) { throw RenderError.resources }
-        guard player.advance(seconds: Self.delta * fraction) else { throw RenderError.resources }
+        let before = travel
         if fraction == 1 { tick += 1 } else { self.fraction = Float(fraction) }
+        let dt = Self.delta * fraction
+        if extended && player.index == Motion.walk.rawValue {
+            guard player.advance(seconds: dt, distanceMetres: Double(abs(travel - before)), metresPerCycle: 0.72)
+            else { throw RenderError.resources }
+        } else if !player.advance(seconds: dt) { throw RenderError.resources }
         try evaluate()
     }
 
     private mutating func evaluate() throws {
         let yaw = simd_quatf(angle: heading, axis: Self.y)
         var locals = player.pose.locals
+        // Leave room for a downhill stance and for lateral transfer.
+        if extended {
+            let hip = Bone.hips.rawValue
+            let source = locals[hip]
+            let drop: Float = course == .ramp ? 0.022 : 0.012
+            guard let compensated = Skeleton.Transform(translation: source.translation - Self.y * drop,
+                                                       rotationXYZW: source.rotationXYZW) else { throw RenderError.resources }
+            locals[hip] = compensated
+        }
         guard let root = Skeleton.Transform(translation: [0, elevation, travel], rotationXYZW: yaw.vector) else {
             throw RenderError.resources
         }
@@ -231,19 +318,22 @@ struct RigMotion {
         for foot in feet {
             guard let adjusted = rig.fitting(fitted, tip: foot.ankle.rawValue, to: foot.target,
                                             bendDirection: yaw.act(Self.z),
-                                            tipOrientation: simd_quatf(angle: foot.angle, axis: Self.y).vector)
+                                            tipOrientation: foot.orientation.vector)
             else { throw RenderError.badCommand("Leg fit failed") }
             fitted = adjusted
         }
-        if curb, sampleTime > 335, sampleTime < 455 {
-            let orientation = yaw * simd_quatf(angle: -.pi / 2, axis: Self.x)
-            let wrist = Self.handTarget - orientation.act(Self.palmOffset)
+        if curb || extended, sampleTime > 335, sampleTime < 455 {
             let weight = Self.ease((sampleTime - 335) / 35) * Self.ease((455 - sampleTime) / 40)
-            guard let holding = rig.fitting(fitted, tip: Bone.rightHand.rawValue, to: wrist,
-                                             bendDirection: yaw.act([0.45,-1,0]), tipOrientation: orientation.vector),
-                  let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
-            else { throw RenderError.badCommand("Hand fit failed") }
-            fitted = blend
+            for hand in hands {
+                let orientation = palmOrientation(hand)
+                let wrist = handTarget(hand) - orientation.act(Self.palmOffset)
+                let bend = yaw.act(V(hand == .rightHand ? 0.45 : -0.45,-1,0))
+                guard let holding = rig.fitting(fitted, tip: hand.rawValue, to: wrist,
+                                                bendDirection: bend, tipOrientation: orientation.vector),
+                      let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
+                else { throw RenderError.badCommand("Hand fit failed") }
+                fitted = blend
+            }
         }
         pose = fitted
     }

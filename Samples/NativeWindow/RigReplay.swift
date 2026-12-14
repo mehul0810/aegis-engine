@@ -19,7 +19,11 @@ struct RigMeasurements: Encodable {
     var positionError: Float = 0, basisError: Float = 0
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = ""
-    var slow = false, curb = false, warm = false
+    var slow = false, curb = false, warm = false, fixed = false
+    var course = "legacy"
+    var footTiltError: Float = 0
+    var strideError = 0.0
+    private var extended: Bool { course != "legacy" }
     struct Surface: Encodable {
         let tick, pixels: Int
         let meanRGB: [Double]
@@ -42,18 +46,20 @@ struct RigMeasurements: Encodable {
         let mean = rgb / Double(count)
         surfaces.append(Surface(tick: tick, pixels: count, meanRGB: [mean.x, mean.y, mean.z]))
     }
-    var handError: Float = 0, releasedDistance: Float = 0
+    var handError: Float = 0, handAngle: Float = 0, releasedDistance: Float = 0
     var heldTicks = 0, highContacts = 0, lowContacts = 0
 
     var passed: Bool {
-        (!curb || (heldTicks >= 30 && handError <= 0.003 && releasedDistance > 0.1 && highContacts > 0 && lowContacts > 0))
-            && stances == 10 && stanceDrift <= 0.002
+        (!(curb || extended) || (heldTicks >= 30 && handError <= 0.003 && handAngle <= 0.001 && releasedDistance > 0.1))
+            && (!curb || (highContacts > 0 && lowContacts > 0))
+            && (!fixed || cameraStep == 0) && footTiltError <= 0.001 && strideError <= 0.001
+            && stances == (extended ? 12 : 10) && stanceDrift <= 0.002
             && plant <= 0.002 && penetration <= 0.002 && clearance >= 0.05 && uncontrolled > 0.02 && plants > 0
             && jointStep <= 0.09 && rotationStep <= 0.3 && rootStep <= 0.025
             && cameraStep <= 0.025 && cameraDelta <= 0.004
             && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
-            && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= 1024
+            && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
     }
 
@@ -66,6 +72,7 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        strideError = max(strideError, motion.strideError)
         cameraStep = max(cameraStep, simd_length(eyeStep))
         cameraDelta = max(cameraDelta, simd_distance(eyeStep, priorStep))
         rootStep = max(rootStep, simd_distance(current[0].columns.3, prior[0].columns.3))
@@ -76,20 +83,27 @@ struct RigMeasurements: Encodable {
             jointStep = max(jointStep, delta)
             rotationStep = max(rotationStep, 2 * acos(min(1, abs(dot))))
         }
-        if motion.curb {
-            let hand = current[RigMotion.Bone.rightHand.rawValue] * SIMD4(RigMotion.palmOffset, 1)
-            let distance = simd_distance(hand, SIMD4(RigMotion.handTarget, 1))
-            if (370...415).contains(motion.sampleTime) {
-                if motion.sampleTime == Float(motion.tick) { heldTicks += 1 }
-                handError = max(handError, distance)
+        if motion.curb || motion.extended {
+            let holding = (370...415).contains(motion.sampleTime)
+            if holding && motion.sampleTime == Float(motion.tick) { heldTicks += 1 }
+            if motion.tick == motion.end { releasedDistance = .greatestFiniteMagnitude }
+            for hand in motion.hands {
+                let m = current[hand.rawValue]
+                let p = m * SIMD4(RigMotion.palmOffset, 1)
+                let distance = simd_distance(p, SIMD4(motion.handTarget(hand), 1))
+                if holding {
+                    handError = max(handError, distance)
+                    let relative = simd_quatf(m).inverse * motion.palmOrientation(hand)
+                    handAngle = max(handAngle, 2 * atan2(simd_length(relative.imag), abs(relative.real)))
+                }
+                if motion.tick == motion.end { releasedDistance = min(releasedDistance, distance) }
             }
-            if motion.tick == RigMotion.end { releasedDistance = distance }
         }
         for foot in motion.feet {
             let i = foot.ankle.rawValue
             // Independent take-off schedule. Latch the measured ankle on first
             // contact and keep it fixed until lift-off, even if a target moves.
-            let starts: [Float] = foot.ankle == .rightAnkle ? [30, 94, 158, 246] : [62, 126, 190, 278]
+            let starts: [Float] = foot.ankle == .rightAnkle ? [30, 94, 158, 246, 480] : [62, 126, 190, 278, 512]
             let swinging = starts.contains { motion.sampleTime > $0 && motion.sampleTime < $0 + 32 }
             guard foot.planted != swinging else { throw RenderError.badCommand("Contact schedule mismatch") }
             if swinging {
@@ -98,15 +112,25 @@ struct RigMeasurements: Encodable {
                 anchors[i] = current[i]
                 stances += 1
             }
-            for z: Float in [-0.081, 0, 0.165] {
-                let sole = V(0,-0.08,z)
+            if foot.planted {
+                let up = current[i].columns.1
+                let normal = course == "ramp" ? simd_normalize(V(0,1,-0.08)) : RigMotion.y
+                footTiltError = max(footTiltError, simd_distance(up, SIMD4(normal, 0)))
+            }
+            // All vertices of the lowest boot ring and the ankle projection.
+            for k in 0...16 {
+                let a = Float(k) * .pi / 8
+                let sole = k == 16 ? V(0,-0.08,0) : V(0.058*cos(a),-0.08,0.042 + 0.123*sin(a))
                 let p = current[i] * SIMD4(sole, 1)
-                let ground: Float = motion.curb && p.z >= 0.90 ? 0.10 : 0
+                let ground: Float
+                if course == "ramp" { ground = p.z * 0.08 }
+                else if course == "stairs" && p.z >= 1.26 { ground = 0.20 }
+                else { ground = motion.curb && p.z >= 0.90 ? 0.10 : 0 }
                 penetration = max(penetration, ground - p.y)
                 if foot.planted {
                     if ground == 0 { lowContacts += 1 } else { highContacts += 1 }
                     plant = max(plant, abs(p.y - ground))
-                    let anchor = SIMD4(foot.target + simd_quatf(angle: foot.angle, axis: RigMotion.y).act(sole), 1)
+                    let anchor = SIMD4(foot.target + foot.orientation.act(sole), 1)
                     plant = max(plant, Self.error(current[i], sole: sole, anchor: anchor))
                     if plants == 0 {
                         var displaced = current[i]
@@ -118,7 +142,7 @@ struct RigMeasurements: Encodable {
                     stanceDrift = max(stanceDrift, simd_distance(p, first * SIMD4(sole, 1)))
                     uncontrolled = max(uncontrolled, simd_distance(raw[i] * SIMD4(sole, 1), anchor))
                     plants += 1
-                } else if motion.tick < 94 { clearance = max(clearance, p.y) }
+                } else if motion.tick < 94 { clearance = max(clearance, p.y - ground) }
             }
         }
         frames += 1
@@ -166,6 +190,8 @@ extension RigLab {
                                             budgetBytes: lab.skin.budgetBytes)
         var result = RigMeasurements()
         result.slow = lab.slow
+        result.fixed = lab.fixed
+        result.course = lab.initial.course.rawValue
         result.warm = lab.warm
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes
@@ -190,7 +216,8 @@ extension RigLab {
 
         @MainActor func background() throws -> Data {
             let view = session.snapshot
-            guard let empty = BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes, meshPlacements: []),
+            guard let empty = BoxSceneSnapshot(eye: view.eye, target: view.target, boxes: view.boxes,
+                                               meshPlacements: view.meshPlacements?.filter { $0.resource != lab.skin.handle }),
                   let cmd = renderer.queue.makeCommandBuffer(),
                   renderer.encode(snapshot: empty, aspect: 640.0 / 360, pass: frame.makeScenePass(), command: cmd)
             else { throw RenderError.resources }
@@ -221,7 +248,7 @@ extension RigLab {
         let stride = lab.slow ? 2 : 1
         var anchors = [Int: simd_float4x4]()
         var hash = SHA256()
-        for i in 0...(RigMotion.end * stride) {
+        for i in 0...(lab.initial.end * stride) {
             if i > 0 {
                 let before = DispatchTime.now().uptimeNanoseconds
                 guard session.advance(input) == .updated else { throw RenderError.badCommand("Pose rejected") }
@@ -254,7 +281,7 @@ extension RigLab {
             }
             if frames { try FileHandle.standardOutput.write(contentsOf: pixels) }
         }
-        guard abs(previous.travel - 1.8) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
+        guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
               try draw(0).0 == start else { throw RenderError.badCommand("Endpoint or restart mismatch") }
         result.poseSHA256 = hash.finalize().map { String(format: "%02x", $0) }.joined()

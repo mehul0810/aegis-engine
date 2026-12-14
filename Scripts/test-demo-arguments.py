@@ -686,6 +686,36 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(actual["stances"], 10)
                 self.assertEqual(actual["heldTicks"], 46)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_course_contacts_and_fixed_camera(self):
+        for course in ("level", "ramp", "stairs"):
+            with self.subTest(course=course):
+                command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", course]
+                if course == "level":
+                    command.append("--curb")
+                def play(*args):
+                    proc = subprocess.run([*command, *args], capture_output=True, text=True, timeout=90)
+                    self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                    data = json.loads(proc.stdout)
+                    self.assertEqual(data["course"], course)
+                    self.assertEqual(data["stances"], 12)
+                    self.assertEqual(data["keys"], 1170)
+                    self.assertLessEqual(data["stanceDrift"], 0.002)
+                    self.assertLessEqual(data["penetration"], 0.002)
+                    self.assertLessEqual(data["footTiltError"], 0.001)
+                    self.assertLessEqual(data["strideError"], 0.001)
+                    self.assertLessEqual(data["handError"], 0.003)
+                    self.assertLessEqual(data["handAngle"], 0.001)
+                    self.assertGreater(data["releasedDistance"], 0.1)
+                    self.assertEqual(data["heldTicks"], 46)
+                    self.assertEqual(data["frames"], 1153 if "--slow" in args else 577)
+                    self.assertEqual(data["cameraStep"] == 0, "--fixed" in args)
+                    return data["poseSHA256"]
+                normal = play()
+                self.assertEqual(normal, play("--fixed"))
+                self.assertEqual(normal, play("--slow"))
+                self.assertEqual(normal, play("--slow", "--fixed"))
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
@@ -741,6 +771,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--temporal-lab", "--current-only", "--current-only"],
                  ["--rig-clip-check", "--locomotion", "--window-smoke"],
                  ["--rig-clip-check", "--locomotion", "--walk-pack"],
+                 ["--rig-clip-check", "--locomotion", "--course", "ramp", "--curb"],
+                 ["--rig-lab", "--locomotion", "--course", "unknown"],
                  ["--rig-lab", "--locomotion", "--walk-pack", "--warm"],
                  ["--rig-clip-check", "--locomotion", "--export-walk", "--frames"],
                  ["--rig-lab", "--locomotion", "--frames"],

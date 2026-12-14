@@ -202,3 +202,27 @@ extension SkeletalTransitionTests {
         XCTAssertEqual(abs(simd_dot(simd_quatf(m[3]).vector, roll.vector)), 1, accuracy: 0.00001)
     }
 }
+
+extension SkeletalTransitionTests {
+    func testStridePhaseUsesAcceptedDistanceWhileFadesUseWallTime() throws {
+        let (rig, a, b) = try transitionFixture()
+        var player = try XCTUnwrap(SkeletalClipPlayer(skeleton: rig, clips: [a,b], maximumClips: 2, maximumKeyframes: 4))
+        XCTAssertTrue(player.advance(seconds: 0.1, distanceMetres: 0.25, metresPerCycle: 1))
+        XCTAssertEqual(player.pose.locals, a.sample(at: 0.25)?.locals)
+        let start = player.pose.locals
+        for (time, travel, stride): (Double, Double, Double) in [
+            (0,1,1), (1,1,0), (1,-1,1), (1,1,.nan), (.nan,1,1), (1,.infinity,1),
+            (1,.greatestFiniteMagnitude,.leastNonzeroMagnitude)
+        ] {
+            XCTAssertFalse(player.advance(seconds: time, distanceMetres: travel, metresPerCycle: stride))
+            XCTAssertEqual(player.pose.locals, start)
+            XCTAssertEqual(player.timeSeconds, 0.25)
+        }
+        XCTAssertTrue(player.advance(seconds: 1, distanceMetres: 1, metresPerCycle: 1))
+        XCTAssertEqual(player.pose.locals, start)
+        XCTAssertTrue(player.play(1, at: 0.5, fadeSeconds: 0.25))
+        XCTAssertTrue(player.advance(seconds: 0.25, distanceMetres: 0, metresPerCycle: 1))
+        XCTAssertFalse(player.isTransitioning)
+        XCTAssertEqual(player.pose.locals, b.sample(at: 0.5)?.locals)
+    }
+}

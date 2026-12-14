@@ -155,10 +155,24 @@ public struct SkeletalClipPlayer: Sendable {
     /// A rejected step leaves both the published pose and playback state intact.
     @discardableResult
     public mutating func advance(seconds delta: Double) -> Bool {
-        guard delta.isFinite, delta >= 0 else { return false }
-        if delta == 0 { return true }
+        advance(sampleSeconds: delta, elapsedSeconds: delta)
+    }
+
+    /// Phase follows accepted controller travel while fades follow elapsed time.
+    /// One cycle is a complete take. A blocked controller can still finish a fade.
+    @discardableResult
+    public mutating func advance(seconds delta: Double, distanceMetres: Double, metresPerCycle: Double) -> Bool {
+        guard distanceMetres.isFinite, distanceMetres >= 0, metresPerCycle.isFinite, metresPerCycle > 0,
+              delta > 0 || distanceMetres == 0 else { return false }
+        let sample = distanceMetres / metresPerCycle * clips[index].durationSeconds
+        return advance(sampleSeconds: sample, elapsedSeconds: delta)
+    }
+
+    private mutating func advance(sampleSeconds sample: Double, elapsedSeconds delta: Double) -> Bool {
+        guard delta.isFinite, delta >= 0, sample.isFinite else { return false }
+        if delta == 0 || (sample == 0 && source == nil) { return true }
         let clip = clips[index]
-        let sum = timeSeconds + delta
+        let sum = timeSeconds + sample
         guard sum.isFinite, let destination = clip.sample(at: sum, wrap: wrap) else { return false }
         let progress = min(fadeSeconds, elapsed + delta)
         if let source, progress < fadeSeconds {

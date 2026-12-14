@@ -109,6 +109,38 @@ The example is a single diagnostic figure with authored contacts. Arbitrary
 terrain, impact recovery, motion matching, facial animation, crowd capacity
 and production human rendering remain open.
 
+### Start, turn, stop and lateral transfer
+
+Add one of these courses after `--locomotion` or its optional
+`--walk-pack FILE`. Both entry points accept `--fixed` for a stationary
+camera and `--slow` for half-speed playback.
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb
+    .build/release/aegis-demo --rig-clip-check --locomotion --course ramp --fixed
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --slow
+
+These courses extend the route to 576 ticks and six clips with 1,170 keys.
+After the initial transfer, a 0.72 m walk cycle uses the controller's
+accepted forward distance. The authored controller eases to a stop before
+a 90-degree pivot. A second settling clip precedes contact, release and
+a 0.24 m sidestep. Each stance latches all 16 bottom-ring vertices and
+the point below the ankle. Check all 12 stances. The ramp is a planar
+8 percent grade. The stairs rise 10 cm at 0.90 and 1.26 m. Only the level
+course accepts an optional single curb.
+
+The vertical handle, horizontal rail and supported box use authored palm
+frames. Hold positions must stay within 3 mm and orientations within
+0.001 radians. The box checks both hands. The demo uses simplified rigid
+hands and scripted support geometry. The checks do not cover fingers,
+grasp forces, body collisions, arbitrary terrain or freely navigated steps.
+
+For controller-driven gait, call
+`SkeletalClipPlayer.advance(seconds:distanceMetres:metresPerCycle:)`
+with nonnegative accepted distance and a positive cycle length. Phase is
+distance divided by cycle length. Fade time advances in seconds even if
+a step is blocked. An invalid update preserves the previous phase and pose.
+Use a separate clip for reversing or stepping sideways.
+
 ### Reproduce the diagnostic walk pack
 
 The original mannequin, jacket maps, bind weights and sampled walk are
