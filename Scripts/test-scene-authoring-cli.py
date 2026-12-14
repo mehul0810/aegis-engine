@@ -4,6 +4,8 @@
 import copy
 import json
 import subprocess
+import time
+import resource
 import sys
 import tempfile
 from pathlib import Path
@@ -33,7 +35,7 @@ def write_json(path: Path, value: object) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--measure"):
         raise SystemExit("Usage: python3 Scripts/test-scene-authoring-cli.py <aegis-scene-executable>")
     command = Path(sys.argv[1]).resolve()
     require(command.is_file(), f"Scene authoring executable does not exist: {command}")
@@ -152,6 +154,50 @@ def main() -> None:
                 and valid_report["logicalByteCount"] > 0
                 and valid_report["diagnostics"] == [],
                 f"Valid multi-view scene returned an unexpected report: {valid_report}")
+
+        # Same geometry, different catalog material. Both instances will share it.
+        variant = json.loads(mesh_contents)
+        variant["linearColor"] = [0.8, 0.2, 0.1]
+        colored = run(command, "color-v1", mesh_9, 0.8, 0.2, 0.1)
+        require(colored.returncode == 0 and json.loads(colored.stdout) == variant, "Material edit failed")
+        invalid_color = run(command, "color-v1", mesh_9, -1, 0, 1)
+        require(invalid_color.returncode != 0 and not invalid_color.stdout, "Out of bounds color accepted")
+        mesh_12.write_text(colored.stdout)
+        original = scene_path.read_bytes()
+        source_pack = mesh_12.read_bytes()
+        edit = ["edit-v1", scene_path, "--assets", manifest_path]
+        change = ["--set", 3, 17, 12, 1000000000001, 0, 999999999997]
+        start = time.perf_counter()
+        changed = run(command, *edit, *change)
+        elapsed = time.perf_counter() - start
+        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        print(f"scene edit {elapsed*1000:.2f} ms, cumulative child RSS upper bound {peak} bytes on macOS")
+        if "--measure" in sys.argv:
+            require(sys.platform == "darwin" and elapsed <= 2 and 0 < peak <= 128 * 1024**2,
+                    "Reference Mac edit budget exceeded")
+        require(changed.returncode == 0, changed.stderr)
+        expected = copy.deepcopy(fixture)
+        expected["instances"][0].update(entityIdentifier=17, meshIdentifier=12,
+                                        positionMeters=[1000000000001, 0, 999999999997])
+        require(json.loads(changed.stdout) == expected, "Unrelated scene state changed")
+        saved = directory / "changed.json"
+        saved.write_text(changed.stdout)
+        loaded = run(command, "validate", saved, "--assets", manifest_path, "--format", "json")
+        require(loaded.returncode == 0 and [a["identifier"] for a in json.loads(loaded.stdout)["assets"]] == [12],
+                "Unused material pack was retained")
+        undo = run(command, *edit, *change, "--undo")
+        require(undo.returncode == 0 and undo.stdout.encode() == original, "Undo lost source bytes")
+        for invalid in [["--undo"], change * 9, change + ["--set", 3, 17, 999, *change[-3:]],
+                        ["--set", 99, *change[2:]], change[:-1] + ["nan"], change[:-1] + [0]]:
+            rejected = run(command, *edit, *invalid)
+            require(rejected.returncode != 0 and not rejected.stdout, "Invalid edit returned partial output")
+        wrong_version = directory / "v2.json"
+        write_json(wrong_version, dict(fixture, schemaVersion=2))
+        require(run(command, "edit-v1", wrong_version, "--assets", manifest_path, *change).returncode != 0,
+                "Unsupported edit version")
+        require(run(command, *edit, *change).stdout == changed.stdout and scene_path.read_bytes() == original
+                and mesh_12.read_bytes() == source_pack, "Nondeterministic recovery or input mutation")
+        mesh_12.write_bytes(mesh_contents)
 
         invalid_fixture = copy.deepcopy(fixture)
         invalid_fixture["instances"][1]["meshIdentifier"] = 99

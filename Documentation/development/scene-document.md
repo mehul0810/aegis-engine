@@ -54,3 +54,41 @@ An earlier 2026-11-30 `python3 Scripts/run-clean-room-candidate.py --disable-swi
 Version 1 is static. It sets previous and current camera and instance poses to the same value, which supports initial scene loading but not animation, streaming, scene editing, hierarchy, physics, or material authoring. Source and logical payload budgets do not measure physical memory or peak decoder usage. Asset residency, asynchronous streaming, GPU allocation limits, and rendered visual quality remain separate gates.
 
 Run the candidate consumer through `python3 Scripts/run-clean-room-candidate.py`. That check builds a disposable external SwiftPM package against the current checkout and loads the bundled example into a `RenderSceneSnapshot`. It is an integration smoke, not a stable SDK, a production game template, an independent-agent trial, or a graphics-quality result.
+
+## Offline instance edits
+
+`aegis-scene edit-v1 SCENE --assets MANIFEST` accepts one to eight
+operations. Each `--set INSTANCE ENTITY MESH X Y Z` replaces the entity
+binding, material-bearing mesh variant and absolute position in metres.
+`--undo` restores the last accepted scene in this invocation. The game
+provides catalog variants, for example identical geometry in two different
+linear colors. Switching mesh IDs may also change geometry. There is no
+in-place mutation of a shared pack or live runtime object.
+
+Keep the scene, manifest and assets immutable for the invocation. The CLI
+validates the source and each step through the existing catalog before
+writing one final scene to stdout. Redirect to a fresh disposable file and
+promote it only after success. Never redirect over an input. Retain the
+original for rollback. Failed edits return nonzero with diagnostics on
+stderr. Undo keeps at most eight prior source buffers of 4 MiB each, plus
+the current buffer. Decoded assets are scoped to each validation. Input is
+ordinary v1 JSON with unique field names. Serialization may change spacing
+and numeric spelling. An undo to the initial state returns its exact bytes.
+
+On the two-view, two-instance fixture require byte-repeatable output,
+precise preservation of untouched identifiers and masks, exact undo,
+one remaining referenced variant after reassignment, and no output on a
+failed step. Set a 2 s wall limit and 128 MiB peak RSS for the example edit
+on the reference Mac before measuring.
+
+Use `aegis-scene color-v1 MESH R G B` to author a new V1 mesh with
+three linear channels in [0,1]. Both packs must pass StaticMeshPack
+decoding within 768 KiB. Store stdout as a fresh catalog variant and bind
+it with `--set`. Undo releases the binding, while the owner retains the
+source files. The test uses `--measure` to enforce the reference limits
+with the cumulative maximum across child commands as an upper bound.
+
+On Apple M1 Max, macOS 27.0.1, the release CLI regression with
+`--measure` took 9.86 ms for the edit, with child RSS bounded above by
+9,912,320 bytes. This is an offline source change. Live resource handoff
+for edited documents remains unverified.

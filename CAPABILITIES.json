@@ -872,7 +872,7 @@
       "area": "tooling",
       "maturityLevel": 0,
       "maturity": "planned",
-      "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths.",
+      "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths. The headless scene tool validates static instance edits and undo with catalog material variants.",
       "limitations": "The one-triangle candidate and ad hoc local packaging do not constitute a stable project template, distribution workflow or independent-agent production exercise.",
       "evidence": [
         "AGENTS.md",

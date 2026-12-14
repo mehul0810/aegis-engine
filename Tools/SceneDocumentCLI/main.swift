@@ -267,6 +267,8 @@ private enum CLIUsageError: Error, CustomStringConvertible {
 
 private let usage = """
 Usage:
+  aegis-scene color-v1 <mesh.json> R G B
+  aegis-scene edit-v1 <scene.json> --assets <manifest.json> [--set INSTANCE ENTITY MESH X Y Z | --undo]...
   aegis-scene inspect <scene.json> [--format human|json]
   aegis-scene validate <scene.json> --assets <manifest.json> [--format human|json]
 
@@ -631,6 +633,11 @@ private func report(for invocation: Invocation) -> SceneCommandReport {
                                   scene: scene, diagnostics: [diagnostic])
     }
 
+    return report(for: invocation, sceneData: sceneData)
+}
+
+private func report(for invocation: Invocation, sceneData: Data) -> SceneCommandReport {
+    let scene = invocation.sceneURL
     let document: SceneDocument
     switch SceneDocument.decodeWithDiagnostics(sceneData) {
     case let .success(decoded):
@@ -793,12 +800,89 @@ private func emit(_ report: SceneCommandReport, format: OutputFormat) -> Never {
     exit(report.status == "invalid" ? EXIT_FAILURE : EXIT_SUCCESS)
 }
 
+private func editColor(_ args: [String]) throws -> Data {
+    guard args.count == 5 else { throw CLIUsageError.invalid(usage) }
+    let rgb = args.dropFirst(2).compactMap { Double($0) }
+    guard rgb.count == 3, rgb.allSatisfy({ (0...1).contains($0) }) else {
+        throw CLIUsageError.invalid("Expected three finite linear channels in [0,1].")
+    }
+    let input = try readBoundedFile(at: URL(fileURLWithPath: args[1]), maximumBytes: StaticMeshPack.maximumBytes)
+    _ = try StaticMeshPack.decode(input)
+    guard var pack = try JSONSerialization.jsonObject(with: input) as? [String: Any],
+          pack["version"] as? Int == 1 else {
+        throw CLIUsageError.invalid("Expected a V1 JSON mesh.")
+    }
+    pack["linearColor"] = rgb
+    let output = try JSONSerialization.data(withJSONObject: pack, options: [.sortedKeys])
+    _ = try StaticMeshPack.decode(output)
+    return output
+}
+
+private func editScene(_ args: [String]) throws -> Data {
+    guard (5...60).contains(args.count), args[2] == "--assets" else { throw CLIUsageError.invalid(usage) }
+    let invocation = try parseInvocation(["validate", args[1], "--assets", args[3]])
+    var current = try readBoundedFile(at: invocation.sceneURL, maximumBytes: SceneDocument.maximumEncodedBytes)
+    var history = [Data]()
+    var cursor = 4
+    for step in 0...8 {
+        let checked = try autoreleasepool {
+            let result = report(for: invocation, sceneData: current)
+            guard result.status == "valid", let instances = result.instances else {
+                throw CLIUsageError.invalid("Step \(step): " + humanOutput(result))
+            }
+            return instances
+        }
+        if cursor == args.count { return current }
+        guard step < 8 else { break }
+        if args[cursor] == "--undo" {
+            guard let prior = history.popLast() else { throw CLIUsageError.invalid("Nothing to undo.") }
+            current = prior
+            cursor += 1
+            continue
+        }
+        guard args[cursor] == "--set", cursor + 6 < args.count,
+              let id = UInt64(args[cursor + 1]), let entity = UInt64(args[cursor + 2]),
+              let mesh = UInt64(args[cursor + 3]),
+              let index = checked.firstIndex(where: { $0.identifier == id }) else {
+            throw CLIUsageError.invalid("Expected a known instance and valid edit.\n" + usage)
+        }
+        let position = args[(cursor + 4)...(cursor + 6)].compactMap { Double($0) }
+        guard position.count == 3, position.allSatisfy({ $0.isFinite }) else {
+            throw CLIUsageError.invalid("Expected three finite coordinates.")
+        }
+        let candidate = try autoreleasepool {
+            guard var root = try JSONSerialization.jsonObject(with: current) as? [String: Any],
+                  var rows = root["instances"] as? [[String: Any]], rows.indices.contains(index),
+                  rows[index]["identifier"] as? UInt64 == id else {
+                throw CLIUsageError.invalid("Ambiguous instance identifier.")
+            }
+            rows[index]["entityIdentifier"] = entity
+            rows[index]["meshIdentifier"] = mesh
+            rows[index]["positionMeters"] = position
+            root["instances"] = rows
+            return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        }
+        history.append(current)
+        current = candidate
+        cursor += 7
+    }
+    throw CLIUsageError.invalid("At most eight edits are supported.")
+}
+
 let arguments = Array(CommandLine.arguments.dropFirst())
 if arguments == ["--help"] || arguments == ["help"] {
     print(usage)
     exit(EXIT_SUCCESS)
 }
 do {
+    if arguments.first == "color-v1" {
+        try FileHandle.standardOutput.write(contentsOf: editColor(arguments))
+        exit(EXIT_SUCCESS)
+    }
+    if arguments.first == "edit-v1" {
+        try FileHandle.standardOutput.write(contentsOf: editScene(arguments))
+        exit(EXIT_SUCCESS)
+    }
     let invocation = try parseInvocation(arguments)
     emit(report(for: invocation), format: invocation.outputFormat)
 } catch {
