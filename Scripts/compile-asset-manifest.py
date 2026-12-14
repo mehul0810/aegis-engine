@@ -285,7 +285,64 @@ def publish_staging_directory(staging: Path, destination: Path) -> None:
         os.close(directory_fd)
 
 
-def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path) -> None:
+def compile_pack(compiler: Path, asset: dict, source_snapshot: Path, source_bytes: bytes, pack_path: Path) -> bytes:
+    write_new_file(source_snapshot, source_bytes)
+    started = time.perf_counter()
+    try:
+        result = subprocess.run(
+            [str(compiler), "--compile-static-gltf", str(source_snapshot), str(pack_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ManifestError(
+            f"asset {asset['id']!r} source {asset['source']!r}: compiler exceeded 120 seconds"
+        ) from error
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    source_snapshot.unlink(missing_ok=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        raise ManifestError(
+            f"asset {asset['id']!r} source {asset['source']!r}: compiler rejected input "
+            f"(exit {result.returncode}){suffix}"
+        )
+    pack_bytes = read_regular_file(pack_path, MAX_PACK_BYTES, f"compiled pack for {asset['id']!r}")
+    if result.stdout.strip():
+        print(result.stdout.strip())
+    print(f"Asset {asset['id']}: compiler invocation {elapsed_ms:.3f} ms; pack SHA-256 {hashlib.sha256(pack_bytes).hexdigest()}")
+    return pack_bytes
+
+
+def previous_assets(path: Path, digest: str, shared: dict) -> dict:
+    raw = read_regular_file(path, 1024 * 1024, "previous manifest")
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ManifestError("previous manifest digest mismatch")
+    try:
+        lock = json.loads(raw.decode("utf8"), object_pairs_hook=object_without_duplicate_keys,
+                          parse_constant=reject_non_json_constant)
+    except (ValueError, RecursionError) as error:
+        raise ManifestError("invalid previous manifest") from error
+    require_object(lock, "previous manifest")
+    if any(lock.get(k) != v for k, v in shared.items()):
+        return {}
+    rows = lock.get("assets")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ASSETS:
+        raise ManifestError("invalid previous asset count")
+    index = {}
+    for row in rows:
+        require_object(row, "previous asset")
+        key = row.get("id")
+        if not isinstance(key, str) or key in index:
+            raise ManifestError("invalid previous asset ID")
+        index[key] = row
+    return index
+
+
+def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path,
+                     reuse: tuple[Path, str] | None = None) -> None:
     manifest_bytes = read_regular_file(manifest_path, MAX_MANIFEST_BYTES, "manifest")
     manifest = parse_manifest(manifest_bytes, manifest_path)
     manifest_root = manifest_path.parent.resolve()
@@ -299,6 +356,23 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
         raise ManifestError(f"compiler is not an executable file: {compiler}")
     compiler_hash = hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable")
 
+    shared = {
+        "schemaVersion": 1,
+        "profile": PROFILE,
+        "compiler": {
+            "sha256": compiler_hash,
+            "driverSha256": hash_regular_file(Path(__file__).resolve(), MAX_MANIFEST_BYTES, "manifest driver"),
+            "host": {
+                "system": platform.system(),
+                "release": platform.release(),
+                "machine": platform.machine(),
+            },
+        },
+        "conventions": manifest["conventions"],
+        "features": manifest["features"],
+        "outputFormat": OUTPUT_FORMAT,
+    }
+    previous = previous_assets(*reuse, shared) if reuse else {}
     inputs = []
     total_source_bytes = 0
     for asset in assets:
@@ -324,30 +398,17 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
             source_snapshot = staging / f".source-{index}.gltf"
             pack_name = f"{asset['id']}.mesh.json"
             pack_path = staging / pack_name
-            write_new_file(source_snapshot, source_bytes)
-            started = time.perf_counter()
-            try:
-                result = subprocess.run(
-                    [str(compiler), "--compile-static-gltf", str(source_snapshot), str(pack_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=120,
-                )
-            except subprocess.TimeoutExpired as error:
-                raise ManifestError(
-                    f"asset {asset['id']!r} source {asset['source']!r}: compiler exceeded 120 seconds"
-                ) from error
-            elapsed_ms = (time.perf_counter() - started) * 1000
-            source_snapshot.unlink(missing_ok=True)
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout).strip()
-                suffix = f": {detail}" if detail else ""
-                raise ManifestError(
-                    f"asset {asset['id']!r} source {asset['source']!r}: compiler rejected input "
-                    f"(exit {result.returncode}){suffix}"
-                )
-            pack_bytes = read_regular_file(pack_path, MAX_PACK_BYTES, f"compiled pack for {asset['id']!r}")
+            prior = previous.get(asset["id"])
+            if reuse and prior and prior.get("sourceSha256") == asset["sourceSha256"]:
+                # Derive the filename only from the validated current ID.
+                pack_bytes = read_regular_file(reuse[0].parent / pack_name, MAX_PACK_BYTES, "previous pack")
+                if (prior.get("pack") != pack_name or prior.get("packBytes") != len(pack_bytes)
+                        or prior.get("packSha256") != hashlib.sha256(pack_bytes).hexdigest()):
+                    raise ManifestError(f"previous pack mismatch for {pack_name}")
+                write_new_file(pack_path, pack_bytes)
+                print(f"Asset {asset['id']}: reused verified pack")
+            else:
+                pack_bytes = compile_pack(compiler, asset, source_snapshot, source_bytes, pack_path)
             total_output_bytes += len(pack_bytes)
             if total_output_bytes > MAX_TOTAL_OUTPUT_BYTES:
                 raise ManifestError(f"manifest exceeds the {MAX_TOTAL_OUTPUT_BYTES}-byte aggregate output limit")
@@ -361,29 +422,12 @@ def compile_manifest(manifest_path: Path, output_path: Path, compiler_path: Path
                 "packSha256": pack_hash,
                 "packBytes": len(pack_bytes),
             })
-            if result.stdout.strip():
-                print(result.stdout.strip())
-            print(f"Asset {asset['id']}: compiler invocation {elapsed_ms:.3f} ms; pack SHA-256 {pack_hash}")
+            del pack_bytes
 
         if hash_regular_file(compiler, MAX_COMPILER_BYTES, "compiler executable") != compiler_hash:
             raise ManifestError("compiler executable changed during compilation; refusing an unidentifiable build")
-        lock = {
-            "schemaVersion": 1,
-            "profile": PROFILE,
-            "sourceManifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
-            "compiler": {
-                "sha256": compiler_hash,
-                "host": {
-                    "system": platform.system(),
-                    "release": platform.release(),
-                    "machine": platform.machine(),
-                },
-            },
-            "conventions": manifest["conventions"],
-            "features": manifest["features"],
-            "outputFormat": OUTPUT_FORMAT,
-            "assets": compiled_assets,
-        }
+        lock = dict(shared, sourceManifestSha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                    assets=compiled_assets)
         write_new_file(staging / "compiled-manifest.v1.json", canonical_json(lock))
         if os.path.lexists(output):
             raise ManifestError(f"output directory appeared during compilation; refusing to replace it: {output}")
@@ -402,9 +446,16 @@ def main() -> int:
     parser.add_argument("output_directory", type=Path, help="new directory for packs and compiled-manifest.v1.json")
     parser.add_argument("--compiler", required=True, type=Path,
                         help="path to the existing aegis-benchmark executable")
+    parser.add_argument("--reuse", nargs=2, metavar=("LOCK", "SHA256"),
+                        help="reuse a trusted prior compiled manifest pinned by digest")
     args = parser.parse_args()
     try:
-        compile_manifest(args.manifest, args.output_directory, args.compiler)
+        compile_manifest(args.manifest, args.output_directory, args.compiler,
+                         (Path(args.reuse[0]), args.reuse[1]) if args.reuse else None)
+        if sys.platform == "darwin":
+            import resource
+            for process, kind in (("driver", resource.RUSAGE_SELF), ("compiler", resource.RUSAGE_CHILDREN)):
+                print(f"{process} peak RSS bytes: {resource.getrusage(kind).ru_maxrss}")
     except (ManifestError, OSError) as error:
         print(f"asset manifest error: {error}", file=sys.stderr)
         return 2

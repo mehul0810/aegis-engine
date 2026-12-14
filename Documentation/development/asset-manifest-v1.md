@@ -140,3 +140,68 @@ qualification, broader content and representative package and upload
 measurements remain future work. Synthetic pack size and compiler invocation
 time are regression evidence only, not production asset or hardware performance
 measurements.
+
+## Incremental build contract
+
+The caller can supply `--reuse LOCK SHA256` with a trusted, immutable
+compiled-manifest.v1.json from its own previous build on the same host.
+Pin its digest separately at publication. A hash supplied by an untrusted
+cache is insufficient. Use the same compiler environment and driver
+revision. Omit the option for a clean build when those change. Do not use
+wrappers with untracked dependencies.
+
+Each output depends on its validated asset ID and embedded source digest,
+plus the shared compiler executable, host, profile, conventions, features
+and output format. A changed compiler invalidates every output. Source
+edits invalidate only the corresponding pack. Provenance is always taken
+from the current manifest. No paths from the cache are followed. Invalid
+lock digests or damaged candidate packs fail before publication. Retry
+without reuse in a new directory. The caller owns both directories.
+
+The regression runs two fixture assets with a private source edit and a
+shared compiler identity change. Require exact clean output bytes, 0, 1
+and 2 compiler invocations respectively for unchanged, edited and shared
+changes, no published output on corruption, and successful clean recovery.
+Before measurement set a 5 s wall limit per build and a 128 MiB peak RSS
+limit per driver or compiler process on this small fixture. Keep the 32
+asset, 64 MiB aggregate input and output limits, plus at most one 1 MiB
+reuse lock and one 768 KiB reused pack at a time. This graph covers the
+embedded static format only. External resource graphs are unsupported.
+
+The lock records the manifest driver's SHA-256 as an additional compiler
+field. Older locks without this field cause a full rebuild. The default
+one-binary regression simulates a stale compiler fingerprint. For acceptance
+on macOS, use two distinct builds of the actual tool. This enables elapsed
+time and peak RSS assertions using the driver's and its children's resource
+usage. The consumer of the graph is the command-line tool itself. No
+runtime game integration or qualification is claimed.
+
+```sh
+swift build --product aegis-benchmark
+swift build -c release --product aegis-benchmark
+python3 Scripts/test-asset-manifest.py .build/release/aegis-benchmark .build/debug/aegis-benchmark
+```
+
+On Apple M1 Max with macOS 27.0.1 (26A434) and Swift 6.4, the two-binary
+test above used these SHA-256 identities, with engine source at
+`a96be53` plus the incremental build change in this document's commit.
+
+| Input | SHA-256 |
+| --- | --- |
+| Manifest driver | `85609fb889666e639f775fd3fc0f2e9c841dcc56990ae62086e87d54f6d9ddb8` |
+| Release compiler | `7c354633750726dcff89108e7c9fd5e1c5d9e2710dfb6fa9687e6c8be85b4c8c` |
+| Debug compiler | `86df8c28a04791a09c4197321e90541e88f6034844b4dc9855bbbf2ac538878d` |
+
+| Operation | Invocations | Wall ms | Driver / compiler peak bytes |
+| --- | ---: | ---: | ---: |
+| Initial | 2 | 94.98 | 19988480 / 10289152 |
+| Unchanged | 0 | 67.92 | 22298624 / 0 |
+| Change roughness | 1 | 73.07 | 20070400 / 10272768 |
+| Clean edit | 2 | 86.72 | 20217856 / 10321920 |
+| Switch compiler | 2 | 100.51 | 20234240 / 10928128 |
+| Clean switch | 2 | 97.02 | 19169280 / 10895360 |
+| Clean recovery | 2 | 98.85 | 20135936 / 10895360 |
+
+Both comparisons matched every byte. Wrong digest and damaged pack
+rejections ran in 57.53 and 57.97 ms with zero compiler calls and no
+published output. No RSS sample was collected on those failure paths.

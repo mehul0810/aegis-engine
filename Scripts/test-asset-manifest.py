@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,15 +62,83 @@ def load_build_tool():
     return module
 
 
+def check_incremental(root: Path, executable: Path, alternate: Path | None) -> None:
+    manifest, source = copy_fixture(root / "incremental")
+    data = load_json(manifest)
+    first = data["assets"][0]
+    second = dict(first, id="prop", source="prop.gltf")
+    data["assets"].append(second)
+    shutil.copyfile(source, manifest.parent / second["source"])
+    manifest.write_text(json.dumps(data))
+
+    tool = executable
+
+    def build(name, expected, previous=None, error=None):
+        output = root / name
+        command = [sys.executable, str(COMPILER_SCRIPT), str(manifest), str(output), "--compiler", str(tool)]
+        if previous:
+            lock, digest = previous
+            command.extend(["--reuse", str(lock), digest])
+        start = time.perf_counter()
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        elapsed = (time.perf_counter() - start) * 1000
+        require(result.stdout.count(": compiler invocation ") == expected, f"{name}: unexpected compiler count {result.stderr}")
+        rss = [int(value) for value in re.findall(r"peak RSS bytes: ([0-9]+)", result.stdout)]
+        print(f"{name}: {expected} invocations, {elapsed:.2f} ms, RSS bytes {rss}")
+        if alternate:
+            require(elapsed <= 5000, f"{name}: build time exceeded")
+            if not error:
+                require(len(rss) == 2 and 0 < rss[0] <= 128 * 1024**2
+                        and (not expected or 0 < rss[1] <= 128 * 1024**2), f"{name}: RSS missing or excessive")
+        if error:
+            require(result.returncode == 2 and error in result.stderr and not output.exists(),
+                    f"{name}: failed to reject stale cache cleanly")
+            return
+        require(result.returncode == 0, result.stderr)
+        lock = output / "compiled-manifest.v1.json"
+        return lock, hashlib.sha256(lock.read_bytes()).hexdigest()
+
+    def contents(entry):
+        return {p.name: p.read_bytes() for p in entry[0].parent.iterdir()}
+
+    initial = build("original", 2)
+    require(contents(build("unchanged", 0, initial)) == contents(initial), "unchanged output drift")
+    model = load_json(source)
+    model["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"] = 0.3
+    source.write_text(json.dumps(model))
+    first["sourceSha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(data))
+    edited = build("edited", 1, initial)
+    require(contents(edited) == contents(build("clean-edit", 2)), "incremental edit differs")
+    require(contents(edited)[first["id"] + ".mesh.json"] != contents(initial)[first["id"] + ".mesh.json"],
+            "material change had no effect")
+    if alternate:
+        tool = alternate
+    else:
+        # Simulate a lock from a different compiler in the single-binary CI run.
+        stale = load_json(edited[0])
+        stale["compiler"]["sha256"] = "0" * 64
+        edited[0].write_text(json.dumps(stale))
+        edited = edited[0], hashlib.sha256(edited[0].read_bytes()).hexdigest()
+    shared = build("shared", 2, edited)
+    reference = contents(build("clean-shared", 2))
+    require(contents(shared) == reference, "compiler invalidation differs")
+    build("wrong-lock", 0, (shared[0], "0" * 64), "digest mismatch")
+    (shared[0].parent / "prop.mesh.json").write_bytes(b"damaged")
+    build("damaged", 0, shared, "previous pack mismatch")
+    require(contents(build("recovered", 2)) == reference, "failed to recover")
+
+
 def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: test-asset-manifest.py /path/to/aegis-benchmark")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("usage: test-asset-manifest.py /path/to/aegis-benchmark [alternate-benchmark]")
     executable = Path(sys.argv[1]).resolve()
     if not executable.is_file():
         raise SystemExit(f"compiler executable not found: {executable}")
 
     with tempfile.TemporaryDirectory(prefix="aegis-asset-manifest-") as temporary:
         root = Path(temporary)
+        check_incremental(root, executable, Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None)
         outputs = [root / "first-build", root / "second-build"]
         elapsed_ms = []
         for output in outputs:
