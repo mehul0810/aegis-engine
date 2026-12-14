@@ -141,6 +141,36 @@ distance divided by cycle length. Fade time advances in seconds even if
 a step is blocked. An invalid update preserves the previous phase and pose.
 Use a separate clip for reversing or stepping sideways.
 
+### Fixed-tick markers and a contact response
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction
+    .build/release/aegis-demo --rig-lab --locomotion --course stairs --volume --reaction --slow
+
+Use one `SkeletalEventCursor` on an accepted integer timeline. Supply up to
+4,096 ordered (tick, ID) pairs in ticks 1 through duration. A boundary
+marker belongs to the ending cycle. Simultaneous IDs must be strictly
+increasing and fit the caller's delivery limit (1–4,096). Successful
+advances emit every crossed pair once in absolute tick order. Over-budget
+advances return nil without consumption. Split the interval to retry.
+Forward seeks intentionally discard skipped effects. Backward seeks
+preserve the high-water mark. Use reset for a fresh playback.
+
+Retain the committed cursor outside rollback snapshots. Never publish effects
+from speculative copies. External delivery, acknowledgement and persistence
+remain caller responsibilities. The lab commits its internal list with
+the accepted motion, discards interpolated previews and has no external
+side effects. A capped stall, pause during recovery and fresh reset must
+preserve the expected 13 markers, including one shoulder contact.
+
+`--reaction` on an extended course pre-rolls 60 fixed steps in a disposable
+two-body Jolt world. A padded slider meets a stationary shoulder proxy.
+A single observed contact supplies its tick and closing speed to a bounded
+upper-body response. Any discarded batch, absent or extra onset fails the
+take. Compare the chest with the underlying clip for recovery within 30
+ticks, retaining the planted-foot and camera limits. This is a recorded
+contact against a proxy. Live skinned collisions, ragdoll recovery and
+durable event delivery remain separate.
+
 ### Transfer to the longer-legged figure
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --volume --long-legs

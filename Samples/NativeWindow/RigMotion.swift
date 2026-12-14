@@ -87,6 +87,8 @@ struct RigMotion {
         let second = course == .stairs ? Self.ease((sampleTime - 158) / 32) : 0
         return Self.rise * (Self.ease((sampleTime - 126) / 32) + second)
     }
+    private(set) var reaction: RigReaction?
+    var sourcePose: Skeleton.Pose { player.pose }
     private var player: SkeletalClipPlayer
     private(set) var tick = 0
     private var fraction: Float = 0
@@ -179,7 +181,7 @@ struct RigMotion {
         return skeleton
     }
 
-    init(curb: Bool, course: Course, longLegs: Bool, walk: SkeletalClip? = nil) throws {
+    init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
         let skeleton = try Self.skeleton()
@@ -216,6 +218,10 @@ struct RigMotion {
         player = playback
         pose = playback.pose
         uncorrected = playback.pose
+        if reaction {
+            let height = ground(1.8) + (longLegs ? 1.48 : 1.435)
+            self.reaction = try RigReaction(shoulder: [0,height,1.8])
+        }
         try evaluate()
     }
 
@@ -306,6 +312,7 @@ struct RigMotion {
                                   fadeSeconds: 0.18) { throw RenderError.resources }
         let before = travel
         if fraction == 1 { tick += 1 } else { self.fraction = Float(fraction) }
+        if fraction == 1 { try reaction?.accept(tick) }
         let dt = Self.delta * fraction
         if extended && player.index == Motion.walk.rawValue {
             guard player.advance(seconds: dt, distanceMetres: Double(abs(travel - before)), metresPerCycle: 0.72)
@@ -317,6 +324,14 @@ struct RigMotion {
     private mutating func evaluate() throws {
         let yaw = simd_quatf(angle: heading, axis: Self.y)
         var locals = player.pose.locals
+        if let roll = reaction?.roll(at: sampleTime), roll != 0 {
+            let chest = Bone.chest.rawValue
+            let source = locals[chest]
+            let rotation = simd_quatf(angle: roll, axis: Self.z) * simd_quatf(vector: source.rotationXYZW)
+            guard let bent = Skeleton.Transform(translation: source.translation, rotationXYZW: rotation.vector)
+            else { throw RenderError.resources }
+            locals[chest] = bent
+        }
         // Leave room for a downhill stance and for lateral transfer.
         if extended {
             let hip = Bone.hips.rawValue

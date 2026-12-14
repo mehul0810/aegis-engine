@@ -747,8 +747,28 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(tall["handError"], 0.003)
         self.assertEqual(tall["poseSHA256"], play("--long-legs", "--slow", "--fixed")["poseSHA256"])
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_contact_reaction_is_once_per_playback(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        base, contact, slow = play(), play("--reaction"), play("--reaction", "--fixed", "--slow")
+        self.assertEqual(base["eventTicks"], [])
+        self.assertNotEqual(base["poseSHA256"], contact["poseSHA256"])
+        self.assertEqual(base["rootSHA256"], contact["rootSHA256"])
+        self.assertEqual(contact["poseSHA256"], slow["poseSHA256"])
+        self.assertEqual(contact["eventTicks"], slow["eventTicks"])
+        self.assertEqual(contact["eventIDs"], [1,2,1,2,1,2,1,2,3,4,5,1,2])
+        self.assertEqual(contact["eventTicks"][10], contact["contactTick"])
+        self.assertGreater(contact["contactSpeed"], 0)
+        self.assertGreaterEqual(contact["peakReaction"], 0.08)
+        self.assertLessEqual(contact["residualReaction"], 0.001)
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
+        cases = [["--rig-clip-check", "--locomotion", "--reaction"],
+                 ["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
                  ["--snapshot-interaction-lab", "--snapshot-lab"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],

@@ -30,9 +30,9 @@ final class RigPlayback {
     }
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
-         volume: Bool, longLegs: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         volume: Bool, longLegs: Bool, reaction: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.fixed = fixed
-        let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, walk: imported?.clip)
+        let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
@@ -80,6 +80,11 @@ final class RigPlayback {
         guard let back = BoxSceneSnapshot.Box(center: [0,2.5,-3], size: [12,7,0.1],
                                                linearColor: [0.20,0.245,0.30]) else { return nil }
         var boxes = [wall, back]
+        if let reaction = motion.reaction {
+            guard let slider = BoxSceneSnapshot.Box(center: reaction.position(at: motion.sampleTime),
+                size: SIMD3(repeating: 0.18), linearColor: [0.06,0.47,0.36]) else { return nil }
+            boxes.append(slider)
+        }
         var placements = [actor]
         if motion.course == .ramp {
             guard let ramp = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: Self.rampHandle) else { return nil }

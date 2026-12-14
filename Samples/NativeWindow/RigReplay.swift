@@ -20,6 +20,11 @@ struct RigMeasurements: Encodable {
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
     var poseSHA256 = "", rootSHA256 = ""
     var transferMS = 0.0
+    var contactTick: Int?
+    var contactSpeed: Float?
+    var eventTicks = [UInt64]()
+    var eventIDs = [UInt32]()
+    var peakReaction: Float = 0, residualReaction: Float = 0
     var slow = false, curb = false, warm = false, fixed = false
     var course = "legacy"
     var volume = false
@@ -75,6 +80,18 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        if let reaction = motion.reaction {
+            let i = RigMotion.Bone.chest.rawValue
+            let relative = simd_quatf(vector: motion.pose.locals[i].rotationXYZW)
+                * simd_quatf(vector: motion.sourcePose.locals[i].rotationXYZW).inverse
+            let angle = 2 * atan2(simd_length(relative.imag), abs(relative.real))
+            let age = motion.sampleTime - Float(reaction.onset)
+            guard angle.isFinite, relative.imag.z * relative.real < 0.0001,
+                  reaction.delivered.allSatisfy({ $0.tick <= UInt64(motion.tick) })
+            else { throw RenderError.badCommand("Premature or reversed reaction") }
+            if age <= 0 || age >= 30 { residualReaction = max(residualReaction, angle) }
+            peakReaction = max(peakReaction, angle)
+        }
         strideError = max(strideError, motion.strideError)
         cameraStep = max(cameraStep, simd_length(eyeStep))
         cameraDelta = max(cameraDelta, simd_distance(eyeStep, priorStep))
@@ -313,6 +330,36 @@ extension RigLab {
                 try result.surface(tick: current.tick, drawn: pixels, empty: background())
             }
             if frames { try FileHandle.standardOutput.write(contentsOf: pixels) }
+        }
+        if let reaction = previous.reaction {
+            result.contactTick = reaction.onset
+            result.contactSpeed = reaction.speed
+            result.eventTicks = reaction.delivered.map(\.tick)
+            result.eventIDs = reaction.delivered.map(\.id)
+            guard result.eventTicks == [62,94,126,158,190,222,278,310,370,416,UInt64(reaction.onset),512,544],
+                  result.eventIDs == [1,2,1,2,1,2,1,2,3,4,5,1,2],
+                  (0.08...0.121).contains(result.peakReaction), result.residualReaction <= 0.001,
+                  session.advance(reset) == .updated, lab.displayed.reaction?.delivered.isEmpty == true
+            else { throw RenderError.badCommand("Reaction or event timeline mismatch") }
+            // Drive the same native input through capped stalls, pausing in recovery.
+            var paused = false
+            for _ in 0..<(100 * stride) where lab.displayed.tick < previous.end {
+                guard session.advance(.init(elapsedSeconds: 1)) == .updated else { throw RenderError.resources }
+                if !paused, lab.displayed.tick > reaction.onset {
+                    let before = lab.displayed
+                    guard session.advance(.init(elapsedSeconds: 0, action: true)) == .unchanged,
+                          session.advance(input) == .unchanged,
+                          lab.displayed.reaction?.delivered == before.reaction?.delivered,
+                          lab.displayed.pose.locals == before.pose.locals,
+                          session.advance(.init(elapsedSeconds: 0, action: true)) == .updated
+                    else { throw RenderError.badCommand("Reaction pause mismatch") }
+                    paused = true
+                }
+            }
+            guard paused, lab.displayed.tick == previous.end, lab.displayed.pose.locals == previous.pose.locals,
+                  lab.displayed.reaction?.delivered == reaction.delivered else {
+                throw RenderError.badCommand("Catch-up duplicated or lost events")
+            }
         }
         guard abs(previous.travel - (previous.extended ? 1.56 : 1.8)) <= 0.001, abs(previous.heading - .pi / 2) <= 0.001,
               session.advance(reset) == .updated, session.pose?.locals == lab.initial.pose.locals,
