@@ -380,15 +380,24 @@ fragment float4 street_snapshot_fragment_textured_hdr(
 #else
 namespace aegis {
 #endif
+// Pre-integrated cosine response for the opted-in convex skin patch.
+// Only the diffuse term spreads. Specular remains local to the surface.
+static float3 skin_irradiance(constant float4 *profile, float cosine) {
+    float coord = clamp(64.0f + 64.0f * sign(cosine) * sqrt(abs(cosine)), 0.0f, 128.0f);
+    uint row = min(uint(coord), 127u);
+    return mix(profile[row].xyz, profile[row + 1].xyz, coord - float(row));
+}
+
 // Experimental opaque direct-light metallic–roughness reference. Base color is
 // linear at this point (the sRGB texture format decodes it on sampling).
-static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness) {
+static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness,
+                              constant float4 *diffusion = nullptr) {
     const float pi = 3.14159265358979323846f;
     float nl = saturate(dot(n, l));
     float nv = saturate(dot(n, v));
     float3 sum = l + v;
     float h2 = dot(sum, sum);
-    if (nl <= 0.0f || nv <= 0.0f || h2 < 1e-8f) return float3(0.0f);
+    if ((!diffusion && nl <= 0.0f) || nv <= 0.0f || h2 < 1e-8f) return float3(0.0f);
     float3 h = sum * rsqrt(h2);
     float nh = saturate(dot(n, h));
     float vh = saturate(dot(v, h));
@@ -403,6 +412,9 @@ static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float m
     float grazing = pow(1.0f - vh, 5.0f);
     float3 fresnel = f0 + (1.0f - f0) * grazing;
     float3 diffuse = (1.0f - fresnel) * ((1.0f - metallic) / pi) * base;
+    if (diffusion) {
+        return diffuse * skin_irradiance(diffusion, dot(n, l)) + fresnel * (distribution * visibility) * nl;
+    }
     return (diffuse + fresnel * (distribution * visibility)) * nl;
 }
 
@@ -480,8 +492,9 @@ static float water_fresnel(float cosine) {
 
 static float3 surface_direct(float3 n, float3 v, float3 l, float3 base,
                              float metallic, float roughness, float coverage,
-                             float3 clearcoatNormal, float2 clearcoat) {
-    float3 substrate = material_direct(n, v, l, base, metallic, roughness);
+                             float3 clearcoatNormal, float2 clearcoat,
+                             constant float4 *diffusion = nullptr) {
+    float3 substrate = material_direct(n, v, l, base, metallic, roughness, diffusion);
     if (coverage > 0.0f) {
         float transmission = (1.0f - water_fresnel(saturate(dot(n, v))))
                            * (1.0f - water_fresnel(saturate(dot(n, l))));
@@ -595,7 +608,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                                     float3 upper, float3 lower, bool hasEnvironment,
                                     constant float4 *environment = nullptr,
                                     float3 emissiveFactor = float3(0.0f),
-                                    float2 clearcoat = float2(0.0f)) {
+                                    float2 clearcoat = float2(0.0f),
+                                    constant float4 *diffusion = nullptr) {
     float normalLengthSquared = dot(in.normal, in.normal);
     float3 clearcoatNormal = normalLengthSquared > 1e-8f
         ? in.normal * rsqrt(normalLengthSquared) : float3(0, 1, 0);
@@ -628,7 +642,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         float viewFresnel = 0.04f + 0.96f * pow(1.0f - saturate(dot(clearcoatNormal, v)), 5.0f);
         lit *= 1.0f - saturate(clearcoat.x) * viewFresnel;
     }
-    lit += surface_direct(n, v, sun, base, metallic, roughness, coverage, clearcoatNormal, clearcoat)
+    lit += surface_direct(n, v, sun, base, metallic, roughness, coverage, clearcoatNormal, clearcoat, diffusion)
         * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
         && all(in.world.xz <= camera.lightRegion.zw)) {
@@ -638,7 +652,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         float fade = saturate(1.0f - distanceSquared / rangeSquared);
         float attenuation = fade * fade / (1.0f + distanceSquared);
         lit += surface_direct(n, v, toLight * rsqrt(distanceSquared), base, metallic, roughness,
-                              coverage, clearcoatNormal, clearcoat)
+                              coverage, clearcoatNormal, clearcoat, diffusion)
             * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
     }
     if (environment) {
@@ -735,7 +749,8 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
                                    float3 sampledColor, float3 n, float sunVisibility,
                                    constant float4 *coefficients,
                                    float3 emissiveFactor = float3(0.0f),
-                                   float2 clearcoat = float2(0.0f)) {
+                                   float2 clearcoat = float2(0.0f),
+                                   constant float4 *diffusion = nullptr) {
     float3 base = in.color.rgb * sampledColor;
     float metallic = factors.x;
     float roughness = max(factors.y, 0.05f);
@@ -751,7 +766,7 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
     float3 lit = diffuse_probe_radiance(n, coefficients) * base * (1.0f - metallic) * (1.0f - fresnel)
         * (1.0f - saturate(clearcoat.x) * clearcoatFresnel);
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
-    lit += clearcoat_over_direct(material_direct(n, v, sun, base, metallic, roughness),
+    lit += clearcoat_over_direct(material_direct(n, v, sun, base, metallic, roughness, diffusion),
                                  clearcoatNormal, v, sun, clearcoat)
         * directionalLightRadiance(camera, float3(3.0f)) * sunVisibility;
     if (camera.lightColorIntensity.w > 0 && all(in.world.xz >= camera.lightRegion.xy)
@@ -762,7 +777,7 @@ static float4 shade_material_probe(Varying in, constant Camera &camera, float2 f
         float fade = saturate(1.0f - distanceSquared / rangeSquared);
         float attenuation = fade * fade / (1.0f + distanceSquared);
         float3 direction = toLight * rsqrt(distanceSquared);
-        lit += clearcoat_over_direct(material_direct(n, v, direction, base, metallic, roughness),
+        lit += clearcoat_over_direct(material_direct(n, v, direction, base, metallic, roughness, diffusion),
                                      clearcoatNormal, v, direction, clearcoat)
             * camera.lightColorIntensity.rgb * (camera.lightColorIntensity.w * attenuation);
     }
@@ -821,7 +836,8 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
                                  constant float4 *coefficients,
                                  float3 emissiveFactor = float3(0.0f),
                                  float2 clearcoat = float2(0.0f),
-                                 thread const float4 *gradients = nullptr) {
+                                 thread const float4 *gradients = nullptr,
+                                 constant float4 *diffusion = nullptr) {
     constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     float4 data = sample_mapped(metallicRoughness, uvSampler, in.uv, gradients);
     float2 sampledFactors = factors.xy * float2(data.b, data.g);
@@ -843,7 +859,7 @@ static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant f
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
     return shade_material_probe(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb,
-                                n, sunVisibility, coefficients, emissiveFactor, clearcoat);
+                                n, sunVisibility, coefficients, emissiveFactor, clearcoat, diffusion);
 }
 
 static float4 shade_instanced_probe(Varying in, constant Camera &camera,
@@ -948,6 +964,16 @@ fragment float4 street_fragment_skin_mapped_probe(SkinSurface in [[stage_in]], c
                               coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients);
 }
 
+fragment float4 street_fragment_skin_diffusion_probe(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
+        constant float4 *coefficients [[buffer(6)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]],
+        constant float4 *diffusion [[buffer(9)]]) {
+    float4 gradients = in.gradients();
+    return shade_mapped_probe(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, 1.0f,
+                              coefficients, emissiveFactor.xyz, clearcoatLayer, &gradients, diffusion);
+}
+
 fragment float4 street_fragment_material_mapped_probe(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
@@ -1011,7 +1037,8 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
                            constant float4 *environment = nullptr,
                            float3 emissiveFactor = float3(0.0f),
                            float2 clearcoat = float2(0.0f),
-                           thread const float4 *gradients = nullptr) {
+                           thread const float4 *gradients = nullptr,
+                           constant float4 *diffusion = nullptr) {
     float4 data = sample_mapped(metallicRoughness, uvSampler, in.uv, gradients);
     float2 sampledFactors = float2(factors.x * data.b, factors.y * data.g);
     float n2 = dot(in.normal, in.normal);
@@ -1033,7 +1060,7 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
     return shade_material_normal(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb, n,
-                                 sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat);
+                                 sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat, diffusion);
 }
 
 fragment float4 street_fragment_skin_mapped(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
@@ -1046,6 +1073,19 @@ fragment float4 street_fragment_skin_mapped(SkinSurface in [[stage_in]], constan
     float4 gradients = in.gradients();
     return shade_mapped(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, uvSampler, 1.0f,
                         float3(0), float3(0), false, nullptr, emissiveFactor.xyz, clearcoatLayer, &gradients);
+}
+
+fragment float4 street_fragment_skin_diffusion(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],
+                                                constant float4 &factors [[buffer(1)]],
+                                                texture2d<float> baseColor [[texture(0)]],
+                                                texture2d<float> metallicRoughness [[texture(1)]],
+                                                texture2d<float> normalMap [[texture(2)]],
+                                                constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]],
+        constant float4 *diffusion [[buffer(9)]]) {
+    constexpr sampler uvSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float4 gradients = in.gradients();
+    return shade_mapped(in.center(), camera, factors, baseColor, metallicRoughness, normalMap, uvSampler, 1.0f,
+                        float3(0), float3(0), false, nullptr, emissiveFactor.xyz, clearcoatLayer, &gradients, diffusion);
 }
 
 fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],

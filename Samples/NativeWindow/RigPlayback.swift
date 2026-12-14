@@ -39,7 +39,7 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool,
-         lighting: RigLighting?, social: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         lighting: RigLighting?, social: Bool, diffusion: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
@@ -85,6 +85,13 @@ final class RigPlayback {
         var stream = StreetMeshSkin(handle: Self.handle, binding: binding, framesInFlight: 3, budgetBytes: 2 * 1024 * 1024,
                                     deformation: volume ? .rigidDualQuaternion : .linear)
         stream.usesSurfaceGradients = true
+        if diffusion {
+            // Authored study parameters, not measured tissue properties.
+            guard study, let profile = SkinDiffuseProfile(material: .init(rawValue: RigStudy.Surface.face.rawValue),
+                                                            radius: 0.08, lengths: [0.0036, 0.0016, 0.0009])
+            else { throw RenderError.resources }
+            stream.diffusion = profile
+        }
         skin = stream
     }
 

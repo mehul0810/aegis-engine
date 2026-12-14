@@ -12,6 +12,7 @@ public struct StreetMeshSkin: Sendable {
     public let budgetBytes: Int
     /// Lab opt-in for per-primitive texture footprints on mapped skin draws.
     package var usesSurfaceGradients = false
+    package var diffusion: SkinDiffuseProfile?
 
     public init(handle: SceneMeshResourceTable.Handle, binding: SkinBinding,
                 framesInFlight: Int, budgetBytes: Int) {

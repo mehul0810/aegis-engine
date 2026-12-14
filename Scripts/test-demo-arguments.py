@@ -800,6 +800,27 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreater(reading["pixels"], 1000)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_diffusion_keeps_face_motion_and_changes_direct_response(self):
+        def play(*flags):
+            command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", *flags,
+                       "--study", "--portrait", "--performance", "--phonemes", "--volume", "--curb"]
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        for light in ([], ["--lighting", "overcast"]):
+            with self.subTest(light=light):
+                reference = play(*light)
+                spread = play(*light, "--diffusion")
+                slow = play(*light, "--diffusion", "--slow")
+                self.assertEqual(reference["diffusionBytes"], 0)
+                self.assertEqual(spread["diffusionBytes"], 129 * 16)
+                for key in ("poseSHA256", "expressionSHA256", "rootSHA256", "bodySHA256", "visibleIrisPixels"):
+                    self.assertEqual(reference[key], spread[key])
+                    self.assertEqual(spread[key], slow[key])
+                self.assertNotEqual(reference["surfaces"], spread["surfaces"])
+                self.assertEqual(spread["surfaces"], slow["surfaces"])
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_visual_speech_preserves_expression_and_body(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level",
                    "--curb", "--reaction", "--study", "--portrait", "--volume"]
@@ -925,7 +946,9 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreaterEqual(run["yieldTicks"], 10)
 
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--social"],
+        cases = [["--rig-clip-check", "--locomotion", "--diffusion"],
+                 ["--rig-lab", "--locomotion", "--diffusion"],
+                 ["--rig-clip-check", "--locomotion", "--course", "ramp", "--study", "--social"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--portrait"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],

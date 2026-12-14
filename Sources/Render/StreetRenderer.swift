@@ -117,6 +117,7 @@ public final class StreetRenderer {
         let normalMap: (any MTLTexture)?
         let materialPipeline: (any MTLRenderPipelineState)?
         let skinPipeline: (any MTLRenderPipelineState)?
+        let diffusion: SkinDiffuseProfile?
         let metallicRoughness: SIMD2<Float>?
         let mapped: Bool
         let hasNormalMap: Bool
@@ -198,6 +199,12 @@ public final class StreetRenderer {
                 meshTable: SceneMeshResourceTable? = nil, skin: StreetMeshSkin? = nil) throws {
         if let skin, meshTable?.entries.first(where: { $0.handle == skin.handle })?.mesh != skin.binding.mesh {
             throw RenderError.badCommand("Skin binding does not match the registered mesh")
+        }
+        let skinDiffusion = skin?.diffusion
+        if let profile = skinDiffusion {
+            guard let skin, skin.usesSurfaceGradients, directionalShadow == nil, environment == nil,
+                  skin.binding.mesh.materials.contains(where: { $0.handle == profile.material && $0.variantV1 == .mapped })
+            else { throw RenderError.badCommand("Diffusion requires a mapped skin surface without shadows or analytic environment") }
         }
         let normalDistribution: NormalDistributionMap?
         if normalDistributionFiltering {
@@ -476,15 +483,17 @@ public final class StreetRenderer {
                 }
                 let materialPipeline = try pipeline(for: function)
                 let skinPipeline: (any MTLRenderPipelineState)?
+                let diffusion = skinned && skinDiffusion?.material == material.handle ? skinDiffusion : nil
                 if skinned && mapped && directionalShadow == nil && environment == nil {
-                    skinPipeline = try pipeline(for: diffuseProbe == nil ? "street_fragment_skin_mapped" : "street_fragment_skin_mapped_probe")
+                    let entry = diffusion == nil ? "street_fragment_skin_mapped" : "street_fragment_skin_diffusion"
+                    skinPipeline = try pipeline(for: diffuseProbe == nil ? entry : entry + "_probe")
                 } else {
                     skinPipeline = nil
                 }
                 resources[material.handle] = DecorationMaterial(
                     tint: material.linearColor, texture: texture, metallicRoughnessMap: materialMap,
                     normalMap: normalMap, materialPipeline: materialPipeline, skinPipeline: skinPipeline,
-                    metallicRoughness: factors,
+                    diffusion: diffusion, metallicRoughness: factors,
                     mapped: mapped, hasNormalMap: material.normalMap != nil,
                     normalScale: material.normalScale,
                     emissiveFactor: material.emissiveFactor,
@@ -1298,6 +1307,12 @@ public final class StreetRenderer {
                 let material = decoration.materials[draw.material]!
                 let skinPipeline = deformation == nil ? nil : material.skinPipeline
                 view.setRenderPipelineState(skinPipeline ?? material.materialPipeline ?? pipeline)
+                if skinPipeline != nil, let diffusion = material.diffusion {
+                    diffusion.samples.withUnsafeBytes { bytes in
+                        // 129 float4 rows, constant across all frames of this stream.
+                        view.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
+                    }
+                }
                 var emissiveFactor = SIMD4(material.emissiveFactor, 0)
                 view.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD4<Float>>.stride, index: 7)
                 var clearcoat = material.clearcoat

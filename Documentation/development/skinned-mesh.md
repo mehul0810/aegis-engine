@@ -201,6 +201,26 @@ only with `--study` and omit `--fixed`. The original walk pack describes a
 different mesh and remains incompatible with the study. The same replay
 checks still cover deformation, camera continuity and planted contacts.
 
+### Direct-light diffusion on one convex patch
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --study --portrait --performance --phonemes --volume --diffusion
+
+Omit `--diffusion` for the matched opaque control. This option designates
+the study's face material. The renderer preintegrates a clamped cosine over
+a spherical surface using 64 equal-probability radial intervals of a
+Gaussian and an analytic average around each ring. The 129 RGB entries
+occupy 2,064 bytes including alignment. The sun and point light use this
+response for the diffuse term. Roughness, specular highlights, eye coatings
+and incident probe light keep the existing model.
+
+The study uses an 80 mm radius and illustrative red, green and blue lengths
+of 3.6, 1.6 and 0.9 mm. These are fixture settings. The approximation assumes
+uniform nearby reflectance, light direction and visibility. It cannot move
+radiance across arbitrary geometry, resolve thickness or model a light
+shining through an ear. There is no measured human tissue calibration.
+The package-only profile requires a mapped surface and the local gradient
+path. Shadow maps and the analytic environment are unsupported combinations.
+
 ### Independent expression and visual speech tracks
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --study --portrait --performance --phonemes --volume

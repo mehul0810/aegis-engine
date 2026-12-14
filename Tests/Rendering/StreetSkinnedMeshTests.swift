@@ -19,6 +19,47 @@ final class StreetSkinnedMeshTests: XCTestCase {
                                        linearColor: [0.8, 0.22, 0.06], metallicRoughness: factors, normalMap: normal))
     }
 
+    func testSkinProfileIntegratesCosineAndRejectsBadScales() throws {
+        let handle = SceneMesh.MaterialHandle(rawValue: 1)
+        let lengths = SIMD3<Double>(0.0036, 0.0016, 0.0009)
+        for r in [0, -Double.infinity, Double.infinity, Double.nan, 0.001, 100.0] {
+            XCTAssertNil(SkinDiffuseProfile(material: handle, radius: r, lengths: lengths))
+        }
+        for bad in [Double.nan, -Double.infinity, 0, -0.01, 0.5] {
+            XCTAssertNil(SkinDiffuseProfile(material: handle, radius: 0.08, lengths: [0.003, bad, 0.001]))
+        }
+        let table = try XCTUnwrap(SkinDiffuseProfile(material: handle, radius: 0.08, lengths: lengths)).samples
+        XCTAssertEqual(table.count, 129)
+        XCTAssertTrue(table.allSatisfy { row in (0..<3).allSatisfy { (0...1).contains(row[$0]) } })
+        XCTAssertGreaterThan(table[64].x, table[64].y)
+        XCTAssertGreaterThan(table[64].y, table[64].z)
+        for c in 0..<3 {
+            // Separate midpoint integration in physical distance, over
+            // eight standard deviations. At the terminator the positive
+            // half of a ring integrates to sin(angle)/pi.
+            var front = 0.0, grazing = 0.0
+            for i in 0..<4096 {
+                let r = (Double(i) + 0.5) / 512
+                let weight = exp(-0.5*r*r) * r / 512
+                let angle = r * lengths[c] / 0.08
+                front += weight * cos(angle)
+                grazing += weight * sin(angle) / .pi
+            }
+            XCTAssertEqual(Double(table[128][c]), front, accuracy: 0.0005)
+            XCTAssertEqual(Double(table[64][c]), grazing, accuracy: 0.0005)
+            XCTAssertEqual(table[0][c], 0)
+            // Average over uniformly distributed incident light directions.
+            var integral = 0.0
+            for i in 0..<4096 {
+                let cosine = (Double(i) + 0.5) / 2048 - 1
+                let u = 64 + 64 * copysign(sqrt(abs(cosine)), cosine)
+                let j = Int(u), t = u - Double(j)
+                integral += Double(table[j][c]) * (1 - t) + Double(table[j+1][c]) * t
+            }
+            XCTAssertEqual(integral / 4096, 0.25, accuracy: 0.0005)
+        }
+    }
+
     func testSurfaceGradientsPreserveMappedDetailAndFilterObliqueSkin() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let plane = try mesh()
@@ -54,6 +95,13 @@ final class StreetSkinnedMeshTests: XCTestCase {
                                                               shareMaterialPipelines: true))
             var skin = StreetMeshSkin(handle: handle, binding: binding, framesInFlight: 2, budgetBytes: 4096)
             skin.usesSurfaceGradients = true
+            if size == 1 {
+                var invalid = skin
+                invalid.diffusion = try XCTUnwrap(SkinDiffuseProfile(material: .init(rawValue: 99),
+                    radius: 0.08, lengths: [0.0036, 0.0016, 0.0009]))
+                XCTAssertThrowsError(try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
+                                                       diffuseProbe: probe, meshTable: table, skin: invalid))
+            }
             let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat,
                                                diffuseProbe: probe, meshTable: table, skin: skin)
             func render(_ resource: SceneMeshResourceTable.Handle, _ slot: Int? = nil) throws -> Data {
