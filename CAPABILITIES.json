@@ -121,7 +121,7 @@
     {
       "id": "resource_accounting_and_residency",
       "area": "memory",
-      "summary": "Selected asset inputs and renderer allocations have limits. Core provides an experimental phase-aware ledger for caller-estimated decode, staging, resident, and in-flight retirement charges, with independent logical-byte and live-lease limits plus aggregate OS/Metal measurements. Asynchronous sector streams can share staging and resident reservations and check the age of optional pressure grants. Opt-in mesh paths charge file decode and registered uploads, track retained resources through Metal completion and shed or restore caller-selected optional detail. A platform-neutral policy produces bounded optional-admission and noncritical-residency recommendations from injected ledger, process-footprint, Metal-allocation, and system-pressure signals. An opt-in macOS monitor combines Dispatch pressure events with a ledger snapshot when the host samples it. The street host exposes opt-in manual single-mesh preview with bounded logical overlap and last-good retention, plus bounded request-to-first-drawable receipts when usable Metal timing is available. The generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget. Generic renderers can now reserve planned bytes alongside the target heaps in one residency ledger.",
+      "summary": "The native snapshot route shares a bounded estimate ledger across streamed packs, target generations, renderer allocation and submitted readbacks. Selected asset inputs and renderer allocations have limits. Core provides an experimental phase-aware ledger for caller-estimated decode, staging, resident, and in-flight retirement charges, with independent logical-byte and live-lease limits plus aggregate OS/Metal measurements. Asynchronous sector streams can share staging and resident reservations and check the age of optional pressure grants. Opt-in mesh paths charge file decode and registered uploads, track retained resources through Metal completion and shed or restore caller-selected optional detail. A platform-neutral policy produces bounded optional-admission and noncritical-residency recommendations from injected ledger, process-footprint, Metal-allocation, and system-pressure signals. An opt-in macOS monitor combines Dispatch pressure events with a ledger snapshot when the host samples it. The street host exposes opt-in manual single-mesh preview with bounded logical overlap and last-good retention, plus bounded request-to-first-drawable receipts when usable Metal timing is available. The generic scene catalog tracks logical payload and its graph-owned target generations can share a current/peak heap budget. Generic renderers can now reserve planned bytes alongside the target heaps in one residency ledger.",
       "limitations": "Stream charges cover declared payloads only. Unbudgeted loader scratch, external copies, untracked GPU work and other renderer allocations need separate accounting. The host supplies fresh pressure decisions and identifies optional work. A device monitor can sample process and Metal counters. Each owner must apply its share of a decision only once. System pressure is unknown until the first event. Actual OS pressure delivery, recovery under system load and game-level GPU degradation remain unverified. Caller estimates do not measure allocations; OS process footprint and Metal device allocation remain aggregate readings that may overlap on unified memory and are never summed. Manual preview remains experimental and has no pinned standalone consumer yet; its receipt starts at the preview request, excludes cooking completed earlier, and does not establish cook-to-visible latency or physical residency. The logical overlap cap excludes decode allocations and driver overhead, and staging/upload is synchronous. Complete charge/release integration and physical-device high-water/recovery traces remain open. Existing target counters only cover heaps sharing that budget.",
       "evidence": [
         "Sources/Platform/NativeStreetScene.swift",
@@ -131,7 +131,7 @@
         "Tests/Rendering/NativeStreetMeshStreamTests.swift",
         "Tests/Rendering/ManualMeshPreviewReceiptTrackerTests.swift",
         "Tests/Rendering/NativeStreetSceneTests.swift",
-        "Documentation/adr/0138-bounded-manual-mesh-preview.md",
+        "Samples/NativeWindow/ContinuityRoute.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
         "Sources/Core/ResourceResidencyBudget.swift",
         "Tests/Unit/ResourceResidencyBudgetTests.swift",
@@ -141,8 +141,8 @@
         "Documentation/adr/0089-phase-aware-resource-residency-accounting.md",
         "Documentation/adr/0068-shared-render-target-residency-budget.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "engine_lifecycle"
       ]

@@ -13,9 +13,10 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
+    let assets = RouteResidency()
     let runtime: EngineRuntime
     let renderer: SceneSnapshotRenderer
-    let targets: SceneSnapshotRenderTargetSet
+    var targets: SceneSnapshotRenderTargetSet
     let window: NSWindow?
     let layer = CAMetalLayer()
     let width = 640, height = 360
@@ -40,9 +41,15 @@ final class ContinuityRoute {
          meshes: [SceneRenderMesh]) throws {
         self.runtime = runtime
         (collision, floor) = lane
-        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes)
+        try assets.load()
+        guard let floorMesh = assets.required?.mesh else { throw RouteResidency.Failure.missing }
+        var meshes = meshes
+        meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
+        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes, sharedBudget: assets.ledger)
+        let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
+                                                                sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
-                                                    width: width, height: height)
+                                                    width: width, height: height, residencyBudget: pool)
         guard visible else { window = nil; return }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                           styleMask: [.titled], backing: .buffered, defer: false)
@@ -71,7 +78,8 @@ final class ContinuityRoute {
             maximumAxisOffsetMeters: 32, directionalLight: view.directionalLight) else { throw RenderError.resources }
         let instances = try source.instances.map { item in
             let old = item.currentPose
-            let point = item.entityIdentifier == Self.boxID ? position : Self.base.offset(by: old.position.meters)
+            let offset: Point = item.entityIdentifier.rawValue == 101 ? [0, -1.25, -5.75] : old.position.meters
+            let point = item.entityIdentifier == Self.boxID ? position : Self.base.offset(by: offset)
             guard let point, let pose = SceneRenderPose(position: point, orientation: old.orientation, scale: old.scale)
             else { throw RenderError.resources }
             return SceneRenderInstance(identifier: item.identifier, entityIdentifier: item.entityIdentifier,
@@ -90,6 +98,9 @@ final class ContinuityRoute {
         let stats = try renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
                                         pass: targets.makeRenderPassDescriptor(), frame: frame)
         let bytes = width * height * 4
+        let charge = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: bytes)!
+        let readback = try assets.ledger.admit(charge, to: .staging)
+        defer { withExtendedLifetime(readback) {} }
         guard stats.submittedInstances == snapshot.instances.count,
               let buffer = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
         else { throw RenderError.resources }
@@ -109,6 +120,8 @@ final class ContinuityRoute {
         if let drawable {
             try frame.present(drawable)
         }
+        guard try assets.ledger.transition(readback, to: .inFlightRetirement, estimate: charge)
+        else { throw RouteResidency.Failure.leak }
         try frame.submit()
         try frame.waitUntilCompleted()
         CATransaction.flush()
@@ -126,6 +139,14 @@ final class ContinuityRoute {
         var previous: Data?
         for tick in 1...32 {
             guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
+            if tick == 8 {
+                try assets.checkPressure()
+                let prior = assets.ledger.snapshot.currentEstimatedByteCount
+                let replacement = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
+                    width: width, height: height, residencyBudget: targets.residencyBudget)
+                guard assets.ledger.snapshot.currentEstimatedByteCount > prior else { throw RouteResidency.Failure.leak }
+                targets = replacement
+            }
             let x = Double(min(tick, 32 - tick)) / 8 + 1
             let point = Self.base.offset(by: [x, -0.375, -5.75])!
             let origin = Self.base.offset(by: [x >= 2 ? 4 : 0, 0, 0])!
@@ -225,6 +246,7 @@ extension ContinuityRoute {
                   meshes.withLock({ $0 == nil }), runtime.state == .created else { throw RenderError.resources }
             try runtime.start()
             var failure: Error?
+            var ledger: ResourceResidencyBudget?
             var pending: SceneSnapshotFrame?
             var retained: EngineResourceHandle<SceneSnapshotRenderTargetSet>?
             do {
@@ -233,6 +255,7 @@ extension ContinuityRoute {
                     else { throw RenderError.resources }
                     return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets)
                 }
+                ledger = route.assets.ledger
                 print("Setup including rollback ms", (CACurrentMediaTime() - started) * 1000)
                 do {
                     try owner.start { route }
@@ -277,6 +300,16 @@ extension ContinuityRoute {
                   lane.withLock({ $0 == nil }), meshes.withLock({ $0 == nil }),
                   runtime.ownedResourceCount == 0, runtime.jobMetrics?.runningJobCount == 0,
                   history.withLock({ $0 }) == order + order else { throw RenderError.resources }
+            pending = nil
+            guard let ledger else { throw RouteResidency.Failure.missing }
+            for _ in 0..<100 where ledger.snapshot.liveLeaseCount > 0 {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let end = ledger.snapshot
+            print("Peak estimated bytes", end.peakEstimatedByteCount, "outstanding", end.liveLeaseCount)
+            guard end.liveLeaseCount == 0, end.currentEstimatedByteCount == 0,
+                  end.inFlightRetirement.peakEstimatedByteCount >= 640 * 360 * 4
+            else { throw RouteResidency.Failure.leak }
             print("Session \(cycle + 1) rolled back, restarted, reset and drained")
         }
     }

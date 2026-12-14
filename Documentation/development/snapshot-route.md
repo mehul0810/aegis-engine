@@ -23,3 +23,12 @@ the gates, waits for Metal, drains jobs within five seconds and checks zero
 runtime owners. On M1 Max the first two debug offscreen setups including rollback
 took 61.84 and 5.92 ms. Host shutdown took 1.76 and 1.90 ms. These are short
 diagnostic samples. Crash containment and long-duration stability remain open.
+
+## Shared residency (#4)
+
+The required bundled lane, optional prefetch, generic renderer, overlapping
+target generations and readback staging/retirement share a 64 MiB estimate
+limit. At tick eight the route drops the optional 4096-byte reservation,
+checks required identity and recovers the prefetch. Both debug sessions
+peaked at 15,672,144 estimated bytes and ended with zero leases. This is
+scripted shedding. No OS pressure delivery or physical memory claim is made.
