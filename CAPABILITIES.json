@@ -175,9 +175,10 @@
     {
       "id": "entity_component_system",
       "area": "simulation",
-      "summary": "EntitySimulation exposes a bounded, single-owner store with generation-checked handles, absolute poses, cell membership and activation. Fixed ticks query selected cells in caller order, sort by slot, rebase local positions and validate mutations before committing. Consumer-owned typed columns support live component lookup and indexed two-column joins in active tick order. Games can map persistent IDs to live handles and run pure joined snapshot transforms serially or on bounded jobs. The interaction lab transfers a simulated body across cells. NPCDecision scores sight and hearing memories and routes toward reachable goals on one bounded grid with resumable searches. NPCLocalAvoidance selects bounded velocities for caller-supplied moving discs.",
+      "summary": "A persistent route entity supplies speed, position and render identity across two cell transitions. EntitySimulation exposes a bounded, single-owner store with generation-checked handles, absolute poses, cell membership and activation. Fixed ticks query selected cells in caller order, sort by slot, rebase local positions and validate mutations before committing. Consumer-owned typed columns support live component lookup and indexed two-column joins in active tick order. Games can map persistent IDs to live handles and run pure joined snapshot transforms serially or on bounded jobs. The interaction lab transfers a simulated body across cells. NPCDecision scores sight and hearing memories and routes toward reachable goals on one bounded grid with resumable searches. NPCLocalAvoidance selects bounded velocities for caller-supplied moving discs.",
       "limitations": "Each store allows up to 10,000 registered entities. Games choose cell boundaries, clocks and inter-store identities. Candidate work includes dormant members of selected cells. Columns retain stale values until slot overwrite or teardown. Indexes retain one tick snapshot and read live values. Handles are transient. Games serialize IDs and own write conflicts and transactions across systems.",
       "evidence": [
+        "Samples/NativeWindow/RouteEntity.swift",
         "Sources/Core/Simulation.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/EntitySimulation.swift",
@@ -193,8 +194,8 @@
         "Documentation/adr/0163-active-cell-simulation-ticks.md",
         "Documentation/development/interaction-lab.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "core_math",
         "engine_lifecycle",

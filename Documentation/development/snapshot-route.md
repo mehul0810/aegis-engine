@@ -41,3 +41,12 @@ with queueFull. Cancel the queued prefetch, then decode it on retry. Each of
 32 fixed ticks submits one velocity integration and checks its absolute result
 against the analytic path. Teardown requires zero queued or running jobs and
 zero reserved job bytes. This does not measure throughput.
+
+## Entity continuity
+
+One persistent handle carries typed speed and render identity columns.
+Every tick joins both against the selected cell and checks one active row,
+its prior position, consecutive tick index and reverse identity lookup.
+The motion job consumes speed. The snapshot consumes the resulting position
+and identity, retaining the sample orientation and scale. Two cell switches
+match the two frame changes in both sessions.

@@ -68,7 +68,8 @@ final class ContinuityRoute {
         CATransaction.flush()
     }
 
-    func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition) throws -> RenderSceneSnapshot {
+    func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
+               renderID: SceneRenderIdentifier = ContinuityRoute.boxID) throws -> RenderSceneSnapshot {
         guard let source = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
                 frameIdentifier: UInt64(tick), elapsedSeconds: 0), let view = source.views.first,
               let eye = Self.base.offset(by: [0, 1.5, 7.5]) else { throw RenderError.resources }
@@ -82,7 +83,8 @@ final class ContinuityRoute {
             let point = item.entityIdentifier == Self.boxID ? position : Self.base.offset(by: offset)
             guard let point, let pose = SceneRenderPose(position: point, orientation: old.orientation, scale: old.scale)
             else { throw RenderError.resources }
-            return SceneRenderInstance(identifier: item.identifier, entityIdentifier: item.entityIdentifier,
+            return SceneRenderInstance(identifier: item.identifier,
+                entityIdentifier: item.entityIdentifier == Self.boxID ? renderID : item.entityIdentifier,
                 meshIdentifier: item.meshIdentifier, previousPose: pose, currentPose: pose)
         }
         guard let result = RenderSceneSnapshot(frameIdentifier: UInt64(tick), interpolationAlpha: 1,
@@ -137,7 +139,7 @@ final class ContinuityRoute {
         var clock = FixedStepClock()
         var crossings = 0
         var previous: Data?
-        var location = Self.base.offset(by: [1, -0.375, -5.75])!
+        let entity = try RouteEntity(start: Self.base.offset(by: [1, -0.375, -5.75])!)
         for tick in 1...32 {
             guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
             if tick == 8 {
@@ -148,13 +150,7 @@ final class ContinuityRoute {
                 guard assets.ledger.snapshot.currentEstimatedByteCount > prior else { throw RouteResidency.Failure.leak }
                 targets = replacement
             }
-            let motion = try runtime.submitJob(qos: .userInitiated, estimatedMemoryBytes: 4096) { [location] in
-                let velocity = tick <= 16 ? 7.5 : -7.5
-                guard let next = location.offset(by: [velocity / 60, 0, 0]) else { throw RenderError.resources }
-                return next
-            }
-            let point = try await motion.value()
-            location = point
+            let point = try await entity.advance(tick, origin: frameOrigin, runtime: runtime).position
             let x = point.meters.x - Self.base.meters.x
             guard x == Double(min(tick, 32 - tick)) / 8 + 1 else { throw RenderError.resources }
             let origin = Self.base.offset(by: [x >= 2 ? 4 : 0, 0, 0])!
@@ -175,7 +171,8 @@ final class ContinuityRoute {
                   let worldHit = frameOrigin.offset(by: Point(hit.position)),
                   simd_distance(worldHit.meters, point.meters - [0, 0.875, 0]) <= 0.001
             else { throw RenderError.badCommand("Collision origin mismatch") }
-            let snapshot = try scene(tick, position: point, origin: frameOrigin)
+            guard let renderID = entity.renderID else { throw RenderError.resources }
+            let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID)
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
             let reference = try await draw(scene(tick, position: point, origin: Self.base), display: false)
@@ -183,7 +180,7 @@ final class ContinuityRoute {
             guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
             previous = presented
         }
-        guard crossings == 2, frameOrigin == Self.base else { throw RenderError.resources }
+        guard crossings == 2, entity.crossings == crossings, frameOrigin == Self.base else { throw RenderError.resources }
         guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 120).interpolationAlpha > 0
         else { throw RenderError.resources }
         try runtime.resetClock(&clock)
