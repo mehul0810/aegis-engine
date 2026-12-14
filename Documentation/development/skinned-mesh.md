@@ -141,6 +141,30 @@ distance divided by cycle length. Fade time advances in seconds even if
 a step is blocked. An invalid update preserves the previous phase and pose.
 Use a separate clip for reversing or stepping sideways.
 
+### Original clothed surface study
+
+    .build/release/aegis-demo --rig-lab --locomotion --course level --curb --study --volume
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --study --portrait --slow
+
+`--study` replaces the plain head and hands with an original diagnostic
+model. It uses the existing skin pass, a shared opaque metallic–roughness
+renderer and the same controller. The head profile places the crown at
+1.75 m in the shorter bind pose and the eye centres 63 mm apart. The model
+has four fingers and an opposed thumb on each rigid hand. Palm landmarks
+remain the reach contract. Individual fingers have no grip solver.
+
+The study paints complexion, roughness and tangent-space microdetail,
+with separate iris, sclera, lid edge, mouth and enamel surfaces. Clearcoat
+approximates the wet interfaces. The shared opaque pass has no corneal
+refraction, tissue subsurface transport or transparent strand rendering.
+These original proportions and surface controls are diagnostic targets,
+without human scan, clinical or photographic validation.
+
+`--portrait` follows the head region with the controller heading. Use it
+only with `--study` and omit `--fixed`. The original walk pack describes a
+different mesh and remains incompatible with the study. The same replay
+checks still cover deformation, camera continuity and planted contacts.
+
 ### Fixed-tick markers and a contact response
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --curb --reaction

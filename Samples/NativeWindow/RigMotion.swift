@@ -146,7 +146,9 @@ struct RigMotion {
                 case .leftShoulder, .rightShoulder:
                     let side: Float = bone == .rightShoulder ? 1 : -1
                     q = simd_quatf(angle: 0.13 - side * (0.36 * swing + 0.095 * twist) - 0.08 * settle, axis: x)
-                        * simd_quatf(angle: side * 0.12 * abs(shift), axis: z)
+                    // A redundant identity product changes signed zero in
+                    // the original serialized walk's X-axis rotations.
+                    if motion == .sidestep { q = q * simd_quatf(angle: side * 0.12 * abs(shift), axis: z) }
                 case .leftElbow, .rightElbow:
                     q = simd_quatf(angle: -0.24 - 0.09 * abs(swing), axis: x)
                 case .leftHip, .rightHip:

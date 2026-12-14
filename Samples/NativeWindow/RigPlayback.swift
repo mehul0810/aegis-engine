@@ -18,6 +18,8 @@ final class RigPlayback {
     let light: ScenePointLight
     let warm: Bool
     let fixed: Bool
+    let study: Bool
+    let portrait: Bool
     static let rampHandle = SceneMeshResourceTable.Handle(rawValue: 2)
     private var clock = FixedStepClock()
     private var paused = false
@@ -30,8 +32,11 @@ final class RigPlayback {
     }
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
-         volume: Bool, longLegs: Bool, reaction: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
+         imported: SkinnedMeshPack.Asset? = nil) throws {
         self.fixed = fixed
+        self.study = study
+        self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
@@ -41,7 +46,7 @@ final class RigPlayback {
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
             binding = try longLegs ? RigFigure.binding(motion.rig) : imported.binding
         } else {
-            binding = try RigFigure.binding(motion.rig)
+            binding = try RigFigure.binding(motion.rig, study: study)
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
         if course == .ramp {
@@ -141,8 +146,14 @@ final class RigPlayback {
                                                    linearColor: [0.84,0.72,0.49]) else { return nil }
             boxes.append(mark)
         }
-        guard let view = BoxSceneSnapshot(eye: fixed ? [3.1,1.47,2.32] : [2.45,1.34 + motion.elevation,z + 1.62],
-                                         target: fixed ? [0,1,0.9] : [0,0.92 + motion.elevation,z],
+        var eye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34 + motion.elevation,z + 1.62]
+        var target: SIMD3<Float> = fixed ? [0,1,0.9] : [0,0.92 + motion.elevation,z]
+        if portrait {
+            let hip = motion.rig.joints[RigMotion.Bone.hips.rawValue].restLocal.translation.y
+            target = [0, hip + 0.75 + motion.elevation,z]
+            eye = target + simd_quatf(angle: motion.heading, axis: RigMotion.y).act([0.018,0.024,0.49])
+        }
+        guard let view = BoxSceneSnapshot(eye: eye, target: target,
                                          boxes: boxes, meshPlacements: placements) else { return nil }
         return Frame(snapshot: view, pose: motion.pose)
     }

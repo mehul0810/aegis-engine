@@ -27,7 +27,8 @@ struct RigMeasurements: Encodable {
     var peakReaction: Float = 0, residualReaction: Float = 0
     var slow = false, curb = false, warm = false, fixed = false
     var course = "legacy"
-    var volume = false
+    var volume = false, study = false, portrait = false
+    var materialCount = 0, submeshCount = 0
     var legSegment: Float = 0, boneLengthError: Float = 0
     var footTiltError: Float = 0
     var strideError = 0.0
@@ -238,6 +239,10 @@ extension RigLab {
         result.slow = lab.slow
         result.fixed = lab.fixed
         result.course = lab.initial.course.rawValue
+        result.study = lab.study
+        result.portrait = lab.portrait
+        result.materialCount = binding.mesh.materials.count
+        result.submeshCount = binding.mesh.submeshes.count
         result.volume = lab.skin.deformation == .rigidDualQuaternion
         result.warm = lab.warm
         result.curb = lab.initial.curb

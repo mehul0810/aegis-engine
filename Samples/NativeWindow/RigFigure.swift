@@ -41,7 +41,7 @@ enum RigFigure {
         return fabric
     }
 
-    static func binding(_ rig: Skeleton) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -104,10 +104,14 @@ enum RigFigure {
                            .init(0.89,0.174,0.118,.hips)])
         try section(0, 1, [.init(1.44,0.109,0.093,.chest), .init(1.503,0.097,0.083,.chest),
                            .init(1.514,0.066,0.066,.chest)])
-        try section(0, 2, [.init(1.46,0.055,0.05,.head), .init(1.514,0.059,0.063,.head,0.013),
-                           .init(1.538,0.072,0.093,.head,0.026), .init(1.624,0.094,0.11,.head,0.014),
-                           .init(1.693,0.086,0.101,.head), .init(1.738,0.057,0.067,.head),
-                           .init(1.75,0.008,0.008,.head)])
+        if study {
+            try section(0, 2, [.init(1.46,0.055,0.05,.head), .init(1.536,0.054,0.059,.head,0.01)])
+        } else {
+            try section(0, 2, [.init(1.46,0.055,0.05,.head), .init(1.514,0.059,0.063,.head,0.013),
+                               .init(1.538,0.072,0.093,.head,0.026), .init(1.624,0.094,0.11,.head,0.014),
+                               .init(1.693,0.086,0.101,.head), .init(1.738,0.057,0.067,.head),
+                               .init(1.75,0.008,0.008,.head)])
+        }
         for right in [false,true] {
             let side: Float = right ? 1 : -1
             let hip: Bone = right ? .rightHip : .leftHip
@@ -136,17 +140,30 @@ enum RigFigure {
                 .init(1.47,0.015,0.012,arm,0,0.3)
             ])
             try section(side*0.252, 1, [.init(0.839,0.043,0.044,elbow,0.035),.init(0.895,0.05,0.05,elbow,0.03)])
-            try section(side*0.259, 2, [.init(0.703,0.016,0.023,hand,0.054),
-                .init(0.739,0.032,0.047,hand,0.048), .init(0.8,0.034,0.052,hand,0.04),
-                .init(0.867,0.029,0.03,hand,0.035)])
+            if !study {
+                try section(side*0.259, 2, [.init(0.703,0.016,0.023,hand,0.054),
+                    .init(0.739,0.032,0.047,hand,0.048), .init(0.8,0.034,0.052,hand,0.04),
+                    .init(0.867,0.029,0.03,hand,0.035)])
+            }
+        }
+        if study {
+            var detail = RigStudy(vertices: vertices, indices: indices, groups: groups,
+                                  influences: influences, lift: hipHeight - 0.9)
+            try detail.hands()
+            try detail.head()
+            vertices = detail.vertices
+            indices = detail.indices
+            groups = detail.groups
+            influences = detail.influences
         }
         let colors: [V] = [[0.045,0.082,0.13], [0.62,0.58,0.47], [0.035,0.038,0.05]]
-        let materials = try [jacket()] + colors.enumerated().map { i, color -> SceneMesh.Material in
+        var materials = try [jacket()] + colors.enumerated().map { i, color -> SceneMesh.Material in
             guard let factors = SceneMesh.MetallicRoughness(metallic: 0, roughness: [0.83,0.38,0.49][i]),
                   let m = SceneMesh.Material(handle: .init(rawValue: UInt16(i+1)), linearColor: color, metallicRoughness: factors)
             else { throw RenderError.resources }
             return m
         }
+        if study { materials += try RigStudy.materials() }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }
         guard let binding = SkinBinding(skeleton: rig, mesh: mesh, influences: influences)

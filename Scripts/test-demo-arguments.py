@@ -4,6 +4,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 import json
+import math
 import os
 import re
 import subprocess
@@ -660,6 +661,15 @@ class DemoArgumentsTest(unittest.TestCase):
                 return subprocess.run([*base, "--export-walk"], check=True, capture_output=True, timeout=15).stdout
             first = export()
             self.assertEqual(first, export())
+            # The original single-axis shoulders keep the sign of the sine
+            # in the two zero components. Multiplying by identity loses it.
+            tracks = json.loads(first, parse_int=float)["clip"]["tracks"]
+            for joint in (10, 13):
+                for key in next(t for t in tracks if t["joint"] == joint)["keys"]:
+                    x, y, z = key["local"][3:6]
+                    for component in (y, z):
+                        self.assertEqual(component, 0)
+                        self.assertEqual(math.copysign(1, component), math.copysign(1, x))
             self.assertLessEqual(len(first), 2 * 1024 * 1024)
             path.write_bytes(first[:-1])
             inspect = [str(DEMO), "--rig-pack-check", str(path)]
@@ -766,8 +776,32 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreaterEqual(contact["peakReaction"], 0.08)
         self.assertLessEqual(contact["residualReaction"], 0.001)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_surface_study_uses_bounded_original_geometry(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--curb", "--volume"]
+        def play(*flags):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return json.loads(proc.stdout)
+        base = play()
+        detail = play("--study")
+        close = play("--study", "--portrait", "--slow")
+        self.assertTrue(close["portrait"])
+        self.assertEqual(detail["poseSHA256"], close["poseSHA256"])
+        self.assertEqual(base["rootSHA256"], detail["rootSHA256"])
+        self.assertGreater(detail["vertices"], base["vertices"])
+        self.assertEqual(detail["materialCount"], 13)
+        self.assertLessEqual(detail["indices"], 12288)
+        self.assertLessEqual(detail["submeshCount"], 64)
+        self.assertNotEqual(detail["surfaces"], base["surfaces"])
+        for reading in close["surfaces"]:
+            self.assertGreater(reading["pixels"], 1000)
+
     def test_invalid_arguments_fail_with_usage(self):
-        cases = [["--rig-clip-check", "--locomotion", "--reaction"],
+        cases = [["--rig-clip-check", "--locomotion", "--portrait"],
+                 ["--rig-clip-check", "--locomotion", "--study", "--portrait", "--fixed"],
+                 ["--rig-clip-check", "--locomotion", "--walk-pack", "unused", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--reaction"],
                  ["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
                  ["--snapshot-interaction-lab", "--snapshot-lab"], ["--snapshot-interaction-check", "extra"],
