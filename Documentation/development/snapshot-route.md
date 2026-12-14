@@ -32,3 +32,12 @@ limit. At tick eight the route drops the optional 4096-byte reservation,
 checks required identity and recovers the prefetch. Both debug sessions
 peaked at 15,672,144 estimated bytes and ended with zero leases. This is
 scripted shedding. No OS pressure delivery or physical memory claim is made.
+
+## Bounded jobs
+
+The session uses one worker and two pending slots. A held worker makes the
+required and optional asset requests contend. A fourth submission must fail
+with queueFull. Cancel the queued prefetch, then decode it on retry. Each of
+32 fixed ticks submits one velocity integration and checks its absolute result
+against the analytic path. Teardown requires zero queued or running jobs and
+zero reserved job bytes. This does not measure throughput.

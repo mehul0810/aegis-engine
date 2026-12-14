@@ -13,7 +13,7 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
-    let assets = RouteResidency()
+    let assets: RouteResidency
     let runtime: EngineRuntime
     let renderer: SceneSnapshotRenderer
     var targets: SceneSnapshotRenderTargetSet
@@ -38,10 +38,10 @@ final class ContinuityRoute {
     }
 
     init(visible: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
-         meshes: [SceneRenderMesh]) throws {
+         meshes: [SceneRenderMesh], assets: RouteResidency) throws {
         self.runtime = runtime
         (collision, floor) = lane
-        try assets.load()
+        self.assets = assets
         guard let floorMesh = assets.required?.mesh else { throw RouteResidency.Failure.missing }
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
@@ -137,18 +137,26 @@ final class ContinuityRoute {
         var clock = FixedStepClock()
         var crossings = 0
         var previous: Data?
+        var location = Self.base.offset(by: [1, -0.375, -5.75])!
         for tick in 1...32 {
             guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
             if tick == 8 {
-                try assets.checkPressure()
+                try await assets.checkPressure(runtime)
                 let prior = assets.ledger.snapshot.currentEstimatedByteCount
                 let replacement = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                     width: width, height: height, residencyBudget: targets.residencyBudget)
                 guard assets.ledger.snapshot.currentEstimatedByteCount > prior else { throw RouteResidency.Failure.leak }
                 targets = replacement
             }
-            let x = Double(min(tick, 32 - tick)) / 8 + 1
-            let point = Self.base.offset(by: [x, -0.375, -5.75])!
+            let motion = try runtime.submitJob(qos: .userInitiated, estimatedMemoryBytes: 4096) { [location] in
+                let velocity = tick <= 16 ? 7.5 : -7.5
+                guard let next = location.offset(by: [velocity / 60, 0, 0]) else { throw RenderError.resources }
+                return next
+            }
+            let point = try await motion.value()
+            location = point
+            let x = point.meters.x - Self.base.meters.x
+            guard x == Double(min(tick, 32 - tick)) / 8 + 1 else { throw RenderError.resources }
             let origin = Self.base.offset(by: [x >= 2 ? 4 : 0, 0, 0])!
             if origin != frameOrigin {
                 let before = frameOrigin
@@ -250,10 +258,12 @@ extension ContinuityRoute {
             var pending: SceneSnapshotFrame?
             var retained: EngineResourceHandle<SceneSnapshotRenderTargetSet>?
             do {
+                let residency = RouteResidency()
+                try await residency.load(runtime: runtime)
                 let route = try owner.start {
                     guard let collision = lane.withLock({ $0 }), let assets = meshes.withLock({ $0 })
                     else { throw RenderError.resources }
-                    return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets)
+                    return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets, assets: residency)
                 }
                 ledger = route.assets.ledger
                 print("Setup including rollback ms", (CACurrentMediaTime() - started) * 1000)
@@ -299,6 +309,7 @@ extension ContinuityRoute {
             guard retained?.resource == nil, pending?.status == .completed, owner.phase == .idle, runtime.state == .stopped,
                   lane.withLock({ $0 == nil }), meshes.withLock({ $0 == nil }),
                   runtime.ownedResourceCount == 0, runtime.jobMetrics?.runningJobCount == 0,
+                  runtime.jobMetrics?.reservedMemoryBytes == 0, runtime.jobMetrics?.queuedJobCount == 0,
                   history.withLock({ $0 }) == order + order else { throw RenderError.resources }
             pending = nil
             guard let ledger else { throw RouteResidency.Failure.missing }

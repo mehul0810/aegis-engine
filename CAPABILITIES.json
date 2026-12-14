@@ -150,9 +150,10 @@
     {
       "id": "job_system",
       "area": "core",
-      "summary": "Core has an experimental asynchronous job executor with a hardware-capped worker budget, bounded pending queue, oldest-ready scheduling, per-job QoS, indexed same-system dependencies, cancellation, queue-wait metrics, optional execution timing, and bounded drain diagnostics. EngineRuntime can own and gate it; WorldSectorStream can submit through that runtime.",
+      "summary": "The native route runs sector decode and fixed-tick motion through an owned bounded queue with cancellation, contention and drain checks. Core has an experimental asynchronous job executor with a hardware-capped worker budget, bounded pending queue, oldest-ready scheduling, per-job QoS, indexed same-system dependencies, cancellation, queue-wait metrics, optional execution timing, and bounded drain diagnostics. EngineRuntime can own and gate it; WorldSectorStream can submit through that runtime.",
       "limitations": "Cancellation is cooperative for running operations; timed drain reports unfinished work and does not release runtime resources. The executor has no work-stealing or per-core placement, and elapsed operation time includes suspension. It does not measure CPU utilization or system pressure. Matched synthetic M1 Max backlog measurements cover one producer. Representative throughput, multi-producer contention and physical-host lifecycle evidence remain open.",
       "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/EngineJobSystem.swift",
         "Sources/Core/WorldSectorStream.swift",
@@ -164,8 +165,8 @@
         "Tests/Unit/EngineJobSystemTests.swift",
         "Tests/Unit/WorldSectorStreamTests.swift"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "engine_lifecycle",
         "resource_accounting_and_residency"
