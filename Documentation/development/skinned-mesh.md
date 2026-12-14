@@ -585,3 +585,42 @@ with `ffmpeg -i frame.png -pix_fmt bgra -f rawvideo -` from the zero-yaw
 capture. The two blocks matched exactly with SHA-256
 `1e4928ae60a233715013aa1b901b28c575e65587977fa1ead20f364fdec1d469`.
 The rotated view changes the framing and partly obscures the hand.
+
+### Recovery and timing checks
+
+The native `--rig-clip-check --locomotion --course stairs --volume --reaction`
+take saves three value checkpoints. Ticks 93–95 straddle a measured wrap
+of the walk phase. Ticks 370–371 cover reach and 466–467 cover recoil.
+At each tick, step a checkpoint forward and compare local transforms,
+delivered markers and the complete 640 × 360 color buffer with continuous
+playback. At the last two ticks reject a seek past the end, reconstruct a
+preview from tick zero and draw it with its own camera. One preview request
+is bounded by 576 steps. It never publishes effects. A separate committed
+cursor ignores a backward correction and skips interactions on a forward
+seek before the shoulder contact. Only the gait loops. World travel does
+not wrap. No live network rollback or external event delivery is assumed.
+
+Run the normal and slowed controls after a release build.
+
+```sh
+python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal \
+  DemoArgumentsTest.test_rig_retarget_preserves_root_and_contacts \
+  DemoArgumentsTest.test_rig_contact_reaction_is_once_per_playback \
+  DemoArgumentsTest.test_rig_visual_speech_preserves_expression_and_body
+```
+
+The retarget test exports an original walk, rejects a truncated copy,
+then reloads the complete pack and compares transferred poses, root,
+contacts and reach against in-memory playback. `setupMS` times construction
+of the playback including optional file read and fitting. It excludes
+renderer creation and replay. `transferMS` times only clip conversion.
+
+`FacialPerformance.sample(audioFrame:sampleRate:ticksPerSecond:articulation:)`
+takes a caller's absolute played PCM frame within a take of up to 24 hours,
+8–192 kHz and 1–240 animation ticks per second. Invalid rates, times or
+weights return nil. The caller owns buffering and clock corrections.
+An articulation weight of zero removes jaw opening and rounding, preserving
+expression, gaze and blink. The rig lab uses 800 frames per tick on its
+synthetic 48 kHz timeline and interpolates between accepted ticks. This is
+silent timing evidence. It establishes neither audio-device synchronization
+nor a rendered distance policy.

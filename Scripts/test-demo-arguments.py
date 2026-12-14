@@ -775,6 +775,18 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             return json.loads(proc.stdout)
         base, tall = play(), play("--long-legs")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "walk.json"
+            packed = subprocess.run([*command[:3], "--export-walk"], capture_output=True, timeout=10, check=True)
+            imported = [*command[:3], "--walk-pack", str(path), *command[3:], "--long-legs"]
+            path.write_bytes(packed.stdout[:-16])
+            bad = subprocess.run(imported, capture_output=True, timeout=10)
+            self.assertGreater(bad.returncode, 0)
+            path.write_bytes(packed.stdout)
+            fitted = json.loads(subprocess.run(imported, capture_output=True, timeout=90, check=True).stdout)
+            for key in ("poseSHA256", "rootSHA256", "stances", "heldTicks"):
+                self.assertEqual(fitted[key], tall[key])
+            self.assertGreaterEqual(fitted["setupMS"], fitted["transferMS"])
         self.assertEqual(base["rootSHA256"], tall["rootSHA256"])
         self.assertNotEqual(base["poseSHA256"], tall["poseSHA256"])
         self.assertAlmostEqual(tall["legSegment"], 1.05 * base["legSegment"], places=5)
@@ -796,6 +808,8 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(base["rootSHA256"], contact["rootSHA256"])
         self.assertEqual(contact["poseSHA256"], slow["poseSHA256"])
         self.assertEqual(contact["eventTicks"], slow["eventTicks"])
+        self.assertEqual(contact["recoveryTicks"], [93, 94, 95, 370, 371, 466, 467])
+        self.assertEqual(contact["recoveryTicks"], slow["recoveryTicks"])
         self.assertEqual(contact["eventIDs"], [1,2,1,2,1,2,1,2,3,4,5,1,2])
         self.assertEqual(contact["eventTicks"][10], contact["contactTick"])
         self.assertGreater(contact["contactSpeed"], 0)

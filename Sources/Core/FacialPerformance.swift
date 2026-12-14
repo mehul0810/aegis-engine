@@ -59,6 +59,19 @@ public struct FacialPerformance: Sendable {
         keyCount = expressions.count + visemes.count
     }
 
+    /// Sample using an absolute PCM frame within this take. Supply the playback
+    /// cursor after pause/seek correction, never a buffered write position.
+    /// Fade articulation toward zero for distant views without retiming expression.
+    public func sample(audioFrame: UInt64, sampleRate: Int, ticksPerSecond: Int,
+                       articulation: Float = 1) -> Sample? {
+        guard (8_000...192_000).contains(sampleRate), (1...240).contains(ticksPerSecond),
+              audioFrame <= UInt64(sampleRate) * 86_400, (0...1).contains(articulation),
+              let pose = sample(at: Double(audioFrame) * Double(ticksPerSecond) / Double(sampleRate))
+        else { return nil }
+        return Sample(gaze: pose.gaze, blink: pose.blink, smile: pose.smile, brow: pose.brow,
+                      jaw: pose.jaw * articulation, round: pose.round * articulation)
+    }
+
     /// Random access with endpoint holds and zero velocity at authored keys.
     public func sample(at tick: Double) -> Sample? {
         guard tick.isFinite, tick >= 0 else { return nil }

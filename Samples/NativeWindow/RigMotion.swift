@@ -92,6 +92,7 @@ struct RigMotion {
     }
     private(set) var reaction: RigReaction?
     var sourcePose: Skeleton.Pose { player.pose }
+    var walkTime: Double? { player.index == Motion.walk.rawValue ? player.timeSeconds : nil }
     private var player: SkeletalClipPlayer
     private(set) var tick = 0
     private var fraction: Float = 0
@@ -359,7 +360,11 @@ struct RigMotion {
         let yaw = simd_quatf(angle: heading, axis: Self.y)
         var locals = player.pose.locals
         if let performance {
-            guard let sample = performance.sample(at: Double(sampleTime)) else { throw RenderError.resources }
+            // The lab uses 800 PCM frames per accepted tick. No playback device is required.
+            let value = fraction == 0
+                ? performance.sample(audioFrame: UInt64(tick) * 800, sampleRate: 48_000, ticksPerSecond: 60)
+                : performance.sample(at: Double(sampleTime))
+            guard let sample = value else { throw RenderError.resources }
             try RigExpression.apply(sample, to: &locals)
         }
         if let other = neighbor {

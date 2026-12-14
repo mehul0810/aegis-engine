@@ -300,6 +300,7 @@ do {
               !flags.contains("--curb") || course == .legacy || course == .level,
               !check || !flags.contains("--window-smoke"),
               !frames || (check && isatty(STDOUT_FILENO) == 0) else { throw DemoArgumentsError.usage }
+        let setupStart = DispatchTime.now().uptimeNanoseconds
         let lab = try RigPlayback(slow: flags.contains("--slow"), curb: flags.contains("--curb") || course == .stairs,
                                   warm: flags.contains("--warm"), fixed: flags.contains("--fixed"), course: course,
                                   volume: flags.contains("--volume"), longLegs: flags.contains("--long-legs"),
@@ -314,7 +315,9 @@ do {
             exit(EXIT_SUCCESS)
         }
         if check {
-            let result = try RigLab.replay(lab, frames: frames, history: flags.contains("--history"))
+            let setupMS = Double(DispatchTime.now().uptimeNanoseconds - setupStart) / 1e6
+            var result = try RigLab.replay(lab, frames: frames, history: flags.contains("--history"))
+            result.setupMS = setupMS
             let report = try JSONEncoder().encode(result) + Data([10])
             try (frames ? FileHandle.standardError : FileHandle.standardOutput).write(contentsOf: report)
             exit(result.passed ? EXIT_SUCCESS : EXIT_FAILURE)

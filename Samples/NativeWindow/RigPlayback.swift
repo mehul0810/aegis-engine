@@ -95,6 +95,15 @@ final class RigPlayback {
         skin = stream
     }
 
+    /// Reconstruct one preview frame without advancing the live session or
+    /// publishing intermediate effects. Never jump over procedural updates.
+    func seekFrame(to tick: Int) throws -> Frame? {
+        guard (0...initial.end).contains(tick) else { return nil }
+        var sample = initial
+        for _ in 0..<tick { try sample.step() }
+        return frame(sample)
+    }
+
     private func frame(_ motion: RigMotion) -> Frame? {
         let z = motion.travel
         guard let actor = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: Self.handle,

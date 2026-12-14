@@ -34,9 +34,10 @@ struct RigMeasurements: Encodable {
     var facialStep: Float = 0, jawDrop: Float = 0, roundPeak: Float = 0
     var gazeMin: Float = 0, gazeMax: Float = 0, smileError: Float = 0
     var jawPeakTick = 0
-    var transferMS = 0.0
+    var setupMS = 0.0, transferMS = 0.0
     var contactTick: Int?
     var contactSpeed: Float?
+    var recoveryTicks = [Int]()
     var eventTicks = [UInt64]()
     var eventIDs = [UInt32]()
     var peakReaction: Float = 0, residualReaction: Float = 0
@@ -428,9 +429,9 @@ extension RigLab {
             try frame.encodeReadback(cmd)
         }
 
-        @MainActor func draw(_ slot: Int, override: Skeleton.Pose? = nil) throws -> (Data, Double) {
+        @MainActor func draw(_ slot: Int, override: Skeleton.Pose? = nil, view: BoxSceneSnapshot? = nil) throws -> (Data, Double) {
             guard let pose = override ?? session.pose, let cmd = renderer.queue.makeCommandBuffer(),
-                  try renderer.encodeSkinned(snapshot: session.snapshot, pose: pose, slot: slot, aspect: 640.0 / 360,
+                  try renderer.encodeSkinned(snapshot: view ?? session.snapshot, pose: pose, slot: slot, aspect: 640.0 / 360,
                                              pass: frame.makeScenePass(), command: cmd) == .sceneEncoded
             else { throw RenderError.badCommand("Missing skinned draw") }
             try readback(cmd)
@@ -512,6 +513,11 @@ extension RigLab {
         var step = SIMD3<Float>.zero
         let stride = lab.slow ? 2 : 1
         var anchors = [Int: simd_float4x4]()
+        // Check one walk loop seam, a reach and the contact response against
+        // the live take. Restored pose state never owns committed effects.
+        var checkpoints = [Int: RigMotion]()
+        var lastWalkTime: Double?
+        var crossedLoop = false
         var motionCheck = RigHistory()
         var hash = SHA256(), rootHash = SHA256(), body = SHA256(), expression = SHA256()
         for i in 0...(lab.initial.end * stride) {
@@ -560,6 +566,29 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if let reaction = current.reaction, i.isMultiple(of: stride) {
+                if let time = current.walkTime, let lastWalkTime, time < lastWalkTime,
+                   (93...95).contains(current.tick) { crossedLoop = true }
+                lastWalkTime = current.walkTime
+                if [61, 360, 455].contains(current.tick) { checkpoints[current.tick] = current }
+                if [93, 94, 95, 370, 371, 466, 467].contains(current.tick) {
+                    let base = current.tick < 360 ? 61 : current.tick < 455 ? 360 : 455
+                    guard var restored = checkpoints[base] else { throw RenderError.resources }
+                    for _ in base..<current.tick { try restored.step() }
+                    guard restored.pose.locals == current.pose.locals,
+                          restored.reaction?.delivered == reaction.delivered,
+                          try draw((i+1) % 3, override: restored.pose).0 == pixels
+                    else { throw RenderError.badCommand("Rollback changed the rendered pose") }
+                    if current.tick == 466 || current.tick == 467 {
+                        guard try lab.seekFrame(to: lab.initial.end + 1) == nil,
+                              let sought = try lab.seekFrame(to: current.tick),
+                              sought.pose.locals == current.pose.locals,
+                              try draw((i+2) % 3, override: sought.pose, view: sought.snapshot).0 == pixels
+                        else { throw RenderError.badCommand("Seek changed the rendered pose or camera") }
+                    }
+                    result.recoveryTicks.append(current.tick)
+                }
+            }
             if let shift {
                 try motionCheck.measure(points: points, view: session.snapshot, shift: shift, color: pixels,
                                         empty: background(), shifted: shiftedDraw(shift), shiftedEmpty: background(shift))
@@ -599,6 +628,18 @@ extension RigLab {
               case let .skinned(_, held, nil) = exhausted.frame, held.locals == previous.pose.locals
         else { throw RenderError.badCommand("Missing or stale skinned replay steps") }
         if let reaction = previous.reaction {
+            // Build an independent effect sink. A rewind must not play a
+            // landing twice. A forward seek discards skipped interactions.
+            guard var sink = SkeletalEventCursor(markers: reaction.delivered,
+                      duration: UInt64(previous.end), looping: false, maximumDeliveries: 16),
+                  let before = sink.advance(through: 95) else { throw RenderError.resources }
+            sink.seek(to: 61)
+            guard sink.advance(through: 95) == [], before == Array(reaction.delivered.prefix(2))
+            else { throw RenderError.badCommand("Rewind repeated a landing") }
+            sink.seek(to: 416)
+            guard sink.advance(through: 467) == [.init(tick: UInt64(reaction.onset), id: 5)],
+                  crossedLoop, result.recoveryTicks == [93,94,95,370,371,466,467]
+            else { throw RenderError.badCommand("Seek replayed discarded effects") }
             result.contactTick = reaction.onset
             result.contactSpeed = reaction.speed
             result.eventTicks = reaction.delivered.map(\.tick)
