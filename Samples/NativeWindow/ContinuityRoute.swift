@@ -23,6 +23,7 @@ final class ContinuityRoute {
     var targets: SceneSnapshotRenderTargetSet
     let window: NSWindow?
     let layer = CAMetalLayer()
+    private var hasPresented = false
     let width = 640, height = 360
     private(set) var frameOrigin = base
     private var collision: PhysicsWorld
@@ -84,12 +85,13 @@ final class ContinuityRoute {
         layer.device = renderer.device
         layer.pixelFormat = .bgra8Unorm_srgb
         layer.framebufferOnly = false
+        layer.frame = window.contentView?.bounds ?? .zero
         window.contentView?.layer = layer
         window.contentView?.wantsLayer = true
         layer.drawableSize = CGSize(width: width, height: height)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        window.displayIfNeeded()
         CATransaction.flush()
     }
 
@@ -149,7 +151,21 @@ final class ContinuityRoute {
               stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
               let buffer = renderer.device.makeBuffer(length: bytes, options: .storageModeShared)
         else { throw RenderError.resources }
+        if display && !hasPresented {
+            for _ in 0..<100 {
+                if window?.occlusionState.contains(.visible) == true && !layer.bounds.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            print("Presentation surface", layer.bounds, layer.drawableSize, window?.screen != nil)
+        }
         let drawable = display ? layer.nextDrawable() : nil
+        let stamp = drawable.map { _ in OSAllocatedUnfairLock(initialState: -1.0) }
+        if let stamp {
+            drawable?.addPresentedHandler { completed in
+                let time = completed.presentedTime
+                stamp.withLock { $0 = time }
+            }
+        }
         guard !display || drawable != nil else { throw RenderError.badCommand("No drawable") }
         try frame.withBlitCommandEncoder { blit in
             let size = MTLSize(width: width, height: height, depth: 1)
@@ -171,9 +187,17 @@ final class ContinuityRoute {
         try frame.waitUntilCompleted()
         CATransaction.flush()
         guard frame.status == .completed else { throw RenderError.resources }
-        if let drawable {
-            for _ in 0..<100 where drawable.presentedTime <= 0 { try await Task.sleep(for: .milliseconds(10)) }
-            guard drawable.presentedTime > 0 else { throw RenderError.badCommand("Presentation timed out, visible: \(window?.occlusionState.contains(.visible) == true)") }
+        if let stamp {
+            for _ in 0..<150 {
+                if stamp.withLock({ $0 >= 0 }) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let time = stamp.withLock { $0 }
+            guard time.isFinite, time > 0 else {
+                throw RenderError.badCommand("Presentation callback \(time), visible \(window?.occlusionState.contains(.visible) == true)")
+            }
+            if !hasPresented { print("First presented drawable", time) }
+            hasPresented = true
         }
         return Data(bytes: buffer.contents(), count: bytes)
     }

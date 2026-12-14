@@ -51,13 +51,15 @@ extension RoomRoute {
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
             let pixels = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
-            return try (0..<36).map { i in
+            var samples: [SIMD3<Float>] = []
+            for i in 0..<36 {
                 let rgb = SIMD3<Float>(pixels[i].x, pixels[i].y, pixels[i].z)
                 var reference = expected[i % 12]
                 if i >= 12 { reference.z = (reference.z + 3 * linear(32)) / 4 }
                 guard simd_distance(rgb, reference) <= 0.01 else { throw RenderError.badCommand("Cube sample \(i)") }
-                return rgb
+                samples.append(rgb)
             }
+            return samples
         }
         var active = try CubeArrayTexture.make(queue: queue, side: 4, cubes: 2, rgba: bytes, encoding: .sRGB)
         let colors = try sample(active)

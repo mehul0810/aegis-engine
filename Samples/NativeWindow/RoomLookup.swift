@@ -50,7 +50,8 @@ extension RoomRoute {
         func render(_ gain: Float, deny: Bool = false) throws -> [Float16] {
             guard let command = queue.makeCommandBuffer() else { throw RenderError.resources }
             let updated = pass.encode(parameters: [deny ? .nan : gain, 0.75, 1.25, 1], command: command)
-            guard (updated == nil) == deny, let table = updated ?? retained else { throw RenderError.resources }
+            if let updated { retained = updated }
+            guard (updated == nil) == deny, let table = retained else { throw RenderError.resources }
             let render = MTLRenderPassDescriptor()
             render.colorAttachments[0].texture = target
             render.colorAttachments[0].storeAction = .store
@@ -63,7 +64,6 @@ extension RoomRoute {
             command.commit()
             command.waitUntilCompleted()
             guard command.status == .completed else { throw RenderError.resources }
-            retained = table
             var pixels = [Float16](repeating: 0, count: 4096)
             pixels.withUnsafeMutableBytes {
                 target.getBytes($0.baseAddress!, bytesPerRow: 256, from: region, mipmapLevel: 0)
