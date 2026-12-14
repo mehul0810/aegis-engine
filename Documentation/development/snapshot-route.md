@@ -50,3 +50,12 @@ its prior position, consecutive tick index and reverse identity lookup.
 The motion job consumes speed. The snapshot consumes the resulting position
 and identity, retaining the sample orientation and scale. Two cell switches
 match the two frame changes in both sessions.
+
+## Generic snapshots
+
+At tick 12 a camera cut has matching previous and current camera poses and
+must change the matched image. At tick 16 a shared event holds an old frame
+while a new immutable mesh table is registered. The old frame must complete
+after release and the replacement must change the same snapshot's pixels.
+The check does not assert temporal reconstruction history or inspect the
+retired frame's pixels. Output comparisons are offscreen on the sampled Mac.

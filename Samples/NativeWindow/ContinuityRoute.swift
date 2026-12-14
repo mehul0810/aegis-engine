@@ -15,7 +15,7 @@ final class ContinuityRoute {
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
     let assets: RouteResidency
     let runtime: EngineRuntime
-    let renderer: SceneSnapshotRenderer
+    var renderer: SceneSnapshotRenderer
     var targets: SceneSnapshotRenderTargetSet
     let window: NSWindow?
     let layer = CAMetalLayer()
@@ -69,10 +69,10 @@ final class ContinuityRoute {
     }
 
     func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
-               renderID: SceneRenderIdentifier = ContinuityRoute.boxID) throws -> RenderSceneSnapshot {
+               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false) throws -> RenderSceneSnapshot {
         guard let source = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
                 frameIdentifier: UInt64(tick), elapsedSeconds: 0), let view = source.views.first,
-              let eye = Self.base.offset(by: [0, 1.5, 7.5]) else { throw RenderError.resources }
+              let eye = Self.base.offset(by: [cut ? 0.5 : 0, 1.5, 7.5]) else { throw RenderError.resources }
         let camera = SceneCameraPose(position: eye, orientation: view.currentCameraPose.orientation)
         guard let shifted = SceneRenderView(identifier: view.identifier, previousCameraPose: camera,
             currentCameraPose: camera, projection: view.projection, worldOrigin: origin,
@@ -172,10 +172,18 @@ final class ContinuityRoute {
                   simd_distance(worldHit.meters, point.meters - [0, 0.875, 0]) <= 0.001
             else { throw RenderError.badCommand("Collision origin mismatch") }
             guard let renderID = entity.renderID else { throw RenderError.resources }
-            let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID)
+            let cut = (12...20).contains(tick)
+            let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID, cut: cut)
+            if tick == 12 {
+                let uncut = try await draw(scene(tick, position: point, origin: frameOrigin), display: false)
+                let changed = try await draw(snapshot, display: false)
+                guard uncut != changed, snapshot.views[0].previousCameraPose == snapshot.views[0].currentCameraPose
+                else { throw RenderError.badCommand("Camera cut pose or output mismatch") }
+            }
+            if tick == 16 { try await replaceFloor(snapshot) }
             guard snapshot.instances.filter({ $0.entityIdentifier == Self.boxID && $0.currentPose.position == point }).count == 1
             else { throw RenderError.resources }
-            let reference = try await draw(scene(tick, position: point, origin: Self.base), display: false)
+            let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
             let presented = try await draw(snapshot, display: window != nil)
             guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
             previous = presented
@@ -320,5 +328,38 @@ extension ContinuityRoute {
             else { throw RouteResidency.Failure.leak }
             print("Session \(cycle + 1) rolled back, restarted, reset and drained")
         }
+    }
+}
+
+extension ContinuityRoute {
+    /// Replace the immutable mesh table as a generation, never mutate buffers in use.
+    func replaceFloor(_ snapshot: RenderSceneSnapshot) async throws {
+        let before = try await draw(snapshot, display: false)
+        guard let asset = assets.prefetch, let event = renderer.device.makeSharedEvent()
+        else { throw RenderError.resources }
+        let old = try renderer.beginFrame()
+        defer { old.abandon() }
+        try old.wait(for: event, value: 1)
+        _ = try renderer.encode(snapshot: snapshot, viewIdentifier: SnapshotLabScene.viewID,
+                                pass: targets.makeRenderPassDescriptor(), frame: old)
+        try old.submit()
+        defer {
+            if event.signaledValue == 0 {
+                event.signaledValue = 1
+                try? old.waitUntilCompleted()
+            }
+        }
+        var meshes = try SnapshotLabScene.makeMeshes()
+        meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: asset.mesh)
+        let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
+            meshes: meshes, sharedBudget: assets.ledger)
+        guard old.status != .completed else { throw RenderError.resources }
+        renderer = replacement
+        assets.prefetch = assets.required
+        assets.required = asset
+        event.signaledValue = 1
+        try old.waitUntilCompleted()
+        guard old.status == .completed, try await draw(snapshot, display: false) != before
+        else { throw RenderError.badCommand("Mesh generation did not change output") }
     }
 }

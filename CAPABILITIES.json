@@ -673,9 +673,9 @@
     {
       "id": "generic_scene_render_snapshots",
       "area": "rendering",
-      "maturityLevel": 1,
-      "maturity": "experimental",
-      "summary": "The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness. Metallic-roughness surfaces can opt into water highlights and distant haze reflections. An independent opt-in pass supplies an authored sky gradient and sun disc.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The native route checks game-owned snapshots, camera cuts and immutable mesh replacement while an older frame is held. The street renderer accepts explicit box and registered mesh snapshots; a separate Core snapshot and renderer supports bounded multi-view state, layers, game-owned IDs, view-relative positions, opaque mesh submissions, opt-in conservative per-view CPU frustum culling, and screen-space selection among game-authored mesh LODs. Per-view inputs can add bounded point and spot lights, distance haze and wetness. Metallic-roughness surfaces can opt into water highlights and distant haze reflections. An independent opt-in pass supplies an authored sky gradient and sun disc.",
       "limitations": "The paths have different scene and ownership contracts. SceneSnapshotRenderer.beginFrame() creates a private command buffer and returns a required SceneSnapshotFrame: the raw buffer is not exposed; abandoned frames return per-view transform slots and graph target generations immediately, and submitted frames retain them until Metal completion. This renderer-owned frame API replaces the caller-owned encode(..., command:) overloads, so those callers must migrate. The three-slot pool limits encoded views held by one command. Generic camera culling is disabled by default. Direct and scheduled passes can use a static CPU index for matching instance sets. Generic LOD remains a flat per-mesh policy. The generic snapshot renderer uses versioned material-mip policy V1 for full mip chains, sampler behavior, and logical RGBA8 byte accounting. Dynamic hierarchy updates, occlusion, GPU visibility/LOD, level generation, transitions, residency, unload/streaming, clustered lighting and local shadows remain open. Tests cover abandonment, submitted multi-view retirement, cleanup waiting, and material mip parity; hosted Metal verification is tied to the tested revision. Native visual acceptance and representative game-scene quality and performance remain open.",
       "evidence": [
         "Sources/Render/BoxSceneSnapshot.swift",
@@ -691,7 +691,7 @@
         "Tests/Unit/RenderSceneSnapshotTests.swift",
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Benchmarks/GPU/SceneSnapshotReference.swift",
-        "Documentation/adr/0074-opt-in-generic-scene-frustum-culling.md",
+        "Samples/NativeWindow/ContinuityRoute.swift",
         "Documentation/adr/0135-versioned-scene-snapshot-material-mip-policy.md",
         "Documentation/adr/0136-generic-scene-frame-lifetime.md"
       ],
