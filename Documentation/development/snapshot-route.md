@@ -80,3 +80,15 @@ a different bundled material on an eight-metre mesh at the cell origin. Collisio
 and navigation cover only the active lane, with 1 cm collision padding at
 its ends. Both directions passed offscreen. This exercises sample-owned
 activation, not general asset discovery or asynchronous streaming latency.
+
+## Heightfield seam
+
+The fine tile has eight cells per side and the coarse tile has four. Both
+span two metres. The fine east edge joins the coarse west edge. Compare
+17 shared edge samples and check the Jolt lane hit against the height query
+and an independent interpolation of the indexed render triangles within
+1 mm each tick. Omitting either tile must change pixels at each crossing.
+Both directions passed offscreen with explicit metallic-roughness materials.
+The default procedural shading failed exact origin parity in the first trial.
+Collision follows only the trough centre. Mixed corners and general terrain
+collision are outside this check.

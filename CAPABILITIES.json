@@ -953,9 +953,10 @@
     {
       "id": "heightfield_tiles",
       "area": "geometry",
-      "summary": "A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles. One edge can join a full aligned 2:1 neighbor. The rendered edge and surface queries share the same transition triangles.",
+      "summary": "The native offscreen lane checks one east 2:1 edge in both directions against emitted triangles and collision along its center. A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles. One edge can join a full aligned 2:1 neighbor. The rendered edge and surface queries share the same transition triangles.",
       "limitations": "The game supplies shared samples and chooses LOD, neighbors, streaming and physics integration. Multiple transitioned edges, mixed corners and arbitrary ratios are unsupported.",
       "evidence": [
+        "Samples/NativeWindow/RouteGround.swift",
         "Sources/Core/HeightfieldTile.swift",
         "Tests/Unit/HeightfieldTileTests.swift",
         "Documentation/adr/0155-heightfield-tiles.md",
@@ -964,8 +965,8 @@
         "Tests/Unit/HeightfieldTileLODTests.swift",
         "Documentation/development/snapshot-recovery-evidence.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 2,
+      "maturity": "integrated",
       "dependencies": [
         "heightfield_normal"
       ]

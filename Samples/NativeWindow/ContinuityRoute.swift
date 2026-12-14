@@ -14,6 +14,7 @@ final class ContinuityRoute {
     typealias Point = SIMD3<Double>
     static let base = WorldPosition(meters: [1e12, 0, -1e12])!
     static let boxID = SceneRenderIdentifier(rawValue: 103)!
+    let ground: RouteGround
     let assets: RouteResidency
     let runtime: EngineRuntime
     var renderer: SceneSnapshotRenderer
@@ -57,13 +58,14 @@ final class ContinuityRoute {
          meshes: [SceneRenderMesh], assets: RouteResidency) throws {
         self.runtime = runtime
         (collision, floor) = lane
+        ground = try RouteGround(base: Self.base)
         self.assets = assets
         guard let first = assets.required else { throw RouteResidency.Failure.missing }
         active = try Self.sector(first, index: 0, generation: 1)
         let floorMesh = active.render.payload.mesh
         var meshes = meshes
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: floorMesh)
-        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes, sharedBudget: assets.ledger)
+        renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes + ground.meshes, sharedBudget: assets.ledger)
         let pool = try SceneSnapshotRenderTargetResidencyBudget(maximumByteCount: RouteResidency.limit,
                                                                 sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
@@ -87,7 +89,7 @@ final class ContinuityRoute {
     }
 
     func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
-               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false) throws -> RenderSceneSnapshot {
+               renderID: SceneRenderIdentifier = ContinuityRoute.boxID, cut: Bool = false, hidingTile: Int? = nil) throws -> RenderSceneSnapshot {
         guard let source = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
                 frameIdentifier: UInt64(tick), elapsedSeconds: 0), let view = source.views.first,
               let eye = Self.base.offset(by: [cut ? 0.5 : 0, 1.5, 7.5]) else { throw RenderError.resources }
@@ -107,8 +109,8 @@ final class ContinuityRoute {
                 meshIdentifier: item.meshIdentifier, previousPose: pose, currentPose: pose)
         }
         guard let result = RenderSceneSnapshot(frameIdentifier: UInt64(tick), interpolationAlpha: 1,
-            views: [shifted], instances: instances,
-            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 3, maximumLogicalBytes: 65536)!)
+            views: [shifted], instances: instances + (try ground.instances(excluding: hidingTile)),
+            budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 5, maximumLogicalBytes: 65536)!)
         else { throw RenderError.resources }
         return result
     }
@@ -211,6 +213,7 @@ final class ContinuityRoute {
                   let worldHit = frameOrigin.offset(by: Point(hit.position)),
                   simd_distance(worldHit.meters, point.meters - [0, 0.875, 0]) <= 0.001
             else { throw RenderError.badCommand("Collision origin mismatch") }
+            try ground.check(worldHit)
             guard let renderID = entity.renderID else { throw RenderError.resources }
             let cut = (12...20).contains(tick)
             let snapshot = try scene(tick, position: point, origin: frameOrigin, renderID: renderID, cut: cut)
@@ -233,6 +236,13 @@ final class ContinuityRoute {
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
             let presented = try await draw(snapshot, display: window != nil, scheduled: true)
             guard reference == presented, presented != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
+            if tick == 8 || tick == 25 {
+                for i in ground.tiles.indices {
+                    let omitted = try scene(tick, position: point, origin: frameOrigin, hidingTile: i)
+                    guard try await draw(omitted, display: false) != presented
+                    else { throw RenderError.badCommand("Invisible ground tile") }
+                }
+            }
             previous = presented
         }
         guard crossings == 2, entity.crossings == crossings, frameOrigin == Self.base else { throw RenderError.resources }
@@ -406,7 +416,7 @@ extension ContinuityRoute {
         var meshes = try SnapshotLabScene.makeMeshes()
         meshes[0] = SceneRenderMesh(identifier: meshes[0].identifier, mesh: asset.mesh)
         let replacement = try SceneSnapshotRenderer(device: renderer.device, color: .bgra8Unorm_srgb,
-            meshes: meshes, sharedBudget: assets.ledger)
+            meshes: meshes + ground.meshes, sharedBudget: assets.ledger)
         guard old.status != .completed else { throw RenderError.resources }
         active = next
         frameOrigin = origin
