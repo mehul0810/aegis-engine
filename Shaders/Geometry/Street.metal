@@ -527,6 +527,40 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// A decoded OpenGL normal on a planar surface. Axes follow increasing U
+// and decreasing image row respectively. Invalid frames retain the face.
+static float3 planar_normal(float3 face, float3 u, float3 up, float3 detail) {
+    float len = dot(face,face);
+    if (!isfinite(len) || len < 1e-8f) return float3(0,1,0);
+    float3 n = face * rsqrt(len);
+    float3 t = u - n*dot(n,u);
+    float tt = dot(t,t);
+    if (!isfinite(tt) || tt < 1e-8f || !all(isfinite(detail)) || detail.z <= 0 ||
+        any(abs(detail)>1.f)) return n;
+    t *= rsqrt(tt);
+    float3 b = cross(n,t);
+    float handed = dot(b,up);
+    if (!isfinite(handed) || abs(handed)<1e-4f) return n;
+    return normalize(t*detail.x + b*(sign(handed)*detail.y) + n*max(.001f,detail.z));
+}
+
+// First exit from a local reflection proxy. xyz is the hit, w is validity.
+// Parallel rays ignore the corresponding slab, even on its boundary.
+static float4 interior_exit(float3 p, float3 ray, float3 lo, float3 hi) {
+    if (!all(isfinite(p)) || !all(isfinite(ray)) || !all(isfinite(lo)) ||
+        !all(isfinite(hi)) || any(lo>=hi) || any(p<lo) || any(p>hi)) return 0;
+    float scale = max(abs(ray.x),max(abs(ray.y),abs(ray.z)));
+    if (scale < 1e-8f) return 0;
+    float3 dir = ray / scale;
+    bool3 parallel = dir == 0;
+    float3 delta = select(lo,hi,dir>0) - p;
+    float3 distances = select(delta/select(dir,float3(1),parallel),float3(INFINITY),parallel);
+    float t = min(distances.x,min(distances.y,distances.z));
+    float3 hit = p + t*dir;
+    if (!all(isfinite(hit))) return 0;
+    return float4(clamp(hit,lo,hi),1);
+}
+
 // Metre-space tiles. x = ceramic coverage, yz = tangent-space normal slopes.
 // Band-limit the joint and fade the bevel below its projected pixel width.
 static float3 tile_relief(float2 metres, float2 pitch, float2 footprint, float joint, float bevel) {

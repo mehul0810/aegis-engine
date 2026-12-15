@@ -1,4 +1,4 @@
-# 186. Local surface and sound response
+# ADR 0186: Local surface and sound response
 
 Keep the opt-in surface library in scene-linear units. A caller can supply a lit
 patch, a spherical blocker, a dielectric sheet or a periodic tile pitch without
