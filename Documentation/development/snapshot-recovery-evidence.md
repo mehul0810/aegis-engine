@@ -59,3 +59,5 @@ All 14 checkpoint pixel hashes matched across runs. The indoor rain signal was z
 ## Remaining qualification
 
 This extension has no independent consumer commit and exercises only a small subset of game content. [Level 3](capability-qualification-v1.md) still requires independently maintained game adoption, a reviewed budget, reproducible physical evidence for the declared tier and a reviewer decision. Follow the [current-device capture contract](physical-mac-performance-capture.md) for presented frames. Visible resize and recovery under system pressure, mixed-corner terrain streaming, collision and navigation, densely overlapping lights and authored weather quality remain open. The offscreen replays cannot establish interactive frame delivery or visual acceptance.
+
+See [relief and volume tests](relief-volume.md) for the separate homogeneous box pass.
