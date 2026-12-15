@@ -746,6 +746,28 @@ static float4 interior_exit(float3 p, float3 ray, float3 lo, float3 hi) {
     return float4(clamp(hit,lo,hi),1);
 }
 
+// Mean density along a straight segment in an exponential layer.
+// Order endpoints to avoid overflow looking downhill. Heights are metres
+// above the layer floor, with constant density below it.
+static float layer_density(float2 heights, float scaleHeight) {
+    if (!all(isfinite(heights)) || !isfinite(scaleHeight) || scaleHeight<.01f) return 0;
+    float lo=min(heights.x,heights.y), hi=max(heights.x,heights.y);
+    if (hi<=0.f) return 1.f;
+    float d=(hi-max(lo,0.f))/scaleHeight;
+    float mean=exp(-max(lo,0.f)/scaleHeight)*(d<.001f ? 1.f-.5f*d : (1.f-exp(-d))/d);
+    if (lo>=0.f) return mean;
+    float scale=max(-lo,hi);
+    float below=-lo/scale;
+    return mix(mean,1.f,below/(hi/scale+below));
+}
+
+// Cantilever-like bending with a fixed root and a bounded tip displacement.
+static float2 wind_offset(float2 tip, float fraction, float phase) {
+    if (!all(isfinite(tip)) || !isfinite(fraction) || !isfinite(phase) || abs(phase)>1.e7f) return 0;
+    float t=saturate(fraction);
+    return clamp(tip,-1.f,1.f)*t*t*(.65f*sin(phase)+.35f*sin(phase*2.f));
+}
+
 // Fraction of a pixel below a water level, in common height units.
 // A dry surface stays dry even where the depression bottoms out.
 static float film_coverage(float level, float floorHeight, float footprint) {
