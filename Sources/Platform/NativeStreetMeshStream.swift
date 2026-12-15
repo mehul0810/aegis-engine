@@ -30,9 +30,10 @@ package final class NativeStreetMeshStream {
     package init(renderer: StreetRenderer, layout: StreetLayout, table: SceneMeshResourceTable,
                  streaming: NativeStreetScene.MeshStreaming?,
                  manualPreview: NativeStreetScene.ManualMeshPreview? = nil) throws {
-        if let manualPreview, let streaming,
-           manualPreview.maximumLogicalMeshBytesInUse > streaming.budgetBytes {
-            throw StreetMeshReplacementSession.Rejection.meshBudgetExceeded
+        // A preview owns a fixed table. A stream may evict and reuse the
+        // same handle with different content, invalidating that baseline.
+        guard manualPreview == nil || streaming == nil else {
+            throw RenderError.badCommand("Manual preview requires a fixed mesh table")
         }
         self.streaming = streaming
         self.manualPreview = manualPreview
@@ -69,6 +70,7 @@ package final class NativeStreetMeshStream {
         guard residency.canReplaceMesh() else { return .waitingForRetirement }
         let stageStart = ProcessInfo.processInfo.systemUptime
 
+        let revision = residency.meshRevision
         let staged: SceneMeshResourceTable
         do {
             staged = try manualPreview.stage()
@@ -76,6 +78,9 @@ package final class NativeStreetMeshStream {
             return .rejected("Staging failed: \(error)")
         }
 
+        guard residency.matches(revision) else {
+            return .rejected("Registered mesh content changed during staging")
+        }
         guard staged.entries.count == currentTable.entries.count,
               staged.logicalByteBudget == currentTable.logicalByteBudget,
               staged.shareIdenticalTextures == currentTable.shareIdenticalTextures,
@@ -105,7 +110,7 @@ package final class NativeStreetMeshStream {
         }
 
         do {
-            try residency.replaceMesh(with: replacement)
+            try residency.replaceMesh(with: replacement, expecting: revision)
         } catch let rejection as StreetMeshReplacementSession.Rejection {
             return .rejected("Renderer rejected the staged mesh: \(rejection)")
         } catch {

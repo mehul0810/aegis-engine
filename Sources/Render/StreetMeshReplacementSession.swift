@@ -7,7 +7,7 @@ import Foundation
 /// The byte budget covers logical registered mesh resources, separately from render targets.
 package final class StreetMeshReplacementSession {
     package enum Rejection: Error, Equatable {
-        case meshBudgetExceeded, entryLimit, duplicateHandle, unknownHandle
+        case meshBudgetExceeded, entryLimit, duplicateHandle, unknownHandle, staleRevision
         case retiredGenerationBusy, activeGenerationBusy, invalidCommand, invalidFrame
     }
 
@@ -86,7 +86,10 @@ package final class StreetMeshReplacementSession {
         guard (try? residencyBudget.retireResidents(retiring)) == true else { throw Rejection.meshBudgetExceeded }
     }
 
+    package var meshRevision: StreetRenderer.MeshRevision { renderer.meshRevision }
+    package func matches(_ revision: StreetRenderer.MeshRevision) -> Bool { renderer.matches(revision) }
     package var liveMeshPipelines: SceneMeshPipelineStatistics { renderer.liveMeshPipelines }
+    package var lastColorSubmission: StreetRenderer.ColorSubmission { renderer.lastColorSubmission }
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { Set(meshCharges.keys) }
 
     package func canSubmit() -> Bool {
@@ -193,7 +196,11 @@ package final class StreetMeshReplacementSession {
     }
 
     /// Upload one existing handle and preserve the other installed resources and queue.
-    package func replaceMesh(with entry: SceneMeshResourceTable.Entry) throws {
+    /// A cancelled work item vetoes publication after upload. Never run its body here.
+    package func replaceMesh(with entry: SceneMeshResourceTable.Entry, cancellation: DispatchWorkItem? = nil,
+                             indexAllocation: StreetRenderer.IndexAllocation = .device,
+                             expecting revision: StreetRenderer.MeshRevision? = nil) throws {
+        if let revision, !matches(revision) { throw Rejection.staleRevision }
         collectFinishedCommands()
         guard retired == nil else { throw Rejection.retiredGenerationBusy }
         guard let oldCharge = meshCharges[entry.handle] else { throw Rejection.unknownHandle }
@@ -203,7 +210,10 @@ package final class StreetMeshReplacementSession {
             throw Rejection.meshBudgetExceeded
         }
         let lease = try residencyBudget.map { try Self.reserve(newCharge, in: $0) }
-        try renderer.replaceRegisteredMesh(entry) { try prepareRetirement(entry.handle) }
+        try renderer.replaceRegisteredMesh(entry, indexAllocation: indexAllocation) {
+            guard cancellation?.isCancelled != true else { throw CancellationError() }
+            try prepareRetirement(entry.handle)
+        }
         renderer.meshResidencyLeases?[entry.handle] = lease
         retireActiveCommand(bytes: oldCharge)
         meshCharges[entry.handle] = newCharge

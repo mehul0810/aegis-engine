@@ -66,6 +66,38 @@ unchanged version markers, as checked by SceneMeshResourceTableTests.
   for selective replacement and four for whole-table replacement.
   Logical charges deliberately ignore texture sharing.
 
-This route does not count hardware draw or pipeline switches, simulate
-driver allocation failure, or supply an independently pinned game or
-physical 4K qualification. Keep those #95 gates separate.
+## Replacement failure and batching controls for #95
+
+Hold the old submission behind an event. Inject a nil index buffer
+after vertex allocation, then cancel a separate replacement at its last
+checkpoint after upload and before retirement. Each rejection must leave
+both handles, two resident charges, no retirement charge, no staging
+bytes and the full prior image intact. Require zero leases after eviction.
+The injected allocator result tests rollback without exhausting the GPU.
+Cancellation observed after the checkpoint belongs to the next operation.
+
+For selective and whole-table replacement, require three color draws
+(one static and two indexed batches with four mesh instances), three
+pipeline binds and one pipeline identity change after the initial bind.
+A neighbor-only frame drops to two draws and two binds, with one switch.
+Count encoded calls, not hardware counters. Compare 32 additional fixed
+views after each successful replacement. Require identical readback on
+every frame and CPU submission p95 and p99 below 33.34 ms, using nearest
+rank. CPU time covers command creation, batching, encoding, readback
+scheduling and commit. It excludes the GPU wait and pixel comparison.
+
+The route does not supply an independently pinned game, actual device
+exhaustion or physical 4K qualification. Keep those limits explicit.
+
+A handle selects a slot. For manual preview, the package also captures
+the current table's identity markers before invoking the staging callback.
+These markers retain no GPU buffers. The caller checks them before diffing
+and again before uploading. A successful selective or whole replacement
+invalidates the prior revision even with identical slot IDs. A failed
+allocation or cancellation leaves the old revision valid. Passing an
+old revision must fail before any new pipeline request. The preview
+baseline assumes fixed membership, so the internal host rejects simultaneous
+streaming and manual preview. The public constructors already separate them.
+
+Both replacement policies must turn visible red pixels blue on the left
+and preserve the entire right half of the same frame byte for byte.

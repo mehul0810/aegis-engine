@@ -32,8 +32,15 @@ final class StreamedPipelineTests: XCTestCase {
             try XCTUnwrap(Table([entry(value), .init(handle: b, mesh: red)],
                                 shareIdenticalTextures: true, shareMaterialPipelines: true))
         }
-        let original = try table(red), changed = try table(blue)
         let unit = Table.logicalBytes(for: red)
+        let scratch = Table.estimatedUploadBytes(for: red)
+        let ledger = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: scratch,
+            maximumResidentEstimatedBytes: unit * 4, maximumInFlightRetirementEstimatedBytes: unit * 2,
+            maximumTotalEstimatedBytes: unit * 4 + scratch, maximumTotalLogicalBytes: unit * 4,
+            maximumLiveLeaseCount: 5)))
+        let original = try table(red).withUploadBudget(ledger)
+        let changed = try table(blue).withUploadBudget(ledger)
         XCTAssertEqual(original.estimatedLogicalBytes, unit * 2)
         let plan = try XCTUnwrap(OffscreenFramePlan(width: 128, height: 128,
             maximumBufferBytes: device.maxBufferLength, budgetBytes: 1 << 20))
@@ -55,7 +62,8 @@ final class StreamedPipelineTests: XCTestCase {
         let start = time()
         let renderer = try StreetRenderer(device: device, color: ToneMapPass.outputFormat, layout: .testStreet,
                                           meshTable: original.enablingOffscreenReplacement())
-        let session = try Session(renderer: renderer, layout: .testStreet, table: original, budgetBytes: unit * 3)
+        let session = try Session(renderer: renderer, layout: .testStreet, table: original, budgetBytes: unit * 3,
+                                  residencyBudget: ledger)
         let setupMS = time() - start
         let growth = device.currentAllocatedSize - before
         XCTAssertLessThan(setupMS, 2000)
@@ -120,39 +128,125 @@ final class StreamedPipelineTests: XCTestCase {
         finish(try submit(session, still, slot: 0))
         XCTAssertTrue(oldReference == pixels(0))
 
+        func checkBatch(_ owner: Session, neighborOnly: Bool = false) {
+            let batch = owner.lastColorSubmission
+            XCTAssertEqual(batch.draws, neighborOnly ? 2 : 3)
+            XCTAssertEqual(batch.meshInstances, neighborOnly ? 2 : 4)
+            XCTAssertEqual(batch.pipelineBinds, batch.draws)
+            XCTAssertEqual(batch.pipelineChanges, 1)
+        }
+
+        // Keep the old frame live at each failure boundary. An accidental
+        // retirement is detectable even when the replacement has equal cost.
+        for cancelled in [false, true] {
+            let gate = try XCTUnwrap(device.makeSharedEvent())
+            defer { if gate.signaledValue == 0 { gate.signaledValue = 1 } }
+            let held = try submit(session, still, slot: 0, gate: gate)
+            let unchanged = session.meshRevision
+            let requests = session.liveMeshPipelines.requests
+            if cancelled {
+                let work = DispatchWorkItem {}
+                work.cancel()
+                XCTAssertThrowsError(try session.replaceMesh(with: entry(blue), cancellation: work)) {
+                    XCTAssertTrue($0 is CancellationError)
+                }
+                XCTAssertEqual(session.liveMeshPipelines.requests, requests + 1)
+            } else {
+                XCTAssertThrowsError(try session.replaceMesh(with: entry(blue), indexAllocation: .injectFailure)) {
+                    guard case RenderError.resources = $0 else { return XCTFail("Unexpected upload error: \($0)") }
+                }
+                XCTAssertEqual(session.liveMeshPipelines.requests, requests)
+            }
+            XCTAssertTrue(session.matches(unchanged))
+            XCTAssertEqual(session.installedHandles, [a, b])
+            XCTAssertFalse(session.canSubmit())
+            XCTAssertEqual(session.logicalBytesInUse(), unit * 2)
+            let state = ledger.snapshot
+            XCTAssertEqual(state.liveLeaseCount, 2)
+            XCTAssertEqual(state.resident.logicalByteCount, unit * 2)
+            XCTAssertEqual(state.inFlightRetirement.logicalByteCount, 0)
+            XCTAssertEqual(state.staging.estimatedByteCount, 0)
+            gate.signaledValue = 1
+            finish(held)
+            XCTAssertTrue(pixels(0) == oldReference)
+            finish(try submit(session, still, slot: 1))
+            XCTAssertTrue(pixels(1) == oldReference)
+            checkBatch(session)
+        }
+
         func hold(_ owner: Session, whole: Bool) throws -> Data {
             let gate = try XCTUnwrap(device.makeSharedEvent())
             defer { if gate.signaledValue == 0 { gate.signaledValue = 1 } }
             let old = try submit(owner, still, slot: 0, gate: gate)
+            checkBatch(owner)
+            let revision = owner.meshRevision
             let changeStart = time()
             if whole { try owner.replace(with: changed) }
-            else { try owner.replaceMesh(with: entry(blue)) }
+            else { try owner.replaceMesh(with: entry(blue), expecting: revision) }
             let uploadMS = time() - changeStart
             let next = try submit(owner, still, slot: 1)
+            checkBatch(owner)
             XCTAssertNotEqual(old.status, .completed)
             let overlap = owner.logicalBytesInUse()
             XCTAssertEqual(overlap, unit * (whole ? 4 : 3))
+            XCTAssertEqual(ledger.snapshot.currentLogicalByteCount, overlap)
+            XCTAssertEqual(ledger.snapshot.inFlightRetirement.logicalByteCount, unit * (whole ? 2 : 1))
             XCTAssertThrowsError(try owner.evictMesh(a))
             gate.signaledValue = 1
             finish(old)
             finish(next)
             XCTAssertTrue(pixels(0) == oldReference)
             let current = pixels(1)
-            XCTAssertFalse(current == oldReference)
+            let requests = owner.liveMeshPipelines.requests
+            XCTAssertFalse(owner.matches(revision))
+            XCTAssertThrowsError(try owner.replaceMesh(with: entry(red), expecting: revision)) {
+                XCTAssertEqual($0 as? Session.Rejection, .staleRevision)
+            }
+            XCTAssertEqual(owner.liveMeshPipelines.requests, requests)
+            var changedBlue = 0
+            for y in 0..<128 {
+                let row = y * plan.readbackStride
+                for x in 0..<64 {
+                    let i = row + x * 4
+                    if oldReference[i+2] > oldReference[i], current[i] > current[i+2] {
+                        changedBlue += 1
+                    }
+                }
+                let neighbor = (row + 256)..<(row + 512)
+                XCTAssertTrue(current[neighbor] == oldReference[neighbor])
+            }
+            XCTAssertGreaterThan(changedBlue, 0)
             XCTAssertEqual(owner.logicalBytesInUse(), unit * 2)
+            var samples = [Double]()
+            for _ in 0..<32 {
+                let start = time()
+                let submitted = try submit(owner, still, slot: 1)
+                samples.append(time() - start)
+                checkBatch(owner)
+                finish(submitted)
+                XCTAssertTrue(pixels(1) == current)
+            }
+            samples.sort()
+            XCTAssertLessThan(samples[30], 33.34)
+            XCTAssertLessThan(samples[31], 33.34)
+            let batch = owner.lastColorSubmission
+            print("Stream whole=\(whole) draws=\(batch.draws) binds=\(batch.pipelineBinds) changes=\(batch.pipelineChanges) CPU p95/p99=\(samples[30])/\(samples[31])")
             try owner.evictMesh(a)
             XCTAssertEqual(owner.installedHandles, [b])
             XCTAssertThrowsError(try submit(owner, still, slot: 0))
             finish(try submit(owner, neighbor, slot: 0))
+            checkBatch(owner, neighborOnly: true)
             XCTAssertTrue(neighborReference == pixels(0))
             try owner.evictMesh(b)
             XCTAssertEqual(owner.logicalBytesInUse(), 0)
+            XCTAssertEqual(ledger.snapshot.liveLeaseCount, 0)
             print("Stream whole=\(whole) overlap bytes \(overlap) upload ms \(uploadMS) hitch \(uploadMS > 33.34)")
             if !whole { XCTAssertLessThan(uploadMS, 33.34) }
             return current
         }
         let selective = try hold(session, whole: false)
-        let whole = try Session(device: device, layout: .testStreet, table: original, budgetBytes: unit * 4)
+        let whole = try Session(device: device, layout: .testStreet, table: original, budgetBytes: unit * 4,
+                                residencyBudget: ledger)
         let reference = try hold(whole, whole: true)
         XCTAssertTrue(selective == reference)
     }

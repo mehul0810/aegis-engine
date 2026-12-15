@@ -147,7 +147,18 @@ public final class StreetRenderer {
     private var meshResources: [SceneMeshResourceTable.Handle: Decoration]
     // Installed by the mutable mesh owner. An adopted renderer may outlive its session.
     var meshResidencyLeases: [SceneMeshResourceTable.Handle: ResourceResidencyLease]?
-    private var uploadReplacementMesh: ((SceneMesh) throws -> Decoration)?
+    /// Only selective uploads may inject the nil result of an index allocation.
+    package enum IndexAllocation { case device, injectFailure }
+    private var uploadReplacementMesh: ((SceneMesh, IndexAllocation) throws -> Decoration)?
+
+    package struct ColorSubmission {
+        package fileprivate(set) var draws = 0
+        package fileprivate(set) var meshInstances = 0
+        package fileprivate(set) var pipelineBinds = 0
+        package fileprivate(set) var pipelineChanges = 0
+    }
+    /// Commands encoded in the last successful main color pass on the owning executor.
+    package private(set) var lastColorSubmission = ColorSubmission()
     private var meshResourceOrder: [SceneMeshResourceTable.Handle]
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
@@ -365,7 +376,8 @@ public final class StreetRenderer {
         var registeredPipelines = SceneMeshPipelineCache(share: meshTable?.shareMaterialPipelines == true)
         func uploadMesh(_ meshData: SceneMesh, distribution normalDistribution: NormalDistributionMap?,
                         textureUploads: inout SceneMeshTextureUploads, registered: Bool = false,
-                        skinned: Bool = false, timer: SceneMeshUploadTimer? = nil) throws -> Decoration {
+                        skinned: Bool = false, timer: SceneMeshUploadTimer? = nil,
+                        indexAllocation: IndexAllocation = .device) throws -> Decoration {
             let staging: ResourceResidencyLease?
             if registered, let uploadBudget {
                 let bytes = SceneMeshResourceTable.estimatedUploadBytes(for: meshData)
@@ -401,7 +413,7 @@ public final class StreetRenderer {
                            texcoord: [$0.uv.x, $0.uv.y, 0, 0])
                 }
                 guard let vertices = device.makeBuffer(bytes: authored, length: authored.count * MemoryLayout<Vertex>.stride),
-                      let indices = device.makeBuffer(bytes: meshData.indices,
+                      let indices = indexAllocation == .injectFailure ? nil : device.makeBuffer(bytes: meshData.indices,
                                                        length: meshData.indices.count * MemoryLayout<UInt16>.stride)
                 else { throw RenderError.resources }
                 let tangentBuffer: (any MTLBuffer)?
@@ -527,22 +539,39 @@ public final class StreetRenderer {
         if let meshTable, meshTable.allowsOffscreenReplacement {
             let share = meshTable.shareIdenticalTextures
             replacementPipelineCounts = { registeredPipelines.statistics }
-            uploadReplacementMesh = { source in
+            uploadReplacementMesh = { source, allocation in
                 // A replacement shares textures within its upload only. The live
                 // materials own texture storage, with no cache retaining retired maps.
                 var textures = SceneMeshTextureUploads(shareIdentical: share)
-                return try uploadMesh(source, distribution: nil, textureUploads: &textures, registered: true)
+                return try uploadMesh(source, distribution: nil, textureUploads: &textures, registered: true,
+                                      indexAllocation: allocation)
             }
         }
     }
 
+    /// Snapshot the identity markers only. Holding this value cannot keep
+    /// retired GPU buffers or textures alive.
+    package struct MeshRevision {
+        fileprivate let versions: [SceneMeshResourceTable.Handle: RegisteredMeshVersion]
+    }
+
+    package var meshRevision: MeshRevision {
+        MeshRevision(versions: meshResources.mapValues { $0.version })
+    }
+
+    package func matches(_ revision: MeshRevision) -> Bool {
+        revision.versions.count == meshResources.count &&
+            revision.versions.allSatisfy { meshResources[$0.key]?.version === $0.value }
+    }
+
     /// For the budgeted offscreen session. The caller validates aggregate charge and
     /// holds a reservation for retaining commands that used the previous mesh.
-    func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry, beforePublish: () throws -> Void) throws {
+    func replaceRegisteredMesh(_ entry: SceneMeshResourceTable.Entry, indexAllocation: IndexAllocation,
+                               beforePublish: () throws -> Void) throws {
         guard meshResources[entry.handle] != nil, skinnedMesh?.handle != entry.handle, let uploadReplacementMesh else {
             throw RenderError.badCommand("Cannot replace the registered mesh")
         }
-        let replacement = try uploadReplacementMesh(entry.mesh)
+        let replacement = try uploadReplacementMesh(entry.mesh, indexAllocation)
         try beforePublish()
         meshResources[entry.handle] = replacement
     }
@@ -550,7 +579,7 @@ public final class StreetRenderer {
     package func addRegisteredMesh(_ entry: SceneMeshResourceTable.Entry) throws {
         guard meshResources[entry.handle] == nil, meshResourceOrder.count < SceneMeshResourceTable.maximumEntries,
               let uploadReplacementMesh else { throw RenderError.badCommand("Cannot add the registered mesh") }
-        let resource = try uploadReplacementMesh(entry.mesh)
+        let resource = try uploadReplacementMesh(entry.mesh, .device)
         meshResources[entry.handle] = resource
         meshResourceOrder.append(entry.handle)
     }
@@ -1234,7 +1263,16 @@ public final class StreetRenderer {
                             directionalLightDirection: .zero,
                             directionalLightColorIntensity: .zero)
         camera.textureFootprintScale = [textureFootprintScale.x, textureFootprintScale.y, 0, 0]
-        view.setRenderPipelineState(pipeline)
+        var submission = ColorSubmission()
+        var boundPipeline: ObjectIdentifier?
+        func bind(_ state: any MTLRenderPipelineState) {
+            view.setRenderPipelineState(state)
+            let identity = ObjectIdentifier(state)
+            if let previous = boundPipeline, previous != identity { submission.pipelineChanges += 1 }
+            boundPipeline = identity
+            submission.pipelineBinds += 1
+        }
+        bind(pipeline)
         view.setDepthStencilState(depthState)
         view.setVertexBuffer(mesh, offset: 0, index: 0)
         view.setVertexBytes(&camera, length: MemoryLayout<Camera>.stride, index: 2)
@@ -1260,13 +1298,14 @@ public final class StreetRenderer {
             func draw(_ range: Range<Int>) {
                 guard !range.isEmpty else { return }
                 view.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
+                submission.draws += 1
                 view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
                 actualDraws += 1
             }
             func drawRun(_ range: Range<Int>) {
                 frontage.selection.forEach(in: range) { part, selected in
                     guard selected else { draw(part); return }
-                    view.setRenderPipelineState(frontage.pipeline)
+                    bind(frontage.pipeline)
                     var parameters = frontage.parameters
                     var palette = instancedPalette ?? InstancedMaterialPalette(road: .zero, structures: .zero, vehicleBody: .zero)
                     view.setFragmentBytes(&palette, length: MemoryLayout<InstancedMaterialPalette>.stride, index: 1)
@@ -1274,7 +1313,7 @@ public final class StreetRenderer {
                     view.setFragmentTexture(frontage.baseColor, index: 0)
                     view.setFragmentTexture(frontage.metallicRoughness, index: 1)
                     draw(part)
-                    view.setRenderPipelineState(pipeline)
+                    bind(pipeline)
                 }
             }
             if let staticBounds {
@@ -1291,18 +1330,21 @@ public final class StreetRenderer {
             // do not copy per-frame buffers or change the shadow pass.
             let counts = forEachStreetVisibleRun(staticBounds, frustum: frustum) { range in
                 view.setVertexBuffer(street, offset: range.lowerBound * MemoryLayout<Instance>.stride, index: 1)
+                submission.draws += 1
                 view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: range.count)
             }
             nextVisibilityStatistics = StreetVisibilityStatistics(total: instanceCount, submitted: counts.submitted,
                                                                    drawCalls: counts.drawCalls, frustumUsable: frustum != nil)
         } else {
             view.setVertexBuffer(street, offset: 0, index: 1)
+            submission.draws += 1
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: instanceCount)
         }
         if !moving.isEmpty {
             moving.withUnsafeBytes {
                 if let base = $0.baseAddress { view.setVertexBytes(base, length: $0.count, index: 1) }
             }
+            submission.draws += 1
             view.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36, instanceCount: moving.count)
         }
         forEachMesh { decoration, instances, deformation in
@@ -1313,7 +1355,7 @@ public final class StreetRenderer {
             for draw in decoration.draws {
                 let material = decoration.materials[draw.material]!
                 let skinPipeline = deformation == nil ? nil : material.skinPipeline
-                view.setRenderPipelineState(skinPipeline ?? material.materialPipeline ?? pipeline)
+                bind(skinPipeline ?? material.materialPipeline ?? pipeline)
                 if skinPipeline != nil, let diffusion = material.diffusion {
                     diffusion.samples.withUnsafeBytes { bytes in
                         // 129 float4 rows, constant across all frames of this stream.
@@ -1349,6 +1391,8 @@ public final class StreetRenderer {
                     }
                 }
                 bindMeshInstances(view, tint: material.tint, instances: &instances)
+                submission.draws += 1
+                submission.meshInstances += meshCount
                 view.drawIndexedPrimitives(type: .triangle, indexCount: draw.indexRange.count, indexType: .uint16,
                                            indexBuffer: decoration.indices,
                                            indexBufferOffset: draw.indexRange.lowerBound * MemoryLayout<UInt16>.stride,
@@ -1422,6 +1466,7 @@ public final class StreetRenderer {
             (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput)
             return false
         }
+        lastColorSubmission = submission
         if let nextVisibilityStatistics { visibilityStatistics = nextVisibilityStatistics }
         nearShadowCasters = nearCasterStats
         farShadowCasters = farCasterStats

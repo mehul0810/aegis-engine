@@ -599,6 +599,11 @@ final class NativeStreetMeshStreamTests: XCTestCase {
             let host = Application(layout: layout, title: "Manual preview rejection fixture", presentation: nil,
                                    decoration: nil, pointLight: nil, explicitScene: scene)
             let renderer = try host.makeRenderer(device: device)
+            let streaming = NativeStreetScene.MeshStreaming(budgetBytes: maximumBytes) { _, _ in nil }
+            XCTAssertThrowsError(try NativeStreetMeshStream(renderer: renderer, layout: layout, table: initial,
+                                                           streaming: streaming, manualPreview: preview)) {
+                guard case RenderError.badCommand = $0 else { return XCTFail("Expected conflicting ownership") }
+            }
             let stream = try NativeStreetMeshStream(renderer: renderer, layout: layout, table: initial,
                                                      streaming: nil, manualPreview: preview)
 
