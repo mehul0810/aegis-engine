@@ -133,3 +133,23 @@ The signed-app smoke and GPU run now cover relocation and same-run GPU selection
 Expand the readback comparison to the existing two-view snapshot workload and its geometry/color checks. On the same device, OS, formats, scene, poses and dimensions, require exact visible pixel bytes for deterministic SDR source and staged paths, excluding row padding. Report the first differing coordinate/channel and maximum channel delta on failure. HDR and other device/OS combinations need separate results. A one-view synthetic parity check on one host is narrower evidence.
 
 Measure repeated renderer construction and first completed frame separately, and add clean-process repetitions with sample counts, milliseconds at p50/p95, run-to-run spread, OS/device/toolchain and cache conditions. A fresh process may reuse a driver cache. Timing is observational until paired runs establish noise and a defensible threshold; the initial process-to-readback and constructor timings do not qualify performance.
+
+## ABI 7 and strict packaging (#32)
+
+The shader now carries an eye-relative varying. All nine selected entry
+point signatures are unchanged from c85069d. Rebuild the entire pair with
+the pinned source and verify it before packaging. On a nonempty scene,
+the `requiredShaderLibraryBundle:` renderer initializer refuses missing,
+incompatible or damaged artifacts with `resourceAllocation` and has no
+source URL for runtime compilation. Empty scenes need no library. Use
+`.bundledWithSourceFallback` explicitly for development comparisons.
+Existing callers retain their original selection. Each renderer owns its
+device and caches matching material pipelines during construction.
+
+Use the command above with `--repetitions 5`. The probe builds release,
+alternates source and staged process order and requires byte-identical
+64² frames. Damaged resources must first fail strict initialization,
+then match the reference via explicit development fallback. Timings
+include first construction and a second instance on the same device
+while the first lives. The process interval includes both. Preserve the
+median, nearest-rank p95 and range. A fresh process may reuse driver caches.

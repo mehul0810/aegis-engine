@@ -262,6 +262,9 @@ final class SceneSnapshotShaderLibraryLoaderTests: XCTestCase {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for shader-library bundle validation.")
         }
+        XCTAssertThrowsError(try SceneSnapshotShaderLibraryLoader.load(
+            device: device, mode: .bundledWithSourceFallback, requireArtifact: true
+        )) { XCTAssertEqual($0 as? SceneSnapshotShaderLibraryError, .sourceUnavailable) }
         let result = try SceneSnapshotShaderLibraryLoader.load(
             device: device,
             mode: .bundledWithSourceFallback

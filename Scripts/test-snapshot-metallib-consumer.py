@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and relocate the opt-in ABI 6 library in a pinned native consumer."""
+"""Stage and relocate the opt-in ABI 7 library in a pinned native consumer."""
 
 import argparse
 import hashlib
@@ -279,6 +279,7 @@ private struct SnapshotLibraryConsumerReport: Encodable {
     let coloredPixels: Int?
     let emissivePixels: Int?
     let rendererConstructionMilliseconds: Double?
+    let repeatConstructionMilliseconds: Double?
     let rendererSelection: String?
 }
 
@@ -304,7 +305,7 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
                                              libraryFound: libraryFound, manifestFound: manifestFound,
                                              metalDeviceAvailable: false, deviceName: nil, coloredPixels: nil,
                                              emissivePixels: nil,
-                                             rendererConstructionMilliseconds: nil, rendererSelection: nil)
+                                             rendererConstructionMilliseconds: nil, repeatConstructionMilliseconds: nil, rendererSelection: nil)
     }
     let vertices = [
         SceneMesh.Vertex(position: [-1, -1, 0], normal: [0, 0, 1]),
@@ -320,13 +321,25 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
           let entityIdentifier = SceneRenderIdentifier(rawValue: 4) else {
         throw SceneError("Could not build the synthetic snapshot mesh")
     }
+    let meshes = [SceneRenderMesh(identifier: meshIdentifier, mesh: mesh)]
+    if expected != "bundled" {
+        do {
+            _ = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes,
+                                          requiredShaderLibraryBundle: .module)
+            throw SceneError("Invalid release artifact was accepted")
+        } catch SceneSnapshotRendererError.resourceAllocation {}
+    }
+    func makeRenderer() throws -> SceneSnapshotRenderer {
+        if mode == "staged" && expected == "bundled" {
+            return try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes,
+                                             requiredShaderLibraryBundle: .module)
+        }
+        return try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: meshes,
+            shaderLibraryMode: mode == "source" ? .source : .bundledWithSourceFallback,
+            shaderLibraryBundle: .module)
+    }
     let start = DispatchTime.now().uptimeNanoseconds
-    let renderer = try SceneSnapshotRenderer(
-        device: device, color: .bgra8Unorm_srgb,
-        meshes: [SceneRenderMesh(identifier: meshIdentifier, mesh: mesh)],
-        shaderLibraryMode: mode == "source" ? .source : .bundledWithSourceFallback,
-        shaderLibraryBundle: .module
-    )
+    let renderer = try makeRenderer()
     let constructionMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
     let selection: String
     if mode == "source", renderer.shaderLibrarySelection == .source {
@@ -418,12 +431,19 @@ private func snapshotLibraryConsumerCheck(expected: String, mode: String,
     guard coloredPixels > 0, emissivePixels > 0 else {
         throw SceneError("Synthetic emissive snapshot produced no green pixels")
     }
+    let repeatStart = DispatchTime.now().uptimeNanoseconds
+    let repeated = try makeRenderer()
+    let repeatMS = Double(DispatchTime.now().uptimeNanoseconds - repeatStart) / 1_000_000
+    guard repeated.shaderLibrarySelection == renderer.shaderLibrarySelection else {
+        throw SceneError("Recreated renderer changed library selection")
+    }
     try data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
     return SnapshotLibraryConsumerReport(expected: expected, mode: mode,
                                          libraryFound: libraryFound, manifestFound: manifestFound,
                                          metalDeviceAvailable: true, deviceName: device.name,
                                          coloredPixels: coloredPixels, emissivePixels: emissivePixels,
                                          rendererConstructionMilliseconds: constructionMilliseconds,
+                                         repeatConstructionMilliseconds: repeatMS,
                                          rendererSelection: selection)
 }
 '''
@@ -531,8 +551,8 @@ def main():
             )
         print(f"Resolved consumer pin: {ENGINE_URL}@{args.engine_revision}")
 
-        run(["swift", "build", "--jobs", "2"], cwd=consumer, timeout=args.timeout)
-        binary_path = Path(run(["swift", "build", "--show-bin-path"], cwd=consumer,
+        run(["swift", "build", "-c", "release", "--jobs", "2"], cwd=consumer, timeout=args.timeout)
+        binary_path = Path(run(["swift", "build", "-c", "release", "--show-bin-path"], cwd=consumer,
                                timeout=60).stdout.strip()).resolve()
         consumer_path = consumer.resolve()
         bundle_relative = (binary_path / "PinnedScene_PinnedScene.bundle").relative_to(consumer_path)
@@ -563,7 +583,9 @@ def main():
         measurements = {"sourceProcessToReadbackMilliseconds": [],
                         "stagedProcessToReadbackMilliseconds": [],
                         "sourceRendererConstructionMilliseconds": [],
-                        "stagedRendererConstructionMilliseconds": []}
+                        "stagedRendererConstructionMilliseconds": [],
+                        "sourceRepeatConstructionMilliseconds": [],
+                        "stagedRepeatConstructionMilliseconds": []}
         baseline_pixels = None
         device_available = None
         device_name = None
@@ -599,6 +621,8 @@ def main():
                         raise RuntimeError(f"Source/staged synthetic readbacks differ in repetition {repetition}")
                     measurements[f"{mode}RendererConstructionMilliseconds"].append(
                         report["rendererConstructionMilliseconds"])
+                    measurements[f"{mode}RepeatConstructionMilliseconds"].append(
+                        report["repeatConstructionMilliseconds"])
                 measurements[f"{mode}ProcessToReadbackMilliseconds"].append(elapsed_ms)
             if device_available:
                 print(f"Exact 64x64 source/staged readback parity passed: repetition {repetition + 1}")
@@ -659,16 +683,21 @@ def main():
 
         if device_available:
             timing = {
-                name: {"samples": values, "median": statistics.median(values)}
+                name: {"samples": values, "median": statistics.median(values),
+                       "p95": sorted(values)[(95 * len(values) - 1) // 100],
+                       "spread": max(values) - min(values)}
                 for name, values in measurements.items()
             }
             print(json.dumps({
                 "device": device_name,
                 "resolution": "64x64 BGRA8 sRGB",
                 "readbackSHA256": hashlib.sha256(baseline_pixels).hexdigest(),
+                "configuration": "release",
+                "engineRevision": args.engine_revision,
+                "baseRevision": args.base_revision,
                 "pairedRepetitions": args.repetitions,
                 "timing": timing,
-                "timingNote": "Process-to-readback includes launch, device selection, renderer construction, one frame, and termination; Metal driver caches may persist.",
+                "timingNote": "Process-to-readback includes launch, device selection, renderer construction, one frame, a second renderer construction, and termination; Metal driver caches may persist.",
             }, sort_keys=True))
         elif baseline_pixels is None:
             print("No Metal device was available; renderer selection, frame parity, and timing remain open.")

@@ -102,14 +102,39 @@ public final class SceneSnapshotRenderer {
     /// Reserve planned renderer resources in a caller-owned shared ledger before
     /// allocating GPU objects. Each frame keeps that lease until it is abandoned or
     /// its Metal command retires. Driver and pipeline overhead are not included.
-    public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+                            color: MTLPixelFormat, meshes: [SceneRenderMesh],
+                            budget: SceneSnapshotRendererBudget = .standard,
+                            lodGroups: [SceneRenderLODGroup] = [],
+                            shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
+                            shaderLibraryBundle: Bundle? = nil,
+                            sharedBudget: ResourceResidencyBudget?) throws {
+        try self.init(device: device, color: color, meshes: meshes, budget: budget, lodGroups: lodGroups,
+                      shaderLibraryMode: shaderLibraryMode, shaderLibraryBundle: shaderLibraryBundle,
+                      sharedBudget: sharedBudget, requireArtifact: false)
+    }
+
+    /// For packaged scenes. A nonempty scene requires the verified Metal library.
+    /// Missing or invalid artifacts fail setup without compiling shader source.
+    public convenience init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice(),
+                            color: MTLPixelFormat, meshes: [SceneRenderMesh],
+                            budget: SceneSnapshotRendererBudget = .standard,
+                            lodGroups: [SceneRenderLODGroup] = [],
+                            requiredShaderLibraryBundle: Bundle,
+                            sharedBudget: ResourceResidencyBudget? = nil) throws {
+        try self.init(device: device, color: color, meshes: meshes, budget: budget, lodGroups: lodGroups,
+                      shaderLibraryMode: .bundledWithSourceFallback, shaderLibraryBundle: requiredShaderLibraryBundle,
+                      sharedBudget: sharedBudget, requireArtifact: true)
+    }
+
+    private init(device: (any MTLDevice)?,
                 color: MTLPixelFormat,
                 meshes meshInputs: [SceneRenderMesh],
                 budget: SceneSnapshotRendererBudget = .standard,
                 lodGroups lodGroupInputs: [SceneRenderLODGroup] = [],
                 shaderLibraryMode: SceneSnapshotShaderLibraryMode = .source,
                 shaderLibraryBundle: Bundle? = nil,
-                sharedBudget: ResourceResidencyBudget?) throws {
+                sharedBudget: ResourceResidencyBudget?, requireArtifact: Bool) throws {
         guard let device else { throw SceneSnapshotRendererError.unavailable }
         guard [.bgra8Unorm_srgb, .rgba8Unorm_srgb, .rgba16Float].contains(color),
               MemoryLayout<SnapshotVertex>.stride == 48,
@@ -195,7 +220,8 @@ public final class SceneSnapshotRenderer {
         } else {
             do {
                 let loadedLibrary = try SceneSnapshotShaderLibraryLoader.load(
-                    device: device, shaderLibraryBundle: shaderLibraryBundle, mode: shaderLibraryMode
+                    device: device, shaderLibraryBundle: shaderLibraryBundle, mode: shaderLibraryMode,
+                    requireArtifact: requireArtifact
                 )
                 library = loadedLibrary.library
                 shaderLibrarySelection = loadedLibrary.selection

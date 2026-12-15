@@ -57,12 +57,12 @@ enum SceneSnapshotShaderLibraryLoader {
     static let maximumLibraryBytes = 8 * 1024 * 1024
     static let maximumManifestBytes = 4 * 1024
     static let schemaVersion = 1
-    static let shaderABI = 6
+    static let shaderABI = 7
     static let metalTarget = "air64-apple-macos14.0"
     static let language = "metal3.1"
     // Update these pins alongside the offline builder when shader sources or its Metal toolchain change.
-    static let sourceSHA256 = "211a000cbd386f7a5f7a10265249385563d38ed01020493342bdd128a9e13d59"
-    static let librarySHA256 = "b180838a0f038251009369d2e0435725f151f2c1589267561921536efb0889bc"
+    static let sourceSHA256 = "b843546e2d93fefb23ce94f1690942b2324a8d636780af694940c93513d02f12"
+    static let librarySHA256 = "25052940745f9781aa0dfef45f0927b0aad4e5811fb612dccd61f666d44882a4"
     static let requiredFunctions = [
         "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_tangent"],
         "fragment": [
@@ -75,8 +75,9 @@ enum SceneSnapshotShaderLibraryLoader {
     static func load(device: any MTLDevice,
                      bundle: Bundle = .module,
                      shaderLibraryBundle: Bundle? = nil,
-                     mode: SceneSnapshotShaderLibraryMode = .source) throws -> SceneSnapshotShaderLibraryLoadResult {
-        let sourceURL = sourceURL(in: bundle)
+                     mode: SceneSnapshotShaderLibraryMode = .source,
+                     requireArtifact: Bool = false) throws -> SceneSnapshotShaderLibraryLoadResult {
+        let sourceURL = requireArtifact ? nil : sourceURL(in: bundle)
         guard mode == .bundledWithSourceFallback else {
             return try load(device: device, libraryURL: nil, manifestURL: nil, sourceURL: sourceURL, mode: .source)
         }
