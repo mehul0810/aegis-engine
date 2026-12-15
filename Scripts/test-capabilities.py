@@ -231,10 +231,19 @@ class CapabilityRegistryTests(unittest.TestCase):
     def test_repository_registry_and_evidence_are_valid(self) -> None:
         self.assertEqual(validator.validate_document(self.document), [])
 
-    def test_existing_capabilities_remain_at_levels_zero_through_two(self) -> None:
-        self.assertTrue(all(entry["maturityLevel"] in {0, 1, 2}
-                            for entry in self.document["capabilities"]))
-        self.assertTrue(all("qualification" not in entry for entry in self.document["capabilities"]))
+    def test_only_reviewed_scopes_have_qualification_records(self) -> None:
+        reviewed = {
+            "fixed_step_simulation_clock", "damped_response3", "static_mesh_and_material_pack",
+            "camera_occluder_local_origin", "heightfield_normal",
+            "rectangular_opening_diffuse_visibility", "queued_hdr_lighting_lookup",
+            "platform_capability_detection", "engine_lifecycle", "bounded_checkpoint_store",
+        }
+        entries = self.document["capabilities"]
+        self.assertEqual({e["id"] for e in entries if e["maturityLevel"] == 3}, reviewed)
+        self.assertEqual({e["id"] for e in entries if "qualification" in e}, reviewed)
+        for entry in entries:
+            if entry["id"] not in reviewed:
+                self.assertIn(entry["maturityLevel"], {0, 1, 2})
 
     def test_levels_zero_through_two_ignore_an_additive_qualification_field(self) -> None:
         candidate = copy.deepcopy(self.document)

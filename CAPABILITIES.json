@@ -58,9 +58,180 @@
         "Scripts/test-sector-checkpoint.py",
         "Documentation/development/sector-checkpoint.md"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
-      "dependencies": []
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "bounded_checkpoint_store",
+        "supportedScope": "Two checksum-protected input replay bookmarks. A fresh consumer process reconstructs exact player position and objective before rendering the remaining route.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+        },
+        "workload": {
+          "id": "two_replay_bookmarks",
+          "version": "1.0",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Fresh process recovers exact player position and objective",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Invalid generation fallback, interrupted write keeps good generation and next valid save succeeds",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "bounded_checkpoint_store_functional_v1",
+          "sha256": "02ba94e6430d870a05dfddf09ca0a13428b388524eda4648175f5f0fa3afb11a"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "6bc4e8b8be922f4fd00bc34cd18a71265693e884cf1b1db39dc790aa715e0beb",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "workloadId": "two_replay_bookmarks",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "bbd81104666e6b9a0fcc2fe740d796efa4577d4bd54ac2663b139e7600f231fb",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "outputMode": "offscreen_replay_resume",
+            "resultSha256": "ae66470bb0f14202b85cc7147520ca9eb76a2d7bade503538ebc6c65f49406fd",
+            "workloadId": "two_replay_bookmarks",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_replay_resume",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "runEvidenceSha256": "bbd81104666e6b9a0fcc2fe740d796efa4577d4bd54ac2663b139e7600f231fb",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "ae66470bb0f14202b85cc7147520ca9eb76a2d7bade503538ebc6c65f49406fd"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Interrupted publication and truncated latest generation",
+            "recovery": "Previous intact bookmark resumed across processes and a valid replacement succeeded",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T08:44:02Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Replays a bounded prefix. No general game save, schema recovery, live saves, concurrent writers or power loss."
+          }
+        ]
+      }
     },
     {
       "id": "external_game_consumer",
@@ -114,11 +285,182 @@
         "Tests/Rendering/NativeHostLifecycleTests.swift",
         "Tests/Rendering/NativeSnapshotWorkingSetTests.swift"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "core_math"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "engine_lifecycle",
+        "supportedScope": "Synchronous offscreen capture host owns one renderer per runtime with setup rollback, duplicate start refusal, completed submissions and ten serial restarts.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+        },
+        "workload": {
+          "id": "replay_session_ownership",
+          "version": "1.0",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Ten successive releases with successful reset and no crashes",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Partial startup rollback, duplicate start refusal and submitted work drain before teardown",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "engine_lifecycle_functional_v1",
+          "sha256": "92f05d45e9b0f121d93eeefa3be7c14b90bc448c87ffbacf9b2c1a3b1f7bc987"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "6bc4e8b8be922f4fd00bc34cd18a71265693e884cf1b1db39dc790aa715e0beb",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "workloadId": "replay_session_ownership",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "6f3003211b44f06cb95853f5d1ee0ebf062914d4b38567c15d1904de38f980bb",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "outputMode": "offscreen_restart",
+            "resultSha256": "9b797a3c0d989cf63dfad9952c118ae44f082270d5b06be8a440438d97d11aa1",
+            "workloadId": "replay_session_ownership",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_restart",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "runEvidenceSha256": "6f3003211b44f06cb95853f5d1ee0ebf062914d4b38567c15d1904de38f980bb",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "9b797a3c0d989cf63dfad9952c118ae44f082270d5b06be8a440438d97d11aa1"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Factory failure and reentrant start",
+            "recovery": "Host returned to idle and released each renderer after capture",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T08:44:02Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Synchronous offscreen sessions only. No asynchronous worker or crash recovery claim."
+          }
+        ]
+      }
     },
     {
       "id": "resource_accounting_and_residency",
@@ -245,8 +587,8 @@
     {
       "id": "fixed_step_simulation_clock",
       "area": "core",
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "summary": "A configurable Core fixed-step clock bounds updates per call and separately reports time omitted by its frame-delta, step-count, or accumulator-overflow limits; the street simulation consumes its 60 Hz sample configuration.",
       "limitations": "This is a time accumulator, not an engine lifecycle, scheduler, deterministic replay system, or hardware-adaptive quality controller. The sample chooses the configuration and does not expose a production overload policy.",
       "evidence": [
@@ -254,7 +596,217 @@
         "Tests/Unit/FixedStepClockTests.swift",
         "Documentation/adr/0026-configurable-fixed-step-clock.md"
       ],
-      "dependencies": []
+      "dependencies": [],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "fixed_step_simulation_clock",
+        "supportedScope": "Default 60 Hz clock, equal SceneSnapshot at shared accepted ticks in a 360-tick input trace at 30, 60 and 120 Hz with a 500 ms stall control.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "keyboard_scene_replay",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "identical accepted-tick authoritative gameplay fields after same key trace at 30 60 120 Hz and stall",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "maximum 6 steps per advance",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "500 ms stall reports 400 ms omitted within 1e-9 seconds",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "invalid elapsed rejected and next valid advance recovers",
+              "id": "check3",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "fixed_step_simulation_clock_v1",
+          "sha256": "3109c71e8fc3a97f5a77ded59726e2aba5a6f0943151def5a37f9a9975f93ba9"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "keyboard_scene_replay",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "7faf9150a06fcabdb9009b5f9c28e590115d56f7b3c8482956676b9477a8556c",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "simulation_replay",
+            "resultSha256": "72c0894f6cbfafecb14068f989f0eff131e43bbacd92b3e55f8192259fb800b5",
+            "workloadId": "keyboard_scene_replay",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "simulation_replay",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "7faf9150a06fcabdb9009b5f9c28e590115d56f7b3c8482956676b9477a8556c",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              },
+              {
+                "id": "check3",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check3",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "72c0894f6cbfafecb14068f989f0eff131e43bbacd92b3e55f8192259fb800b5"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Negative elapsed rejected",
+            "recovery": "Subsequent advances matched reference scenes",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_five",
+          "reviewedAtUTC": "2026-12-15T08:40:05Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Dropped time derived from a copy of the live clock. No full-engine determinism."
+          }
+        ]
+      }
     },
     {
       "id": "static_mesh_and_material_pack",
@@ -279,11 +831,221 @@
         "Documentation/adr/0098-versioned-offline-asset-manifest.md",
         "Documentation/adr/0132-snapshot-metal-library-artifact.md"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "core_math"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "static_mesh_and_material_pack",
+        "supportedScope": "Two opaque static v5 meshes with 13 index ranges and four base textures in a 1024 x 576 offscreen consumer view.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "static_scene_v5",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "original generator matches 2 pinned v5 documents and shipped bytes",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "13 submesh index ranges and associated materials including 4 base textures match loaded data",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "consumer view shows expected service geometry and material separation at 1024x576",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "invalid pack rejected with no partial use and restored original reloads",
+              "id": "check3",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "static_mesh_and_material_pack_v1",
+          "sha256": "04f4055fedb96d90ade7be320d4acd5960655a3ab86924060653985c76f43e0a"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "static_scene_v5",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "5fa78474c5dc64e7a206fb6541674e4e2fb81c997de2ccf37f5918b934b4e038",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "offscreen_1024x576",
+            "resultSha256": "5ee8c438eceaefabf9cfae1bfc52440de47b5e8bc2d06996fda1efd5b9a678ca",
+            "workloadId": "static_scene_v5",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_1024x576",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "5fa78474c5dc64e7a206fb6541674e4e2fb81c997de2ccf37f5918b934b4e038",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              },
+              {
+                "id": "check3",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check3",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "5ee8c438eceaefabf9cfae1bfc52440de47b5e8bc2d06996fda1efd5b9a678ca"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Truncated mesh halted release startup",
+            "recovery": "Restored original and completed the benchmark",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_five",
+          "reviewedAtUTC": "2026-12-15T08:40:05Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No other formats, assets or drawable presentation."
+          }
+        ]
+      }
     },
     {
       "id": "raw_rgba8_raster",
@@ -520,11 +1282,205 @@
         "Tests/Rendering/HDRLightingLookupPassTests.swift",
         "Documentation/adr/0083-queued-hdr-lighting-lookup.md"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "core_math"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "queued_hdr_lighting_lookup",
+        "supportedScope": "Same-queue HDR reflected sky updates at 512 x 128 with a 524288-byte logical texture, checked against three analytic skies.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "reflected_sky_kernel",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Three 512x128 skies on one queue sampled 9040 times per sky, max error < .025 and mean < .002",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "524288 bytes admitted, one byte less rejected",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Nonfinite and foreign queue writes refused then valid computation succeeds",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "queued_hdr_lighting_lookup_functional_v1",
+          "sha256": "d2abce5ccbae0297d34ef6e2e23022a189048fda2158ade5da5747acf2406e21"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "reflected_sky_kernel",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "92d59c52949912a812058bd2075d3c2ae67f9db19f130eb99d176a25ff275180",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "offscreen_hdr_lookup",
+            "resultSha256": "506145eecdb43c2f4979ace10e0241aca1e99ea2d1d1c9c8fd92324a06ab508f",
+            "workloadId": "reflected_sky_kernel",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_hdr_lookup",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "92d59c52949912a812058bd2075d3c2ae67f9db19f130eb99d176a25ff275180",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "506145eecdb43c2f4979ace10e0241aca1e99ea2d1d1c9c8fd92324a06ab508f"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Insufficient budget, invalid parameters and foreign queue",
+            "recovery": "Valid update and same-command samples matched the analytic sky",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T08:40:13Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No cross-queue synchronization, specular quality or display claim."
+          }
+        ]
+      }
     },
     {
       "id": "rectangular_opening_diffuse_visibility",
@@ -538,9 +1494,203 @@
         "Tests/Unit/RectangularLightOpeningTests.swift",
         "Documentation/adr/0081-rectangular-opening-diffuse-visibility.md"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
-      "dependencies": ["core_math"]
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": ["core_math"],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "rectangular_opening_diffuse_visibility",
+        "supportedScope": "Diffuse visibility through rectangular openings in one room baked into two matching 24 x 10 x 18 fields and sampled in Metal.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "tea_opening_field",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Regenerate both 24x10x18 fields matching bundled bytes, near-door visibility 0.7593 +/- .02",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "GPU lobe samples absolute error <= .002 and monotonic transition increments < .03",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Malformed field rejected and valid geometry rebaked",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "rectangular_opening_diffuse_visibility_functional_v1",
+          "sha256": "9804ca5a8973909e5963424dd3de609993427a4faf29ed7a3150d9d04d9ef9c1"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "tea_opening_field",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "06f196994eef94ee5256c0683ab26e0f6e41fc4d03d761ece2ae69af2bd77e1d",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "offscreen_daylight",
+            "resultSha256": "288d44fccdae4abd9eaf40de7801b5316a5dc0beb4d450f0f25559bd85576c14",
+            "workloadId": "tea_opening_field",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_daylight",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "06f196994eef94ee5256c0683ab26e0f6e41fc4d03d761ece2ae69af2bd77e1d",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "288d44fccdae4abd9eaf40de7801b5316a5dc0beb4d450f0f25559bd85576c14"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Malformed field and changed geometry",
+            "recovery": "Valid changed layout regenerated a consistent field",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T08:40:13Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No general indirect lighting or interior coverage."
+          }
+        ]
+      }
     },
     {
       "id": "camera_occluder_local_origin",
@@ -551,9 +1701,203 @@
         "Sources/Core/FollowCamera.swift",
         "Tests/Unit/FollowCameraTests.swift"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
-      "dependencies": ["core_math"]
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": ["core_math"],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "camera_occluder_local_origin",
+        "supportedScope": "Camera clipping with 14 authored boxes at original, zero and shifted 65536 metre origins for selected obstruction and clearance rays.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "authored_camera_boxes",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "authored first rock group, obstruct-clear-obstruct at original, zero and (65536,0,-65536), local eye distance error <=0.02m and identical decisions",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "64 boxes accepted, 65 rejected, extent and finite bounds, degenerate boxes and invalid origin rejected",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "zero arm, invalid anchor, above and corner checks then valid obstruction recovers",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "camera_occluder_local_origin_functional_v1",
+          "sha256": "9dc62d298ed7d47a706ac1eafca655a04889f359976a4170e3b1b7aeb1505972"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "authored_camera_boxes",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "0ea74f1539a21b552a606a1376c2ba30463070b0f7bb6925f499ae5992eea049",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "camera_rays",
+            "resultSha256": "2907f6f0a30a4ebb1ed431b1ed01ce186c190e53efcfe0c3b40c7d6142d4b20d",
+            "workloadId": "authored_camera_boxes",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "camera_rays",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "0ea74f1539a21b552a606a1376c2ba30463070b0f7bb6925f499ae5992eea049",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "2907f6f0a30a4ebb1ed431b1ed01ce186c190e53efcfe0c3b40c7d6142d4b20d"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Invalid anchor, invalid boxes and oversized groups",
+            "recovery": "Recovered the valid obstruction after clearance",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_five",
+          "reviewedAtUTC": "2026-12-15T08:40:05Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Harness supplies extra rays and shifts. No gameplay physics."
+          }
+        ]
+      }
     },
     {
       "id": "heightfield_normal",
@@ -566,9 +1910,203 @@
         "Sources/Core/HeightfieldTile.swift",
         "Tests/Unit/HeightfieldTileTests.swift"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
-      "dependencies": ["core_math"]
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": ["core_math"],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "heightfield_normal",
+        "supportedScope": "Heightfield normals across 42 shared samples of three terrain grids at 10 m spacing with analytic controls.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "adjacent_terrain_grids",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "sectors (14,3),(15,3),(14,4), 10m step, 42 edge pairs identical position and normal distance <=1e-6 including shared halo reference, nonflat present",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "flat and planar normal error <=1e-6",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "nonfinite samples and invalid spacing rejected then valid recovers",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "heightfield_normal_functional_v1",
+          "sha256": "b90ce17638142852c7ad742447a47d662319b6f31f93fe8d66128c1d807f8eb2"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "adjacent_terrain_grids",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "aceba994cd8fbc7ac57499671014804d5fb174ad1a75fac931c4ce475cda3939",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "sampled_normals",
+            "resultSha256": "786f51b380d0588fdefd048d7321da3574ca2f34261c3158aadcfc082b6d3086",
+            "workloadId": "adjacent_terrain_grids",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "sampled_normals",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "aceba994cd8fbc7ac57499671014804d5fb174ad1a75fac931c4ce475cda3939",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "786f51b380d0588fdefd048d7321da3574ca2f34261c3158aadcfc082b6d3086"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Nonfinite heights and invalid spacing",
+            "recovery": "Valid flat and sloped inputs matched analytic normals",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_five",
+          "reviewedAtUTC": "2026-12-15T08:40:05Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No streaming or arbitrary seams."
+          }
+        ]
+      }
     },
     {
       "id": "damped_response3",
@@ -579,9 +2117,203 @@
         "Sources/Core/DampedResponse3.swift",
         "Tests/Unit/DampedResponse3Tests.swift"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
-      "dependencies": ["core_math"]
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": ["core_math"],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "damped_response3",
+        "supportedScope": "Fixed target gaze pitch from rest at angular frequency 25 over one second at 30, 60 and 120 Hz.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+        },
+        "workload": {
+          "id": "fixed_gaze_pitch",
+          "version": "1.0",
+          "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "actual gaze, speaker (0,0.2), omega 25 at 30/60/120 Hz for 1s, analytic position <=1e-6 velocity <=1e-5",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "no overshoot or reversal from rest, final error <=1e-6",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "preserve nonzero velocity and position on invalid target, frequency and dt and recover to uninterrupted trace",
+              "id": "check2",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "damped_response3_functional_v1",
+          "sha256": "3519de167162e285124041450f3b6d2d84f9d160434602f58892485ac2e8735f"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "8fcf93366483c440982489f95eb52075cb16b975e79c34cab4f088695f6a96a5",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "f2d84791b8d89fb3075425d0c3eb71af793af132e6f58e568093558f5e99318c",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "workloadId": "fixed_gaze_pitch",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "2157a5948382a0850713da49123db1ca8eafd642db42c54441c55698fcd131d4",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "970f392c0a9e260550f2959beb7719d62ae1879a",
+            "outputMode": "gaze_response",
+            "resultSha256": "ad9d3d80f20261fc9074e14a15625c133a8246649f994d1845d95cc057b123a4",
+            "workloadId": "fixed_gaze_pitch",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "gaze_response",
+            "capturedAtUTC": "2026-12-15T08:38:28Z",
+            "runEvidenceSha256": "2157a5948382a0850713da49123db1ca8eafd642db42c54441c55698fcd131d4",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "69d5e5f7ec7050bef33b7f6b6f9b28d0d0612a53f4cd2e606ce8540753dacc43",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "display": {
+                  "advertisedMaximumFPS": 120,
+                  "displayID": 1,
+                  "modeHeightPixels": 2234,
+                  "modeRefreshHz": 120,
+                  "modeWidthPixels": 3456
+                },
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              },
+              {
+                "id": "check2",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check2",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "ad9d3d80f20261fc9074e14a15625c133a8246649f994d1845d95cc057b123a4"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Invalid targets, frequencies and times on copied gaze state",
+            "recovery": "Next step preserved velocity and matched uninterrupted state",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_five",
+          "reviewedAtUTC": "2026-12-15T08:40:05Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Harness probes live gaze state. No arbitrary targets or general animation."
+          }
+        ]
+      }
     },
     {
       "id": "skeletal_animation_runtime",
@@ -646,8 +2378,8 @@
     {
       "id": "platform_capability_detection",
       "area": "platform",
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "summary": "The room uses device events with an injected direct-render fallback. The native hardware report queries GPU capabilities, memory, active logical CPUs, OS, thermal state and display. The adaptive report separates OS API availability, device support and starting cadence limits.",
       "limitations": "These are point-in-time facts. A Metal 4 queue needs a separate bound diagnostic. The report does not establish delivered FPS, storage performance or a qualified rendering path.",
       "evidence": [
@@ -661,7 +2393,178 @@
         "Scripts/test-demo-arguments.py",
         "Documentation/architecture/render-roadmap.md"
       ],
-      "dependencies": []
+      "dependencies": [],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "platform_capability_detection",
+        "supportedScope": "Native device and OS reporting with logical offscreen target admission and fallback from 1024 x 576 to 640 x 360 under an injected smaller budget.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+        },
+        "workload": {
+          "id": "device_capture_plan",
+          "version": "1.0",
+          "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T08:33:00Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Actual OS and GPU properties match independently queried values",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Unavailable optional path selects working baseline and returns to supported mode",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "platform_capability_detection_functional_v1",
+          "sha256": "b0743b78a97239e000a21735e7b2bd40d5b06fbf810f70f7489f05b3a1747d63"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "3bdf781c7ba5ea02149f13ae87a715aeb43c997586dfc32f17eaa059d7be01a9",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "6bc4e8b8be922f4fd00bc34cd18a71265693e884cf1b1db39dc790aa715e0beb",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "workloadId": "device_capture_plan",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "a18776c8594b73dba6648bcfe99b0d7f8b72934cd3008da3f0bcd9033fd5440d",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "be2ab461ee7077fa791b27c299c1bef3d5205cb9",
+            "outputMode": "offscreen_capture_admission",
+            "resultSha256": "71801991f1bc5a70254a11929b35a3582786a78514cf6434ee6ac966ea7653a0",
+            "workloadId": "device_capture_plan",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_capture_admission",
+            "capturedAtUTC": "2026-12-15T08:43:24Z",
+            "runEvidenceSha256": "a18776c8594b73dba6648bcfe99b0d7f8b72934cd3008da3f0bcd9033fd5440d",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "71801991f1bc5a70254a11929b35a3582786a78514cf6434ee6ac966ea7653a0"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Nil device and insufficient logical target allowance",
+            "recovery": "Compact render succeeded and subsequent full size runs succeeded",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T08:44:02Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Injected logical budget only. No actual pressure, display or OS fallback rollout."
+          }
+        ]
+      }
     },
     {
       "id": "render_graph_and_resource_lifetimes",
