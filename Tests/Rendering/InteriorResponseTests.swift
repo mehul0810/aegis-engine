@@ -94,11 +94,16 @@ final class InteriorResponseTests: XCTestCase {
                          aegis::layer_density(float2(-1,1),1),aegis::layer_density(float2(NAN),1));
             p[71]=float4(aegis::wind_offset(float2(1,-1),.5,M_PI_F*.5),aegis::wind_offset(float2(1),0,1));
             p[72]=float4(aegis::wind_offset(float2(1),1,NAN),aegis::layer_density(float2(1),0),aegis::layer_density(float2(-1),1));
+            p[74]=float4(aegis::wave_gradient(float2(0),float2(2,-1),0,.25,0),
+                         aegis::wave_gradient(float2(0),float2(2,-1),0,.25,2));
+            p[75]=float4(aegis::hemisphere_diffuse(0,.5,float3(1,2,3),float3(.5)),0);
+            p[76]=float4(aegis::wave_gradient(float2(NAN),float2(1),0,1,0),
+                         aegis::hemisphere_diffuse(1,NAN,float3(1),float3(1)).xy);
             p[73]=float4(aegis::layer_density(float2(-3.e38f,3.e38f),1),0,0,0);
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 74 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 77 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -110,7 +115,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 74)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 77)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -132,9 +137,10 @@ final class InteriorResponseTests: XCTestCase {
             [3,4,0,1], .zero, .zero, .zero,
             [0,0.009,0,1], .zero, .zero, [0,0,-0.05,0],
             [0.5,1,0,0], [0.04782433,0,0,0], .zero, [0.5,0.8,1,1],
-            [0.36787944,0.63212056,0.81606028,0], [0.1625,-0.1625,0,0], [0,0,0,1], [0.5,0,0,0]
+            [0.36787944,0.63212056,0.81606028,0], [0.1625,-0.1625,0,0], [0,0,0,1], [0.5,0,0,0],
+            [0.5,-0.25,0,0], [0.5,0.75,1,0], .zero
         ]
-        XCTAssertEqual(expected.count, 65)
+        XCTAssertEqual(expected.count, 68)
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {
                 XCTAssertEqual(p[9+i][lane], value[lane], accuracy: 0.0001)

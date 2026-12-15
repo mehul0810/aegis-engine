@@ -761,6 +761,25 @@ static float layer_density(float2 heights, float scaleHeight) {
     return mix(mean,1.f,below/(hi/scale+below));
 }
 
+// Analytic single wave gradient, band limited over a pixel footprint.
+// Wave vector is radians/metre, phase is radians and amplitude metres.
+static float2 wave_gradient(float2 p, float2 k, float phase, float amplitude, float footprint) {
+    if (!all(isfinite(p)) || !all(isfinite(k)) || !isfinite(phase) ||
+        !isfinite(amplitude) || !isfinite(footprint) || footprint<0.f ||
+        any(abs(k)>128.f) || abs(amplitude)>10.f || any(abs(p)>1.e6f) || abs(phase)>1.e6f) return 0;
+    float visible=1.f-smoothstep(1.f,M_PI_F,length(k)*min(footprint,1.e6f));
+    return amplitude*k*cos(dot(p,k)+phase)*visible;
+}
+
+// Hemispherical diffuse irradiance above a Lambertian ground plane.
+// Blocked sky contributes no energy. Ground input already includes illumination.
+static float3 hemisphere_diffuse(float normalY, float skyVisibility, float3 sky, float3 ground) {
+    if (!isfinite(normalY) || !isfinite(skyVisibility) || !all(isfinite(sky)) ||
+        !all(isfinite(ground))) return 0;
+    float up=saturate(.5f+.5f*normalY);
+    return mix(clamp(ground,0.f,65504.f),clamp(sky,0.f,65504.f)*saturate(skyVisibility),up);
+}
+
 // Cantilever-like bending with a fixed root and a bounded tip displacement.
 static float2 wind_offset(float2 tip, float fraction, float phase) {
     if (!all(isfinite(tip)) || !isfinite(fraction) || !isfinite(phase) || abs(phase)>1.e7f) return 0;
