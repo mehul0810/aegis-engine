@@ -641,3 +641,5 @@ setup 9.603 ms and transfer 0.0441 ms. Each was below its respective
 (limits 3 and 33.34 ms). These are offscreen lab measurements.
 
 See [playback checks](playback-and-weather.md) for the separate diagnostic facial shape controls.
+
+See [diagnostic vowel playback](vowel-rig.md) for the offscreen facial timing, articulation and interruption tests.
