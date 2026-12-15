@@ -761,6 +761,30 @@ static float layer_density(float2 heights, float scaleHeight) {
     return mix(mean,1.f,below/(hi/scale+below));
 }
 
+// Normalized water fill on a height field. Returns wet substrate and
+// standing coverage. Filter width is in height units, not world metres.
+static float2 rain_fill(float supply, float height, float drain, float width) {
+    if (!all(isfinite(float4(supply,height,drain,width))) || width < 0.f) return 0;
+    float wet = saturate(supply) * (1.f-saturate(drain));
+    float w = clamp(width,.005f,.5f);
+    float pool = smoothstep(-w,w,wet-saturate(height));
+    return float2(wet,pool*smoothstep(0.f,.18f,wet));
+}
+
+// Hemispherical occlusion by an opaque sphere with uniform diffuse radiance.
+// xyz = bounce and w = open fraction. Centre is relative to the receiver.
+// The projected cap is approximate where it crosses the tangent plane.
+static float4 diffuse_blocker(float3 normal, float3 centre, float radius, float3 radiance) {
+    float4 open = float4(0,0,0,1);
+    if (!all(isfinite(normal)) || !all(isfinite(centre)) || !all(isfinite(radiance)) ||
+        !isfinite(radius) || radius<=0.f || radius>1.e6f) return open;
+    float nn=dot(normal,normal), dd=dot(centre,centre);
+    if (!isfinite(nn) || !isfinite(dd) || min(nn,dd)<1.e-10f) return open;
+    float cosine=saturate(dot(normal*rsqrt(nn),centre*rsqrt(dd)));
+    float covered=cosine*saturate(radius*radius/dd);
+    return float4(clamp(radiance,0.f,65504.f)*covered,1.f-covered);
+}
+
 // Analytic single wave gradient, band limited over a pixel footprint.
 // Wave vector is radians/metre, phase is radians and amplitude metres.
 static float2 wave_gradient(float2 p, float2 k, float phase, float amplitude, float footprint) {
