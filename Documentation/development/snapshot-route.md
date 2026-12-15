@@ -140,6 +140,27 @@ frames and a JSON digest manifest. Require successful process exit before
 accepting an export. Use the restart script for the disposable slot commands.
 It creates its own temporary working directory and never opens a game save.
 
+### Compare independent consumer PNG exports
+
+For two fresh local exports of the same route, specify the expected width, height
+and the complete list of named checkpoints in route order. For example, with
+two 1024 × 576 views named entry and exit, run
+
+```sh
+swift Scripts/compare-route-png.swift 1024 576 first second entry.png exit.png
+python3 Scripts/test-compare-route-png.py
+```
+
+Use trusted local 8-bit SDR PNGs. This macOS probe compares decoded,
+premultiplied sRGB bytes. It reports the first changed pixel in buffer order.
+It checks only the requested names, rejects reused files and ignores metadata
+differences that leave decoded pixels unchanged. Supply 1–32 unique ASCII
+basenames, at most 32 MiB and 4096 chunks per still PNG,
+4096 pixels per axis and 67,108,864 pixels total
+per export. Keep the original frames and record the camera path, render
+settings, revisions and device separately. Matching images alone establish
+neither visual quality nor physical presentation.
+
 ### Persistence, resize and materials
 
 * **#146** Save tick 8 and tick 16 after the outbound crossing. Compare
