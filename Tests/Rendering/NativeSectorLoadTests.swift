@@ -97,12 +97,12 @@ final class NativeSectorLoadTests: XCTestCase {
         let origin = try XCTUnwrap(WorldPosition(meters: [1e12, 0, 1e12]))
         let bounds = try XCTUnwrap(WorldSectorLocalBounds(minimum: [0, -1, -3], maximum: [8, 3, 3]))
         let cost = 512
-        func input(_ version: UInt16, lane: ClosedRange<Double>) throws -> LaneInput {
+        func input(_ version: UInt16, fileIndex: UInt16? = nil, lane: ClosedRange<Double>) throws -> LaneInput {
             let manifest = try WorldSectorManifest(sectorID: 7, generationID: UInt64(version), origin: origin,
                                                    localBounds: bounds, residentBytes: cost)
             let cells = (0..<8).map { lane.contains(Double($0) + 0.5) }
             let tile = try XCTUnwrap(WalkabilityTile(version: 1, width: 8, height: 1, walkable: cells))
-            return LaneInput(manifest: manifest, file: fixtures.appendingPathComponent("sector-\(version - 1).mesh.json"),
+            return LaneInput(manifest: manifest, file: fixtures.appendingPathComponent("sector-\(fileIndex ?? (version - 1)).mesh.json"),
                              handle: .init(rawValue: version), collision: .init(manifest: manifest, payload: lane),
                              walkability: .init(manifest: manifest, payload: tile))
         }
@@ -123,6 +123,9 @@ final class NativeSectorLoadTests: XCTestCase {
         let options = NativeStreetScene.MeshStreaming(budgetBytes: 2 * cost) { installed, _ in
             if admission.visible?.generation.manifest == next.manifest, installed.contains(old.handle) {
                 return .evict(old.handle)
+            }
+            if admission.visible?.generation.manifest.generationID == 3, installed.contains(next.handle) {
+                return .evict(next.handle)
             }
             guard let entry = admission.staged?.entry, !installed.contains(entry.handle) else { return nil }
             return .add(entry)
@@ -243,8 +246,14 @@ final class NativeSectorLoadTests: XCTestCase {
         let fence = try XCTUnwrap(device.makeSharedEvent())
         defer { fence.signaledValue = 1 }
         let held = try submit(gate: fence)
+        let uploadStart = DispatchTime.now().uptimeNanoseconds
         XCTAssertEqual(meshes.advance(session, input: idle), .updated)
         XCTAssertEqual(meshes.lastChange, .added)
+        let uploadMS = Double(DispatchTime.now().uptimeNanoseconds - uploadStart) / 1e6
+        print("Sector replacement CPU admission ms \(uploadMS)")
+        if ProcessInfo.processInfo.environment["AEGIS_MEASURE_SECTOR"] == "1" {
+            XCTAssertLessThan(uploadMS, 33.34)
+        }
         XCTAssertEqual(meshes.installedHandles, [old.handle, next.handle])
         XCTAssertEqual(admission.commits, [1, 2])
         XCTAssertTrue(session.activeSector?.owner === recovered.sector)
@@ -281,9 +290,38 @@ final class NativeSectorLoadTests: XCTestCase {
         XCTAssertNotEqual(correctedColor, hidden, "The replacement lane must be visible")
         XCTAssertNotEqual(correctedColor, original, "The new material must change the lane itself")
         XCTAssertEqual(admission.commits, [1, 2])
+        // Replay the original lane with a fresh identity and no artificial GPU wait.
+        let back = try input(3, fileIndex: 0, lane: 0.5...8)
+        await loader.supply(back)
+        try await loads.update([next.request, back.request])
+        await loads.waitForLoads()
+        let backUsage = await loads.usage
+        XCTAssertEqual(backUsage.residentBytes, 2 * cost)
+        try await admission.stage(back.request, from: loads)
+        let start = DispatchTime.now().uptimeNanoseconds
+        XCTAssertEqual(meshes.advance(session, input: idle), .updated)
+        let restored = try submit()
+        let restoredImage = pixels(restored)
+        let wallMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        print("Sector return admission through readback ms \(wallMS) hitch \(wallMS > 33.34)")
+        if ProcessInfo.processInfo.environment["AEGIS_MEASURE_SECTOR"] == "1" {
+            XCTAssertLessThan(wallMS, 33.34)
+        }
+        XCTAssertTrue(restoredImage == baseline)
+        XCTAssertEqual(admission.commits, [1, 2, 3])
+        let current = try XCTUnwrap(admission.visible)
+        XCTAssertEqual(current.generation.manifest, back.manifest)
+        XCTAssertTrue(current.generation.collision.payload.contains(6.5))
+        XCTAssertEqual(current.generation.walkability.payload.route(from: [5, 0], to: [6, 0], maximumExpansions: 8),
+                       .path([[5, 0], [6, 0]]))
+        try await loads.update([back.request])
+        XCTAssertEqual(meshes.advance(session, input: idle), .unchanged)
+        XCTAssertEqual(meshes.installedHandles, [back.handle])
+        XCTAssertEqual(meshes.logicalMeshBytesInUse(), initialBytes)
+        let allAttempts = await loader.attempts
         let revision = ProcessInfo.processInfo.environment["GITHUB_SHA"] ?? "local"
-        print("Native lane load revision=\(revision) device=\(device.name) components=\(attempts) "
-              + "commits=\(admission.commits) overlapBytes=\(usage.residentBytes) finalStreamBytes=\(final.residentBytes) "
+        print("Native lane load revision=\(revision) device=\(device.name) components=\(allAttempts) "
+              + "commits=\(admission.commits) overlapBytes=\(usage.residentBytes) outboundStreamBytes=\(final.residentBytes) "
               + "pendingLoadBytes=\(pending.loadingBytes) heldMeshBytes=\(heldBytes) finalMeshBytes=\(meshes.logicalMeshBytesInUse()) "
               + "centerBGR(hidden,old,new)=\([hidden, original, correctedColor])")
     }

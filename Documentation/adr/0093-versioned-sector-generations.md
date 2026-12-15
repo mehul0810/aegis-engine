@@ -115,3 +115,5 @@ Run `swift test -j 2 --filter WalkabilityTileTests`. The three active
 crossings. Four must refuse. Changing the logical sector range from three
 to 1,000,003 keeps the active work fixed. No global path selection or
 crowd behaviour is implied.
+
+See [reverse lane admission](../development/playback-and-weather.md) for the native three-generation test.
