@@ -527,6 +527,27 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// Radial masks in iris radii. Filter the pupil and outer ring over the
+// projected pixel footprint. The third channel masks iris pigment.
+static float3 iris_weights(float radius, float pupil, float footprint) {
+    if (!all(isfinite(float3(radius,pupil,footprint))) || radius<0.f ||
+        pupil<=0.f || pupil>=.8f || footprint<0.f) return 0;
+    float aa=clamp(footprint*.5f,.015f,.5f);
+    float inside=1.f-smoothstep(1.f-aa,1.f+aa,radius);
+    float core=1.f-smoothstep(pupil-aa,pupil+aa,radius);
+    float ring=smoothstep(.84f-aa,.84f+aa,radius);
+    return inside*float3(core,(1.f-core)*ring,(1.f-core)*(1.f-ring));
+}
+
+// Two offset longitudinal highlights for a unit strand direction and
+// unit half vector. Reversing the UV orientation preserves both lobes.
+static float2 fiber_lobes(float axialCosine, float roughness) {
+    if (!all(isfinite(float2(axialCosine,roughness))) || abs(axialCosine)>1.001f) return 0;
+    float2 width=mix(float2(.055,.15),float2(.24,.37),saturate(roughness));
+    float2 d=(abs(axialCosine)-float2(.045,.21))/width;
+    return exp2(-d*d);
+}
+
 // Cubic point-normal edge evaluated at t=.5. Offset from the linear
 // midpoint, in the same space as the posed endpoints. Use zero limit for
 // boundaries and split seams. Avoid bending across creases and long edges.
