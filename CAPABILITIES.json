@@ -440,7 +440,7 @@
     {
       "id": "generic_world_streaming",
       "area": "world",
-      "summary": "The native offscreen route switches two bundled lane generations in both directions after checking failed decode and retry. A Core window reconciles game-selected sectors with explicit floating-origin conversion. Paired offscreen checks measure small mesh admission and frame costs. Manifests can check reciprocal seam IDs and a shared positive-area boundary face. An opt-in asynchronous actor reserves pending and resident payloads against local limits and an optional shared ledger, discards obsolete results and supports explicit retries. A pressure-aware update can defer, cancel and evict caller-designated optional sector generations within policy limits. The versioned in-memory sector manifest tags renderer, collision and walkability values as one complete generation, declares bounded reciprocal seams, and lets callers stage replacements under the same budget. Synchronous queue saturation defers unscheduled requests without holding staging leases. A later update or load retirement retries in caller order. Loader errors and rejected memory admissions still require an explicit retry.",
+      "summary": "The lane test re-admits the original payload as a third generation and checks restored pixels and navigation. The native offscreen route switches two bundled lane generations in both directions after checking failed decode and retry. A Core window reconciles game-selected sectors with explicit floating-origin conversion. Paired offscreen checks measure small mesh admission and frame costs. Manifests can check reciprocal seam IDs and a shared positive-area boundary face. An opt-in asynchronous actor reserves pending and resident payloads against local limits and an optional shared ledger, discards obsolete results and supports explicit retries. A pressure-aware update can defer, cancel and evict caller-designated optional sector generations within policy limits. The versioned in-memory sector manifest tags renderer, collision and walkability values as one complete generation, declares bounded reciprocal seams, and lets callers stage replacements under the same budget. Synchronous queue saturation defers unscheduled requests without holding staging leases. A later update or load retirement retries in caller order. Loader errors and rejected memory admissions still require an explicit retry.",
       "limitations": "Discovery, payload loading, and cost estimates are game-owned. The native sample includes an opt-in async route with held boundary and reset behavior. Headless controls verify both seam directions and delayed reset. The offscreen benchmark verifies individual sector mesh admission and eviction on one queue with a pending command, same-pose parity, and changed pixels in the newly loaded sector. The default async route shares one preuploaded mesh. An opt-in streamed route decodes bundled sector mesh packs on demand, validates their reservations, and uploads or evicts their GPU handles before changing the view. An eight-cycle offscreen report checks forward and reverse crossings, peak logical residency and byte-identical resets. The same report verifies a compiled storefront at the goal, tests its eviction with two submitted commands, and records physical footprint, Metal allocation and CPU update time by mutation. The candidate consumer compares culled Metal readbacks from two distant active windows against full submission. The package-only activation owner binds one generation and origin per tick. A synthetic offscreen fixture checks Metal readback, Jolt sweep, tile route and pending-frame retention across a failed activation and retry. The native streamed sample stages one handle, lane interval and reference tile for the current sector. The scene session validates installed handles before committing all three. A separate native-session fixture exercises a Jolt sweep, tile query and Metal readbacks across rejection and retry. The sample uses fixed bundled content and has no general collision or navigation loader. Generic stream/window APIs preserve permissive validators for compatibility, so manifest consumers must use the validated factory or supply the matcher. Native traversal, physical residency and GPU upload hitches remain open.",
       "evidence": [
         "Documentation/architecture/runtime-plan.md",
@@ -586,7 +586,7 @@
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "summary": "Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. The rig check compares recovered poses and preview seeks with continuous playback. Facial sampling accepts absolute PCM frames and an articulation weight. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback.",
+      "summary": "An additive vertex helper applies five sampled facial weights to a diagnostic rig. Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. The rig check compares recovered poses and preview seeks with continuous playback. Facial sampling accepts absolute PCM frames and an articulation weight. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback.",
       "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Offline Blender and OpenUSD tools compile documented subsets of one linear rig and timeline. General DCC import and production verification remain open.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
@@ -728,9 +728,11 @@
       "area": "assets",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The asset benchmark reports first draw and repeated camera passes with a bounded pipeline inventory. The sample replaces a panel under a held frame while checking retained frame and unchanged companion output. Its explicit street projection shares the trim texture upload. Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge. MaterialTextureBindings optionally binds 16 read-only color textures via a Tier 2 fragment argument buffer with a direct fallback.",
+      "summary": "A bounded offscreen walk tracks registered pipeline creation through material replacement. The asset benchmark reports first draw and repeated camera passes with a bounded pipeline inventory. The sample replaces a panel under a held frame while checking retained frame and unchanged companion output. Its explicit street projection shares the trim texture upload. Static mesh packs carry bounded mesh-local material handles, selected mapped material data and finite per-material normal strength. Callers can budget the renderer table before upload, and the asset report exposes both the budget and the charge. MaterialTextureBindings optionally binds 16 read-only color textures via a Tier 2 fragment argument buffer with a direct fallback.",
       "limitations": "Registered mesh textures can share identical renderer-local uploads. An independent opt-in reuses exact registered material pipelines within one renderer. A physical Metal test verifies in-flight draws across replacement of a whole renderer with a table that reuses a handle. There is no general reusable material registry, stable cross-asset handles, full extension support, or authoring/runtime lifecycle contract.",
       "evidence": [
+        "Tests/Rendering/StreamedPipelineTests.swift",
+        "Documentation/development/streamed-pipeline-route.md",
         "Sources/Render/MaterialTextureBindings.swift",
         "Tests/Rendering/MaterialBindingTests.swift",
         "Samples/NativeWindow/RouteInterior.swift",
@@ -810,9 +812,10 @@
       "area": "rendering",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The room compares a Metal two-sphere visibility mask, indexed CPU culling and CPU-selected geometric levels with direct draw references. The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. One camera can opt into V1 LOD hysteresis with 10% headroom for coarsening and immediate refinement. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
+      "summary": "An opt-in synthetic test compares repeated panels with whole-mesh LOD and checks origin shifts. The room compares a Metal two-sphere visibility mask, indexed CPU culling and CPU-selected geometric levels with direct draw references. The lab has opt-in CPU frustum references for selected static street instances and generic registered meshes; the generic snapshot renderer also selects among game-authored mesh levels using a bounded screen-space geometric-error policy. One camera can opt into V1 LOD hysteresis with 10% headroom for coarsening and immediate refinement. Generic direct and scheduled passes can reuse a renderer-bound CPU camera index for up to 65,536 instances, with scan fallback and a reported path flag.",
       "limitations": "Reusing an unchanged instance array avoids rebuilding the index. Equal arrays with distinct storage may require a full comparison. Motion, a different interpolation fraction or rebasing falls back to the scan. No general GPU visibility pipeline, occlusion, indirect rendering, automatic LOD generation or production workload qualification. Shadow selection remains independent.",
       "evidence": [
+        "Tests/Rendering/ClusterLODTests.swift",
         "Samples/NativeWindow/RoomVisibility.swift",
         "Sources/Render/StreetFrustum.swift",
         "Sources/Render/SceneSnapshotSubmissionPlan.swift",
@@ -943,9 +946,12 @@
       "area": "world",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness. A separate per-camera state can derive temporal haze, a rain signal and surface wetness.",
+      "summary": "Daylight and a synthetic tide share the weather clock. An optional lab capture compares three surface and haze states. Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness. A separate per-camera state can derive temporal haze, a rain signal and surface wetness.",
       "limitations": "Wind, audio, water and gameplay still need consumer integration. Continuous visual transitions in an authored interior and cross-device parity remain unverified.",
       "evidence": [
+        "Tests/Rendering/WeatherConsumerTests.swift",
+        "Tests/Unit/EnvironmentClockTests.swift",
+        "Documentation/development/playback-and-weather.md",
         "Sources/Core/EnvironmentTransition.swift",
         "Tests/Unit/EnvironmentTransitionTests.swift",
         "Sources/Render/StreetEnvironment.swift",
@@ -987,9 +993,12 @@
     {
       "id": "heightfield_tiles",
       "area": "geometry",
-      "summary": "The native offscreen lane checks one east 2:1 edge in both directions against emitted triangles and collision along its center. A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles. One edge can join a full aligned 2:1 neighbor. The rendered edge and surface queries share the same transition triangles.",
+      "summary": "A separate orthographic strip experiment compares normal, parallax and displaced surface queries without changing tile geometry. The native offscreen lane checks one east 2:1 edge in both directions against emitted triangles and collision along its center. A bounded halo grid produces an indexed terrain mesh with smooth vertex normals and local height and face-normal queries on the same triangles. One edge can join a full aligned 2:1 neighbor. The rendered edge and surface queries share the same transition triangles.",
       "limitations": "The game supplies shared samples and chooses LOD, neighbors, streaming and physics integration. Multiple transitioned edges, mixed corners and arbitrary ratios are unsupported.",
       "evidence": [
+        "Tests/Rendering/ReliefVolumeTests.swift",
+        "Sources/Render/ReliefProfile.swift",
+        "Documentation/development/relief-volume.md",
         "Samples/NativeWindow/RouteGround.swift",
         "Sources/Core/HeightfieldTile.swift",
         "Tests/Unit/HeightfieldTileTests.swift",
@@ -1036,9 +1045,10 @@
     {
       "id": "snapshot_atmosphere",
       "area": "atmosphere",
-      "summary": "The room replays enclosed and outdoor rain offscreen while environment presentation remains pending. Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading. Optional camera state smooths exposure, integrates wetting and drying separately, suppresses enclosed rain immediately and resets history on cuts.",
+      "summary": "A separate opt-in compute pass integrates a homogeneous box along supplied rays with one thin pane. The room replays enclosed and outdoor rain offscreen while environment presentation remains pending. Weather transitions and caller-provided daylight and exposure drive per-view distance haze and wet surface shading. Optional camera state smooths exposure, integrates wetting and drying separately, suppresses enclosed rain immediately and resets history on cuts.",
       "limitations": "One homogeneous setting applies to the entire view. The caller supplies enclosure and exposure. The rain signal does not render particles. Sky scattering and visual acceptance remain open.",
       "evidence": [
+        "Documentation/development/relief-volume.md",
         "Documentation/development/room-route.md",
         "Samples/NativeWindow/RoomAtmosphere.swift",
         "Sources/Core/SceneAtmosphere.swift",
@@ -1089,9 +1099,13 @@
       "area": "ui",
       "maturityLevel": 2,
       "maturity": "integrated",
-      "summary": "The opt-in AppKit snapshot overlay supports bounded HUD and menu text, named buttons, selection restoration, paging and high contrast. The interaction lab supplies pause, settings, control hints, remapping presets and timed crossing captions.",
+      "summary": "DialoguePlayback supplies branching caption timing, interrupted cursors and validated choice references to game-owned overlays. The opt-in AppKit snapshot overlay supports bounded HUD and menu text, named buttons, selection restoration, paging and high contrast. The interaction lab supplies pause, settings, control hints, remapping presets and timed crossing captions.",
       "limitations": "The menu stack supports eight levels with twelve rows per page and text scaling up to 150%. Captions, bindings and persistence are game-owned. AppKit output is separate from Metal capture. Offscreen checks do not establish visible native presentation, physical input latency or production accessibility.",
       "evidence": [
+        "Tests/Rendering/DialoguePlaybackTests.swift",
+        "Sources/Core/DialoguePlayback.swift",
+        "Tests/Rendering/DialogueAudioTests.swift",
+        "Documentation/development/playback-and-weather.md",
         "Sources/Platform/NativeSceneOverlay.swift",
         "Sources/Platform/NativeSceneSnapshotApp.swift",
         "Samples/NativeWindow/SnapshotInteractionLab.swift",
