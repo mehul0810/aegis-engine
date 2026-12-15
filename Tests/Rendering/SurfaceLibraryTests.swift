@@ -15,21 +15,26 @@ final class SurfaceLibraryTests: XCTestCase {
             float radius = i == 5 ? 0.f : .04f;
             if (i == 6) center.x = NAN;
             if (i == 7) center.x = 1.f;
-            float3 base = i >= 8 ? float3(0) : float3(1);
+            if (i >= 10 && i <= 20) {
+                center = float3(float(i-10)*.05f,.10f,0);
+                radius = .01f;
+            }
+            if (i >= 21) axis.x = i == 21 ? .00045f : .00055f;
+            float3 base = (i == 8 || i == 9) ? float3(0) : float3(1);
             float f0 = i == 8 ? .04f : (i == 9 ? .08f : 0.f);
             out[i] = float4(aegis::strip_direct(base,0,1,f0,n,n,center,axis,facing,radius),1);
         }
         """)
         let function = try XCTUnwrap(library.makeFunction(name: "stripProbe"))
         let pipeline = try gpu.makeComputePipelineState(function: function)
-        let buffer = try XCTUnwrap(gpu.makeBuffer(length: 10 * 16, options: .storageModeShared))
+        let buffer = try XCTUnwrap(gpu.makeBuffer(length: 23 * 16, options: .storageModeShared))
         let queue = try XCTUnwrap(gpu.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(buffer, offset: 0, index: 0)
-        encoder.dispatchThreads(.init(width: 10, height: 1, depth: 1),
-                                threadsPerThreadgroup: .init(width: 10, height: 1, depth: 1))
+        encoder.dispatchThreads(.init(width: 23, height: 1, depth: 1),
+                                threadsPerThreadgroup: .init(width: 23, height: 1, depth: 1))
         encoder.endEncoding()
         command.commit()
         command.waitUntilCompleted()
@@ -46,6 +51,23 @@ final class SurfaceLibraryTests: XCTestCase {
             }
             let expected = Float(sum / (4096 * Double.pi))
             XCTAssertEqual(samples[index].x, expected, accuracy: expected * 0.003)
+        }
+        // A nearby receiver must not resolve the quadrature nodes as lamps.
+        for index in 10...20 {
+            let offset = Double(index-10) * 0.05
+            var sum = 0.0
+            for i in 0..<4096 {
+                let x = (Double(i) + 0.5) / 4096 - 0.5 + offset
+                let squared = 0.01 + x*x
+                sum += 0.01 / (squared * (squared + 0.0001))
+            }
+            let expected = Float(sum / (4096 * Double.pi))
+            XCTAssertEqual(samples[index].x, expected, accuracy: expected * 0.01, "offset \(offset)")
+        }
+        // Angular widths just below and above the spatial fallback threshold.
+        let pointLimit = 1 / (Float.pi * 1.0016)
+        for index in 21...22 {
+            XCTAssertEqual(samples[index].x, pointLimit, accuracy: pointLimit * 0.003)
         }
         XCTAssertEqual(samples[0].x, samples[2].x, accuracy: 1e-6)
         for i in 3...6 { XCTAssertEqual(samples[i], SIMD4<Float>(0, 0, 0, 1)) }

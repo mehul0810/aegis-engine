@@ -578,9 +578,27 @@ static float3 strip_direct(float3 base, float metal, float roughness, float diel
         radius < 0.001f || dot(halfAxis, halfAxis) < 1e-8f) return 0;
     constexpr float nodes[] = {-0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f};
     constexpr float weights[] = {0.17392742f, 0.32607258f, 0.32607258f, 0.17392742f};
+    // Parameterize the segment by angle about the receiver. For axial
+    // offset x and softened perpendicular distance h, x = h*tan(theta)
+    // cancels the inverse square term: dx/(h*h+x*x) = dtheta/h.
+    float span = length(halfAxis);
+    if (!isfinite(span)) return 0;
+    float3 axis = halfAxis / span;
+    float along = dot(center,axis);
+    float3 perpendicular = center - along*axis;
+    float h = sqrt(dot(perpendicular,perpendicular) + radius*radius);
+    if (!isfinite(h) || !isfinite(along)) return 0;
+    float low = atan2(along-span,h), high = atan2(along+span,h);
+    // Keep spatial quadrature when subtracting distant angles loses precision.
+    bool angular = high-low > 0.001f;
+    float scale = 0.5f*(high-low)/(span*h);
     float3 result = 0;
     for (int j = 0; j < 4; ++j) {
         float3 delta = center + halfAxis * nodes[j];
+        if (angular) {
+            float theta = mix(low,high,0.5f*(nodes[j]+1.0f));
+            delta = perpendicular + axis * clamp(h*tan(theta), along-span, along+span);
+        }
         float d2 = dot(delta, delta);
         if (d2 < 1e-8f || !isfinite(d2)) continue;
         float inv = rsqrt(d2);
@@ -588,7 +606,8 @@ static float3 strip_direct(float3 base, float metal, float roughness, float diel
         float projected = saturate(-dot(facing, l));
         if (projected <= 0 || dot(n,l) <= 0) continue;
         float3 brdf = diffuser_direct(base, metal, roughness, dielectricF0, n, v, l, radius*inv);
-        result += brdf * (weights[j] * projected / (d2 + radius*radius));
+        float attenuation = angular ? scale : 1.0f/(d2 + radius*radius);
+        result += brdf * (weights[j] * projected * attenuation);
     }
     return result;
 }

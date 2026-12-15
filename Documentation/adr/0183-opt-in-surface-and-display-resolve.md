@@ -58,7 +58,9 @@ from receiver to centre, a perpendicular half-axis, the unit emitting
 normal and a radius in metres. Use receiver-relative metres throughout.
 The result includes both projected cosines and softened inverse-square
 attenuation. Multiply by the total on-axis intensity in linear RGB. Four
-fixed Gauss–Legendre samples distribute that intensity along the segment.
+fixed Gauss–Legendre samples integrate the segment in angle space, concentrating work near
+the receiver. For angular spans of 0.001 radians or less, sampling
+switches to distance along the segment to avoid cancellation.
 Nonfinite inputs, lengths below 0.2 mm and radii below 1 mm return black.
 The game owns light placement, intensity, masking and shadow visibility.
 
