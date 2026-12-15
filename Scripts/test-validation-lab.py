@@ -21,6 +21,21 @@ class LabTests(unittest.TestCase):
         self.assertFalse(lab.matches_gate("temporal", dict(gate, version="2")))
         self.assertFalse(lab.matches_gate("temporal", dict(gate, kind="offline_tool")))
 
+    def test_only_join_matching_consumer_workloads(self):
+        revision = "1" * 40
+        row = dict(consumer="missing")
+        record = dict(workload=lab.consumer_gate("weather"), engineRevision="2" * 40,
+                      consumer=dict(revision="3" * 40), evidence=[])
+        lab.attach_consumer(row, "materials", revision, record)
+        self.assertEqual(row, {"consumer": "missing"})
+        with self.assertRaisesRegex(ValueError, "mixed revisions"):
+            lab.attach_consumer(row, "weather", revision, record)
+        self.assertEqual(row, {"consumer": "missing"})
+        record["engineRevision"] = revision
+        lab.attach_consumer(row, "weather", revision, record)
+        self.assertEqual(row["consumer"], "pass")
+        self.assertEqual(row["consumerPin"], record["consumer"])
+
     def test_matrix_separates_lab_and_consumer(self):
         revision = "a" * 40
         item = lab.CATALOG["temporal"]

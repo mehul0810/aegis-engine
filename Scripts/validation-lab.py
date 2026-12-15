@@ -209,6 +209,16 @@ def matches_gate(name, workload):
     return all(workload.get(k) == v for k, v in consumer_gate(name).items())
 
 
+def attach_consumer(row, name, revision, qualification):
+    # A capability can be qualified for a different workload than this lab row.
+    if not matches_gate(name, qualification["workload"]):
+        return
+    if qualification["engineRevision"] != revision:
+        raise ValueError("mixed revisions")
+    row.update(consumer="pass", consumerPin=qualification["consumer"],
+               workload=qualification["workload"], evidence=qualification["evidence"])
+
+
 def matrix(data, revision):
     import re
     import runpy
@@ -254,13 +264,7 @@ def matrix(data, revision):
         row = dict(id=name, capability=cap["id"], issue=item["issue"], lab=state,
                    consumer="missing", requiredWorkload=consumer_gate(name), diagnostic=record)
         if cap["maturityLevel"] == 3:
-            qualification = cap["qualification"]
-            if qualification["engineRevision"] != revision:
-                raise ValueError("mixed revisions")
-            if matches_gate(name, qualification["workload"]):
-                row["consumer"] = "pass"
-            row.update(consumerPin=qualification["consumer"],
-                       workload=qualification["workload"], evidence=qualification["evidence"])
+            attach_consumer(row, name, revision, cap["qualification"])
         rows.append(row)
     return dict(schemaVersion=1, revision=revision, receiptSHA256=digest(data),
                 catalogSHA256=receipt["catalogSHA256"], device=receipt["device"], rows=rows)

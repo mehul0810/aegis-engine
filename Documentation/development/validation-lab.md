@@ -80,7 +80,10 @@ Blocked or unavailable work is skipped, absent work is missing, unsupported hard
 is separate, and failed or timed-out work reports fail. Exit zero means the report
 was generated. The consumer column covers the capability's separately reviewed scope
 and workload only. It requires a validated Level 3 registry record at this revision.
-Run python3 Scripts/validate-capabilities.py for individual registry failures.
+Records for other workload IDs, versions or kinds leave the consumer column
+missing and contribute no evidence. A matching workload with a different engine
+revision rejects the report. Run python3 Scripts/validate-capabilities.py for
+individual registry failures.
 No lab receipt authenticates a binary build or substitutes for physical capture,
 replay or independent game review.
 
