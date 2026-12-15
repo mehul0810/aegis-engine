@@ -237,6 +237,8 @@ class CapabilityRegistryTests(unittest.TestCase):
             "camera_occluder_local_origin", "heightfield_normal",
             "rectangular_opening_diffuse_visibility", "queued_hdr_lighting_lookup",
             "platform_capability_detection", "engine_lifecycle", "bounded_checkpoint_store",
+            "environment_simulation", "snapshot_atmosphere", "generic_world_streaming",
+            "pbr_materials_and_hdr",
         }
         entries = self.document["capabilities"]
         self.assertEqual({e["id"] for e in entries if e["maturityLevel"] == 3}, reviewed)

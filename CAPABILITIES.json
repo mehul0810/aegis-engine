@@ -1106,11 +1106,182 @@
         "Documentation/adr/0178-versioned-runtime-normal-strength.md",
         "Documentation/adr/0180-bounded-gltf-clearcoat-reference.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "static_mesh_and_material_pack"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "pbr_materials_and_hdr",
+        "supportedScope": "Bounded surface library strip illumination for a dielectric and a metal at four view angles, plus the default linear HDR to sRGB resolve in a 1024 x 576 offscreen consumer. Dense spatial reference shares the diffuser BRDF.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+        },
+        "workload": {
+          "id": "strip_sdr",
+          "version": "1.0",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T09:16:35Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Shipped AEGIS strip light response matches independent integration within 3% or .001 absolute for dielectric and metal, four views",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Real AEGIS SDR resolve with wrong attachment rejection then valid output, 8 repeatable frames in each of two processes",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "pbr_materials_and_hdr_functional_v1",
+          "sha256": "9b7cd46c27eb7c28ac5560e28c08abb5faef49b431d93f155bb60b95aed2e541"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "1a4afa23f8442fb9c43ca5d062586d0348d0ad3018861235a7e9cee1e04fde98",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "workloadId": "strip_sdr",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "5aae851a04cb13075e3b0e23011d4be9e71f029fa4f856199fd8f6eee965e9fb",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "outputMode": "offscreen_sdr",
+            "resultSha256": "96a9aba1fef9c9760f54110bc566bafec6e999a2e3a3686724ef4bdf17457fbd",
+            "workloadId": "strip_sdr",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_sdr",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "runEvidenceSha256": "5aae851a04cb13075e3b0e23011d4be9e71f029fa4f856199fd8f6eee965e9fb",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "96a9aba1fef9c9760f54110bc566bafec6e999a2e3a3686724ef4bdf17457fbd"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Wrong SDR output format rejected",
+            "recovery": "Correct attachment on the same command produced reference sRGB bytes",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T09:22:54Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No general BRDF validation, calibrated art, HDR display, automatic exposure, full snapshot path or physical presentation."
+          }
+        ]
+      }
     },
     {
       "id": "screen_space_contact_occlusion",
@@ -1222,14 +1393,185 @@
         "Tests/Rendering/NativeStreetMeshStreamTests.swift",
         "Samples/NativeWindow/ContinuityRoute.swift"
       ],
-      "maturityLevel": 2,
-      "maturity": "integrated",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "large_world_position_math",
         "job_system",
         "entity_component_system",
         "resource_accounting_and_residency"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "generic_world_streaming",
+        "supportedScope": "Synchronous WorldSectorWindow for a staged 5 by 5 ground vertex ring. Each slot reserves 8 MiB. Checked 600 authored batches, a two-way boundary control and 14 offscreen survey checkpoints.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+        },
+        "workload": {
+          "id": "regional_ground",
+          "version": "1.0",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T09:16:35Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Two-way 5x5 ground window, <=25 sectors with <=8 MiB vertex reservation each, retained IDs reused",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Injected missing sector leaves original window intact, valid retry succeeds; release survey matches all 14 sector counts and geometry byte totals",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "generic_world_streaming_functional_v1",
+          "sha256": "916532c1c6c4d50984e13da2217f35fead52a09ea6a2acd59ed8846d3b370705"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "1a4afa23f8442fb9c43ca5d062586d0348d0ad3018861235a7e9cee1e04fde98",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "workloadId": "regional_ground",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "578f9f25c439446aaa9a466c59a4b36c6c7390f22b4997d3d30c4d7b595c9e07",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "outputMode": "offscreen_ground",
+            "resultSha256": "c09077302c45f4af4c207a4f74e41347eacac24aa6bf9c2802b7fbcf6b467a65",
+            "workloadId": "regional_ground",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_ground",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "runEvidenceSha256": "578f9f25c439446aaa9a466c59a4b36c6c7390f22b4997d3d30c4d7b595c9e07",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "c09077302c45f4af4c207a4f74e41347eacac24aa6bf9c2802b7fbcf6b467a65"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Injected failure on the fifth incoming sector after four staged uploads",
+            "recovery": "Original IDs intact, retry and reverse crossing each loaded only five missing sectors",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T09:22:54Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Ground only. Excludes combined staging peak, renderer retirement, rocks, navigation, collision, asynchronous loading and physical presentation."
+          }
+        ]
+      }
     },
     {
       "id": "large_world_position_math",
@@ -2847,8 +3189,8 @@
     {
       "id": "environment_simulation",
       "area": "world",
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "summary": "The optional room replay drives daylight, a water plane, a reed, offline rain sound and vehicle drag from the same weather clock. An optional lab capture compares three surface and haze states. Core can sample a single version 1 environment transition at caller-supplied simulation time. The fixture covers time of day, horizontal wind, rain intensity and surface wetness. A separate per-camera state can derive temporal haze, a rain signal and surface wetness.",
       "limitations": "The room uses synthetic checkpoints, a single reed and an offline noise mix. Continuous visual transitions in an authored interior and cross-device parity remain unverified.",
       "evidence": [
@@ -2867,7 +3209,178 @@
         "Tests/Unit/SceneAtmosphereExposureTests.swift",
         "Documentation/development/snapshot-recovery-evidence.md"
       ],
-      "dependencies": []
+      "dependencies": [],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "environment_simulation",
+        "supportedScope": "One 180 s shower sampled with 250 ms EnvironmentTransition segments. The phone, rain draw and wet-road controls share interpolated weather. Checked at 125 ms against the authored curves and a second 62.5 ms schedule.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+        },
+        "workload": {
+          "id": "authored_shower",
+          "version": "1.0",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T09:16:35Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "180 s authored loop at 250 ms intervals, rain and wetness within .002 of smoothstep, exact repeated schedule",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Phone agrees at dry, storm and residual wetness; nonfinite time ignored, clean wrap",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "environment_simulation_functional_v1",
+          "sha256": "f0795f0b38294acc36d58480bf0f5e4e7597a397560c6da904c3b478a72f44fb"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "1a4afa23f8442fb9c43ca5d062586d0348d0ad3018861235a7e9cee1e04fde98",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "workloadId": "authored_shower",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "16c192cb90d6b1d41768e8490b7d5e6dbcc4c8720576f6d7878add2ae8ab4f22",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "outputMode": "weather_replay",
+            "resultSha256": "540397d9c7ab7fd99abbdf20786fb3c06dda457ff07cbb48bfb2729256a456e2",
+            "workloadId": "authored_shower",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "weather_replay",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "runEvidenceSha256": "16c192cb90d6b1d41768e8490b7d5e6dbcc4c8720576f6d7878add2ae8ab4f22",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "540397d9c7ab7fd99abbdf20786fb3c06dda457ff07cbb48bfb2729256a456e2"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Nonfinite elapsed time ignored",
+            "recovery": "Subsequent valid advances matched replay and wrapped cleanly",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T09:22:54Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "No audio synchronization, general climate model, long-session precision or physical presentation."
+          }
+        ]
+      }
     },
     {
       "id": "snapshot_working_set",
@@ -2969,12 +3482,183 @@
         "Benchmarks/GPU/SceneEnvironmentReference.swift",
         "Documentation/development/snapshot-recovery-evidence.md"
       ],
-      "maturityLevel": 1,
-      "maturity": "experimental",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
       "dependencies": [
         "generic_scene_render_snapshots",
         "environment_simulation"
-      ]
+      ],
+      "qualification": {
+        "schemaVersion": 1,
+        "capabilityId": "snapshot_atmosphere",
+        "supportedScope": "Lowland SceneAtmosphereProfile samples supply the consumer shader with linear haze and extinction plus surface wetness. Checked at four distances in clear, storm and residual-wet states, with 1024 x 576 offscreen views.",
+        "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+        "consumer": {
+          "id": "independent_playable_scene",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+        },
+        "workload": {
+          "id": "lowland_air",
+          "version": "1.0",
+          "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+          "kind": "runtime"
+        },
+        "acceptanceBudgets": {
+          "frozen": true,
+          "frozenAtUTC": "2026-12-15T09:16:35Z",
+          "gates": [
+            {
+              "comparison": "lte",
+              "criterion": "Lowland clear and storm 0.0033 and 0.0048 per metre, CPU vs GPU RGB within .0005 at 0/10/100/500 m, wetness independent of rain",
+              "id": "check0",
+              "threshold": 0,
+              "unit": "failures"
+            },
+            {
+              "comparison": "lte",
+              "criterion": "Invalid exposure rejected then valid probe succeeds; real wet road pixel test and eight production route frames",
+              "id": "check1",
+              "threshold": 0,
+              "unit": "failures"
+            }
+          ],
+          "id": "snapshot_atmosphere_functional_v1",
+          "sha256": "1565d81d69b43a03e8f88c7602a23d1af49013d5fe4082f2ce64cc4963ddc0a5"
+        },
+        "evidence": [
+          {
+            "id": "engine_build_evidence",
+            "role": "engine_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Linked modules and exact engine dependency in release build manifest.",
+            "kind": "private_summary",
+            "revision": "126c867e1b18c168f503f93791c42c46dc566b5d"
+          },
+          {
+            "id": "consumer_build_evidence",
+            "role": "consumer_build",
+            "sha256": "90d3c36c0e496251785f2c33cbdb54466969c54eb1d2a14242e8224bf0ab21ac",
+            "summary": "Release executable, test binary and locked dependencies.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde"
+          },
+          {
+            "id": "workload_evidence",
+            "role": "workload",
+            "sha256": "1a4afa23f8442fb9c43ca5d062586d0348d0ad3018861235a7e9cee1e04fde98",
+            "summary": "Bounded consumer replay, assets, and measured controls.",
+            "kind": "private_summary",
+            "revision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "workloadId": "lowland_air",
+            "workloadVersion": "1.0"
+          },
+          {
+            "id": "hardware_report_evidence",
+            "role": "hardware_report",
+            "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+            "summary": "Physical host snapshot.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional"
+          },
+          {
+            "id": "runtime_run_evidence",
+            "role": "runtime_run",
+            "sha256": "a5c25c7ddde71191f03668252bf45d31fd48006264da64f2478866af8b8efbc4",
+            "summary": "Scoped offscreen consumer and functional controls.",
+            "kind": "private_summary",
+            "tier": "m1_max_32gb_functional",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "engineRevision": "126c867e1b18c168f503f93791c42c46dc566b5d",
+            "consumerRevision": "c9a56ce6bf38886f8456e82432314600f19ccbde",
+            "outputMode": "offscreen_air",
+            "resultSha256": "f9fd29a23dc33c78ea19d38eaac8396445988c1bed58a44b6d4c88e0ce68a659",
+            "workloadId": "lowland_air",
+            "workloadVersion": "1.0"
+          }
+        ],
+        "requiredTiers": [
+          "m1_max_32gb_functional"
+        ],
+        "tierResults": [
+          {
+            "tier": "m1_max_32gb_functional",
+            "testedHardware": "Apple M1 Max, 32 GiB, macOS 27.0.1",
+            "outputMode": "offscreen_air",
+            "capturedAtUTC": "2026-12-15T09:21:13Z",
+            "runEvidenceSha256": "a5c25c7ddde71191f03668252bf45d31fd48006264da64f2478866af8b8efbc4",
+            "result": "passed",
+            "hardwareReport": {
+              "sha256": "54adc98f4edad858b2fae29f0d043fdfcccb8ee2a938b620f9ba67483127d5dd",
+              "report": {
+                "activeLogicalCPUCount": 10,
+                "gpu": {
+                  "maximumBufferBytes": 20100448256,
+                  "name": "Apple M1 Max",
+                  "recommendedWorkingSetBytes": 26800603136,
+                  "supportedFamilies": [
+                    "apple7",
+                    "metal3",
+                    "metal4"
+                  ],
+                  "supportsMetal4FXSpatial": true,
+                  "supportsMetal4FXTemporal": true,
+                  "supportsMetal4Family": true,
+                  "supportsMetalFXSpatial": true,
+                  "supportsMetalFXTemporal": true,
+                  "supportsRayTracingAPI": true,
+                  "unifiedMemory": true
+                },
+                "macOSVersion": "27.0.1",
+                "physicalMemoryBytes": 34359738368,
+                "schemaVersion": 2,
+                "thermalState": "nominal"
+              }
+            },
+            "gateResults": [
+              {
+                "id": "check0",
+                "status": "passed"
+              },
+              {
+                "id": "check1",
+                "status": "passed"
+              }
+            ],
+            "measurements": [
+              {
+                "id": "check0",
+                "unit": "failures",
+                "value": 0
+              },
+              {
+                "id": "check1",
+                "unit": "failures",
+                "value": 0
+              }
+            ],
+            "resultSha256": "f9fd29a23dc33c78ea19d38eaac8396445988c1bed58a44b6d4c88e0ce68a659"
+          }
+        ],
+        "failureRecoveryChecks": [
+          {
+            "id": "adverse_input",
+            "failure": "Invalid exposure rejected",
+            "recovery": "Valid profile samples matched Metal transmission and the wet-road test passed",
+            "result": "passed"
+          }
+        ],
+        "review": {
+          "decision": "approved",
+          "reviewer": "Independent Codex reviewer /root/review_light",
+          "reviewedAtUTC": "2026-12-15T09:22:54Z"
+        },
+        "exclusions": [
+          {
+            "id": "scope_limits",
+            "reason": "Consumer shader, outdoor exposure and homogeneous lowland haze only. No generic snapshot renderer, enclosure transition, sky scattering, visual sign-off or presentation."
+          }
+        ]
+      }
     },
     {
       "id": "native_snapshot_input",
