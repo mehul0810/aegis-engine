@@ -152,6 +152,12 @@ public final class StreetRenderer {
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
     public let meshPipelines: SceneMeshPipelineStatistics
+    // Setup statistics above stay immutable. Read this on the renderer's owning
+    // executor to include pipeline requests from later, possibly refused uploads.
+    private var replacementPipelineCounts: (() -> SceneMeshPipelineStatistics)?
+    package var liveMeshPipelines: SceneMeshPipelineStatistics {
+        replacementPipelineCounts?() ?? meshPipelines
+    }
     private let skinnedMesh: (handle: SceneMeshResourceTable.Handle, pass: SkinDeformationPass)?
     private let pointLight: ScenePointLight?
     private let instancedPalette: InstancedMaterialPalette?
@@ -520,6 +526,7 @@ public final class StreetRenderer {
         instanceCount = props.count
         if let meshTable, meshTable.allowsOffscreenReplacement {
             let share = meshTable.shareIdenticalTextures
+            replacementPipelineCounts = { registeredPipelines.statistics }
             uploadReplacementMesh = { source in
                 // A replacement shares textures within its upload only. The live
                 // materials own texture storage, with no cache retaining retired maps.

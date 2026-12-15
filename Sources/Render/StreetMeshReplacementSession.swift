@@ -86,6 +86,7 @@ package final class StreetMeshReplacementSession {
         guard (try? residencyBudget.retireResidents(retiring)) == true else { throw Rejection.meshBudgetExceeded }
     }
 
+    package var liveMeshPipelines: SceneMeshPipelineStatistics { renderer.liveMeshPipelines }
     package var installedHandles: Set<SceneMeshResourceTable.Handle> { Set(meshCharges.keys) }
 
     package func canSubmit() -> Bool {
