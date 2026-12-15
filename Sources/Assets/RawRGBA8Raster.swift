@@ -25,3 +25,28 @@ public enum RawRGBA8Raster {
         }
     }
 }
+
+/// One external, square RGBA8 source. The budget covers logical texel payload
+/// for all levels, excluding staging, alignment and driver allocations.
+public struct MipmappedRGBA8Source: Sendable {
+    public let edge: Int
+    public let mipBytes: Int
+
+    public init?(edge: Int, maximumMipBytes: Int) {
+        guard (1...4096).contains(edge), edge.nonzeroBitCount == 1 else { return nil }
+        var size = edge
+        var total = 0
+        while size > 0 {
+            total += size * size * 4
+            size /= 2
+        }
+        guard total <= maximumMipBytes else { return nil }
+        self.edge = edge
+        self.mipBytes = total
+    }
+
+    public func readBase(from url: URL) throws -> Data {
+        let size = edge * edge * 4
+        return try BoundedAssetFile.read(url, maximumBytes: size, exactBytes: size)
+    }
+}

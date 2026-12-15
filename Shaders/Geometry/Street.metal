@@ -527,6 +527,20 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// Rigid orientation from three non-collinear landmarks. A collapsed or
+// nonfinite frame returns zero so callers can fall back to a model basis.
+static float3x3 landmark_basis(float3 origin, float3 right, float3 above) {
+    float3 x=right-origin, y=above-origin;
+    float xx=dot(x,x), yy=dot(y,y);
+    if (!all(isfinite(float2(xx,yy))) || min(xx,yy)<1.e-10f) return float3x3(0.f);
+    x*=rsqrt(xx);
+    float3 z=cross(x,y*rsqrt(yy));
+    float zz=dot(z,z);
+    if (!(zz>1.e-6f)) return float3x3(0.f);
+    z*=rsqrt(zz);
+    return float3x3(x,cross(z,x),z);
+}
+
 // Radial masks in iris radii. Filter the pupil and outer ring over the
 // projected pixel footprint. The third channel masks iris pigment.
 static float3 iris_weights(float radius, float pupil, float footprint) {

@@ -4,6 +4,26 @@ import Foundation
 import XCTest
 
 final class RawRGBA8RasterTests: XCTestCase {
+    func testSeparateMipBudgetAndRecovery() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("level.rgba")
+        for edge in [Int.min, 0, 3, 4097, Int.max] {
+            XCTAssertNil(MipmappedRGBA8Source(edge: edge, maximumMipBytes: .max))
+        }
+        XCTAssertNil(MipmappedRGBA8Source(edge: 4096, maximumMipBytes: 89_478_483))
+        XCTAssertEqual(MipmappedRGBA8Source(edge: 4096, maximumMipBytes: .max)?.mipBytes, 89_478_484)
+        XCTAssertEqual(RawRGBA8Raster.maximumDimension, 1024)
+        let source = try XCTUnwrap(MipmappedRGBA8Source(edge: 2, maximumMipBytes: 20))
+        for count in [15, 17] {
+            try Data(repeating: 1, count: count).write(to: url)
+            XCTAssertThrowsError(try source.readBase(from: url))
+        }
+        let valid = Data(repeating: 42, count: 16)
+        try valid.write(to: url)
+        XCTAssertEqual(try source.readBase(from: url), valid)
+    }
+
     func testReadsArbitraryChannelsAndIndependentDimensions() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

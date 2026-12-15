@@ -50,10 +50,15 @@ final class InteriorResponseTests: XCTestCase {
             p[37] = float4(aegis::fiber_lobes(.045,.4).x,aegis::fiber_lobes(-.21,.4).y,aegis::fiber_lobes(.10,0).x,aegis::fiber_lobes(-.10,0).x);
             p[38] = float4(aegis::fiber_lobes(NAN,.5),aegis::fiber_lobes(3,.4));
             p[31] = float4(aegis::edge_bulge(x,y,float3(NAN),.004),1);
+            float3x3 frame=aegis::landmark_basis(z,z+2*y,z+y-3*x);
+            p[39]=float4(frame*float3(1,2,3),1);
+            p[40]=float4(aegis::landmark_basis(x,x,y)[0],1);
+            p[41]=float4(aegis::landmark_basis(x,2*x,3*x)[1],1);
+            p[42]=float4(aegis::landmark_basis(x,float3(NAN),y)[2],1);
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 39 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 43 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -65,7 +70,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 39)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 43)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -78,9 +83,10 @@ final class InteriorResponseTests: XCTestCase {
             [0.342105,0.212598,0.115044,1], [0.5,0.5,0.5,1], [0,0,0,1],
             [1.05,1.05,1.05,1], SIMD4(repeating: 1), SIMD4(repeating: 1),
             [0,0.004,0,1], [0,0.004,0,1], [0,0,0,1], [0,0,0,1], [0,0,0,1],
-            [1,0,0,1], [0,1,0,1], [0,0,1,1], [0,0.5,0,1], [0,0,0,1], [1,1,0.5,0.5], .zero
+            [1,0,0,1], [0,1,0,1], [0,0,1,1], [0,0.5,0,1], [0,0,0,1], [1,1,0.5,0.5], .zero,
+            [-2,1,3,1], [0,0,0,1], [0,0,0,1], [0,0,0,1]
         ]
-        XCTAssertEqual(expected.count, 30)
+        XCTAssertEqual(expected.count, 34)
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {
                 XCTAssertEqual(p[9+i][lane], value[lane], accuracy: 0.0001)
