@@ -34,8 +34,8 @@ elif (os.environ.get("GITHUB_EVENT_NAME") == "push" and
 
 
 def pacing_budget_available(commit_age):
-    # For immediate pushes, commit age also charges the queue and checkout against verify.yml's
-    # 15-minute job. Keep 30 seconds for the remaining CLI checks and cleanup.
+    # Keep the original 15-minute replay admission window, including queue
+    # and checkout, even when the overall verification job has extra time.
     return 0 <= commit_age <= 15 * 60 - PACED_TIMEOUT - 30
 
 

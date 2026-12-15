@@ -404,7 +404,9 @@ The existing demo test on the evidence branch accepts the push trailer
 digests. On immediate hosted pushes, the paced check uses commit age as a
 conservative estimate including queue time. It reports an explicit skip if
 the age is negative or exceeds 665 seconds, leaving the process timeout and
-30 seconds for other checks within the 15-minute job. A skip supplies no
+30 seconds for other checks within the original 15-minute replay window.
+The 25-minute verification job allows time for the separate consumer builds
+and asset checks. The replay deadline stays unchanged. A skip supplies no
 pacing result.
 
 ### Fixed-step route and draw diagnostics
