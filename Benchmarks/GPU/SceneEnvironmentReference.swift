@@ -126,7 +126,7 @@ func runSceneEnvironmentReference() throws {
         // Each frozen checkpoint is rendered twice so motion is never compared across frames.
         guard let clearWeather = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
                                                      rainPermille: 0, wetnessPermille: 0),
-              let stormWeather = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
+              let stormWeather = EnvironmentWeather(windXCentimetersPerSecond: 600, windZCentimetersPerSecond: 0,
                                                      rainPermille: 1000, wetnessPermille: 1000),
               let transition = EnvironmentTransition(startMillisecondOfDay: 43_200_000, durationMilliseconds: 1000,
                                                        from: clearWeather, to: stormWeather),
@@ -145,6 +145,32 @@ func runSceneEnvironmentReference() throws {
             (0.6, 0, 1, true, 2, false), (-0.3, 0, 1, true, 0, true),
             (0, 1, 1, false, 0, true)
         ]
+        // Explicit diagnostic output only. Keep the normal profile report byte-compatible.
+        if ProcessInfo.processInfo.environment["AEGIS_CAPTURE_WEATHER"] == "1" {
+            guard let damp = EnvironmentWeather(windXCentimetersPerSecond: 300,
+                    windZCentimetersPerSecond: 0, rainPermille: 0, wetnessPermille: 1000),
+                  let drying = EnvironmentTransition(startMillisecondOfDay: 43_200_000,
+                    durationMilliseconds: 1000, from: clearWeather, to: damp)
+            else { throw SceneEnvironmentReferenceError.fixture }
+            var hashes = Set<String>()
+            for (name, state) in [("dry", transition.sample(elapsedMilliseconds: 0)),
+                                  ("wet", drying.sample(elapsedMilliseconds: 1000)), ("storm", stormState)] {
+                guard let haze = weatherProfile.sample(state: state, outdoorExposure: 1,
+                        daylight: state.daylightFraction),
+                      let water = state.tideOffsetMeters(amplitude: 1)
+                else { throw SceneEnvironmentReferenceError.fixture }
+                let scene = try snapshot(count: 0, haze: haze)
+                let pixels = try capture(scene)
+                guard pixels == (try capture(scene)), hashes.insert(digest(pixels)).inserted else {
+                    throw SceneEnvironmentReferenceError.image("weather replay or separation failed")
+                }
+                for _ in 0..<5 { _ = try render(scene, capture: false) }
+                let timings = try (0..<30).map { _ in try render(scene, capture: false).1 }
+                guard let stats = FrameStatistics(milliseconds: timings), stats.p95Milliseconds < 33.34
+                else { throw SceneEnvironmentReferenceError.timing }
+                print("weather=\(name) gpuP95MS=\(stats.p95Milliseconds) windXcm=\(state.weather.windXCentimetersPerSecond) tideM=\(water) rainPermille=\(state.weather.rainPermille) hash=\(digest(pixels)) bgra=\(Data(pixels).base64EncodedString())")
+            }
+        }
         var weatherImages: [[UInt8]] = []
         for (index, entry) in checkpoints.enumerated() {
             let (x, daylight, outdoorExposure, enclosed, elapsed, cut) = entry

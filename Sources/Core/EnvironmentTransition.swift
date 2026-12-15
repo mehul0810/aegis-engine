@@ -68,3 +68,18 @@ public struct EnvironmentTransition: Sendable {
         return EnvironmentState(millisecondOfDay: time, weather: weather)
     }
 }
+
+extension EnvironmentState {
+    /// Synthetic day with sunrise at 06:00, noon peak and sunset at 18:00.
+    public var daylightFraction: Float {
+        max(0, 1 - Float(abs(millisecondOfDay - 43_200_000)) / 21_600_000)
+    }
+
+    /// Triangular tide relative to a game-owned datum, two cycles per day.
+    /// Amplitude is a local displacement in metres, independent of world size.
+    public func tideOffsetMeters(amplitude: Double) -> Double? {
+        guard (0...100).contains(amplitude) else { return nil }
+        let phase = millisecondOfDay % 43_200_000
+        return amplitude * (1 - Double(abs(phase - 21_600_000)) / 10_800_000)
+    }
+}
