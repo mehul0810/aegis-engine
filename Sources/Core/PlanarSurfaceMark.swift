@@ -32,12 +32,22 @@ public struct PlanarSurfaceMark: Sendable {
     /// Expired, fully clipped or invalid marks submit no geometry.
     public func placement(at tick: UInt64, receiverSize: SIMD2<Float>,
                           linearAlbedo: SIMD3<Float>) -> Placement? {
+        placement(at: tick, offset: .zero, receiverSize: receiverSize, linearAlbedo: linearAlbedo)
+    }
+
+    /// A caller can replay an independently moving mark by supplying its
+    /// absolute displacement from the authored rectangle, in local metres.
+    /// Translation precedes clipping, so previously clipped edges may reappear.
+    public func placement(at tick: UInt64, offset: SIMD2<Float>, receiverSize: SIMD2<Float>,
+                          linearAlbedo: SIMD3<Float>) -> Placement? {
         guard lifetime.contains(tick), opacity > 0,
               (0..<2).allSatisfy({ receiverSize[$0].isFinite && receiverSize[$0] > 0 }),
               (0..<3).allSatisfy({ (0...1).contains(linearAlbedo[$0]) }) else { return nil }
         let half = receiverSize * 0.5
-        let lower = simd_max(minimum, -half)
-        let size = simd_min(maximum, half) - lower
+        let first = minimum + offset, last = maximum + offset
+        guard first.x.isFinite, first.y.isFinite, last.x.isFinite, last.y.isFinite else { return nil }
+        let lower = simd_max(first, -half)
+        let size = simd_min(last, half) - lower
         guard size.x > 0, size.y > 0 else { return nil }
         return Placement(center: lower + size * 0.5, size: size,
                          linearColor: linearAlbedo * (1 - opacity) + color * opacity)
