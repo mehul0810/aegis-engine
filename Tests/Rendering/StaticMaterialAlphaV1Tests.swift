@@ -12,6 +12,13 @@ final class StaticMaterialAlphaV1Tests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
     }
 
+    func testZeroCutoffKeepsColorEvenAtZeroAlpha() throws {
+        let image: [UInt8] = [255, 0, 0, 0, 255, 0, 0, 0]
+        let levels = try XCTUnwrap(MaterialMipChain.makeCutout(width: 2, height: 1, rgba: image,
+                                                               cutoff: 0, factor: 0))
+        XCTAssertEqual(levels.last?.rgba, [255, 0, 0, 0])
+    }
+
     func testGrilleCoverageUsesLinearAlpha() throws {
         let root = try fixture("AlphaMaskV1/grille.gltf")
         let materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
@@ -52,6 +59,41 @@ final class StaticMaterialAlphaV1Tests: XCTestCase {
         }
         XCTAssertEqual(levels.map { $0.width * $0.height }, [16, 4, 1])
         XCTAssertEqual(survivors, [8, 4, 1], "The ordinary mip chain closes both gaps at the first reduction.")
+
+        // Use the fixture's actual alpha bytes with a straight, constant RGB.
+        let straight: [UInt8] = samples.flatMap { a -> [UInt8] in [17, 42, 255, a] }
+        let mask = try XCTUnwrap(MaterialMipChain.makeCutout(width: 4, height: 4, rgba: straight,
+                                                             cutoff: 0.5, factor: 1))
+        XCTAssertEqual(mask.first?.rgba, straight)
+        XCTAssertEqual(mask.map { level in
+            stride(from: 3, to: level.rgba.count, by: 4).map { alpha.covers(alphaByte: level.rgba[$0]) }
+        }, [Array(repeating: expectedRow, count: 4).flatMap { $0 }, expectedRow, [true]])
+    }
+
+    func testCutoutReductionRejectsInvalidInputAndIgnoresHiddenColor() throws {
+        let pixels: [UInt8] = [255, 0, 0, 255, 0, 0, 255, 0]
+        func reduce(_ cutoff: Double, _ factor: Double) -> [MaterialMipChain.Level]? {
+            MaterialMipChain.makeCutout(width: 2, height: 1, rgba: pixels, cutoff: cutoff, factor: factor)
+        }
+        XCTAssertNil(reduce(.nan, 1))
+        XCTAssertNil(reduce(-1, 1))
+        XCTAssertNil(reduce(1, .infinity))
+        XCTAssertNil(MaterialMipChain.makeCutout(width: 2, height: 2, rgba: pixels, cutoff: 0.5, factor: 1))
+        XCTAssertEqual(try XCTUnwrap(reduce(0.5, 0.5)?.last).rgba, [255, 0, 0, 255])
+        XCTAssertEqual(try XCTUnwrap(reduce(0, 0)?.last).rgba, [188, 0, 188, 128])
+        XCTAssertEqual(try XCTUnwrap(reduce(1.5, 1)?.last).rgba, [255, 0, 0, 128])
+    }
+
+    func testOddCutoutCountsRoundFromBaseWithoutDrift() throws {
+        for n in 0...35 {
+            let pixels: [UInt8] = (0..<35).flatMap { i -> [UInt8] in [0, 255, 0, i < n ? 255 : 0] }
+            let levels = try XCTUnwrap(MaterialMipChain.makeCutout(width: 7, height: 5, rgba: pixels,
+                                                                    cutoff: 0.5, factor: 1))
+            for level in levels {
+                let count = stride(from: 3, to: level.rgba.count, by: 4).filter { level.rgba[$0] >= 128 }.count
+                XCTAssertEqual(count, Int((Double(n * level.width * level.height) / 35).rounded()))
+            }
+        }
     }
 
     func testCutoffAndFactorBoundaries() throws {

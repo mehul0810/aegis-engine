@@ -19,3 +19,20 @@ The original grille in `Tests/Fixtures/AlphaMaskV1/grille.gltf` uses the bounded
 An opaque control with the same geometry, UVs and RGB and with all alpha bytes set to 255 compiled to both V5 JSON and binary v2. The masked source stopped with the expected diagnostic before either output file was created.
 
 The next gate is a reviewed pack revision that round-trips the mode, cutoff, factor and straight-alpha base-color image, rejects unknown versions and continues to read legacy packs as opaque. The existing opaque image decoder draws into premultiplied RGB. A mask decoder must verify straight RGB and linear alpha separately, including partially transparent pixels. Keep mask packs out of opaque-only consumers until they can select a depth-writing cutout pipeline. Then compare the grille and its opaque control at multiple distances against a backdrop and an occluder.
+
+## Texel coverage control
+
+`MaterialMipChain.makeCutout` accepts straight sRGB and linear alpha, capped
+at 1024 × 1024 by the existing texture policy. It weights linear-light RGB
+by opacity before averaging to exclude hidden colours. At each reduction
+the target count is base coverage times level area, rounded to nearest
+with ties up. A 256-bin histogram ranks reduced alpha values and splits
+ties evenly in raster order. Only values on the wrong side of the threshold
+are moved to the nearest passing or failing byte.
+
+Run `swift test --filter StaticMaterialAlphaV1Tests`. The grille control
+requires 8, 2 and 1 survivors and both columns of holes at the base level.
+A 7 × 5 sweep requires the nearest achievable count for every initial
+coverage from 0 to 35. This policy preserves counts at texel centres.
+It does not guarantee silhouette placement or filtered coverage. The pack
+and depth-writing render gates above remain open.
