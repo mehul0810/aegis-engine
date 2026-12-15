@@ -395,7 +395,7 @@ static float3 skin_irradiance(constant float4 *profile, float cosine) {
 // Experimental opaque direct-light metallic–roughness reference. Base color is
 // linear at this point (the sRGB texture format decodes it on sampling).
 static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float metallic, float roughness,
-                              constant float4 *diffusion = nullptr) {
+                              constant float4 *diffusion = nullptr, float dielectricF0 = 0.04f) {
     const float pi = 3.14159265358979323846f;
     float nl = saturate(dot(n, l));
     float nv = saturate(dot(n, v));
@@ -412,7 +412,7 @@ static float3 material_direct(float3 n, float3 v, float3 l, float3 base, float m
     float gl = nl + sqrt(a2 + (1.0f - a2) * nl * nl);
     float gv = nv + sqrt(a2 + (1.0f - a2) * nv * nv);
     float visibility = 1.0f / max(gl * gv, 1e-8f);
-    float3 f0 = mix(float3(0.04f), base, metallic);
+    float3 f0 = mix(float3(dielectricF0), base, metallic);
     float grazing = pow(1.0f - vh, 5.0f);
     float3 fresnel = f0 + (1.0f - f0) * grazing;
     float3 diffuse = (1.0f - fresnel) * ((1.0f - metallic) / pi) * base;
@@ -550,6 +550,47 @@ static float3 direct(Surface s, float3 n, float3 v, float3 l, float3 grain = flo
     float visibility = 1.0f / max((nl+sqrt(nl*nl+dot(al,al))) * (nv+sqrt(nv*nv+dot(av,av))),1e-8f);
     float3 fresnel = s.base + (1-s.base) * powr(1-saturate(dot(v,h)),5.0f);
     return fresnel * (nl * distribution * visibility);
+}
+
+// Single representative direction for a finite diffuser. The caller owns
+// attenuation and radiance. Angular width broadens the isotropic GGX lobe.
+static float3 diffuser_direct(float3 base, float metal, float roughness, float dielectricF0,
+                              float3 n, float3 v, float3 l, float radiusOverDistance) {
+    if (!all(isfinite(float4(metal, roughness, dielectricF0, radiusOverDistance))) ||
+        !all(isfinite(n)) || !all(isfinite(v)) || !all(isfinite(l)) ||
+        !all(isfinite(base)) || radiusOverDistance < 0) return 0;
+    float r = clamp(roughness, 0.075f, 1.0f);
+    float spread = sqrt(min(1.0f, r*r + radiusOverDistance));
+    return material_direct(n, v, l, saturate(base), saturate(metal),
+                           spread, nullptr, saturate(dielectricF0));
+}
+
+// One-sided, uniformly emitting narrow strip. Offsets are receiver-relative
+// metres. Supply unit receiver, view and emitter directions and a perpendicular
+// half-axis. Multiply by scene-linear on-axis intensity integrated over length.
+// Four normalized Gauss-Legendre weights keep total power fixed as length varies.
+static float3 strip_direct(float3 base, float metal, float roughness, float dielectricF0,
+                           float3 n, float3 v, float3 center, float3 halfAxis,
+                           float3 facing, float radius) {
+    if (!all(isfinite(center)) || !all(isfinite(halfAxis)) || !all(isfinite(facing)) ||
+        !all(isfinite(n)) || !all(isfinite(v)) || !all(isfinite(base)) ||
+        !all(isfinite(float4(metal, roughness, dielectricF0, radius))) ||
+        radius < 0.001f || dot(halfAxis, halfAxis) < 1e-8f) return 0;
+    constexpr float nodes[] = {-0.86113631f, -0.33998104f, 0.33998104f, 0.86113631f};
+    constexpr float weights[] = {0.17392742f, 0.32607258f, 0.32607258f, 0.17392742f};
+    float3 result = 0;
+    for (int j = 0; j < 4; ++j) {
+        float3 delta = center + halfAxis * nodes[j];
+        float d2 = dot(delta, delta);
+        if (d2 < 1e-8f || !isfinite(d2)) continue;
+        float inv = rsqrt(d2);
+        float3 l = delta * inv;
+        float projected = saturate(-dot(facing, l));
+        if (projected <= 0 || dot(n,l) <= 0) continue;
+        float3 brdf = diffuser_direct(base, metal, roughness, dielectricF0, n, v, l, radius*inv);
+        result += brdf * (weights[j] * projected / (d2 + radius*radius));
+    }
+    return result;
 }
 
 static float3 indirect(Surface s, float3 n, float3 v, float3 upper, float3 lower) {

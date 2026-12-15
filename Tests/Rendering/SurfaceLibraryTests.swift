@@ -4,6 +4,57 @@ import Metal
 import XCTest
 
 final class SurfaceLibraryTests: XCTestCase {
+    func testFiniteStripMatchesDiffuseIntegralAndRejectsInvalidGeometry() throws {
+        guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let library = try SurfaceShaderLibrary.makeLibrary(device: gpu, source: """
+        kernel void stripProbe(device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+            float3 n = float3(0,1,0);
+            float3 center = n * (i == 1 ? 2.f : 1.f);
+            float3 axis = float3(i == 3 ? 0.f : (i == 2 ? -.5f : .5f),0,0);
+            float3 facing = i == 4 ? n : -n;
+            float radius = i == 5 ? 0.f : .04f;
+            if (i == 6) center.x = NAN;
+            if (i == 7) center.x = 1.f;
+            float3 base = i >= 8 ? float3(0) : float3(1);
+            float f0 = i == 8 ? .04f : (i == 9 ? .08f : 0.f);
+            out[i] = float4(aegis::strip_direct(base,0,1,f0,n,n,center,axis,facing,radius),1);
+        }
+        """)
+        let function = try XCTUnwrap(library.makeFunction(name: "stripProbe"))
+        let pipeline = try gpu.makeComputePipelineState(function: function)
+        let buffer = try XCTUnwrap(gpu.makeBuffer(length: 10 * 16, options: .storageModeShared))
+        let queue = try XCTUnwrap(gpu.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(buffer, offset: 0, index: 0)
+        encoder.dispatchThreads(.init(width: 10, height: 1, depth: 1),
+                                threadsPerThreadgroup: .init(width: 10, height: 1, depth: 1))
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed)
+        let samples = buffer.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+        // Independent midpoint integration of a one metre Lambertian line.
+        for index in 0...1 {
+            let h = Double(index + 1)
+            var sum = 0.0
+            for i in 0..<4096 {
+                let x = (Double(i) + 0.5) / 4096 - 0.5
+                let squared = h*h + x*x
+                sum += h*h / (squared * (squared + 0.04*0.04))
+            }
+            let expected = Float(sum / (4096 * Double.pi))
+            XCTAssertEqual(samples[index].x, expected, accuracy: expected * 0.003)
+        }
+        XCTAssertEqual(samples[0].x, samples[2].x, accuracy: 1e-6)
+        for i in 3...6 { XCTAssertEqual(samples[i], SIMD4<Float>(0, 0, 0, 1)) }
+        XCTAssertGreaterThan(samples[7].x, 0)
+        XCTAssertLessThan(samples[7].x, samples[0].x)
+        XCTAssertGreaterThan(samples[8].x, 0)
+        XCTAssertEqual(samples[9].x, samples[8].x * 2, accuracy: 1e-6)
+    }
+
     func testMaterialsUnderTwoLightDirections() throws {
         guard let gpu = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         for invalid in ["", "x\0y", String(repeating: "x", count: 262_145)] {

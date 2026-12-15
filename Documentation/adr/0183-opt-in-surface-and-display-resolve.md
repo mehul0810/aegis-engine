@@ -44,3 +44,28 @@ an overlapping placement heap and valid recovery. The extended output is an
 offscreen numeric control. Display calibration, a drawable presentation
 contract and exposure metering remain separate. This path does not establish
 global illumination, temporal reconstruction or general transparency support.
+
+## Finite direct lights
+
+In the opt-in library, `aegis::diffuser_direct` evaluates a representative
+unit light direction with angular broadening. Supply linear base colour,
+metallic fraction, perceptual roughness, dielectric F0, unit normal, unit
+view and light directions, then nonnegative radius divided by distance.
+The result includes the receiver cosine. The caller supplies radiance.
+
+For `aegis::strip_direct`, replace the last two arguments with an offset
+from receiver to centre, a perpendicular half-axis, the unit emitting
+normal and a radius in metres. Use receiver-relative metres throughout.
+The result includes both projected cosines and softened inverse-square
+attenuation. Multiply by the total on-axis intensity in linear RGB. Four
+fixed Gauss–Legendre samples distribute that intensity along the segment.
+Nonfinite inputs, lengths below 0.2 mm and radii below 1 mm return black.
+The game owns light placement, intensity, masking and shadow visibility.
+
+The approximation targets opaque isotropic surfaces. Very close or very
+long emitters and narrow glossy highlights can resolve individual samples.
+It does not calculate occlusion or indirect transport. The
+[Metal regression](../../Tests/Rendering/SurfaceLibraryTests.swift)
+compares a diffuse case with a dense reference and checks orientation,
+distance, dielectric response and invalid inputs. No display or frame-rate
+qualification follows from the compute test.
