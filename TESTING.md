@@ -55,7 +55,16 @@ After the release build, run the same synthetic asset-report fixture as baseline
 
     bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
 
-To include the headless rig regressions, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. The runner accepts Blender 5.3.x and OpenUSD 26.08. Blender 5.3.0 with its bundled Python 3.13.13 and OpenUSD 26.08 were exercised locally. Other versions fail the requested fixture before it runs.
+For the manual #27 matrix, run all three checks with the reviewed pair.
+Missing paths or a different patch version fail this mode. The baseline
+CI job still reports absent optional tools as skipped. Each fixture prints
+its status and elapsed time. No downloads or user scenes are needed.
+
+    BLENDER=/Applications/Blender.app/Contents/MacOS/Blender \
+    USD_PYTHON=/Applications/Blender.app/Contents/Resources/5.3/python/bin/python3.13 \
+    bash Scripts/run-asset-regressions.sh --matrix .build/release
+
+For individual checks, set `BLENDER` to the Blender executable and `USD_PYTHON` to a Python executable that imports `pxr`. Use absolute paths. Either fixture can run independently of the other. The runner accepts Blender 5.3.x and OpenUSD 26.08. Blender 5.3.0 with its bundled Python 3.13.13 and OpenUSD 26.08 were exercised locally. Other versions fail the requested fixture before it runs.
 
 The runner prints versions and elapsed time for each requested fixture. It reports a skip for each omitted tool path and exits with a failure if the benchmark or any requested fixture fails.
 
@@ -64,3 +73,41 @@ Check runner version dispatch without installing either tool:
     python3 Scripts/test-asset-regression-tool-versions.py
 
 This regression uses stub executables. Its fixture calls deliberately fail with a message that they were not run, so these checks cover routing and refusal behavior without claiming tool qualification.
+
+## Bounded rendering and data-layout comparisons
+
+Use a release build for the benchmark and locality comparison. Run the
+Metal checks on a host with the requested texture support.
+
+    .build/release/aegis-benchmark 640 360 240 > before.log
+    .build/release/aegis-benchmark 640 360 240 > after.log
+    python3 Scripts/compare-offscreen-benchmarks.py before.log after.log --p95-noise-ms 0.10
+    AEGIS_MEASURE_LOCALITY=1 swift test -c release -j 2 --filter DataLocalityTests
+    AEGIS_TEST_BC1=1 swift test -j 2 --filter CompressedTextureTests
+    python3 Scripts/test-asset-pipeline-report.py .build/release/aegis-benchmark
+    swift test -j 2 --filter SurfaceMarkTests
+
+Choose the noise band from repeat controls before testing a candidate.
+The example is for a synthetic comparison. Exit 1 means either p95 grew
+beyond the supplied absolute band, 2 means invalid or mismatched inputs.
+Omitting the flag retains reporting only. Metal command duration and host
+submission plus wait do not report per-pass hardware counters.
+
+The locality test checks 4,096 records with 100 alternating pairs after
+eight warmups. Require exact positions and include packing time when
+deciding whether to change layouts. Capacity and stride are storage proxies.
+The texture check uses authored two-level BC1 color and BC5 normal blocks
+and RGBA fallbacks. Verify format support before upload. The test covers
+endpoint selectors and a filtered midpoint, excluding a general encoder.
+The asset report checks paired texture and pipeline reuse at fixed hashes
+and retries at the exact logical charge in a new process. It measures
+direct binding, with no argument buffer or command overlap claim.
+
+For planar paint, clip a rectangle with `PlanarSurfaceMark.placement`
+and place a caller-owned quad on a uniformly colored receiver. Use the
+returned linear albedo, center and size only for the requested tick.
+Keep the mark count and depth offset under caller control. One 128²
+offscreen fixture checks 768 and 192 changed pixels at two and four
+metres after foreground occlusion. The projected area is a geometric
+estimate. There is no arbitrary curved projection or hardware overdraw
+measurement.
