@@ -98,3 +98,29 @@ public struct FacialPerformance: Sendable {
                       brow: blend(a.brow,b.brow,t), jaw: blend(c.jaw,d.jaw,u), round: blend(c.round,d.round,u))
     }
 }
+
+/// A game supplies neutral positions and displacement vectors in metres.
+/// One vertex can participate in several additive shapes.
+public struct FacialShapeVertex: Sendable {
+    private let rest, jaw, round, smile, blink, brow: SIMD3<Float>
+
+    public init?(rest: SIMD3<Float>, jaw: SIMD3<Float> = .zero, round: SIMD3<Float> = .zero,
+                 smile: SIMD3<Float> = .zero, blink: SIMD3<Float> = .zero, brow: SIMD3<Float> = .zero) {
+        func fits(_ v: SIMD3<Float>, _ limit: Float) -> Bool {
+            abs(v.x) <= limit && abs(v.y) <= limit && abs(v.z) <= limit
+        }
+        guard fits(rest, 2), fits(jaw, 0.1), fits(round, 0.1), fits(smile, 0.1),
+              fits(blink, 0.1), fits(brow, 0.1) else { return nil }
+        self.rest = rest
+        self.jaw = jaw
+        self.round = round
+        self.smile = smile
+        self.blink = blink
+        self.brow = brow
+    }
+
+    public func position(_ pose: FacialPerformance.Sample) -> SIMD3<Float> {
+        let mouth = jaw * pose.jaw + round * pose.round + smile * pose.smile
+        return rest + mouth + blink * pose.blink + brow * pose.brow
+    }
+}

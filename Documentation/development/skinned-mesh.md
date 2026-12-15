@@ -639,3 +639,5 @@ setup 9.603 ms and transfer 0.0441 ms. Each was below its respective
 (limit 256 MiB). Maximum stance drift and hand error were below 0.001 mm
 (limits 2 and 3 mm). Worst run p95 was 0.0105 ms CPU and 0.255 ms GPU
 (limits 3 and 33.34 ms). These are offscreen lab measurements.
+
+See [playback checks](playback-and-weather.md) for the separate diagnostic facial shape controls.
