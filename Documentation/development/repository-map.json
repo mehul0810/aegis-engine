@@ -17,6 +17,22 @@
   },
   "workflows": [
     {
+      "topic": "Public runtime probe",
+      "status": "Implemented",
+      "entry": "Scripts/test-runtime-probe.py",
+      "tests": "Tests/Unit/PhaseEventsTests.swift",
+      "docs": "Documentation/development/runtime-probe.md",
+      "scope": "Engine-authored SwiftPM client using public products at an exact local revision."
+    },
+    {
+      "topic": "Native route soak",
+      "status": "Implemented",
+      "entry": "Scripts/test-route-soak.py",
+      "tests": "Scripts/test-route-soak-controls.py",
+      "docs": "Documentation/development/runtime-probe.md",
+      "scope": "Two monitored offscreen Metal runs with repeated session shutdown and restart."
+    },
+    {
       "topic": "AEGIS Validation Lab",
       "status": "Implemented",
       "entry": "Scripts/validation-lab.py",

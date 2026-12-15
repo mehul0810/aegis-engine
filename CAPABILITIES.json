@@ -94,7 +94,7 @@
     {
       "id": "engine_lifecycle",
       "area": "core",
-      "summary": "The native snapshot route exercises rollback and repeat sessions with a held job and host-managed frame drain. EngineRuntime provides session ownership for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The street and generic snapshot hosts close frame admission and wait for committed Metal commands and runtime jobs before releasing resources. The generic host can hold the renderer and submitted frames against a shared residency budget through retirement.",
+      "summary": "The native snapshot route supports monitored offscreen restart cycles and exercises rollback and repeat sessions with a held job and host-managed frame drain. EngineRuntime provides session ownership for fixed-step policy, bounded references, a dependency-ordered subsystem graph, and an optional owned job executor. The street and generic snapshot hosts close frame admission and wait for committed Metal commands and runtime jobs before releasing resources. The generic host can hold the renderer and submitted frames against a shared residency budget through retirement.",
       "limitations": "Subsystem hooks remain synchronous on the lifecycle caller's executor; hooks must not reenter lifecycle methods. Timed drain reports unfinished jobs and retains owners. Bounded startup and GPU probe failure records do not establish crash containment. Synthetic startup, retirement, and repeated-session tests pass on the tested revision. Copy-on-write sector-state staging has not been benchmarked against a representative streaming workload; the visible street lifecycle test covers twelve paced sessions over three minutes on M1 Max. Long-duration game stability remains open.",
       "evidence": [
         "Samples/NativeWindow/ContinuityRoute.swift",
@@ -1124,9 +1124,14 @@
       "area": "gameplay",
       "maturityLevel": 0,
       "maturity": "planned",
-      "summary": "The street lab has its own basic controls. The snapshot interaction lab uses game-owned actions, native menu navigation and fixed-step physics.",
+      "summary": "The engine-owned RuntimeProbe client exercises phased events, state transitions, prefabs, timeline cues, localized captions and local peer fixtures. The street lab has its own basic controls. The snapshot interaction lab uses game-owned actions, native menu navigation and fixed-step physics.",
       "limitations": "The lab supplies an example interaction. No complete character, vehicle, mission, save, audio, multiplayer or general gameplay SDK is available.",
       "evidence": [
+        "Documentation/development/runtime-probe.md",
+        "Documentation/development/local-peer-session.md",
+        "Documentation/development/scene-prefabs.md",
+        "Documentation/development/caption-catalog.md",
+        "Documentation/development/cinematic-timeline.md",
         "Sources/Core/Simulation.swift",
         "Sources/Platform/NativeStreetApp.swift",
         "Documentation/architecture/runtime-plan.md",

@@ -1,0 +1,34 @@
+import AegisCore
+import Foundation
+
+private enum SceneCheckError: Error { case mismatch }
+
+func checkScenes() throws {
+    let source = """
+    {"schemaVersion":1,"views":[{"identifier":1,"camera":{"positionMeters":[0,0,0],"orientationXYZW":[0,0,0,1]},
+    "projection":{"verticalFieldOfViewRadians":1,"aspectRatio":1,"nearPlaneMeters":0.1,"farPlaneMeters":1000},
+    "worldOriginMeters":[0,0,0],"maximumAxisOffsetMeters":100,"visibilityMask":1}],
+    "instances":[{"identifier":2,"entityIdentifier":22,"meshIdentifier":8,"positionMeters":[1,0,0],
+    "orientationXYZW":[0,0,0,1],"scale":[1,1,1],"visibilityMask":1},
+    {"identifier":1,"entityIdentifier":11,"meshIdentifier":7,"positionMeters":[0,0,-4],
+    "orientationXYZW":[0,0,0,1],"scale":[2,2,2],"visibilityMask":1}]}
+    """
+    let doc = try SceneDocument.decode(Data(source.utf8))
+    let prefab = try ScenePrefabV1(document: doc, parents: [2:1], meshes: [7,8,9])
+    guard let origin = WorldPosition(meters: .zero),
+          let root = SceneRenderPose(position: origin, orientation: .identity),
+          let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 128, maximumLogicalBytes: 131072)
+    else { throw SceneCheckError.mismatch }
+    let copies = (1...64).map { SeededSceneV1.Placement(copy: UInt32($0), root: root, jitterCentimeters: 100) }
+    let result = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: 42, placements: copies, maximumInstances: 128)
+    let replay = try SeededSceneV1(prefab: prefab, sourceRevision: 1, seed: 42, placements: copies.reversed(), maximumInstances: 128)
+    let updated = try prefab.instantiate(copy: 1, root: root, meshOverrides: [2:9])
+    let digest = result.sha256.map { String(format: "%02x", $0) }.joined()
+    guard digest == "ce00c5f52b1a3c992dff483d830cb46671aed8bede03f8b8299055053a5de040",
+          result.sha256 == replay.sha256, result.instances == replay.instances,
+          updated.last?.meshIdentifier.rawValue == 9,
+          let snapshot = RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0, views: doc.views,
+                                              instances: result.instances, budget: budget),
+          snapshot.instances.count == 128 else { throw SceneCheckError.mismatch }
+    print("Scene instances=\(snapshot.instances.count) logicalBytes=\(result.logicalInstanceBytes) sha256=\(digest)")
+}
