@@ -55,10 +55,40 @@ final class InteriorResponseTests: XCTestCase {
             p[40]=float4(aegis::landmark_basis(x,x,y)[0],1);
             p[41]=float4(aegis::landmark_basis(x,2*x,3*x)[1],1);
             p[42]=float4(aegis::landmark_basis(x,float3(NAN),y)[2],1);
+            float2 mid=aegis::weighted_turn(M_PI_F,.5)*float2(2,0);
+            p[43]=float4(mid,length(mid),1);
+            p[44]=float4(aegis::weighted_turn(NAN,1)*x.xy,aegis::weighted_turn(-M_PI_F*.5,2)*x.xy);
+            p[45]=float4(aegis::diffuse_wrap_rgb(0,float3(1,.25,0)),1);
+            p[46]=float4(aegis::diffuse_wrap_rgb(-.5,float3(1,.25,0)),1);
+            p[47]=float4(aegis::diffuse_wrap_rgb(1,float3(NAN)),1);
+            float3 total=0;
+            for (int j=0;j<128;j++)
+                total+=aegis::diffuse_wrap_rgb((float(j)+.5)/64.-1.,float3(1,.25,0))/32.;
+            p[48]=float4(total,1);
+            p[49]=float4(aegis::radial_corrective(x,y,.5,.1),1);
+            p[50]=float4(aegis::radial_corrective(x,-x,.5,1),1);
+            p[51]=float4(aegis::radial_corrective(x,y,1,1),1);
+            p[52]=float4(aegis::radial_corrective(x,y,NAN,1),1);
+            p[53]=float4(M_PI_F*aegis::layered_ggx(1,float2(.5,1),.25),
+                         M_PI_F*aegis::layered_ggx(.8,float2(1),0),
+                         aegis::layered_ggx(0,float2(.5),1),aegis::layered_ggx(1,float2(NAN),0));
+            p[54]=float4(aegis::diffuse_spread(x,y,float3(.25,.5,1)),1);
+            p[55]=float4(aegis::diffuse_spread(x,float3(NAN),y),1);
+            p[56]=float4(1000*aegis::covered_plane_shift(float3(.6,0,.8),1.2,.001),
+                         aegis::covered_plane_shift(z,1.4,.002));
+            p[57]=float4(aegis::covered_plane_shift(-z,1.4,.002),aegis::covered_plane_shift(z,NAN,.001));
+            p[58]=aegis::limb_joint(6*x,y,float2(5));
+            p[59]=aegis::limb_joint(6*x,x,float2(5));
+            p[60]=aegis::limb_joint(6*x,y,float2(2));
+            p[61]=aegis::limb_joint(6*x,y,float2(NAN));
+            p[62]=float4(aegis::section_offset(2*y,3*x,.009),aegis::reflected_disc(1,.1,.02));
+            p[63]=float4(aegis::section_offset(x,x,.02),aegis::reflected_disc(0,.1,.02));
+            p[64]=float4(aegis::section_offset(x,float3(0),.02),aegis::reflected_disc(1,NAN,.01));
+            p[65]=float4(aegis::section_offset(z,y,-1),aegis::reflected_disc(1,.1,0));
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 43 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 66 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -70,7 +100,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 43)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 66)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -84,9 +114,15 @@ final class InteriorResponseTests: XCTestCase {
             [1.05,1.05,1.05,1], SIMD4(repeating: 1), SIMD4(repeating: 1),
             [0,0.004,0,1], [0,0.004,0,1], [0,0,0,1], [0,0,0,1], [0,0,0,1],
             [1,0,0,1], [0,1,0,1], [0,0,1,1], [0,0.5,0,1], [0,0,0,1], [1,1,0.5,0.5], .zero,
-            [-2,1,3,1], [0,0,0,1], [0,0,0,1], [0,0,0,1]
+            [-2,1,3,1], [0,0,0,1], [0,0,0,1], [0,0,0,1],
+            [0,2,2,1], [1,0,0,-1], [0.25,0.16,0,1], [0.125,0,0,1],
+            [0,0,0,1], [1,1,1,1],
+            [0.07071068,0.07071068,0,1], [0,0,0,1], [0,0,0,1], [0,0,0,1], [12.25,1,0,0],
+            [0.75,0.5,0,1], [1,0,0,1], [0.17264973,0,0,0], .zero,
+            [3,4,0,1], .zero, .zero, .zero,
+            [0,0.009,0,1], .zero, .zero, [0,0,-0.05,0]
         ]
-        XCTAssertEqual(expected.count, 34)
+        XCTAssertEqual(expected.count, 57)
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {
                 XCTAssertEqual(p[9+i][lane], value[lane], accuracy: 0.0001)

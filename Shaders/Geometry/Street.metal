@@ -576,6 +576,102 @@ static float3 edge_bulge(float3 edge, float3 a, float3 b, float limit) {
     return delta*min(1.f,min(limit,.12f*sqrt(len2))*rsqrt(d2));
 }
 
+// Rotate a joint-local cross section without shrinking its radius at
+// partial weights. Use the same rotation for offsets and normals.
+static float2x2 weighted_turn(float radians, float weight) {
+    if (!isfinite(radians) || !isfinite(weight) || abs(radians)>M_PI_F)
+        return float2x2(1.f);
+    float a = radians*saturate(weight);
+    float c = cos(a), s = sin(a);
+    return float2x2(float2(c,s),float2(-s,c));
+}
+
+// Unit-integral wrapped cosine per channel over the full sphere, relative
+// to Lambert. A local diffuse approximation only. Visibility stays external.
+static float3 diffuse_wrap_rgb(float cosine, float3 width) {
+    if (!isfinite(cosine) || !all(isfinite(width))) return 0;
+    width = saturate(width);
+    return max(0.f,clamp(cosine,-1.f,1.f)+width)/((1.f+width)*(1.f+width));
+}
+
+// Restore part of the radius lost when two sampled limb offsets blend.
+// Keep the sampled direction. Opposed offsets can cancel, so fade the
+// correction near zero and bound the gain even at full weight.
+static float3 radial_corrective(float3 a, float3 b, float t, float limit) {
+    if (!all(isfinite(a)) || !all(isfinite(b)) || !isfinite(t) ||
+        !isfinite(limit) || limit<=0 || t<=0 || t>=1) return 0;
+    float3 v=mix(a,b,t);
+    float r=length(v), goal=mix(length(a),length(b),t);
+    if (!isfinite(r) || !isfinite(goal) || r<1e-6f) return 0;
+    return v*clamp((goal-r)/r,0.f,min(.35f,limit/r));
+}
+
+// Interpolate normalized GGX distributions before Fresnel and masking.
+// The two lobes share a normal and a visibility approximation.
+static float layered_ggx(float nh, float2 roughness, float weight) {
+    if (!isfinite(nh) || !all(isfinite(roughness)) || !isfinite(weight) || nh<=0) return 0;
+    float2 r=clamp(roughness,.12f,1.f);
+    float2 a2=r*r*r*r;
+    float n2=saturate(nh)*saturate(nh);
+    float2 d=(1.f-n2)+a2*n2;
+    float2 lobes=a2/(M_PI_F*d*d);
+    return mix(lobes.x,lobes.y,saturate(weight));
+}
+
+// Energy-preserving blend of a central diffuse sample and its spatial
+// neighbours. The caller must reject taps outside the surface chart.
+static float3 diffuse_spread(float3 centre, float3 mean, float3 fraction) {
+    if (!all(isfinite(centre))) return 0;
+    if (!all(isfinite(mean)) || !all(isfinite(fraction))) return centre;
+    return mix(centre,mean,saturate(fraction));
+}
+
+// Offset on a recessed plane in tangent space, relative to viewing the
+// plane without its dielectric cover. Depth and offset share units.
+static float2 covered_plane_shift(float3 view, float ior, float depth) {
+    if (!all(isfinite(view)) || !isfinite(ior) || !isfinite(depth) ||
+        abs(dot(view,view)-1.f)>.002f || view.z<=0 || ior<=1 || ior>2.5f ||
+        depth<=0 || depth>.02f) return 0;
+    float3 transmitted=refract(-view,float3(0,0,1),1.f/ior);
+    float2 delta=view.xy/max(.2f,view.z)+transmitted.xy/max(.2f,-transmitted.z);
+    return delta*(depth/max(1.f,length(delta)));
+}
+
+// Offset a section along its outward normal projected perpendicular to
+// the posed bone. Leave end caps alone and preserve axial length.
+static float3 section_offset(float3 normal, float3 bone, float metres) {
+    if (!all(isfinite(normal)) || !all(isfinite(bone)) || !isfinite(metres)) return 0;
+    float n2=dot(normal,normal), b2=dot(bone,bone);
+    if (!(n2>1.e-8f && n2<1.e6f && b2>1.e-8f && b2<1.e6f)) return 0;
+    float3 axis=bone*rsqrt(b2);
+    return (normal-axis*dot(axis,normal))*rsqrt(n2)*clamp(metres,-.05f,.05f);
+}
+
+// Angular coverage of a round emitter in a reflection. Half angles are
+// in radians. A finite soft edge keeps highlights stable during motion.
+static float reflected_disc(float alignment, float radius, float feather) {
+    if (!isfinite(alignment) || !isfinite(radius) || !isfinite(feather) ||
+        radius<.001f || radius>1.5f || feather<=0.f) return 0;
+    float w=clamp(feather,.001f,radius);
+    return smoothstep(cos(radius+w),cos(radius-w),alignment);
+}
+
+// Elbow or knee offset relative to the root. Use a pole chosen from
+// the incoming pose to keep the bend side stable. Zero w means fallback.
+static float4 limb_joint(float3 end, float3 pole, float2 lengths) {
+    if (!all(isfinite(end)) || !all(isfinite(pole)) || !all(isfinite(lengths)) ||
+        any(lengths<.001f) || any(lengths>10.f)) return 0;
+    float d=length(end);
+    if (!(d>.0001f) || d>lengths.x+lengths.y || d<abs(lengths.x-lengths.y)) return 0;
+    float3 axis=end/d;
+    float3 side=pole-dot(pole,axis)*axis;
+    float r=length(side);
+    if (!(r>.0001f) || !isfinite(r)) return 0;
+    float x=(d*d+lengths.x*lengths.x-lengths.y*lengths.y)/(2.f*d);
+    float y=sqrt(max(0.f,lengths.x*lengths.x-x*x));
+    return float4(axis*x+side*(y/r),1);
+}
+
 // Bend a strip around the local X axis. Coordinates are (radial offset,
 // distance along the strip). Preserve the tangential tail after maxAngle.
 static float3 arc_wrap(float2 local, float radius, float maxAngle) {
