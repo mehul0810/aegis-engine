@@ -14,11 +14,15 @@ enum MaterialMipChain {
         reduce(width: width, height: height, rgba: rgba, encoding: encoding, cutoff: nil)
     }
 
+    /// Match the V1 CPU comparison, including equality and a cutoff no byte reaches.
+    static func firstCoveredByte(cutoff: Double, factor: Double) -> Int {
+        (0...255).first { Double($0) / 255 * factor >= cutoff } ?? 256
+    }
+
     /// Straight sRGB input, linear alpha. Preserve coverage at texel centers.
     static func makeCutout(width: Int, height: Int, rgba: [UInt8], cutoff: Double, factor: Double) -> [Level]? {
         guard cutoff.isFinite, cutoff >= 0, (0...1).contains(factor) else { return nil }
-        // Match V1's comparison exactly, including equality and an impossible cutoff.
-        let first = (0...255).first { Double($0) / 255 * factor >= cutoff } ?? 256
+        let first = firstCoveredByte(cutoff: cutoff, factor: factor)
         return reduce(width: width, height: height, rgba: rgba, encoding: .sRGB, cutoff: first == 0 ? nil : first)
     }
 

@@ -40,7 +40,7 @@ public enum StaticMaterialAlphaError: Error, Equatable, CustomStringConvertible 
         case .unknownMode: "Unknown static material alphaMode."
         case .invalidOpaqueAlpha: "An opaque static material requires unit factor alpha and no alphaCutoff."
         case .invalidMaskAlpha: "MASK requires a finite nonnegative cutoff and a factor alpha in 0...1."
-        case .maskPackUnavailable: "The current static mesh packs cannot preserve a MASK material's cutoff."
+        case .maskPackUnavailable: "Opaque packs cannot store MASK. Use compileMask for supported glTF cutouts."
         }
     }
 }

@@ -3,6 +3,13 @@ import Darwin
 import Foundation
 
 enum StaticGLTFCompileCommand {
+    static func compileMask(sourcePath: String, destinationPath: String) throws {
+        let output = try GLTFStaticMeshCompiler.compileMask(readBounded(path: sourcePath))
+        let mask = try StaticMaskPack.decode(output)
+        try writeNewFile(path: destinationPath, data: output)
+        print("Compiled AEGISMK1 cutout with \(mask.mesh.indices.count / 3) triangles and \(output.count) bytes.")
+    }
+
     static func convertJSONPack(sourcePath: String, destinationPath: String) throws {
         let input = try readBounded(path: sourcePath)
         let mesh = try StaticMeshPack.decode(input)

@@ -157,6 +157,31 @@ def normal_mapped_fixture():
     return document
 
 
+def check_mask(executable, root):
+    grille = pathlib.Path(__file__).resolve().parents[1] / "Tests/Fixtures/AlphaMaskV1/grille.gltf"
+    target = root / "cutout.agmask"
+
+    def cook(source, destination):
+        return subprocess.run([str(executable), "--compile-static-gltf-mask", str(source), str(destination)],
+                              capture_output=True, text=True, timeout=20)
+
+    blend = json.loads(grille.read_bytes())
+    blend["materials"][0]["alphaMode"] = "BLEND"
+    invalid = root / "blended.gltf"
+    invalid.write_text(json.dumps(blend))
+    rejected = cook(invalid, target)
+    if not rejected.returncode or "BLEND" not in rejected.stdout or target.exists():
+        raise SystemExit(f"Expected clean BLEND rejection: {rejected}")
+    other = root / "repeat.agmask"
+    for path in (target, other):
+        result = cook(grille, path)
+        if result.returncode or not path.read_bytes().startswith(b"AEGISMK1"):
+            raise SystemExit(f"Invalid mask output: {result}")
+    first = target.read_bytes()
+    if first != other.read_bytes() or not cook(grille, target).returncode or target.read_bytes() != first:
+        raise SystemExit("Mask build was not repeatable or overwrote an existing file")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: test-static-gltf-compiler.py /path/to/aegis-benchmark")
@@ -165,6 +190,7 @@ def main():
         raise SystemExit(f"benchmark executable not found: {executable}")
     with tempfile.TemporaryDirectory(prefix="aegis-gltf-") as directory:
         root = pathlib.Path(directory)
+        check_mask(executable, root)
         source = root / "fixture.gltf"
         source.write_text(json.dumps(fixture(), separators=(",", ":")), encoding="utf-8")
         outputs = [root / "one.mesh.json", root / "two.mesh.json"]

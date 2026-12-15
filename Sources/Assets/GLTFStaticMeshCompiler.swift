@@ -108,7 +108,20 @@ public enum GLTFStaticMeshCompiler {
         }
     }
 
+    /// Single-material, embedded RGBA8 PNG cutout. Never accepted by opaque pack readers.
+    public static func compileMask(_ source: Data) throws -> Data {
+        let (mesh, alpha) = try importMesh(normalizedInput(source), binaryChunk: nil,
+                                            requiresBinaryChunk: false, maskOnly: true)
+        guard case let .mask(cutoff, factor) = alpha else { throw GLTFStaticMeshCompilerError.unsupported }
+        return try StaticMaskPack.encode(mesh, cutoff: cutoff, factor: factor)
+    }
+
     private static func compileMesh(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool) throws -> SceneMesh {
+        try importMesh(source, binaryChunk: binaryChunk, requiresBinaryChunk: requiresBinaryChunk, maskOnly: false).0
+    }
+
+    private static func importMesh(_ source: Data, binaryChunk: Data?, requiresBinaryChunk: Bool,
+                                   maskOnly: Bool) throws -> (SceneMesh, StaticMaterialAlphaV1) {
         guard source.count <= maximumInputBytes else { throw GLTFStaticMeshCompilerError.tooLarge }
         guard !source.isEmpty else { throw GLTFStaticMeshCompilerError.malformed }
         do {
@@ -173,7 +186,7 @@ public enum GLTFStaticMeshCompiler {
                                               samplerCount: samplers.count)
         let materialTable = try readMaterials(root["materials"], textureSources: textureSources,
                                               samplers: samplers, images: images.images,
-                                              declaredExtensions: extensionsUsed)
+                                              declaredExtensions: extensionsUsed, maskOnly: maskOnly)
         let hasClearcoat = materialTable.materials.contains {
             $0.clearcoatFactor != 0 || $0.clearcoatRoughnessFactor != 0
         }
@@ -353,7 +366,7 @@ public enum GLTFStaticMeshCompiler {
               mesh.materials.count == materials.count, mesh.submeshes.count == primitives.count else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
-        return mesh
+        return (mesh, materialTable.alpha)
     }
 
     /// Packs equivalent cooked materials once, keeping IDs stable by source material table order.
@@ -609,11 +622,13 @@ public enum GLTFStaticMeshCompiler {
     }
 
     private static func readMaterials(_ value: Any?, textureSources: [Texture], samplers: [Int],
-                                      images: [EmbeddedImage], declaredExtensions: Set<String>) throws ->
-        (materials: [Material], usedTextures: Set<Int>) {
+                                      images: [EmbeddedImage], declaredExtensions: Set<String>, maskOnly: Bool) throws ->
+        (materials: [Material], usedTextures: Set<Int>, alpha: StaticMaterialAlphaV1) {
         guard let raw = value as? [Any], (1...16).contains(raw.count) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
         }
+        guard !maskOnly || raw.count == 1 else { throw GLTFStaticMeshCompilerError.unsupported }
+        var alpha = StaticMaterialAlphaV1.opaque
         var usedTextures = Set<Int>()
         var baseColorCache: [Int: SceneMesh.BaseColor] = [:]
         var materialDataCache: [LinearMaterialImageCacheKey: SceneMesh.LinearTexture] = [:]
@@ -622,7 +637,12 @@ public enum GLTFStaticMeshCompiler {
         let materials = try raw.map { item in
             guard let fields = item as? [String: Any] else { throw GLTFStaticMeshCompilerError.unsupported }
             let base = try baseColorParametersV1(fields)
-            guard base.alpha == .opaque else { throw StaticMaterialAlphaError.maskPackUnavailable }
+            if maskOnly {
+                guard case .mask = base.alpha else { throw GLTFStaticMeshCompilerError.unsupported }
+                alpha = base.alpha
+            } else if base.alpha != .opaque {
+                throw StaticMaterialAlphaError.maskPackUnavailable
+            }
             let material = try object(fields, allowed: ["pbrMetallicRoughness", "normalTexture", "emissiveFactor",
                                                         "extensions", "alphaMode", "alphaCutoff"],
                                       required: ["pbrMetallicRoughness"])
@@ -651,6 +671,10 @@ public enum GLTFStaticMeshCompiler {
                                  allowed: ["baseColorFactor", "metallicFactor", "roughnessFactor", "baseColorTexture",
                                            "metallicRoughnessTexture"],
                                  required: [])
+            if maskOnly {
+                guard pbr["baseColorTexture"] != nil, pbr["metallicRoughnessTexture"] == nil,
+                      material["normalTexture"] == nil else { throw GLTFStaticMeshCompilerError.unsupported }
+            }
             let metallicValue = try pbr["metallicFactor"].map(number) ?? 1
             let roughnessValue = try pbr["roughnessFactor"].map(number) ?? 1
             guard (0...1).contains(metallicValue), (0...1).contains(roughnessValue) else {
@@ -676,7 +700,7 @@ public enum GLTFStaticMeshCompiler {
                 } else {
                     let image = images[imageIndex]
                     let decoded = try decodeBaseColor(
-                        image.data, mimeType: image.mimeType,
+                        image.data, mimeType: image.mimeType, maskOnly: maskOnly,
                         remainingDecodedBytes: Self.maximumDecodedBaseColorBytes - decodedBaseColorBytes
                     )
                     let total = decodedBaseColorBytes.addingReportingOverflow(decoded.rgba.count)
@@ -769,7 +793,7 @@ public enum GLTFStaticMeshCompiler {
                             clearcoatFactor: Float(clearcoatValue),
                             clearcoatRoughnessFactor: Float(clearcoatRoughnessValue))
         }
-        return (materials, usedTextures)
+        return (materials, usedTextures, alpha)
     }
 
     static func baseColorParametersV1(_ material: [String: Any]) throws -> (color: SIMD3<Float>, alpha: StaticMaterialAlphaV1) {
@@ -857,7 +881,7 @@ public enum GLTFStaticMeshCompiler {
         return ImageTable(images: images, bufferViews: viewIndices)
     }
 
-    private static func decodeBaseColor(_ data: Data, mimeType: String,
+    private static func decodeBaseColor(_ data: Data, mimeType: String, maskOnly: Bool,
                                         remainingDecodedBytes: Int) throws -> SceneMesh.BaseColor {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options),
@@ -885,6 +909,18 @@ public enum GLTFStaticMeshCompiler {
               cgImage.width == width, cgImage.height == height,
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
             throw GLTFStaticMeshCompilerError.invalidGeometry
+        }
+        if maskOnly {
+            // glTF base color is sRGB regardless of embedded profiles. Read the
+            // original channels, never draw them into a premultiplied context.
+            guard mimeType == "image/png", data.count >= 26, data[24] == 8, data[25] == 6,
+                  CGImageSourceGetCount(source) == 1, cgImage.colorSpace?.model == .rgb,
+                  cgImage.alphaInfo == .last || cgImage.alphaInfo == .first,
+                  let pixels = linearRGBA8Pixels(from: cgImage, width: width, height: height),
+                  let base = SceneMesh.BaseColor(width: width, height: height, rgba: pixels) else {
+                throw GLTFStaticMeshCompilerError.unsupported
+            }
+            return base
         }
         var rgba = [UInt8](repeating: 0, count: bytes.partialValue)
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)

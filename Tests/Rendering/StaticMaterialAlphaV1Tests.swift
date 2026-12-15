@@ -12,6 +12,39 @@ final class StaticMaterialAlphaV1Tests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
     }
 
+    func testMaskPackKeepsStraightRGBAAndRejectsCorruption() throws {
+        var root = try fixture("AlphaMaskV1/grille.gltf")
+        var materials = try XCTUnwrap(root["materials"] as? [[String: Any]])
+        var pbr = try XCTUnwrap(materials[0]["pbrMetallicRoughness"] as? [String: Any])
+        pbr["baseColorFactor"] = [1, 1, 1, 0.75]
+        materials[0]["pbrMetallicRoughness"] = pbr
+        materials[0]["alphaCutoff"] = 0.375
+        root["materials"] = materials
+        let source = try JSONSerialization.data(withJSONObject: root)
+        let pack = try GLTFStaticMeshCompiler.compileMask(source)
+        XCTAssertEqual(try GLTFStaticMeshCompiler.compileMask(source), pack)
+        XCTAssertThrowsError(try StaticMeshBinaryPack.decode(pack))
+        for offset in [7, 8, 16, 24, pack.count - 1] {
+            var damaged = pack
+            damaged[offset] ^= 1
+            XCTAssertThrowsError(try StaticMaskPack.decode(damaged))
+        }
+        XCTAssertThrowsError(try StaticMaskPack.decode(pack.dropLast()))
+        let recovered = try StaticMaskPack.decode(pack)
+        XCTAssertEqual(recovered.cutoff, 0.375)
+        XCTAssertEqual(recovered.factor, 0.75)
+        let row: [UInt8] = [255, 0, 128, 127]
+        let pixels = Array(repeating: row, count: 4).flatMap { $0 }.flatMap { a -> [UInt8] in [180, 96, 32, a] }
+        XCTAssertEqual(recovered.mesh.baseColor?.rgba, pixels)
+        root["materials"] = [materials[0].merging(["normalTexture": ["index": 0]]) { _, new in new }]
+        XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileMask(JSONSerialization.data(withJSONObject: root)))
+        for mode in ["BLEND", "OPAQUE", "UNSUPPORTED"] {
+            materials[0]["alphaMode"] = mode
+            root["materials"] = materials
+            XCTAssertThrowsError(try GLTFStaticMeshCompiler.compileMask(JSONSerialization.data(withJSONObject: root)))
+        }
+    }
+
     func testZeroCutoffKeepsColorEvenAtZeroAlpha() throws {
         let image: [UInt8] = [255, 0, 0, 0, 255, 0, 0, 0]
         let levels = try XCTUnwrap(MaterialMipChain.makeCutout(width: 2, height: 1, rgba: image,
