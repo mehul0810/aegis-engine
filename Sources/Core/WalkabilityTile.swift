@@ -71,6 +71,7 @@ package struct WalkabilityTile: Sendable {
         private var queue: [Cell]
         private var parent: [Cell: Cell]
         private var head = 0
+        var expansions: UInt { UInt(head) }
 
         init(start: Cell, goal: Cell) {
             self.start = start
@@ -142,5 +143,97 @@ package struct WalkabilityTile: Sendable {
             }
         }
         return .unreachable
+    }
+}
+
+/// V1 binds each authored portal to one walkable perimeter cell. The game
+/// owns seam placement and geometry. Change generation whenever cells or
+/// portals change. Origins are deliberately absent from cell coordinates.
+public struct SectorWalkability: Sendable {
+    public typealias Cell = SIMD2<Int>
+    private let tile: WalkabilityTile
+    private let portals: [WorldSectorSeam: Cell]
+
+    public init?(version: Int, width: Int, height: Int, walkable: [Bool],
+                 portals: [WorldSectorSeam: Cell]) {
+        guard portals.count <= WorldSectorManifest.maximumSeamsPerSector,
+              let tile = WalkabilityTile(version: version, width: width, height: height, walkable: walkable)
+        else { return nil }
+        for cell in portals.values {
+            guard (0..<width).contains(cell.x), (0..<height).contains(cell.y),
+                  cell.x == 0 || cell.x == width - 1 || cell.y == 0 || cell.y == height - 1,
+                  walkable[cell.y * width + cell.x] else { return nil }
+        }
+        self.tile = tile
+        self.portals = portals
+    }
+
+    public struct Sector: Equatable, Sendable {
+        public let id: UInt64
+        public let generationID: UInt64
+
+        public init(id: UInt64, generationID: UInt64) {
+            self.id = id
+            self.generationID = generationID
+        }
+    }
+
+    public struct Segment: Equatable, Sendable {
+        public let sector: Sector
+        public let cells: [Cell]
+    }
+
+    public enum Result: Equatable, Sendable {
+        case path([Segment], expansions: UInt)
+        case unavailable, invalidCorridor, unreachable, outOfBudget
+    }
+
+    /// Follow a caller-selected corridor with exactly one seam ID per crossing.
+    /// At most 65 segments of 4096 cells each. Charge each portal crossing as
+    /// one expansion in addition to local BFS work. No partial route escapes.
+    /// Recheck segment generations against the active window before following
+    /// a saved path. An ambiguous sector during replacement is unavailable.
+    public static func route<Render, Collision>(
+        in window: WorldSectorWindow<UInt64, WorldSectorGeneration<Render, Collision, Self>>,
+        through sectors: [Sector], seamIDs: [UInt64], from start: Cell, to goal: Cell,
+        maximumExpansions: UInt
+    ) -> Result {
+        guard sectors.count <= 65 else { return .outOfBudget }
+        guard !sectors.isEmpty, seamIDs.count == sectors.count - 1 else { return .invalidCorridor }
+        var segments = [Segment]()
+        var entry = start
+        var used: UInt = 0
+        for (index, sector) in sectors.enumerated() {
+            guard let active = window.payload(for: sector.id),
+                  window.payload(for: sector.id, generationID: sector.generationID) != nil,
+                  active.manifest.sectorID == sector.id,
+                  active.manifest.generationID == sector.generationID else { return .unavailable }
+            let grid = active.walkability.payload
+            if index > 0 {
+                let seam = WorldSectorSeam(id: seamIDs[index - 1], neighborSectorID: sectors[index - 1].id)
+                guard active.manifest.seams.contains(seam),
+                      let arrival = grid.portals[seam] else { return .invalidCorridor }
+                entry = arrival
+                guard used < maximumExpansions else { return .outOfBudget }
+                used += 1
+            }
+            var exit = goal
+            if index < seamIDs.count {
+                let seam = WorldSectorSeam(id: seamIDs[index], neighborSectorID: sectors[index + 1].id)
+                guard active.manifest.seams.contains(seam),
+                      let departure = grid.portals[seam] else { return .invalidCorridor }
+                exit = departure
+            }
+            var search = WalkabilityTile.Search(start: entry, goal: exit)
+            switch search.advance(in: grid.tile, budget: maximumExpansions - used) {
+            case .path(let cells):
+                used += search.expansions
+                segments.append(Segment(sector: sector, cells: cells))
+            case .outsideTile: return .invalidCorridor
+            case .unreachable: return .unreachable
+            case .outOfBudget: return .outOfBudget
+            }
+        }
+        return .path(segments, expansions: used)
     }
 }

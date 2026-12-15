@@ -97,3 +97,21 @@ Core provides a version and atomic content boundary without depending on render 
 This is an in-memory integration contract, not a persisted wire format or a production traversal
 implementation. Future consumers must map their own content handles to the shared revision and
 keep the previous visible generation until an unavailable relocation target is complete.
+
+## V1 walkability corridors (#35)
+
+The caller selects an ordered corridor of at most 65 sectors and supplies
+one seam ID per crossing. Bind each seam to a walkable perimeter cell
+with `SectorWalkability`. The game must update its generation when portals
+or cells change. Both sides must advertise the matching seam and neighbour.
+Use `SectorWalkability.route` on the active window and check the returned
+generations again before movement. Replace the whole result on failure.
+Unload, stale or ambiguous generations return unavailable. A crossing costs
+one expansion in addition to local breadth-first search. A refused query
+returns no partial path. Tile cells are local and unchanged by rebase.
+
+Run `swift test -j 2 --filter WalkabilityTileTests`. The three active
+2 × 1 grids require five expansions in either direction, including two
+crossings. Four must refuse. Changing the logical sector range from three
+to 1,000,003 keeps the active work fixed. No global path selection or
+crowd behaviour is implied.

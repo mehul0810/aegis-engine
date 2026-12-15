@@ -60,3 +60,86 @@ final class WalkabilityTileTests: XCTestCase {
         XCTAssertEqual(tile.route(from: [0, 0], to: goal, maximumExpansions: .max), .path(expected))
     }
 }
+
+extension WalkabilityTileTests {
+    func testPortalAdmissionChecksVersionBoundsAndWalkability() {
+        let seam = WorldSectorSeam(id: 1, neighborSectorID: 2)
+        for cell: SIMD2<Int> in [[1, 1], [.max, 0], [0, -1], [2, 2]] {
+            XCTAssertNil(SectorWalkability(version: 1, width: 3, height: 3,
+                                            walkable: Array(repeating: true, count: 8) + [false],
+                                            portals: [seam: cell]))
+        }
+        XCTAssertNil(SectorWalkability(version: 2, width: 1, height: 1, walkable: [true], portals: [:]))
+    }
+
+    func testGenerationBoundCorridorAcrossRebaseUnloadAndReplacement() throws {
+        typealias Grid = SectorWalkability
+        typealias Generation = WorldSectorGeneration<Int, Int, Grid>
+        typealias Window = WorldSectorWindow<UInt64, Generation>
+        var window = try XCTUnwrap(Window(maximumSectors: 4, maximumSectorBytes: 512, maximumResidentBytes: 2048))
+        let bounds = try XCTUnwrap(WorldSectorLocalBounds(minimum: .zero, maximum: [2, 1, 1]))
+        func load(_ request: Window.Request) throws -> Generation {
+            let id = request.id
+            let portals: [WorldSectorSeam: Grid.Cell] = [
+                .init(id: id, neighborSectorID: id - 1): [0, 0],
+                .init(id: id + 1, neighborSectorID: id + 1): [1, 0]
+            ]
+            let manifest = try WorldSectorManifest(sectorID: id, generationID: request.generationID,
+                origin: request.origin, localBounds: bounds, residentBytes: 512,
+                seams: portals.keys.sorted { $0.id < $1.id })
+            let grid = try XCTUnwrap(Grid(version: 1, width: 2, height: 1, walkable: [true, true], portals: portals))
+            return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 1),
+                                  collision: .init(manifest: manifest, payload: 1),
+                                  walkability: .init(manifest: manifest, payload: grid))
+        }
+        // Only the final three tiles of a procedural strip enter the window.
+        for count: UInt64 in [3, 1_000_003] {
+            let requests = try ((count - 2)...count).map { id in
+                Window.Request(id: id, origin: try XCTUnwrap(WorldPosition(meters: [Double(id) * 2, 0, 0])),
+                               residentBytes: 512, generationID: 1)
+            }
+            func admit(_ desired: [Window.Request]) throws {
+                try window.reconcile(desired, validate: Generation.matches, load: load)
+            }
+            try admit(requests)
+            let sectors = requests.map { Grid.Sector(id: $0.id, generationID: 1) }
+            let seams = [count - 1, count]
+            func query(_ budget: UInt) -> Grid.Result {
+                Grid.route(in: window, through: sectors, seamIDs: seams, from: [0, 0], to: [1, 0],
+                           maximumExpansions: budget)
+            }
+            let expected = sectors.map { Grid.Segment(sector: $0, cells: [[0, 0], [1, 0]]) }
+            XCTAssertEqual(query(4), .outOfBudget)
+            XCTAssertEqual(query(5), .path(expected, expansions: 5))
+            XCTAssertEqual(Grid.route(in: window, through: sectors.reversed(), seamIDs: seams.reversed(),
+                                      from: [1, 0], to: [0, 0], maximumExpansions: 5),
+                           .path(sectors.reversed().map { .init(sector: $0, cells: [[1, 0], [0, 0]]) }, expansions: 5))
+            XCTAssertEqual(Grid.route(in: window, through: sectors, seamIDs: [0, count],
+                                      from: [0, 0], to: [1, 0], maximumExpansions: .max), .invalidCorridor)
+            for i in [0, 2] {
+                XCTAssertEqual(window.localOrigin(for: count, relativeTo: requests[i].origin,
+                                                  maximumAxisOffsetMeters: 4), [Float(4 - 2 * i), 0, 0])
+                XCTAssertEqual(query(5), .path(expected, expansions: 5))
+            }
+            try admit([requests[0], requests[2]])
+            XCTAssertEqual(query(5), .unavailable)
+            let replacement = Window.Request(id: count - 1, origin: requests[1].origin, residentBytes: 512, generationID: 2)
+            // Generic windows allow unchecked loads. Neither the payload nor
+            // the resident key alone is sufficient to establish identity.
+            try window.reconcile([requests[0], replacement, requests[2]]) { _ in try load(requests[1]) }
+            XCTAssertEqual(query(5), .unavailable)
+            try admit([requests[0], requests[2]])
+            try admit(requests + [replacement])
+            XCTAssertEqual(query(5), .unavailable)
+            try admit([requests[0], replacement, requests[2]])
+            XCTAssertEqual(query(5), .unavailable)
+            var updated = sectors
+            updated[1] = .init(id: count - 1, generationID: 2)
+            XCTAssertEqual(Grid.route(in: window, through: updated, seamIDs: seams,
+                                      from: [0, 0], to: [1, 0], maximumExpansions: 5),
+                           .path(updated.map { .init(sector: $0, cells: [[0, 0], [1, 0]]) }, expansions: 5))
+            XCTAssertEqual(Grid.route(in: window, through: Array(repeating: sectors[0], count: 66),
+                                      seamIDs: [], from: .zero, to: .zero, maximumExpansions: .max), .outOfBudget)
+        }
+    }
+}
