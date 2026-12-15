@@ -57,3 +57,55 @@ checkpoints, rejected a missing cut and drained both sessions.
   Four whole-sector readmissions per path stayed below 33.34 ms. Keep
   ordinary mesh LOD. Unique page streaming and a qualified comparison
   against that workload remain open.
+
+## Follow-up on the five open checks
+
+Source and tests at `80ce832c126206e400cd5a47f90132c6932915c5`.
+Apple M1 Max, macOS 27.0.1, Swift 6.4 and Xcode 27. Commands below
+use the project root. Tests used debug builds. The release room sample
+used two fresh exports. All rendering was offscreen and audio was offline.
+
+    AEGIS_TEST_VOWEL_RIG=1 AEGIS_MEASURE_CLUSTER_LOD=1 AEGIS_MEASURE_GENERATIONS=1 AEGIS_TEST_RELIEF_VOLUME=1 AEGIS_TEST_BC1=1 AEGIS_TEST_MATERIAL_BINDING=1 swift test -j 2
+    swift build -c release -j 2
+    python3 Scripts/compile-metal-shaders.py
+    .build/release/aegis-benchmark 640 360 240
+    .build/release/aegis-demo --snapshot-route-check --offscreen
+    .build/release/aegis-benchmark --scene-snapshot-culling-report
+    AEGIS_ROOM_WEATHER=1 AEGIS_CAPTURE_WEATHER=1 python3 Scripts/test-room-route.py /Applications/Blender.app/Contents/MacOS/Blender .build/release > weather.log
+
+The suite passed 958 tests with six opt-in skips. Nine Metal sources
+compiled. The 240-frame serial benchmark had GPU p95 0.17 ms and no
+frames above 33.33 ms. These tests do not establish presented cadence.
+
+- [Mesh generation checks](streamed-pipeline-route.md) for #95 rejected
+  stale revisions, duplicate admission, over-budget updates, allocation
+  refusal and cancellation. The old image survived. Selective and full
+  replacement both encoded three draws and one pipeline change. Selective
+  CPU submission p95/p99 was 0.084/0.085 ms, versus 0.078/0.097 ms.
+  Overlap was 654 versus 872 logical bytes. Independent game and physical
+  tier evidence remain outstanding.
+- [Geometry comparison](../adr/0109-bounded-cpu-scene-visibility-reference.md)
+  for #9 and #165 used two, four and eight on-disk sectors. Every corrupt
+  transition retained its old frame. Neither layout exceeded 33.34 ms
+  during admission. At eight sectors the indexed near view measured
+  0.074/0.103 ms CPU/GPU p95 for the whole mesh and 0.107/0.356 ms
+  for the pages. Peak renderer pair charges fell from 217,080 to
+  129,912 logical bytes. Draws rose from two to nine. Maximum mean
+  channel error was 0.139 byte or less. Retain ordinary LOD because
+  the lower residency did not produce a consistent timing improvement.
+  This decision applies to the measured disk fixture. It does not
+  establish general visibility or second-tier results.
+- [Vowel playback](vowel-rig.md) for #169 checked three synthetic vowel
+  landmarks, expressions, interruption and articulation detail on an
+  original four-anchor rig. The 243 draws measured 0.049 ms CPU and
+  0.852 ms GPU p95, with an 81,920-byte color target. This leaves
+  natural connected speech and production facial assets unverified.
+- [Room weather](room-route.md) for #17 produced the same cooked bytes
+  from both exports. The water level fell and the reed leaned farther
+  as haze increased. Dry, wet and storm RMS was 0, 0.02986 and 0.05971.
+  Readback p95 was 0.539, 0.552 and 0.490 ms. The logical renderer
+  charge was 10,632 bytes. The run drained to zero outstanding charges.
+  Base-device parity remains unverified.
+
+The engine owns these fixtures. No independent game, display, speaker
+or Level 3 qualification is implied.
