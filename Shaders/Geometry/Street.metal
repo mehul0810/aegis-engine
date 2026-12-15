@@ -40,7 +40,7 @@ struct DirectionalShadow {
     float4 depthSelection;
 };
 struct Environment { float4 upper; float4 lower; };
-struct Varying { float4 position [[position]]; float3 world; float3 eyeRelative; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
+struct Varying { float4 position [[position]]; float3 world; float3 eyeRelative; float2 grainXZ; float3 normal; float4 color; float material; float2 uv; uint surface [[flat]]; float4 tangent; };
 
 static float3 instance_normal(float3 normal, float3 scale) {
     bool3 collapsed = abs(scale) < 1e-8f;
@@ -65,6 +65,7 @@ vertex Varying street_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
+    out.grainXZ = world.xz;
     out.eyeRelative = world - camera.eye.xyz;
     out.normal = float3(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
     out.color = prop.color;
@@ -89,6 +90,8 @@ static Varying snapshot_transform(Vertex meshVertex, SnapshotInstance instance, 
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0f);
     out.world = world;
+    // Rebased snapshot origins must not change a rigid mesh's grain.
+    out.grainXZ = local.xz;
     out.eyeRelative = world - camera.eye.xyz;
     out.normal = normalize(normal);
     out.color = materialTint;
@@ -135,6 +138,7 @@ vertex Varying street_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance
     Varying out;
     out.position = camera.viewProjection * float4(world, 1.0);
     out.world = world;
+    out.grainXZ = world.xz;
     out.eyeRelative = world - camera.eye.xyz;
     out.normal = float3(cs*n.x-sn*n.z, n.y, sn*n.x+cs*n.z);
     out.color = prop.color;
@@ -299,7 +303,7 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
     const float3 lightRadiance = directionalLightRadiance(camera, float3(1.0f));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
-    float noise = fract(sin(dot(floor(in.world.xz * 120.0), float2(17.331, 89.137))) * 4317.15);
+    float noise = fract(sin(dot(floor(in.grainXZ * 120.0), float2(17.331, 89.137))) * 4317.15);
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
     float3 base = in.color.rgb * sampledColor * grain;
     if (environment) base *= 1.0f - 0.3f * environment[0].z * saturate(n.y);
@@ -804,6 +808,7 @@ struct SkinSurface {
     float4 position [[position]];
     float3 world;
     float3 eyeRelative;
+    float2 grainXZ;
     float3 normal;
     float4 color;
     float material;
@@ -812,7 +817,7 @@ struct SkinSurface {
     float4 tangent;
 
     Varying center() const thread {
-        return {position, world, eyeRelative, normal, color, material, uv.interpolate_at_center(), surface, tangent};
+        return {position, world, eyeRelative, grainXZ, normal, color, material, uv.interpolate_at_center(), surface, tangent};
     }
 
     float4 gradients() const thread {

@@ -72,3 +72,52 @@ GitHub workflow. Revisit after fixed-active-set versus world-size measurement in
 stream, stable LOD transition captures, and repeated p95 CPU/GPU, draw-count, and memory
 measurements on both hardware tiers. Do not enable a GPU path without that matched workload
 evidence.
+
+## Repeated façade experiment (#9 and #165)
+
+Run on a Metal host from the repository root.
+
+```sh
+AEGIS_MEASURE_CLUSTER_LOD=1 swift test -j 2 --filter 'ClusterLODTests|SceneSnapshotVisibilityIndexTests'
+```
+
+Compare one four-metre façade against sixteen one-metre instances of
+one repeated panel. Both use the existing generic renderer and scheduled
+opaque pass. The full mesh has 3,200 triangles and 35 mm relief. The
+coarse level drops the relief while preserving every metre boundary.
+The V1 selection uses a 0.5 pixel budget and one view's hysteresis.
+The game owns the authored partition and the moving opaque screen. Only
+for this camera-aligned fixture, reject a patch when its full projected
+bounds lie strictly within the screen at both depth extremes. This is
+an experimental CPU submission filter. It cannot be used for translucent,
+rotated or perforated occluders or to remove shadow casters.
+
+At 4, 8 and 16 metres, include a local origin change and reveal.
+Require exact equality with unpruned submission and stale-index fallback.
+Compare each alternative to full detail at 128², requiring identical
+red façade silhouettes and mean absolute BGRA channel error at most
+2/255. Reject a one-byte renderer budget and recover with at most 2 MiB
+of logical resources per renderer plus a shared 1 MiB target budget.
+Record CPU submission and GPU command p95 below 33.34 ms each over
+20 draws per case. Count serial wall hitches separately. Setup includes
+mesh construction. Rebuilding the visible set includes snapshot and
+index construction. The two timings are separate from warmed draws.
+
+A separate admission loop replaces a complete sector renderer four times
+at four metres. Count wall times above 33.34 ms from mesh generation
+through the first readback. Require unchanged pixels after refusing a
+one-byte budget and after each successful replacement. Limit the old
+and new logical resource pair to 4 MiB. The warmed comparison keeps its
+reference renderers alive separately. No disk paging is involved. Logical bytes omit driver overhead.
+A repeated panel favors instancing and does not model arbitrary unique
+geometry. Keep ordinary mesh LOD as the fallback. No page cache, GPU
+traversal, indirect draw or multi-tier qualification follows from this
+comparison. A separate pinned workload must measure real streaming
+hitches before considering a production residency policy.
+
+At 16 metres, both paths must preserve the entire image when the
+origin moves eight metres. Surface grain in the simple snapshot shader
+previously depended on the rebased translation. It now uses scaled
+mesh-local XZ. Instances can repeat a pattern and a different partition
+can change it. Use authored textures for cross-mesh continuity. Street
+props retain the previous world-coordinate pattern.
