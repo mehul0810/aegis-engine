@@ -527,6 +527,46 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// Bend a strip around the local X axis. Coordinates are (radial offset,
+// distance along the strip). Preserve the tangential tail after maxAngle.
+static float3 arc_wrap(float2 local, float radius, float maxAngle) {
+    if (!all(isfinite(float4(local,radius,maxAngle))) || radius < .001f ||
+        maxAngle <= 0 || maxAngle > M_PI_F || local.x <= -radius || local.y <= 0)
+        return float3(local,0);
+    float angle = min(maxAngle,local.y/radius);
+    float2 axis = float2(cos(angle),sin(angle));
+    float tail = max(0.f,local.y-radius*angle);
+    return float3((radius+local.x)*axis - float2(radius,0) + tail*float2(-axis.y,axis.x),angle);
+}
+
+// Warm diffuse wrap for thin regions. The color is a response fraction,
+// not a calibrated skin profile or a thickness estimate.
+static float3 thin_wrap(float cosine, float strength) {
+    if (!isfinite(cosine) || !isfinite(strength)) return 0;
+    float3 width = float3(.52,.27,.13)*saturate(strength);
+    return saturate((cosine+width)/(1+width));
+}
+
+// Fraction of an isotropic point emitter intercepted by a small receiver.
+// The caller supplies visibility and a finite emitter radius in metres.
+static float3 patch_incident(float3 delta, float3 unitNormal, float3 intensity,
+                             float radius, float visibility) {
+    float d2 = dot(delta,delta);
+    if (!isfinite(d2) || d2 < 1e-8f || !all(isfinite(unitNormal)) ||
+        !all(isfinite(intensity)) || !isfinite(visibility) || !(radius>=.01f && radius<=1000)) return 0;
+    return saturate(dot(unitNormal,delta*rsqrt(d2))) * saturate(visibility)
+        * max(intensity,0.f) / (d2+radius*radius);
+}
+
+// Two independent HDR samples at opposite subpixel shifts. Restrict to
+// stationary cameras and reject changes larger than the local contrast gate.
+static float4 stationary_pair(float4 now, float4 prior) {
+    if (!all(isfinite(now)) || !all(isfinite(prior))) return now;
+    float3 error = abs(now.rgb-prior.rgb)/(.035f+abs(now.rgb));
+    float confidence = 1-smoothstep(.16f,.45f,max(error.x,max(error.y,error.z)));
+    return float4(mix(now.rgb,prior.rgb,.5f*confidence),now.a);
+}
+
 // A decoded OpenGL normal on a planar surface. Axes follow increasing U
 // and decreasing image row respectively. Invalid frames retain the face.
 static float3 planar_normal(float3 face, float3 u, float3 up, float3 detail) {
