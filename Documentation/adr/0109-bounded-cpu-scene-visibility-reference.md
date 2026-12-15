@@ -121,3 +121,47 @@ previously depended on the rebased translation. It now uses scaled
 mesh-local XZ. Instances can repeat a pattern and a different partition
 can change it. Use authored textures for cross-mesh continuity. Street
 props retain the previous world-coordinate pattern.
+
+## Disk window comparison for #165 and #9
+
+Frozen workload for the same opt-in command above. Author 2, 4, then 8
+distinct four-metre relief sectors in a disposable directory. For every
+sector write both whole and 16-patch fine binary static packs. Both
+layouts retain the same procedural coarse levels. Keep only one sector
+active and one incoming. Read sectors 0 → 1 → 0 at every size using the
+same camera and 128² target. Reject a truncated incoming page, preserve
+the old pixels, repair, and recover the original image on return.
+Limit each layout to 2 MiB of packed inputs per sector, 2 MiB logical
+renderer resources per sector, 4 MiB during replacement, 1 MiB for the
+camera index and the previous target budget. Count admission hitches
+above 33.34 ms through first synchronous readback. A hitch blocks
+recommending adoption, not collection of the comparison.
+
+At 4 and 16 metres compare CPU scan and index on the same snapshot
+with 32 extra offscreen instances per layout. Require exact image,
+draw and triangle parity, nonempty visible façade, and the previous
+silhouette and 2/255 mean channel error gates against whole full detail.
+Use 20 warmed draws per mode and require CPU submission and GPU command
+p95 each below 33.34 ms. Track rebuild and wall hitches separately.
+
+`testStaticPackWindowAndCameraIndex` uses `StaticMeshPack.encodeBinary`
+and `read(from:)` for the relief. The whole and partitioned versions
+sample the same deterministic lattice. Height varies by sector and
+tile, and the sector tint makes stale output detectable. The fixed
+central screen admits eight of sixteen pages. The last requested
+page is truncated on the outbound transition, after the first seven
+reads. Successful replacement waits for the first rendered image
+before releasing the old renderer. The test checks that its weak
+reference clears. This measures logical ownership, not when Metal
+or the OS frees memory. Coarse meshes and screen are synthesized
+during admission. Targets, readback and reference images are
+separate from the renderer pair.
+
+The on-disk extent grows while the route, active instances and file
+names requested stay fixed. The test includes decoding, renderer
+construction, submission and readback in admission, excludes fixture
+authoring and corruption injection, and does not flush the OS file
+cache. It measures a synchronous, game-owned policy on generated
+geometry. It cannot establish cold I/O, arbitrary occlusion, independent
+consumer performance, GPU traversal benefit or another hardware tier.
+Use existing whole-mesh LOD and scan fallback outside the experiment.
