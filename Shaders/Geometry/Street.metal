@@ -527,6 +527,20 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// Cubic point-normal edge evaluated at t=.5. Offset from the linear
+// midpoint, in the same space as the posed endpoints. Use zero limit for
+// boundaries and split seams. Avoid bending across creases and long edges.
+static float3 edge_bulge(float3 edge, float3 a, float3 b, float limit) {
+    float len2=dot(edge,edge);
+    if (!(limit>0.f) || !isfinite(limit) || !(len2>1e-12f) || !isfinite(len2)
+        || !all(isfinite(a)) || !all(isfinite(b)) || dot(a,b)<.25f
+        || abs(dot(a,a)-1.f)>.002f || abs(dot(b,b)-1.f)>.002f) return 0;
+    float3 delta=(b*dot(edge,b)-a*dot(edge,a))*.125f;
+    float d2=dot(delta,delta);
+    if (!(d2>1e-16f) || !isfinite(d2)) return 0;
+    return delta*min(1.f,min(limit,.12f*sqrt(len2))*rsqrt(d2));
+}
+
 // Bend a strip around the local X axis. Coordinates are (radial offset,
 // distance along the strip). Preserve the tangential tail after maxAngle.
 static float3 arc_wrap(float2 local, float radius, float maxAngle) {

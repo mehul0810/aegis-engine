@@ -37,10 +37,16 @@ final class InteriorResponseTests: XCTestCase {
             p[24] = aegis::stationary_pair(float4(1),float4(1.1));
             p[25] = aegis::stationary_pair(float4(1),float4(.05));
             p[26] = aegis::stationary_pair(float4(1),float4(NAN));
+            float3 l=float3(-.6,.8,0), r=float3(.6,.8,0);
+            p[27] = float4(aegis::edge_bulge(x,l,r,.004),1);
+            p[28] = float4(aegis::edge_bulge(-x,r,l,.004),1);
+            p[29] = float4(aegis::edge_bulge(x,l,r,0),1);
+            p[30] = float4(aegis::edge_bulge(x,y,-y,.004),1);
+            p[31] = float4(aegis::edge_bulge(x,y,float3(NAN),.004),1);
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 27 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 32 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -52,7 +58,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 27)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 32)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -63,7 +69,8 @@ final class InteriorResponseTests: XCTestCase {
             [0,0,0,1], .zero, .zero, .zero, [0.75,1,0.5,1],
             [-0.1,0.1,.pi/2,1], [-0.2,0.1,.pi/2,1], [0.1,0.2,0,1],
             [0.342105,0.212598,0.115044,1], [0.5,0.5,0.5,1], [0,0,0,1],
-            [1.05,1.05,1.05,1], SIMD4(repeating: 1), SIMD4(repeating: 1)
+            [1.05,1.05,1.05,1], SIMD4(repeating: 1), SIMD4(repeating: 1),
+            [0,0.004,0,1], [0,0.004,0,1], [0,0,0,1], [0,0,0,1], [0,0,0,1]
         ]
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {
