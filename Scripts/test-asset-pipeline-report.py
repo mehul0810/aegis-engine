@@ -96,7 +96,16 @@ def check(executable, directory):
         raise SystemExit(f"Unexpected shared texture upload counts: {duplicate_reports}")
     if separate["visibleChangedPixels"] != shared["visibleChangedPixels"]:
         raise SystemExit("Texture sharing changed preview coverage")
-    reports.extend(duplicate_reports)
+    both = subprocess.run([executable, "--asset-pipeline-report", duplicate_source,
+                           "--share-identical-textures", "--share-material-pipelines"],
+                          capture_output=True, text=True, check=True, timeout=20)
+    paired = json.loads(both.stdout)
+    check_memory(paired)
+    if (paired["textureUploads"] != 1 or paired["pipelineCreations"] != 1
+            or paired["pipelineRequests"] != 2 or paired["textureRequests"] != 2
+            or any(paired[key] != separate[key] for key in ("previewSHA256", "orbitSHA256"))):
+        raise SystemExit(f"Paired sharing did not preserve the two-material render: {paired}")
+    reports.extend([*duplicate_reports, paired])
 
     storefront = runpy.run_path(Path(__file__).with_name("generate-storefront-fixture.py"))["generate"]
     source = directory / "storefront.gltf"
@@ -146,6 +155,19 @@ def check(executable, directory):
         if rejected.returncode != 1 or not rejected.stdout.startswith("AEGIS benchmark failed:") or diagnostic not in rejected.stdout:
             raise SystemExit(f"Unexpected registered mesh budget rejection: {rejected}")
 
+    # Reuse both resources together at exactly the admitted charge, after refusal.
+    combined = subprocess.run([*command[:-1], "--share-material-pipelines", command[-1], str(charge)],
+                              capture_output=True, text=True, check=True, timeout=20)
+    recovered = json.loads(combined.stdout)
+    check_memory(recovered)
+    if (not recovered["shareMaterialPipelines"] or not recovered["shareIdenticalTextures"]
+            or recovered["pipelineCreations"] != 2 or recovered["pipelineRequests"] != 4
+            or recovered["textureUploads"] != fitted["textureUploads"]
+            or recovered["logicalMeshBudgetBytes"] != charge
+            or any(recovered[k] != report[k] for k in ("previewSHA256", "orbitSHA256", "visibleChangedPixels"))
+            or any(not 0 < recovered[k]["p95MS"] < float("inf") for k in ("previewCPUEncode", "previewGPUCommand"))):
+        raise SystemExit(f"Combined material sharing changed output or accounting: {recovered}")
+    reports.append(recovered)
     for report in reports:
         print(json.dumps(report, sort_keys=True))
     print("Untextured asset timing control passed: " + json.dumps(untextured_report, sort_keys=True))
