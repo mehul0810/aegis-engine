@@ -83,5 +83,6 @@ final class RoomRoute {
         try await visibility(mesh, reference: first)
         try await mirror(mesh)
         try await shelter()
+        if ProcessInfo.processInfo.environment["AEGIS_ROOM_WEATHER"] == "1" { try await weatherReplay(room: mesh) }
     }
 }

@@ -153,3 +153,38 @@ On Apple M1 Max with macOS 27.0.1 and Swift 6.4 at
 0.1906 ms at depth one, 0.0395 and 0.0620 ms at depth two. Both GPU
 tails were within 33.34 ms. The small paired fixture does not establish
 an advantage for concurrent execution in a game.
+
+## Shared weather clock (#17)
+
+    AEGIS_ROOM_WEATHER=1 AEGIS_CAPTURE_WEATHER=1 python3 Scripts/test-room-route.py /Applications/Blender.app/Contents/MacOS/Blender .build/release > room-weather.log
+
+Use a new disposable log. The capture option adds three base64 lines
+prefixed with `roomBGRA=`. Each is a tightly packed 640 × 360 BGRA8
+sRGB image. The preceding SHA-256 covers its decoded bytes. Omit the
+capture variable for timings and hashes only. No display or audio device
+is needed for the weather extension.
+
+The lab samples an accelerated morning at 09:00, 10:30 and noon. One
+EnvironmentState determines daylight, atmospheric extinction, wetness,
+a horizontal water plane above the slab, reed angle, vehicle drag and the
+gain of a seeded, filtered noise excerpt. A new offline AVAudioEngine
+renders each 4,800-frame mono excerpt at 48 kHz. These are independent
+checkpoints, not a continuously playing mix. The fixture owns all bindings.
+Wind in cm/s converts to m/s before evaluating drag on a body travelling
+at 10 m/s. The gameplay query runs without the renderer. See also
+[the presentation-disabled comparison](playback-and-weather.md).
+
+Require silent dry audio followed by increasing RMS below 0.13, repeat
+error under 0.000001, drag within 0.00001 N·s and heights 0.32, 0.17
+and 0.02 m within 0.00000001 m. Reject invalid tide amplitudes. All
+three images must be distinct and each repeat identical. Resetting only
+light intensity, water height or wind must change the final image.
+The renderer is limited to three meshes, three instances and 16 MiB
+of logical resources. Require p95 below 33.34 ms for serial offscreen
+readback over 30 frames after five warmups per checkpoint. Audio setup
+and offline mixing are excluded from that interval. The host restores
+the previous renderer on exit, including failure.
+
+This exercise covers a planar height proxy and a single reed. It leaves
+fluid dynamics, continuous spatial audio, visible presentation and
+cross-device measurements unverified.
