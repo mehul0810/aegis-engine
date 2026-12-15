@@ -527,6 +527,64 @@ static Surface surface(float3 base, float metallic, float roughness,
             saturate(water), clamp(brush, 0.0f, 0.9f)};
 }
 
+// Metre-space tiles. x = ceramic coverage, yz = tangent-space normal slopes.
+// Band-limit the joint and fade the bevel below its projected pixel width.
+static float3 tile_relief(float2 metres, float2 pitch, float2 footprint, float joint, float bevel) {
+    if (!all(isfinite(float4(metres,pitch))) || !all(isfinite(float4(footprint,joint,bevel))) ||
+        any(pitch < .001f) || joint <= 0 || bevel <= 0 || joint+bevel >= .5f*min(pitch.x,pitch.y))
+        return float3(1,0,0);
+    float2 uv = metres / pitch;
+    if (!all(isfinite(uv))) return float3(1,0,0);
+    float2 f = fract(uv);
+    float2 edge = min(f,1-f)*pitch;
+    float2 aa = max(abs(footprint),.00001f);
+    float2 face = smoothstep(joint-aa*.5f,joint+aa*.5f,edge);
+    float2 slope = (1-smoothstep(joint,joint+bevel,edge))*sign(f-.5f);
+    float2 resolve = 1-smoothstep(pitch*.07f,pitch*.4f,aa);
+    face = mix(1-2*joint/pitch,face,resolve);
+    return float3(face.x*face.y,slope*face*resolve*.35f);
+}
+
+// Diffuse return from a uniformly lit circular patch. Approximate its
+// projected solid angle at the receiver. Visibility is supplied by the caller.
+static float3 patch_return(float3 toPatch, float3 normal, float3 patchNormal, float radius,
+                           float3 incident, float3 reflectance, float visibility) {
+    float d2 = dot(toPatch,toPatch);
+    if (!isfinite(d2) || d2 < 1e-8f || !(radius > 0 && radius <= 1000) ||
+        !all(isfinite(normal)) || !all(isfinite(patchNormal)) || !all(isfinite(incident)) ||
+        !all(isfinite(reflectance)) || !isfinite(visibility)) return 0;
+    float3 l = toPatch * rsqrt(d2);
+    float coupling = saturate(dot(normal,l))*saturate(-dot(patchNormal,l));
+    return max(incident,0.f)*saturate(reflectance)*(saturate(visibility)*coupling*
+        (radius*radius/(radius*radius+d2)));
+}
+
+// Fraction blocked along the segment from a receiver to a finite light.
+// Sphere proxy, with penumbra growing as the receiver separates from it.
+static float sphere_shadow(float3 toLight, float lightRadius, float3 toBlocker, float radius) {
+    float d2 = dot(toLight,toLight);
+    if (!isfinite(d2) || d2 < 1e-8f || !all(isfinite(toBlocker)) ||
+        !(radius > 0 && radius <= 1000) || !(lightRadius >= 0 && lightRadius <= 1000)) return 0;
+    float t = dot(toBlocker,toLight)/d2;
+    if (!(t > 0 && t < 1)) return 0;
+    float blur = max(.0001f,t*lightRadius);
+    float coverage = 1-smoothstep(radius-blur,radius+blur,length(toBlocker-t*toLight));
+    return coverage * min(1.f,radius*radius/(blur*blur));
+}
+
+// Near-normal transmission through a dielectric sheet with absorption.
+// The caller supplies reflected and transmitted radiances in linear space.
+static float3 sheet_radiance(float3 reflected, float3 through, float3 absorption,
+                             float thickness, float cosine, float ior) {
+    if (!all(isfinite(reflected)) || !all(isfinite(through)) || !all(isfinite(absorption)) ||
+        !(ior >= 1 && ior <= 3) || !(thickness >= 0 && thickness <= 10) || !isfinite(cosine)) return 0;
+    float r = (ior-1)/(ior+1);
+    float c = saturate(abs(cosine));
+    float fresnel = ior == 1.f ? 0.f : r*r + (1-r*r)*powr(1-c,5.f);
+    float optical = thickness/ sqrt(max(.001f,1-(1-c*c)/(ior*ior)));
+    return mix(through*exp(-max(absorption,0.f)*optical),reflected,fresnel);
+}
+
 // Anisotropic GGX for a dry conductor. A degenerate tangent returns to the
 // regular material path. Stretching one axis contracts the other.
 static float3 direct(Surface s, float3 n, float3 v, float3 l, float3 grain = float3(0)) {
