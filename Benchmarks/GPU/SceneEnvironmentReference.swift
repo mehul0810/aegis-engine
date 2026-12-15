@@ -111,16 +111,17 @@ func runSceneEnvironmentReference() throws {
         }
         let dry = try capture(snapshot(count: 0))
         let point = try capture(snapshot(count: 1))
+        let point32 = try capture(snapshot(count: 32))
         let spot = try capture(snapshot(count: 1, spot: true))
         let wetOnly = try capture(snapshot(count: 0, haze: wet))
         let storm = try capture(snapshot(count: 0, haze: atmosphere))
         let interior = try capture(snapshot(count: 0, haze: .neutral))
-        guard Set([dry, point, spot, wetOnly, storm]).count == 5, dry == interior else {
-            throw SceneEnvironmentReferenceError.image("dry/point/spot/wet/storm/interior pixel controls failed")
+        guard Set([dry, point, point32, spot, wetOnly, storm]).count == 6, dry == interior else {
+            throw SceneEnvironmentReferenceError.image("dry/point/point32/spot/wet/storm/interior pixel controls failed")
         }
         func digest(_ pixels: [UInt8]) -> String { SHA256.hash(data: Data(pixels)).map { String(format: "%02x", $0) }.joined() }
         print("Scene environment synthetic offscreen reference device=\(device.name) extent=\(width)x\(height) targets=\(targets.allocatedByteCount) renderer=\(renderer.logicalResourceByteCount)")
-        print("Pixel controls dry=\(digest(dry)) point=\(digest(point)) spot=\(digest(spot)) wet=\(digest(wetOnly)) storm=\(digest(storm)) interior=\(digest(interior))")
+        print("Pixel controls dry=\(digest(dry)) point=\(digest(point)) spot=\(digest(spot)) wet=\(digest(wetOnly)) storm=\(digest(storm)) interior=\(digest(interior)) point32=\(digest(point32))")
         // Repeat a moving outdoor-to-shelter route from explicit per-camera state.
         // Each frozen checkpoint is rendered twice so motion is never compared across frames.
         guard let clearWeather = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
