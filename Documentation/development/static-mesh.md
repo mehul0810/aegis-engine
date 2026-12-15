@@ -270,3 +270,24 @@ let rendererMeshes = catalog.assets.map {
 ```
 
 The standard catalog budget permits 128 unique meshes and 64 MiB of combined source files for one load. Games can choose another budget up to the documented hard limits in `SceneMeshAssetCatalogBudget`. The catalog also caps retained logical mesh payload at 128 MiB by default. Logical bytes exclude allocator overhead, temporary decode memory and GPU resources; this does not measure physical memory or peak decoding usage. On a Metal-capable host, the candidate creates a renderer, submits a frame and checks same-frame readback.
+
+### Opt-in cutouts and texture uploads
+
+The ordinary opaque compiler and render paths retain their previous
+formats. For the independent [cutout envelope](../adr/0130-static-material-alpha-contract.md)
+use [StaticCutoutPass](../../Sources/Render/StaticCutoutPass.swift) with its
+[Metal entry points](../../Shaders/Geometry/Cutout.metal) and
+[depth controls](../../Tests/Rendering/CutoutPassTests.swift).
+
+[BlockTextureUpload](../../Sources/Render/BlockTextureUpload.swift)
+takes a contiguous RGBA8 fallback and optional BC1 sRGB color, BC4 linear
+red or BC5 linear XY blocks. Supply largest level first, without padding,
+from 4 to 1,024 pixels per axis, with one to nine block-aligned levels.
+Stop at or before 4 × 4. A caller supplying BC5 reconstructs positive Z
+after sampling. The caller owns both representations and verifies content
+equivalence. Exact lengths are checked before allocation. Neither arbitrary
+images nor containers are encoded by the uploader. Keep the last texture on
+failure. The logical upload budget applies to the selected byte payload.
+Account separately for the returned texture and in-flight generations.
+Run the [paving controls](../../Tests/Rendering/CompressedTextureTests.swift)
+with the commands in TESTING.md.
