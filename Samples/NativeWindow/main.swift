@@ -190,7 +190,11 @@ do {
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-route-check", "--offscreen"] {
-        try await ContinuityRoute.sessions(visible: false)
+        if ProcessInfo.processInfo.environment["AEGIS_ROUTE_SOAK"] == "1" {
+            try await RouteSoak.run()
+        } else {
+            try await ContinuityRoute.sessions(visible: false)
+        }
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--snapshot-route-check"] {

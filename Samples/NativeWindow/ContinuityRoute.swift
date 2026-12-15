@@ -19,6 +19,7 @@ final class ContinuityRoute {
     let ground: RouteGround
     let assets: RouteResidency
     let runtime: EngineRuntime
+    private var soak: RouteSoak?
     var renderer: SceneSnapshotRenderer
     var targets: SceneSnapshotRenderTargetSet
     let window: NSWindow?
@@ -142,6 +143,7 @@ final class ContinuityRoute {
     func draw(_ snapshot: RenderSceneSnapshot, display: Bool, scheduled: Bool = false,
               ready: (any MTLEvent)? = nil, selection: Selection? = nil,
               historyRow: RoutePixelHistory.Row? = nil) async throws -> Data {
+        let start = soak == nil ? 0 : CACurrentMediaTime()
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         if let ready { try frame.wait(for: ready, value: 1) }
@@ -212,7 +214,9 @@ final class ContinuityRoute {
         guard try assets.ledger.transition(readback, to: .inFlightRetirement, estimate: charge)
         else { throw RouteResidency.Failure.leak }
         try frame.submit()
+        let submitted = soak == nil ? 0 : CACurrentMediaTime()
         try frame.waitUntilCompleted()
+        try soak?.record(cpu: submitted - start, gpu: frame.gpuEndTime - frame.gpuStartTime)
         CATransaction.flush()
         guard frame.status == .completed else { throw RenderError.resources }
         if let stamp {
@@ -440,7 +444,7 @@ extension ContinuityRoute {
     private enum StartupFault: Error { case injected }
 
     static func sessions(visible: Bool, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false,
-                         room: URL? = nil) async throws {
+                         room: URL? = nil, soak: RouteSoak? = nil) async throws {
         let visual = checkpoint == nil && room == nil ? try RouteVisualCheck(export: export) : nil
         var mismatches = Set<String>()
         let owner = RuntimeSession<ContinuityRoute>()
@@ -492,6 +496,7 @@ extension ContinuityRoute {
                     else { throw RenderError.resources }
                     return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets, assets: residency)
                 }
+                route.soak = soak
                 ledger = route.assets.ledger
                 print("Setup including rollback ms", (CACurrentMediaTime() - started) * 1000)
                 do {
