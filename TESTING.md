@@ -85,7 +85,11 @@ Metal checks on a host with the requested texture support.
     AEGIS_MEASURE_LOCALITY=1 swift test -c release -j 2 --filter DataLocalityTests
     AEGIS_TEST_BC1=1 swift test -j 2 --filter CompressedTextureTests
     python3 Scripts/test-asset-pipeline-report.py .build/release/aegis-benchmark
-    swift test -j 2 --filter SurfaceMarkTests
+    AEGIS_MEASURE_MARKS=1 swift test -j 2 --filter SurfaceMarkTests
+    AEGIS_TEST_MATERIAL_BINDING=1 swift test -j 2 --filter MaterialBindingTests
+    AEGIS_MEASURE_CUTOUT=1 swift test -j 2 --filter 'StaticMaterialAlphaV1Tests|CutoutPassTests'
+    python3 Scripts/test-scene-gpu-profile-regressions.py
+    python3 Scripts/test-scene-gpu-profile.py .build/release/aegis-benchmark --engine-revision "$(git rev-parse HEAD)"
 
 Choose the noise band from repeat controls before testing a candidate.
 The example is for a synthetic comparison. Exit 1 means either p95 grew
@@ -95,8 +99,13 @@ submission plus wait do not report per-pass hardware counters.
 
 The locality test checks 4,096 records with 100 alternating pairs after
 eight warmups. Require exact positions and include packing time when
-deciding whether to change layouts. Capacity and stride are storage proxies.
-The texture check uses authored two-level BC1 color and BC5 normal blocks
+deciding whether to change layouts. The fixture counts its three owned
+scratch buffers and queries their allocation sizes. The source stride is
+a proxy for locality. Keep total scratch below 256 KiB and each p99 at
+or below 10 ms. Refuse undersized budgets, then retry with a valid one.
+Report packed-only timing separately. A 10% all-in p95 reduction is the
+minimum for considering a layout change. No layout change is automatic.
+The texture check uses authored two-level BC1 color, BC4 scalar and BC5 normal blocks
 and RGBA fallbacks. Verify format support before upload. The test covers
 endpoint selectors and a filtered midpoint, excluding a general encoder.
 The asset report checks paired texture and pipeline reuse at fixed hashes
@@ -108,6 +117,28 @@ and place a caller-owned quad on a uniformly colored receiver. Use the
 returned linear albedo, center and size only for the requested tick.
 Keep the mark count and depth offset under caller control. One 128²
 offscreen fixture checks 768 and 192 changed pixels at two and four
-metres after foreground occlusion. The projected area is a geometric
-estimate. There is no arbitrary curved projection or hardware overdraw
+metres after foreground occlusion. A moving mark shifts half
+a metre before clipping. Compare matched images with and without the
+occluder. The difference counts hidden mark pixels, a geometric proxy. There is no arbitrary curved projection or hardware overdraw
 measurement.
+
+For the paired GPU profile use a fresh release build in a clean checkout.
+Record the executable SHA-256 separately from HEAD. Each of three processes
+renders the same 320 × 180 scene. Require identical device, image hashes,
+target charges and teardown across repetitions. Read the CPU submit and
+Metal command duration percentiles after five warmups and 30 submissions.
+The positive control adds 32 lights. Its paired GPU p95 increase must have
+a median above 0.10 ms. Exit 1 preserves an inconclusive control and exit
+2 indicates invalid evidence. The control deliberately changes the output.
+Use the separate matched log comparison for same-workload regressions.
+
+For indexed submission construct one immutable `MaterialTextureBindings`
+per generation with 16 compatible textures. Keep it and the textures alive
+until completion. If `bindIndexed` returns false use direct binding. For the
+Tier 2 variant the fragment shader receives a texture array at IDs 0–15 in
+buffer zero. Declare no other arguments there. The renderer does not switch
+automatically. Compare 16 scissored draws with one indexed draw. The test
+requires exact per-slot output across a held submission and replacement,
+a four MiB resource budget excluding driver and pipeline state, and CPU
+and GPU p95 below 33.34 ms each. This measures the combined change in
+binding and draw count. It does not isolate the cost of a single bind.
