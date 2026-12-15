@@ -42,7 +42,7 @@ exit 1
 
 
 class AssetToolVersionRunnerTests(unittest.TestCase):
-    def run_runner(self, blender=None, usd=None):
+    def run_runner(self, blender=None, usd=None, matrix=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -70,7 +70,7 @@ class AssetToolVersionRunnerTests(unittest.TestCase):
             environment["MOCK_USD_VERSION"] = usd
 
         result = subprocess.run(
-            ["bash", str(RUNNER), str(products)],
+            ["bash", str(RUNNER), *(["--matrix"] if matrix else []), str(products)],
             cwd=ROOT,
             env=environment,
             capture_output=True,
@@ -87,6 +87,15 @@ class AssetToolVersionRunnerTests(unittest.TestCase):
         output = self.run_runner("5.3.0", "supported")
         self.assertIn("TOOL blender=5.3.0", output)
         self.assertIn("TOOL usd=26.08 python=3.13.13", output)
+        self.assertIn("FIXTURE NOT RUN: blender rig", output)
+        self.assertIn("FIXTURE NOT RUN: USD rig", output)
+
+    def test_matrix_requires_exact_patch_and_both_tools(self):
+        output = self.run_runner("5.3.1", "supported", matrix=True)
+        self.assertIn("matrix requires Blender 5.3.0", output)
+        self.assertNotIn("FIXTURE NOT RUN: blender rig", output)
+        self.assertIn("FAIL incomplete matrix", self.run_runner(matrix=True))
+        output = self.run_runner("5.3.0", "supported", matrix=True)
         self.assertIn("FIXTURE NOT RUN: blender rig", output)
         self.assertIn("FIXTURE NOT RUN: USD rig", output)
 
