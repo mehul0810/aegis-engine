@@ -746,6 +746,36 @@ static float4 interior_exit(float3 p, float3 ray, float3 lo, float3 hi) {
     return float4(clamp(hit,lo,hi),1);
 }
 
+// Fraction of a pixel below a water level, in common height units.
+// A dry surface stays dry even where the depression bottoms out.
+static float film_coverage(float level, float floorHeight, float footprint) {
+    if (!isfinite(level) || !isfinite(floorHeight) || !isfinite(footprint) ||
+        level<=0.f || floorHeight<0.f || footprint<0.f) return 0.f;
+    float w=clamp(footprint,1.e-5f,1.f);
+    return smoothstep(-w,w,level-floorHeight)*smoothstep(0.f,w,level);
+}
+
+// Gradient of a fading, expanding drop ring in a tangent plane. The caller
+// supplies a local offset in metres, normalized age and pixel footprint.
+static float2 drop_slope(float2 delta, float age, float footprint) {
+    if (!all(isfinite(delta)) || !isfinite(age) || age<=0.f || age>=1.f ||
+        !isfinite(footprint) || footprint<0.f || footprint>=.055f) return 0;
+    float d=length(delta);
+    if (!(d>.00001f && d<.23f)) return 0;
+    float x=(d-.18f*age)/.021f;
+    float strength=sin(M_PI_F*age)*(1.f-smoothstep(.009f,.055f,footprint));
+    return delta/d*(.13f*strength*x*exp(-x*x));
+}
+
+// Diffuse sky visibility above a straight, infinitely long obstruction.
+// Projected solid angle on a horizontal receiver, with a clear opposite side.
+static float edge_sky(float distanceToEdge, float height) {
+    if (!isfinite(distanceToEdge) || !isfinite(height) || distanceToEdge<0.f || height<=0.f) return 1.f;
+    float2 scaled=float2(distanceToEdge,height)/max(distanceToEdge,height);
+    return .5f+.5f*normalize(scaled).x;
+}
+
+
 // Metre-space tiles. x = ceramic coverage, yz = tangent-space normal slopes.
 // Band-limit the joint and fade the bevel below its projected pixel width.
 static float3 tile_relief(float2 metres, float2 pitch, float2 footprint, float joint, float bevel) {
