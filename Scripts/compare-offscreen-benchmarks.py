@@ -2,6 +2,7 @@
 """Compare matching AEGIS offscreen benchmark logs. Not a display performance gate."""
 
 import argparse
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
 import sys
@@ -41,7 +42,7 @@ def read_log(file):
         label, *values, over, count = m.groups()
         if label in timings:
             raise ValueError(f"{file}: repeated timing section")
-        values = tuple(map(float, values))
+        values = tuple(map(Decimal, values))
         count, over = int(count), int(over)
         if values != tuple(sorted(values)) or not 0 <= over <= count or not 20 <= count <= 1200:
             raise ValueError(f"{file}: inconsistent timings or frame counts")
@@ -52,11 +53,25 @@ def read_log(file):
     return (*headers[0], paths[0], camera, counts.pop()), timings
 
 
+def parse_noise(value):
+    try:
+        noise = Decimal(value)
+    except InvalidOperation as error:
+        raise argparse.ArgumentTypeError("expected a decimal noise band") from error
+    if not noise.is_finite() or noise < 0:
+        raise argparse.ArgumentTypeError("p95 noise must be finite and nonnegative")
+    return noise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--p95-noise-ms", type=parse_noise,
+                        help="Fail if GPU or wall p95 increases beyond this preselected absolute noise band")
     args = parser.parse_args()
+    noise = args.p95_noise_ms
+    regressed = False
     try:
         base_config, base = read_log(args.baseline)
         candidate_config, candidate = read_log(args.candidate)
@@ -69,11 +84,15 @@ def main():
         print(label)
         before_stats, before_over = base[label]
         after_stats, after_over = candidate[label]
+        if noise is not None:
+            delta = after_stats[1] - before_stats[1]
+            regressed |= delta > noise
+            print(f"  p95 noise band {noise:g} ms, delta {delta:+} ms: {'REGRESSION' if delta > noise else 'within band'}")
         for name, before, after in zip(("median", "p95", "p99", "max"), before_stats, after_stats):
             print(f"  {name}: {before:.2f} → {after:.2f} ms ({after - before:+.2f} ms)")
         print(f"  frames over 33.33 ms: {before_over} → {after_over} of {base_config[-1]}")
     print("Compare runs on the same Mac and under similar conditions. Offscreen timings do not establish display FPS.")
-    return 0
+    return int(regressed)
 
 
 if __name__ == "__main__":
