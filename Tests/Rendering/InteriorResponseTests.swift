@@ -113,12 +113,20 @@ final class InteriorResponseTests: XCTestCase {
             p[88]=aegis::panel_hit(z+2*x,-z,float2(1),2);
             p[89]=float4(aegis::expose_sdr(float3(.5,.25,0),1,.5),1);
             p[90]=float4(aegis::expose_sdr(float3(.2),-1,.6),1);
+            p[92]=float4(aegis::fiber_lobe(y,x,y,y,.5,.25),
+                aegis::fiber_lobe(y,x,y,y+z,.5,.25),
+                aegis::fiber_lobe(y,x,y,y+x,.5,.25),
+                aegis::fiber_lobe(y,-x,y,y+x,.5,.25));
+            p[93]=float4(aegis::fiber_lobe(y,y,y,y,.5,.25),
+                aegis::fiber_lobe(y,x,-y,y,.5,.25),
+                aegis::fiber_lobe(y,x,y,-y,.5,.25),
+                aegis::fiber_lobe(y,x,y,y,NAN,.25));
             p[91]=float4(aegis::expose_sdr(float3(NAN),0,.6),0);
             p[73]=float4(aegis::layer_density(float2(-3.e38f,3.e38f),1),0,0,0);
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 92 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 94 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -130,7 +138,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 92)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 94)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -159,6 +167,14 @@ final class InteriorResponseTests: XCTestCase {
             [0.5,0.5,0,1], .zero, [0.5,0,2,1], .zero, .zero, .zero,
             [0.75,0.375,0,1], [0.1,0.1,0.1,1], .zero
         ]
+        // tan(22.5 degrees) is sqrt(2) - 1 for these 45 degree views.
+        let slope = Float(2).squareRoot() - 1
+        for (lane, width) in [Float(0.5),0.25,0.25].enumerated() {
+            let denominator = 1 + slope*slope/(width*width)
+            XCTAssertEqual(p[92][lane+1],1/(denominator*denominator),accuracy:0.0001)
+        }
+        XCTAssertEqual(p[92].x,1,accuracy:0.0001)
+        XCTAssertEqual(p[93],.zero)
         XCTAssertEqual(expected.count, 83)
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {

@@ -785,6 +785,32 @@ static float4 diffuse_blocker(float3 normal, float3 centre, float radius, float3
     return float4(clamp(radiance,0.f,65504.f)*covered,1.f-covered);
 }
 
+// Bounded warp-aligned half-vector lobe. Direction vectors point away
+// from the surface. The caller supplies irradiance and its material tint.
+static float fiber_lobe(float3 n, float3 warp, float3 light, float3 view,
+                        float roughAcross, float roughAlong) {
+    float3 lengths = float3(dot(n,n), dot(light,light), dot(view,view));
+    if (!all(isfinite(lengths)) || any(lengths < 1.e-8f) ||
+        !isfinite(roughAcross) || !isfinite(roughAlong)) return 0;
+    float3 inv = rsqrt(lengths);
+    n *= inv.x;
+    light *= inv.y;
+    view *= inv.z;
+    float nl = dot(n,light);
+    if (nl <= 0 || dot(n,view) <= 0) return 0;
+    float3 tangent = warp - n*dot(warp,n);
+    float tt = dot(tangent,tangent);
+    float3 h = view + light;
+    float hh = dot(h,h);
+    if (!isfinite(tt) || tt < 1.e-8f || hh < 1.e-8f) return 0;
+    tangent *= rsqrt(tt);
+    h *= rsqrt(hh);
+    float2 slope = float2(dot(h,cross(n,tangent)),dot(h,tangent)) /
+                   (max(.001f,dot(h,n))*clamp(float2(roughAcross,roughAlong),.06f,1.f));
+    float falloff = 1.f + dot(slope,slope);
+    return saturate(nl)/(falloff*falloff);
+}
+
 // Evaluate a six-lobe diffuse probe in world axes. Squared direction
 // cosines form a partition of unity, including across sign changes.
 static float3 ambient_cube(float3 n, float3 px, float3 nx, float3 py,
