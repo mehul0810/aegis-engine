@@ -174,6 +174,11 @@ fileprivate final class SceneBindings {
 public final class SerialMetal4ScenePass {
     public enum Failure: Error, Equatable { case unsupported, invalid, allocation, gpu, timeout, retired }
     private let queue: any MTL4CommandQueue
+    private let frame: Metal4Frame?
+    init(queue: any MTL4CommandQueue, frame: Metal4Frame) {
+        self.queue = queue
+        self.frame = frame
+    }
     private var retired = false
     private final class Lifetime: @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
@@ -186,6 +191,7 @@ public final class SerialMetal4ScenePass {
         guard device.supportsFamily(.metal4), let queue = device.makeMTL4CommandQueue()
         else { throw Failure.unsupported }
         self.queue = queue
+        frame = nil
     }
 
     public func render(depth: any MTLTexture, pipeline: any MTLRenderPipelineState,
@@ -259,6 +265,10 @@ public final class SerialMetal4ScenePass {
         cmd.useResidencySet(residency)
         cmd.endCommandBuffer()
         guard !bindings.failed else { throw Failure.invalid }
+        if let frame {
+            try frame.submit(cmd, resources: [allocator, bindings, depth])
+            return
+        }
         let lifetime = Lifetime([queue, cmd, allocator, bindings, depth])
         let options = MTL4CommitOptions()
         options.addFeedbackHandler { feedback in

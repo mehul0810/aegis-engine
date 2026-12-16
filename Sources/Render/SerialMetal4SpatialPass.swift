@@ -44,6 +44,11 @@ public final class SerialMetal4SpatialPass {
     /// Keep calls on one serial executor. On timeout, discard this pass and
     /// retire the source without overwriting it. It may still be in GPU use.
     public func resolve(source: any MTLTexture) throws -> any MTLTexture {
+        try resolve(source: source, frame: nil)
+    }
+
+    /// Scheduled output becomes usable after the frame's next GPU dependency.
+    public func resolve(source: any MTLTexture, frame: Metal4Frame?) throws -> any MTLTexture {
         lastGPUTimeMS = nil
         guard !retired else { throw Failure.retired }
         let device = queue.device
@@ -72,6 +77,10 @@ public final class SerialMetal4SpatialPass {
         command.endCommandBuffer()
         guard encoded else { throw Failure.invalidInput }
 
+        if let frame {
+            try frame.submit(command, resources: [pass, source, output, residency, allocator])
+            return output
+        }
         let submission = Submission([queue, pass, source, output, residency, allocator, command])
         let options = MTL4CommitOptions()
         options.addFeedbackHandler { feedback in

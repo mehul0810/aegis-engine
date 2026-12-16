@@ -106,3 +106,83 @@ extension SerialMetal4ScenePassTests {
         XCTAssertEqual(pixel, [0,0,0,1])
     }
 }
+
+extension SerialMetal4ScenePassTests {
+    func testScheduledDepthAndBoundedAdmission() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        XCTAssertThrowsError(try Metal4FrameScheduler(device: device, maximumFrames: 3))
+        let scheduler = try Metal4FrameScheduler(device: device)
+        let frame = try scheduler.begin()
+        var second: Metal4Frame? = try scheduler.begin()
+        let rejected = expectation(description: "unfinished output cannot present")
+        second?.notify(on: .global()) { ok in
+            XCTAssertFalse(ok)
+            rejected.fulfill()
+        }
+        wait(for: [rejected], timeout: 2)
+        XCTAssertThrowsError(try scheduler.begin())
+        second = nil
+        XCTAssertEqual(scheduler.inFlight, 1)
+
+        let producer = try XCTUnwrap(queue.makeCommandBuffer())
+        let gate = try XCTUnwrap(device.makeSharedEvent())
+        defer { gate.signaledValue = 1 }
+        try frame.prepare(producer)
+        producer.encodeWaitForEvent(gate, value: 1)
+        try frame.submit(producer)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float,
+            width: 64, height: 64, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = .renderTarget
+        let depth = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let library = try device.makeLibrary(source: """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 point() { return float4(0,0,0,1); }
+        """, options: nil)
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = library.makeFunction(name: "point")
+        desc.depthAttachmentPixelFormat = .depth32Float
+        let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        try frame.scenePass().render(depth: depth, pipeline: pipeline) { _ in }
+        let output = try XCTUnwrap(queue.makeCommandBuffer())
+        try frame.prepare(output)
+        XCTAssertThrowsError(try frame.prepare(output))
+        let buffer = try XCTUnwrap(device.makeBuffer(length: 256 * 64, options: .storageModeShared))
+        let blit = try XCTUnwrap(output.makeBlitCommandEncoder())
+        blit.copy(from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(x: 0,y: 0,z: 0),
+                  sourceSize: .init(width: 64,height: 64,depth: 1), to: buffer, destinationOffset: 0,
+                  destinationBytesPerRow: 256, destinationBytesPerImage: 256 * 64)
+        blit.endEncoding()
+        try frame.finish(output)
+        output.commit()
+        XCTAssertFalse(frame.waitForCompletion(timeout: .now()))
+        XCTAssertThrowsError(try frame.scenePass())
+        gate.signaledValue = 1
+        XCTAssertTrue(frame.waitForCompletion(timeout: .now() + 5))
+        XCTAssertEqual(buffer.contents().load(as: Float.self), 1)
+        XCTAssertEqual(scheduler.inFlight, 0)
+        XCTAssertFalse(scheduler.failed)
+    }
+}
+
+extension SerialMetal4ScenePassTests {
+    func testAbandonedOutputRetiresScheduler() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let scheduler = try Metal4FrameScheduler(device: device)
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let frame = try scheduler.begin()
+        try autoreleasepool {
+            let command = try XCTUnwrap(queue.makeCommandBuffer())
+            try frame.prepare(command)
+            try frame.finish(command)
+        }
+        XCTAssertFalse(frame.waitForCompletion(timeout: .now() + 2))
+        XCTAssertTrue(scheduler.failed)
+        XCTAssertEqual(scheduler.inFlight, 0)
+        XCTAssertThrowsError(try scheduler.begin())
+    }
+}
