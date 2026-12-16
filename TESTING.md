@@ -142,3 +142,17 @@ requires exact per-slot output across a held submission and replacement,
 a four MiB resource budget excluding driver and pipeline state, and CPU
 and GPU p95 below 33.34 ms each. This measures the combined change in
 binding and draw count. It does not isolate the cost of a single bind.
+
+### Reference-driven landscape authoring
+
+For a prompt describing a realistic environment, see [the landscape brief
+and optional daylight fit](Documentation/adr/0203-offline-landscape-brief.md).
+The game provides the zone layout, reference pairs, licensed art and a
+repeatable camera path. Run `python3 -B Scripts/test-cook-landscape.py` for
+the recipe checks. Cook twice, compare the emitted source, then compile it
+with `xcrun -sdk macosx metal -c Landscape.metal -o Landscape.air` and test the
+bundled shader through the consuming renderer. Compare the disabled route
+against its previous revision and repeat enabled views with identical inputs.
+Keep content quality, display presentation and performance claims separate.
+
+For seeded façade assembly, see [ADR 0204](Documentation/adr/0204-frontage-repeats.md).
