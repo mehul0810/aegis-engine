@@ -24,6 +24,30 @@ public struct VertexAnimationPack: Sendable {
     public let framesPerClip: Int
     private static let limit = 32 << 20
 
+    /// Sample one model-space point in metres with linear interpolation.
+    /// A cycle spans the entire looping clip. Negative cycles wrap as well.
+    public func samplePosition(part: Int, vertex: Int, clip: Int, cycle: Float) -> SIMD3<Float>? {
+        guard parts.indices.contains(part), (0..<clips).contains(clip), cycle.isFinite else { return nil }
+        let mesh = parts[part]
+        guard (0..<mesh.vertexCount).contains(vertex) else { return nil }
+        // Like Metal fract(), keep the fraction below one even when subtracting
+        // floor from a very small negative number rounds up to one.
+        let phase = min(Float(1).nextDown, cycle - cycle.rounded(.down)) * Float(framesPerClip)
+        let frame = Int(phase)
+        let fraction = phase - Float(frame)
+        return mesh.poses.withUnsafeBytes { bytes in
+            func point(_ sample: Int) -> SIMD3<Float> {
+                let offset = ((clip * framesPerClip + sample) * mesh.vertexCount + vertex) * 12
+                func coordinate(_ byte: Int) -> Float {
+                    Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + byte, as: Int16.self)))
+                }
+                return [coordinate(0), coordinate(2), coordinate(4)]
+            }
+            let a = point(frame), b = point((frame + 1) % framesPerClip)
+            return (a + (b - a) * fraction) * 0.001
+        }
+    }
+
     public init(file: URL) throws {
         try self.init(data: BoundedAssetFile.read(file, maximumBytes: Self.limit))
     }

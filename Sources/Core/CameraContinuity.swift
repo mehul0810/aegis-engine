@@ -6,6 +6,21 @@ public struct CameraVisibilityProxy: Sendable {
     public let lower: SIMD3<Float>
     public let upper: SIMD3<Float>
 
+    /// A world-aligned body proxy relative to the subject anchor. Boundary
+    /// touches are unsafe. This does not check the camera's full near plane.
+    public func clears(eye: SIMD3<Float>, anchor: SIMD3<Float>, margin: Float = 0) -> Bool {
+        guard margin.isFinite, margin >= 0 else { return false }
+        let offset = eye - anchor
+        var outside = false
+        for axis in 0..<3 {
+            guard offset[axis].isFinite else { return false }
+            if offset[axis] < lower[axis] - margin || offset[axis] > upper[axis] + margin {
+                outside = true
+            }
+        }
+        return outside
+    }
+
     public init?(lower: SIMD3<Float>, upper: SIMD3<Float>) {
         for axis in 0..<3 {
             guard (-16...16).contains(lower[axis]), (-16...16).contains(upper[axis]),

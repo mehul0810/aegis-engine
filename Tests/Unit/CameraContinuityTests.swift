@@ -3,6 +3,16 @@ import simd
 import XCTest
 
 final class CameraContinuityTests: XCTestCase {
+    func testLensRejectsPlayerIntersectionAndInvalidMeasurements() throws {
+        let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.5,0,-0.5], upper: [0.5,2,0.5]))
+        let p = SIMD3<Float>(1157,7,283)
+        XCTAssertFalse(proxy.clears(eye: p + [0,1.7,0], anchor: p))
+        XCTAssertFalse(proxy.clears(eye: p + [0.75,1,0], anchor: p, margin: 0.25))
+        XCTAssertFalse(proxy.clears(eye: [0,0,.nan], anchor: p))
+        XCTAssertFalse(proxy.clears(eye: .zero, anchor: p, margin: -1))
+        XCTAssertTrue(proxy.clears(eye: p + [-2,1,0], anchor: p, margin: 0.25))
+    }
+
     private func makeSolver() throws -> CameraContinuity {
         let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.275, 0, -0.17], upper: [0.275, 1.815, 0.17]))
         let plate = try XCTUnwrap(CameraOccluders.Volume(lower: [-1, 2.1, -0.5], upper: [1, 3, 0]))

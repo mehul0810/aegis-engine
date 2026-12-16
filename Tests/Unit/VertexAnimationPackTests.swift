@@ -39,4 +39,28 @@ final class VertexAnimationPackTests: XCTestCase {
         XCTAssertNil(legacy.layerWeights)
         XCTAssertEqual(part.poses, legacy.poses)
     }
+
+    func testPointSamplingUsesClipAndVertexAndWrapsTheLastInterval() throws {
+        var bytes = Data(fixture().dropLast(32))
+        bytes[8] = 2 // Two clips. Give the final vertex different endpoints in the second.
+        for x: UInt8 in [0, 1] {
+            bytes.append(Data(bytes.suffix(36)))
+            let offset = bytes.count - 12
+            bytes.replaceSubrange(offset..<(offset+6), with: [
+                x == 0 ? 0x18 : 0xe8, x == 0 ? 0xfc : 0x03, 0xd0, 0x07, 0x0c, 0xfe
+            ]) // +/- 1 m, 2 m, -0.5 m
+        }
+        bytes.append(contentsOf: SHA256.hash(data: bytes))
+        let pack = try VertexAnimationPack(data: bytes)
+        for (cycle, x): (Float, Float) in [(0,-1), (0.25,0), (0.5,1), (-0.125,-0.5), (1.75,0)] {
+            let point = try XCTUnwrap(pack.samplePosition(part: 0, vertex: 2, clip: 1, cycle: cycle))
+            XCTAssertEqual(point, [x,2,-0.5])
+        }
+        XCTAssertNil(pack.samplePosition(part: .max, vertex: 2, clip: 1, cycle: 0))
+        XCTAssertNil(pack.samplePosition(part: 0, vertex: -1, clip: 1, cycle: 0))
+        XCTAssertNil(pack.samplePosition(part: 0, vertex: 3, clip: 1, cycle: 0))
+        XCTAssertNil(pack.samplePosition(part: 0, vertex: 2, clip: 2, cycle: 0))
+        XCTAssertNil(pack.samplePosition(part: 0, vertex: 2, clip: 1, cycle: .nan))
+        XCTAssertNotNil(pack.samplePosition(part: 0, vertex: 2, clip: 1, cycle: -.leastNonzeroMagnitude))
+    }
 }

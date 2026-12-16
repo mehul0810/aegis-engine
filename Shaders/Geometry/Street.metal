@@ -608,6 +608,45 @@ static float4 layered_diffuse(float nl, float nv, float2 weights, float wetness)
     return float4(direct,sheen);
 }
 
+// Henyey-Greenstein forward lobe, relative to the isotropic phase function.
+// Both directions point away from the receiver. Limit the peak for real-time
+// undersampled light sources (g <= .75 gives a maximum relative gain of 28).
+static float aerosol_phase(float cosine, float g) {
+    if (!isfinite(cosine) || !isfinite(g)) return 1.f;
+    g=clamp(g,0.f,.75f);
+    float d=1.f+g*g-2.f*g*clamp(cosine,-1.f,1.f);
+    return (1.f-g*g)*rsqrt(d)/d;
+}
+
+// Three cloud strata from base to top. Integrate the optical thickness
+// of each slice along the view. Direct light travels down from the top,
+// so each midpoint sees half its own thickness and all material above it.
+// RGB = weights for background, diffuse sky and direct solar radiance.
+static float3 cloud_weights(float3 verticalDepth, float viewUp, float sunUp) {
+    if (!all(isfinite(verticalDepth)) || !isfinite(viewUp) || !isfinite(sunUp) ||
+        any(verticalDepth<0.f) || viewUp<=0.f) return float3(1,0,0);
+    float3 depth=min(verticalDepth,16.f);
+    float3 through=exp(-depth/clamp(viewUp,.08f,1.f));
+    float3 prefix=float3(1,through.x,through.x*through.y);
+    float3 incident=.5f*depth+float3(depth.y+depth.z,depth.z,0);
+    float3 direct=exp(-incident/clamp(sunUp,.06f,1.f));
+    float t=prefix.z*through.z;
+    float lit=dot(prefix*(1.f-through),direct)*smoothstep(0.f,.06f,sunUp);
+    return float3(t,1.f-t,lit);
+}
+
+// One-way Beer transmission from a horizontal bed through water to air.
+// Apply Snell's law before measuring the optical path, avoiding a singular
+// path at grazing angles. Extinction is linear RGB per metre. The caller
+// supplies bed and bulk colours and handles surface Fresnel separately.
+static float3 water_transmission(float depth, float viewCosine, float3 extinction) {
+    if (!isfinite(depth) || !isfinite(viewCosine) || !all(isfinite(extinction)) ||
+        depth<=0.f || any(extinction<0.f)) return float3(1);
+    float c=saturate(viewCosine);
+    float path=min(depth,1.e4f)*rsqrt(1.f-(1.f-c*c)*.5625f);
+    return exp(-path*min(extinction,1.e3f));
+}
+
 // Restore part of the radius lost when two sampled limb offsets blend.
 // Keep the sampled direction. Opposed offsets can cancel, so fade the
 // correction near zero and bound the gain even at full weight.
@@ -1204,6 +1243,47 @@ static float4 pane(float3 reflection, float cosine, float absorption) {
     float f = glass_fresnel(cosine);
     float film = 2*f / (1+f);
     return float4(clamp(reflection,0.0f,65504.0f)*film, film+(1-film)*saturate(absorption));
+}
+
+// Visibility lost under a projected segment. Endpoints follow the
+// animated object. A lifted contact is weaker and spreads over more ground.
+static float ground_contact(float3 receiver, float3 a, float3 b, float radius, float reach) {
+    if (!(radius>0.f && radius<=64.f && reach>0.f && reach<=64.f)) return 0.f;
+    float3 start=a-receiver, span=b-a;
+    if (!all(isfinite(start)) || !all(isfinite(span))) return 0.f;
+    float t=saturate(-dot(start.xz,span.xz)/max(dot(span.xz,span.xz),1.e-8f));
+    float3 delta=start+span*t;
+    float h=abs(delta.y)/reach;
+    float size=radius*(1.f+h);
+    float coverage=1.f-smoothstep(0.f,size*size,dot(delta.xz,delta.xz));
+    return coverage*(1.f-smoothstep(0.f,1.f,h));
+}
+
+// Two adjacent irradiance samples along a row. Fade the local solution
+// into its environment as confidence drops at the influence boundary.
+static float3 probe_pair(float3 environment, float3 a, float3 b, float fraction, float confidence) {
+    if (!all(isfinite(environment))) return 0.f;
+    if (!all(isfinite(a)) || !all(isfinite(b)) || !all(isfinite(float2(fraction,confidence))))
+        return environment;
+    return mix(environment,max(float3(0),mix(a,b,smoothstep(0.f,1.f,fraction))),saturate(confidence));
+}
+
+// Confidence for a planar sample in a hybrid reflection. Coordinates are
+// normalized to the capture, height error and tolerance are in metres.
+static float planar_weight(float2 uv, float error, float tolerance, float roughness) {
+    if (!all(isfinite(float4(uv,error,roughness))) || !isfinite(tolerance) || tolerance<=0.f) return 0.f;
+    float2 edge=min(uv,1.f-uv);
+    return smoothstep(0.f,.045f,min(edge.x,edge.y))
+           *(1.f-smoothstep(0.f,tolerance,abs(error)))*(1.f-smoothstep(.12f,.58f,roughness));
+}
+
+// Exposure compensation against a scene calibrated at referenceEV100.
+// Keep the result in stops until the caller chooses an output transfer.
+static float camera_stops(float aperture, float seconds, float iso, float referenceEV100) {
+    if (!all(isfinite(float4(aperture,seconds,iso,referenceEV100))) ||
+        aperture<=0.f || seconds<=0.f || iso<=0.f) return 0.f;
+    float ev=2.f*log2(aperture)-log2(seconds)-log2(iso/100.f);
+    return clamp(referenceEV100-ev,-12.f,12.f);
 }
 
 } // namespace aegis
