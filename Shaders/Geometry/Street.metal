@@ -785,6 +785,46 @@ static float4 diffuse_blocker(float3 normal, float3 centre, float radius, float3
     return float4(clamp(radiance,0.f,65504.f)*covered,1.f-covered);
 }
 
+// Evaluate a six-lobe diffuse probe in world axes. Squared direction
+// cosines form a partition of unity, including across sign changes.
+static float3 ambient_cube(float3 n, float3 px, float3 nx, float3 py,
+                           float3 ny, float3 pz, float3 nz) {
+    float nn=dot(n,n);
+    if (!isfinite(nn) || nn<1.e-10f) return 0;
+    float3 w=n*n/nn;
+    float3 x=n.x<0 ? nx:px, y=n.y<0 ? ny:py, z=n.z<0 ? nz:pz;
+    if (!all(isfinite(x)) || !all(isfinite(y)) || !all(isfinite(z))) return 0;
+    return clamp(x,0.f,65504.f)*w.x + clamp(y,0.f,65504.f)*w.y + clamp(z,0.f,65504.f)*w.z;
+}
+
+// Receiver-local ray and rectangle in the z=0 plane. Return centred signed
+// UV, travel in metres and a hit bit. Reject back-facing and parallel rays.
+static float4 panel_hit(float3 p, float3 ray, float2 halfSize, float limit) {
+    float rr=dot(ray,ray);
+    if (!all(isfinite(p)) || !isfinite(rr) || rr<1.e-10f || p.z<=0.f ||
+        !all(isfinite(halfSize)) || any(halfSize<.0001f) ||
+        !isfinite(limit) || limit<=0.f || limit>1.e6f) return 0;
+    ray*=rsqrt(rr);
+    if (ray.z>=-.0001f) return 0;
+    float t=-p.z/ray.z;
+    if (t>limit) return 0;
+    float2 uv=(p.xy+ray.xy*t)/halfSize;
+    if (any(abs(uv)>1.f)) return 0;
+    return float4(uv,t,1);
+}
+
+// Apply an EV offset followed by a continuous highlight shoulder. Scaling
+// all channels by one factor preserves chromaticity in linear display RGB.
+static float3 expose_sdr(float3 rgb, float stops, float knee) {
+    if (!all(isfinite(rgb)) || !isfinite(stops) || !isfinite(knee)) return 0;
+    rgb=clamp(rgb,0.f,65504.f)*exp2(clamp(stops,-12.f,12.f));
+    float peak=max(rgb.x,max(rgb.y,rgb.z));
+    knee=clamp(knee,.05f,.95f);
+    if (peak<=knee) return rgb;
+    float excess=peak-knee;
+    return rgb*((knee+(1.f-knee)*excess/(1.f-knee+excess))/peak);
+}
+
 // Analytic single wave gradient, band limited over a pixel footprint.
 // Wave vector is radians/metre, phase is radians and amplitude metres.
 static float2 wave_gradient(float2 p, float2 k, float phase, float amplitude, float footprint) {

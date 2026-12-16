@@ -105,11 +105,20 @@ final class InteriorResponseTests: XCTestCase {
             p[80]=aegis::diffuse_blocker(y,-y,1,float3(1));
             p[81]=aegis::diffuse_blocker(y,float3(0),1,float3(1));
             p[82]=aegis::diffuse_blocker(y,y,NAN,float3(1));
+            p[83]=float4(aegis::ambient_cube(x-y,x,0,0,y,z,0),1);
+            p[84]=float4(aegis::ambient_cube(0,x,x,y,y,z,z),0);
+            p[85]=aegis::panel_hit(float3(1,0,2),-2*z,float2(2,1),2);
+            p[86]=aegis::panel_hit(z,x,float2(1),10);
+            p[87]=aegis::panel_hit(z,-z,float2(1),.9);
+            p[88]=aegis::panel_hit(z+2*x,-z,float2(1),2);
+            p[89]=float4(aegis::expose_sdr(float3(.5,.25,0),1,.5),1);
+            p[90]=float4(aegis::expose_sdr(float3(.2),-1,.6),1);
+            p[91]=float4(aegis::expose_sdr(float3(NAN),0,.6),0);
             p[73]=float4(aegis::layer_density(float2(-3.e38f,3.e38f),1),0,0,0);
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 83 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 92 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -121,7 +130,7 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 83)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 92)
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
@@ -146,9 +155,11 @@ final class InteriorResponseTests: XCTestCase {
             [0.36787944,0.63212056,0.81606028,0], [0.1625,-0.1625,0,0], [0,0,0,1], [0.5,0,0,0],
             [0.5,-0.25,0,0], [0.5,0.75,1,0], .zero,
             [0.6,0.5,0,0], .zero, [0.25,0.125,0.0625,0.75],
-            [0,0,0,1], [0,0,0,1], [0,0,0,1]
+            [0,0,0,1], [0,0,0,1], [0,0,0,1],
+            [0.5,0.5,0,1], .zero, [0.5,0,2,1], .zero, .zero, .zero,
+            [0.75,0.375,0,1], [0.1,0.1,0.1,1], .zero
         ]
-        XCTAssertEqual(expected.count, 74)
+        XCTAssertEqual(expected.count, 83)
         for (i, value) in expected.enumerated() {
             for lane in 0..<4 {
                 XCTAssertEqual(p[9+i][lane], value[lane], accuracy: 0.0001)
