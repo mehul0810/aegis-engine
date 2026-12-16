@@ -16,10 +16,18 @@ public final class StaticDrawCullingPass {
         /// Bounds must contain all rendered vertices in the matrix's input space.
         /// The caller must supply a matching buffer containing vertexCount vertices.
         public init?(minimum: SIMD3<Float>, maximum: SIMD3<Float>, vertexCount: Int) {
+            self.init(minimum:minimum, maximum:maximum, vertexCount:vertexCount, coarseVertexCount:vertexCount)
+        }
+
+        /// A distant triangle draw uses a complete prefix of the same vertex buffer.
+        /// Keep silhouettes and all required surfaces within that prefix.
+        public init?(minimum: SIMD3<Float>, maximum: SIMD3<Float>, vertexCount: Int, coarseVertexCount: Int) {
             guard StaticClipBounds(minimum: minimum, maximum: maximum) != nil,
-                  vertexCount > 0, let count = UInt32(exactly: vertexCount) else { return nil }
+                  vertexCount > 0, coarseVertexCount > 0, coarseVertexCount <= vertexCount,
+                  coarseVertexCount == vertexCount || (coarseVertexCount % 3 == 0 && vertexCount % 3 == 0),
+                  let count = UInt32(exactly: vertexCount) else { return nil }
             low = [minimum.x.bitPattern, minimum.y.bitPattern, minimum.z.bitPattern, count]
-            high = [maximum.x.bitPattern, maximum.y.bitPattern, maximum.z.bitPattern, 0]
+            high = [maximum.x.bitPattern, maximum.y.bitPattern, maximum.z.bitPattern, UInt32(coarseVertexCount)]
         }
     }
 
@@ -38,6 +46,20 @@ public final class StaticDrawCullingPass {
     /// retained by the caller's command. Consume on that command before commit.
     /// On nil use direct draws. No draw has been encoded by this method.
     public func encode(command: any MTLCommandBuffer, boxes: [Box], matrix: simd_float4x4) -> (any MTLBuffer)? {
+        encode(command:command, boxes:boxes, matrix:matrix, lod:.zero)
+    }
+
+    /// Select a coarse prefix only beyond the nearest point on the world-space box.
+    /// Share the same eye and threshold across shadow, mirror and main passes.
+    public func encode(command: any MTLCommandBuffer, boxes: [Box], matrix: simd_float4x4,
+                       eye: SIMD3<Float>, coarseBeyond: Float) -> (any MTLBuffer)? {
+        guard eye.x.isFinite, eye.y.isFinite, eye.z.isFinite,
+              coarseBeyond.isFinite, coarseBeyond > 0 else { return nil }
+        return encode(command:command, boxes:boxes, matrix:matrix, lod:SIMD4(eye,coarseBeyond))
+    }
+
+    private func encode(command: any MTLCommandBuffer, boxes: [Box], matrix: simd_float4x4,
+                        lod: SIMD4<Float>) -> (any MTLBuffer)? {
         guard command.device === pipeline.device, command.retainedReferences, command.status == .notEnqueued,
               (1...Self.maximumCount).contains(boxes.count),
               MemoryLayout<Box>.stride == 32, Self.stride == 16 else { return nil }
@@ -58,6 +80,8 @@ public final class StaticDrawCullingPass {
         encoder.setBytes(&transform, length: MemoryLayout<simd_float4x4>.stride, index: 2)
         var count = UInt32(boxes.count)
         encoder.setBytes(&count, length: MemoryLayout<UInt32>.stride, index: 3)
+        var parameters = lod
+        encoder.setBytes(&parameters, length: MemoryLayout<SIMD4<Float>>.stride, index: 4)
         let width = pipeline.threadExecutionWidth
         let groups = MTLSize(width: (boxes.count + width - 1) / width, height: 1, depth: 1)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1))
@@ -73,6 +97,7 @@ public final class StaticDrawCullingPass {
                               device uint4 *draws [[buffer(1)]],
                               constant float4x4 &m [[buffer(2)]],
                               constant uint &count [[buffer(3)]],
+                              constant float4 &lod [[buffer(4)]],
                               uint i [[thread_position_in_grid]]) {
         if (i >= count) return;
         float3 lo = as_type<float4>(boxes[2*i]).xyz;
@@ -88,7 +113,12 @@ public final class StaticDrawCullingPass {
         float w = high.w + margin;
         bool outside = all(isfinite(magnitude)) && (any(low.xyz > w) ||
                        any(high.xy < -w) || high.z < -margin);
-        draws[i] = uint4(boxes[2*i].w, outside ? 0u : 1u, 0u, 0u);
+        uint vertices = boxes[2*i].w;
+        if (lod.w > 0 && vertices != boxes[2*i+1].w) {
+            float d = distance(lod.xyz, clamp(lod.xyz,lo,hi));
+            if (isfinite(d) && d > lod.w) vertices = boxes[2*i+1].w;
+        }
+        draws[i] = uint4(vertices, outside ? 0u : 1u, 0u, 0u);
     }
     """
 }

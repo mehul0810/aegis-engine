@@ -2,8 +2,8 @@ import Metal
 import MetalFX
 import simd
 
-/// Serial, static-world camera reprojection. Depth must cover the opaque scene
-/// in Metal's standard [0,1] range. No object or transparent-surface velocity.
+/// Serial camera and rigid-object reprojection. Depth must cover the opaque scene
+/// in Metal's standard [0,1] range. No skinning or transparent-surface velocity.
 /// Recreate on resize or abandoned command. Consume output on the same command.
 public final class HDRTemporalUpscalePass {
     public enum Failure: Error, Equatable { case invalidExtent, budget, unsupported, allocation }
@@ -14,7 +14,51 @@ public final class HDRTemporalUpscalePass {
     private let scaler: any MTLFXTemporalScaler
     private let pipeline: any MTLComputePipelineState
     private let output: any MTLTexture
-    package let motion: any MTLTexture
+    /// Read-only diagnostic access. Blit on the encoding command before reuse.
+    public let motion: any MTLTexture
+    private let rigidPipeline: any MTLRenderPipelineState
+
+    /// Opaque triangles with optional UInt16 indices, with float4 position first, in object space.
+    /// Match the depth producer's transforms and vertex data, without deformation.
+    public struct RigidDraw {
+        fileprivate let vertices: any MTLBuffer
+        fileprivate let vertexCount: Int
+        fileprivate let stride: UInt32
+        fileprivate let indices: (any MTLBuffer)?
+        fileprivate let firstIndex, count: Int
+        fileprivate let currentModel, previousModel: simd_float4x4
+
+        public init?(vertices: any MTLBuffer, vertexCount: Int, stride: Int,
+                     currentModel: simd_float4x4, previousModel: simd_float4x4,
+                     indices: (any MTLBuffer)? = nil, indexOffset: Int = 0, indexCount: Int = 0) {
+            func affine(_ matrix: simd_float4x4) -> Bool {
+                (0..<4).allSatisfy { c in
+                    matrix[c].w == (c == 3 ? 1 : 0) && (0..<3).allSatisfy { matrix[c][$0].isFinite }
+                }
+            }
+            guard (16...4096).contains(stride), stride.isMultiple(of: 16),
+                  (3...2_000_000).contains(vertexCount),
+                  vertexCount <= vertices.length / stride, vertices.hazardTrackingMode != .untracked,
+                  affine(currentModel), affine(previousModel) else { return nil }
+            if let indices {
+                guard indices.device === vertices.device, indices.hazardTrackingMode != .untracked,
+                      (3...2_000_000).contains(indexCount), indexCount.isMultiple(of: 3),
+                      indexOffset >= 0, indexOffset.isMultiple(of: 2),
+                      indexOffset <= indices.length, indexCount <= (indices.length - indexOffset) / 2,
+                      indexOffset / 2 <= Int(UInt32.max) - indexCount else { return nil }
+            } else {
+                guard indexCount == 0, indexOffset == 0, vertexCount.isMultiple(of: 3) else { return nil }
+            }
+            self.indices = indices
+            self.firstIndex = indexOffset / 2
+            self.count = indices == nil ? vertexCount : indexCount
+            self.vertices = vertices
+            self.vertexCount = vertexCount
+            self.stride = UInt32(stride / 16)
+            self.currentModel = currentModel
+            self.previousModel = previousModel
+        }
+    }
     private var previous: (command: any MTLCommandBuffer, vp: simd_float4x4)?
     private var discontinuity = true
 
@@ -54,13 +98,18 @@ public final class HDRTemporalUpscalePass {
             guard let result = device.makeTexture(descriptor: descriptor) else { throw Failure.allocation }
             return result
         }
-        motion = try texture(inputWidth, inputHeight, .rg16Float, [.shaderWrite, effect.motionTextureUsage])
+        motion = try texture(inputWidth, inputHeight, .rg16Float, [.shaderWrite, .renderTarget, effect.motionTextureUsage])
         output = try texture(outputWidth, outputHeight, .rgba16Float, [.shaderRead, effect.outputTextureUsage])
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
         let library = try device.makeLibrary(source: Self.kernel, options: options)
         guard let function = library.makeFunction(name: "cameraReprojection") else { throw Failure.allocation }
         pipeline = try device.makeComputePipelineState(function: function)
+        let rigid = MTLRenderPipelineDescriptor()
+        rigid.vertexFunction = library.makeFunction(name: "rigidProjection")
+        rigid.fragmentFunction = library.makeFunction(name: "rigidVelocity")
+        rigid.colorAttachments[0].pixelFormat = .rg16Float
+        rigidPipeline = try device.makeRenderPipelineState(descriptor: rigid)
         scaler = effect
         self.inputWidth = inputWidth
         self.inputHeight = inputHeight
@@ -72,6 +121,15 @@ public final class HDRTemporalUpscalePass {
     /// pixels (+right,+down). Reset on cuts, rebases or changes to scene content.
     public func encode(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
                        reset: Bool, jitter: SIMD2<Float> = .zero,
+                       command: any MTLCommandBuffer) -> (any MTLTexture)? {
+        encode(source: source, depth: depth, viewProjection: viewProjection, reset: reset,
+               jitter: jitter, rigidDraws: [], command: command)
+    }
+
+    /// Supply transforms from the last successfully submitted frame for each
+    /// persistent object. Reset on spawn, teleport, or missing pose history.
+    public func encode(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
+                       reset: Bool, jitter: SIMD2<Float> = .zero, rigidDraws: [RigidDraw],
                        command: any MTLCommandBuffer) -> (any MTLTexture)? {
         let clear = reset || discontinuity || previous?.command.status != .completed
         discontinuity = true
@@ -88,6 +146,9 @@ public final class HDRTemporalUpscalePass {
               valid(source, .rgba16Float, requiredInputUsage), valid(depth, .depth32Float, requiredDepthUsage),
               abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5, finite(viewProjection),
               viewProjection.determinant.isFinite, viewProjection.determinant != 0 else { return nil }
+        guard rigidDraws.count <= 1024,
+              rigidDraws.allSatisfy({ $0.vertices.device === output.device }),
+              rigidDraws.reduce(0, { $0 + $1.count }) <= 2_000_000 else { return nil }
         var transform = (previous?.vp ?? viewProjection) * viewProjection.inverse
         guard finite(transform), let encoder = command.makeComputeCommandEncoder() else { return nil }
         if clear { transform = matrix_identity_float4x4 }
@@ -100,6 +161,37 @@ public final class HDRTemporalUpscalePass {
         encoder.dispatchThreadgroups(MTLSize(width: (inputWidth + 7) / 8, height: (inputHeight + 7) / 8, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
         encoder.endEncoding()
+        if !clear, !rigidDraws.isEmpty, let previous {
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = motion
+            desc.colorAttachments[0].loadAction = .load
+            desc.colorAttachments[0].storeAction = .store
+            guard let draw = command.makeRenderCommandEncoder(descriptor: desc) else { return nil }
+            draw.label = "Opaque rigid motion"
+            draw.setRenderPipelineState(rigidPipeline)
+            draw.setFragmentTexture(depth, index: 0)
+            draw.setFragmentBytes(&shift, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            var rasterShift = matrix_identity_float4x4
+            rasterShift.columns.3.x = 2 * jitter.x / Float(inputWidth)
+            rasterShift.columns.3.y = -2 * jitter.y / Float(inputHeight)
+            var raster = rasterShift * viewProjection
+            var prior = previous.vp
+            let bytes = MemoryLayout<simd_float4x4>.stride
+            draw.setVertexBytes(&raster, length: bytes, index: 1)
+            draw.setVertexBytes(&prior, length: bytes, index: 2)
+            for item in rigidDraws {
+                var current = item.currentModel, old = item.previousModel
+                var layout = SIMD4<UInt32>(item.stride, UInt32(item.vertexCount), UInt32(item.firstIndex),
+                                           item.indices == nil ? 0 : 1)
+                draw.setVertexBuffer(item.vertices, offset: 0, index: 0)
+                draw.setVertexBytes(&current, length: bytes, index: 3)
+                draw.setVertexBytes(&old, length: bytes, index: 4)
+                draw.setVertexBytes(&layout, length: 16, index: 5)
+                draw.setVertexBuffer(item.indices ?? item.vertices, offset: 0, index: 6)
+                draw.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: item.count)
+            }
+            draw.endEncoding()
+        }
         scaler.colorTexture = source
         scaler.depthTexture = depth
         scaler.motionTexture = motion
@@ -125,6 +217,26 @@ public final class HDRTemporalUpscalePass {
     private static let kernel = """
     #include <metal_stdlib>
     using namespace metal;
+    struct RigidVertex { float4 position [[position]]; float4 oldClip; };
+    vertex RigidVertex rigidProjection(uint i [[vertex_id]], device const float4 *points [[buffer(0)]],
+        constant float4x4& raster [[buffer(1)]], constant float4x4& prior [[buffer(2)]],
+        constant float4x4& model [[buffer(3)]], constant float4x4& oldModel [[buffer(4)]],
+        constant uint4& info [[buffer(5)]], device const ushort *indices [[buffer(6)]]) {
+        uint id = info.w == 0 ? i : uint(indices[info.z+i]);
+        if (id >= info.y) return { float4(NAN), float4(0) };
+        float4 p = float4(points[id*info.x].xyz,1);
+        return { raster * (model*p), prior * (oldModel*p) };
+    }
+    fragment half2 rigidVelocity(RigidVertex v [[stage_in]], depth2d<float,access::read> depth [[texture(0)]],
+                                constant float2& jitter [[buffer(0)]]) {
+        float z = depth.read(uint2(v.position.xy));
+        // Allow small rounding differences between depth and velocity shaders.
+        if (!isfinite(z) || z >= 1.f || abs(v.position.z-z) > 4.77e-7f) discard_fragment();
+        if (!all(isfinite(v.oldClip)) || v.oldClip.w <= 1e-6f) return half2(0);
+        float2 size = float2(depth.get_width(),depth.get_height());
+        float2 oldPixel = (v.oldClip.xy/v.oldClip.w*float2(.5,-.5)+.5)*size;
+        return half2(clamp(oldPixel - (v.position.xy-jitter),-size,size));
+    }
     kernel void cameraReprojection(depth2d<float,access::read> depth [[texture(0)]],
         texture2d<half,access::write> motion [[texture(1)]], constant float4x4& transform [[buffer(0)]],
         constant float2& jitter [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {

@@ -14,6 +14,27 @@ final class StaticDrawCullingPassTests: XCTestCase {
         XCTAssertNil(Box(minimum: .zero, maximum: .zero, vertexCount: Int.max))
     }
 
+    func testNearestPointAndFullDetailRecovery() throws {
+        for coarse in [-1, 0, 2, 9] {
+            XCTAssertNil(Box(minimum:.zero, maximum:.zero, vertexCount:6, coarseVertexCount:coarse))
+        }
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let command = try XCTUnwrap(queue.makeCommandBuffer())
+        let pass = try StaticDrawCullingPass(device:device)
+        let box = try XCTUnwrap(Box(minimum:[-1,-1,0], maximum:[1,1,1], vertexCount:6, coarseVertexCount:3))
+        let m = matrix_identity_float4x4
+        XCTAssertNil(pass.encode(command:command, boxes:[box], matrix:m, eye:.zero, coarseBeyond:0))
+        XCTAssertNil(pass.encode(command:command, boxes:[box], matrix:m, eye:[0,.nan,0], coarseBeyond:10))
+        let buffers = try [Float(11), 12, 0].map { x in
+            try XCTUnwrap(pass.encode(command:command, boxes:[box], matrix:m, eye:[x,0,0], coarseBeyond:10))
+        }
+        command.commit()
+        command.waitUntilCompleted()
+        XCTAssertEqual(command.status,.completed)
+        XCTAssertEqual(buffers.map { $0.contents().load(as:UInt32.self) }, [6,3,6])
+    }
+
     func testIndependentIndirectBuffersMatchCPU() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
         let queue = try XCTUnwrap(device.makeCommandQueue())
