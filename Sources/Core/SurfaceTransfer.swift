@@ -8,6 +8,7 @@ public struct SurfaceTransfer: Sendable {
     public struct Mark: Sendable, Equatable {
         public let center: SIMD2<Float>
         public let heading: Float
+        public let contactID: UInt64?
         public fileprivate(set) var strength: Float
     }
     public static let capacity = 8
@@ -28,13 +29,17 @@ public struct SurfaceTransfer: Sendable {
 
     @discardableResult
     public mutating func touch(at center: SIMD2<Float>, heading: Float, wetness: Float) -> Bool {
+        touch(at: center, heading: heading, wetness: wetness, contactID: nil)
+    }
+
+    mutating func touch(at center: SIMD2<Float>, heading: Float, wetness: Float, contactID: UInt64?) -> Bool {
         guard center.x.isFinite, center.y.isFinite, heading.isFinite, (0...1).contains(wetness) else {
             return false
         }
         let excess = max(0, moisture - wetness)
         if excess >= 0.01 {
             if marks.count == Self.capacity { marks.removeFirst() }
-            marks.append(Mark(center: center, heading: heading, strength: excess))
+            marks.append(Mark(center: center, heading: heading, contactID: contactID, strength: excess))
         }
         moisture = max(wetness, moisture - 0.25 * excess)
         return true
