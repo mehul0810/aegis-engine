@@ -7,40 +7,35 @@ struct GroundFinish {
     float3 normal;
 };
 
-// Project both cliff aspects, sharing the same tilted bedding planes.
-// Unlike a single strike projection, detail survives a 90 degree turn.
-// Each channel carries height followed by the two analytic derivatives.
-inline float3 stone_facet(float2 uv, float span) {
-    float weight=1.-smoothstep(.22,.92,span);
-    if(weight<=0.) return float3(.5,0.,0.);
-    return float3(mix(.5,value(uv),weight),ripple_slope(uv)*weight);
-}
-
+// Project across the local strike and dip of the rock. Domain warp and
+// separate the scales for colour, cracks and relief so the value-noise
+// grid never becomes a regular chain of round seams on a vertical wall.
 inline GroundFinish scarp(float3 p,float3 n,float pixel,float seam,float frost,float wet,bool economy) {
-    float bed=p.y+.18*p.x-.094*p.z;
-    float2 weights=n.xz*n.xz;
-    float side=(weights.x+.03)/(weights.x+weights.y+.06);
-    float2 scale=float2(.053,.021);
-    float3 x=stone_facet(float2(p.z,bed)*scale+seam,pixel*.065);
-    float3 z=stone_facet(float2(p.x,bed)*scale-seam,pixel*.065);
-    float ridge=mix(z.x,x.x,side);
-    float3 slope=float3(z.y*(1.-side),.42*mix(z.z,x.z,side),x.y*side);
-    float joint=1.-smoothstep(.02,.18,abs(ridge-.47));
-    joint*=1.-smoothstep(2.,11.,pixel);
-    float plates=terrain_signal(float2(bed*.066,(p.x-p.z)*.031)+ridge*.6,pixel*.087);
+    float2 strike=float2(p.x*.79+p.z*.613,p.z*.79-p.x*.613);
+    float bed=p.y+.32*strike.x-.29*strike.y;
+    float2 uv=float2(strike.x+bed*.26,bed-.47*strike.x);
+    float2 warp=seam*float2(2.71,-2.82);
+    float ridge=terrain_signal(uv*float2(.036,.014)+warp,pixel*.058);
+    float2 crossBed=float2(bed+.24*strike.y,strike.y+.31*bed);
+    float plates=terrain_signal(crossBed*float2(.091,.027)+ridge*1.37,pixel*.134);
     float chips=.5;
-    if(!economy && pixel<3.) {
-        float2 q=float2((p.x+p.z)*.23,bed*.31)+float2(plates,ridge);
-        float3 cut=stone_facet(q,pixel*.38);
-        chips=cut.x;
-        slope+=.34*cut.yzy;
+    float3 slope=0.;
+    if(!economy && pixel<6.) {
+        float2 q=float2(bed*.194,strike.y*.122+strike.x*.132)+float2(plates,ridge)*2.1;
+        chips=terrain_signal(q,pixel*.31);
+        float2 relief=ripple_slope(uv*float2(.149,.095)+plates)*(1.-smoothstep(1.2,6.,pixel));
+        // Chain rule for the two oblique axes, relative to the first
+        // frequency. Treat the coarse plate warp as locally constant.
+        slope=relief.x*float3(.90195,.26,.60444)+relief.y*float3(.03779,.63758,-.2047);
     }
+    float joint=(1.-smoothstep(.015,.092,abs(.61*plates+.39*chips-.32)))
+                *(1.-smoothstep(1.8,7.,pixel));
     // Directional breakup of talus and snow on shelves, clear of fissures.
-    float3 facing=normalize(n-.64*(slope-n*dot(slope,n)));
+    float3 facing=normalize(n-.37*(slope-n*dot(slope,n)));
     float ash=smoothstep(.18,.86,seam+.24*(ridge-.5));
     float3 rock=mix(float3(.048,.061,.079),float3(.237,.195,.145),ash);
     rock*=(.36+.77*plates+.47*chips)*(1.-.59*joint)*(1.-.26*wet);
-    float shelf=.6*n.y+.4*facing.y+.55*(plates-.5)+.25*(chips-.5)-.27*joint;
+    float shelf=.76*n.y+.24*facing.y+.42*(plates-.5)+.47*(chips-.5)-.19*joint;
     float snow=frost*smoothstep(.14,.55,shelf);
     float3 ice=mix(float3(.37,.49,.64),float3(.86,.89,.91),smoothstep(.21,.79,shelf));
     return {float4(mix(rock,ice,snow),mix(.79-.23*wet,.64,snow)),facing};
@@ -51,15 +46,15 @@ inline GroundFinish scarp(float3 p,float3 n,float pixel,float seam,float frost,f
 inline float4 terrace(float3 p,float3 span,float rise,float wash,float grain) {
     float width=length(span.xz);
     float band=p.y/rise+.25*wash;
-    float across=dot(p.xz,float2(.019,-.008))+.33*wash;
+    float across=dot(p.xz,float2(.017,-.006))+.84*wash+.27*grain;
     float limit=span.y/rise+.012*width;
-    float lane=.024*width;
+    float lane=.038*width;
     float2 cell=float2(across,band+.5);
     float seed=hash(floor(cell));
     float resolved=1.-smoothstep(.08,.65,max(limit,lane));
     float planted=mix(.48,seed,resolved);
-    float bund=stripe_coverage(band-.5,.089,limit);
-    float channel=stripe_coverage(across,.043,lane);
+    float bund=stripe_coverage(band-.5,.059,limit);
+    float channel=stripe_coverage(across,.027,lane)*smoothstep(.25,.74,wash);
     float rows=stripe_coverage(dot(p.xz,float2(.79,.27))+wash,.45,width*.87)-.45;
     float3 crop=mix(float3(.051,.158,.026),float3(.36,.429,.068),planted);
     crop*=.62+.45*grain+.32*wash+.31*rows;
@@ -120,7 +115,7 @@ inline float3 surf_detail(float2 p,float depth,float river,float cascade,float s
        !isfinite(seconds) || !isfinite(pixel) || pixel<0. ||
        !isfinite(noise) || !isfinite(froth)) return 0.;
     float2 axis=float2(.28,.96);
-    float2 track=p*float2(.23,.048)-float2(.012,.097)*seconds;
+    float2 track=float2(.146*p.x-.061*p.y,.052*p.y+.033*p.x)-float2(.025,.097)*seconds;
     float plume=terrain_signal(track,pixel*.24);
     float bed=terrain_signal(p*.105,pixel*.11);
     float crest=dot(p,axis)*.048+.42*bed+.087*seconds;
@@ -128,7 +123,7 @@ inline float3 surf_detail(float2 p,float depth,float river,float cascade,float s
     float depthBand=1.-smoothstep(.28,3.86,max(0.,depth)+1.37*(bed-.5));
     float surge=.8*depthBand*smoothstep(.32,.93,plume+.58*wave);
     float stream=saturate(river)*saturate(cascade+.41*depthBand);
-    float riffle=smoothstep(.29,.76,.76*plume+.24*bed);
+    float riffle=smoothstep(.24,.74,.42*plume+.25*bed+.33*saturate(noise));
     float mass=mix(surge,depthBand*.27,saturate(river))+stream*riffle*.93;
     float foam=saturate(mass*(.36+.81*smoothstep(.28,1.29,noise+.71*(froth-.5))));
     float2 slope=axis*(.105*(wave-.19)*(1.-saturate(river))+.084*stream*(plume-.5));
