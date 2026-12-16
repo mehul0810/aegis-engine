@@ -121,6 +121,25 @@ public struct NativeHardwareReport: Encodable, Sendable {
                                      resourceAvailability: [String: TechniqueCatalog.Fact] = [:],
                                      metal4Diagnostic: NativeMetal4Diagnostic.DeviceBoundReport? = nil)
         -> TechniqueCatalog.Environment {
+        Self.graphicsEnvironment(gpu: gpu, engineRevision: engineRevision, workloadID: workloadID,
+                                 hardwareScopeID: hardwareScopeID, resourceAvailability: resourceAvailability,
+                                 diagnostic: metal4Diagnostic.flatMap { accepts($0) ? $0.report : nil })
+    }
+
+    /// GPU-only startup query for renderers without an AppKit display. Queue
+    /// availability stays unknown. Use a bound report to qualify Metal 4.
+    public static func graphicsEnvironment(device: any MTLDevice, engineRevision: String,
+                                           workloadID: String, hardwareScopeID: String? = nil)
+        -> TechniqueCatalog.Environment {
+        graphicsEnvironment(gpu: GPU(device), engineRevision: engineRevision, workloadID: workloadID,
+                            hardwareScopeID: hardwareScopeID, resourceAvailability: [:], diagnostic: nil)
+    }
+
+    private static func graphicsEnvironment(gpu: GPU?, engineRevision: String, workloadID: String,
+                                            hardwareScopeID: String?,
+                                            resourceAvailability: [String: TechniqueCatalog.Fact],
+                                            diagnostic: NativeMetal4Diagnostic.Report?)
+        -> TechniqueCatalog.Environment {
         var apiAvailability: [String: TechniqueCatalog.Fact] = [
             "metal4.sdk": .available,
             "metal4.os": Self.metal4OSAvailability,
@@ -141,8 +160,7 @@ public struct NativeHardwareReport: Encodable, Sendable {
             "metalfx.temporal.metal4": gpu.map { $0.supportsMetal4FXTemporal ? .supported : .unsupported } ?? .unknown
         ]
 
-        if let metal4Diagnostic, accepts(metal4Diagnostic) {
-            let diagnostic = metal4Diagnostic.report
+        if let diagnostic {
             apiAvailability["metal4.sdk"] = Self.apiFact(diagnostic.sdkAPI)
             apiAvailability["metal4.os"] = Self.apiFact(diagnostic.osAPI)
             deviceAvailability = Self.availabilityFact(diagnostic.device)
