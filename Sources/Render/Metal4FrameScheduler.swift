@@ -2,11 +2,20 @@ import Dispatch
 import Metal
 import os
 
-/// Encode on one serial executor. Each frame owns its transient storage.
+// One encoding executor owns a slot until the aggregate completion hands
+// it back under the scheduler lock. Callbacks never mutate the resources.
+fileprivate final class FrameStorage: @unchecked Sendable {
+    // Keep the scheduler available to callers deploying before macOS 26.
+    var allocators: [AnyObject] = []
+    var depth: [any MTLBuffer] = []
+    var color: [any MTLBuffer] = []
+}
+
+/// Encode on one serial executor. Each active frame owns an exclusive slot.
 /// Admission never waits for the GPU. A failed submission retires this scheduler.
 public final class Metal4FrameScheduler {
     public enum Failure: Error { case invalid, busy, retired, unavailable }
-    private let state = OSAllocatedUnfairLock(initialState: (active: 0, failed: false))
+    private let state = OSAllocatedUnfairLock(initialState: (active: 0, failed: false, free: [FrameStorage]()))
     private let queue: AnyObject
     private let limit: Int
     public var failed: Bool { state.withLock { $0.failed } }
@@ -25,16 +34,19 @@ public final class Metal4FrameScheduler {
     public func begin() throws -> Metal4Frame {
         guard let queue = queue as? any MTL4CommandQueue else { throw Failure.unavailable }
         let limit = limit
-        try state.withLock {
+        let slot = try state.withLock {
             guard !$0.failed else { throw Failure.retired }
             guard $0.active < limit else { throw Failure.busy }
             $0.active += 1
+            return $0.free.popLast() ?? FrameStorage()
         }
         let state = state
-        return Metal4Frame(queue: queue, retire: { state.withLock { $0.failed = true } }) { success in
+        return Metal4Frame(queue: queue, slot: slot, retire: {
+            state.withLock { $0.failed = true; $0.free.removeAll() }
+        }) { success in
             state.withLock {
                 $0.active -= 1
-                if !success { $0.failed = true }
+                if success && !$0.failed { $0.free.append(slot) }
             }
         }
     }
@@ -50,6 +62,13 @@ public final class Metal4Frame {
     private var prepared: (any MTLCommandBuffer)?
     private var closed = false
     private var count = 0
+    private let slot: FrameStorage
+    private var encoding = false
+    private var allocatorCount = 0
+    private var depthCount = 0
+    private var colorCount = 0
+    package private(set) var reusedAllocators = 0
+    package private(set) var reusedConstants = 0
     private let completion: Completion
 
     private final class Completion: @unchecked Sendable {
@@ -74,9 +93,10 @@ public final class Metal4Frame {
     }
 
     @available(macOS 26.0, *)
-    fileprivate init(queue: any MTL4CommandQueue, retire: @escaping @Sendable () -> Void, release: @escaping @Sendable (Bool) -> Void) {
+    fileprivate init(queue: any MTL4CommandQueue, slot: FrameStorage, retire: @escaping @Sendable () -> Void, release: @escaping @Sendable (Bool) -> Void) {
         self.queue = queue
         device = queue.device
+        self.slot = slot
         completion = Completion(retire, release)
     }
 
@@ -88,9 +108,53 @@ public final class Metal4Frame {
         return SerialMetal4ScenePass(queue: queue, frame: self)
     }
 
+    /// Pair every successful checkout with endPass, even on an encoding
+    /// error. Reject stale pass references before touching recycled storage.
+    @available(macOS 26.0, *)
+    func beginPass(device: any MTLDevice) throws -> any MTL4CommandAllocator {
+        guard !closed, !encoding, prepared == nil, self.device === device,
+              count < 16, allocatorCount < 16 else { throw Failure.invalid }
+        let allocator: any MTL4CommandAllocator
+        if allocatorCount < slot.allocators.count {
+            guard let existing = slot.allocators[allocatorCount] as? any MTL4CommandAllocator
+            else { throw Failure.invalid }
+            existing.reset()
+            allocator = existing
+            reusedAllocators += 1
+        } else {
+            guard let fresh = device.makeCommandAllocator() else { throw Failure.unavailable }
+            allocator = fresh
+            slot.allocators.append(fresh)
+        }
+        allocatorCount += 1
+        encoding = true
+        return allocator
+    }
+
+    func endPass() { encoding = false }
+
+    // Cache the ordinary pair of depth passes and pair of HDR passes.
+    // Additional passes can still render with transient storage.
+    func constants(color: Bool) -> (any MTLBuffer)? {
+        guard encoding else { return nil }
+        let index = color ? colorCount : depthCount
+        if color { colorCount += 1 } else { depthCount += 1 }
+        let buffers = color ? slot.color : slot.depth
+        if index < buffers.count {
+            reusedConstants += 1
+            return buffers[index]
+        }
+        guard let buffer = device.makeBuffer(length: (color ? 16 : 8) << 20, options: .storageModeShared)
+        else { return nil }
+        if index < 2 {
+            if color { slot.color.append(buffer) } else { slot.depth.append(buffer) }
+        }
+        return buffer
+    }
+
     /// Call before encoding a dependent ordinary Metal producer or final output.
     public func prepare(_ command: any MTLCommandBuffer) throws {
-        guard !closed, prepared == nil, command.device === device, command.retainedReferences,
+        guard !closed, !encoding, prepared == nil, command.device === device, command.retainedReferences,
               command.status == .notEnqueued else { throw Failure.invalid }
         if let last { command.encodeWaitForEvent(last, value: 1) }
         prepared = command

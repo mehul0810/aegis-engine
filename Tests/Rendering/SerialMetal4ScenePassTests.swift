@@ -186,3 +186,68 @@ extension SerialMetal4ScenePassTests {
         XCTAssertThrowsError(try scheduler.begin())
     }
 }
+
+extension SerialMetal4ScenePassTests {
+    func testStorageReuseWaitsForFinalOutputAndRejectsStaleEncoder() throws {
+        guard #available(macOS 26.0, *), let device = MTLCreateSystemDefaultDevice(),
+              device.supportsFamily(.metal4) else { throw XCTSkip("Metal 4 unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let scheduler = try Metal4FrameScheduler(device: device, maximumFrames: 1)
+        let texture = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float,
+            width: 64, height: 64, mipmapped: false)
+        texture.storageMode = .private
+        texture.usage = .renderTarget
+        let depth = try XCTUnwrap(device.makeTexture(descriptor: texture))
+        texture.pixelFormat = .rgba16Float
+        texture.storageMode = .shared
+        let color = try XCTUnwrap(device.makeTexture(descriptor: texture))
+        let library = try device.makeLibrary(source: """
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 tri(uint id [[vertex_id]]) {
+            return float4(id == 1 ? 3.f : -1.f, id == 2 ? 3.f : -1.f, 0.5f, 1.f);
+        }
+        fragment half4 shade(constant float &gain [[buffer(0)]]) { return half4(gain); }
+        """, options: nil)
+        let pipeline = MTLRenderPipelineDescriptor()
+        pipeline.vertexFunction = try XCTUnwrap(library.makeFunction(name: "tri"))
+        pipeline.depthAttachmentPixelFormat = .depth32Float
+        let shadow = try device.makeRenderPipelineState(descriptor: pipeline)
+        pipeline.colorAttachments[0].pixelFormat = .rgba16Float
+        pipeline.fragmentFunction = try XCTUnwrap(library.makeFunction(name: "shade"))
+        let hdr = try device.makeRenderPipelineState(descriptor: pipeline)
+        var stale: SerialMetal4ScenePass?
+        for i in 0..<3 {
+            let frame = try scheduler.begin()
+            let pass = try frame.scenePass()
+            if let stale {
+                XCTAssertThrowsError(try stale.render(depth: depth, pipeline: shadow) { _ in XCTFail() })
+            }
+            try pass.render(depth: depth, pipeline: shadow) { encoder in
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            var gain = Float(i + 1)
+            try pass.render(color: color, depth: depth) { encoder in
+                encoder.setRenderPipelineState(hdr)
+                encoder.setFragmentBytes(&gain, length: 4, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+            XCTAssertEqual(frame.reusedAllocators, i == 0 ? 0 : 2)
+            XCTAssertEqual(frame.reusedConstants, i == 0 ? 0 : 2)
+            let output = try XCTUnwrap(queue.makeCommandBuffer())
+            let gate = try XCTUnwrap(device.makeSharedEvent())
+            defer { gate.signaledValue = 1 }
+            try frame.prepare(output)
+            output.encodeWaitForEvent(gate, value: 1)
+            try frame.finish(output)
+            output.commit()
+            XCTAssertThrowsError(try scheduler.begin())
+            gate.signaledValue = 1
+            XCTAssertTrue(frame.waitForCompletion(timeout: .now() + 5))
+            var pixel = SIMD4<Float16>.zero
+            color.getBytes(&pixel, bytesPerRow: 8, from: MTLRegionMake2D(8,8,1,1), mipmapLevel: 0)
+            XCTAssertEqual(pixel, SIMD4(repeating: Float16(gain)))
+            stale = pass
+        }
+    }
+}

@@ -220,13 +220,23 @@ public final class SerialMetal4ScenePass {
         guard depth.device === device, depth.textureType == .type2D,
               depth.sampleCount == 1, depth.pixelFormat == .depth32Float, depth.usage.contains(.renderTarget),
               depth.storageMode != .memoryless, !depth.isFramebufferOnly else { throw Failure.invalid }
+        let allocator: any MTL4CommandAllocator
+        let storage: (any MTLBuffer)?
+        if let frame {
+            allocator = try frame.beginPass(device: device)
+            storage = frame.constants(color: color != nil)
+        } else {
+            guard let fresh = device.makeCommandAllocator() else { throw Failure.allocation }
+            allocator = fresh
+            storage = device.makeBuffer(length: (color == nil ? 8 : 16) << 20, options: .storageModeShared)
+        }
+        defer { frame?.endPass() }
         let desc = MTL4ArgumentTableDescriptor()
         desc.maxBufferBindCount = 31
         desc.initializeBindings = true
         guard let table = try? device.makeArgumentTable(descriptor: desc),
               let residency = try? device.makeResidencySet(descriptor: MTLResidencySetDescriptor()),
-              let constants = device.makeBuffer(length: (color == nil ? 8 : 16) << 20, options: .storageModeShared),
-              let allocator = device.makeCommandAllocator(), let cmd = device.makeCommandBuffer()
+              let constants = storage, let cmd = device.makeCommandBuffer()
         else { throw Failure.allocation }
         let pass = MTL4RenderPassDescriptor()
         let fragment: (any MTL4ArgumentTable)?

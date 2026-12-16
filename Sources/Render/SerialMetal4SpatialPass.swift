@@ -66,8 +66,15 @@ public final class SerialMetal4SpatialPass {
         descriptor.initialCapacity = 2
         guard let output = device.makeTexture(descriptor: target),
               let residency = try? device.makeResidencySet(descriptor: descriptor),
-              let allocator = device.makeCommandAllocator(),
               let command = device.makeCommandBuffer() else { throw Failure.allocation }
+        let allocator: any MTL4CommandAllocator
+        if let frame {
+            allocator = try frame.beginPass(device: device)
+        } else {
+            guard let fresh = device.makeCommandAllocator() else { throw Failure.allocation }
+            allocator = fresh
+        }
+        defer { frame?.endPass() }
         residency.addAllocation(source)
         residency.addAllocation(output)
         residency.commit()
