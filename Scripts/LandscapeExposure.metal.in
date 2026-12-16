@@ -1,0 +1,78 @@
+
+// All distances are metres. Pass precomputed screen derivatives, never
+// evaluate derivatives after switching material or inside a quality branch.
+namespace aegis_land {
+// One additional short-range gather. Use the measured fraction of open
+// sky to limit coloured first-bounce return, including near pale walls.
+inline float3 street_irradiance(float3 sky, float3 ground, float4 horizon,
+                                 float4 close, float cloud, float up) {
+    float exposed=saturate(min(horizon.w, mix(1.,close.w,.84)));
+    float3 returnRGB=clamp(mix(horizon.rgb,close.rgb,.48),0.,.31*(1.-exposed)+.001);
+    float3 incident=mix(ground,sky,.56+.29*saturate(up));
+    return max(0., sky*exposed+returnRGB*incident*(1.-.32*saturate(cloud)));
+}
+
+// Offset the sample towards the sun at the upper layer. The cloud body
+// attenuates the beam while the lit lip still scatters towards the view.
+inline float2 cloud_column(float2 mass,float2 uv,float2 sun,float rain) {
+    float upper=value((uv+.067*sun)*5.+13.);
+    float density=saturate(mass.x*(.78+.38*upper)+.21*(mass.y-.47));
+    float depth=density*(.73+.54*saturate(rain)+.36*upper);
+    return float2(exp(-depth),smoothstep(.05,.43,upper-mass.y+.12)*density);
+}
+
+// Integrate a shallow, more forward-scattering aerosol layer separately
+// from the background atmosphere. Avoid whitening the entire valley.
+inline float3 aerial(float3 air,float3 sunRGB,float cosine,float wet,float lowerLayer) {
+    float lobe=powr(saturate(cosine),8.);
+    float3 blue=air*float3(.78,.91,1.055);
+    float3 scatter=mix(blue,air,saturate(lowerLayer*.62+wet*.31));
+    return scatter+sunRGB*lobe*(.20-.14*saturate(wet));
+}
+
+// Mill-and-fill cuts are spatially sparse. Their broken edges, exposed
+// aggregate and dark basin shrink as one at the pixel footprint.
+inline float4 patched_surface(float4 surface,float2 p,float span,float water,float traffic) {
+    if(!all(isfinite(p)) || !isfinite(span) || span<0. || !isfinite(water) ||
+       !isfinite(traffic) || span>=1.7) return surface;
+    float fade=1.-smoothstep(.25,1.7,span);
+    float2 cell=p/float2(5.9,3.28);
+    float seed=hash(floor(cell));
+    float2 centre=fract(cell)-.5;
+    float2 local=centre-(fract(float2(71.,37.)*seed)-.5)*.32;
+    float broad=terrain_signal(p*.43,span*.43);
+    float fleck=terrain_signal(p*12.1,span*12.1);
+    float chips=terrain_signal(p*3.6,span*3.6);
+    float2 q=abs(local)*float2(5.9,3.28)-float2(.56+.58*seed,.29+.25*seed);
+    float cut=max(q.x,q.y)+.095*(chips-.5);
+    float patch=(1.-smoothstep(-.04,.04+span,cut))*smoothstep(.58,.83,seed);
+    float groove=length(local*float2(5.9,3.28))+.14*(chips-.5);
+    float bowl=(1.-smoothstep(.09,.29+span,groove))*(1.-smoothstep(.08,.2,seed));
+    float aggregate=.19*(chips-.5)+.46*(fleck-.5);
+    float damp=saturate(water)*smoothstep(.13,.82,broad+.56*bowl+.19*traffic);
+    float3 worn=surface.rgb*(.69+.55*broad+aggregate);
+    float3 repair=mix(float3(.042,.04,.036),float3(.121,.11,.092),chips);
+    float3 mineral=mix(worn,repair,patch*.82)*(1.-.64*bowl);
+    float dry=saturate(surface.a+.14*(fleck-.5)-patch*.12);
+    return mix(surface,float4(mineral*(1.-.46*damp),mix(dry,.115,damp)),fade);
+}
+
+// Attenuate the unresolved part of the specular lobe. At a distance
+// the whole footprint approaches one sky sample with no sharp glints.
+inline float3 film_return(float3 substrate,float3 reflected,float nv,float wet,float rough,float span) {
+    float glancing=powr(1.-saturate(nv),5.);
+    float film=saturate(wet)*(.038+.8*glancing)*(1.-.7*saturate(rough));
+    return mix(substrate,reflected,film*(1.-smoothstep(.08,1.2,span)));
+}
+
+// A crown's upper, sun-facing edge transmits more light than its core.
+// Match the distant silhouette with the average tint of the leaf clusters.
+inline float3 leaf_cluster(float3 albedo,float3 n,float3 sun,float3 pos,float span,float moisture) {
+    float2 uv=pos.xz+pos.y*float2(.63,-.79);
+    float tuft=terrain_signal(uv*1.82,span*2.8);
+    float shoot=terrain_signal(uv*.29,span*.42);
+    float lit=saturate(.24+.38*n.y+.38*dot(n,sun)+.58*(tuft-.5));
+    float3 tint=mix(float3(.42,.55,.54),float3(1.92,1.62,.68),lit);
+    return albedo*tint*(.65+.69*shoot)*(1.-.21*saturate(moisture));
+}
+}

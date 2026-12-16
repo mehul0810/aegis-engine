@@ -1,0 +1,137 @@
+// Height, water, terrace rise and pixel span use the same local metre frame.
+namespace aegis_land {
+using namespace metal;
+
+struct GroundFinish {
+    float4 surface; // linear albedo and perceptual roughness
+    float3 normal;
+};
+
+// Project both cliff aspects, sharing the same tilted bedding planes.
+// Unlike a single strike projection, detail survives a 90 degree turn.
+// Each channel carries height followed by the two analytic derivatives.
+inline float3 stone_facet(float2 uv, float span) {
+    float weight=1.-smoothstep(.22,.92,span);
+    if(weight<=0.) return float3(.5,0.,0.);
+    return float3(mix(.5,value(uv),weight),ripple_slope(uv)*weight);
+}
+
+inline GroundFinish scarp(float3 p,float3 n,float pixel,float seam,float frost,float wet,bool economy) {
+    float bed=p.y+.18*p.x-.094*p.z;
+    float2 weights=n.xz*n.xz;
+    float side=(weights.x+.03)/(weights.x+weights.y+.06);
+    float2 scale=float2(.053,.021);
+    float3 x=stone_facet(float2(p.z,bed)*scale+seam,pixel*.065);
+    float3 z=stone_facet(float2(p.x,bed)*scale-seam,pixel*.065);
+    float ridge=mix(z.x,x.x,side);
+    float3 slope=float3(z.y*(1.-side),.42*mix(z.z,x.z,side),x.y*side);
+    float joint=1.-smoothstep(.02,.18,abs(ridge-.47));
+    joint*=1.-smoothstep(2.,11.,pixel);
+    float plates=terrain_signal(float2(bed*.066,(p.x-p.z)*.031)+ridge*.6,pixel*.087);
+    float chips=.5;
+    if(!economy && pixel<3.) {
+        float2 q=float2((p.x+p.z)*.23,bed*.31)+float2(plates,ridge);
+        float3 cut=stone_facet(q,pixel*.38);
+        chips=cut.x;
+        slope+=.34*cut.yzy;
+    }
+    // Directional breakup of talus and snow on shelves, clear of fissures.
+    float3 facing=normalize(n-.64*(slope-n*dot(slope,n)));
+    float ash=smoothstep(.18,.86,seam+.24*(ridge-.5));
+    float3 rock=mix(float3(.048,.061,.079),float3(.237,.195,.145),ash);
+    rock*=(.36+.77*plates+.47*chips)*(1.-.59*joint)*(1.-.26*wet);
+    float shelf=.6*n.y+.4*facing.y+.55*(plates-.5)+.25*(chips-.5)-.27*joint;
+    float snow=frost*smoothstep(.14,.55,shelf);
+    float3 ice=mix(float3(.37,.49,.64),float3(.86,.89,.91),smoothstep(.21,.79,shelf));
+    return {float4(mix(rock,ice,snow),mix(.79-.23*wet,.64,snow)),facing};
+}
+
+// Raised strips follow the planted elevation, even when the local terrace
+// occupies more than one terrain tile. One side lane drains each plot.
+inline float4 terrace(float3 p,float3 span,float rise,float wash,float grain) {
+    float width=length(span.xz);
+    float band=p.y/rise+.25*wash;
+    float across=dot(p.xz,float2(.019,-.008))+.33*wash;
+    float limit=span.y/rise+.012*width;
+    float lane=.024*width;
+    float2 cell=float2(across,band+.5);
+    float seed=hash(floor(cell));
+    float resolved=1.-smoothstep(.08,.65,max(limit,lane));
+    float planted=mix(.48,seed,resolved);
+    float bund=stripe_coverage(band-.5,.089,limit);
+    float channel=stripe_coverage(across,.043,lane);
+    float rows=stripe_coverage(dot(p.xz,float2(.79,.27))+wash,.45,width*.87)-.45;
+    float3 crop=mix(float3(.051,.158,.026),float3(.36,.429,.068),planted);
+    crop*=.62+.45*grain+.32*wash+.31*rows;
+    float wet=max(channel,resolved*(1.-smoothstep(.03,.27,seed)));
+    float3 pool=mix(float3(.051,.126,.092),float3(.184,.274,.222),grain);
+    float4 beds=float4(mix(crop,pool,wet),mix(.78,.22,wet));
+    return mix(beds,float4(.058,.084,.024,.91),bund);
+}
+
+// One filtered material across the streamed grid and distant meshes.
+// Economy removes small fractures and leaf clusters, retaining the same
+// contours, snowline, sediment and local swash elevation at both distances.
+inline GroundFinish contour_ground(float4 base,float3 p,float3 n,float3 span,float4 zone,
+                                    float waterLevel,float wetness,bool economy,float stepRise) {
+    if(!all(isfinite(p)) || !all(isfinite(n)) || !all(isfinite(span)) || any(span<0.) ||
+       !all(isfinite(zone)) || !isfinite(waterLevel) || !isfinite(wetness) ||
+       !isfinite(stepRise) || stepRise<.1 || dot(n,n)<.001) return {base,n};
+    zone=saturate(zone);
+    float pixel=length(span);
+    float up=saturate(n.y), wet=saturate(wetness);
+    float wash=terrain_signal(p.xz*.007+float2(.002,-.003)*p.y,pixel*.009);
+    float grain=terrain_signal(p.xz*.061+float2(.018,.029)*p.y+wash,pixel*.08);
+    float cover=.42*wash+.58*grain;
+    float frost=zone.w*smoothstep(@line@-146.,@line@+84.,p.y+178.*(cover-.5));
+    float hard=max(frost,1.-smoothstep(.48,.923,up+.16*(cover-.5)));
+    GroundFinish rock={base,n};
+    if(hard>0.) rock=scarp(p,n,pixel,wash,frost,wet,economy);
+    if(hard>=1.) return rock;
+    float shoots=grain;
+    if(!economy) shoots=terrain_signal(p.xz*.36+float2(grain,wash),pixel*.43);
+    float canopy=smoothstep(.26,.69,cover+.21*(shoots-.5))*saturate(.22+1.13*zone.x-.39*zone.z);
+    float3 meadow=mix(base.rgb,float3(.147,.204,.052),.44+.32*zone.x);
+    float3 wood=mix(float3(.016,.046,.008),float3(.098,.176,.022),shoots);
+    float4 land=float4(mix(meadow,wood,canopy)*(.36+.58*grain+.56*shoots),base.a);
+    float crop=smoothstep(.09,.62,zone.y)*smoothstep(.76,.97,up);
+    if(crop>0.) land=mix(land,terrace(p,span,stepRise,wash,grain),crop);
+    float damp=wet*smoothstep(.33,.92,up);
+    land.rgb*=1.-.28*damp;
+    land.a=mix(land.a,min(.37,land.a),damp);
+    float high=p.y-waterLevel+.54*(grain-.5)+.23*(shoots-.5);
+    float shore=1.-smoothstep(1.1,4.2,high);
+    if(shore>0.) {
+        float silt=smoothstep(.38,.84,zone.x)*smoothstep(.13,.68,wash+.14*grain);
+        float3 beach=mix(float3(.51,.381,.225),float3(.107,.081,.035),silt);
+        float film=max(.56*damp,1.-smoothstep(.04,.88,high));
+        float debris=smoothstep(.54,.81,cover+.16*shoots)*(1.-smoothstep(.11,.45,abs(high-1.14)));
+        beach*=(.58+.54*shoots+.26*grain)*(1.-.62*film)*(1.-.68*debris);
+        land=mix(land,float4(beach,mix(.87,.21,film)),shore);
+    }
+    return {mix(land,rock.surface,hard),normalize(mix(n,rock.normal,hard))};
+}
+
+// Return additional wave slope and foam coverage. Breakers steepen near
+// the bed. In a river, advected streaks churn around stationary riffles.
+inline float3 surf_detail(float2 p,float depth,float river,float cascade,float seconds,
+                          float pixel,float noise,float froth) {
+    if(!all(isfinite(p)) || !isfinite(depth) || !isfinite(river) || !isfinite(cascade) ||
+       !isfinite(seconds) || !isfinite(pixel) || pixel<0. ||
+       !isfinite(noise) || !isfinite(froth)) return 0.;
+    float2 axis=float2(.28,.96);
+    float2 track=p*float2(.23,.048)-float2(.012,.097)*seconds;
+    float plume=terrain_signal(track,pixel*.24);
+    float bed=terrain_signal(p*.105,pixel*.11);
+    float crest=dot(p,axis)*.048+.42*bed+.087*seconds;
+    float wave=stripe_coverage(crest,.19,.07*pixel);
+    float depthBand=1.-smoothstep(.28,3.86,max(0.,depth)+1.37*(bed-.5));
+    float surge=.8*depthBand*smoothstep(.32,.93,plume+.58*wave);
+    float stream=saturate(river)*saturate(cascade+.41*depthBand);
+    float riffle=smoothstep(.29,.76,.76*plume+.24*bed);
+    float mass=mix(surge,depthBand*.27,saturate(river))+stream*riffle*.93;
+    float foam=saturate(mass*(.36+.81*smoothstep(.28,1.29,noise+.71*(froth-.5))));
+    float2 slope=axis*(.105*(wave-.19)*(1.-saturate(river))+.084*stream*(plume-.5));
+    return float3(slope,foam);
+}
+}

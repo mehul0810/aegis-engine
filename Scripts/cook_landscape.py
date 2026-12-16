@@ -57,6 +57,8 @@ def compile_brief(raw):
         weights = [number(x, 0, 1) for x in profile]
         rows.append("    {float4(" + ",".join(shape) + "),float4(" + ",".join(weights) + ")}")
     template = Path(__file__).with_name("Landscape.metal.in").read_text(encoding="utf8")
+    for module in ("LandscapeExposure.metal.in", "LandscapeGeology.metal.in"):
+        template += Path(__file__).with_name(module).read_text(encoding="utf8")
     return (template.replace("@zones@", ",\n".join(rows))
             .replace("@slope@", number(grade["contrast"], .8, 1.52))
             .replace("@pivot@", number(grade["pivot"], .04, .5))
