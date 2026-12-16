@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// A bounded vertex cache for small, fixed-topology performances.
-/// AVP1 uses little-endian integers. The trailing SHA-256 detects corruption,
+/// AVP1 and AVP2 use little-endian integers. The trailing SHA-256 detects corruption,
 /// not authorship. Consumers choose their own materials and clip semantics.
 public struct VertexAnimationPack: Sendable {
     public enum Failure: Error { case integrity, layout, geometry }
@@ -12,6 +12,9 @@ public struct VertexAnimationPack: Sendable {
         public let indices: Data
         /// Linear RGB and roughness, four normalized bytes per vertex.
         public let surface: Data
+        /// AVP2 only. Two caller-defined linear weights per vertex, in bytes.
+        /// The base layer receives the remainder of 255.
+        public let layerWeights: Data?
         /// Clip-major, frame-major, vertex-major. Six signed 16-bit values
         /// per sample, XYZ millimetres followed by a normalized XYZ normal.
         public let poses: Data
@@ -39,7 +42,9 @@ public struct VertexAnimationPack: Sendable {
         func number() throws -> Int {
             try take(4).withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
         }
-        guard try take(4) == Data("AVP1".utf8) else { throw Failure.layout }
+        let version = try take(4)
+        let layered = version == Data("AVP2".utf8)
+        guard layered || version == Data("AVP1".utf8) else { throw Failure.layout }
         let count = try number(), clips = try number(), frames = try number()
         guard (1...32).contains(count), (1...8).contains(clips), (2...120).contains(frames)
         else { throw Failure.layout }
@@ -58,6 +63,12 @@ public struct VertexAnimationPack: Sendable {
                 }
             }
             let surface = try take(vertices * 4)
+            let weights = layered ? try take(vertices * 2) : nil
+            if let weights {
+                for i in stride(from: 0, to: weights.count, by: 2) {
+                    guard Int(weights[i]) + Int(weights[i+1]) <= 255 else { throw Failure.layout }
+                }
+            }
             let poses = try take(vertices * clips * frames * 12)
             try poses.withUnsafeBytes { raw in
                 for i in stride(from: 6, to: raw.count, by: 12) {
@@ -69,7 +80,7 @@ public struct VertexAnimationPack: Sendable {
                     guard (32764*32764...32770*32770).contains(lengthSquared) else { throw Failure.geometry }
                 }
             }
-            result.append(Part(vertexCount: vertices, indices: triangles, surface: surface, poses: poses))
+            result.append(Part(vertexCount: vertices, indices: triangles, surface: surface, layerWeights: weights, poses: poses))
         }
         guard offset == bytes.endIndex else { throw Failure.layout }
         self.parts = result

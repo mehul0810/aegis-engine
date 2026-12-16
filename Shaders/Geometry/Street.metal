@@ -594,6 +594,20 @@ static float3 diffuse_wrap_rgb(float cosine, float3 width) {
     return max(0.f,clamp(cosine,-1.f,1.f)+width)/((1.f+width)*(1.f+width));
 }
 
+// Linear diffuse response for a skin, fabric and ordinary material blend.
+// RGB multiplies direct irradiance. W mixes a grazing fibre tint into
+// the fabric albedo under both direct and indirect light. Apply visibility
+// separately and keep specular on the geometric lighting hemisphere.
+static float4 layered_diffuse(float nl, float nv, float2 weights, float wetness) {
+    if (!isfinite(nl) || !isfinite(nv) || !all(isfinite(weights)) || !isfinite(wetness)) return 0;
+    weights=saturate(weights);
+    weights/=max(1.f,weights.x+weights.y);
+    float3 direct=mix(float3(saturate(nl)),diffuse_wrap_rgb(nl,float3(.43,.25,.16)),weights.x);
+    float edge=1.f-saturate(nv);
+    float sheen=weights.y*edge*edge*edge*(1.f-.8f*saturate(wetness));
+    return float4(direct,sheen);
+}
+
 // Restore part of the radius lost when two sampled limb offsets blend.
 // Keep the sampled direction. Opposed offsets can cancel, so fade the
 // correction near zero and bound the gain even at full weight.

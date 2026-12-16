@@ -17,3 +17,10 @@ authenticate the publisher. Interpolators must guard cancelling normals.
 
 Keep total vertices at or below 100,000, each part at or below 65,535
 vertices and 393,216 indices. Consumers budget GPU buffers separately.
+
+AVP2 inserts two unsigned bytes per vertex between the complete surface
+array and the first pose of each part. Divide each pair by 255 to interpolate
+two material weights. Reject sums over 255. The remaining weight belongs
+to the base material. AVP1 carries no weights. Keep layer semantics in the
+consumer so roughness need not double as a material identifier. Both versions
+share the same integrity, count and file size limits.

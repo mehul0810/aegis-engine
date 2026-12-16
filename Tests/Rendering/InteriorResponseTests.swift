@@ -125,6 +125,10 @@ final class InteriorResponseTests: XCTestCase {
             p[95]=aegis::deposit_layer(float4(x,.4),float4(y,.8),1,1,.1);
             p[96]=float4(aegis::height_normal(z,x,y,float2(1,0)),1);
             p[97]=float4(aegis::height_normal(z,x,x,float2(1)),1);
+            p[99]=aegis::layered_diffuse(0,1,float2(1,0),0);
+            p[100]=aegis::layered_diffuse(.5,.5,float2(0,1),1);
+            p[101]=aegis::layered_diffuse(-1,0,float2(NAN),1);
+            p[102]=aegis::layered_diffuse(1,0,float2(0,1),0);
             p[98]=float4(aegis::opening_irradiance(-z,z,float2(1),1).x,
                         aegis::opening_irradiance(z,z,float2(1),1));
             p[91]=float4(aegis::expose_sdr(float3(NAN),0,.6),0);
@@ -132,7 +136,7 @@ final class InteriorResponseTests: XCTestCase {
         }
         """)
         let state = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name:"evaluate")))
-        let output = try XCTUnwrap(device.makeBuffer(length: 99 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
+        let output = try XCTUnwrap(device.makeBuffer(length: 103 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared))
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let command = try XCTUnwrap(queue.makeCommandBuffer())
         let encoder = try XCTUnwrap(command.makeComputeCommandEncoder())
@@ -144,7 +148,14 @@ final class InteriorResponseTests: XCTestCase {
         command.commit()
         command.waitUntilCompleted()
         XCTAssertEqual(command.status, .completed)
-        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 99)
+        let p = output.contents().bindMemory(to: SIMD4<Float>.self, capacity: 103)
+        for (i, width) in [Float(0.43),0.25,0.16].enumerated() {
+            XCTAssertEqual(p[99][i], width/((1+width)*(1+width)), accuracy: 0.00001)
+        }
+        XCTAssertEqual(p[100].x, 0.5)
+        XCTAssertEqual(p[100].w, 0.025, accuracy: 0.00001)
+        XCTAssertEqual(p[101], .zero)
+        XCTAssertEqual(p[102], SIMD4(repeating: 1))
         for (i, x) in [Float(1), 0, 0.3, 0, 1, 0.04, 1, 0, 0].enumerated() {
             XCTAssertEqual(p[i].x, x, accuracy: 0.0001)
         }
