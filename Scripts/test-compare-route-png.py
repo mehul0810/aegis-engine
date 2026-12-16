@@ -1,4 +1,7 @@
 """Small, original RGBA fixtures for the macOS checkpoint reader."""
+import hashlib
+import json
+import math
 from pathlib import Path
 import struct
 import subprocess
@@ -6,13 +9,13 @@ import tempfile
 import zlib
 
 
-def png(red, level=6):
+def png(red, level=6, pixels=None):
     def chunk(kind, data):
         return (struct.pack(">I", len(data)) + kind + data
                 + struct.pack(">I", zlib.crc32(kind + data)))
 
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(bytes([0, 1, 2, 3, 255, red, 0, 0, 255]), level))
+            + chunk(b"IDAT", zlib.compress(pixels or bytes([0, 1, 2, 3, 255, red, 0, 0, 255]), level))
             + chunk(b"IEND", b""))
 
 
@@ -58,4 +61,29 @@ with tempfile.TemporaryDirectory() as folder:
     image.unlink()
     image.write_bytes(png(17))
     check("", name)
+    def report(mode, status):
+        result = subprocess.run([tool, mode, "2", "1", first, second, name],
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode != status or result.stderr:
+            raise RuntimeError(result)
+        return json.loads(result.stdout)
+
+    image.write_bytes(png(17, 0))
+    replay = report("--replay", 0)
+    frame = replay["frames"][0]
+    assert replay["allPixelsMatched"] and frame["matched"]
+    assert frame["reference"]["pngSHA256"] != frame["candidate"]["pngSHA256"]
+
+    image.write_bytes(png(18))
+    changed = report("--replay", 1)
+    assert not changed["allPixelsMatched"]
+    assert changed["frames"][0]["firstChange"] == {"channel": 0, "x": 1, "row": 0}
+    image.write_bytes(png(0, pixels=bytes([0, 0, 0, 0, 255, 255, 255, 255, 255])))
+    measured = report("--measure", 0)["frames"][0]["candidate"]
+    assert measured["pngSHA256"] == hashlib.sha256(image.read_bytes()).hexdigest()
+    assert measured["meanLinearRGB"] == [0.5, 0.5, 0.5]
+    assert math.isclose(measured["meanLuminance"], 0.5)
+    assert math.isclose(measured["contrast"], 0.5)
+    assert measured["highlightFractionAt0_9"] == 0.5
+    assert math.isclose(measured["meanAdjacentLuminanceDelta"], 1)
     print("PNG comparison, controls and recovery passed")

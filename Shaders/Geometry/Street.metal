@@ -771,6 +771,51 @@ static float2 rain_fill(float supply, float height, float drain, float width) {
     return float2(wet,pool*smoothstep(0.f,.18f,wet));
 }
 
+// Analytic Beer-Lambert opacity through a local mist volume. Density is
+// 1-r²/R² inside the sphere and zero outside. Both ends of the visible
+// segment are in metres relative to its centre. Extinction is per metre.
+static float mist_opacity(float3 eyeRelative, float3 surfaceRelative,
+                          float radius, float extinction) {
+    if (!all(isfinite(eyeRelative)) || !all(isfinite(surfaceRelative)) ||
+        !isfinite(radius) || !isfinite(extinction) || extinction<=0.f ||
+        radius<.01f || radius>1.e4f ||
+        any(abs(eyeRelative)>1.e6f) || any(abs(surfaceRelative)>1.e6f)) return 0;
+    float3 ray = surfaceRelative-eyeRelative;
+    float distanceM = length(ray);
+    if (distanceM<1.e-5f) return 0;
+    float3 direction = ray/distanceM;
+    float centre = -dot(eyeRelative,direction);
+    float3 offset = eyeRelative+centre*direction;
+    float peak = 1.f-dot(offset,offset)/(radius*radius);
+    if (peak<=0.f) return 0;
+    float chord = sqrt(peak);
+    float lo = max(-chord,-centre/radius);
+    float hi = min(chord,(distanceM-centre)/radius);
+    if (hi<=lo) return 0;
+    // Exact integral of the quadratic on the clipped chord.
+    float depth = radius*(hi-lo)*(peak-(hi*hi+hi*lo+lo*lo)/3.f);
+    return saturate(1.f-exp(-min(extinction,1.e4f)*max(0.f,depth)));
+}
+
+// Decay a known water supply after rain ends. Shelter intercepts the
+// source before drainage. The caller owns time and the initial reservoir.
+static float2 drained_film(float supply, float height, float shelter,
+                           float drain, float width, float dryHalfLives) {
+    if (!all(isfinite(float3(supply,shelter,dryHalfLives))) || dryHalfLives<0.f) return 0;
+    float remaining = saturate(supply)*(1.f-saturate(shelter))*exp2(-min(128.f,dryHalfLives));
+    return rain_fill(remaining,height,drain,width);
+}
+
+// Apply water loading to an existing rooted bending field in the XZ plane.
+// Wet foliage loses up to a third of its lateral motion and sags at the tip.
+static float3 wet_branch(float2 dryOffset, float fraction, float wetness, float sagMeters) {
+    if (!all(isfinite(dryOffset)) || !all(isfinite(float3(fraction,wetness,sagMeters))) ||
+        fraction<=0.f || sagMeters<0.f) return 0;
+    float t=saturate(fraction), w=saturate(wetness);
+    float2 bend=clamp(dryOffset,-1.f,1.f)*(1.f-w/3.f);
+    return float3(bend.x,-min(sagMeters,1.f)*t*t*w,bend.y);
+}
+
 // Hemispherical occlusion by an opaque sphere with uniform diffuse radiance.
 // xyz = bounce and w = open fraction. Centre is relative to the receiver.
 // The projected cap is approximate where it crosses the tangent plane.
@@ -783,6 +828,50 @@ static float4 diffuse_blocker(float3 normal, float3 centre, float radius, float3
     float cosine=saturate(dot(normal*rsqrt(nn),centre*rsqrt(dd)));
     float covered=cosine*saturate(radius*radius/dd);
     return float4(clamp(radiance,0.f,65504.f)*covered,1.f-covered);
+}
+
+// Blend linear reflectance and squared microfacet widths. Return perceptual
+// roughness in w, suitable for the existing metallic-roughness path.
+static float4 deposit_layer(float4 base, float4 layer, float coverage,
+                            float wet, float wetRoughness) {
+    if (!all(isfinite(base)) || !all(isfinite(layer)) ||
+        !all(isfinite(float3(coverage,wet,wetRoughness)))) return float4(0,0,0,1);
+    base=saturate(base);
+    layer=saturate(layer);
+    float f=saturate(coverage), water=saturate(wet);
+    float width=mix(base.w*base.w,layer.w*layer.w,f);
+    float wr=clamp(wetRoughness,.04f,1.f);
+    return float4(mix(base.xyz,layer.xyz,f)*(1.f-.28f*water),
+                  max(.04f,sqrt(mix(width,wr*wr,water))));
+}
+
+// Surface gradient from height differences per screen pixel. Clamp the
+// perturbation at grazing angles and preserve a valid normal on UV collapse.
+static float3 height_normal(float3 normal, float3 dx, float3 dy, float2 dh) {
+    float nn=dot(normal,normal);
+    if (!isfinite(nn) || nn<1.e-10f) return float3(0,1,0);
+    float3 n=normal*rsqrt(nn);
+    float3 a=cross(dy,n), b=cross(n,dx);
+    float det=dot(dx,a);
+    if (!isfinite(det) || abs(det)<1.e-10f || !all(isfinite(dh))) return n;
+    float3 slope=(dh.x*a+dh.y*b)/det;
+    float ss=dot(slope,slope);
+    if (!isfinite(ss)) return n;
+    return normalize(n-slope*rsqrt(max(1.f,ss)));
+}
+
+// Irradiance from a bounded rectangular emitter along +Z in local space.
+// Project onto the opening and attenuate by the two facing cosines.
+static float3 opening_irradiance(float3 p, float3 n, float2 extent, float3 light) {
+    if (!all(isfinite(p)) || !all(isfinite(n)) || !all(isfinite(light)) ||
+        !all(isfinite(extent)) || any(extent<=0.f) || any(extent>128.f) || p.z>=0.f) return 0;
+    float3 ray=float3(clamp(p.xy,-extent,extent),0)-p;
+    float d2=dot(ray,ray), area=4.f*extent.x*extent.y;
+    float nn=dot(n,n);
+    if (!isfinite(d2) || !isfinite(nn) || nn<1.e-10f || d2<1.e-10f) return 0;
+    ray*=rsqrt(d2);
+    float weight=saturate(dot(ray,n*rsqrt(nn)))*ray.z*area/(area+M_PI_F*d2);
+    return clamp(light,0.f,65504.f)*weight;
 }
 
 // Bounded warp-aligned half-vector lobe. Direction vectors point away
