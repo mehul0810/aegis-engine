@@ -378,13 +378,22 @@ func runMotionReference(evidenceDirectory: URL? = nil) throws {
     let afterLoaded = try harness.draw(scene)
     guard afterLoaded.frame?.status == .noPrevious(.invalidInput) else { throw MotionReferenceError.failed("loaded depth did not clear history") }
     _ = try harness.draw(scene)
-    let partialPass = harness.descriptor()
-    partialPass.renderTargetWidth = 64
-    guard let partialTarget = harness.renderer.queue.makeCommandBuffer(),
-          !harness.renderer.encode(scene: scene, aspect: 1, pass: partialPass, command: partialTarget,
-                                   motionDiagnostic: probe) else { throw MotionReferenceError.failed("partial viewport accepted") }
-    let afterPartialTarget = try harness.draw(scene)
-    guard afterPartialTarget.frame?.status == .noPrevious(.resize) else { throw MotionReferenceError.failed("partial viewport did not clear history") }
+    for widthOnly in [true, false] {
+        let partialPass = harness.descriptor()
+        if widthOnly { partialPass.renderTargetWidth = 64 }
+        else { partialPass.renderTargetHeight = 64 }
+        guard let partialTarget = harness.renderer.queue.makeCommandBuffer(),
+              !harness.renderer.encode(scene: scene, aspect: 1, pass: partialPass, command: partialTarget,
+                                       motionDiagnostic: probe) else { throw MotionReferenceError.failed("partial viewport accepted") }
+        let afterPartialTarget = try harness.draw(scene)
+        guard afterPartialTarget.frame?.status == .noPrevious(.resize), let vectors = afterPartialTarget.motion else {
+            throw MotionReferenceError.failed("partial viewport did not clear history")
+        }
+        try assertInvalid(vectors, "partial viewport")
+        guard try harness.draw(scene).frame?.status == .paired else {
+            throw MotionReferenceError.failed("partial viewport did not recover")
+        }
+    }
     var driving = scene; driving.driving = true
     let modeChange = try harness.draw(driving)
     guard modeChange.frame?.status == .noPrevious(.cameraCut), let modeMotion = modeChange.motion else {

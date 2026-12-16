@@ -1023,8 +1023,13 @@ public final class StreetRenderer {
         guard aspect.isFinite && aspect > 0 else {
             cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
         }
-        guard Self.hasCompatibleRenderTargets(pass, colorFormat: colorPixelFormat) else {
-            cameraStatus = .invalidInput; (motionDiagnostic ?? activeMotionDiagnostic)?.invalidate(.invalidInput); return false
+        // Diagnostic passes need the specific resize reason before the
+        // shared compatibility check rejects a partial viewport.
+        let compatible = Self.hasCompatibleRenderTargets(pass, colorFormat: colorPixelFormat)
+        if !compatible { cameraStatus = .invalidInput }
+        if motionDiagnostic == nil && !compatible {
+            activeMotionDiagnostic?.invalidate(.invalidInput)
+            return false
         }
         // The tracked reusable shadow texture is synchronized only on this renderer's queue.
         guard shadow == nil || command.commandQueue === queue else {
@@ -1055,7 +1060,12 @@ public final class StreetRenderer {
             guard color.width == diagnostic.width, color.height == diagnostic.height,
                   (pass.renderTargetWidth == 0 || pass.renderTargetWidth == diagnostic.width),
                   (pass.renderTargetHeight == 0 || pass.renderTargetHeight == diagnostic.height) else {
+                cameraStatus = .invalidInput
                 diagnostic.invalidate(.resize); return false
+            }
+            guard compatible else {
+                diagnostic.invalidate(.invalidInput)
+                return false
             }
         }
         var next = cameraSession
