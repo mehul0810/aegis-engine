@@ -182,6 +182,31 @@ the survey reported 38 GPU samples with a median of 67.355 ms and p95 of
 104.776 ms. These are diagnostic samples. No presented timestamps were
 collected and neither core math nor graph presentation qualified.
 
+## Paired replay and presentation checks
+
+Engine `372511fa895abc6aeac4bebdc54c1cd5635c143f` and consumer
+`ec62ca6329ce580be015a1d304b32cf91740e288` on M1 Max, 32 GiB, macOS 27.0.1.
+The registry now has 42 scoped Level 3, five integrated and three experimental entries.
+
+* `visual_quality_assurance` covers offscreen regression detection. Run
+  `python3 Scripts/test-route-captures.py <release-aegis-demo>` for the paired
+  eight-frame lab exports and changed pixel control. Run the packaged game
+  with `--varsha-quarter-250m --output-dir <fresh>` twice, adding `--save-replay`
+  on the first run. Use `--resume-replay <first>` in a third fresh directory.
+  `swift Scripts/compare-route-png.swift 1024 576 <first> <second> <names...>`
+  matched all eight decoded SDR checkpoints. A repeated name and substituting
+  exit for drive failed. Pristine comparisons recovered and both resumed frames
+  (exit and restart) matched. The slower driver took 26.66 s (limit 120 s).
+  Largest measured process RSS was 270,745,600 bytes (limit 4 GiB), including
+  separate checks of individual game and lab processes. No aggregate memory,
+  aesthetic quality, display or sustained performance claim.
+* `--regional-survey` crossed both ways with 11 samples per leg. All 22
+  callbacks arrived but only 21 timestamps qualified. Core math remains open.
+* `PresentedGraphTests` passed twice offscreen. With `MR_GRAPH_PREVIEW=1`
+  direct and scheduled pixels agreed at widths 640, 512 and 640. Denied resize
+  preserved charges and each drain released them. The first display timestamp
+  was zero and the following two were positive. The three-frame gate failed.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
@@ -189,7 +214,6 @@ collected and neither core math nor graph presentation qualified.
 | `repository.ai_tool_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | A fresh agent must discover supported APIs and produce a reproducible, independently tested game. Registry enumeration alone cannot show this. |
 | `core_math` | 1 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Obtain positive joined display timestamps for both crossing directions and prove collision and camera continuity in a game. |
 | `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
-| `visual_quality_assurance` | 2 | [#184](https://github.com/mehul0810/aegis-engine/issues/184) | Pair the required lab and independent reference route, with approved visual thresholds and intentionally altered output. |
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
 | `native_snapshot_input` | 2 | [#34](https://github.com/mehul0810/aegis-engine/issues/34) | Test real input routing, focus loss, remapping, queue saturation and reconnect in a foreground consumer. |
 | `native_snapshot_overlay` | 2 | [#89](https://github.com/mehul0810/aegis-engine/issues/89) | Use the native snapshot overlay through a full menu, scaling, cancellation and focus recovery in an independent game. |

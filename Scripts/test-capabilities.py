@@ -271,6 +271,7 @@ class CapabilityRegistryTests(unittest.TestCase):
             "large_world_position_math",
             "generic_scene_render_snapshots",
             "snapshot_working_set",
+            "visual_quality_assurance",
             "heightfield_tiles",
             "directional_shadows",
             "qualified_technique_discovery_contract",
