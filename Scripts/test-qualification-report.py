@@ -22,6 +22,44 @@ def fixture(records, status="incomplete"):
 
 
 class BridgeTests(unittest.TestCase):
+    def test_inventory_keeps_scopes_and_pin_pairs_separate(self):
+        doc, error = bridge["VALIDATOR"]["load_registry"]()
+        self.assertIsNone(error)
+        item = next(c for c in doc["capabilities"] if c["maturityLevel"] == 3)
+        q = item["qualification"]
+        pins = (q["engineRevision"], q["consumer"]["revision"])
+        report = bridge["inventory"](doc, *pins)
+        self.assertFalse(report["promotion"])
+        self.assertEqual(sum(report["counts"].values()), len(doc["capabilities"]))
+        self.assertEqual([r["id"] for r in report["rows"]], [c["id"] for c in doc["capabilities"]])
+        below = {c["id"] for c in doc["capabilities"] if c["maturityLevel"] < 3}
+        for row, cap in zip(report["rows"], doc["capabilities"]):
+            self.assertEqual(row["lowerLevelDependencies"], [d for d in cap["dependencies"] if d in below])
+            if cap["maturityLevel"] != 3:
+                self.assertEqual(row["receipt"], "absent")
+                self.assertNotIn("runSHA256", row)
+                continue
+            receipt = cap["qualification"]
+            self.assertEqual(row["receipt"] == "match",
+                             (receipt["engineRevision"], receipt["consumer"]["revision"]) == pins)
+            self.assertEqual(row["scope"], receipt["supportedScope"])
+            self.assertEqual(row["exclusions"], receipt["exclusions"])
+            roles = {"runtime_run", "offline_run"}
+            self.assertCountEqual(row["runSHA256"], [r["sha256"] for r in receipt["evidence"]
+                                                     if r["role"] in roles])
+        for index in (0, 1):
+            changed = list(pins)
+            changed[index] = ("1" if pins[index][0] == "0" else "0") + pins[index][1:]
+            altered = bridge["inventory"](doc, *changed)
+            match = next(r for r in altered["rows"] if r["id"] == item["id"])
+            self.assertEqual(match["receipt"], "different-pins")
+        for bad in ((None, pins[1]), (pins[0], None), ("HEAD", pins[1])):
+            with self.assertRaises(ValueError):
+                bridge["inventory"](doc, *bad)
+        del q["review"]
+        with self.assertRaises(ValueError):
+            bridge["inventory"](doc, *pins)
+
     def test_outcomes_and_bounds(self):
         cases = [row("recovery", "failed"), row("vehicles", "blocked"), row("weather", "unsupported")]
         result = bridge["report"](fixture(cases), engine, binary)

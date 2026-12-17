@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only functional evidence bridge for the validation lab and one static game route."""
+"""Inspect registry coverage or join validation lab and static game evidence."""
 import argparse
 import json
 import math
@@ -110,8 +110,51 @@ def report(data, engine, binary, game=None, benchmark=None):
                 performance="unsupported", promotion=False)
 
 
+def inventory(document, engine=None, consumer_revision=None):
+    """A matching receipt identifies a tested scope. Never infer dependency or HEAD coverage."""
+    require(not VALIDATOR["validate_document"](document), "registry contract")
+    pins = (engine, consumer_revision)
+    if pins != (None, None):
+        require(all(isinstance(p, str) and re.fullmatch("[0-9a-f]{40}", p) for p in pins), "pin pair")
+    levels = {c["id"]: c["maturityLevel"] for c in document["capabilities"]}
+    rows = []
+    for entry in document["capabilities"]:
+        level = entry["maturityLevel"]
+        row = dict(id=entry["id"], level=level, receipt="absent",
+                   lowerLevelDependencies=[d for d in entry["dependencies"] if levels[d] < 3])
+        # The v1 validator only verifies qualification objects at Level 3.
+        if level == 3:
+            q = entry["qualification"]
+            recorded = (q["engineRevision"], q["consumer"]["revision"])
+            state = "recorded" if engine is None else ("match" if pins == recorded else "different-pins")
+            runs = q["tierResults"] if q["workload"]["kind"] == "runtime" else [q["offlineRun"]]
+            row.update(receipt=state, engineRevision=recorded[0], consumerRevision=recorded[1],
+                       workload=q["workload"], scope=q["supportedScope"], exclusions=q["exclusions"],
+                       budgetSHA256=q["acceptanceBudgets"]["sha256"],
+                       runSHA256=[r["runEvidenceSha256"] for r in runs],
+                       reviewedAtUTC=q["review"]["reviewedAtUTC"])
+        rows.append(row)
+    return dict(schemaVersion=1, engineRevision=engine, consumerRevision=consumer_revision,
+                counts={str(n): list(levels.values()).count(n) for n in range(5)},
+                rows=rows, promotion=False)
+
+
 def main():
-    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
+    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__,
+                                     epilog="For every registered scope use --inventory [--engine SHA --consumer SHA].")
+    if sys.argv[1:2] == ["--inventory"]:
+        parser.add_argument("--inventory", action="store_true")
+        parser.add_argument("--engine")
+        parser.add_argument("--consumer")
+        args = parser.parse_args()
+        try:
+            document, error = VALIDATOR["load_registry"]()
+            require(error is None, "registry")
+            print(LAB["encode"](inventory(document, args.engine, args.consumer)).decode())
+            return 0
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
+            print('{"schemaVersion":1,"status":"rejected","check":"registry and pin pair"}')
+            return 2
     parser.add_argument("lab")
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--benchmark-sha256")

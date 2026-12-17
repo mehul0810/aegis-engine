@@ -133,3 +133,22 @@ Performance is always unsupported here. Use report-physical-mac-captures.py
 and the frame ledger producer for complete independent physical bundles,
 including frame identities, visual review, memory, timings and thermal gates.
 This bridge cannot qualify 4K, a new hardware tier or an offline workflow.
+
+## Registry inventory
+
+Run `python3 Scripts/qualification-report.py --inventory` to list all entries
+in registry order, count each level and identify direct dependencies below
+Level 3. Add `--engine ENGINE_COMMIT --consumer CONSUMER_COMMIT` together to
+check a specific pair of full lowercase commit hashes.
+
+The report validates the registry before emitting any scope. A Level 3 row
+shows its precise workload, scope, exclusions, review time, frozen budget
+digest and runtime or offline capture digests. Without a requested pair the
+status is `recorded`. With both commits supplied it is `match` or
+`different-pins`. Other levels report `absent` for the v1 receipt. Status 2
+signals a rejected request or registry. Status 0 means the inventory was read
+successfully, even if every row is absent or on different pins.
+
+This inspection cannot authenticate private artifacts, transfer an approval
+to another revision, score a dependent system or change maturity. Use the
+separate lab and consumer commands above for evidence checks.
