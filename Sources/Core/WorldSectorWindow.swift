@@ -22,12 +22,17 @@ public struct WorldSectorWindow<ID: Hashable, Payload> {
         case changedResidentSector, payloadDoesNotMatchRequest
     }
 
-    private struct Resident {
+    // Optimized generic callers can reference both metadata accessors and
+    // Key's Hashable witness across the module boundary. Swift 6.4 can emit
+    // unresolved references for private nested types in release test builds.
+    @usableFromInline
+    internal struct Resident {
         let request: Request
         let payload: Payload
     }
 
-    private struct Key: Hashable {
+    @usableFromInline
+    internal struct Key: Hashable {
         let id: ID
         let generationID: UInt64
     }
