@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Evaluate one bounded native lap trace. Never issue a qualification record."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import stat
+import sys
+
+
+def require(value):
+    if not value:
+        raise ValueError("invalid or incomplete session")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def number(value):
+    require(type(value) in (int, float) and math.isfinite(value) and value > 0)
+    return value
+
+
+def evaluate(profile, trace, duration, maximum_rss):
+    require(duration in (15, 1800, 7200))
+    require(type(maximum_rss) is int and 0 < maximum_rss <= 2**63 - 1)
+    for path in (profile, trace):
+        require(stat.S_ISREG(path.lstat().st_mode))
+    with profile.open("rb") as source:
+        raw = source.read(4097)
+    require(len(raw) <= 4096)
+    limits = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(limits, dict) and set(limits) == {
+        "schemaVersion", "framesPerLap", "minimumFPS", "peakResidentBytes", "growthBytes", "p99FrameMS"})
+    require(type(limits["schemaVersion"]) is int and limits["schemaVersion"] == 1)
+    n = limits["framesPerLap"]
+    require(type(n) is int and 2 <= n <= 1024)
+    for key in ("minimumFPS", "peakResidentBytes", "p99FrameMS"):
+        number(limits[key])
+    require(type(limits["growthBytes"]) is int and limits["growthBytes"] >= 0)
+    digest = hashlib.sha256()
+    previous = first = initial = 0
+    intervals = []
+    laps = peak_gpu = total_bytes = 0
+    with trace.open("rb") as stream:
+        while True:
+            line = stream.readline(32769)
+            if not line:
+                break
+            total_bytes += len(line)
+            require(total_bytes <= 96 * 1024 * 1024)
+            require(len(line) <= 32768 and line.endswith(b"\n"))
+            digest.update(line)
+            row = json.loads(line, object_pairs_hook=unique)
+            laps += 1
+            require(laps * n <= (duration + 20) * 240)
+            require(isinstance(row, dict) and set(row) == {"lap", "timestamps", "residentBytes", "gpuBytes"})
+            require(type(row["lap"]) is int and row["lap"] == laps)
+            times = row["timestamps"]
+            require(isinstance(times, list) and len(times) == n)
+            for stamp in times:
+                require(1e-6 <= number(stamp) <= 1e12 and stamp > previous)
+                if previous:
+                    intervals.append((stamp - previous) * 1000)
+                else:
+                    first = stamp
+                previous = stamp
+            resident = row["residentBytes"]
+            require(type(resident) is int and 0 < resident <= maximum_rss)
+            require(type(row["gpuBytes"]) is int and 0 < row["gpuBytes"] <= 2**63 - 1)
+            peak_gpu = max(peak_gpu, row["gpuBytes"])
+            if laps == 1:
+                initial = resident
+    elapsed = previous - first
+    require(laps >= 2 and duration <= elapsed <= duration + 20)
+    intervals.sort()
+    def percentile(p):
+        return intervals[math.ceil(len(intervals) * p / 100) - 1]
+    measured = dict(p99FrameMS=percentile(99), peakResidentBytes=maximum_rss,
+                    growthBytes=max(0, resident - initial))
+    failures = [key for key in measured if measured[key] > limits[key]]
+    fps = len(intervals) / elapsed
+    if fps < limits["minimumFPS"]:
+        failures.append("minimumFPS")
+    return dict(schemaVersion=1, seconds=elapsed, laps=laps, frames=laps*n, fps=fps,
+                p50FrameMS=percentile(50), p95FrameMS=percentile(95), maxFrameMS=intervals[-1],
+                sampledPeakGPUBytes=peak_gpu, **measured, failed=failures,
+                captureSHA256=digest.hexdigest(), profileSHA256=hashlib.sha256(raw).hexdigest(),
+                promotion=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--seconds", type=int, choices=(15, 1800, 7200), required=True)
+    parser.add_argument("--maximum-rss", type=int, required=True)
+    args = parser.parse_args()
+    try:
+        result = evaluate(args.profile, args.trace, args.seconds, args.maximum_rss)
+    except (ValueError, OSError, OverflowError, RecursionError):
+        print('{"status":"invalid","promotion":false}')
+        return 2
+    print(json.dumps(result, allow_nan=False, sort_keys=True))
+    return int(bool(result["failed"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

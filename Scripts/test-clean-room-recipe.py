@@ -50,7 +50,7 @@ def run(root, cli):
                                       for k, v in files.items() if str(k) != "provenance.json"},
             "Generated file hash mismatch")
     pins = report["pins"]
-    require(pins == {"aegis-engine": "0024ec6edd3a1242103c5a4c4e926621e64dddbf",
+    require(pins == {"aegis-engine": "e9120d3af772dd4d349eb8b335482600d44eff26",
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected dependency pin")
 

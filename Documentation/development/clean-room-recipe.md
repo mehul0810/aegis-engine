@@ -59,7 +59,7 @@ Rerun a known-good package or reproduce it from the original recipe.
 
 `provenance.json` records SHA-256 for the generated inputs and the exact
 SwiftPM revisions. The template locks AEGIS to
-`0024ec6edd3a1242103c5a4c4e926621e64dddbf` and JoltPhysics to
+`e9120d3af772dd4d349eb8b335482600d44eff26` and JoltPhysics to
 `31563d34c249147beadee0eb61994dc3b65b57bf`. Keep the manifest and lock
 together. The original clean-room package still tests `8d216048`.
 The game, marker triangle and fixtures are engine-authored. Hashes support
