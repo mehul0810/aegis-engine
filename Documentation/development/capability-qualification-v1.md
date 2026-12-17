@@ -102,3 +102,8 @@ validation work.
 No capability is promoted by synthetic tests. A real Level 3 claim still needs
 its pinned consumer, applicable physical hardware evidence, independent review,
 and all required gates to pass.
+
+See the [17 December functional review](functional-qualification-2026-12-17.md)
+for the exact new scopes, broader implementation notes and outstanding evidence.
+The [inventory command](validation-lab.md#registry-inventory) distinguishes matched
+receipts from those measured on other revisions.

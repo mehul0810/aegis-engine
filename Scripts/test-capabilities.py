@@ -239,6 +239,22 @@ class CapabilityRegistryTests(unittest.TestCase):
             "platform_capability_detection", "engine_lifecycle", "bounded_checkpoint_store",
             "environment_simulation", "snapshot_atmosphere", "generic_world_streaming",
             "pbr_materials_and_hdr",
+            "axis_aligned_interior_geometry",
+            "bounded_metal_cube_array_upload",
+            "external_game_consumer",
+            "gameplay_sdk_and_audio",
+            "gpu_visibility_and_lod",
+            "hardware_adaptive_quality",
+            "offline_static_gltf_compiler",
+            "production_asset_pipeline",
+            "production_physics",
+            "raw_rgba8_raster",
+            "resource_accounting_and_residency",
+            "rigid_motion_vectors",
+            "screen_space_contact_occlusion",
+            "skeletal_animation_runtime",
+            "specular_image_lighting_and_reflections",
+            "temporal_reconstruction_and_metalfx",
         }
         entries = self.document["capabilities"]
         self.assertEqual({e["id"] for e in entries if e["maturityLevel"] == 3}, reviewed)
@@ -272,13 +288,15 @@ class CapabilityRegistryTests(unittest.TestCase):
 
     def test_two_field_level_three_promotion_is_rejected(self) -> None:
         candidate = copy.deepcopy(self.document)
-        capability = next(item for item in candidate["capabilities"]
-                          if item["id"] == "hardware_adaptive_quality")
-        capability["maturityLevel"] = 3
-        capability["maturity"] = "production_validated"
+        # Strip any existing evidence so this remains a negative control
+        # even when a previously experimental capability earns a receipt.
+        for capability in candidate["capabilities"]:
+            capability.pop("qualification", None)
+            capability.update(maturityLevel=3, maturity="production_validated")
         errors = validator.validate_document(candidate)
-        self.assertTrue(any("capabilities.hardware_adaptive_quality.qualification" in error
-                            for error in errors))
+        for capability in candidate["capabilities"]:
+            field = f"capabilities.{capability['id']}.qualification:"
+            self.assertTrue(any(error.startswith(field) for error in errors), field)
 
     def test_complete_synthetic_level_three_qualification_is_accepted(self) -> None:
         candidate, _ = self._level_three_candidate()
@@ -349,6 +367,7 @@ class CapabilityRegistryTests(unittest.TestCase):
         candidate = copy.deepcopy(self.document)
         capability = next(item for item in candidate["capabilities"]
                           if item["id"] == "hardware_adaptive_quality")
+        capability.pop("qualification", None)
         capability["maturityLevel"] = 4
         capability["maturity"] = "release_ready"
         self.assertEqual(validator.validate_document(candidate), [])
