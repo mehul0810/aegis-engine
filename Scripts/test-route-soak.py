@@ -16,7 +16,7 @@ def summarize(rows):
     for pair, row in enumerate(rows, 1):
         if (len(row) != 10 or any(not math.isfinite(v) or v < 0 for v in row)
                 or row[0] != pair or not previous < row[1] <= previous + 15
-                or row[2] != 384
+                or row[2] != 390  # 192 original draws plus three matched rig controls per session
                 or not 0 < row[3] <= row[4] or not 0 < row[5] <= row[6]
                 or row[7] <= 0 or row[9] <= 0):
             raise ValueError(f"invalid soak pair {pair}")

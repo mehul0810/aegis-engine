@@ -9,13 +9,14 @@ monitor = runpy.run_path(str(Path(__file__).with_name("test-route-soak.py")))
 
 class SoakControls(unittest.TestCase):
     def test_limits(self):
-        rows = [[i, 10*i, 384, 1, 2, 1, 2, 1024, 1000, 4] for i in range(1, 31)]
+        rows = [[i, 10*i, 390, 1, 2, 1, 2, 1024, 1000, 4] for i in range(1, 31)]
         summarize = monitor["summarize"]
         summarize(rows)
         with self.assertRaises(ValueError):
             summarize(rows[:-1])
-        with self.assertRaises(ValueError):
-            summarize([row[:2] + [383] + row[3:] for row in rows])
+        for count in (383, 384, 389, 391):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                summarize([row[:2] + [count] + row[3:] for row in rows])
         for column, value in ((0, 0), (2, 0), (3, 34), (5, 34), (6, float("nan")),
                               (7, 70 << 20), (8, 40 << 20), (9, 13)):
             altered = [row.copy() for row in rows]

@@ -61,44 +61,46 @@ struct RouteLighting {
     }
 
     func capture(_ renderer: StreetRenderer, view: BoxSceneSnapshot? = nil, stops: Float = 0,
-                 layer: CAMetalLayer? = nil) async throws -> Data {
+                 presentation: RoutePresentation? = nil) async throws -> Data {
         guard let command = renderer.queue.makeCommandBuffer(), let hdr = targets.radiance,
               let exposure = ToneMapPass.Exposure(stops: stops), (-2...2).contains(stops),
               renderer.encode(snapshot: view ?? scene, aspect: 16.0 / 9, pass: targets.makeScenePass(), command: command),
               tone.encode(source: hdr, output: targets.output, command: command, exposureOverride: exposure)
         else { throw RenderError.badCommand("Route SDR capture") }
-        try targets.encodeReadback(command)
-        let drawable = layer?.nextDrawable()
-        if layer != nil {
-            guard let drawable, let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-            blit.copy(from: targets.output, to: drawable.texture)
+        let ticket = try await presentation?.acquire(width: targets.output.width, height: targets.output.height)
+        if let ticket {
+            guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+            blit.copy(from: targets.output, to: ticket.drawable.texture)
+            blit.copy(from: ticket.drawable.texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+                      sourceSize: .init(width: targets.output.width, height: targets.output.height, depth: 1),
+                      to: targets.readback, destinationOffset: 0, destinationBytesPerRow: plan.readbackStride,
+                      destinationBytesPerImage: plan.readbackBytes)
             blit.endEncoding()
-            command.present(drawable)
+            command.present(ticket.drawable)
+        } else {
+            try targets.encodeReadback(command)
         }
         command.commit()
         Self.finish(command)
         guard command.status == .completed else { throw RenderError.resources }
-        if let drawable {
-            for _ in 0..<100 where drawable.presentedTime <= 0 { try await Task.sleep(for: .milliseconds(10)) }
-            guard drawable.presentedTime > 0 else { throw RenderError.badCommand("No SDR presentation") }
-        }
+        if let ticket { try await presentation?.confirm(ticket) }
         return Data(bytes: targets.readback.contents(), count: plan.readbackBytes)
     }
 
     private static func finish(_ command: any MTLCommandBuffer) { command.waitUntilCompleted() }
 
-    func exposure(layer: CAMetalLayer?) async throws {
+    func exposure(presentation: RoutePresentation?) async throws {
         let fixed = try renderer()
-        let baseline = try await capture(fixed, layer: layer)
+        let baseline = try await capture(fixed, presentation: presentation)
         guard try await capture(fixed) == baseline, try await capture(renderer(coat: 0)) != baseline
         else { throw RenderError.badCommand("Coat or fixed exposure reference") }
         var previous = baseline
         for i in 1...8 {
-            let image = try await capture(fixed, stops: Float(i) / 8, layer: layer)
+            let image = try await capture(fixed, stops: Float(i) / 8, presentation: presentation)
             guard image != previous else { throw RenderError.badCommand("Unchanged exposure step") }
             previous = image
         }
-        guard try await capture(fixed) == baseline else { throw RenderError.resources }
+        guard try await capture(fixed, presentation: presentation) == baseline else { throw RenderError.resources }
         print("Fixed SDR", SHA256.hash(data: baseline), "8 exposure steps, 2 trim requests, 1 upload")
     }
 }

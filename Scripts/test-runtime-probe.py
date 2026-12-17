@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ("main.swift", "peers.swift", "cinema.swift", "scenes.swift", "cinema.tsv")
+FILES = ("main.swift", "audio.swift", "peers.swift", "cinema.swift", "scenes.swift", "cinema.tsv")
 
 
 def git(*args):

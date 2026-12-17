@@ -39,10 +39,24 @@ The [starter public API inventory](../development/starter-sdk-boundary.md) maps 
 
 These files provide context; they do not enforce approvals or make an AI-generated patch correct. Human review, automated checks, explicit consumer validation, and accurate capability reporting remain required.
 
-## Not provided yet
+## Programmatic game development boundaries
 
-The repository does not currently provide a stable external game SDK, game-project template, dependency-ordered system lifecycle, jobs system, ECS, general byte-level resource accounting or residency manager, scene editor, production asset compiler, general physics integration, or a tool-agnostic automated agent test suite. Experimental sector streaming and skeletal paths are bounded lab facilities and have not passed production acceptance. A static, data-only v1 `SceneDocument` and game-owned `SceneMeshAssetCatalog` form an experimental loading path; they do not provide residency or streaming. A small experimental `EngineRuntime` now gates value-owned fixed-step clocks and bounds a registry of objects for the native street host; this is not yet a production engine lifecycle or resource manager. Add each broader capability only with a real consumer, documented boundary, security limits, and repeatable acceptance evidence.
+The [driving recipe](../development/clean-room-recipe.md) creates a headless
+SwiftPM package from one bounded objective. An agent can run the scene CLI,
+generate the project, launch the drive and verify a changed destination.
+The authoring tool, template, controls and dependencies are trusted inputs.
+The brief selects only a marker position.
 
-The [pinned scene sample](../../Samples/PinnedScene/README.md) demonstrates exact remote SwiftPM resolution, a versioned scene fixture, headless inspection, and the public native host in a separate checkout. The next gate is an independent playable consumer with game-owned updates, automated controls and reproducible packaging.
+The original clean-room fixture exercises an older exact pin. The separate
+candidate-checkout smoke loads a static scene and one bundled mesh through a
+game-owned lookup, submits a frame using `SceneSnapshotRenderer` and checks
+same-frame GPU readback when Metal is available. The
+[pinned scene sample](../../Samples/PinnedScene/README.md) exercises remote
+SwiftPM resolution, inspection and the public native host.
 
-The clean-room fixture proves that one separate SwiftPM project can resolve an exact AEGIS revision without a local path override and run a headless route. The candidate-checkout smoke catches public API changes, loads the static scene, resolves one bundled mesh through a game-owned ID-to-URL closure, constructs `SceneSnapshotRenderer`, submits a frame, and checks same-frame GPU readback when Metal is available. The fixture is a bounded integration probe, not a game template or graphics-quality result. The broader gate still needs visible native presentation, a documented material/residency workflow, and an independent coding-agent exercise that extends and inspects a game from a fresh checkout pinned to a reviewed revision.
+These are engine-owned examples. A general project generator, stable SDK,
+independent game iteration and reproducible distribution remain open. The
+next exercise needs game-owned updates, visible presentation and resize,
+a material and residency workflow, and an independent developer or agent
+working from a clean, reviewed pin. Use the [capability registry](../../CAPABILITIES.json)
+to check the scope of each subsystem.

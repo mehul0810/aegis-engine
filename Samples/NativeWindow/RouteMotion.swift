@@ -182,12 +182,11 @@ struct RoutePixelHistory {
             let x = Int(point.pixel.x), y = Int(point.pixel.y)
             let oldX = Int((Float(x) + motion.x).rounded())
             let index = (y * width + x) * 4, source = (y * width + oldX) * 4
-            guard covered(current, index), covered(prior, source) else { throw RenderError.resources }
             // Resolve a short interior strip on the rigid front face. Compare
             // the nearest-tap blend with a separate pinhole-derived reference.
             // Outside the strip (including all exposed pixels) use current only.
             let referenceX = Int((Double(x) + expected).rounded())
-            guard (4..<(width - 4)).contains(x), (4..<(width - 4)).contains(oldX),
+            guard (0..<height).contains(y), (4..<(width - 4)).contains(x), (4..<(width - 4)).contains(oldX),
                   (4..<(width - 4)).contains(referenceX) else { throw RenderError.resources }
             let row = y * width * 4
             var resolved = Array(image[row..<(row + width * 4)])

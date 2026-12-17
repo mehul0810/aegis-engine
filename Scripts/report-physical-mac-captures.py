@@ -23,6 +23,7 @@ QUALIFICATION_SCHEMA_VERSION = 1
 ADAPTIVE_SCHEMA_VERSION = 2
 ADAPTIVE_CAPTURE_CONTRACT_VERSION = 1
 RUN_NAMES = ("run-01", "run-02", "run-03")
+FIXED_OUTPUT_PIXELS = (3840, 2160)
 WARMUP_SECONDS = 60
 MEASURED_SECONDS = 180
 WINDOW_START = float(WARMUP_SECONDS)
@@ -850,6 +851,76 @@ def _validate_route(route: dict[str, Any], route_info: dict[str, Any], total_sec
     return route_id
 
 
+def _validate_hardware(hardware: dict[str, Any], profile_name: str, output_width: int,
+                       output_height: int, target_fps: int, capture_display_id: int | None) -> dict[str, Any]:
+    """Validate reported capabilities. Only a captured run can bind the window to a display."""
+    current_device = profile_name == "current_device"
+    profile = None if current_device else PROFILES[profile_name]
+    if type(hardware.get("schemaVersion")) is not int or hardware["schemaVersion"] not in {1, 2}:
+        raise BundleError("NativeHardwareReport schemaVersion must be 1 or 2")
+    macos_version = _required_string(hardware.get("macOSVersion"), "hardware.macOSVersion", 64)
+    hardware_cpu_count = _required_int(hardware.get("activeLogicalCPUCount"), "hardware.activeLogicalCPUCount", 1)
+    memory_bytes = _required_int(hardware.get("physicalMemoryBytes"), "hardware.physicalMemoryBytes", 1)
+    gib = 1024 ** 3
+    if not current_device and (memory_bytes + gib // 2) // gib != profile["memory_gib"]:
+        raise BundleError(f"{profile_name} requires {profile['memory_gib']} GiB unified memory")
+    hardware_thermal = _required_string(hardware.get("thermalState"), "hardware.thermalState", 32)
+    if hardware_thermal not in THERMAL_STATES:
+        raise BundleError("hardware.thermalState must be nominal, fair, serious, or critical")
+    gpu = _required_object(hardware.get("gpu"), "hardware.gpu")
+    gpu_name = _required_string(gpu.get("name"), "hardware.gpu.name", 256)
+    if not current_device and profile["gpu_pattern"].search(gpu_name) is None:
+        raise BundleError(f"hardware GPU {gpu_name!r} does not match {profile_name}")
+    maximum_buffer_bytes = _required_int(gpu.get("maximumBufferBytes"), "hardware.gpu.maximumBufferBytes", 1)
+    working_set_bytes = _required_int(gpu.get("recommendedWorkingSetBytes"), "hardware.gpu.recommendedWorkingSetBytes", 1)
+    if gpu.get("unifiedMemory") is not True:
+        raise BundleError("hardware.gpu.unifiedMemory must be true")
+    display = _required_object(hardware.get("display"), "hardware.display")
+    mode_width = _required_int(display.get("modeWidthPixels"), "hardware.display.modeWidthPixels", 1)
+    mode_height = _required_int(display.get("modeHeightPixels"), "hardware.display.modeHeightPixels", 1)
+    hardware_display_id = _required_int(display.get("displayID"), "hardware.display.displayID", 1)
+    if capture_display_id is not None and hardware_display_id != capture_display_id:
+        raise BundleError("capture.displayID must match the display in hardware-report.json")
+    refresh = _required_int(display.get("advertisedMaximumFPS"), "hardware.display.advertisedMaximumFPS", 1)
+    mode_refresh = _required_number(display.get("modeRefreshHz"), "hardware.display.modeRefreshHz", 1)
+    if mode_width < output_width or mode_height < output_height or refresh < target_fps:
+        raise BundleError("hardware display mode must support the requested output size and target cadence "
+                          f"(reported {mode_width}x{mode_height}, advertised maximum {refresh} FPS, "
+                          f"required at least {output_width}x{output_height} at {target_fps} FPS)")
+    if mode_refresh < target_fps:
+        raise BundleError("active display mode refresh must support the requested target cadence "
+                          f"(reported {mode_refresh} Hz, required at least {target_fps} Hz)")
+    return {
+        "displayID": hardware_display_id,
+        "gpu": gpu_name,
+        "gpuCapabilities": {"maximumBufferBytes": maximum_buffer_bytes,
+                            "recommendedWorkingSetBytes": working_set_bytes},
+        "memoryBytes": memory_bytes,
+        "activeLogicalCPUCount": hardware_cpu_count,
+        "macOSVersion": macos_version,
+        "displayMode": {"widthPixels": mode_width, "heightPixels": mode_height,
+                        "refreshHz": mode_refresh, "advertisedMaximumFPS": refresh},
+    }
+
+
+def _preflight_m1_max_4k60(path: Path) -> dict[str, Any]:
+    if path.is_symlink() or not path.is_file():
+        raise BundleError("hardware report must be a regular file, not a symlink")
+    profile_name = "m1_max_32gb"
+    profile = PROFILES[profile_name]
+    width, height = FIXED_OUTPUT_PIXELS
+    hardware = _validate_hardware(_read_json(path), profile_name, width, height, profile["target_fps"], None)
+    return {
+        "evidenceScope": "hardware_preflight_only",
+        "hostProfile": profile_name,
+        "status": "eligible",
+        "target": {"outputMode": profile["output_mode"], "targetFPS": profile["target_fps"],
+                   "outputPixels": {"width": width, "height": height}},
+        "performanceTargets": {"status": "unverified", "reason": "No frames or presentations were measured."},
+        **hardware,
+    }
+
+
 def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     manifest_path = _safe_file(run_root, "run.json", "run.json", MAX_JSON_BYTES)
     manifest = _read_json(manifest_path)
@@ -904,7 +975,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     output_height = _required_int(capture.get("outputHeight"), "capture.outputHeight", 1)
     if current_device and (output_width > 3840 or output_height > 2160):
         raise BundleError("current_device output must fit within 3840x2160")
-    if not current_device and (output_width, output_height) != (3840, 2160):
+    if not current_device and (output_width, output_height) != FIXED_OUTPUT_PIXELS:
         raise BundleError("capture output must be 3840x2160")
     reconstruction_method = capture.get("reconstructionMethod")
     adaptive_initial_tier = (internal_width, internal_height) in {
@@ -999,38 +1070,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     toolchain = _required_string(source.get("toolchain"), "source.toolchain", 256)
 
     hardware_path = _safe_file(run_root, manifest.get("hardwareReportPath"), "hardwareReportPath", MAX_JSON_BYTES)
-    hardware = _read_json(hardware_path)
-    if type(hardware.get("schemaVersion")) is not int or hardware["schemaVersion"] not in {1, 2}:
-        raise BundleError("NativeHardwareReport schemaVersion must be 1 or 2")
-    macos_version = _required_string(hardware.get("macOSVersion"), "hardware.macOSVersion", 64)
-    hardware_cpu_count = _required_int(hardware.get("activeLogicalCPUCount"), "hardware.activeLogicalCPUCount", 1)
-    memory_bytes = _required_int(hardware.get("physicalMemoryBytes"), "hardware.physicalMemoryBytes", 1)
-    gib = 1024 ** 3
-    if not current_device and (memory_bytes + gib // 2) // gib != profile["memory_gib"]:
-        raise BundleError(f"{profile_name} requires {profile['memory_gib']} GiB unified memory")
-    hardware_thermal = _required_string(hardware.get("thermalState"), "hardware.thermalState", 32)
-    if hardware_thermal not in THERMAL_STATES:
-        raise BundleError("hardware.thermalState must be nominal, fair, serious, or critical")
-    gpu = _required_object(hardware.get("gpu"), "hardware.gpu")
-    gpu_name = _required_string(gpu.get("name"), "hardware.gpu.name", 256)
-    if not current_device and profile["gpu_pattern"].search(gpu_name) is None:
-        raise BundleError(f"hardware GPU {gpu_name!r} does not match {profile_name}")
-    maximum_buffer_bytes = _required_int(gpu.get("maximumBufferBytes"), "hardware.gpu.maximumBufferBytes", 1)
-    working_set_bytes = _required_int(gpu.get("recommendedWorkingSetBytes"), "hardware.gpu.recommendedWorkingSetBytes", 1)
-    if gpu.get("unifiedMemory") is not True:
-        raise BundleError("hardware.gpu.unifiedMemory must be true")
-    display = _required_object(hardware.get("display"), "hardware.display")
-    mode_width = _required_int(display.get("modeWidthPixels"), "hardware.display.modeWidthPixels", 1)
-    mode_height = _required_int(display.get("modeHeightPixels"), "hardware.display.modeHeightPixels", 1)
-    hardware_display_id = _required_int(display.get("displayID"), "hardware.display.displayID", 1)
-    if hardware_display_id != capture_display_id:
-        raise BundleError("capture.displayID must match the display in hardware-report.json")
-    refresh = _required_int(display.get("advertisedMaximumFPS"), "hardware.display.advertisedMaximumFPS", 1)
-    mode_refresh = _required_number(display.get("modeRefreshHz"), "hardware.display.modeRefreshHz", 1)
-    if mode_width < output_width or mode_height < output_height or refresh < target_fps:
-        raise BundleError("hardware display mode must support the requested output size and target cadence")
-    if mode_refresh < target_fps:
-        raise BundleError("active display mode refresh must support the requested target cadence")
+    hardware = _validate_hardware(_read_json(hardware_path), profile_name, output_width,
+                                  output_height, target_fps, capture_display_id)
 
     route_meta = _required_object(manifest.get("route"), "route")
     _require_keys(route_meta, {"routeId", "tracePath", "sha256"}, "route")
@@ -1317,15 +1358,7 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
         "capturedAtUTC": captured_at,
         "hostProfile": profile_name,
         "machineModelIdentifier": model,
-        "displayID": capture_display_id,
-        "gpu": gpu_name,
-        "gpuCapabilities": {"maximumBufferBytes": maximum_buffer_bytes,
-                            "recommendedWorkingSetBytes": working_set_bytes},
-        "memoryBytes": memory_bytes,
-        "activeLogicalCPUCount": hardware_cpu_count,
-        "macOSVersion": macos_version,
-        "displayMode": {"widthPixels": mode_width, "heightPixels": mode_height,
-                        "refreshHz": mode_refresh, "advertisedMaximumFPS": refresh},
+        **hardware,
         "source": {"commit": commit, "buildId": build_id, "binarySha256": binary_sha, "toolchain": toolchain},
         "route": {"routeId": route_id, "sha256": route_sha},
         "workload": {"sceneId": workload_id, "settingsSha256": settings_sha},
@@ -1947,11 +1980,24 @@ def build_report(bundle: Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="directory containing run-01, run-02, and run-03")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("bundle", type=Path, nargs="?", help="directory containing run-01, run-02, and run-03")
+    source.add_argument("--preflight-m1-max-4k60", type=Path, metavar="HARDWARE_JSON",
+                        help="check an aegis-demo --hardware-report file for fixed native 4K/60 eligibility only")
     parser.add_argument("--output", type=Path, help="optional JSON report path; the file must not already exist")
     parser.add_argument("--profile", type=Path,
                         help="optional versioned frozen qualification profile; without it, emit diagnostic-only evidence")
     args = parser.parse_args(argv)
+    if args.preflight_m1_max_4k60 is not None:
+        if args.profile is not None or args.output is not None:
+            parser.error("hardware preflight cannot be combined with --profile or --output")
+        try:
+            report = _preflight_m1_max_4k60(args.preflight_m1_max_4k60)
+        except (BundleError, OSError) as error:
+            print(f"Hardware preflight rejected: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
     try:
         report = build_report(args.bundle)
         if args.profile is None:

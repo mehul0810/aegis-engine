@@ -643,6 +643,91 @@ def check_synthetic_replay_resources(exported_csv: bytes) -> None:
 
 
 class PhysicalMacReportTests(unittest.TestCase):
+    @staticmethod
+    def _preflight(path: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-B", str(TOOL), "--preflight-m1-max-4k60", str(path), *extra],
+                              capture_output=True, text=True, check=False, timeout=10)
+
+    def test_fixed_host_preflight_checks_only_reported_eligibility(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_bundle(Path(directory)) / "run-01/hardware-report.json"
+            hardware = json.loads(path.read_text())
+            for version in (1, 2):
+                with self.subTest(version=version):
+                    hardware["schemaVersion"] = version
+                    if version == 2:
+                        hardware["gpu"].update(supportsMetal4Family=True, supportsMetal4FXSpatial=True,
+                                               supportsMetal4FXTemporal=True)
+                    before = json.dumps(hardware)
+                    path.write_text(before)
+                    result = self._preflight(path)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(path.read_text(), before)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["status"], "eligible")
+                    self.assertEqual(report["evidenceScope"], "hardware_preflight_only")
+                    self.assertEqual(report["hostProfile"], "m1_max_32gb")
+                    self.assertEqual(report["target"], {"outputMode": "native", "targetFPS": 60,
+                                                       "outputPixels": {"width": 3840, "height": 2160}})
+                    self.assertEqual(report["performanceTargets"]["status"], "unverified")
+                    self.assertNotIn("qualification", report)
+                    self.assertNotIn("runs", report)
+
+    def test_fixed_host_preflight_rejects_unsupported_or_missing_capabilities(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_bundle(Path(directory), hardware_report_version=2) / "run-01/hardware-report.json"
+            valid = path.read_text()
+            for field, value, reason in (
+                ("modeWidthPixels", 3456, "3456x2234"),
+                ("modeHeightPixels", 2159, "3840x2160"),
+                ("modeRefreshHz", 59.94, "59.94 Hz"),
+                ("modeRefreshHz", None, "modeRefreshHz"),
+                ("advertisedMaximumFPS", 59, "advertised maximum 59 FPS"),
+                ("displayID", 0, "displayID"),
+                ("gpu", "Apple M1", "does not match"),
+                ("physicalMemoryBytes", 16 << 30, "32 GiB"),
+                ("schemaVersion", True, "schemaVersion"),
+            ):
+                with self.subTest(field=field, value=value):
+                    hardware = json.loads(valid)
+                    display = hardware["display"]
+                    if field == "modeWidthPixels":
+                        display.update(modeHeightPixels=2234, advertisedMaximumFPS=120, modeRefreshHz=120)
+                    if value is None:
+                        del display[field]
+                    elif field == "gpu":
+                        hardware["gpu"]["name"] = value
+                    elif field in display:
+                        display[field] = value
+                    else:
+                        hardware[field] = value
+                    path.write_text(json.dumps(hardware))
+                    result = self._preflight(path)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(reason, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_fixed_host_preflight_is_read_only_and_uses_bounded_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "hardware.json"
+            output = root / "output.json"
+            for contents, reason in (('{"a":1,"a":2}', "duplicate JSON"),
+                                     (" " * (reporter.MAX_JSON_BYTES + 1), "exceeds 1 MiB")):
+                path.write_text(contents)
+                result = self._preflight(path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(reason, result.stderr)
+            link = root / "link.json"
+            link.symlink_to(path)
+            self.assertIn("symlink", self._preflight(link).stderr)
+            for extra in (("--profile", str(path)), ("--output", str(output)), (str(root),)):
+                with self.subTest(extra=extra):
+                    result = self._preflight(path, *extra)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("usage:", result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_current_device_diagnostic_requires_physical_fixed_v1_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aegis-current-device-") as directory:
             bundle = make_bundle(Path(directory))

@@ -185,6 +185,10 @@ do {
         try await ContinuityRoute.sessions(visible: false, checkpoint: mode)
         exit(EXIT_SUCCESS)
     }
+    if routeArguments == ["--snapshot-route-check", "--4k-offscreen"] {
+        try await Route4KCheck.run()
+        exit(EXIT_SUCCESS)
+    }
     if routeArguments == ["--snapshot-route-check", "--capture"] {
         try await ContinuityRoute.sessions(visible: false, export: true)
         exit(EXIT_SUCCESS)
@@ -197,8 +201,8 @@ do {
         }
         exit(EXIT_SUCCESS)
     }
-    if routeArguments == ["--snapshot-route-check"] {
-        try ContinuityRoute.run()
+    if routeArguments == ["--snapshot-route-check"] || routeArguments == ["--snapshot-route-check", "--preview"] {
+        try ContinuityRoute.run(preview: routeArguments.last == "--preview")
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--sector-route-check"] {
@@ -612,7 +616,7 @@ do {
         }
     }
 } catch DemoArgumentsError.usage {
-    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-lab | --snapshot-weather-check | --snapshot-interaction-lab | --snapshot-interaction-check | --snapshot-interaction-metal-check | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check [--locomotion --export-walk | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--lighting overcast|interior|rain] [--photo TICK YAW PITCH SCALE] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--diffusion] [--portrait] [--performance [--phonemes] [--secondary]]] [--slow] [--curb] [--warm] [--social] [--history] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--lighting overcast|interior|rain] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--diffusion] [--portrait] [--performance [--phonemes] [--secondary]]] [--slow] [--curb] [--warm] [--social] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
+    FileHandle.standardError.write(Data("Usage: aegis-demo --reference-walk-check | --snapshot-route-check [--preview | --offscreen | --4k-offscreen | --capture | --record-slot | --restore-slot] | --snapshot-lab | --snapshot-weather-check | --snapshot-interaction-lab | --snapshot-interaction-check | --snapshot-interaction-metal-check | --snapshot-weather-lab | --adaptive-report | --hardware-report | --temporal-lab-check | --temporal-lab-report | --temporal-residency-report | --temporal-lab [--current-only] [--window-smoke] [--fps 30|60|120] [--record-presentation OUTPUT_FILE] | --exposure-transition-check | --rig-pack-check FILE | --rig-clip-check [--locomotion --export-walk | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--lighting overcast|interior|rain] [--photo TICK YAW PITCH SCALE] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--diffusion] [--portrait] [--performance [--phonemes] [--secondary]]] [--slow] [--curb] [--warm] [--social] [--history] [--frames]] | --rig-lab [--window-smoke | --locomotion [--walk-pack FILE] [--course level|ramp|stairs] [--lighting overcast|interior|rain] [--fixed] [--volume] [--long-legs] [--reaction] [--study [--diffusion] [--portrait] [--performance [--phonemes] [--secondary]]] [--slow] [--curb] [--warm] [--social] [--window-smoke]] | --sector-route-check | --sector-route [--window-smoke] | --async-sector-route-check | --async-sector-route [--window-smoke] | --streamed-sector-route-check | --streamed-sector-route-report [--goal-pack PACK | --two-cell-storefront PACK] | --streamed-sector-replay-trace [--expect-sha256 SHA256] | --streamed-sector-replay-check REVISION TOOLCHAIN [--paced] | --streamed-sector-route [--window-smoke] | aegis-demo [--window-smoke] [--hdr-resolve | --pbr-neutral STOPS | --auto-exposure] [--mesh-gallery LEFT.mesh.json RIGHT.mesh.json [--gallery-controls]] [--material-lab|--mapped-material-lab] [--instanced-materials] [--frontage-lab] [--shadow-lab [--filtered-shadows] [--follow-shadow-target] [--shadow-cascades | --shadow-depth-slices] [--shadow-caster-culling]] [--environment-lab|--diffuse-linear-srgb-hdr INPUT.hdr] [--frustum-culling] [--camera-continuity] [--fps auto|30|60|120] [--record-presentation OUTPUT_FILE]\n".utf8))
     exit(EXIT_FAILURE)
 } catch {
     FileHandle.standardError.write(Data("AEGIS demo failed: \(error)\n".utf8))

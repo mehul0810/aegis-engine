@@ -29,7 +29,7 @@
       "id": "repository.ai_tool_workflow",
       "area": "tooling",
       "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout. A development-only validation lab exposes a shared CLI and AppKit scenario catalog.",
-      "limitations": "No agent gateway, model service, game generator, or automated cross-tool compatibility matrix is provided.",
+      "limitations": "No agent gateway, model service, general game generator, or automated cross-tool compatibility matrix is provided. The separate headless driving recipe accepts one bounded objective.",
       "evidence": [
         "AGENTS.md",
         "GEMINI.md",
@@ -550,8 +550,8 @@
     {
       "id": "core_math",
       "area": "core",
-      "summary": "WorldPosition stores finite Double coordinates. Sector windows and render snapshots convert them to local Float coordinates within a caller-selected range. Snapshot poses interpolate in world space before per-view conversion.",
-      "limitations": "The street simulation still uses local coordinates. End-to-end continuity across game-defined origin changes needs consumer validation. The scene-specific math does not provide a general spatial-query library.",
+      "summary": "WorldPosition stores finite Double coordinates. Sector windows and render snapshots convert them to local Float coordinates within a caller-selected range. Snapshot poses interpolate in world space before per-view conversion. The native snapshot route crosses in both directions at a 1e12 m base, rejects two invalid origins and checks entity identity, floor hits within 1 mm and exact unshifted reference pixels. Two 32-tick sessions passed offscreen.",
+      "limitations": "The street simulation still uses local coordinates. Independent game continuity and general spatial queries remain open. Positive drawable timestamps on the live diagnostic remain unverified.",
       "evidence": [
         "Sources/Core/Simulation.swift",
         "Sources/Core/WorldPosition.swift",
@@ -559,7 +559,11 @@
         "Tests/Unit/RenderSceneSnapshotTests.swift",
         "Documentation/architecture/runtime-plan.md",
         "Sources/Core/RenderSceneSnapshot.swift",
-        "Sources/Render/SceneSnapshotSubmissionPlan.swift"
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
+        "Samples/NativeWindow/RouteEntity.swift",
+        "Samples/NativeWindow/RoutePresentation.swift"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -2660,14 +2664,12 @@
     {
       "id": "skeletal_animation_runtime",
       "area": "motion",
-      "summary": "An original diagnostic rig checks five facial weights against offline synthetic vowel timing and Metal readbacks during articulation changes. Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. The rig check compares recovered poses and preview seeks with continuous playback. Facial sampling accepts absolute PCM frames and an articulation weight. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback.",
-      "limitations": "The opt-in renderer and native scene draw one skinned mesh using frame-owned positions, normals and tangents with a game-owned pose update. Core samples bounded local transform clips, and the native rig sample scrubs one. A bounded engine-specific pack loads one rig and clip. Offline Blender and OpenUSD tools compile documented subsets of one linear rig and timeline. General DCC import and production verification remain open.",
+      "summary": "An original diagnostic rig checks five facial weights against offline synthetic vowel timing and Metal readbacks during articulation changes. Core validates skeleton hierarchies and four-lane skin bindings, crossfades same-rig local poses with a caller-supplied weight, evaluates poses into skinning palettes, and provides a local-space two-bone reach solve and monotone position segment sampling. Compatible rigid clips support bind-relative transfer. The rig check compares recovered poses and preview seeks with continuous playback. Facial sampling accepts absolute PCM frames and an articulation weight. An accepted-tick cursor delivers ordered, bounded markers across loops and retains its high-water mark on rollback. The snapshot route checks invalid clip recovery, 72 GPU positions against CPU skinning, two route-owned clips blended at nine weights and a return to the initial pose. Matched rest-pose renders isolate the deformation. Two 32-tick sessions passed offscreen.",
+      "limitations": "The snapshot diagnostic registers nine precomputed poses of a two-joint, eight-vertex rig. The separate rig lab supports opt-in continuous deformation. General import, production animation and independent game validation remain open. Positive drawable timestamps on the live diagnostic remain unverified.",
       "evidence": [
         "Sources/Core/Skeleton.swift",
         "Sources/Core/SkinBinding.swift",
         "Sources/Core/SkeletalClip.swift",
-        "Sources/Core/MonotoneCubic.swift",
-        "Tests/Unit/MonotoneCubicTests.swift",
         "Sources/Assets/SkinnedMeshPack.swift",
         "Tests/Security/SkinnedMeshPackTests.swift",
         "Scripts/export-blender-rig.py",
@@ -2676,9 +2678,11 @@
         "Tests/Rendering/SkinDeformationPassTests.swift",
         "Sources/Render/StreetMeshSkin.swift",
         "Tests/Rendering/StreetSkinnedMeshTests.swift",
-        "Sources/Platform/NativeStreetScene.swift",
         "Tests/Unit/SkeletonTests.swift",
-        "Documentation/development/skinned-mesh.md"
+        "Documentation/development/skinned-mesh.md",
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
+        "Samples/NativeWindow/RouteRig.swift"
       ],
       "maturityLevel": 1,
       "maturity": "experimental",
@@ -2913,14 +2917,11 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "The street paths retain their bounded pass plans. The generic scene target set uses a validated RenderGraphPassSchedule for opaque color/depth work followed by a same-format presentation transfer on the renderer's private command buffer; immutable target generations remain retained through Metal completion.",
-      "limitations": "The generic schedule allows one color and one depth attachment per pass and bounds resolve to a transfer copy. The caller-owned presentation output is validated but not graph allocated. Custom encoders must not write scheduled textures between opaque and resolve. Scheduled resolve matched direct offscreen output at 1280×720 on M1 Max and recovered from in-flight resize pressure. Attachment bytes are logical estimates. Physical traffic counters and visible presentation remain unverified. Shared heap accounting excludes other resources and driver overhead. There is no transient aliasing, general pool, or cross-queue synchronization.",
+      "summary": "The street paths retain their bounded pass plans. The generic scene target set uses a validated RenderGraphPassSchedule for opaque color/depth work followed by a same-format presentation transfer on the renderer's private command buffer; immutable target generations remain retained through Metal completion. The snapshot route resolves into a separately charged output before postprocessing. It checks direct parity, denied resize recovery, overlap and retirement across 640×360 and 512×288. Two 32-tick sessions passed offscreen.",
+      "limitations": "The generic schedule supports one color and depth attachment and a same-format copy to a caller-owned destination. Scheduled attachments must remain unchanged between opaque and resolve. Estimates exclude driver overhead and physical traffic. There is no transient aliasing, general pool or cross-queue synchronization. Positive drawable timestamps on the live diagnostic remain unverified.",
       "evidence": [
-        "Sources/Render/FramePassPlan.swift",
-        "Sources/Render/StreetOffscreenBindings.swift",
         "Sources/Platform/NativeStreetPassEncoder.swift",
         "Tests/Rendering/NativeStreetPassEncoderTests.swift",
-        "Tests/Rendering/FramePassPlanTests.swift",
         "Sources/Render/RenderGraphPlan.swift",
         "Sources/Render/RenderGraphTextureResources.swift",
         "Sources/Render/RenderGraphPassSchedule.swift",
@@ -2931,7 +2932,10 @@
         "Tests/Rendering/SceneSnapshotRendererTests.swift",
         "Benchmarks/GPU/SceneSnapshotReference.swift",
         "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
-        "Documentation/adr/0095-bounded-render-graph-pass-schedule.md"
+        "Documentation/adr/0095-bounded-render-graph-pass-schedule.md",
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
+        "Samples/NativeWindow/RouteResolveOutput.swift"
       ],
       "dependencies": [
         "engine_lifecycle",
@@ -3087,8 +3091,8 @@
       "area": "rendering",
       "maturityLevel": 1,
       "maturity": "experimental",
-      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit snapshots pair rigid poses by lifetime ID and reject stale mesh versions. A package-only offscreen pass projects registered mesh motion, rejects current depth ties, and tests prior actor identity and sampled depth with a bounded packed history format. The optional mixed output also projects static motion and validates prior static face visibility with strict or conservative subpixel sampling in packed and exact-depth modes. An opt-in two-command mode tests the mixed vectors with same-queue overlap.",
-      "limitations": "The offscreen pass validates sampled previous visibility with strict nearest-center, same-actor and depth checks. Packed static history rejects depths outside its representable range and retains exact-depth fallback for larger face sets. Exact ownership, production native integration, skinned vectors, and runtime reconstruction remain open.",
+      "summary": "A fixed synthetic vehicle fixture validates rigid-object motion vectors against a projection oracle. Explicit snapshots pair rigid poses by lifetime ID and reject stale mesh versions. A package-only offscreen pass projects registered mesh motion, rejects current depth ties, and tests prior actor identity and sampled depth with a bounded packed history format. The optional mixed output also projects static motion and validates prior static face visibility with strict or conservative subpixel sampling in packed and exact-depth modes. An opt-in two-command mode tests the mixed vectors with same-queue overlap. The snapshot route consumes live projected motion for a seven-pixel history blend after graph resolve. It checks projected displacement, cuts, rebases, resize resets, newly exposed background and final bytes against a pinhole reference. Two 32-tick sessions passed offscreen.",
+      "limitations": "Only the short CPU history strip feeds the snapshot output. The registered-mesh GPU diagnostic is separate and offscreen. General disocclusion, full-screen integration, skinned vectors and production reconstruction quality remain open. Positive drawable timestamps on the live diagnostic remain unverified.",
       "evidence": [
         "Sources/Render/StreetRigidFixture.swift",
         "Sources/Render/RegisteredMeshMotionDiagnostic.swift",
@@ -3098,7 +3102,12 @@
         "Tests/Rendering/BoxSceneSnapshotTests.swift",
         "Tests/Rendering/SceneMeshResourceTableTests.swift",
         "Documentation/adr/0015-rigid-motion-reference.md",
-        "Documentation/architecture/render-roadmap.md"
+        "Documentation/architecture/render-roadmap.md",
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
+        "Samples/NativeWindow/RouteMotion.swift",
+        "Samples/NativeWindow/RoutePresentation.swift",
+        "Scripts/test-demo-arguments.py"
       ],
       "dependencies": [
         "generic_scene_render_snapshots",
@@ -3124,36 +3133,36 @@
     {
       "id": "ai_programmatic_game_workflow",
       "area": "tooling",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths. The headless scene tool validates static instance edits and undo with catalog material variants.",
-      "limitations": "The one-triangle candidate and ad hoc local packaging do not constitute a stable project template, distribution workflow or independent-agent production exercise.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. A pinned scene sample and candidate fixture demonstrate bounded programmatic consumer paths. The headless scene tool validates static instance edits and undo with catalog material variants. The macOS recipe generator uses that CLI to populate a standalone SwiftPM package with exact engine and physics pins. A validated scene marker changes a headless driving objective and its arrival tick. The regression checks reproducibility, refusal to overwrite and recovery from corrupted content.",
+      "limitations": "Only one engine-owned driving example and one integer objective are supported. It requires a trusted checkout and scene tool. Visible play, arbitrary game generation, distribution and independent-agent production qualification remain open.",
       "evidence": [
         "AGENTS.md",
         "Documentation/architecture/ai-compatible-development.md",
         "Documentation/development/scene-document.md",
-        "Documentation/adr/0066-versioned-data-only-scene-source.md",
-        "Documentation/adr/0067-game-owned-scene-mesh-resolution.md",
         "Sources/Core/SceneDocument.swift",
-        "Tests/Unit/SceneDocumentTests.swift",
         "Sources/Assets/SceneMeshAssetCatalog.swift",
-        "Tests/Security/SceneMeshAssetCatalogTests.swift",
         "Tools/SceneDocumentCLI/main.swift",
         "Scripts/test-scene-authoring-cli.py",
-        "Examples/SceneDocumentConsumer/main.swift",
-        "Examples/SceneDocumentConsumer/scene-v1.json",
-        "Examples/SceneDocumentConsumer/mesh-9.json",
         "Scripts/run-clean-room-candidate.py",
-        ".github/workflows/verify.yml"
+        "Scripts/create-clean-room-game.py",
+        "Scripts/test-clean-room-recipe.py",
+        "Examples/CleanRoomGame/Recipe/drive.json",
+        "Examples/CleanRoomGame/Recipe/Package.swift.in",
+        "Examples/CleanRoomGame/Recipe/Package.resolved.in",
+        "Examples/CleanRoomGame/Recipe/RouteGoal.swift",
+        "Examples/CleanRoomGame/Sources/CleanRoomGame/main.swift",
+        "Documentation/development/clean-room-recipe.md"
       ],
       "dependencies": [
         "repository.ai_tool_workflow",
         "external_game_consumer"
       ],
       "nextGate": "Inspect visible native presentation and resize on Apple Silicon, document a representative material/residency workflow, then run an independent coding-agent exercise from a fresh checkout pinned to a reviewed revision.",
-      "technicalDebt": "SceneDocument and SceneMeshAssetCatalog are static experimental APIs; the candidate has no animated scene lifecycle, asset residency, editor, or gameplay route.",
+      "technicalDebt": "The generated gameplay example consumes a single static marker. The separate scene candidate has no animated lifecycle, general editor or asset residency workflow.",
       "securityRisks": "Generated content remains untrusted. Keep scene files bounded, resolve assets under game-owned path policy, and never execute scene content.",
-      "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
+      "performanceBottlenecks": "Two cached-dependency builds and edit timings are documented for the recipe. Representative clean-machine task time and diagnostic-repair baselines remain open.",
       "hardwareValidationGaps": "A candidate-checkout 320×180 same-frame readback passed on one Apple M1 Max with one instance and one draw. Visible native presentation, resize interaction, representative authored content, and independent-agent game iteration remain unverified."
     },
     {
@@ -3709,10 +3718,10 @@
     {
       "id": "gameplay_sdk_and_audio",
       "area": "gameplay",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "The engine-owned RuntimeProbe client exercises phased events, state transitions, prefabs, timeline cues, localized captions and local peer fixtures. The street lab has its own basic controls. The snapshot interaction lab uses game-owned actions, native menu navigation and fixed-step physics.",
-      "limitations": "The lab supplies an example interaction. No complete character, vehicle, mission, save, audio, multiplayer or general gameplay SDK is available.",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The public RuntimeProbe client connects a physics contact to a gameplay rule and a nonverbal gate cue through phased events. AudioCueMixer mixes up to 16 resident mono voices into stereo PCM with bounded pull sizes, priority admission and teardown. The client checks duplicate rejection, invalid-pull recovery and exact replay. It also exercises prefabs, timeline cues, localized captions and local peers.",
+      "limitations": "Engine-owned offline example at 48 kHz with one-second clips and up to 1024 frames per pull. The mixer may allocate. Device playback, real-time callbacks, streaming, spatial audio, a general gameplay SDK and independent game qualification remain open.",
       "evidence": [
         "Documentation/development/runtime-probe.md",
         "Documentation/development/local-peer-session.md",
@@ -3723,7 +3732,13 @@
         "Sources/Platform/NativeStreetApp.swift",
         "Documentation/architecture/runtime-plan.md",
         "Samples/NativeWindow/SnapshotInteractionLab.swift",
-        "Documentation/development/interaction-lab.md"
+        "Documentation/development/interaction-lab.md",
+        "Sources/Core/AudioCueMixer.swift",
+        "Tests/Unit/AudioCueMixerTests.swift",
+        "Examples/RuntimeProbe/main.swift",
+        "Examples/RuntimeProbe/audio.swift",
+        "Scripts/test-runtime-probe.py",
+        "Documentation/adr/0213-resident-audio-cues.md"
       ],
       "dependencies": [
         "engine_lifecycle",
@@ -3755,14 +3770,22 @@
     {
       "id": "production_interactive_4k60_m1_max",
       "area": "performance",
-      "maturityLevel": 0,
-      "maturity": "planned",
-      "summary": "A 3840×2160 offscreen rendering route, presentation diagnostics, and physical M1 Max smoke evidence exist separately.",
-      "limitations": "No captured representative game route demonstrates sustained visible 4K at 60 independently rendered FPS with thermal, frame pacing, memory, internal resolution, and quality evidence.",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "The experimental native-resolution control renders two 32-tick sessions at 3840×2160 offscreen, checks scheduled output against direct and replay hashes, and measures serial timings, separate sampled memory peaks and thermal states. The physical capture reporter can reject an ineligible hardware report before starting a capture.",
+      "limitations": "The measured panel is 3456×2234. This lab has zero presented 4K frames. An eligible display, representative interactive route, frozen thresholds, three warmed captures with joined fresh frames, pacing, thermal, memory and resolution evidence and image review are still required.",
       "evidence": [
         "Documentation/development/first-game-gate.md",
         "Documentation/architecture/charter.md",
-        "PERFORMANCE.md"
+        "PERFORMANCE.md",
+        "Samples/NativeWindow/Route4KCheck.swift",
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Samples/NativeWindow/RouteResolveOutput.swift",
+        "Scripts/test-demo-arguments.py",
+        "Scripts/report-physical-mac-captures.py",
+        "Scripts/test-report-physical-mac-captures.py",
+        "Documentation/development/physical-mac-performance-capture.md",
+        "Documentation/development/snapshot-route.md"
       ],
       "dependencies": [
         "hardware_adaptive_quality",

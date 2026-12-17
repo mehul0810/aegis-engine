@@ -7,6 +7,8 @@ private struct RunReport: Encodable {
     let steps: Int
     let driving: Bool
     let goalReached: Bool
+    let goalZMeters: Float
+    let arrivalStep: Int
     let finalPlayerPosition: [Float]
     let finalVehiclePosition: [Float]
 }
@@ -39,13 +41,18 @@ enum CleanRoomGame {
     }
 
     private static func runRoute() throws -> RunReport {
+        #if AUTHORED_GOAL
+        let goalZ = try RouteGoal.load()
+        #else
+        let goalZ: Float = -20
+        #endif
         // This fixture is authored as structured source in the consuming game package.
         let layout = StreetLayout(
             footprint: Bounds([-12, -26], [12, 12]),
             buildings: [Bounds([-10, -20], [-4, -11]), Bounds([4, -20], [10, -11])],
             playerStart: [0, 7],
             carStart: [0, 2],
-            goal: [0, -20]
+            goal: [0, goalZ]
         )
         var simulation = StreetSimulation(layout: layout)
         var steps = 0
@@ -61,16 +68,21 @@ enum CleanRoomGame {
         guard simulation.snapshot.driving else {
             throw CleanRoomRunError.vehicleEntryFailed(position: simulation.snapshot.player.position)
         }
+        var arrivalStep: Int?
         for _ in 0..<360 {
             simulation.advance(elapsed: StreetSimulation.fixedStep, controls: Controls(throttle: 1))
             steps += 1
+            if arrivalStep == nil, simulation.snapshot.goalReached {
+                arrivalStep = steps
+            }
         }
-        guard simulation.snapshot.goalReached else {
+        guard simulation.snapshot.goalReached, let arrivalStep else {
             throw CleanRoomRunError.destinationNotReached(position: simulation.snapshot.car.position)
         }
 
         return RunReport(schemaVersion: 1, status: "completed", steps: steps,
                          driving: simulation.snapshot.driving, goalReached: simulation.snapshot.goalReached,
+                         goalZMeters: layout.goal.y, arrivalStep: arrivalStep,
                          finalPlayerPosition: [simulation.snapshot.player.position.x,
                                                simulation.snapshot.player.position.y],
                          finalVehiclePosition: [simulation.snapshot.car.position.x,

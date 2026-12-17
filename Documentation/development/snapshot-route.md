@@ -2,6 +2,9 @@
 
 Run `swift run aegis-demo --snapshot-route-check` with an unobstructed display.
 Use `--snapshot-route-check --offscreen` for the same bounded checks without a window.
+Use `--snapshot-route-check --preview` for the same presentation checks in
+a small floating corner panel that ignores clicks and requests no keyboard
+focus. It displays the engine fixture only. There is no desktop capture.
 This diagnostic uses generated lab geometry. It does not qualify general game content.
 
 ## Origin continuity (#71)
@@ -62,7 +65,13 @@ retired frame's pixels. Output comparisons are offscreen on the sampled Mac.
 
 ## Scheduled rendering
 
-Every scheduled frame matches the direct reference byte for byte offscreen.
+The scheduled path now encodes both opaque and resolve on the same frame.
+The caller reserves a separate BGRA output in the ledger, rounding Metal's
+heap estimate to the next VM page for a standalone allocation. Blending
+uses that destination after resolve. The route leaves the graph attachments
+untouched. Raw scheduled pixels must match the direct reference byte for byte.
+A visible run reads the final drawable before presentation and checks its
+bytes against the expected result including the history row.
 At ticks 22 and 28 hold a scheduled submission pending, reject a zero width
 without changing the reservation and resize between 640×360 and 512×288.
 Require overlapping reservations, old frame completion and successful drawing
@@ -101,7 +110,11 @@ Blend one pose from each clip at nine weights and run the Metal deformation
 pass during setup. Register the resulting eight-vertex meshes in the same
 snapshot table. The route advances to the second pose at tick 16 and back
 at tick 32. With all other inputs fixed, start, midpoint and end images must
-differ. The final scheduled frame must match the initial direct image.
+differ. The final scheduled frame must match the initial direct image
+from before the first movement. The moving tick 1 is already 0.125 m ahead.
+At ticks 8, 16 and 32 compare the live scene to a direct draw that changes
+only the rig back to its starting pose. Require a visible pixel difference
+in the first two comparisons and exact reset at tick 32.
 
 This covers precomputed poses. Temporary deformation buffers have a separate
 8192-byte limit and are excluded from the shared route ledger. This is a lab
@@ -292,11 +305,67 @@ exports matched and the changed-pixel control was rejected. The new rig has
 a different pivot and two authored clip endpoints, so its capture digest
 differs from the earlier bundled clip run.
 
+## Native resolution offscreen control
+
+```sh
+.build/release/aegis-demo --snapshot-route-check --4k-offscreen
+```
+
+A second render of each of the same 32 snapshots uses 3840×2160 internal
+and output pixels. It shares the scene, renderer, game clock, sector moves,
+rig poses and cuts with the small route. It omits the small route's CPU
+history overlay and extra lighting and weather draws. The sampler rejects
+stale adjacent images, compares all 32 digests across sessions and checks
+the eight full-size direct references per session after changing the first
+byte of the shared readback. Camera-cut, rig and motion controls still run
+in the ordinary view. The two views have separate budgets. A 160 MiB
+allowance covers the extra graph target heap, resolved texture and readback.
+Require both pools to drain after use.
+
+Timing covers 64 serial scheduled renders with readback. CPU submission
+ends after commit. Wall time ends on completion. Hashing, direct checks,
+the smaller view and gameplay are outside these intervals. Thermal states
+and the two separate process and Metal peaks are sampled once per tick.
+There is no presentation, quality review or FPS result here. See the
+[physical contract](physical-mac-performance-capture.md) for those gates.
+
+## Local release observations
+
+On 2026-12-17 the Apple M1 Max with 32 GiB and macOS 27.0.1 ran the
+release candidate based on `0024ec6`. The eight BGRA checkpoint records
+matched the pre-change run. The SHA-256 of `frames.json` was
+`6a26d7ac30ecc37afce1fde1b28eefc5e9434792c04a0912107f367cfe7204d2`.
+Both sessions recovered the old view on denial, changed size twice and
+ended with zero outstanding leases. The smaller standalone texture needed
+671,744 bytes for a Metal heap estimate of 663,552 bytes. The original
+reservation stopped at the first resize. The page-rounded charge allowed
+the run to complete within the original limit.
+
+The additional control passed 32 replay and 16 direct comparisons, with
+zero presented frames and zero outstanding control leases. One run reported
+p95 CPU submission 0.052 ms, GPU 1.063 ms and serial 1.773 ms including
+readback. Peak sampled footprint was 245,433,328 bytes, peak Metal allocation
+207,355,904 bytes and the control's peak estimate 135,020,544 bytes. Keep
+these counters separate. Thermal samples were nominal. This is a small
+diagnostic scene. The 3456×2234 active mode at 120 Hz failed the native
+3840×2160 display check. The physical performance target remains open.
+
 ## Outstanding presentation evidence
 
-Keep the following scopes experimental until the windowed routes complete
-with positive presentation timestamps and the corresponding visible checks.
-The callback result above only diagnoses the attempted run.
+The historical callback result above describes an earlier run. For the
+current snapshot route require a completed command and an individually
+registered drawable callback for every visible submission. In each
+session, require 53 positive, strictly increasing timestamps at or after
+registration with a visible window. The 32 simulation frames are interleaved
+with five weather views, four lighting views, ten exposure views including
+reset, and both denied-resize recoveries at the old size. A missing,
+occluded, stale or dropped frame fails the check. The count is unrelated
+to FPS. The offscreen control cannot satisfy any of these presentation gates.
+
+The four remaining experimental snapshot capabilities are core math,
+skeletal animation runtime, render graph and resource lifetimes, and rigid
+motion vectors. The broader historical visual targets are retained below
+for context. Shelter traversal belongs to the separate room route.
 
 | Scope | Required visible evidence |
 | --- | --- |

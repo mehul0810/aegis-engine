@@ -2,6 +2,28 @@
 
 Version 1 defines a bounded evidence bundle for separate, repeatable hardware baselines. The report script checks that three warmed captures use the same source build and deterministic route, then reports offscreen, newly rendered, and actually presented evidence independently.
 
+## Check native 4K eligibility before capture
+
+Run the release host against the intended display before reserving a capture window.
+
+```sh
+swift build -c release -j 2
+directory=$(mktemp -d)
+.build/release/aegis-demo --hardware-report > "$directory/hardware.json"
+python3 Scripts/report-physical-mac-captures.py --preflight-m1-max-4k60 "$directory/hardware.json"
+```
+
+The read-only preflight applies the fixed native M1 Max hardware checks to
+the reported active mode. Exit 2 identifies an incompatible or incomplete
+report. Exit 0 means the report is eligible for capture. The performance
+target remains unverified. The bundle validator still requires the actual
+capture display ID, complete runs and the accepted thresholds below.
+
+The optional `aegis-demo --snapshot-route-check --4k-offscreen` control
+can run even when the panel is too small. See the
+[snapshot route](snapshot-route.md#native-resolution-offscreen-control)
+for what it measures. Never use its timings as a physical frame ledger.
+
 ## Capture protocol
 
 Use `current_device` for a native baseline on the available Mac. The named M1 profiles are independent targets. A missing active refresh reading prevents physical qualification even if a maximum refresh is advertised. The supplied streamed replay trace runs at 60 Hz. Other rates require a matching route and recorder.

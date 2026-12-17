@@ -983,6 +983,19 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(run["yieldTicks"], near["yieldTicks"])
             self.assertGreaterEqual(run["yieldTicks"], 10)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_4k_control_checks_replay_without_a_presentation_claim(self):
+        result = subprocess.run([str(DEMO), "--snapshot-route-check", "--4k-offscreen"],
+                                text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("3840x2160 scheduled 64 replay matches 32 direct matches 16 presented 0", result.stdout)
+        self.assertIn("4K control outstanding leases 0", result.stdout)
+        self.assertNotIn("Joined drawable callbacks", result.stdout)
+        self.assertEqual(result.stdout.count("32 offscreen ticks, 2 crossings, 2 invalid origins rejected"), 2)
+        self.assertEqual(result.stdout.count("Live snapshot motion 25 sampled 25"), 2)
+        self.assertEqual(result.stdout.count("Recovered denied resize"), 4)
+        self.assertIn("Visual checkpoints 8 missing cut rejected", result.stdout)
+
     def test_invalid_arguments_fail_with_usage(self):
         cases = [["--rig-clip-check", "--locomotion", "--diffusion"],
                  ["--rig-lab", "--locomotion", "--diffusion"],
@@ -1001,6 +1014,9 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--study", "--portrait", "--fixed"],
                  ["--rig-clip-check", "--locomotion", "--walk-pack", "unused", "--study"],
                  ["--rig-clip-check", "--locomotion", "--reaction"],
+                 ["--snapshot-route-check", "--preview", "--offscreen"],
+                 ["--snapshot-route-check", "--4k-offscreen", "--preview"],
+                 ["--snapshot-route-check", "--4k-offscreen", "--capture"],
                  ["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
                  ["--snapshot-interaction-lab", "--snapshot-lab"], ["--snapshot-interaction-check", "extra"],

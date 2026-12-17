@@ -323,9 +323,9 @@
       "notes": "No atmosphere subsystem is implemented or assigned to a dedicated roadmap gate."
     },
     "Sources/Audio": {
-      "status": "Reserved",
-      "entry": "ROADMAP.md#pending-production-work",
-      "notes": "No audio subsystem is implemented or assigned to a dedicated roadmap gate."
+      "status": "Implemented elsewhere",
+      "entry": "Sources/Core/AudioCueMixer.swift",
+      "notes": "AegisCore mixes bounded resident PCM cues for the RuntimeProbe gameplay client. Device playback, streaming and spatial audio remain open."
     },
     "Sources/Intelligence": {
       "status": "Reserved",

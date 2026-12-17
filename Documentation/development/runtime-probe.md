@@ -40,6 +40,50 @@ token rejection. For 1000 iterations of 32 events and four subscribers,
 require p99 below 1 ms and logical queue plus rule storage below 64 KiB.
 The storage figures exclude heap overhead and external objects.
 
+## Gameplay cues and offline stereo mix (#69, #87)
+
+The client interprets action 7 during presentation. It plays a short latch
+sound over a background when the gate opens. Duplicate input has no action
+and must produce silence. The fixture creates its own nonverbal signals and
+keeps the mixed PCM in memory. No audio hardware is opened for playback.
+
+Use `AudioCueMixer.Clip(monoSamples:sampleRate:)` with 1–48,000 finite
+Float samples in −1…1 at 48 kHz. Bound source and decoding work in the
+consumer before creating a clip. A mixer takes 1–16 voices. Pass linear
+left and right gains in 0…1 to `play(_:gain:priority:)`. At capacity
+a strictly higher priority replaces the oldest voice among those at
+the lowest priority. Other requests return `.refused` without queuing.
+`render(frames:)` sums in admission order, clamps each channel to −1…1,
+and retires finished voices. Pull 1–1024 frames at a time. Invalid gains
+or lengths throw before modifying voices. On unload call `stopAll()`.
+
+The maximum mix involves 16,384 voice frames per pull, up to 3,072,000
+logical bytes of active source samples and 8192 bytes of returned stereo
+samples per pull. Shared clips count once per voice. These limits exclude
+allocator overhead, caller-held clips and prior output. Use one synchronous
+owner and keep these allocating calls off real-time audio callbacks.
+
+Run the client above and `swift test -j 2 --filter AudioCueMixerTests`.
+Require two identical 800-frame mixes, each with two active voices and
+6400 logical sample bytes. A priority-3 latch must displace a priority-1
+voice and preserve the priority-2 background. After 320 frames, refuse a
+lower-priority request and reject a 1025-frame pull. Resume at frame 320
+for the remaining 480 frames. Both channels must exactly match the source
+sum at their respective gains, with peak channel difference above 0.1.
+Require zero active voices and zero retained logical sample bytes at the
+end. Repeating the contact must yield 800 silent frames. Unit tests cover
+invalid inputs, saturation, tied priorities and teardown at the voice cap.
+
+This check covers an engine-authored offline interaction. Device playback,
+streaming, acoustics, callback latency, independent adoption and full
+gameplay flows remain open.
+
+The local release run on macOS 27.0.1 used `--checkout` on the working
+tree based on `0024ec6`. The probe reported identical pulls and a silent
+duplicate. The client digest was
+`baef413fd8d2c8947b9ce56ac474b9258917f5d3a90eb0783bf5f6151006a40f`.
+Recheck the default pinned command after committing these changes.
+
 ## Other client checks
 
 - [Hierarchy and incremental rebuild](scene-prefabs.md) (#145, #151)
@@ -61,7 +105,8 @@ python3 Scripts/test-route-soak.py .build/release/aegis-demo
 The monitor owns two consecutive child processes. Each repeats the
 offscreen continuity route for at least 300 seconds with a half-second
 pause between pairs. Require 30–600 pairs per process, two sessions per
-pair, 384 timed draws per pair, successful injected startup rollback,
+pair, 390 timed draws per pair (192 original draws and three matched rig
+controls per session), successful injected startup rollback,
 visual reference checks and drained reservations. The watchdog kills its
 own child if a pair takes over 15 seconds. The negative control stalls a
 sleeper. The subsequent normal launch checks fresh-process recovery.
@@ -77,3 +122,17 @@ Sampled maxima can miss transient peaks. Unified memory figures overlap.
 This bounded restart workload does not establish visible presentation,
 continuous game uptime, crash recovery, independent game stability or
 performance on other hardware.
+
+On 2026-12-17 the local release candidate on Apple M1 Max and macOS
+27.0.1 passed both processes. Each pair contained all 390 timed draws.
+
+| Run | Seconds | Sessions | Draws | Worst pair CPU p95 ms | Worst pair GPU p95 ms | Peak sampled footprint bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 301.20 | 452 | 88,140 | 0.377 | 4.103 | 97,780,768 |
+| 2 | 301.11 | 472 | 92,040 | 0.193 | 4.176 | 94,471,152 |
+
+Both processes held eight descriptors and reported a 16 MiB increase in
+median Metal allocation. Each stayed at 17,432,576 Metal bytes for its
+last 100 samples. The process footprint median changed by −5,930,984 and
++606,232 bytes respectively. These sampled totals can include retained
+driver allocations even when the route ledger is empty.

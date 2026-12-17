@@ -22,9 +22,8 @@ final class ContinuityRoute {
     private var soak: RouteSoak?
     var renderer: SceneSnapshotRenderer
     var targets: SceneSnapshotRenderTargetSet
-    let window: NSWindow?
-    let layer = CAMetalLayer()
-    private var hasPresented = false
+    private let presentation: RoutePresentation?
+    var window: NSWindow? { presentation?.window }
     let width = 640, height = 360
     private(set) var frameOrigin = base
     private var collision: PhysicsWorld
@@ -58,7 +57,7 @@ final class ContinuityRoute {
         frameOrigin = origin
     }
 
-    init(visible: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
+    init(visible: Bool, preview: Bool, runtime: EngineRuntime, lane: (PhysicsWorld, PhysicsBody),
          meshes: [SceneRenderMesh], assets: RouteResidency) throws {
         self.runtime = runtime
         (collision, floor) = lane
@@ -77,23 +76,8 @@ final class ContinuityRoute {
                                                                 sharedBudget: assets.ledger)
         targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                                                     width: width, height: height, residencyBudget: pool)
-        guard visible else { window = nil; return }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                          styleMask: [.titled], backing: .buffered, defer: false)
-        self.window = window
-        window.isReleasedWhenClosed = false
-        window.title = "AEGIS · Origin continuity"
-        layer.device = renderer.device
-        layer.pixelFormat = .bgra8Unorm_srgb
-        layer.framebufferOnly = false
-        layer.frame = window.contentView?.bounds ?? .zero
-        window.contentView?.layer = layer
-        window.contentView?.wantsLayer = true
-        layer.drawableSize = CGSize(width: width, height: height)
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        window.displayIfNeeded()
-        CATransaction.flush()
+        presentation = visible ? try RoutePresentation(device: device, width: width, height: height,
+                                                       preview: preview) : nil
     }
 
     func scene(_ tick: Int, position: WorldPosition, origin: WorldPosition,
@@ -173,44 +157,33 @@ final class ContinuityRoute {
               stats.submittedLocalLights == (snapshot.lightsByView[SnapshotLabScene.viewID]?.count ?? 0),
               let buffer = renderer.device.makeBuffer(length: capacity, options: .storageModeShared)
         else { throw RenderError.resources }
-        if display && !hasPresented {
-            for _ in 0..<100 {
-                if window?.occlusionState.contains(.visible) == true && !layer.bounds.isEmpty { break }
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            print("Presentation surface", layer.bounds, layer.drawableSize, window?.screen != nil)
+        let ticket = display ? try await presentation?.acquire(width: width, height: height) : nil
+        guard !display || ticket != nil else { throw RenderError.badCommand("No drawable") }
+        let resolved = scheduled ? try RouteResolveOutput(targets: targets, ledger: assets.ledger) : nil
+        defer { withExtendedLifetime(resolved) {} }
+        if let resolved {
+            try renderer.encodeResolve(renderTargets: targets, to: resolved.texture, frame: frame)
         }
-        let drawable = display ? layer.nextDrawable() : nil
-        let stamp = drawable.map { _ in OSAllocatedUnfairLock(initialState: -1.0) }
-        if let stamp {
-            drawable?.addPresentedHandler { completed in
-                let time = completed.presentedTime
-                stamp.withLock { $0 = time }
-            }
-        }
-        guard !display || drawable != nil else { throw RenderError.badCommand("No drawable") }
+        let output = resolved?.texture ?? targets.colorTexture
         try frame.withBlitCommandEncoder { blit in
             if let row = historyRow {
                 row.bytes.withUnsafeBytes { source in
                     buffer.contents().advanced(by: bytes).copyMemory(from: source.baseAddress!, byteCount: source.count)
                 }
                 blit.copy(from: buffer, sourceOffset: bytes, sourceBytesPerRow: width * 4, sourceBytesPerImage: width * 4,
-                          sourceSize: .init(width: width, height: 1, depth: 1), to: targets.colorTexture,
+                          sourceSize: .init(width: width, height: 1, depth: 1), to: output,
                           destinationSlice: 0, destinationLevel: 0, destinationOrigin: .init(x: 0, y: row.y, z: 0))
             }
             let size = MTLSize(width: width, height: height, depth: 1)
-            blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
+            if let ticket {
+                blit.copy(from: output, to: ticket.drawable.texture)
+            }
+            // Compare the actual drawable contents before scheduling presentation.
+            blit.copy(from: ticket?.drawable.texture ?? output, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
                       sourceSize: size, to: buffer, destinationOffset: 0, destinationBytesPerRow: width * 4,
                       destinationBytesPerImage: bytes)
-            if let drawable {
-                blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: .init(),
-                          sourceSize: size, to: drawable.texture, destinationSlice: 0, destinationLevel: 0,
-                          destinationOrigin: .init())
-            }
         }
-        if let drawable {
-            try frame.present(drawable)
-        }
+        if let ticket { try frame.present(ticket.drawable) }
         guard try assets.ledger.transition(readback, to: .inFlightRetirement, estimate: charge)
         else { throw RouteResidency.Failure.leak }
         try frame.submit()
@@ -219,22 +192,11 @@ final class ContinuityRoute {
         try soak?.record(cpu: submitted - start, gpu: frame.gpuEndTime - frame.gpuStartTime)
         CATransaction.flush()
         guard frame.status == .completed else { throw RenderError.resources }
-        if let stamp {
-            for _ in 0..<150 {
-                if stamp.withLock({ $0 >= 0 }) { break }
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            let time = stamp.withLock { $0 }
-            guard time.isFinite, time > 0 else {
-                throw RenderError.badCommand("Presentation callback \(time), visible \(window?.occlusionState.contains(.visible) == true)")
-            }
-            if !hasPresented { print("First presented drawable", time) }
-            hasPresented = true
-        }
+        if let ticket { try await presentation?.confirm(ticket) }
         return Data(bytes: buffer.contents(), count: bytes)
     }
 
-    func traverse(checkpoint: RouteCheckpoint.Mode?, visual: RouteVisualCheck?, cycle: Int) async throws {
+    func traverse(checkpoint: RouteCheckpoint.Mode?, visual: RouteVisualCheck?, cycle: Int, fourK: Route4KCheck?) async throws {
         if case .restore(let state) = checkpoint {
             guard let position = WorldPosition(meters: state.player),
                   let origin = Self.base.offset(by: [4, 0, 0]) else { throw RenderError.resources }
@@ -325,7 +287,7 @@ final class ContinuityRoute {
             else { throw RenderError.badCommand("Sector alignment mismatch") }
             if tick == 8 {
                 let lighting = try RouteLighting(device: renderer.device, snapshot: snapshot)
-                try await lighting.exposure(layer: window == nil ? nil : layer)
+                try await lighting.exposure(presentation: presentation)
                 try await lighting.shadows()
                 if try await !lighting.skyBlend() { mismatches.insert("probe") }
             }
@@ -348,6 +310,7 @@ final class ContinuityRoute {
                 if targets.width != width { try await resize(snapshot, width: width, height: width * 9 / 16) }
             }
             let reference = try await draw(scene(tick, position: point, origin: Self.base, cut: cut), display: false)
+            try fourK?.check(snapshot, renderer: renderer, cycle: cycle)
             let raw = try await draw(snapshot, display: false, scheduled: true)
             guard reference == raw, raw != previous else { throw RenderError.badCommand("Pixel discontinuity at \(tick)") }
             try visual?.inspect(tick: tick, width: targets.width, height: targets.height, pixels: raw,
@@ -367,6 +330,14 @@ final class ContinuityRoute {
             }
             guard try await draw(snapshot, display: window != nil, scheduled: true, historyRow: row) == expected
             else { throw RenderError.badCommand("Motion output mismatch") }
+            // Isolate deformation from entity motion and camera changes in the same frame.
+            if tick == 8 || tick == 16 || tick == 32 {
+                let rest = try scene(tick, position: point, origin: frameOrigin, cut: cut, rigTick: 1)
+                let control = try await draw(rest, display: false)
+                guard (control == raw) == (tick == 32) else {
+                    throw RenderError.badCommand("Rig deformation or reset missing at tick \(tick)")
+                }
+            }
             try motion.step(snapshot, cut: cut)
             if [1, 8, 16, 25, 32].contains(tick) {
                 try await weather(tick: tick, position: point, hit: worldHit, sector: active.manifest)
@@ -403,6 +374,7 @@ final class ContinuityRoute {
             }
             previous = raw
         }
+        try presentation?.verifySnapshotRoute()
         try history.verify()
         try motion.verify()
         if case .record(let store) = checkpoint {
@@ -419,13 +391,13 @@ final class ContinuityRoute {
         print("32 \(window == nil ? "offscreen" : "presented") ticks, 2 crossings, 2 invalid origins rejected, exact reference pixels")
     }
 
-    static func run(room: URL? = nil) throws {
+    static func run(room: URL? = nil, preview: Bool = false) throws {
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(preview ? .accessory : .regular)
         var result: Result<Void, Error>?
         Task { @MainActor in
             do {
-                try await sessions(visible: true, room: room)
+                try await sessions(visible: true, preview: preview, room: room)
                 result = .success(())
             } catch { result = .failure(error) }
             app.stop(nil)
@@ -443,8 +415,8 @@ final class ContinuityRoute {
 extension ContinuityRoute {
     private enum StartupFault: Error { case injected }
 
-    static func sessions(visible: Bool, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false,
-                         room: URL? = nil, soak: RouteSoak? = nil) async throws {
+    static func sessions(visible: Bool, preview: Bool = false, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false,
+                         room: URL? = nil, soak: RouteSoak? = nil, fourK: Route4KCheck? = nil) async throws {
         let visual = checkpoint == nil && room == nil ? try RouteVisualCheck(export: export) : nil
         var mismatches = Set<String>()
         let owner = RuntimeSession<ContinuityRoute>()
@@ -494,7 +466,7 @@ extension ContinuityRoute {
                 let route = try owner.start {
                     guard let collision = lane.withLock({ $0 }), let assets = meshes.withLock({ $0 })
                     else { throw RenderError.resources }
-                    return try ContinuityRoute(visible: visible, runtime: runtime, lane: collision, meshes: assets, assets: residency)
+                    return try ContinuityRoute(visible: visible, preview: preview, runtime: runtime, lane: collision, meshes: assets, assets: residency)
                 }
                 route.soak = soak
                 ledger = route.assets.ledger
@@ -505,7 +477,7 @@ extension ContinuityRoute {
                 } catch RuntimeSession<ContinuityRoute>.StartError.busy(.running) { }
                 retained = try runtime.retainResource(route.targets)
                 if let room { try await RoomRoute(host: route).run(pack: room) }
-                else { try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle) }
+                else { try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle, fourK: fourK) }
                 mismatches.formUnion(route.mismatches)
                 let frame = try route.renderer.beginFrame()
                 guard let fence = route.renderer.device.makeSharedEvent() else { throw RenderError.resources }
@@ -647,7 +619,7 @@ extension ContinuityRoute {
         guard assets.ledger.release(pressure), budget.reservedByteCount == reserved,
               assets.ledger.snapshot.currentEstimatedByteCount == current,
               targets.colorTexture === retained,
-              try await draw(scene, display: false, scheduled: true) == prior
+              try await draw(scene, display: window != nil, scheduled: true) == prior
         else { throw RenderError.badCommand("Denied resize changed the old view") }
         defer { withExtendedLifetime(retained) {} }
         print("Recovered denied resize", width, height, "retained bytes", reserved)
@@ -657,6 +629,9 @@ extension ContinuityRoute {
         try frame.wait(for: event, value: 1)
         _ = try renderer.encodeScheduled(snapshot: scene, viewIdentifier: SnapshotLabScene.viewID,
             renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame)
+        let output = try RouteResolveOutput(targets: targets, ledger: assets.ledger)
+        defer { withExtendedLifetime(output) {} }
+        try renderer.encodeResolve(renderTargets: targets, to: output.texture, frame: frame)
         try frame.submit()
         defer {
             if event.signaledValue == 0 {
@@ -674,7 +649,6 @@ extension ContinuityRoute {
         guard frame.status != .completed, replacement.residencyBudget.reservedByteCount > before
         else { throw RenderError.badCommand("No resize overlap") }
         targets = replacement
-        if window != nil { layer.drawableSize = CGSize(width: width, height: height) }
         event.signaledValue = 1
         try frame.waitUntilCompleted()
         guard frame.status == .completed else { throw RenderError.resources }
