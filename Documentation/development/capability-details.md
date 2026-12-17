@@ -223,3 +223,139 @@ The measured panel is 3456×2234. This lab has zero presented 4K frames. An elig
 A session-local room registry selects scheduled or direct rendering with matched readback. A bounded, versioned Core registry contract validates technique requirements and chooses only qualified paths or explicitly opted-in experiments, returning a machine-readable reason with engine, workload, and hardware-scope provenance.
 
 The contract does not provide production technique entries, drive default renderer or residency decisions, or establish physical hardware qualification. The existing hardware adapter queries native facts; callers must supply current resource, revision, workload, and matching hardware-scope evidence.
+
+## Additional implementation notes from the pre-release registry
+
+These historical descriptions retain context from revision 6dae64c. Current scope and exclusions live in each qualification record.
+
+**bounded_checkpoint_store summary** Two checksum-protected input replay bookmarks. A fresh consumer process reconstructs exact player position and objective before rendering the remaining route.
+
+**external_game_consumer summary** Level 3 scope only. Pinned native SwiftPM CLI game with eight offscreen views, objective completion and input bookmark recovery across processes.
+
+**external_game_consumer limitations** The pinned sample includes headless checks and locally signed packaging; the candidate fixture submits a synthetic frame when Metal is available. Neither is a stable game SDK, distribution workflow, or independent-agent production trial.
+
+**engine_lifecycle summary** Synchronous offscreen capture host owns one renderer per runtime with setup rollback, duplicate start refusal, completed submissions and ten serial restarts.
+
+**engine_lifecycle limitations** Subsystem hooks remain synchronous on the lifecycle caller's executor; hooks must not reenter lifecycle methods. See Documentation/development/capability-details.md#engine_lifecycle.
+
+**resource_accounting_and_residency limitations** Stream charges cover declared payloads only. See Documentation/development/capability-details.md#resource_accounting_and_residency.
+
+**job_system summary** Level 3 scope only. Owned decode and 286 simulation snapshots match serial route, CLI smoke completes. The native route runs sector decode and fixed-tick motion through an owned bounded queue with cancellation, contention and drain checks. See Documentation/development/capability-details.md#job_system.
+
+**job_system limitations** Cancellation is cooperative for running operations; timed drain reports unfinished work and does not release runtime resources. See Documentation/development/capability-details.md#job_system.
+
+**entity_component_system summary** Level 3 scope only. 25 distinct sector identities with two components, west east west, one increment per active tick through rebase. A persistent route entity supplies speed, position and render identity across two cell transitions. See Documentation/development/capability-details.md#entity_component_system.
+
+**entity_component_system limitations** Each store allows up to 10,000 registered entities. See Documentation/development/capability-details.md#entity_component_system.
+
+**axis_aligned_interior_geometry summary** Level 3 scope only. Authored axis-aligned rooms. Cross each entry and exit, reconcile opaque walls with collision and render one 235-step doorway path both ways.
+
+**axis_aligned_interior_geometry limitations** This is not a general interior, physics, navigation, or rendering system. StreetPack keeps its original X-facing lab-only wire format; the initializer rejects dimensions or Float coordinates that cannot represent the walls and opening.
+
+**fixed_step_simulation_clock summary** A configurable Core fixed-step clock bounds updates per call and separately reports time omitted by its frame-delta, step-count, or accumulator-overflow limits; the street simulation consumes its 60 Hz sample configuration.
+
+**fixed_step_simulation_clock limitations** This is a time accumulator, not an engine lifecycle, scheduler, deterministic replay system, or hardware-adaptive quality controller. The sample chooses the configuration and does not expose a production overload policy.
+
+**static_mesh_and_material_pack summary** Two opaque static v5 meshes with 13 index ranges and four base textures in a 1024 x 576 offscreen consumer view.
+
+**static_mesh_and_material_pack limitations** AssetFileStore verifies indexed files and raw or LZFSE archive ranges. See Documentation/development/capability-details.md#static_mesh_and_material_pack.
+
+**raw_rgba8_raster summary** Level 3 scope only. Exact 512-square RGBA8 reader for two authored surfaces with caller-specified dimensions. Linear and sRGB mip checks performed downstream.
+
+**raw_rgba8_raster limitations** The caller supplies dimensions, row orientation, color space and channel meaning. This reader performs no image decoding, color conversion or texture upload. Terminal symlinks and non-regular files are rejected.
+
+**offline_static_gltf_compiler limitations** Clearcoat maps and all other glTF extensions remain unsupported. See Documentation/development/capability-details.md#offline_static_gltf_compiler.
+
+**pbr_materials_and_hdr summary** Bounded surface library strip illumination for a dielectric and a metal at four view angles, plus the default linear HDR to sRGB resolve in a 1024 x 576 offscreen consumer. Dense spatial reference shares the diffuser BRDF.
+
+**pbr_materials_and_hdr limitations** PBR Neutral and manual exposure are available on the opt-in linear HDR to SDR path. See Documentation/development/capability-details.md#pbr_materials_and_hdr.
+
+**screen_space_contact_occlusion summary** Level 3 scope only. Ambient-only depth contact pair at 640 by 360. Over 1% of the authored counter view darkens and at most 0.01% brightens.
+
+**screen_space_contact_occlusion limitations** The caller owns the opaque depth pass and uses the mask for ambient lighting. One symmetric non-reversed perspective view is supported. Screen edges, thin geometry and hidden occluders limit coverage; there is no temporal accumulation or global illumination.
+
+**directional_shadows summary** Level 3 scope only. Six moving vehicle views and cuts, fixed versus depth-split maps. >=16 receiver pixels each, overlap >=50% of larger mask, split area ratio variation <=0.25. A native offscreen projection compares receiver masks for one rigid box proxy at five camera depths against a fixed map. See Documentation/development/capability-details.md#directional_shadows.
+
+**directional_shadows limitations** The camera-depth path uses two game-configured ranges and fixed caster padding. See Documentation/development/capability-details.md#directional_shadows.
+
+**diffuse_image_based_lighting summary** Level 3 scope only. 55 doorway samples using the game Metal daylight field, blended local and exterior probes, maximum linear RGB error 0.005. The sample blends two authored skies at nine weights in a controlled PBR projection and checks translated-view parity offscreen. See Documentation/development/capability-details.md#diffuse_image_based_lighting.
+
+**diffuse_image_based_lighting limitations** The local lab checks one receiver per update. See Documentation/development/capability-details.md#diffuse_image_based_lighting.
+
+**temporal_reconstruction_and_metalfx limitations** The generic sample API does not rasterize a skinned motion buffer. See Documentation/development/capability-details.md#temporal_reconstruction_and_metalfx.
+
+**generic_world_streaming summary** Synchronous WorldSectorWindow for a staged 5 by 5 ground vertex ring. Each slot reserves 8 MiB. Checked 600 authored batches, a two-way boundary control and 14 offscreen survey checkpoints.
+
+**generic_world_streaming limitations** Discovery, payload loading, and cost estimates are game-owned. See Documentation/development/capability-details.md#generic_world_streaming.
+
+**bounded_metal_cube_array_upload summary** Level 3 scope only. Two sRGB cube slots with nine mips, six oblique Metal samples and a single-pixel fallback.
+
+**bounded_metal_cube_array_upload limitations** This synchronous upload uses shared storage, reports logical texel bytes rather than driver allocation, and filters each cube face independently. It does not capture scenes, manage probe lifetimes or provide seam-aware filtering.
+
+**queued_hdr_lighting_lookup summary** Same-queue HDR reflected sky updates at 512 x 128 with a 524288-byte logical texture, checked against three analytic skies.
+
+**queued_hdr_lighting_lookup limitations** The caller encodes and reads on one retaining command from the owning queue. See Documentation/development/capability-details.md#queued_hdr_lighting_lookup.
+
+**rectangular_opening_diffuse_visibility summary** Diffuse visibility through rectangular openings in one room baked into two matching 24 x 10 x 18 fields and sampled in Metal.
+
+**rectangular_opening_diffuse_visibility limitations** This CPU geometry reference excludes scene blockers, material transport and interreflection. See Documentation/development/capability-details.md#rectangular_opening_diffuse_visibility.
+
+**camera_occluder_local_origin summary** Camera-only 3D occluder boxes can share a finite world-space origin while retaining bounded local coordinates and the existing world-space wall checks.
+
+**camera_occluder_local_origin limitations** Each group accepts up to 64 boxes within local ±1024 coordinates. Callers select groups and account for Float precision at their world coordinates. Collision volumes do not affect gameplay physics.
+
+**heightfield_normal summary** Core computes an upward-facing heightfield normal from four opposite height samples and caller-specified axis spacing.
+
+**heightfield_normal limitations** The caller supplies world-consistent neighbor heights and handles terrain boundaries. HeightfieldTile applies the helper to a bounded sample grid. Inconsistent neighboring halos can produce seams.
+
+**damped_response3 summary** Core supplies a three-component critically damped response for a target held constant over each step, preserving velocity between steps.
+
+**damped_response3 limitations** The caller selects targets, time steps and angular frequency. Invalid inputs and unrepresentable states are rejected; it does not model collisions or constrain movement.
+
+**skeletal_animation_runtime summary** Level 3 scope only. Two-bone curb correction for walk, run and sprint with flat and airborne controls.
+
+**skeletal_animation_runtime limitations** The snapshot diagnostic registers nine precomputed poses of a two-joint, eight-vertex rig. The separate rig lab supports opt-in continuous deformation. General import, production animation and independent full-rig validation remain open. Positive drawable timestamps on the live diagnostic remain unverified.
+
+**production_physics limitations** Callers serialize whole ticks. See Documentation/development/capability-details.md#production_physics.
+
+**platform_capability_detection summary** Native device and OS reporting with logical offscreen target admission and fallback from 1024 x 576 to 640 x 360 under an injected smaller budget.
+
+**generic_scene_render_snapshots limitations** The paths have different scene and ownership contracts. See Documentation/development/capability-details.md#generic_scene_render_snapshots.
+
+**material_registry_and_multi_material_assets summary** Level 3 scope only. Two meshes with shared material and multiple ranges, independent replacements change >=100 pixels each without overlap. Manual mesh preview checks the staged table revision. See Documentation/development/capability-details.md#material_registry_and_multi_material_assets.
+
+**material_registry_and_multi_material_assets limitations** Registered mesh textures can share identical renderer-local uploads. See Documentation/development/capability-details.md#material_registry_and_multi_material_assets.
+
+**production_asset_pipeline limitations** The importer is not general glTF; the Blender path accepts only its embedded glTF JSON output, and the fixture does not qualify a general artist workflow. See Documentation/development/capability-details.md#production_asset_pipeline.
+
+**specular_image_lighting_and_reflections limitations** The lower-budget image estimator misses a smooth-metal case. See Documentation/development/capability-details.md#specular_image_lighting_and_reflections.
+
+**gpu_visibility_and_lod limitations** Reusing an unchanged instance array avoids rebuilding the index. See Documentation/development/capability-details.md#gpu_visibility_and_lod.
+
+**rigid_motion_vectors limitations** Only the short CPU history strip feeds the snapshot output. See Documentation/development/capability-details.md#rigid_motion_vectors.
+
+**visual_quality_assurance summary** Level 3 scope only. Two eight-frame lab exports match and two independent eight-view 1024x576 game exports match exactly using decoded SDR pixels. The native route compares eight fixed offscreen frames across sessions and exports BGRA captures with exact digests. A missing camera cut must fail comparison. Synthetic Metal readbacks and benchmark comparators cover bounded renderer paths.
+
+**visual_quality_assurance limitations** There is no production camera-route capture suite across a complete game, no agent-inspectable gameplay state contract, and no perceptual acceptance corpus.
+
+**hardware_adaptive_quality limitations** Cadence controls scheduling only. See Documentation/development/capability-details.md#hardware_adaptive_quality.
+
+**environment_simulation summary** One 180 s shower sampled with 250 ms EnvironmentTransition segments. The phone, rain draw and wet-road controls share interpolated weather. Checked at 125 ms against the authored curves and a second 62.5 ms schedule.
+
+**snapshot_working_set limitations** Retained textures and other owners keep their charges. See Documentation/development/capability-details.md#snapshot_working_set.
+
+**heightfield_tiles summary** Level 3 scope only. 41 mountain seam samples and 82 traversal visits across 5/10 m grids, indexed triangles and floor error <=0.003 m with passability. A separate orthographic strip experiment compares normal, parallax and displaced surface queries without changing tile geometry. See Documentation/development/capability-details.md#heightfield_tiles.
+
+**snapshot_local_lights limitations** Layer selection rejects overflow. See Documentation/development/capability-details.md#snapshot_local_lights.
+
+**snapshot_atmosphere summary** Lowland SceneAtmosphereProfile samples supply the consumer shader with linear haze and extinction plus surface wetness. Checked at four distances in clear, storm and residual-wet states, with 1024 x 576 offscreen views.
+
+**snapshot_atmosphere limitations** One homogeneous setting applies to the entire view. See Documentation/development/capability-details.md#snapshot_atmosphere.
+
+**gameplay_sdk_and_audio summary** Level 3 scope only. Ordered interaction objective and replay, plus direct-path rain and 400-frame stereo tap on a game-owned offline audio sink.
+
+**gameplay_sdk_and_audio limitations** The offline engine fixture pulls at most 1024 frames at 48 kHz. A one-second clip can occupy two seconds at half rate. The mixer may allocate. Device playback, continuous tracking, HRTF, streaming and a general gameplay SDK remain open. The later cue mixer is outside the reviewed consumer pin.
+
+**qualified_technique_discovery_contract summary** Level 3 scope only. Four offscreen vehicle cameras, matched session measurements select scheduled rendering with exact direct parity. A session-local room registry selects scheduled or direct rendering with matched readback. See Documentation/development/capability-details.md#qualified_technique_discovery_contract.
+
+**qualified_technique_discovery_contract limitations** The contract does not provide production technique entries, drive default renderer or residency decisions, or establish physical hardware qualification. See Documentation/development/capability-details.md#qualified_technique_discovery_contract.

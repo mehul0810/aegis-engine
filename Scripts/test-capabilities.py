@@ -271,6 +271,8 @@ class CapabilityRegistryTests(unittest.TestCase):
             "large_world_position_math",
             "generic_scene_render_snapshots",
             "snapshot_working_set",
+            "core_math",
+            "render_graph_and_resource_lifetimes",
             "visual_quality_assurance",
             "heightfield_tiles",
             "directional_shadows",
@@ -289,7 +291,7 @@ class CapabilityRegistryTests(unittest.TestCase):
             "temporal_reconstruction_and_metalfx",
         }
         entries = self.document["capabilities"]
-        self.assertEqual({e["id"] for e in entries if e["maturityLevel"] == 3}, reviewed)
+        self.assertEqual({e["id"] for e in entries if e["maturityLevel"] >= 3}, reviewed)
         self.assertEqual({e["id"] for e in entries if "qualification" in e}, reviewed)
         for entry in entries:
             if entry["id"] not in reviewed:
@@ -395,14 +397,60 @@ class CapabilityRegistryTests(unittest.TestCase):
         run_evidence["resultSha256"] = tier["resultSha256"]
         self.assertEqual(validator.validate_document(candidate), [])
 
-    def test_level_four_behavior_is_unchanged_by_the_level_three_policy(self) -> None:
-        candidate = copy.deepcopy(self.document)
-        capability = next(item for item in candidate["capabilities"]
-                          if item["id"] == "hardware_adaptive_quality")
-        capability.pop("qualification", None)
-        capability["maturityLevel"] = 4
-        capability["maturity"] = "release_ready"
-        self.assertEqual(validator.validate_document(candidate), [])
+    def test_release_requires_both_qualification_and_release_dossier(self):
+        doc, q = self._level_three_candidate()
+        entry = doc["capabilities"][-1]
+        entry.update(maturityLevel=4, maturity="release_ready")
+        self.assertTrue(validator.validate_document(doc))
+        entry.pop("qualification")
+        self.assertTrue(validator.validate_document(doc))
+
+    def test_release_controls_and_measurements(self):
+        doc, q = self._level_three_candidate()
+        entry = doc["capabilities"][-1]
+        tier = dict(hardwareSHA256=q["tierResults"][0]["hardwareReport"]["sha256"],
+                    controls={k: dict(result="passed", sha256=canonical_digest(k))
+                              for k in validator.RELEASE_CONTROLS},
+                    limits=dict(frozenAtUTC="2026-12-05T00:00:00Z", p99FrameMS=35,
+                                peakResidentBytes=1000, growthBytes=10),
+                    sessions=[dict(startUTC=f"2026-12-05T0{i}:00:00Z",
+                                   endUTC=f"2026-12-05T0{j}:00:00Z",
+                                   result="passed", captureSHA256=canonical_digest(i),
+                                   p99FrameMS=30, peakResidentBytes=900, growthBytes=0)
+                              for i,j in [(0,1),(1,2),(2,4)]])
+        release = dict(schemaVersion=1, packageSHA256="a"*64,
+                       qualificationSHA256=canonical_digest(q), reviewer="synthetic",
+                       decision="approved", reviewedAtUTC="2026-12-06T00:00:00Z",
+                       tiers={q["requiredTiers"][0]: tier})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "Documentation/development/release-evidence"
+            folder.mkdir(parents=True)
+
+            def check():
+                entry["releaseSHA256"] = canonical_digest(release)
+                path = folder / (entry["releaseSHA256"] + ".json")
+                path.write_text(json.dumps(release))
+                errors = []
+                validator._validate_release(entry, root, "fixture", errors)
+                return errors
+
+            self.assertEqual(check(), [])
+            (folder / (entry["releaseSHA256"] + ".json")).write_text('{"v":1e999}')
+            errors = []
+            validator._validate_release(entry, root, "fixture", errors)
+            self.assertTrue(errors)
+            for target, key, invalid in [
+                    (tier, "controls", {}), (release, "decision", "pending"),
+                    (tier["controls"]["restartReplay"], "result", "skipped"),
+                    (release, "qualificationSHA256", "0"*64), (tier, "hardwareSHA256", "0"*64),
+                    (tier["limits"], "frozenAtUTC", "2026-12-05T00:00:01Z"),
+                    (tier["sessions"][2], "endUTC", "2026-12-05T03:59:59Z"),
+                    (tier["sessions"][1], "captureSHA256", canonical_digest(0)),
+                    (tier["sessions"][0], "growthBytes", 11),
+                    (tier["sessions"][0], "p99FrameMS", True)]:
+                with self.subTest(key=key), patch.dict(target, {key:invalid}):
+                    self.assertTrue(check())
 
     def test_level_three_requires_explicit_evidence(self) -> None:
         candidate, qualification = self._level_three_candidate()

@@ -4,8 +4,8 @@ The capability registry keeps schema version 2. A capability claiming maturity
 Level 3 (`production_validated`) must include an additive `qualification` object
 validated by `Scripts/validate-capabilities.py`. The validator does not change
 the interpretation of Levels 0–2. A record on any of those levels is ignored.
-Level 4 (`release_ready`) handling is unchanged by this Level 3 qualification
-policy.
+Level 4 (`release_ready`) retains the reviewed runtime record and requires
+[additional release evidence](../adr/0217-release-evidence.md).
 
 The record is versioned separately with `schemaVersion: 1`. It binds the
 capability ID and supported scope to a 40-character engine commit, an

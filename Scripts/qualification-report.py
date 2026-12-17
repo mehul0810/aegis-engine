@@ -122,8 +122,9 @@ def inventory(document, engine=None, consumer_revision=None):
         level = entry["maturityLevel"]
         row = dict(id=entry["id"], level=level, receipt="absent",
                    lowerLevelDependencies=[d for d in entry["dependencies"] if levels[d] < 3])
-        # The v1 validator only verifies qualification objects at Level 3.
-        if level == 3:
+        if level == 4:
+            row["releaseSHA256"] = entry["releaseSHA256"]
+        if level >= 3:
             q = entry["qualification"]
             recorded = (q["engineRevision"], q["consumer"]["revision"])
             state = "recorded" if engine is None else ("match" if pins == recorded else "different-pins")
@@ -139,6 +140,26 @@ def inventory(document, engine=None, consumer_revision=None):
                 rows=rows, promotion=False)
 
 
+def release_preflight(report, requested):
+    """List evidence gaps without treating matching pins as release authority."""
+    rows = {row["id"]: row for row in report["rows"]}
+    require(report["engineRevision"] and report["consumerRevision"], "explicit pins")
+    require(0 < len(requested) <= len(rows) and len(set(requested)) == len(requested)
+            and set(requested) <= set(rows), "distinct known capabilities")
+    result = []
+    for name in requested:
+        row = rows[name]
+        gaps = []
+        if row["receipt"] != "match":
+            gaps.append(row["receipt"])
+        if "releaseSHA256" not in row:
+            gaps.append("missing-release-dossier")
+        if row["lowerLevelDependencies"]:
+            gaps.append("dependency-below-level-three")
+        result.append(dict(id=name, gaps=gaps))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__,
                                      epilog="For every registered scope use --inventory [--engine SHA --consumer SHA].")
@@ -146,14 +167,20 @@ def main():
         parser.add_argument("--inventory", action="store_true")
         parser.add_argument("--engine")
         parser.add_argument("--consumer")
+        parser.add_argument("--release-scope", action="append", metavar="CAPABILITY")
         args = parser.parse_args()
         try:
             document, error = VALIDATOR["load_registry"]()
             require(error is None, "registry")
-            print(LAB["encode"](inventory(document, args.engine, args.consumer)).decode())
+            report = inventory(document, args.engine, args.consumer)
+            if args.release_scope:
+                report["releasePreflight"] = release_preflight(report, args.release_scope)
+            print(LAB["encode"](report).decode())
+            if any(item["gaps"] for item in report.get("releasePreflight", [])):
+                return 1
             return 0
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
-            print('{"schemaVersion":1,"status":"rejected","check":"registry and pin pair"}')
+            print('{"schemaVersion":1,"status":"rejected","check":"registry, pin pair and requested scopes"}')
             return 2
     parser.add_argument("lab")
     parser.add_argument("--binary-sha256", required=True)

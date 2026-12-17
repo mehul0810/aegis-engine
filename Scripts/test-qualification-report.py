@@ -22,6 +22,23 @@ def fixture(records, status="incomplete"):
 
 
 class BridgeTests(unittest.TestCase):
+    def test_release_preflight_requires_one_pinned_set(self):
+        report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=[
+            dict(id="a", receipt="match", lowerLevelDependencies=[]),
+            dict(id="b", receipt="different-pins", releaseSHA256="c"*64,
+                 lowerLevelDependencies=["c"]),
+            dict(id="c", receipt="absent", lowerLevelDependencies=[])])
+        check = bridge["release_preflight"]
+        rows = check(report, ["b", "a", "c"])
+        self.assertEqual([r["gaps"] for r in rows], [
+            ["different-pins", "dependency-below-level-three"],
+            ["missing-release-dossier"], ["absent", "missing-release-dossier"]])
+        for names in ([], ["unknown"], ["b", "b"]):
+            with self.assertRaises(ValueError):
+                check(report, names)
+        with self.assertRaises(ValueError):
+            check(dict(report, engineRevision=None), ["a"])
+
     def test_inventory_keeps_scopes_and_pin_pairs_separate(self):
         doc, error = bridge["VALIDATOR"]["load_registry"]()
         self.assertIsNone(error)
@@ -35,7 +52,7 @@ class BridgeTests(unittest.TestCase):
         below = {c["id"] for c in doc["capabilities"] if c["maturityLevel"] < 3}
         for row, cap in zip(report["rows"], doc["capabilities"]):
             self.assertEqual(row["lowerLevelDependencies"], [d for d in cap["dependencies"] if d in below])
-            if cap["maturityLevel"] != 3:
+            if cap["maturityLevel"] < 3:
                 self.assertEqual(row["receipt"], "absent")
                 self.assertNotIn("runSHA256", row)
                 continue

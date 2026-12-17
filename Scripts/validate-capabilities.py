@@ -978,6 +978,97 @@ def _validate_index(references: dict[str, list[str]], root: Path, errors: list[s
         _validate_evidence(direct + paths, root, f"index.{key}", errors)
 
 
+RELEASE_CONTROLS = ("cleanInstall", "restartReplay", "failureRecovery", "hardwareFallback",
+                    "visualReview", "apiCompatibility", "resourceDrain")
+RELEASE_MIN_SECONDS = (1800, 1800, 7200)
+
+
+def _validate_release(entry, root, location, errors):
+    """Release v1 binds a reviewed runtime scope to a content-addressed dossier."""
+    digest = _qualification_digest(entry.get("releaseSHA256"), location + ".releaseSHA256", errors)
+    if not digest:
+        return
+    directory = root / "Documentation" / "development" / "release-evidence"
+    path = directory / (digest + ".json")
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        errors.append(location + ": missing or unsafe release dossier")
+        return
+    dossier, error = load_registry(path)
+    try:
+        actual = _canonical_sha256(dossier)
+        expected = _canonical_sha256(entry["qualification"])
+    except (ValueError, RecursionError):
+        errors.append(location + ": invalid canonical release data")
+        return
+    if error or not isinstance(dossier, dict) or actual != digest:
+        errors.append(location + ": invalid release dossier digest or document")
+        return
+    q = entry["qualification"]
+    if q["workload"]["kind"] != "runtime" or dossier.get("qualificationSHA256") != expected:
+        errors.append(location + ": expected exact reviewed runtime qualification")
+        return
+    if type(dossier.get("schemaVersion")) is not int or dossier["schemaVersion"] != 1:
+        errors.append(location + ": unsupported release version")
+    _qualification_digest(dossier.get("packageSHA256"), location + ".package", errors)
+    _qualification_string(dossier.get("reviewer"), location + ".reviewer", errors, 128)
+    if dossier.get("decision") != "approved":
+        errors.append(location + ": release approval required")
+    approved = _qualification_utc_timestamp(dossier.get("reviewedAtUTC"), location + ".review", errors)
+    if approved and approved < _parse_qualification_utc_timestamp(q["review"]["reviewedAtUTC"]):
+        errors.append(location + ": release review predates qualification")
+    tiers = dossier.get("tiers")
+    if not isinstance(tiers, dict) or set(tiers) != set(q["requiredTiers"]):
+        errors.append(location + ": release tiers must match qualification")
+        return
+    seen = set()
+    for result in q["tierResults"]:
+        name = result["tier"]
+        label = location + "." + name
+        tier = _qualification_object(tiers[name], label, errors)
+        if tier is None:
+            continue
+        if tier.get("hardwareSHA256") != result["hardwareReport"]["sha256"]:
+            errors.append(label + ": hardware mismatch")
+        controls = tier.get("controls")
+        if not isinstance(controls, dict) or set(controls) != set(RELEASE_CONTROLS):
+            errors.append(label + ": incomplete control evidence")
+        else:
+            for key, value in controls.items():
+                if not isinstance(value, dict) or value.get("result") != "passed":
+                    errors.append(label + "." + key + ": control did not pass")
+                    continue
+                _qualification_digest(value.get("sha256"), label + "." + key, errors)
+        limits = _qualification_object(tier.get("limits"), label + ".limits", errors)
+        sessions = _qualification_array(tier.get("sessions"), label + ".sessions", errors, 3, 3)
+        if not limits or not sessions:
+            errors.append(label + ": require two sustained runs and a soak")
+            continue
+        previous = _qualification_utc_timestamp(limits.get("frozenAtUTC"), label + ".freeze", errors)
+        for index, (session, duration) in enumerate(zip(sessions, RELEASE_MIN_SECONDS)):
+            key = f"{label}.sessions[{index}]"
+            if not _qualification_object(session, key, errors):
+                errors.append(key + ": missing session")
+                continue
+            start = _qualification_utc_timestamp(session.get("startUTC"), key + ".start", errors)
+            end = _qualification_utc_timestamp(session.get("endUTC"), key + ".end", errors)
+            if start and end and previous and approved and (
+                    start < previous or end > approved or (end - start).total_seconds() < duration):
+                errors.append(key + ": invalid ordering or insufficient duration")
+            previous = end
+            evidence = _qualification_digest(session.get("captureSHA256"), key + ".capture", errors)
+            if evidence in seen:
+                errors.append(key + ": duplicate capture")
+            seen.add(evidence)
+            if session.get("result") != "passed":
+                errors.append(key + ": session did not pass")
+            for metric in ("p99FrameMS", "peakResidentBytes", "growthBytes"):
+                minimum = 0 if metric == "growthBytes" else 0.000001
+                limit = _qualification_number(limits.get(metric), label + "." + metric, errors, minimum)
+                value = _qualification_number(session.get(metric), key + "." + metric, errors, minimum)
+                if limit is not None and value is not None and value > limit:
+                    errors.append(key + ": exceeded " + metric)
+
+
 def validate_document(document: Any, root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
@@ -1060,11 +1151,14 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
         paths = entry.get("evidence")
         if isinstance(identifier, str) and isinstance(paths, list) and EVIDENCE_INDEX in paths:
             indexed[identifier] = [item for item in paths if item != EVIDENCE_INDEX]
-        if type(level) is int and level == 3:
+        if type(level) is int and level in (3, 4):
+            before = len(errors)
             qualification_id = identifier if isinstance(identifier, str) else label
             _validate_qualification(entry.get("qualification"), qualification_id, root,
                                     f"capabilities.{qualification_id}.qualification", errors,
                                     qualification_file_budget)
+            if level == 4 and len(errors) == before:
+                _validate_release(entry, root, label, errors)
 
     graph: dict[str, list[str]] = {}
     for identifier, entry in capability_by_id.items():

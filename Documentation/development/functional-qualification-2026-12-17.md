@@ -207,13 +207,45 @@ The registry now has 42 scoped Level 3, five integrated and three experimental e
   preserved charges and each drain released them. The first display timestamp
   was zero and the following two were positive. The three-frame gate failed.
 
+## Native startup and release preflight
+
+The previous failures remain recorded above. Engine
+`372511fa895abc6aeac4bebdc54c1cd5635c143f` and game
+`d5a29c597c4335e3253bc98176cfb5a3430f577d` used the same M1 Max,
+32 GiB and macOS 27.0.1. Each preview submitted one neutral startup clear
+before the measured workload. Both clears reported zero, logged separately.
+No scene samples were dropped or retried. The registry now contains 44 scoped
+Level 3 records, five integrated capabilities and one experimental capability.
+
+* `core_math` used the optimized game with `--regional-survey --output-dir <fresh>`
+  and MR_LANDSCAPE, MR_REGIONAL_VIEWS, MR_MARKET_WALK, MR_MARKET_CONTROLS
+  and MR_MARKET_PRESENTATION set to 1. Anchors 20 → 21 → 20, 40 ticks
+  per leg, maximum camera step 0.105474 m, 22 positive ordered timestamps
+  at 1024 × 576, 21 intervals. Both invalid local budgets recovered.
+  The full run took 57.59 s and maximum RSS was 665,911,296 bytes.
+  Current-only rendering, no temporal or Metal 4 gameplay claim.
+* `render_graph_and_resource_lifetimes` used the optimized PresentedGraphTests
+  with MR_GRAPH_PREVIEW=0 twice then 1 once. Three ordered positive timestamps,
+  exact direct pixels at widths 640 → 512 → 640, denied resize with retained
+  charges and zero reservations after drain. Maximum 0.30 s and 63,766,528
+  bytes RSS. This is a scripted budget refusal, not physical OS pressure.
+
+The release preflight on this pair also exercised packaged bookmark replay
+(eight exact images and two resumed images), duplicate and altered checkpoints,
+device fallback, job saturation, cancellation and drain, and regional ground
+tests. Use the optimized VarshaCaptureTests, OwnedJobTests and
+RegionalGroundWindowTests with MR_REPEAT_VARSHA=1. Run
+`python3 Scripts/qualification-report.py --inventory --engine <engine> --consumer <game>`
+to distinguish historical receipts from this pair. The ten foundation records
+span six earlier pairs. Requalify each applicable scope together before
+collecting [release evidence](../adr/0217-release-evidence.md). A packaged
+replay is not a clean installation or continuous interactive soak.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
 | --- | --- | --- | --- |
 | `repository.ai_tool_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | A fresh agent must discover supported APIs and produce a reproducible, independently tested game. Registry enumeration alone cannot show this. |
-| `core_math` | 1 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Obtain positive joined display timestamps for both crossing directions and prove collision and camera continuity in a game. |
-| `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
 | `native_snapshot_input` | 2 | [#34](https://github.com/mehul0810/aegis-engine/issues/34) | Test real input routing, focus loss, remapping, queue saturation and reconnect in a foreground consumer. |
 | `native_snapshot_overlay` | 2 | [#89](https://github.com/mehul0810/aegis-engine/issues/89) | Use the native snapshot overlay through a full menu, scaling, cancellation and focus recovery in an independent game. |
@@ -315,3 +347,21 @@ The snapshot route uses measured Metal allocation to reduce and restore its targ
 ### `gameplay_sdk_and_audio`
 
 The public RuntimeProbe client connects a physics contact to a gameplay rule and a nonverbal gate cue through phased events. AudioCueMixer mixes up to 16 resident mono voices into stereo PCM with bounded pull sizes, priority admission and teardown. The client checks duplicate rejection, invalid-pull recovery and exact replay. It also exercises prefabs, timeline cues, localized captions and local peers.
+
+## Foundation release inventory
+
+The ten-scope preflight returned 1 on the native startup pair. Each scope
+reported both different pins and a missing release dossier. The opt-in
+lifecycle run passed ten capture and restart cycles with eight views per cycle.
+These were short offscreen sessions. Reproduce the inventory with
+
+```sh
+python3 Scripts/qualification-report.py --inventory \
+  --engine 372511fa895abc6aeac4bebdc54c1cd5635c143f \
+  --consumer d5a29c597c4335e3253bc98176cfb5a3430f577d \
+  --release-scope engine_lifecycle --release-scope fixed_step_simulation_clock \
+  --release-scope resource_accounting_and_residency --release-scope job_system \
+  --release-scope entity_component_system --release-scope platform_capability_detection \
+  --release-scope bounded_checkpoint_store --release-scope large_world_position_math \
+  --release-scope generic_world_streaming --release-scope static_mesh_and_material_pack
+```
