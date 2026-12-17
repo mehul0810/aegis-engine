@@ -96,6 +96,30 @@ Both suites completed without skips. Only the offscreen functional tier was test
   consumer's offscreen vehicle study. It leaves gameplay lighting, probe blending,
   contact shadows and indirect illumination open.
 
+## Submitted vehicle frames and target lifetimes
+
+The next independent game revision `00a9a03e52a746a6375ba771a8a1e9c803dcf492`
+kept the same engine pin `372511fa895abc6aeac4bebdc54c1cd5635c143f`.
+The registry now has 34 scoped Level 3, 13 integrated and three experimental
+entries. Two optimized four-test runs on the 32 GiB M1 Max with macOS 27.0.1
+had no skips or failures. Maximum elapsed time was 0.69 s and peak process RSS
+was 78,102,528 bytes against limits of 120 s and 4 GiB per run.
+
+- **Generic scene snapshots (#145)**. Render four 1280 × 720 vehicle views.
+  Hold the submitted scheduled frame behind a shared event. Reject a duplicate
+  mesh identifier and swap the active renderer to a replacement floor mesh.
+  Signal the event and compare the pending output exactly with the direct
+  reference. The replacement changed 250,307 to 368,279 pixels per view
+  (minimum 100). Rebuilding the original renderer restored every pixel.
+  This tests whole renderer generations. Hierarchy, prefab composition and
+  shared material replacement remain separate.
+- **Snapshot working set (#4)**. A single generation required a 7,995,392-byte
+  target budget. Deny the overlapping 640 × 360 allocation through the shared
+  ledger, preserve the old charge and reuse the old view. After drain, retry
+  allocation at half size. Both target and shared counters returned to zero
+  after each release. The old target was explicitly retained through completion.
+  No physical pressure, presentation or rendering into the retry target was tested.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
@@ -107,11 +131,9 @@ Both suites completed without skips. Only the offscreen functional tier was test
 | `directional_shadows` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Compare range boundaries and moving casters against a held-out independent shadow reference through cuts. |
 | `diffuse_image_based_lighting` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Use the local field and sky transition in a pinned indoor and outdoor route. Test wall leakage and reference radiance. |
 | `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
-| `generic_scene_render_snapshots` | 2 | [#145](https://github.com/mehul0810/aegis-engine/issues/145) | Use the public generic snapshot renderer in an independent game. Exercise actual replacement and frame retirement. |
 | `material_registry_and_multi_material_assets` | 2 | [#55](https://github.com/mehul0810/aegis-engine/issues/55) | Prove shared-handle replacement under load with old frames in flight and invalid replacement recovery. |
 | `visual_quality_assurance` | 2 | [#184](https://github.com/mehul0810/aegis-engine/issues/184) | Pair the required lab and independent reference route, with approved visual thresholds and intentionally altered output. |
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
-| `snapshot_working_set` | 2 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Demonstrate consumer resize denial, retained target recovery and zero residual charges after draining in-flight work. |
 | `heightfield_tiles` | 2 | [#78](https://github.com/mehul0810/aegis-engine/issues/78) | Drive a pinned route over both sides of a 2:1 seam. Compare rendering, collision and navigation against shared samples. |
 | `native_snapshot_input` | 2 | [#34](https://github.com/mehul0810/aegis-engine/issues/34) | Test real input routing, focus loss, remapping, queue saturation and reconnect in a foreground consumer. |
 | `native_snapshot_overlay` | 2 | [#89](https://github.com/mehul0810/aegis-engine/issues/89) | Use the native snapshot overlay through a full menu, scaling, cancellation and focus recovery in an independent game. |

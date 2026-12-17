@@ -249,6 +249,8 @@ class CapabilityRegistryTests(unittest.TestCase):
             "production_asset_pipeline",
             "production_physics",
             "large_world_position_math",
+            "generic_scene_render_snapshots",
+            "snapshot_working_set",
             "snapshot_local_lights",
             "raw_rgba8_raster",
             "resource_accounting_and_residency",

@@ -100,7 +100,9 @@ final class SkinDeformationPassTests: XCTestCase {
                     XCTAssertEqual(command.status, .completed)
                     XCTAssertTrue(command.gpuStartTime.isFinite && command.gpuEndTime.isFinite)
                     XCTAssertGreaterThan(command.gpuStartTime, 0)
-                    XCTAssertGreaterThan(command.gpuEndTime, command.gpuStartTime)
+                    // A short command can resolve to one clock tick on a virtual GPU.
+                    // Never include such a batch in a timing result.
+                    XCTAssertGreaterThanOrEqual(command.gpuEndTime, command.gpuStartTime)
                     gpu.append((command.gpuEndTime - command.gpuStartTime) * 1000)
                     let value = reads[slot].contents().load(as: Float16.self)
                     XCTAssertEqual(value, Float16(start + slot))
@@ -110,7 +112,13 @@ final class SkinDeformationPassTests: XCTestCase {
                     XCTAssertNil(lookup.encode(parameters: .zero, command: command))
                 }
             }
-            if ProcessInfo.processInfo.environment["AEGIS_MEASURE_COMPUTE"] == "1" {
+            let measuring = ProcessInfo.processInfo.environment["AEGIS_MEASURE_COMPUTE"] == "1"
+            guard gpu.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+                if measuring { XCTFail("All 24 GPU intervals must resolve for measurement") }
+                print("Compute depth", depth, "GPU timing unavailable")
+                return samples
+            }
+            if measuring {
                 XCTAssertLessThan(gpu.sorted()[22], 33.34)
             }
             print("Compute depth", depth, "24 commands, p95 ms CPU submit", cpu.sorted()[22],
