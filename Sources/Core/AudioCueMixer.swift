@@ -25,7 +25,8 @@ public struct AudioCueMixer: Sendable {
         let clip: Clip
         let gain: SIMD2<Float>
         let priority: UInt8
-        var cursor = 0
+        let rate: Double
+        var cursor: Double = 0
     }
 
     private let maximumVoices: Int
@@ -48,13 +49,23 @@ public struct AudioCueMixer: Sendable {
     public mutating func play(_ clip: Clip, gain: SIMD2<Float>, priority: UInt8) throws -> Admission {
         guard gain.x.isFinite, gain.y.isFinite, (0...1).contains(gain.x), (0...1).contains(gain.y)
         else { throw Failure.invalidGain }
+        return admit(clip, gain: gain, rate: 1, priority: priority)
+    }
+
+    /// Fixed for the lifetime of this one-shot. Supply band-limited source
+    /// material appropriate to the requested rate when pitching up.
+    public mutating func play(_ clip: Clip, spatial cue: SpatialAudioCue, priority: UInt8) -> Admission {
+        admit(clip, gain: cue.gain, rate: Double(cue.playbackRate), priority: priority)
+    }
+
+    private mutating func admit(_ clip: Clip, gain: SIMD2<Float>, rate: Double, priority: UInt8) -> Admission {
         let full = voices.count == maximumVoices
         if full {
             guard let victim = voices.indices.min(by: { voices[$0].priority < voices[$1].priority }),
                   voices[victim].priority < priority else { return .refused }
             voices.remove(at: victim)
         }
-        voices.append(Voice(clip: clip, gain: gain, priority: priority))
+        voices.append(Voice(clip: clip, gain: gain, priority: priority, rate: rate))
         return full ? .replaced : .started
     }
 
@@ -65,13 +76,31 @@ public struct AudioCueMixer: Sendable {
         var output = [SIMD2<Float>](repeating: .zero, count: frames)
         for index in voices.indices {
             let voice = voices[index]
-            let count = min(frames, voice.clip.samples.count - voice.cursor)
-            for i in 0..<count {
-                output[i] += voice.gain * voice.clip.samples[voice.cursor + i]
+            let samples = voice.clip.samples
+            // Fixed rate implies an integral cursor for the entire voice.
+            // Keep normal playback on its original single-tap loop.
+            if voice.rate == 1 {
+                let first = Int(voice.cursor)
+                let count = min(frames, samples.count - first)
+                for i in 0..<count {
+                    output[i] += voice.gain * samples[first + i]
+                }
+                voices[index].cursor += Double(count)
+                continue
             }
-            voices[index].cursor += count
+            var cursor = voice.cursor
+            for i in output.indices {
+                let source = Int(cursor)
+                guard source < samples.count else { break }
+                let first = samples[source]
+                let next = source + 1 < samples.count ? samples[source + 1] : 0
+                let fraction = Float(cursor - Double(source))
+                output[i] += voice.gain * (first + fraction * (next - first))
+                cursor += voice.rate
+            }
+            voices[index].cursor = cursor
         }
-        voices.removeAll { $0.cursor == $0.clip.samples.count }
+        voices.removeAll { $0.cursor >= Double($0.clip.samples.count) }
         for i in output.indices {
             let sum = output[i]
             output[i] = [max(-1, min(1, sum.x)), max(-1, min(1, sum.y))]

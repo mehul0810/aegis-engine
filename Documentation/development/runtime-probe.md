@@ -84,6 +84,43 @@ duplicate. The client digest was
 `baef413fd8d2c8947b9ce56ac474b9258917f5d3a90eb0783bf5f6151006a40f`.
 Recheck the default pinned command after committing these changes.
 
+## Spatial contact cues (#69, #193)
+
+Run the same release probe and
+`swift test -j 2 --filter 'SpatialAudioCueTests|AudioCueMixerTests|SurfaceStepTests'`.
+The [spatial mix](../adr/0216-spatial-contact-audio.md) uses game-selected
+sounds. Here the client synthesizes simple test signals and assigns walk,
+run, slide and land actions to four successive sphere contacts with floors.
+These are scripted strikes. The client checks a support normal, contact
+phase, penetration, sensor flag, body identity and dropped events. A missing
+mapping falls back to stone. Timber, shallow water and a subsequent dry
+floor check wetness transfer. The first strike uses soft footwear.
+
+Require two identical replays of these four contacts. Reject each airborne
+and duplicate request. Seed 19 must produce four distinct variants. Compare
+the following 800-frame pulls for each accepted contact.
+
+- With one voice, the impact must displace rustle and refuse another rustle.
+  The first output frame must be nonzero and no channel may reach clipping.
+- At 8 m the samples must equal one quarter of the clear 2 m samples. At
+  2 m through the raycast wall they must equal one fifth. Require absolute
+  sample error below 0.00001 in both channels.
+- With a second voice, reject a malformed clip and pull silence before a
+  valid strike. Rustle must now change the mix. Require at most 2400 active
+  source bytes and zero after each completed pull.
+
+Allow up to 10 ms of process CPU per 16 mixes in release, including client
+synthesis and sample comparisons and excluding physics. Logical sample
+bytes exclude temporary outputs and allocator costs. Frame zero is relative
+to accepted cue playback, independent of device latency. This engine-owned
+client checks neither recorded footsteps nor audible playback.
+
+On macOS 27.0.1 with Swift 6.4, the release `--checkout` preflight based
+on `8bb6bb3` passed both replays. Peak CPU time per 16 mixes was 0.132 ms.
+The client digest was
+`4dd910ab4b1e0ee98745c8ba3c89c3e5f7dcfc4421a6acf6c1be562657e471e7`.
+Use the default command to check a committed revision separately.
+
 ## Other client checks
 
 - [Hierarchy and incremental rebuild](scene-prefabs.md) (#145, #151)

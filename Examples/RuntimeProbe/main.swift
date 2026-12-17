@@ -61,6 +61,7 @@ private func gameplay() throws -> [SIMD2<Float>] {
 let mix = try gameplay()
 guard try gameplay() == mix else { throw ProbeError.mismatch }
 print("gate audio offline: 2 identical mixes, 800 stereo frames each, duplicate silent")
+try checkSpatialContacts()
 try checkScenes()
 try checkCinema()
 try checkPeers()
