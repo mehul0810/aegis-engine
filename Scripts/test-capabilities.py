@@ -248,6 +248,8 @@ class CapabilityRegistryTests(unittest.TestCase):
             "offline_static_gltf_compiler",
             "production_asset_pipeline",
             "production_physics",
+            "large_world_position_math",
+            "snapshot_local_lights",
             "raw_rgba8_raster",
             "resource_accounting_and_residency",
             "rigid_motion_vectors",
@@ -633,7 +635,7 @@ class CapabilityRegistryTests(unittest.TestCase):
         candidate["capabilities"][0]["summary"] = quoted_brackets
         with tempfile.TemporaryDirectory(prefix="aegis-capabilities-") as directory:
             path = Path(directory) / "quoted-brackets.json"
-            path.write_text(json.dumps(candidate), encoding="utf-8")
+            path.write_text(json.dumps(candidate, separators=(",", ":")), encoding="utf-8")
             document, error = validator.load_registry(path)
         self.assertIsNone(error)
         self.assertEqual(document, candidate)

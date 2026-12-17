@@ -1,6 +1,6 @@
 # Scoped functional qualification, 17 December 2026
 
-This pass covers the 36 entries that started below Level 3. There are now 30 scoped
+This pass covers the 36 entries that started below Level 3. The initial pass yielded 30 scoped
 Level 3 entries, 17 integrated entries and three experimental entries.
 The [registry](../../CAPABILITIES.json) is authoritative for the exact supported
 scopes, controls, exclusions, digests and reviewer
@@ -71,6 +71,31 @@ a first drawable timestamp of zero. No presentation was credited. The engine-onl
 | `specular_image_lighting_and_reflections` | Planar wet road reflected view at 512 by 288 and bounded versus full captures at 784 by 512, including camera turns. |
 | `temporal_reconstruction_and_metalfx` | MetalFX on a nine-frame lateral jitter path at 1024 by 576 with cut reset, spatial comparison and native recovery. |
 
+## Follow-up on the matched game revision
+
+The follow-up used engine `372511fa895abc6aeac4bebdc54c1cd5635c143f` and
+consumer `d45119d738d02a9172e56a239027f2a84ce7989c`. It brings the total to
+32 scoped Level 3, 15 integrated and three experimental capabilities. Prior
+records retain their original pins. On the same M1 Max configuration, each
+focused release suite ran twice under a 120 s and 4 GiB process RSS limit.
+Both suites completed without skips. Only the offscreen functional tier was tested.
+
+- **Large-world position math (#71)**. In a 25-sector ring, travel west, east
+  and back at bases of zero and one trillion metres. Check every local corner
+  and payload exactly. Reject lossy origins, invalid eye offsets, excess distance
+  and a failed upload. Verify successful return. The three tests peaked at
+  0.25 s and 41,451,520 bytes. The separate native regional survey produced
+  82 PNGs in 44.42 s with 631,308,288 bytes peak RSS. Staging checks coordinates
+  before publication. Camera, collision and physical display continuity remain open.
+- **Snapshot local lights (#74)**. Four vehicle views at 1280 by 720. Compare
+  point and spot draws separately to the directional baseline. A distinct
+  final emitter changed 251,368 to 382,204 pixels versus 31 emitters. Reversing
+  input order and changing origin changed at most 79 pixels (limit 9,216).
+  Reject duplicate instances and 33 matching lights, then reproduce the original
+  pixels exactly. Four tests peaked at 0.59 s and 77,021,184 bytes. This uses the
+  consumer's offscreen vehicle study. It leaves gameplay lighting, probe blending,
+  contact shadows and indirect illumination open.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
@@ -81,7 +106,6 @@ a first drawable timestamp of zero. No presentation was credited. The engine-onl
 | `core_math` | 1 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Obtain positive joined display timestamps for both crossing directions and prove collision and camera continuity in a game. |
 | `directional_shadows` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Compare range boundaries and moving casters against a held-out independent shadow reference through cuts. |
 | `diffuse_image_based_lighting` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Use the local field and sky transition in a pinned indoor and outdoor route. Test wall leakage and reference radiance. |
-| `large_world_position_math` | 2 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Exercise actual local displacement, including distant origins, round trips and out-of-budget offsets in an independent route. |
 | `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
 | `generic_scene_render_snapshots` | 2 | [#145](https://github.com/mehul0810/aegis-engine/issues/145) | Use the public generic snapshot renderer in an independent game. Exercise actual replacement and frame retirement. |
 | `material_registry_and_multi_material_assets` | 2 | [#55](https://github.com/mehul0810/aegis-engine/issues/55) | Prove shared-handle replacement under load with old frames in flight and invalid replacement recovery. |
@@ -89,7 +113,6 @@ a first drawable timestamp of zero. No presentation was credited. The engine-onl
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
 | `snapshot_working_set` | 2 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Demonstrate consumer resize denial, retained target recovery and zero residual charges after draining in-flight work. |
 | `heightfield_tiles` | 2 | [#78](https://github.com/mehul0810/aegis-engine/issues/78) | Drive a pinned route over both sides of a 2:1 seam. Compare rendering, collision and navigation against shared samples. |
-| `snapshot_local_lights` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Exercise the public snapshot light selection cap, cut and rebase in an independent game and compare actual pixel contribution. |
 | `native_snapshot_input` | 2 | [#34](https://github.com/mehul0810/aegis-engine/issues/34) | Test real input routing, focus loss, remapping, queue saturation and reconnect in a foreground consumer. |
 | `native_snapshot_overlay` | 2 | [#89](https://github.com/mehul0810/aegis-engine/issues/89) | Use the native snapshot overlay through a full menu, scaling, cancellation and focus recovery in an independent game. |
 | `skeletal_skinning_and_character_animation` | 2 | [#14](https://github.com/mehul0810/aegis-engine/issues/14) | Bind a reproducible rig, clip and skin to an independent render with reset, contact, deformation and revision evidence. |
