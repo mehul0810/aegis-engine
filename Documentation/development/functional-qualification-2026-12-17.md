@@ -120,18 +120,37 @@ was 78,102,528 bytes against limits of 120 s and 4 GiB per run.
   after each release. The old target was explicitly retained through completion.
   No physical pressure, presentation or rendering into the retry target was tested.
 
+## Owned jobs, ground replay, material replacement and daylight
+
+Consumer `7134d3bab34305f54f17f77bcf272548681c11a6` uses engine
+`372511fa895abc6aeac4bebdc54c1cd5635c143f`. The release suites ran twice
+on an M1 Max with 32 GiB and macOS 27.0.1, with a 120 s and 4 GiB process
+RSS ceiling per suite. Both runs completed without skips. The registry now
+covers 38 scoped Level 3, nine integrated and three experimental entries.
+See [implementation details](capability-details.md) for the longer historical
+descriptions and limitations retained outside the bounded registry.
+
+| Scope | Max seconds | Peak RSS bytes | Observed behavior |
+| --- | ---: | ---: | --- |
+| Owned job queue | 0.11 | 33,308,672 | One worker, two pending slots. Refused excess decode, cancelled queued work, drained reservations and rejected closed admission. A new owner reproduced serial decode and all 286 states. |
+| Entity components | 0.25 | 44,744,704 | Three ground windows at a distant base, 75 visits. Typed sector and vertex-count components stayed aligned on unload and return. Invalid ticks and failed uploads preserved state. |
+| Registered materials | 0.79 | 83,886,080 | A split deck under vehicles used shared material values and mesh-local handles. Independent changes affected 119,938 and 181,744 pixels with zero overlap. Invalid bindings failed and the held and restored frames matched exactly. |
+| Diffuse probe study | 0.13 | 38,338,560 | A CPU probe lattice and Metal opening field along 55 doorway samples agreed with an independent reconstruction within 0.000123 linear RGB (limit 0.005). Closed lobe output was zero under nonzero sky. A short budget failed before an exact allocation succeeded. |
+
+The separate smoke entry point rendered three control images in 1.10 s.
+Only the smoke route runs the new queue. The other studies are offscreen
+consumer fixtures. These results leave relevance-driven gameplay (#131),
+hierarchy and prefab composition (#145), cook-to-visible latency (#55) and
+full indirect lighting and shadow quality (#74) open.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
 | --- | --- | --- | --- |
 | `repository.ai_tool_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | A fresh agent must discover supported APIs and produce a reproducible, independently tested game. Registry enumeration alone cannot show this. |
-| `job_system` | 2 | [#131](https://github.com/mehul0810/aegis-engine/issues/131) | Use the owned queue in the independent decode and simulation route. Measure saturation, cancellation and drain. |
-| `entity_component_system` | 2 | [#145](https://github.com/mehul0810/aegis-engine/issues/145) | Verify persistent identities, component ownership and exactly-once ticks through unload and a rebase in a pinned consumer. |
 | `core_math` | 1 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Obtain positive joined display timestamps for both crossing directions and prove collision and camera continuity in a game. |
 | `directional_shadows` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Compare range boundaries and moving casters against a held-out independent shadow reference through cuts. |
-| `diffuse_image_based_lighting` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Use the local field and sky transition in a pinned indoor and outdoor route. Test wall leakage and reference radiance. |
 | `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
-| `material_registry_and_multi_material_assets` | 2 | [#55](https://github.com/mehul0810/aegis-engine/issues/55) | Prove shared-handle replacement under load with old frames in flight and invalid replacement recovery. |
 | `visual_quality_assurance` | 2 | [#184](https://github.com/mehul0810/aegis-engine/issues/184) | Pair the required lab and independent reference route, with approved visual thresholds and intentionally altered output. |
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
 | `heightfield_tiles` | 2 | [#78](https://github.com/mehul0810/aegis-engine/issues/78) | Drive a pinned route over both sides of a 2:1 seam. Compare rendering, collision and navigation against shared samples. |
