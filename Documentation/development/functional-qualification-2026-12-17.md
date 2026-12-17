@@ -143,22 +143,58 @@ consumer fixtures. These results leave relevance-driven gameplay (#131),
 hierarchy and prefab composition (#145), cook-to-visible latency (#55) and
 full indirect lighting and shadow quality (#74) open.
 
+## Mountain tiles, shadow coverage and renderer selection
+
+Game revision `43c63b44cb6c2139dfed789d027ad4a09a343355` retained the
+engine pin `372511fa895abc6aeac4bebdc54c1cd5635c143f`. Each optimized suite
+ran twice on the 32 GiB M1 Max with macOS 27.0.1 with limits of 120 seconds
+and 4 GiB process RSS. Nine tests per run completed without skips. The
+registry now has 41 scoped Level 3, six integrated and three experimental entries.
+
+| Scope | Slowest suite (s) | Peak RSS (bytes) |
+| --- | ---: | ---: |
+| Heightfield tiles | 0.11 | 34,734,080 |
+| Directional shadow coverage | 0.22 | 53,133,312 |
+| Technique discovery | 1.15 | 85,131,264 |
+
+- The 5 and 10 metre grids shared a 200 metre edge. After refusing a bad
+  neighbour, 41 seam samples and 82 visits across both directions agreed
+  with the indexed mesh and floor to within 0.000008 m (limit 0.003 m).
+  Passability held along the route. This CPU study excludes presented terrain,
+  mixed corners and streamed road transitions (#78).
+- At street level, two near-view attempts found zero visible receiver pixels
+  on both shadow paths. Moving the receiver and scene together 100 metres up
+  isolated the deck. The six-view offscreen comparison then passed at 9, 17,
+  12.99, 13, 13.01 and 9 metres. Minimum overlap was 1,050 of 1,281 pixels.
+  Bad slices were rejected and the initial mask was reproduced exactly.
+  The reference uses separate fixed coverage with the same rasterizer.
+  Default street visibility and independent physical lighting accuracy remain open (#74).
+- Four vehicle views each exercised a session-local selector. Only matching
+  measurements selected scheduled rendering. Missing evidence and changes to
+  revision, workload or hardware scope selected the explicitly enabled direct
+  path with the expected rejection. All 20 draws matched the direct pixels.
+  Timings include readback and validation. No performance ranking, automatic
+  rollout or shared simulation selection is established (#132).
+
+The separate regional survey on the same pair visited anchors 20 then 21
+and 21 then 20, producing 11 offscreen captures per direction. At 1024 × 576
+the survey reported 38 GPU samples with a median of 67.355 ms and p95 of
+104.776 ms. These are diagnostic samples. No presented timestamps were
+collected and neither core math nor graph presentation qualified.
+
 ## Outstanding evidence
 
 | Capability | Level | Related issue | Next proof |
 | --- | --- | --- | --- |
 | `repository.ai_tool_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | A fresh agent must discover supported APIs and produce a reproducible, independently tested game. Registry enumeration alone cannot show this. |
 | `core_math` | 1 | [#71](https://github.com/mehul0810/aegis-engine/issues/71) | Obtain positive joined display timestamps for both crossing directions and prove collision and camera continuity in a game. |
-| `directional_shadows` | 2 | [#74](https://github.com/mehul0810/aegis-engine/issues/74) | Compare range boundaries and moving casters against a held-out independent shadow reference through cuts. |
 | `render_graph_and_resource_lifetimes` | 1 | [#4](https://github.com/mehul0810/aegis-engine/issues/4) | Join displayed and scheduled frames to a direct reference during resize. Independently trace resource retirement and denial. |
 | `visual_quality_assurance` | 2 | [#184](https://github.com/mehul0810/aegis-engine/issues/184) | Pair the required lab and independent reference route, with approved visual thresholds and intentionally altered output. |
 | `ai_programmatic_game_workflow` | 2 | [#90](https://github.com/mehul0810/aegis-engine/issues/90) | Run the recipe through an independent clean build, playable entry, restart and package with verified pins. |
-| `heightfield_tiles` | 2 | [#78](https://github.com/mehul0810/aegis-engine/issues/78) | Drive a pinned route over both sides of a 2:1 seam. Compare rendering, collision and navigation against shared samples. |
 | `native_snapshot_input` | 2 | [#34](https://github.com/mehul0810/aegis-engine/issues/34) | Test real input routing, focus loss, remapping, queue saturation and reconnect in a foreground consumer. |
 | `native_snapshot_overlay` | 2 | [#89](https://github.com/mehul0810/aegis-engine/issues/89) | Use the native snapshot overlay through a full menu, scaling, cancellation and focus recovery in an independent game. |
 | `skeletal_skinning_and_character_animation` | 2 | [#14](https://github.com/mehul0810/aegis-engine/issues/14) | Bind a reproducible rig, clip and skin to an independent render with reset, contact, deformation and revision evidence. |
 | `production_interactive_4k60_m1_max` | 1 | [#5](https://github.com/mehul0810/aegis-engine/issues/5) | Requires a 3840 by 2160 or larger output at 60 Hz, real display timestamps and the sustained repeated production capture profile. |
-| `qualified_technique_discovery_contract` | 2 | [#132](https://github.com/mehul0810/aegis-engine/issues/132) | Select and execute a qualified technique using a matched receipt. Refuse stale and mismatched records with a working fallback. |
 
 ## Release link regression
 

@@ -107,3 +107,12 @@ See the [17 December functional review](functional-qualification-2026-12-17.md)
 for the exact new scopes, broader implementation notes and outstanding evidence.
 The [inventory command](validation-lab.md#registry-inventory) distinguishes matched
 receipts from those measured on other revisions.
+
+### Supporting implementation paths
+
+When a capability's evidence array includes [the evidence index](evidence-index.json),
+look up that capability ID for its remaining implementation paths. The validator
+reads only this fixed index, with the same 256 KiB, depth and duplicate-key
+checks as the registry. It requires matching IDs and checks the combined list
+of up to 16 implementation paths per capability for containment and existence.
+Qualification records, digests and review decisions remain inline in the registry.

@@ -231,6 +231,26 @@ class CapabilityRegistryTests(unittest.TestCase):
     def test_repository_registry_and_evidence_are_valid(self) -> None:
         self.assertEqual(validator.validate_document(self.document), [])
 
+    def test_evidence_index_preserves_combined_path_limit_and_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / validator.EVIDENCE_INDEX
+            path.parent.mkdir(parents=True)
+            (root / "proof").touch()
+            def check(data: str) -> list[str]:
+                path.write_text(data, encoding="utf-8")
+                errors: list[str] = []
+                validator._validate_index({"scope": ["proof"]}, root, errors)
+                return errors
+
+            self.assertEqual(check('{"scope":["proof"]}'), [])
+            for invalid in ('{}', '{"scope":[]}', '{"scope":["../outside"]}',
+                            '{"scope":["proof"],"scope":["proof"]}', '{"scope":["missing"]}',
+                            json.dumps({"scope": [validator.EVIDENCE_INDEX]}),
+                            json.dumps({"scope": ["proof"] * validator.MAX_EVIDENCE_PATHS}),
+                            " " * (validator.MAX_REGISTRY_BYTES + 1)):
+                self.assertTrue(check(invalid))
+
     def test_only_reviewed_scopes_have_qualification_records(self) -> None:
         reviewed = {
             "fixed_step_simulation_clock", "damped_response3", "static_mesh_and_material_pack",
@@ -251,6 +271,9 @@ class CapabilityRegistryTests(unittest.TestCase):
             "large_world_position_math",
             "generic_scene_render_snapshots",
             "snapshot_working_set",
+            "heightfield_tiles",
+            "directional_shadows",
+            "qualified_technique_discovery_contract",
             "job_system",
             "entity_component_system",
             "material_registry_and_multi_material_assets",

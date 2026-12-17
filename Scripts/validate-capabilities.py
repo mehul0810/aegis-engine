@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "CAPABILITIES.json"
 MAX_REGISTRY_BYTES = 256 * 1024
 MAX_JSON_NESTING_DEPTH = 64
+EVIDENCE_INDEX = "Documentation/development/evidence-index.json"
 MAX_CAPABILITIES = 128
 MAX_EVIDENCE_PATHS = 16
 MAX_ROADMAP_ITEMS = 64
@@ -952,6 +953,31 @@ def _validate_streetpack_limits(street: dict[str, Any], root: Path, errors: list
             errors.append(f"StreetPack registry limit {name} does not match its implementation")
 
 
+def _validate_index(references: dict[str, list[str]], root: Path, errors: list[str]) -> None:
+    """Expand only the fixed repository index, never arbitrary evidence files."""
+    if not references:
+        return
+    path = root / EVIDENCE_INDEX
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root.resolve())
+        if not resolved.is_file():
+            raise ValueError("expected a file")
+    except (OSError, ValueError, RuntimeError) as error:
+        errors.append(f"evidence index: {error}")
+        return
+    index, error = load_registry(resolved)
+    if error or not isinstance(index, dict) or index.keys() != references.keys():
+        errors.append(f"evidence index: {error or 'expected exactly the referencing capability IDs'}")
+        return
+    for key, direct in references.items():
+        paths = index[key]
+        if not isinstance(paths, list) or not paths or EVIDENCE_INDEX in paths:
+            errors.append(f"evidence index: invalid paths for {key}")
+            continue
+        _validate_evidence(direct + paths, root, f"index.{key}", errors)
+
+
 def validate_document(document: Any, root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
@@ -1001,6 +1027,7 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
         return errors
 
     seen: set[str] = set()
+    indexed: dict[str, list[str]] = {}
     qualification_file_budget = {"count": 0, "bytes": 0}
     capability_by_id: dict[str, dict[str, Any]] = {}
     for index, entry in enumerate(capabilities):
@@ -1030,6 +1057,9 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
         if not _is_nonempty_string(entry.get("limitations")):
             errors.append(f"{label}.limitations: expected explicit boundaries")
         _validate_evidence(entry.get("evidence"), root, f"{label}.evidence", errors)
+        paths = entry.get("evidence")
+        if isinstance(identifier, str) and isinstance(paths, list) and EVIDENCE_INDEX in paths:
+            indexed[identifier] = [item for item in paths if item != EVIDENCE_INDEX]
         if type(level) is int and level == 3:
             qualification_id = identifier if isinstance(identifier, str) else label
             _validate_qualification(entry.get("qualification"), qualification_id, root,
@@ -1073,6 +1103,7 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
     for identifier in graph:
         visit(identifier)
 
+    _validate_index(indexed, root, errors)
     roadmap = document.get("implementationRoadmap")
     if not isinstance(roadmap, list) or not 1 <= len(roadmap) <= MAX_ROADMAP_ITEMS:
         errors.append(f"implementationRoadmap: expected 1..{MAX_ROADMAP_ITEMS} entries")
