@@ -4,7 +4,7 @@
     "AegisPhysicsBridge": "Narrow C++ bridge to the pinned Jolt Physics dependency.",
     "AegisPhysics": "Swift physics wrapper and bounded world handles.",
     "AegisPhysicsTests": "Regression tests for the public physics wrapper.",
-    "AegisCore": "Platform-independent simulation, input, world coordinates, streaming, coordinated optional work, and runtime contracts.",
+    "AegisCore": "Platform-independent simulation, input, world coordinates, streaming, coordinated optional work, bounded phase-ordered event dispatch, and runtime contracts.",
     "AegisAssets": "Bounded data-only scene and mesh readers, indexed file and LZFSE range reads, asset validation, catalog APIs and a bounded two-generation checkpoint store.",
     "AegisMetal": "Metal rendering implementation and canonical shader resources.",
     "AegisMetal4Support": "SDK-gated Objective-C bridge for the opt-in Metal 4 diagnostic.",
@@ -160,6 +160,14 @@
       "tests": "Scripts/test-blender-rig-export.py",
       "docs": "Documentation/development/skinned-mesh.md",
       "scope": "Experimental bounded Blender and USD rig export paths. They do not establish a production animation pipeline."
+    },
+    {
+      "topic": "PhaseEvents core and pinned consumer evidence",
+      "status": "Implemented",
+      "entry": "Sources/Core/PhaseEvents.swift",
+      "tests": "Tests/Unit/PhaseEventsTests.swift",
+      "docs": "Documentation/development/phase-ordered-events.md",
+      "scope": "The local test covers the core contract. Independent Monsoon consumer commit b213737701069570d4d20b7e738f8cd0e81a6376 pins AEGIS 886122ea78449ddb47c6f5d8c1b344eff8e0a054 and tests physics-contact to room-objective to bounded audio; the live game loop and physical presentation remain unverified."
     }
   ],
   "emptyDirectoryOverrides": {

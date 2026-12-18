@@ -536,5 +536,11 @@
     "Tests/Unit/TechniqueCatalogTests.swift",
     "Documentation/adr/0144-versioned-technique-discovery-contract.md",
     "Documentation/development/technique-discovery-m1-max-2026-12-06.md"
+  ],
+  "phase_ordered_event_dispatch": [
+    "Sources/Core/PhaseEvents.swift",
+    "Tests/Unit/PhaseEventsTests.swift",
+    "Documentation/development/phase-ordered-events.md",
+    "Documentation/development/repository-map.json"
   ]
 }
