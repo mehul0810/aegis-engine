@@ -73,6 +73,20 @@ enum LivingWorldCheck {
                 wettingRatePerSecond: 2, dryingRatePerSecond: 0.25),
               var street = SurfaceMoisture(configuration: rates, initialWetness: 0),
               var floor = SurfaceMoisture(configuration: rates, initialWetness: 0) else { throw Failure.setup }
+        guard let contacts = PhaseEvents<SurfaceStep.Cue>(maximumEvents: 1, maximumReceivers: 2)
+        else { throw Failure.setup }
+        let pulse = try AudioCueMixer.Clip(monoSamples: [0, 1, 0], sampleRate: 48_000)
+        var mixer = try AudioCueMixer(maximumVoices: 1)
+        var confirmed = [UInt64]()
+        var sounded = [UInt64]()
+        // Subscribe out of phase order to catch accidental insertion-order delivery.
+        _ = try contacts.subscribe(.presentation) { cue in
+            guard confirmed.last == cue.id,
+                  let sound = cue.spatial(height: 0, listener: .zero, listenerRight: [1, 0, 0]),
+                  mixer.play(pulse, spatial: sound, priority: 1) == .started else { return }
+            sounded.append(cue.id)
+        }
+        _ = try contacts.subscribe(.gameplay) { confirmed.append($0.id) }
         var observations = [ReplayStateCheckpoint]()
         for tick: UInt64 in 1...8 {
             let sample = weather.sample(elapsedMilliseconds: tick * 1000).weather
@@ -101,16 +115,24 @@ enum LivingWorldCheck {
                 let cell = cells[progress]
                 if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
                 guard let position = base.offset(by: [Double(progress), 0, 0]),
-                      track.contact(id: tick, grounded: true, at: position, sector: cell, origin: base,
+                      let cue = track.contact(id: tick, grounded: true, at: position, sector: cell, origin: base,
                                     maximumAxisOffsetMeters: 8, heading: 0, material: .stone,
-                                    localWetness: Float(cell == 3 ? floor.wetness : street.wetness), force: 1, footwear: .soft, action: .walk) != nil
+                                    localWetness: Float(cell == 3 ? floor.wetness : street.wetness), force: 1,
+                                    footwear: .soft, action: .walk)
+                else { throw Failure.state }
+                try contacts.enqueue([cue])
+                try contacts.flush()
+                let samples = try mixer.render(frames: 4)
+                guard mixer.activeVoices == 0, samples.allSatisfy({ $0.x == 0 }), samples[1].y > 0
                 else { throw Failure.state }
             }
             observations.append(.init(tick: UInt32(tick), subsystem: "action", value: Int64(action)))
             observations.append(.init(tick: UInt32(tick), subsystem: "crossing", value: Int64(held.first?.agent ?? 0)))
             observations.append(.init(tick: UInt32(tick), subsystem: "position", value: Int64(progress)))
         }
-        guard progress == 5, roster.cell(of: 1) == 3, roster.members.count == 1, held.isEmpty,
+        try contacts.close()
+        guard confirmed == [3, 4, 5, 6, 7], sounded == confirmed,
+              progress == 5, roster.cell(of: 1) == 3, roster.members.count == 1, held.isEmpty,
               observations.suffix(3).first?.value == 2,
               track.marks(relativeTo: base, maximumAxisOffsetMeters: 8)?.map(\.contactID) == [6, 7]
         else { throw Failure.state }
@@ -158,6 +180,6 @@ enum LivingWorldCheck {
               try !page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
               try page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
               page == continuous, page.deltas[3]?.value == 0, page.deltas[1] == .init(cell: 2, value: 3) else { throw Failure.state }
-        print("Living world check passed. 3 sectors, 24 checkpoints, 2 sheltered steps, 3 dormant events.")
+        print("Living world check passed. 3 sectors, 24 checkpoints, 2 sheltered steps, 3 dormant events, 5 spatial cues.")
     }
 }

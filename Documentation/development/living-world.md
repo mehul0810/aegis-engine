@@ -32,3 +32,10 @@ and [world pages](world-state.md). It measures neither visible play nor
 real traffic dynamics. The playback fixture and all actor rules live in the
 sample. Real game routes, physical frame delivery, large crowds, hardware
 pressure and production qualification remain separate gates.
+
+Each confirmed strike enters a one-event `PhaseEvents` queue. Gameplay
+records its ID before presentation admits a spatial cue, despite reversed
+subscription order. A four-frame offline PCM check requires right-only
+output and complete retirement on each step. Both spawn orders must
+deliver strikes 3 through 7 exactly once. This is a synthetic impulse
+check. It does not open an audio device or assess sound quality.
