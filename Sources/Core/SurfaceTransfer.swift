@@ -16,6 +16,10 @@ public struct SurfaceTransfer: Sendable {
     public private(set) var moisture: Float = 0
     public init() {}
 
+    mutating func discardMarks(for contactIDs: Set<UInt64>) {
+        marks.removeAll { $0.contactID.map(contactIDs.contains) ?? false }
+    }
+
     /// Half lives of two seconds on the moving contact and eight on the floor.
     @discardableResult
     public mutating func advance(seconds: Float) -> Bool {

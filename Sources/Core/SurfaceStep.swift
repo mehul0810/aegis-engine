@@ -25,6 +25,10 @@ public struct SurfaceStep: Sendable {
     @discardableResult
     public mutating func advance(seconds: Float) -> Bool { trail.advance(seconds: seconds) }
 
+    mutating func discardMarks(for contactIDs: Set<UInt64>) {
+        trail.discardMarks(for: contactIDs)
+    }
+
     /// Call once per confirmed strike or start of slide. No contact, no cue.
     /// Reject duplicates and malformed samples before advancing variation.
     public mutating func contact(id: UInt64, grounded: Bool, at center: SIMD2<Float>, heading: Float,
