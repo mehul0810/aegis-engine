@@ -257,7 +257,7 @@ enum SnapshotLabScene {
         let mib = 1_024 * 1_024
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 3,
             maximumResourceBytes: 16 * mib, maximumTextures: storefront ? 32 : 8,
-            maximumDrawCalls: storefront ? 12 : 3, maximumRainStreaks: storefront ? 2048 : 0),
+            maximumDrawCalls: storefront ? 13 : 3, maximumRainStreaks: storefront ? 2048 : 0),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
                 maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 272 * mib,
                 maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: 272 * mib,

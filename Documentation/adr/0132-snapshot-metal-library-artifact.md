@@ -13,7 +13,7 @@ The proposed package uses two fixed resources.
 | File | Contract |
 | --- | --- |
 | `SceneSnapshot.metallib` | One library built from the pinned source. The output limit is 8 MiB. The builder reports its SHA-256 for independent pinning. |
-| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records the reviewed shader ABI, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. The current ABI is 6. |
+| `SceneSnapshot.json` | Canonical UTF-8 JSON with sorted keys, two-space indentation and a trailing newline, limited to 4 KiB. Schema 1 records the reviewed shader ABI, target, MSL version, source digest, filename, byte count, library digest and required entry points by stage. See the version history below for the current ABI. |
 
 ## Consumer-owned opt-in resources
 

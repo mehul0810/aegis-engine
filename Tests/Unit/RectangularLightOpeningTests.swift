@@ -22,6 +22,28 @@ final class RectangularLightOpeningTests: XCTestCase {
         return sum * area * step * step / .pi
     }
 
+    func testBoxOcclusionMatchesThreeFaceAreaIntegral() throws {
+        let box = try XCTUnwrap(AxisAlignedDiffuseBlocker(center: .zero, halfExtent: [1, 1, 1]))
+        let point = SIMD3<Double>(2, -3, 2)
+        let axes: [SIMD3<Double>] = [[1,0,0], [0,1,0], [0,0,1]]
+        let normal = simd_normalize(-point)
+        var expected = 0.0
+        for i in 0..<3 {
+            expected += areaReference(center: i == 1 ? -axes[i] : axes[i],
+                u: axes[(i+1)%3], v: axes[(i+2)%3], point: point, normal: normal)
+        }
+        let actual = try XCTUnwrap(box.occlusion(at: SIMD3<Float>(point), normal: SIMD3<Float>(normal)))
+        XCTAssertEqual(Double(actual), expected, accuracy: 0.00003)
+        XCTAssertEqual(box.occlusion(at: SIMD3<Float>(point), normal: SIMD3<Float>(-normal)), 0)
+        XCTAssertNil(box.occlusion(at: .zero, normal: [0,1,0]))
+        XCTAssertNil(box.occlusion(at: [0,1,0], normal: [0,1,0]))
+        XCTAssertNil(box.occlusion(at: [2,2,2], normal: .zero))
+        XCTAssertNil(box.occlusion(at: [2,.nan,2], normal: [0,1,0]))
+        XCTAssertNil(AxisAlignedDiffuseBlocker(center: .zero, halfExtent: [1,-1,1]))
+        XCTAssertNil(AxisAlignedDiffuseBlocker(center: .zero, halfExtent: [1,.infinity,1]))
+        XCTAssertGreaterThan(try XCTUnwrap(box.occlusion(at: [0,-1.001,0], normal: [0,1,0])), 0.99)
+    }
+
     func testMatchesIndependentAreaIntegrationAcrossHorizon() throws {
         let u = SIMD3<Double>(1, 0, 0), v = SIMD3<Double>(0, 1, 0)
         let center = SIMD3<Double>(0, 0, 1)

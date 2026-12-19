@@ -21,11 +21,12 @@ enum WeatherStorefront {
     private static func facade(_ cube: SceneMesh) -> SceneMesh? {
         typealias V = SIMD3<Float>
         enum Finish: Int, CaseIterable {
-            case plaster, enamel, frame, oak, walnut, brass, pearl, lamp, stone, clay
+            case plaster, enamel, frame, oak, walnut, brass, pearl, lamp, stone, clay, shelf
         }
         let colors: [V] = [[0.56,0.47,0.36], [0.025,0.12,0.11], [0.025,0.032,0.036],
                            [0.45,0.20,0.072], [0.16,0.058,0.02], [0.77,0.46,0.16],
-                           [0.78,0.73,0.62], [0.22,0.15,0.08], [0.15,0.16,0.17], [0.39,0.095,0.045]]
+                           [0.78,0.73,0.62], [0.22,0.15,0.08], [0.15,0.16,0.17], [0.39,0.095,0.045],
+                           [0.45,0.20,0.072]]
         var parts: [Finish: [(V,V)]] = [:]
         func block(_ finish: Finish, _ center: V, _ size: V) {
             parts[finish, default: []].append((center, size))
@@ -48,6 +49,7 @@ enum WeatherStorefront {
             block(.lamp, [x,1.56,-1.77], [0.13,0.45,0.05])
         }
         var parcelIndex = 0
+        var shelfContacts = ShelfContacts()
         for x: Float in [-4,0,4] {
             block(.frame, [x,2.36,-2], [3.6,0.06,0.12])
             for i in -3...3 {
@@ -56,7 +58,9 @@ enum WeatherStorefront {
             block(.lamp, [x,2.85,-1.1], [2.7,0.04,0.09])
             block(.walnut, [x,1.4,-4.87], [3.55,2.6,0.12])
             for y: Float in [1.16,1.68,2.2] {
-                block(.oak, [x,y,-4.65], [3.54,0.055,0.48])
+                let shelfCenter = V(x,y,-4.65)
+                block(.shelf, shelfCenter, ShelfContacts.size)
+                var parcels: [AxisAlignedDiffuseBlocker] = []
                 block(.lamp, [x,y-0.036,-4.47], [3.36,0.016,0.028])
                 for i in -2...2 {
                     parcelIndex += 1
@@ -64,9 +68,14 @@ enum WeatherStorefront {
                     let w = Float(5 + (parcelIndex * 3) % 7) * 0.036
                     let depth = Float(6 + parcelIndex % 3) * 0.042
                     let shift = Float((parcelIndex * 3) % 5 - 2) * 0.02
-                    block(parcelIndex.isMultiple(of: 3) ? .clay : .pearl,
-                          [x + Float(i)*0.56 + shift, y + 0.028 + h/2, -4.62], [w,h,depth])
+                    let center = V(x + Float(i)*0.56 + shift, y + 0.028 + h/2, -4.62)
+                    let size = V(w,h,depth)
+                    guard let parcel = AxisAlignedDiffuseBlocker(center: center, halfExtent: size * 0.5)
+                    else { return nil }
+                    parcels.append(parcel)
+                    block(parcelIndex.isMultiple(of: 3) ? .clay : .pearl, center, size)
                 }
+                guard shelfContacts.append(center: shelfCenter, parcels: parcels) else { return nil }
             }
             if x == 0 { continue }
             block(.enamel, [x,0.52,-2.45], [3.6,0.98,0.83])
@@ -113,17 +122,22 @@ enum WeatherStorefront {
         for finish in Finish.allCases {
             guard let boxes = parts[finish] else { continue }
             let start = indices.count
-            for (center,size) in boxes {
+            for (index, box) in boxes.enumerated() {
+                let (center, size) = box
                 guard vertices.count + cube.vertices.count <= SceneMesh.vertexLimit else { return nil }
                 let offset = UInt16(vertices.count)
                 vertices += cube.vertices.map {
-                    .init(position: center + $0.position * size * 0.5, normal: $0.normal, uv: $0.uv)
+                    let uv = finish == .shelf ? ShelfContacts.uv($0.uv, row: $0.normal.y > 0 ? index : 9) : $0.uv
+                    return .init(position: center + $0.position * size * 0.5, normal: $0.normal, uv: uv)
                 }
                 indices += cube.indices.map { offset + $0 }
             }
             let handle = SceneMesh.MaterialHandle(rawValue: UInt16(finish.rawValue))
             let albedo: SceneMesh.BaseColor?
             switch finish {
+            case .shelf:
+                guard let atlas = shelfContacts.texture() else { return nil }
+                albedo = atlas
             case .oak, .walnut: albedo = woodMap
             case .plaster, .stone: albedo = wallMap
             case .pearl, .clay: albedo = parcelMap
@@ -141,6 +155,44 @@ enum WeatherStorefront {
             ranges.append(range)
         }
         return SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: ranges)
+    }
+
+    // Nine fixed receiver strips and one unoccluded strip for vertical faces.
+    // Four guard rows at each edge reduce mip bleed on this camera path.
+    private struct ShelfContacts {
+        static let size = SIMD3<Float>(3.54,0.055,0.48)
+        private var rgba: [UInt8] = []
+
+        static func uv(_ uv: SIMD2<Float>, row: Int) -> SIMD2<Float> {
+            [uv.x, (Float(row * 48 + 4) + 40 * uv.y) / 480]
+        }
+
+        mutating func append(center: SIMD3<Float>, parcels: [AxisAlignedDiffuseBlocker]) -> Bool {
+            guard parcels.count == 5, rgba.count < 9 * 48 * 256 * 4 else { return false }
+            for row in 0..<48 {
+                let v = min(1, max(0, (Float(row) - 3.5) / 40))
+                for column in 0..<256 {
+                    let u = (Float(column) + 0.5) / 256
+                    let receiver = center + Self.size * SIMD3(u-0.5, 0.5, 0.5-v)
+                    var blocked: Float = 0
+                    for parcel in parcels {
+                        guard let amount = parcel.occlusion(at: receiver, normal: [0,1,0]) else { return false }
+                        // Angular coverage may overlap. Use the strongest single
+                        // blocker as a lower bound rather than summing shadows.
+                        blocked = max(blocked, amount)
+                    }
+                    let tone = UInt8(215 * pow(1 - blocked * 0.96, 1/2.2))
+                    rgba += [tone, tone, tone, 255]
+                }
+            }
+            return true
+        }
+
+        func texture() -> SceneMesh.BaseColor? {
+            guard rgba.count == 9 * 48 * 256 * 4 else { return nil }
+            return SceneMesh.BaseColor(width: 256, height: 480,
+                rgba: rgba + Array(repeating: [215,215,215,255] as [UInt8], count: 48 * 256).flatMap { $0 })
+        }
     }
 
     private static func pavement() -> SceneMesh? {

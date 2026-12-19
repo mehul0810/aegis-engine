@@ -107,7 +107,7 @@ blue retain their original meanings. Maps use the existing linear mip
 chain and filtered sample. No additional shader lookup or texture slot
 is required. See [snapshot ABI 8](../adr/0132-snapshot-metal-library-artifact.md).
 
-This original sample uses two meshes, 11 draws, eight warm local lights
+This original sample uses two meshes, 12 opaque draws, eight warm local lights
 and a 16 MiB logical renderer limit. Its 960×540 checks compare clear,
 storm without film, storm with film, uniform exposure and a night lighting
 control. Compare the central 160 columns at rows 340–349 for shelter and
@@ -128,7 +128,7 @@ readback does not qualify continuous gameplay or a physical display.
 The same storefront switch enables two extra night captures, `rain.png`
 and `rainNext.png`, separated by a simulated 1/60 second. The original
 seven images isolate surface wetness from precipitation. At full intensity
-the lab submits 2,048 streaks in one additional draw (12 total), falling
+the lab submits 2,048 streaks in one additional draw (13 total), falling
 four metres in half a second outside the awning. The shader clips against
 opaque depth. The dry and interior controls must match exactly with and
 without precipitation. Repeating a full fall must return identical pixels.
@@ -143,3 +143,19 @@ is two triangles. An insufficient streak or draw budget fails before encoding.
 
 This is a local visual effect with an authored shelter boundary. It does
 not detect roofs, generate splashes, simulate wind or model scattering.
+
+### Shelf contacts
+
+`AxisAlignedDiffuseBlocker` measures the fraction of uniform diffuse light
+blocked by one local axis-aligned box. Only faces visible from an exterior
+point contribute. The existing rectangular cosine integral clips them to
+the receiving hemisphere. Invalid normals and points on or inside the box
+return nil.
+
+The storefront bakes a 256×480 base-color atlas at setup. Each of nine
+shelves checks five fixed parcels per texel in its 256×48 strip, including
+padding. One extra strip covers the other faces. The strongest single
+occluder is a lower bound on combined coverage. This approximation also
+darkens direct diffuse color. It cannot track moved parcels or individual
+lamps. The regression compares the three-face result with independent
+numerical area integration to an absolute tolerance of 0.00003.
