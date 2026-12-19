@@ -48,6 +48,31 @@ final class WheelDrivetrainTests: XCTestCase {
         XCTAssertEqual(wheel.angularVelocity, 0)
     }
 
+    func testSeatChoosesFirstClearExitAndRetainsOccupantOnQueryFailure() {
+        enum Query: Error { case stale }
+        var seat = VehicleSeat()
+        let left: SIMD3<Float> = [-1, 0, 0]
+        let right = -left
+        XCTAssertTrue(seat.enter())
+        for invalid in [[left, [Float.nan, 0, 0]], [left, .zero], [left, left * 3], Array(repeating: left, count: 9)] {
+            XCTAssertNil(seat.exit(candidates: invalid, maximumDistance: 2) { _ in
+                XCTFail("Invalid list reached collision query")
+                return true
+            })
+        }
+        XCTAssertThrowsError(try seat.exit(candidates: [left], maximumDistance: 2) { _ in throw Query.stale })
+        XCTAssertNil(seat.exit(candidates: [left, right], maximumDistance: 2) { _ in false })
+        XCTAssertEqual(seat.state, .occupied)
+        var checked: [SIMD3<Float>] = []
+        XCTAssertEqual(seat.exit(candidates: [left, right, [0, 0, 1]], maximumDistance: 1) {
+            checked.append($0)
+            return $0 == right
+        }, right)
+        XCTAssertEqual(checked, [left, right])
+        XCTAssertEqual(seat.state, .empty)
+        XCTAssertNil(seat.exit(candidates: [right], maximumDistance: 1) { _ in true })
+    }
+
     func testSeatRejectsBlockedExitAndDuplicateTransitions() {
         var seat = VehicleSeat()
         XCTAssertFalse(seat.exit(clearance: true))

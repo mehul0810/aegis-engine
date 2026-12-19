@@ -101,6 +101,25 @@ public struct VehicleSeat: Sendable {
         return true
     }
 
+    /// Try up to eight game-authored offsets, in preference order, in the
+    /// current vehicle frame (metres). The caller checks the swept path and
+    /// landing pose against the same collision snapshot. Throw on query failure.
+    /// Refusal or a throw leaves the occupant in place.
+    public mutating func exit(candidates: [SIMD3<Float>], maximumDistance: Float,
+                              isClear: (SIMD3<Float>) throws -> Bool) rethrows -> SIMD3<Float>? {
+        guard state == .occupied, (1...8).contains(candidates.count),
+              maximumDistance.isFinite, maximumDistance > 0,
+              candidates.allSatisfy({ offset in
+                  let length = simd_length(SIMD3<Double>(offset))
+                  return length > 0 && length <= Double(maximumDistance)
+              }) else { return nil }
+        for offset in candidates where try isClear(offset) {
+            state = .empty
+            return offset
+        }
+        return nil
+    }
+
     @discardableResult public mutating func exit(clearance: Bool) -> Bool {
         guard state == .occupied, clearance else { return false }
         state = .empty

@@ -40,6 +40,18 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(try run(friction: 1, steering: 0, brake: false).z, dry.z, accuracy: 0.02)
     }
 
+    func testExitSkipsBlockedSideUsingLiveCapsuleQueries() throws {
+        let world = try PhysicsWorld(maxBodies: 1)
+        _ = try world.createBox(position: [2, 1, 0], halfExtent: [0.5, 1, 0.5], motion: .stationary)
+        var seat = VehicleSeat()
+        XCTAssertTrue(seat.enter())
+        let exit = try seat.exit(candidates: [[2, 0, 0], [-2, 0, 0]], maximumDistance: 2) {
+            try world.isCapsuleClear(feet: $0, radius: 0.3, cylinderHalfHeight: 0.5)
+        }
+        XCTAssertEqual(exit, [-2, 0, 0])
+        XCTAssertEqual(seat.state, .empty)
+    }
+
     func testExitUsesWorldCapsuleClearance() throws {
         let world = try PhysicsWorld(maxBodies: 1)
         _ = try world.createBox(position: [2, 1, 0], halfExtent: [0.5, 1, 0.5], motion: .stationary)
