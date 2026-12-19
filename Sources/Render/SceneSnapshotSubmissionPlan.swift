@@ -23,6 +23,7 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
     public let maximumInstances: Int
     public let maximumTextures: Int
     public let maximumDrawCalls: Int
+    public let maximumRainStreaks: Int
     /// Logical bytes in mesh buffers, texture mip texels and three in-flight transform buffers.
     /// Driver metadata and pipeline-state allocations are excluded.
     public let maximumResourceBytes: Int
@@ -37,7 +38,15 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
 
     public init?(maximumMeshes: Int, maximumInstances: Int, maximumResourceBytes: Int,
                  maximumTextures: Int = 2_048, maximumDrawCalls: Int = 4_096) {
-        guard (1...Self.maximumMeshCount).contains(maximumMeshes),
+        self.init(maximumMeshes: maximumMeshes, maximumInstances: maximumInstances,
+                  maximumResourceBytes: maximumResourceBytes, maximumTextures: maximumTextures,
+                  maximumDrawCalls: maximumDrawCalls, maximumRainStreaks: 0)
+    }
+
+    public init?(maximumMeshes: Int, maximumInstances: Int, maximumResourceBytes: Int,
+                 maximumTextures: Int, maximumDrawCalls: Int, maximumRainStreaks: Int) {
+        guard (0...SceneRainVolume.maximumStreaks).contains(maximumRainStreaks),
+              (1...Self.maximumMeshCount).contains(maximumMeshes),
               (0...Self.maximumInstanceCount).contains(maximumInstances),
               (0...Self.maximumTextureCount).contains(maximumTextures),
               (0...Self.maximumDrawCallCount).contains(maximumDrawCalls),
@@ -46,6 +55,7 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
         self.maximumInstances = maximumInstances
         self.maximumTextures = maximumTextures
         self.maximumDrawCalls = maximumDrawCalls
+        self.maximumRainStreaks = maximumRainStreaks
         self.maximumResourceBytes = maximumResourceBytes
     }
 }

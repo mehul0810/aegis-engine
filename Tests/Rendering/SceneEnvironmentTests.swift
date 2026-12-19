@@ -16,7 +16,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let rowBytes = 256
 
         init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false,
-             mask: UInt8? = nil) throws {
+             mask: UInt8? = nil, budget: SceneSnapshotRendererBudget = .standard) throws {
             let vertices = [
                 SceneMesh.Vertex(position: [-2, -2, 0], normal: normal),
                 SceneMesh.Vertex(position: [2, -2, 0], normal: normal),
@@ -30,7 +30,7 @@ final class SceneEnvironmentTests: XCTestCase {
                                                metallicRoughness: pbr ? .init(metallic: 0, roughness: 0.9) : nil,
                                                metallicRoughnessMap: map))
             renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
-                meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)])
+                meshes: [.init(identifier: SceneRenderIdentifier(rawValue: 4)!, mesh: mesh)], budget: budget)
             targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .rgba16Float,
                                                         width: 17, height: 17, allocationBudgetBytes: 1_048_576)
             readback = try XCTUnwrap(device.makeBuffer(length: 256 * 17, options: .storageModeShared))
@@ -81,7 +81,8 @@ final class SceneEnvironmentTests: XCTestCase {
     }
 
     private func snapshot(origin: WorldPosition, views: [SceneRenderView], lights: [SceneLocalLight] = [],
-                          atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:]) throws -> RenderSceneSnapshot {
+                          atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                          rain: SceneRainVolume? = nil) throws -> RenderSceneSnapshot {
         let pose = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -3])),
                                                 orientation: .identity))
         let instance = SceneRenderInstance(identifier: id(2), entityIdentifier: id(3), meshIdentifier: id(4),
@@ -89,7 +90,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
                                                               maximumLogicalBytes: 1_048_576))
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: views,
-            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres))
+            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain))
     }
 
     func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {
@@ -270,6 +271,62 @@ final class SceneEnvironmentTests: XCTestCase {
                 XCTAssertNotEqual(try sample(plain, 0, false), try sample(plain, 0.75, false))
             }
         }
+    }
+
+    func testRainVolumeBoundsAndSnapshotPayload() throws {
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        func rain(_ span: Double, phase: Float = 0, strength: Float = 1, count: Int = 1) -> SceneRainVolume? {
+            SceneRainVolume(minimum: origin, maximum: WorldPosition(meters: [span, 2, 3])!,
+                            phase: phase, intensity: strength, streaks: count)
+        }
+        XCTAssertEqual(try XCTUnwrap(rain(2, phase: 1)), try XCTUnwrap(rain(2)))
+        XCTAssertNil(rain(-1))
+        XCTAssertNil(rain(129))
+        XCTAssertNil(rain(2, phase: .nan))
+        XCTAssertNil(rain(2, strength: .infinity))
+        XCTAssertNil(rain(2, count: 4097))
+        XCTAssertNil(rain(2, count: 0))
+        func scene(_ field: SceneRainVolume?, bytes: Int) -> RenderSceneSnapshot? {
+            let limits = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
+                                                   maximumLogicalBytes: bytes)!
+            return RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: [camera],
+                                       instances: [], budget: limits, localLights: nil, rain: field)
+        }
+        let valid = try XCTUnwrap(rain(2, count: 4096))
+        let minimum = try XCTUnwrap(scene(nil, bytes: 8192)).logicalElementByteCount + MemoryLayout<SceneRainVolume>.stride
+        XCTAssertNil(scene(valid, bytes: minimum - 1))
+        XCTAssertNil(scene(try XCTUnwrap(rain(110)), bytes: minimum))
+        XCTAssertNotNil(scene(valid, bytes: minimum))
+    }
+
+    func testDepthTestedRainRejectsOverBudgetAndRecovers() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        func budget(_ draws: Int) throws -> SceneSnapshotRendererBudget {
+            try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1, maximumInstances: 1,
+                maximumResourceBytes: 1 << 20, maximumTextures: 0, maximumDrawCalls: draws,
+                maximumRainStreaks: 512))
+        }
+        func rain(_ z: Double, count: Int = 512, mask: UInt64 = 1) throws -> RenderSceneSnapshot {
+            let field = try XCTUnwrap(SceneRainVolume(minimum: WorldPosition(meters: [-0.3,-0.3,z])!,
+                maximum: WorldPosition(meters: [0.3,0.3,z+0.5])!, phase: 0.25,
+                intensity: 1, streaks: count, visibilityMask: mask))
+            return try snapshot(origin: origin, views: [camera], rain: field)
+        }
+        let limited = try Harness(device: device, budget: budget(1))
+        XCTAssertThrowsError(try limited.render(rain(-2), view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .tooManyDrawCalls(actual: 2, limit: 1))
+        }
+        let harness = try Harness(device: device, budget: budget(2))
+        let dry = try harness.render(snapshot(origin: origin, views: [camera]), view: id(1)).0
+        XCTAssertThrowsError(try harness.render(rain(-2, count: 513), view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidBudget)
+        }
+        XCTAssertEqual(try harness.render(rain(-4), view: id(1)).0, dry)
+        XCTAssertEqual(try harness.render(rain(-2, mask: 2), view: id(1), layers: 1).0, dry)
+        XCTAssertNotEqual(try harness.render(rain(-2), view: id(1)).0, dry)
     }
 
     func testRendererRejectsSubnormalEmitterRangeBeforeEncoding() throws {

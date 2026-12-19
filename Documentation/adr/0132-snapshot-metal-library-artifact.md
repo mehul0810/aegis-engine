@@ -164,3 +164,13 @@ preserves its full response. Unmapped surfaces and missing maps have full
 exposure. This modulates both the substrate and the optional water film.
 Older callers keep their original behavior. Rebuild both files together
 because an older library would silently ignore authored shelter.
+
+## ABI 9 and optional precipitation
+
+The library includes `street_rain_vertex` and `street_rain_fragment`.
+Rebuild the artifact pair even for callers that leave precipitation off.
+The renderer only creates the additional pipeline when the caller reserves
+a positive streak budget. That opt-in also requires the library for empty
+mesh lists. The rain draw runs last inside the existing opaque encoder.
+It reads depth before the attachment is discarded, writes no depth and
+blends RGB only. This avoids an additional depth store or full-size target.

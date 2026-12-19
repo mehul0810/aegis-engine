@@ -78,6 +78,7 @@ public final class SceneSnapshotRenderer {
     private let meshTriangleCounts: [SceneRenderIdentifier: Int]
     private let meshBoundingRadii: [SceneRenderIdentifier: Double]
     private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
+    private let rainPipeline: SceneRainPipeline?
     private let depthState: any MTLDepthStencilState
     private let materialTextureSampler: (any MTLSamplerState)?
     private let frameBuffers: [any MTLBuffer]
@@ -214,7 +215,7 @@ public final class SceneSnapshotRenderer {
         self.materialTextureSampler = materialTextureSampler
 
         let library: (any MTLLibrary)?
-        if meshInputs.isEmpty {
+        if meshInputs.isEmpty && budget.maximumRainStreaks == 0 {
             library = nil
             shaderLibrarySelection = nil
         } else {
@@ -230,6 +231,11 @@ public final class SceneSnapshotRenderer {
             }
         }
 
+        if budget.maximumRainStreaks > 0, let library {
+            rainPipeline = try SceneRainPipeline(device: device, library: library, format: color)
+        } else {
+            rainPipeline = nil
+        }
         var statistics = SceneMeshPipelineStatistics()
         var pipelines: [SnapshotMaterialPipelineKey: any MTLRenderPipelineState] = [:]
         var resourcesByIdentifier: [SceneRenderIdentifier: MeshResources] = [:]
@@ -498,6 +504,24 @@ public final class SceneSnapshotRenderer {
             throw SceneSnapshotRendererError.invalidRenderTarget
         }
 
+        var precipitation: SceneRainPipeline.Draw?
+        if let rain = snapshot.rain, rain.intensity > 0,
+           rain.visibilityMask & layerMask & plan.view.visibilityMask != 0 {
+            guard let rainPipeline, rain.streaks <= budget.maximumRainStreaks else {
+                throw SceneSnapshotRendererError.invalidBudget
+            }
+            guard plan.drawCalls < budget.maximumDrawCalls else {
+                throw SceneSnapshotRendererError.tooManyDrawCalls(actual: plan.drawCalls + 1,
+                                                                  limit: budget.maximumDrawCalls)
+            }
+            let view = plan.view
+            guard let low = rain.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                  let high = rain.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters)
+            else { throw SceneSnapshotRendererError.invalidView }
+            precipitation = SceneRainPipeline.Draw(pipeline: rainPipeline, count: rain.streaks,
+                minimumPhase: SIMD4(low, rain.phase), extentIntensity: SIMD4(high - low, rain.intensity),
+                viewport: [Float(color.width), Float(color.height)])
+        }
         let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
@@ -581,15 +605,16 @@ public final class SceneSnapshotRenderer {
                 )
             }
         }
+        precipitation?.encode(encoder)
         encoder.endEncoding()
         if tracksLOD { previousLOD = plan.lodSelections }
         return SceneSnapshotRenderStatistics(frameIdentifier: snapshot.frameIdentifier,
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
                                              submittedLocalLights: plan.environment.lightCount,
-                                             drawCalls: plan.drawCalls,
+                                             drawCalls: plan.drawCalls + (precipitation == nil ? 0 : 1),
                                              usedCameraIndex: plan.usedCameraIndex,
-                                             submittedTriangles: plan.groups.reduce(0) { total, group in
+                                             submittedTriangles: plan.groups.reduce(2 * (precipitation?.count ?? 0)) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]
                                                      * group.instanceRange.count
                                              })

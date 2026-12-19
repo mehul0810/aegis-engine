@@ -27,11 +27,11 @@ func verifyWeatherMetal() throws {
     else { throw SceneSnapshotRendererError.resourceAllocation }
 
     func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
-                masked: Bool = true, night: Bool = false, approach: Double = 0) throws -> Data {
+                masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil) throws -> Data {
         let aspect = Float(width) / Float(height)
         let snapshot = storefront
             ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: 1, time: time,
-                                                  film: film, masked: masked, night: night, approach: approach)
+                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime)
             : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: 1,
                                            elapsedSeconds: time, weather: true, waterFilm: film)
         guard let scene = snapshot else { throw SnapshotLabSceneError.invalidFixture }
@@ -89,6 +89,14 @@ func verifyWeatherMetal() throws {
         guard threshold != storm, inside != threshold,
               try render(8, false, approach: 1) == inside,
               try render(8, true) == storm else { throw SnapshotLabSceneError.invalidFixture }
+        let falling = try render(8, true, night: true, rainTime: 0)
+        let later = try render(8, true, night: true, rainTime: 1.0/60)
+        guard falling != night, falling != later,
+              try render(8, true, night: true, rainTime: 0.5) == falling,
+              try render(0, true, rainTime: 0.25) == clear,
+              try render(8, true, approach: 1, rainTime: 0.25) == inside
+        else { throw SnapshotLabSceneError.invalidFixture }
+        captures += [("rain", falling), ("rainNext", later)]
         captures += [("uniform", uniform), ("night", night), ("threshold", threshold), ("inside", inside)]
     } else {
         let withSky = try render(0, false, skyEnabled: true)

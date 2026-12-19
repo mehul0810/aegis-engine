@@ -16,6 +16,53 @@ struct Camera {
     float4 textureFootprintScale;
 };
 
+// One deterministic vertical fall per instance. Clip each trail to the authored
+// volume and cap its projected length so near-camera work stays bounded.
+struct RainVertex {
+    float4 position [[position]];
+    float2 uv;
+    float opacity;
+};
+
+static float rain_random(uint seed) {
+    seed ^= seed >> 16;
+    seed *= 0x7feb352du;
+    seed ^= seed >> 15;
+    seed *= 0x846ca68bu;
+    seed ^= seed >> 16;
+    return float(seed >> 8) * (1.f / 16777216.f);
+}
+
+vertex RainVertex street_rain_vertex(uint id [[vertex_id]], uint drop [[instance_id]],
+        constant float4 *field [[buffer(0)]], constant Camera &camera [[buffer(2)]]) {
+    float3 unit = float3(rain_random(drop*3+1), 1.f-fract(rain_random(drop*3+2)+field[0].w),
+                         rain_random(drop*3+3));
+    float3 head = field[0].xyz + unit * field[1].xyz;
+    float lengthMeters = min(0.12f, (1.f-unit.y)*field[1].y);
+    float4 a = camera.viewProjection * float4(head,1);
+    float4 b = a + camera.viewProjection[1] * lengthMeters;
+    if (!all(isfinite(a)) || !all(isfinite(b)) || min(a.w,b.w) < 0.45f)
+        return {float4(0,0,-1,1),float2(0),0};
+    float2 viewport = field[2].xy;
+    float2 span = (b.xy/b.w - a.xy/a.w) * viewport * 0.5f;
+    float pixels = length(span);
+    if (!isfinite(pixels) || pixels < 0.25f)
+        return {float4(0,0,-1,1),float2(0),0};
+    const float2 corners[6] = { {-1,0},{1,0},{1,1},{-1,0},{1,1},{-1,1} };
+    float2 uv = corners[id];
+    float2 side = float2(-span.y, span.x) / pixels;
+    float t = uv.y * min(1.f, 64.f / pixels);
+    float3 ndc = mix(a.xyz/a.w, b.xyz/b.w, t);
+    ndc.xy += side * uv.x * 1.8f / viewport;
+    float opacity = field[1].w * smoothstep(0.45f,1.f,a.w) * min(0.26f,0.52f/a.w);
+    return {float4(ndc,1),uv,opacity};
+}
+
+fragment float4 street_rain_fragment(RainVertex in [[stage_in]]) {
+    float alpha = in.opacity * (1.f-abs(in.uv.x)) * (1.f-in.uv.y);
+    return float4(0.67f,0.78f,0.88f,alpha);
+}
+
 static bool hasConfiguredDirectionalLight(constant Camera &camera) {
     return camera.directionalLightDirection.w > 0.5f;
 }

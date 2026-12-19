@@ -205,7 +205,8 @@ enum WeatherStorefront {
     }()
 
     static func snapshot(viewID: SceneRenderIdentifier, aspect: Float, frame: UInt64,
-                         sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double) -> RenderSceneSnapshot? {
+                         sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
+                         rain: SceneRainVolume?) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = 4.3 - 7.05 * approach
         let camera = SceneCameraPose(position: WorldPosition(meters: [0,1.6,z])!,
@@ -229,6 +230,6 @@ enum WeatherStorefront {
                                 previousPose: pose, currentPose: pose)
         }
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
-            instances: instances, budget: budget, localLights: lighting, atmospheres: [viewID: atmosphere])
+            instances: instances, budget: budget, localLights: lighting, atmospheres: [viewID: atmosphere], rain: rain)
     }
 }

@@ -57,18 +57,18 @@ enum SceneSnapshotShaderLibraryLoader {
     static let maximumLibraryBytes = 8 * 1024 * 1024
     static let maximumManifestBytes = 4 * 1024
     static let schemaVersion = 1
-    static let shaderABI = 8
+    static let shaderABI = 9
     static let metalTarget = "air64-apple-macos14.0"
     static let language = "metal3.1"
     // Update these pins alongside the offline builder when shader sources or its Metal toolchain change.
-    static let sourceSHA256 = "c4b9478bfd41855a2b6a1660dedfa2cd4e67266b43de804f23f6fc7a14478b1c"
-    static let librarySHA256 = "147beb2e6ba12c26c12ea921bfffc380fb809b3d7905472e9ac66e0ba4443866"
+    static let sourceSHA256 = "8b3c4d498797726d8f8a208418c5244a125c30cfc36b654a7972704c97e35d6d"
+    static let librarySHA256 = "958a0145e8f3e6114d186ffa265d3597af6459f359d07a1974ddfa23df264959"
     static let requiredFunctions = [
-        "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_tangent"],
+        "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_tangent", "street_rain_vertex"],
         "fragment": [
             "street_snapshot_fragment", "street_snapshot_fragment_hdr", "street_snapshot_fragment_material",
             "street_snapshot_fragment_textured", "street_snapshot_fragment_textured_hdr",
-            "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped",
+            "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment",
         ],
     ]
 

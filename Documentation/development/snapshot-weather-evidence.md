@@ -122,3 +122,24 @@ The exposure map represents authored shelter and surface variation.
 It does not simulate falling rain, runoff, local light occlusion or
 reflections of scene geometry. The fixture is diagnostic art. Offscreen
 readback does not qualify continuous gameplay or a physical display.
+
+### Falling rain
+
+The same storefront switch enables two extra night captures, `rain.png`
+and `rainNext.png`, separated by a simulated 1/60 second. The original
+seven images isolate surface wetness from precipitation. At full intensity
+the lab submits 2,048 streaks in one additional draw (12 total), falling
+four metres in half a second outside the awning. The shader clips against
+opaque depth. The dry and interior controls must match exactly with and
+without precipitation. Repeating a full fall must return identical pixels.
+
+Supply one `SceneRainVolume` per snapshot and reserve `maximumRainStreaks`
+in the renderer budget. The default is zero. A volume spans 0.5–128 metres
+per axis in a game-selected world location. Each selected view must resolve
+both corners inside its local coordinate budget. Up to 4,096 streaks use
+the caller's phase, intensity and visibility mask. The GPU derives vertical
+trails from deterministic seeds and caps length at 64 pixels. Each streak
+is two triangles. An insufficient streak or draw budget fails before encoding.
+
+This is a local visual effect with an authored shelter boundary. It does
+not detect roofs, generate splashes, simulate wind or model scattering.

@@ -330,6 +330,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     public let lightsByView: [SceneRenderIdentifier: [SceneViewLocalLight]]
     /// An omitted entry preserves the renderer's original fog. An explicit neutral entry disables it.
     public let atmospheres: [SceneRenderIdentifier: SceneAtmosphere]
+    public let rain: SceneRainVolume?
     /// Logical element payload only; array capacity, temporary validation scratch, referenced assets,
     /// and driver/GPU memory are excluded. Snapshot budgets cap instance count before scratch allocation.
     public let logicalElementByteCount: Int
@@ -348,6 +349,17 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
                  budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
                  atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
                  maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView) {
+        self.init(frameIdentifier: frameIdentifier, interpolationAlpha: interpolationAlpha,
+                  views: views, instances: instances, budget: budget, localLights: localLights,
+                  atmospheres: atmospheres, maximumLightsPerView: maximumLightsPerView, rain: nil)
+    }
+
+    public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
+                 views: [SceneRenderView], instances: [SceneRenderInstance],
+                 budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
+                 atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                 maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
+                 rain: SceneRainVolume?) {
         guard interpolationAlpha.isFinite, (0...1).contains(interpolationAlpha),
               (1...budget.maximumViews).contains(views.count),
               atmospheres.count <= views.count,
@@ -372,6 +384,15 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         // At most 16 atmospheres and 16 × 32 selected lights. Count each retained copy.
         let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
         var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
+        if let rain {
+            payload += MemoryLayout<SceneRainVolume>.stride
+            for view in views where rain.visibilityMask & view.visibilityMask != 0 {
+                guard let low = rain.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      let high = rain.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      (0..<3).allSatisfy({ (0.5...128).contains(high[$0] - low[$0]) }) else { return nil }
+            }
+        }
+        self.rain = rain
         guard payload <= budget.maximumLogicalBytes else { return nil }
         var selections: [SceneRenderIdentifier: [SceneViewLocalLight]] = [:]
         if let localLights {

@@ -32,7 +32,8 @@ enum SnapshotLabScene {
                 if storefront {
                     return storefrontSnapshot(aspect: aspect, frame: frame, time: elapsed, film: true,
                                               masked: true, night: false,
-                                              approach: 0.5 - 0.5 * cos(elapsed * .pi / 8))
+                                              approach: 0.5 - 0.5 * cos(elapsed * .pi / 8),
+                                              rainTime: elapsed)
                 }
                 return makeSnapshot(aspectRatio: aspect, frameIdentifier: frame, elapsedSeconds: elapsed, weather: weather)
             }
@@ -212,11 +213,15 @@ enum SnapshotLabScene {
     }()
 
     /// Sample the 16-second cycle from elapsed time so rounding never accumulates between frames.
-    private static func weatherAtmosphere(_ elapsed: Double, waterFilm: Bool) -> SceneAtmosphere? {
+    private static func weatherState(_ elapsed: Double) -> EnvironmentState {
         let phase = elapsed.truncatingRemainder(dividingBy: 16)
         let transition = phase < 8 ? weatherTransitions.toStorm : weatherTransitions.toClear
         let local = phase < 8 ? phase : phase - 8
-        let state = transition.sample(elapsedMilliseconds: UInt64((local * 1000).rounded(.down)))
+        return transition.sample(elapsedMilliseconds: UInt64((local * 1000).rounded(.down)))
+    }
+
+    private static func weatherAtmosphere(_ elapsed: Double, waterFilm: Bool) -> SceneAtmosphere? {
+        let state = weatherState(elapsed)
         guard let sky = weatherProfile.sample(state: state, outdoorExposure: 1, daylight: 1) else { return nil }
         return SceneAtmosphere(linearHazeColor: sky.linearHazeColor, extinctionPerMeter: sky.extinctionPerMeter,
                                wetness: sky.wetness, reflectsWetSurfaces: waterFilm, usesHazeBackground: true)
@@ -232,17 +237,27 @@ enum SnapshotLabScene {
     }()
 
     static func storefrontSnapshot(aspect: Float, frame: UInt64, time: Double, film: Bool,
-                                   masked: Bool, night: Bool, approach: Double) -> RenderSceneSnapshot? {
+                                   masked: Bool, night: Bool, approach: Double, rainTime: Double?) -> RenderSceneSnapshot? {
         guard time.isFinite, time >= 0, let sky = weatherAtmosphere(time, waterFilm: film) else { return nil }
+        var rain: SceneRainVolume?
+        if let rainTime {
+            guard rainTime.isFinite, rainTime >= 0,
+                  let field = SceneRainVolume(minimum: WorldPosition(meters: [-6,0,-0.3])!,
+                    maximum: WorldPosition(meters: [6,4,4.5])!,
+                    phase: Float(rainTime.truncatingRemainder(dividingBy: 0.5) * 2),
+                    intensity: Float(weatherState(time).weather.rainPermille) / 1000, streaks: 2048)
+            else { return nil }
+            rain = field
+        }
         return WeatherStorefront.snapshot(viewID: viewID, aspect: aspect, frame: frame,
-                                          sky: sky, masked: masked, night: night, approach: approach)
+                                          sky: sky, masked: masked, night: night, approach: approach, rain: rain)
     }
 
     static func makeWeatherWorkingSet(storefront: Bool = false) throws -> NativeSceneSnapshotWorkingSet {
         let mib = 1_024 * 1_024
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 3,
             maximumResourceBytes: 16 * mib, maximumTextures: storefront ? 32 : 8,
-            maximumDrawCalls: storefront ? 11 : 3),
+            maximumDrawCalls: storefront ? 12 : 3, maximumRainStreaks: storefront ? 2048 : 0),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
                 maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 272 * mib,
                 maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: 272 * mib,

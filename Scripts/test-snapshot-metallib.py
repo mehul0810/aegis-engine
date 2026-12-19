@@ -114,7 +114,8 @@ class SnapshotLibraryTests(unittest.TestCase):
         result = self.check_copy(env={**os.environ, "PATH": ""})
         self.assertEqual(result.returncode, 0, result.stderr)
         functions = json.loads((self.copy / MANIFEST).read_bytes())["requiredFunctions"]
-        renderer = (ROOT / "Sources/Render/SceneSnapshotRenderer.swift").read_text()
+        renderer = "\n".join((ROOT / "Sources/Render" / source).read_text() for source in
+                             ("SceneSnapshotRenderer.swift", "SceneRainPipeline.swift"))
         loader = LOADER.read_text()
         selected = set(re.findall(r'"(street_[a-z_]+)"', renderer))
         self.assertEqual(set(functions["vertex"] + functions["fragment"]), selected)
