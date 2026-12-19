@@ -75,6 +75,27 @@ final class PoseSearchTests: XCTestCase {
         XCTAssertFalse(motion.player.isTransitioning)
     }
 
+    func testAcceptedTravelKeepsPhaseAcrossBlockedAndSplitSteps() throws {
+        var motion = try search()
+        try motion.select(displacementXZ: [0, 1], contact: .left, trajectoryWeight: 1, fadeSeconds: 0.5)
+        XCTAssertTrue(motion.advance(seconds: 0.5, distanceMetres: 0, metresPerCycle: 2))
+        XCTAssertFalse(motion.player.isTransitioning)
+        XCTAssertEqual(motion.player.timeSeconds, 0.25)
+        let pose = motion.player.pose.locals
+        XCTAssertFalse(motion.advance(seconds: 0, distanceMetres: 1, metresPerCycle: 2))
+        XCTAssertFalse(motion.advance(seconds: 1, distanceMetres: 1, metresPerCycle: 0))
+        XCTAssertEqual(motion.player.pose.locals, pose)
+        var split = motion
+        XCTAssertTrue(motion.advance(seconds: 0.5, distanceMetres: 1, metresPerCycle: 2))
+        for _ in 0..<4 {
+            XCTAssertTrue(split.advance(seconds: 0.125, distanceMetres: 0.25, metresPerCycle: 2))
+        }
+        XCTAssertEqual(motion.player.timeSeconds, 0.75)
+        XCTAssertEqual(split.player.pose.locals, motion.player.pose.locals)
+        XCTAssertTrue(motion.advance(seconds: 1, distanceMetres: 1, metresPerCycle: 2))
+        XCTAssertEqual(motion.player.timeSeconds, 1)
+    }
+
     func testTieOrderAndAdmissionFailures() throws {
         for reversed in [true, false] {
             var motion = try search(reversed: reversed)

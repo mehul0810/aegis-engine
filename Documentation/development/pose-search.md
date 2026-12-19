@@ -41,3 +41,10 @@ four interrupted selections, valid skinning matrices during playback and
 recovery after an unavailable contact. These in-place clips use pose-only
 scoring with authored support labels. This checks the playback contract.
 It does not verify ground contact visually or qualify a production actor.
+
+Use `advance(seconds:distanceMetres:metresPerCycle:)` for travel-driven
+playback. Pass accepted distance after collision resolution and the stride
+length of the full authored take. Zero distance allows the fade to finish
+while holding phase. A selected offset still clamps at the end. The rig
+check uses one synthetic metre per take to exercise blocked and moving
+steps on both skeletons. This distance is not a calibrated human stride.

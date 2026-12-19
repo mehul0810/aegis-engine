@@ -101,8 +101,21 @@ public struct PoseSearch: Sendable {
 
     @discardableResult
     public mutating func advance(seconds: Double) -> Bool {
+        advancePlayer { $0.advance(seconds: seconds) }
+    }
+
+    /// Drive the selected take from accepted travel, including stationary fades.
+    /// The cycle distance refers to the full clip, even after a mid-clip selection.
+    @discardableResult
+    public mutating func advance(seconds: Double, distanceMetres: Double, metresPerCycle: Double) -> Bool {
+        advancePlayer {
+            $0.advance(seconds: seconds, distanceMetres: distanceMetres, metresPerCycle: metresPerCycle)
+        }
+    }
+
+    private mutating func advancePlayer(_ step: (inout SkeletalClipPlayer) -> Bool) -> Bool {
         var next = player
-        guard next.advance(seconds: seconds), Self.relativeMatrices(skeleton, next.pose) != nil else { return false }
+        guard step(&next), Self.relativeMatrices(skeleton, next.pose) != nil else { return false }
         player = next
         return true
     }

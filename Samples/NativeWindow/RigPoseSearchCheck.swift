@@ -31,8 +31,12 @@ extension RigMotion {
                                               trajectoryWeight: 0, fadeSeconds: 8 * delta)
                 guard match.contact == contact, search.player.index == match.clip,
                       search.player.pose.locals == before else { throw RenderError.resources }
-                for _ in 0..<4 {
-                    guard search.advance(seconds: delta), rig.skinningMatrices(for: search.player.pose) != nil
+                for step in 0..<4 {
+                    let beforeTime = search.player.timeSeconds
+                    let distance = step == 0 ? 0.0 : delta
+                    guard search.advance(seconds: delta, distanceMetres: distance, metresPerCycle: 1),
+                          step == 0 ? search.player.timeSeconds == beforeTime : search.player.timeSeconds > beforeTime,
+                          rig.skinningMatrices(for: search.player.pose) != nil
                     else { throw RenderError.resources }
                 }
             }
