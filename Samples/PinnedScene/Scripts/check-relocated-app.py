@@ -105,12 +105,35 @@ def resource_manifest(root):
     return entries
 
 
+def verify_readback(raw):
+    def unique(fields):
+        result = dict(fields)
+        if len(result) != len(fields):
+            raise PhaseError("Duplicate readback field")
+        return result
+
+    if len(raw) > 16384:
+        raise PhaseError("Oversized readback report")
+    try:
+        report = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError) as error:
+        raise PhaseError("Malformed readback report") from error
+    checks = ("completedChangesSnapshot", "resetRestoresSnapshot",
+              "completionChangesPixels", "resetRestoresPixels")
+    counts = ("firstMeshInitialChangedPixels", "firstMeshReachedChangedPixels")
+    if (type(report) is not dict or any(report.get(key) is not True for key in checks)
+            or any(type(report.get(key)) is not int or not 0 < report[key] <= 256 * 256 for key in counts)):
+        raise PhaseError("Relocated Metal objective or mesh control failed")
+    return {key: report[key] for key in checks + counts}
+
+
 def check_relocation(
     output,
     *,
     build_timeout=DEFAULT_BUILD_TIMEOUT,
     sign_timeout=DEFAULT_SIGN_TIMEOUT,
     relocation_timeout=DEFAULT_RELOCATION_TIMEOUT,
+    require_metal=False,
 ):
     build_timeout = positive_seconds(build_timeout)
     sign_timeout = positive_seconds(sign_timeout)
@@ -188,6 +211,11 @@ def check_relocation(
                 env={"PATH": os.defpath},
                 timeout=relocation_timeout,
             )
+            if require_metal:
+                readback = verify_readback(run_phase(
+                    "relocated app offscreen Metal objective", [executable, "--play-render-check"],
+                    cwd=cwd, env={"PATH": os.defpath}, timeout=relocation_timeout, capture_stdout=True,
+                ))
         def inspect(label, command):
             return run_phase(label, command, timeout=relocation_timeout, capture_stdout=True).strip()
 
@@ -199,6 +227,8 @@ def check_relocation(
                        executableSHA256=inspect("executable digest", ["/usr/bin/shasum", "-a", "256", executable]).split()[0],
                        resourceSHA256=resource_manifest(app / "Contents/Resources"),
                        signatureVerified=True, headlessChecksPassed=True)
+        if require_metal:
+            receipt["offscreenMetal"] = readback
         with (output / "relocation.json").open("x") as stream:
             json.dump(receipt, stream, sort_keys=True, indent=2)
     except PhaseError as exc:
@@ -230,6 +260,8 @@ def main():
         metavar="SECONDS",
         help=f"deadline for each relocated smoke phase (default: {DEFAULT_RELOCATION_TIMEOUT:g})",
     )
+    parser.add_argument("--require-metal", action="store_true",
+                        help="Require the relocated app to pass the offscreen Metal objective and reset controls.")
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.exit(1, "Packaging requires macOS.\n")
@@ -241,6 +273,7 @@ def main():
             build_timeout=args.build_timeout,
             sign_timeout=args.sign_timeout,
             relocation_timeout=args.relocation_timeout,
+            require_metal=args.require_metal,
         )
     except (OSError, ValueError, PhaseError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Relocation check failed: {exc}\n")

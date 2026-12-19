@@ -2,6 +2,7 @@
 """Check phase deadlines, child cleanup, and safe starter-app destinations."""
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -286,6 +287,24 @@ class PinnedScenePackagingTests(unittest.TestCase):
             ])
             with (app / "Contents" / "Info.plist").open("rb") as stream:
                 self.assertIs(plistlib.load(stream)["LSSupportsGameMode"], True)
+
+    def test_offscreen_readback_requires_mesh_visibility_and_reset(self):
+        good = dict(completedChangesSnapshot=True, resetRestoresSnapshot=True,
+                    completionChangesPixels=True, resetRestoresPixels=True,
+                    firstMeshInitialChangedPixels=80, firstMeshReachedChangedPixels=256 * 256)
+        self.assertEqual(RELOCATOR.verify_readback(json.dumps(dict(good, extra="ignored"))), good)
+        for key in good:
+            partial = good.copy()
+            del partial[key]
+            with self.subTest(missing=key), self.assertRaises(PhaseError):
+                RELOCATOR.verify_readback(json.dumps(partial))
+            for bad in ([False, 1] if type(good[key]) is bool else [True, 0, 65537]):
+                with self.subTest(field=key, value=bad), self.assertRaises(PhaseError):
+                    RELOCATOR.verify_readback(json.dumps({**good, key: bad}))
+        for raw in ["[]", "{", " " * 16385 + json.dumps(good),
+                    '{"resetRestoresPixels":false,' + json.dumps(good)[1:]]:
+            with self.assertRaises(PhaseError):
+                RELOCATOR.verify_readback(raw)
 
     def test_relocation_checks_macho_and_declared_floor(self):
         RELOCATOR.check_deployment_floor("14.0", "    minos 14.0\n sdk 27.0")

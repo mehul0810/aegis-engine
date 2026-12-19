@@ -87,6 +87,14 @@ host OS and deployment floor. Resources must be regular files in real directorie
 with at most 4,096 entries and 512 MiB in total. Run on each required OS separately.
 The receipt covers headless execution on its recorded host only.
 
+On a Mac with Metal, pass `--require-metal` to the relocation checker to
+also run `--play-render-check` from the relocated bundle. The optional
+`offscreenMetal` receipt records snapshot and pixel change on completion,
+exact restoration on reset and the pixel counts changed by removing the
+first mesh before and after approaching the marker. Both counts must be
+positive within the 256×256 target. Failure leaves no success receipt.
+This is an offscreen check. It does not exercise display presentation.
+
 The packager and relocation checker reject an existing output directory. Each Swift build phase
 has a 900-second deadline, each signing or signature-verification phase has a 120-second deadline,
 and each relocated signature or headless smoke phase has a 60-second deadline. Override these with
