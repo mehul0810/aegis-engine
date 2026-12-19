@@ -23,6 +23,7 @@ final class ContinuityRoute {
     var renderer: SceneSnapshotRenderer
     var targets: SceneSnapshotRenderTargetSet
     private let presentation: RoutePresentation?
+    var presentationFailure: RoutePresentation.Failure? { presentation?.failure }
     var window: NSWindow? { presentation?.window }
     let width = 640, height = 360
     private(set) var frameOrigin = base
@@ -392,12 +393,18 @@ final class ContinuityRoute {
     }
 
     static func run(room: URL? = nil, preview: Bool = false) throws {
+        try withApplication(preview: preview) {
+            try await sessions(visible: true, preview: preview, room: room)
+        }
+    }
+
+    static func withApplication(preview: Bool, operation: @escaping @MainActor () async throws -> Void) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(preview ? .accessory : .regular)
         var result: Result<Void, Error>?
         Task { @MainActor in
             do {
-                try await sessions(visible: true, preview: preview, room: room)
+                try await operation()
                 result = .success(())
             } catch { result = .failure(error) }
             app.stop(nil)

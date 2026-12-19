@@ -126,6 +126,61 @@ def streamed_route_census(report, frames):
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def replay_process(self, code, *args):
+        result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["schemaVersion"], 1)
+        if code == 1:
+            self.assertEqual(report["status"], "error")
+            self.assertNotIn(str(args[1]), result.stdout + result.stderr)
+        return report
+
+    def test_checkpoint_replay_restart_and_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "private-session"
+            record = ("--replay-record", path)
+            check = ("--replay-check", path)
+            self.assertEqual(self.replay_process(0, *record)["status"], "recorded")
+            original = path.read_bytes()
+            missing = subprocess.run([DEMO, "--replay-record", "--offscreen"], cwd=folder,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(missing.returncode, 1)
+            self.assertEqual(json.loads(missing.stdout)["reason"], "arguments")
+            self.assertFalse((Path(folder) / "--offscreen").exists())
+            self.replay_process(1, *record)
+            self.assertEqual(path.read_bytes(), original)
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["status"], "matched")
+            self.assertEqual(match["comparison"]["actualCount"], 6)
+            self.assertEqual(match["presentedFrames"], 0)
+            changed = self.replay_process(2, *check, "--change-state")["comparison"]
+            self.assertEqual(changed["first"], dict(tick=3, subsystem="movement", kind="stateChanged"))
+            self.assertEqual(changed["frame"], 2)
+            self.replay_process(1, *check, "--change-image")
+            self.replay_process(1, *check, "--offscreen")
+            for bad in (original[:-1], b"x" + original[1:], bytes(2 * 1024 * 1024 + 1)):
+                path.write_bytes(bad)
+                self.replay_process(1, *check)
+            path.write_bytes(original)
+            self.assertEqual(self.replay_process(0, *check), match)
+
+    @unittest.skipUnless(WITH_METAL, "requires Metal readback")
+    def test_checkpoint_replay_visual_control(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "visual-session"
+            self.replay_process(0, "--replay-record", path, "--offscreen")
+            check = ("--replay-check", path, "--offscreen")
+            match = self.replay_process(0, *check)
+            self.assertEqual(match["comparison"]["actualCount"], 26)
+            self.assertEqual(match["presentedFrames"], 0)
+            changed = self.replay_process(2, *check, "--change-image")["comparison"]
+            self.assertEqual(changed["first"]["tick"], 4)
+            self.assertTrue(changed["first"]["subsystem"].startswith("visual."))
+            self.assertEqual(changed["frame"], 3)
+            self.assertEqual(self.replay_process(0, *check), match)
+
+
     def test_replay_resource_join_rejects_missed_crossed_and_late_readings(self):
         frames = [dict(frameId=i + 1, routeFrameId=f"route-{3601 + i}", elapsedSeconds=60 + offset,
                        cpuStartSeconds=100 + offset, cpuEndSeconds=100.01 + offset)

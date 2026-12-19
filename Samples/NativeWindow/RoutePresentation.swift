@@ -16,6 +16,10 @@ final class RoutePresentation {
     let window: NSWindow
     private let layer = CAMetalLayer()
     private(set) var count = 0
+    enum Failure: String, Error {
+        case unavailableDrawable, zeroPresentationTime, invalidPresentationTime, presentationTimeout
+    }
+    private(set) var failure: Failure?
     private var previous = 0.0
 
     init(device: any MTLDevice, width: Int, height: Int, preview: Bool) throws {
@@ -76,6 +80,7 @@ final class RoutePresentation {
         }
         guard visible, let drawable = layer.nextDrawable(),
               drawable.texture.width == width, drawable.texture.height == height else {
+            failure = .unavailableDrawable
             throw RenderError.badCommand("No visible drawable at \(width)x\(height); \(presentationState)")
         }
         let ticket = Ticket(drawable: drawable)
@@ -91,15 +96,17 @@ final class RoutePresentation {
         for _ in 0..<150 {
             if let time = ticket.time.withLock({ $0 }) {
                 guard visible, time.isFinite, time >= ticket.registered, time > previous else {
+                    failure = time == 0 ? .zeroPresentationTime : .invalidPresentationTime
                     throw RenderError.badCommand("Invalid presentation \(time) after \(previous); \(presentationState)")
                 }
-                if count == 0 { print("First presented drawable", time) }
+                if count == 0 { FileHandle.standardError.write(Data("First presented drawable \(time)\n".utf8)) }
                 previous = time
                 count += 1
                 return
             }
             try await Task.sleep(for: .milliseconds(10))
         }
+        failure = .presentationTimeout
         throw RenderError.badCommand("Missing presentation callback after \(count) frames; \(presentationState)")
     }
 
