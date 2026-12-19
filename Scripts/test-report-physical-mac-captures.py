@@ -648,6 +648,24 @@ class PhysicalMacReportTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(TOOL), "--preflight-m1-max-4k60", str(path), *extra],
                               capture_output=True, text=True, check=False, timeout=10)
 
+    def test_current_device_preflight_does_not_relax_fixed_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_bundle(Path(directory)) / "run-01/hardware-report.json"
+            hardware = json.loads(path.read_text())
+            hardware["display"].update(modeWidthPixels=3456, modeHeightPixels=2234,
+                                       modeRefreshHz=60, advertisedMaximumFPS=120)
+            path.write_text(json.dumps(hardware))
+            command = [sys.executable, "-B", str(TOOL), "--preflight-current-device", str(path)]
+            result = subprocess.run(command + ["3456", "2160", "60"], capture_output=True, check=True)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["hostProfile"], "current_device")
+            self.assertEqual(report["performanceTargets"]["status"], "unverified")
+            self.assertEqual(self._preflight(path).returncode, 2)
+            for args in ("3457 2160 60", "3456 2161 60", "1024 576 120", "1024 576 45", "0 576 30",
+                         "nan 576 30", "1024 576 30 --output unused"):
+                with self.subTest(args=args):
+                    self.assertEqual(subprocess.run(command + args.split(), capture_output=True).returncode, 2)
+
     def test_fixed_host_preflight_checks_only_reported_eligibility(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = make_bundle(Path(directory)) / "run-01/hardware-report.json"

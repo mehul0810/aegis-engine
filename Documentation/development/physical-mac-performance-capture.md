@@ -19,6 +19,12 @@ report. Exit 0 means the report is eligible for capture. The performance
 target remains unverified. The bundle validator still requires the actual
 capture display ID, complete runs and the accepted thresholds below.
 
+For a separate native `current_device` diagnostic, pass the intended drawable
+width, height and cadence explicitly. For example, run
+`python3 Scripts/report-physical-mac-captures.py --preflight-current-device hardware.json 1920 1080 60`.
+This checks reported capacity only. Bind the actual display and drawable during
+capture. A smaller target cannot satisfy either 4K reference tier.
+
 The optional `aegis-demo --snapshot-route-check --4k-offscreen` control
 can run even when the panel is too small. See the
 [snapshot route](snapshot-route.md#native-resolution-offscreen-control)

@@ -914,18 +914,30 @@ def _validate_hardware(hardware: dict[str, Any], profile_name: str, output_width
     }
 
 
-def _preflight_m1_max_4k60(path: Path) -> dict[str, Any]:
+def _current_device_target(width: int, height: int, fps: int) -> None:
+    if fps not in {30, 60, 120}:
+        raise BundleError("current_device targetFPS must be 30, 60, or 120")
+    if not (1 <= width <= 3840 and 1 <= height <= 2160):
+        raise BundleError("current_device output must fit within 3840x2160")
+
+
+def _preflight_hardware(path: Path, target: tuple[int, int, int] | None = None) -> dict[str, Any]:
     if path.is_symlink() or not path.is_file():
         raise BundleError("hardware report must be a regular file, not a symlink")
-    profile_name = "m1_max_32gb"
-    profile = PROFILES[profile_name]
-    width, height = FIXED_OUTPUT_PIXELS
-    hardware = _validate_hardware(_read_json(path), profile_name, width, height, profile["target_fps"], None)
+    if target is None:
+        profile_name = "m1_max_32gb"
+        width, height = FIXED_OUTPUT_PIXELS
+        fps = PROFILES[profile_name]["target_fps"]
+    else:
+        profile_name = "current_device"
+        width, height, fps = target
+        _current_device_target(width, height, fps)
+    hardware = _validate_hardware(_read_json(path), profile_name, width, height, fps, None)
     return {
         "evidenceScope": "hardware_preflight_only",
         "hostProfile": profile_name,
         "status": "eligible",
-        "target": {"outputMode": profile["output_mode"], "targetFPS": profile["target_fps"],
+        "target": {"outputMode": "native", "targetFPS": fps,
                    "outputPixels": {"width": width, "height": height}},
         "performanceTargets": {"status": "unverified", "reason": "No frames or presentations were measured."},
         **hardware,
@@ -970,8 +982,6 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     if _required_int(capture.get("measuredSeconds"), "capture.measuredSeconds", 1) != MEASURED_SECONDS:
         raise BundleError(f"capture.measuredSeconds must be {MEASURED_SECONDS}")
     target_fps = _required_int(capture.get("targetFPS"), "capture.targetFPS", 1)
-    if current_device and target_fps not in {30, 60, 120}:
-        raise BundleError("current_device targetFPS must be 30, 60, or 120")
     if not current_device and target_fps != profile["target_fps"]:
         raise BundleError(f"{profile_name} targetFPS must be {profile['target_fps']}")
     output_mode = _required_string(capture.get("outputMode"), "capture.outputMode", 32)
@@ -984,8 +994,8 @@ def _validate_run(run_root: Path, expected_name: str) -> dict[str, Any]:
     internal_height = _required_int(capture.get("internalHeight"), "capture.internalHeight", 1)
     output_width = _required_int(capture.get("outputWidth"), "capture.outputWidth", 1)
     output_height = _required_int(capture.get("outputHeight"), "capture.outputHeight", 1)
-    if current_device and (output_width > 3840 or output_height > 2160):
-        raise BundleError("current_device output must fit within 3840x2160")
+    if current_device:
+        _current_device_target(output_width, output_height, target_fps)
     if not current_device and (output_width, output_height) != FIXED_OUTPUT_PIXELS:
         raise BundleError("capture output must be 3840x2160")
     reconstruction_method = capture.get("reconstructionMethod")
@@ -1995,15 +2005,23 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("bundle", type=Path, nargs="?", help="directory containing run-01, run-02, and run-03")
     source.add_argument("--preflight-m1-max-4k60", type=Path, metavar="HARDWARE_JSON",
                         help="check an aegis-demo --hardware-report file for fixed native 4K/60 eligibility only")
+    source.add_argument("--preflight-current-device", nargs=4, metavar=("HARDWARE_JSON", "WIDTH", "HEIGHT", "FPS"),
+                        help="check native current-device display eligibility only")
     parser.add_argument("--output", type=Path, help="optional JSON report path; the file must not already exist")
     parser.add_argument("--profile", type=Path,
                         help="optional versioned frozen qualification profile; without it, emit diagnostic-only evidence")
     args = parser.parse_args(argv)
-    if args.preflight_m1_max_4k60 is not None:
+    if args.preflight_m1_max_4k60 is not None or args.preflight_current_device:
         if args.profile is not None or args.output is not None:
             parser.error("hardware preflight cannot be combined with --profile or --output")
         try:
-            report = _preflight_m1_max_4k60(args.preflight_m1_max_4k60)
+            if args.preflight_current_device:
+                filename, *values = args.preflight_current_device
+                if not all(v.isascii() and v.isdecimal() and len(v) <= 4 for v in values):
+                    parser.error("expected integer pixel width, height and target FPS")
+                report = _preflight_hardware(Path(filename), tuple(map(int, values)))
+            else:
+                report = _preflight_hardware(args.preflight_m1_max_4k60)
         except MissingEvidenceError as error:
             print(f"Hardware preflight missing evidence: {error}", file=sys.stderr)
             return 2
