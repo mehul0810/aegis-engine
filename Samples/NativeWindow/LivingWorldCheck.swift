@@ -69,9 +69,16 @@ enum LivingWorldCheck {
         var held = [IntersectionControl.Permit]()
         var progress = 0
         var track = SurfaceTrack(seed: 1)
+        guard let rates = SceneAtmosphereExposure.Configuration(exposureTimeConstantSeconds: 1,
+                wettingRatePerSecond: 2, dryingRatePerSecond: 0.25),
+              var street = SurfaceMoisture(configuration: rates, initialWetness: 0),
+              var floor = SurfaceMoisture(configuration: rates, initialWetness: 0) else { throw Failure.setup }
         var observations = [ReplayStateCheckpoint]()
         for tick: UInt64 in 1...8 {
             let sample = weather.sample(elapsedMilliseconds: tick * 1000).weather
+            guard street.advance(weather: sample, exposure: 1, seconds: 1),
+                  floor.advance(weather: sample, exposure: 0, seconds: 1),
+                  street.wetness > 0, floor.wetness == 0 else { throw Failure.state }
             let shelter = sample.rainPermille >= 500 && progress < cells.count - 1
             let action = try routine.action(at: tick, interruptions: shelter ?
                 [.init(action: 3, priority: 1, start: tick, end: tick + 1)] : [])
@@ -95,8 +102,8 @@ enum LivingWorldCheck {
                 if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
                 guard let position = base.offset(by: [Double(progress), 0, 0]),
                       track.contact(id: tick, grounded: true, at: position, sector: cell, origin: base,
-                                    maximumAxisOffsetMeters: 8, heading: 0, material: .stone, weather: sample,
-                                    exposure: cell == 3 ? 0 : 1, force: 1, footwear: .soft, action: .walk) != nil
+                                    maximumAxisOffsetMeters: 8, heading: 0, material: .stone,
+                                    localWetness: Float(cell == 3 ? floor.wetness : street.wetness), force: 1, footwear: .soft, action: .walk) != nil
                 else { throw Failure.state }
             }
             observations.append(.init(tick: UInt32(tick), subsystem: "action", value: Int64(action)))

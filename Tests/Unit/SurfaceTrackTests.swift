@@ -16,6 +16,30 @@ final class SurfaceTrackTests: XCTestCase {
                       force: 1, footwear: .hard, action: .walk, optionalVoice: voice)
     }
 
+    func testReceiverRainAndShelterPersistIndependentlyOfTheCamera() throws {
+        let rates = try XCTUnwrap(SceneAtmosphereExposure.Configuration(
+            exposureTimeConstantSeconds: 1, wettingRatePerSecond: 2, dryingRatePerSecond: 0.5))
+        let storm = try XCTUnwrap(EnvironmentWeather(windXCentimetersPerSecond: 0,
+            windZCentimetersPerSecond: 0, rainPermille: 1000, wetnessPermille: 0))
+        var outside = try XCTUnwrap(SurfaceMoisture(configuration: rates, initialWetness: 0))
+        var split = outside
+        XCTAssertTrue(outside.advance(weather: storm, exposure: 1, seconds: 1))
+        for _ in 0..<4 { XCTAssertTrue(split.advance(weather: storm, exposure: 1, seconds: 0.25)) }
+        XCTAssertEqual(outside.wetness, 0.8 * (1 - exp(-2.5)), accuracy: 1e-12)
+        XCTAssertEqual(outside.wetness, split.wetness, accuracy: 1e-12)
+        let previous = outside.wetness
+        XCTAssertFalse(outside.advance(weather: storm, exposure: .nan, seconds: 1))
+        XCTAssertFalse(outside.advance(weather: storm, exposure: 1, seconds: 61))
+        XCTAssertEqual(outside.wetness, previous)
+        XCTAssertTrue(outside.advance(weather: storm, exposure: 0, seconds: 2))
+        XCTAssertEqual(outside.wetness, previous * exp(-1), accuracy: 1e-12)
+        var track = SurfaceTrack(seed: 1)
+        let cue = track.contact(id: 1, grounded: true, at: origin, sector: 1, origin: origin,
+            maximumAxisOffsetMeters: 8, heading: 0, material: .stone, localWetness: Float(outside.wetness),
+            force: 1, footwear: .soft, action: .walk)
+        XCTAssertEqual(cue?.wetness, Float(outside.wetness))
+    }
+
     func testWetRouteAlignmentReplayAndDryControl() throws {
         func replay(voice: Bool) throws -> [SurfaceTrack.Mark] {
             var track = SurfaceTrack(seed: 12)

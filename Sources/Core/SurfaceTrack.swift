@@ -31,12 +31,25 @@ public struct SurfaceTrack: Sendable {
                                  heading: Float, material: SurfaceStep.Material, weather: EnvironmentWeather,
                                  exposure: Float, force: Float, footwear: SurfaceStep.Footwear,
                                  action: SurfaceStep.Action, optionalVoice: Bool = true) -> SurfaceStep.Cue? {
-        guard (0...1).contains(exposure),
+        guard (0...1).contains(exposure) else { return nil }
+        return contact(id: id, grounded: grounded, at: position, sector: sector, origin: origin,
+                       maximumAxisOffsetMeters: maximumAxisOffsetMeters, heading: heading, material: material,
+                       localWetness: Float(weather.wetnessPermille) / 1000 * exposure, force: force,
+                       footwear: footwear, action: action, optionalVoice: optionalVoice)
+    }
+
+    /// Use for an already sheltered receiver, including residual water after rain stops.
+    @discardableResult
+    public mutating func contact(id: UInt64, grounded: Bool, at position: WorldPosition,
+                                 sector: UInt64, origin: WorldPosition, maximumAxisOffsetMeters: Double,
+                                 heading: Float, material: SurfaceStep.Material, localWetness: Float,
+                                 force: Float, footwear: SurfaceStep.Footwear,
+                                 action: SurfaceStep.Action, optionalVoice: Bool = true) -> SurfaceStep.Cue? {
+        guard (0...1).contains(localWetness),
               let local = position.relative(to: origin, maximumAxisOffsetMeters: maximumAxisOffsetMeters)
         else { return nil }
-        let wetness = Float(weather.wetnessPermille) / 1000 * exposure
         guard let cue = steps.contact(id: id, grounded: grounded, at: [local.x, local.z], heading: heading,
-                                      material: material, wetness: wetness, force: force, footwear: footwear,
+                                      material: material, wetness: localWetness, force: force, footwear: footwear,
                                       action: action, optionalVoice: optionalVoice) else { return nil }
         if steps.trail.marks.last?.contactID == id {
             pruneAnchors()

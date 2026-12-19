@@ -26,3 +26,11 @@ and all-dry controls must produce no marks. Replay with optional rustle off
 must preserve all mark values. This verifies CPU placement data only. Visible
 alignment, physical contact acquisition, GPU budgets and independent gameplay
 remain unverified.
+
+When rain and drying need history, retain one `SurfaceMoisture` per active
+receiver. Set its initial value from authored conditions or restored state.
+Advance with the local rain exposure and elapsed simulation time, up to
+60 seconds of constant input per call. Pass the resulting value directly
+to `SurfaceTrack.contact` as `localWetness`. Enclosure stops new rain and
+leaves the film to dry. Camera cuts have no effect on this cell-owned state.
+The headless crossing exercises separate street and shelter histories.

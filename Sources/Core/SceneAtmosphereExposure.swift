@@ -55,15 +55,7 @@ public struct SceneAtmosphereExposure: Sendable {
         } else {
             let exposureDecay = exp(-elapsedSeconds / configuration.exposureTimeConstantSeconds)
             nextExposure = target + (exposure! - target) * exposureDecay
-            // dw/dt = wetting * rain * (1 - w) - drying * w.
-            let wetting = configuration.wettingRatePerSecond * rain
-            let rate = wetting + configuration.dryingRatePerSecond
-            if rate == 0 {
-                nextWetness = surfaceWetness!
-            } else {
-                let equilibrium = wetting / rate
-                nextWetness = equilibrium + (surfaceWetness! - equilibrium) * exp(-rate * elapsedSeconds)
-            }
+            nextWetness = configuration.wetness(after: elapsedSeconds, from: surfaceWetness!, rain: rain)
         }
         let boundedExposure = Float(min(1, max(0, nextExposure)))
         guard let base = profile.sample(state: state, outdoorExposure: boundedExposure, daylight: daylight),
@@ -73,5 +65,40 @@ public struct SceneAtmosphereExposure: Sendable {
         exposure = nextExposure
         surfaceWetness = nextWetness
         return Sample(atmosphere: result, rainIntensity: Float(rain), smoothedOutdoorExposure: boundedExposure)
+    }
+}
+
+
+extension SceneAtmosphereExposure.Configuration {
+    fileprivate func wetness(after seconds: Double, from previous: Double, rain: Double) -> Double {
+        // dw/dt = wetting * rain * (1 - w) - drying * w.
+        let wetting = wettingRatePerSecond * rain
+        let rate = wetting + dryingRatePerSecond
+        guard rate > 0 else { return previous }
+        let equilibrium = wetting / rate
+        return equilibrium + (previous - equilibrium) * exp(-rate * seconds)
+    }
+}
+
+/// One fixed receiver owned by a game cell. Camera cuts never reset this state.
+/// Pass the resulting local wetness directly to surface contacts, without
+/// applying the shelter fraction a second time.
+public struct SurfaceMoisture: Sendable {
+    private let configuration: SceneAtmosphereExposure.Configuration
+    public private(set) var wetness: Double
+
+    public init?(configuration: SceneAtmosphereExposure.Configuration, initialWetness: Double) {
+        guard (0...1).contains(initialWetness) else { return nil }
+        self.configuration = configuration
+        wetness = initialWetness
+    }
+
+    @discardableResult
+    public mutating func advance(weather: EnvironmentWeather, exposure: Double, seconds: Double) -> Bool {
+        guard (0...1).contains(exposure),
+              (0...SceneAtmosphereExposure.maximumElapsedSeconds).contains(seconds) else { return false }
+        let rain = Double(weather.rainPermille) / 1000 * exposure
+        wetness = min(1, max(0, configuration.wetness(after: seconds, from: wetness, rain: rain)))
+        return true
     }
 }
