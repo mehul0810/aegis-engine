@@ -109,6 +109,12 @@ extension WalkabilityTileTests {
                            maximumExpansions: budget)
             }
             let expected = sectors.map { Grid.Segment(sector: $0, cells: [[0, 0], [1, 0]]) }
+            func discover(_ limit: Int = 3) -> Grid.Result {
+                Grid.discover(in: window, from: sectors[0], cell: [0, 0], to: sectors[2], cell: [1, 0],
+                              maximumRegions: limit, maximumExpansions: 5)
+            }
+            XCTAssertEqual(discover(2), .outOfBudget)
+            XCTAssertEqual(discover(), .path(expected, expansions: 5))
             XCTAssertEqual(query(4), .outOfBudget)
             XCTAssertEqual(query(5), .path(expected, expansions: 5))
             XCTAssertEqual(Grid.route(in: window, through: sectors.reversed(), seamIDs: seams.reversed(),
@@ -123,6 +129,7 @@ extension WalkabilityTileTests {
             }
             try admit([requests[0], requests[2]])
             XCTAssertEqual(query(5), .unavailable)
+            XCTAssertEqual(discover(), .unavailable)
             let replacement = Window.Request(id: count - 1, origin: requests[1].origin, residentBytes: 512, generationID: 2)
             // Generic windows allow unchecked loads. Neither the payload nor
             // the resident key alone is sufficient to establish identity.
@@ -130,16 +137,47 @@ extension WalkabilityTileTests {
             XCTAssertEqual(query(5), .unavailable)
             try admit([requests[0], requests[2]])
             try admit(requests + [replacement])
+            XCTAssertEqual(discover(), .unavailable)
             XCTAssertEqual(query(5), .unavailable)
             try admit([requests[0], replacement, requests[2]])
             XCTAssertEqual(query(5), .unavailable)
             var updated = sectors
             updated[1] = .init(id: count - 1, generationID: 2)
+            XCTAssertEqual(discover(), .path(updated.map { .init(sector: $0, cells: [[0, 0], [1, 0]]) }, expansions: 5))
             XCTAssertEqual(Grid.route(in: window, through: updated, seamIDs: seams,
                                       from: [0, 0], to: [1, 0], maximumExpansions: 5),
                            .path(updated.map { .init(sector: $0, cells: [[0, 0], [1, 0]]) }, expansions: 5))
             XCTAssertEqual(Grid.route(in: window, through: Array(repeating: sectors[0], count: 66),
                                       seamIDs: [], from: .zero, to: .zero, maximumExpansions: .max), .outOfBudget)
         }
+    }
+}
+
+extension WalkabilityTileTests {
+    func testDisconnectedDistrictCanExitAndReturnByAnotherPortal() throws {
+        typealias Grid = SectorWalkability
+        typealias Generation = WorldSectorGeneration<Int, Int, Grid>
+        typealias Window = WorldSectorWindow<UInt64, Generation>
+        var window = try XCTUnwrap(Window(maximumSectors: 2, maximumSectorBytes: 256, maximumResidentBytes: 512))
+        let bounds = try XCTUnwrap(WorldSectorLocalBounds(minimum: .zero, maximum: [3, 1, 1]))
+        let requests = try [1, 2].map { id in
+            Window.Request(id: UInt64(id), origin: try XCTUnwrap(WorldPosition(meters: [0,0,Double(id)])),
+                           residentBytes: 256, generationID: 1)
+        }
+        try window.reconcile(requests, validate: Generation.matches) { request in
+            let seams = [1,2].map { WorldSectorSeam(id: UInt64($0), neighborSectorID: 3 - request.id) }
+            let manifest = try WorldSectorManifest(sectorID: request.id, generationID: 1, origin: request.origin,
+                                                    localBounds: bounds, residentBytes: 256, seams: seams)
+            let grid = try XCTUnwrap(Grid(version: 1, width: 3, height: 1,
+                walkable: [true, request.id == 2, true], portals: [seams[0]: .zero, seams[1]: [2,0]]))
+            return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 0),
+                collision: .init(manifest: manifest, payload: 0), walkability: .init(manifest: manifest, payload: grid))
+        }
+        let a = Grid.Sector(id: 1, generationID: 1)
+        let b = Grid.Sector(id: 2, generationID: 1)
+        XCTAssertEqual(Grid.discover(in: window, from: a, cell: .zero, to: a, cell: [2,0],
+                                     maximumRegions: 3, maximumExpansions: 4),
+            .path([.init(sector: a, cells: [.zero]), .init(sector: b, cells: [.zero, [1,0], [2,0]]),
+                   .init(sector: a, cells: [[2,0]])], expansions: 4))
     }
 }

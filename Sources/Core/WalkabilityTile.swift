@@ -153,6 +153,7 @@ public struct SectorWalkability: Sendable {
     public typealias Cell = SIMD2<Int>
     private let tile: WalkabilityTile
     private let portals: [WorldSectorSeam: Cell]
+    private let regions: [Cell: Int]
 
     public init?(version: Int, width: Int, height: Int, walkable: [Bool],
                  portals: [WorldSectorSeam: Cell]) {
@@ -166,6 +167,7 @@ public struct SectorWalkability: Sendable {
         }
         self.tile = tile
         self.portals = portals
+        regions = tile.connectedRegions()
     }
 
     public struct Sector: Equatable, Sendable {
@@ -235,5 +237,82 @@ public struct SectorWalkability: Sendable {
             }
         }
         return .path(segments, expansions: used)
+    }
+}
+
+extension SectorWalkability {
+    private struct Region: Hashable {
+        let sector: UInt64
+        let component: Int
+    }
+
+    /// Find a minimum-crossing corridor in the currently resident window, then run
+    /// the existing bounded local searches. Each high-level expansion scans at most
+    /// 64 authored seams. Disconnected areas of a single sector are distinct nodes.
+    public static func discover<Render, Collision>(
+        in window: WorldSectorWindow<UInt64, WorldSectorGeneration<Render, Collision, Self>>,
+        from source: Sector, cell start: Cell, to destination: Sector, cell goal: Cell,
+        maximumRegions: Int, maximumExpansions: UInt
+    ) -> Result {
+        typealias Generation = WorldSectorGeneration<Render, Collision, Self>
+        guard (1...256).contains(maximumRegions) else { return .outOfBudget }
+        func resident(_ id: UInt64) -> Generation? {
+            guard let value = window.payload(for: id), value.manifest.sectorID == id,
+                  window.payload(for: id, generationID: value.manifest.generationID) != nil else { return nil }
+            return value
+        }
+        guard let first = resident(source.id), first.manifest.generationID == source.generationID,
+              let last = resident(destination.id), last.manifest.generationID == destination.generationID
+        else { return .unavailable }
+        guard let initial = first.walkability.payload.regions[start],
+              let target = last.walkability.payload.regions[goal] else { return .unreachable }
+        let root = Region(sector: source.id, component: initial)
+        let end = Region(sector: destination.id, component: target)
+        var queue = [root]
+        var parent: [Region: (Region, UInt64)] = [:]
+        var index = 0
+        var incomplete = false
+        while index < queue.count {
+            let node = queue[index]
+            index += 1
+            if node == end {
+                var current = end
+                var sectors = [destination]
+                var seams = [UInt64]()
+                while let (prior, seam) = parent[current] {
+                    guard sectors.count < 65 else { return .outOfBudget }
+                    guard let previous = resident(prior.sector) else { return .unavailable }
+                    sectors.append(.init(id: prior.sector, generationID: previous.manifest.generationID))
+                    seams.append(seam)
+                    current = prior
+                }
+                return route(in: window, through: sectors.reversed(), seamIDs: seams.reversed(),
+                             from: start, to: goal, maximumExpansions: maximumExpansions)
+            }
+            guard let active = resident(node.sector) else { return .unavailable }
+            let grid = active.walkability.payload
+            let ordered = active.manifest.seams.sorted { ($0.neighborSectorID, $0.id) < ($1.neighborSectorID, $1.id) }
+            for seam in ordered {
+                guard let exit = grid.portals[seam], grid.regions[exit] == node.component else { continue }
+                guard let neighbor = resident(seam.neighborSectorID) else {
+                    incomplete = true
+                    continue
+                }
+                let reverse = WorldSectorSeam(id: seam.id, neighborSectorID: node.sector)
+                let arrival = neighbor.walkability.payload
+                guard neighbor.manifest.seams.contains(reverse), let entry = arrival.portals[reverse],
+                      let component = arrival.regions[entry] else { continue }
+                let next = Region(sector: seam.neighborSectorID, component: component)
+                if next == root || parent[next] != nil { continue }
+                guard queue.count < maximumRegions else { return .outOfBudget }
+                parent[next] = (node, seam.id)
+                queue.append(next)
+                if next == end {
+                    index = queue.count - 1
+                    break
+                }
+            }
+        }
+        return incomplete ? .unavailable : .unreachable
     }
 }
