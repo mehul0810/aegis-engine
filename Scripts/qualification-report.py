@@ -172,11 +172,11 @@ def main():
         try:
             document, error = VALIDATOR["load_registry"]()
             require(error is None, "registry")
-            report = inventory(document, args.engine, args.consumer)
+            inventory_result = inventory(document, args.engine, args.consumer)
             if args.release_scope:
-                report["releasePreflight"] = release_preflight(report, args.release_scope)
-            print(LAB["encode"](report).decode())
-            if any(item["gaps"] for item in report.get("releasePreflight", [])):
+                inventory_result["releasePreflight"] = release_preflight(inventory_result, args.release_scope)
+            print(LAB["encode"](inventory_result).decode())
+            if any(item["gaps"] for item in inventory_result.get("releasePreflight", [])):
                 return 1
             return 0
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):

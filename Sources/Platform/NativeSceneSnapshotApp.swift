@@ -525,7 +525,7 @@ final class SnapshotRendererOwner: @unchecked Sendable {
 }
 
 @MainActor
-private final class SnapshotDriver: NSObject, MTKViewDelegate {
+final class SnapshotDriver: NSObject, MTKViewDelegate {
     private let rendererHandle: EngineResourceHandle<SceneSnapshotRenderer>
     private let workingSet: NativeSceneSnapshotWorkingSet?
     private let submissions: NativeFrameSubmissions
@@ -537,15 +537,22 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
     private var frameIdentifier: UInt64 = 0
     private let startTime = CACurrentMediaTime()
     private var lastFailureReportAt: Double?
+    private(set) var lastFailureReceipt: NativeFrameFailureReceipt?
+    private let failureClock: () -> Double
+    private let failureSink: (String) -> Void
 
     init(renderer: EngineResourceHandle<SceneSnapshotRenderer>, submissions: NativeFrameSubmissions,
          viewIdentifier: SceneRenderIdentifier, workingSet: NativeSceneSnapshotWorkingSet?,
-         snapshotProvider: @escaping NativeSceneSnapshotProvider) {
+         snapshotProvider: @escaping NativeSceneSnapshotProvider,
+         failureClock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+         failureSink: @escaping (String) -> Void = { print($0) }) {
         rendererHandle = renderer
         self.workingSet = workingSet
         self.submissions = submissions
         self.viewIdentifier = viewIdentifier
         self.snapshotProvider = snapshotProvider
+        self.failureClock = failureClock
+        self.failureSink = failureSink
     }
 
     var cadenceController: NativeCadenceController?
@@ -604,16 +611,16 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
                 }
                 guard acceptedFailure else { return }
                 Task { @MainActor [weak self] in
-                    self?.reportFrameFailure("Metal command failed; frame admission stopped. Restart the session to recover.")
+                    self?.reportFrameFailure(NativeFrameFailureReceipt(kind: .gpuCommandCompletionFailed))
                 }
             }
         } catch {
             sceneFrame?.abandon()
-            reportFrameFailure("Scene encode was rejected: \(error)")
+            reportFrameFailure(.redactingFrameOperationError(error))
         }
     }
 
-    private func targetSet(width: Int, height: Int, device: any MTLDevice)
+    func targetSet(width: Int, height: Int, device: any MTLDevice)
         -> SceneSnapshotRenderTargetSet? {
         if targets?.width == width, targets?.height == height {
             resizeTiming.clear()
@@ -648,15 +655,20 @@ private final class SnapshotDriver: NSObject, MTKViewDelegate {
             return next
         } catch {
             resizeRetryGate.recordFailure(width: width, height: height, now: ProcessInfo.processInfo.systemUptime)
-            print("Graph targets \(width)x\(height) rejected: \(error)")
+            reportFrameFailure(NativeFrameFailureReceipt(kind: .renderTargetAllocationFailed))
             return nil
         }
     }
 
-    private func reportFrameFailure(_ message: String) {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func reportFrameFailure(_ receipt: NativeFrameFailureReceipt) {
+        lastFailureReceipt = receipt
+        let now = failureClock()
         if let lastFailureReportAt, now - lastFailureReportAt < 1 { return }
         lastFailureReportAt = now
-        print("Generic scene frame failed: \(message)")
+        if let data = try? JSONEncoder().encode(receipt), let encoded = String(data: data, encoding: .utf8) {
+            failureSink("Generic scene failure receipt: \(encoded)")
+        } else {
+            failureSink("Generic scene failure receipt: schemaVersion=1 kind=\(receipt.kind.rawValue)")
+        }
     }
 }

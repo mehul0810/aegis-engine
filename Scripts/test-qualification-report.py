@@ -1,6 +1,9 @@
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 
 bridge = runpy.run_path(str(Path(__file__).with_name("qualification-report.py")))
@@ -15,13 +18,44 @@ def row(name, status):
     return dict(id=name, status=status, workloadSHA256=digest(encode(item)), command=item["command"])
 
 
-def fixture(records, status="incomplete"):
-    return encode(dict(schemaVersion=1, evidenceScope="synthetic", checkoutRevision=engine,
+def fixture(records, status="incomplete", revision=engine):
+    return encode(dict(schemaVersion=1, evidenceScope="synthetic", checkoutRevision=revision,
                        device=dict(os="test", architecture="arm64", chip="test"),
                        catalogSHA256=digest(encode(lab["CATALOG"])), status=status, scenarios=records))
 
 
 class BridgeTests(unittest.TestCase):
+    def test_cli_generates_lab_report_outside_inventory_mode(self):
+        root = Path(bridge["ROOT"])
+        script = Path(__file__).with_name("qualification-report.py")
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        workload = lab["CATALOG"]["recovery"]
+        result = [
+            dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
+            dict(complete=False, distanceMeters=16.0, residentSectors=2, sector=1),
+            dict(complete=True, distanceMeters=18.0, residentSectors=2, sector=2),
+            dict(complete=True, distanceMeters=8.01, residentSectors=2, sector=1),
+            dict(complete=False, distanceMeters=1.0, residentSectors=2, sector=0),
+        ]
+        record = dict(id="recovery", status="passed", workloadSHA256=digest(encode(workload)),
+                      command=workload["command"], seed=None, input=workload["input"],
+                      binarySHA256=binary, repeatExact=True, result=result,
+                      resultSHA256=digest(encode(result)), elapsedMS=1.0)
+        with tempfile.TemporaryDirectory(prefix="aegis-qualification-report-") as directory:
+            receipt = Path(directory) / "lab.json"
+            receipt.write_bytes(fixture([record], status="passed", revision=revision))
+            completed = subprocess.run([sys.executable, str(script), str(receipt),
+                                        "--binary-sha256", binary], cwd=root,
+                                       capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        output = json.loads(completed.stdout)
+        recovery = next(row for row in output["rows"] if row["id"] == "recovery")
+        self.assertEqual(recovery["lab"], "diagnostic-only")
+        self.assertEqual(recovery["consumer"], "missing")
+        self.assertEqual(output["performance"], "unsupported")
+        self.assertFalse(output["promotion"])
+
     def test_release_preflight_requires_one_pinned_set(self):
         report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=[
             dict(id="a", receipt="match", lowerLevelDependencies=[]),

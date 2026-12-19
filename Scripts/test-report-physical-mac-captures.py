@@ -707,6 +707,43 @@ class PhysicalMacReportTests(unittest.TestCase):
                     self.assertIn(reason, result.stderr)
                     self.assertEqual(result.stdout, "")
 
+    def test_fixed_host_preflight_labels_unavailable_device_and_display_as_missing_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_bundle(Path(directory), hardware_report_version=2) / "run-01/hardware-report.json"
+            original = json.loads(path.read_text())
+            for field, reason in (("gpu", "Metal device access"), ("display", "active macOS session")):
+                with self.subTest(field=field):
+                    hardware = dict(original)
+                    hardware.pop(field)
+                    path.write_text(json.dumps(hardware))
+                    result = self._preflight(path)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("Hardware preflight missing evidence:", result.stderr)
+                    self.assertIn(reason, result.stderr)
+
+            hardware = dict(original)
+            hardware.pop("gpu")
+            hardware.pop("display")
+            path.write_text(json.dumps(hardware))
+            result = self._preflight(path)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Metal device access", result.stderr)
+            self.assertIn("active macOS session", result.stderr)
+
+    def test_fixed_host_preflight_still_rejects_malformed_device_and_display_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_bundle(Path(directory), hardware_report_version=2) / "run-01/hardware-report.json"
+            original = json.loads(path.read_text())
+            for field in ("gpu", "display"):
+                with self.subTest(field=field):
+                    hardware = dict(original)
+                    hardware[field] = "unavailable"
+                    path.write_text(json.dumps(hardware))
+                    result = self._preflight(path)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"hardware.{field} must be an object", result.stderr)
+
     def test_fixed_host_preflight_is_read_only_and_uses_bounded_json(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

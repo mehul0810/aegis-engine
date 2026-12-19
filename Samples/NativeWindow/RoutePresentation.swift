@@ -55,6 +55,16 @@ final class RoutePresentation {
             && !layer.bounds.isEmpty
     }
 
+    private var presentationState: String {
+        let displayID = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let installedLayer = window.contentView?.layer === layer
+        let display = displayID?.stringValue ?? "unknown"
+        return "window=\(window.windowNumber) visible=\(window.isVisible) "
+            + "occlusionVisible=\(window.occlusionState.contains(.visible)) "
+            + "displayID=\(display) layerInstalled=\(installedLayer) "
+            + "layerBounds=\(layer.bounds) drawableSize=\(layer.drawableSize)"
+    }
+
     func acquire(width: Int, height: Int) async throws -> Ticket {
         layer.drawableSize = CGSize(width: width, height: height)
         CATransaction.flush()
@@ -66,7 +76,7 @@ final class RoutePresentation {
         }
         guard visible, let drawable = layer.nextDrawable(),
               drawable.texture.width == width, drawable.texture.height == height else {
-            throw RenderError.badCommand("No visible drawable at \(width)x\(height)")
+            throw RenderError.badCommand("No visible drawable at \(width)x\(height); \(presentationState)")
         }
         let ticket = Ticket(drawable: drawable)
         drawable.addPresentedHandler { [stamp = ticket.time] frame in
@@ -81,7 +91,7 @@ final class RoutePresentation {
         for _ in 0..<150 {
             if let time = ticket.time.withLock({ $0 }) {
                 guard visible, time.isFinite, time >= ticket.registered, time > previous else {
-                    throw RenderError.badCommand("Invalid presentation \(time) after \(previous), visible \(visible)")
+                    throw RenderError.badCommand("Invalid presentation \(time) after \(previous); \(presentationState)")
                 }
                 if count == 0 { print("First presented drawable", time) }
                 previous = time
@@ -90,7 +100,7 @@ final class RoutePresentation {
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        throw RenderError.badCommand("Missing presentation callback after \(count) frames")
+        throw RenderError.badCommand("Missing presentation callback after \(count) frames; \(presentationState)")
     }
 
     func verifySnapshotRoute() throws {

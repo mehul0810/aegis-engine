@@ -1,5 +1,28 @@
 import Foundation
 
+/// Fixed-schema local diagnostics for native snapshot failures. Dynamic error descriptions
+/// are intentionally omitted because renderer errors may contain consumer-owned identifiers.
+struct NativeFrameFailureReceipt: Encodable, Equatable, Sendable {
+    enum Kind: String, Encodable, Equatable, Sendable {
+        case frameOperationFailed
+        case renderTargetAllocationFailed
+        case gpuCommandCompletionFailed
+    }
+
+    let schemaVersion: Int
+    let kind: Kind
+
+    init(kind: Kind) {
+        schemaVersion = 1
+        self.kind = kind
+    }
+
+    static func redactingFrameOperationError(_ error: any Error) -> Self {
+        _ = error
+        return Self(kind: .frameOperationFailed)
+    }
+}
+
 struct NativeFrameSubmissionMetrics: Equatable, Sendable {
     let isClosed: Bool
     let reservedCount: Int

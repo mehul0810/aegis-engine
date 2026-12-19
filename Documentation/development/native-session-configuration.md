@@ -6,6 +6,13 @@ session's `EngineRuntime` before renderer startup and window creation. The simpl
 continues to ignore startup failures; callers that need to recover should use
 `runReportingStartupFailure` and inspect its `NativeHostStartupFailure`.
 
+`NativeHostStartupFailure.receipt` produces a bounded schema-versioned record containing the
+failure stage and, when a typed subsystem startup failed, that runtime's synchronous rollback
+receipt. It never serializes the underlying error description. Subsystem identifiers are included
+verbatim and must be public-safe. The receipt is local diagnostic context: returned rollback hooks
+do not prove asynchronous resource cleanup, successful retry, process isolation, GPU recovery, or
+recovery from a crash or hang.
+
 ## Defaults and units
 
 `.nativeLab` uses the sample fixed-step clock and a 64-entry retained-resource limit:

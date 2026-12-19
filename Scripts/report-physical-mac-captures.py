@@ -867,7 +867,18 @@ def _validate_hardware(hardware: dict[str, Any], profile_name: str, output_width
     hardware_thermal = _required_string(hardware.get("thermalState"), "hardware.thermalState", 32)
     if hardware_thermal not in THERMAL_STATES:
         raise BundleError("hardware.thermalState must be nominal, fair, serious, or critical")
-    gpu = _required_object(hardware.get("gpu"), "hardware.gpu")
+    gpu_value = hardware.get("gpu")
+    display_value = hardware.get("display")
+    unavailable = []
+    if gpu_value is None:
+        unavailable.append("hardware.gpu is unavailable; collect --hardware-report on the target Mac "
+                           "with Metal device access")
+    if display_value is None:
+        unavailable.append("hardware.display is unavailable; collect --hardware-report in the target "
+                           "display's active macOS session")
+    if unavailable:
+        raise MissingEvidenceError("; ".join(unavailable))
+    gpu = _required_object(gpu_value, "hardware.gpu")
     gpu_name = _required_string(gpu.get("name"), "hardware.gpu.name", 256)
     if not current_device and profile["gpu_pattern"].search(gpu_name) is None:
         raise BundleError(f"hardware GPU {gpu_name!r} does not match {profile_name}")
@@ -875,7 +886,7 @@ def _validate_hardware(hardware: dict[str, Any], profile_name: str, output_width
     working_set_bytes = _required_int(gpu.get("recommendedWorkingSetBytes"), "hardware.gpu.recommendedWorkingSetBytes", 1)
     if gpu.get("unifiedMemory") is not True:
         raise BundleError("hardware.gpu.unifiedMemory must be true")
-    display = _required_object(hardware.get("display"), "hardware.display")
+    display = _required_object(display_value, "hardware.display")
     mode_width = _required_int(display.get("modeWidthPixels"), "hardware.display.modeWidthPixels", 1)
     mode_height = _required_int(display.get("modeHeightPixels"), "hardware.display.modeHeightPixels", 1)
     hardware_display_id = _required_int(display.get("displayID"), "hardware.display.displayID", 1)
@@ -1993,6 +2004,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("hardware preflight cannot be combined with --profile or --output")
         try:
             report = _preflight_m1_max_4k60(args.preflight_m1_max_4k60)
+        except MissingEvidenceError as error:
+            print(f"Hardware preflight missing evidence: {error}", file=sys.stderr)
+            return 2
         except (BundleError, OSError) as error:
             print(f"Hardware preflight rejected: {error}", file=sys.stderr)
             return 2

@@ -56,6 +56,19 @@ omits driver messages, paths, labels and game data. A later success does not
 erase it. The snapshot does not identify a failed frame or establish that GPU
 work recovered. No record is automatically uploaded or persisted.
 
+The generic native snapshot host also retains its latest fixed-schema frame
+failure receipt and rate-limits console output. It classifies frame-operation,
+render-target allocation, and GPU command completion failures without serializing
+the underlying error description or consumer identifiers. The GPU completion
+kind follows the terminal frame-admission policy below. These local receipts do
+not prove recovery, identify driver faults, or replace consumer-side crash and
+symbolication evidence.
+
+The Metal-backed driver regression exercises denied target resize, retains the
+old target, checks the one-second receipt output limit and accepts a later valid
+resize. It calls the target method directly; it does not demonstrate an MTKView
+draw, physical memory pressure or GPU fault recovery.
+
 ## Native GPU completion failures
 
 A Metal command buffer that completes with an error puts its native host frame

@@ -6,6 +6,44 @@ import XCTest
 
 @MainActor
 final class NativeSnapshotWorkingSetTests: XCTestCase {
+    func testDriverReportsDeniedResizeAndRateLimitsWithoutLosingLastGoodTarget() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device is required") }
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: [])
+        let runtime = EngineRuntime(configuration: .nativeLab)
+        try runtime.start()
+        defer { _ = runtime.shutdown() }
+        let handle = try runtime.retainResource(renderer)
+        let shared = try budget(1_048_576)
+        let workingSet = try NativeSceneSnapshotWorkingSet(rendererBudget: rendererBudget(),
+            maximumTargetAllocationBytes: 1_048_576, maximumTargetResidencyBytes: 1_048_576,
+            sharedBudget: shared)
+        var now = 10.0
+        var messages: [String] = []
+        let driver = SnapshotDriver(renderer: handle, submissions: NativeFrameSubmissions(),
+            viewIdentifier: try XCTUnwrap(.init(rawValue: 1)), workingSet: workingSet,
+            snapshotProvider: { _, _, _ in nil }, failureClock: { now }, failureSink: { messages.append($0) })
+
+        let original = try XCTUnwrap(driver.targetSet(width: 32, height: 32, device: device))
+        XCTAssertNil(driver.targetSet(width: 16_384, height: 16_384, device: device))
+        XCTAssertEqual(driver.lastFailureReceipt?.kind, .renderTargetAllocationFailed)
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertTrue(messages[0].contains("renderTargetAllocationFailed"))
+        XCTAssertTrue(driver.targetSet(width: 32, height: 32, device: device) === original)
+
+        now = 10.5
+        XCTAssertNil(driver.targetSet(width: 16_383, height: 16_384, device: device))
+        XCTAssertEqual(messages.count, 1)
+        XCTAssertEqual(driver.lastFailureReceipt?.kind, .renderTargetAllocationFailed)
+        now = 11
+        XCTAssertNil(driver.targetSet(width: 16_382, height: 16_384, device: device))
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertTrue(driver.targetSet(width: 32, height: 32, device: device) === original)
+        let recovered = try XCTUnwrap(driver.targetSet(width: 64, height: 64, device: device))
+        XCTAssertEqual(recovered.width, 64)
+        XCTAssertEqual(recovered.height, 64)
+        XCTAssertEqual(messages.count, 2)
+    }
+
     private func budget(_ maximum: Int) throws -> ResourceResidencyBudget {
         ResourceResidencyBudget(limits: try XCTUnwrap(.init(
             maximumDecodePeakEstimatedBytes: 0, maximumStagingEstimatedBytes: 0,
