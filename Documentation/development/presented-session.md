@@ -41,6 +41,12 @@ from process RSS. Never add the two counters. Trace limits are 96 MiB,
 32 KiB per line, at most 240 samples per second of the bounded duration
 plus a 20 second completion allowance.
 
+Inspect `intervalsOverP99Limit` and `longestOverLimitRun` even when
+the percentile passes. They count individual intervals strictly above
+the frozen p99 limit and the longest consecutive sequence across laps.
+`firstWorstFrame` identifies the one-based frame ending the first maximum
+interval. These diagnostics do not change acceptance criteria.
+
 ## Candidate pilot on 17 December 2026
 
 The original consumer `2eea98238c4753fb9ab0d9ddec06df176ca6f03c` stopped

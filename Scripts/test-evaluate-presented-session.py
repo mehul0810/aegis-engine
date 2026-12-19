@@ -31,6 +31,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result["frames"], 496)
         self.assertEqual(result["p99FrameMS"], 31.25)
         self.assertEqual(result["fps"], 32)
+        self.assertEqual(result["intervalsOverP99Limit"], 0)
+        self.assertEqual(result["longestOverLimitRun"], 0)
+        self.assertEqual(result["firstWorstFrame"], 2)
         self.assertEqual(result["peakResidentBytes"], 1000)
 
     def test_interlap_stalls_and_growth(self):
@@ -48,6 +51,25 @@ class SessionTests(unittest.TestCase):
         self.rows.pop(1)
         with self.assertRaises(ValueError):
             self.score()
+
+    def test_first_zero_callback_is_rejected_before_scoring(self):
+        self.rows[0]["timestamps"][0] = 0
+        with self.assertRaises(ValueError):
+            self.score()
+
+    def test_isolated_slow_frames_across_laps_remain_visible_below_p99(self):
+        # Three late deliveries, two consecutive across a lap boundary.
+        for lap, row in enumerate(self.rows):
+            for i in range(16):
+                frame = lap * 16 + i + 1
+                row["timestamps"][i] += sum(frame >= f for f in (16, 17, 40)) / 16
+        result = self.score()
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["p99FrameMS"], 31.25)
+        self.assertEqual(result["maxFrameMS"], 93.75)
+        self.assertEqual(result["intervalsOverP99Limit"], 3)
+        self.assertEqual(result["longestOverLimitRun"], 2)
+        self.assertEqual(result["firstWorstFrame"], 16)
 
     def test_short_and_truncated(self):
         self.rows.pop()

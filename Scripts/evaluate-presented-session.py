@@ -45,6 +45,7 @@ def evaluate(profile, trace, duration, maximum_rss):
     digest = hashlib.sha256()
     previous = first = initial = 0
     intervals = []
+    over_limit = streak = longest = worst_ms = worst_frame = 0
     laps = peak_gpu = total_bytes = 0
     with trace.open("rb") as stream:
         while True:
@@ -65,7 +66,17 @@ def evaluate(profile, trace, duration, maximum_rss):
             for stamp in times:
                 require(1e-6 <= number(stamp) <= 1e12 and stamp > previous)
                 if previous:
-                    intervals.append((stamp - previous) * 1000)
+                    interval = (stamp - previous) * 1000
+                    intervals.append(interval)
+                    if interval > worst_ms:
+                        worst_ms = interval
+                        worst_frame = len(intervals) + 1
+                    if interval > limits["p99FrameMS"]:
+                        over_limit += 1
+                        streak += 1
+                        longest = max(longest, streak)
+                    else:
+                        streak = 0
                 else:
                     first = stamp
                 previous = stamp
@@ -88,6 +99,7 @@ def evaluate(profile, trace, duration, maximum_rss):
         failures.append("minimumFPS")
     return dict(schemaVersion=1, seconds=elapsed, laps=laps, frames=laps*n, fps=fps,
                 p50FrameMS=percentile(50), p95FrameMS=percentile(95), maxFrameMS=intervals[-1],
+                intervalsOverP99Limit=over_limit, longestOverLimitRun=longest, firstWorstFrame=worst_frame,
                 sampledPeakGPUBytes=peak_gpu, **measured, failed=failures,
                 captureSHA256=digest.hexdigest(), profileSHA256=hashlib.sha256(raw).hexdigest(),
                 promotion=False)
