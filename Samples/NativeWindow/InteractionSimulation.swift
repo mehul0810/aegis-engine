@@ -350,6 +350,7 @@ extension InteractionSimulation {
             throw Failure.verificationFailed
         }
         let stressed = cpuDecision.plan
+        try verifyDetail(healthy: normal, stressed: stressed)
         guard stressed.streamingAdmissionBytes == 0 else { throw Failure.verificationFailed }
         let stressedGrant = stressed.physicsGrant(atMonotonicTimeNanoseconds: 4)
         let reduced = try lod.update(observer: [10, 0, 0],

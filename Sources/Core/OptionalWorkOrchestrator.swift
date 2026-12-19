@@ -19,6 +19,7 @@ public struct OptionalWorkOrchestrator: Sendable {
         public let streamingAdmissionDeferral: ResourcePressurePolicy.AdmissionDeferral
         /// Point-in-time result; revalidate it with `physicsGrant(atMonotonicTimeNanoseconds:)` before use.
         public let physicsAdmissionGranted: Bool
+        private let permitsSimulationDetail: Bool
         private let streamingPressureBasis: ResourcePressurePolicy.Decision
         private let cpuSampledAtMonotonicNanoseconds: UInt64?
         private let maximumSampleAgeNanoseconds: UInt64?
@@ -26,7 +27,7 @@ public struct OptionalWorkOrchestrator: Sendable {
         fileprivate init(physicsMaxActive: Int, physicsMaxChanges: Int,
                          streamingAdmissionBytes: UInt64,
                          streamingAdmissionDeferral: ResourcePressurePolicy.AdmissionDeferral,
-                         physicsAdmissionGranted: Bool,
+                         physicsAdmissionGranted: Bool, permitsSimulationDetail: Bool,
                          streamingPressureBasis: ResourcePressurePolicy.Decision,
                          cpuSampledAtMonotonicNanoseconds: UInt64?,
                          maximumSampleAgeNanoseconds: UInt64?) {
@@ -35,6 +36,7 @@ public struct OptionalWorkOrchestrator: Sendable {
             self.streamingAdmissionBytes = streamingAdmissionBytes
             self.streamingAdmissionDeferral = streamingAdmissionDeferral
             self.physicsAdmissionGranted = physicsAdmissionGranted
+            self.permitsSimulationDetail = permitsSimulationDetail
             self.streamingPressureBasis = streamingPressureBasis
             self.cpuSampledAtMonotonicNanoseconds = cpuSampledAtMonotonicNanoseconds
             self.maximumSampleAgeNanoseconds = maximumSampleAgeNanoseconds
@@ -74,20 +76,22 @@ public struct OptionalWorkOrchestrator: Sendable {
                                                        whenEmpty: streamingAdmissionDeferral)
         }
 
+        private func samplesAreFresh(at now: UInt64) -> Bool {
+            guard let maximumSampleAgeNanoseconds else { return true }
+            guard let cpuSampledAtMonotonicNanoseconds, now >= cpuSampledAtMonotonicNanoseconds,
+                  now - cpuSampledAtMonotonicNanoseconds <= maximumSampleAgeNanoseconds else { return false }
+            return streamingPressureBasis.isFresh(at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds)
+        }
+
+        /// Gates CPU-only detail on already resident entities. No memory or physics admission is implied.
+        public func allowsSimulationDetail(atMonotonicTimeNanoseconds now: UInt64) -> Bool {
+            permitsSimulationDetail && samplesAreFresh(at: now)
+        }
+
         /// Returns the physics target for the current control tick. An expired timed plan
         /// can keep its reduction target but cannot authorize a new body admission.
         public func physicsGrant(atMonotonicTimeNanoseconds now: UInt64) -> PhysicsGrant {
-            let samplesAreFresh: Bool
-            if let maximumSampleAgeNanoseconds {
-                samplesAreFresh = streamingPressureBasis.isFresh(
-                    at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds) &&
-                    (cpuSampledAtMonotonicNanoseconds.map {
-                        now >= $0 && now - $0 <= maximumSampleAgeNanoseconds
-                    } ?? false)
-            } else {
-                samplesAreFresh = true
-            }
-            let admission = physicsAdmissionGranted && samplesAreFresh
+            let admission = physicsAdmissionGranted && samplesAreFresh(at: now)
             let maxActive = admission || !physicsAdmissionGranted
                 ? physicsMaxActive
                 : max(0, physicsMaxActive - 1)
@@ -187,6 +191,8 @@ public struct OptionalWorkOrchestrator: Sendable {
         return Plan(physicsMaxActive: permitted, physicsMaxChanges: changes,
                     streamingAdmissionBytes: stream, streamingAdmissionDeferral: streamDeferral,
                     physicsAdmissionGranted: canAdmit && changes > 0 && excess == 0 && permitted > 0,
+                    permitsSimulationDetail: cpuRatio != nil && cpuSampleIsFresh && !warning && !critical
+                        && pressure.status == .withinBudget,
                     streamingPressureBasis: pressure,
                     cpuSampledAtMonotonicNanoseconds: cpuSampledAtMonotonicNanoseconds,
                     maximumSampleAgeNanoseconds: maximumSampleAgeNanoseconds)
