@@ -4,6 +4,27 @@ import XCTest
 final class SpatialAudioCueTests: XCTestCase {
     private let right = SIMD3<Float>(1, 0, 0)
 
+    func testStrikeFollowsContactAndTransfersPitchIntoMixer() throws {
+        var actor = SurfaceStep(seed: 4)
+        let hit = try XCTUnwrap(actor.contact(id: 1, grounded: true, at: [3, 5], heading: 0,
+            material: .stone, wetness: 1, force: 1, footwear: .soft, action: .walk))
+        let listener: SIMD3<Float> = [1, 2, 5]
+        let clear = try XCTUnwrap(hit.spatial(height: 2, listener: listener, listenerRight: right))
+        let blocked = try XCTUnwrap(hit.spatial(height: 2, listener: listener, listenerRight: right,
+                                               obstruction: 1))
+        XCTAssertEqual(clear.gain, [0, hit.gain / 2])
+        XCTAssertEqual(clear.playbackRate, hit.pitch)
+        XCTAssertEqual(blocked.gain.y, clear.gain.y * 0.2, accuracy: 1e-6)
+        XCTAssertNil(hit.spatial(height: .nan, listener: listener, listenerRight: right))
+        var mixer = try AudioCueMixer(maximumVoices: 1)
+        let clip = try AudioCueMixer.Clip(monoSamples: [0, 1, 0], sampleRate: 48_000)
+        XCTAssertEqual(mixer.play(clip, spatial: clear, priority: 1), .started)
+        let samples = try mixer.render(frames: 4)
+        XCTAssertEqual(samples[1].y, clear.gain.y * hit.pitch, accuracy: 1e-6)
+        XCTAssertTrue(samples.allSatisfy { $0.x == 0 })
+        XCTAssertEqual(mixer.activeVoices, 0)
+    }
+
     func testPanFollowsListenerAndPreservesStereoPower() throws {
         func gain(_ position: SIMD3<Float>, _ axis: SIMD3<Float>) throws -> SIMD2<Float> {
             try XCTUnwrap(SpatialAudioCue(offset: position, listenerRight: axis)).gain

@@ -49,3 +49,14 @@ public struct SurfaceStep: Sendable {
                    gain: gain, pitch: pitch, variant: variant, rustle: optionalVoice ? force * 0.09 : 0)
     }
 }
+
+extension SurfaceStep.Cue {
+    /// Resolve one confirmed strike in the same metre-based local frame as
+    /// the listener. The deposited impact stays at the contact point.
+    public func spatial(height: Float, listener: SIMD3<Float>, listenerRight: SIMD3<Float>,
+                        obstruction: Float = 0) -> SpatialAudioCue? {
+        let impact = SIMD3(center.x, height, center.y)
+        return SpatialAudioCue(offset: impact - listener, listenerRight: listenerRight,
+                               obstruction: obstruction, level: gain, pitch: pitch)
+    }
+}
