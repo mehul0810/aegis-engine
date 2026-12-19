@@ -153,3 +153,14 @@ then match the reference via explicit development fallback. Timings
 include first construction and a second instance on the same device
 while the first lives. The process interval includes both. Preserve the
 median, nearest-rank p95 and range. A fresh process may reuse driver caches.
+
+## ABI 8 and rain exposure
+
+Snapshot fragment buffer 2 keeps its existing layout. The first vector's
+second component selects no atmosphere (0), uniform wetness (1), or mapped
+wetness (2). In mode 2 the mapped material reads linear alpha from the
+existing metallic-roughness lookup. Zero shelters the surface and one
+preserves its full response. Unmapped surfaces and missing maps have full
+exposure. This modulates both the substrate and the optional water film.
+Older callers keep their original behavior. Rebuild both files together
+because an older library would silently ignore authored shelter.

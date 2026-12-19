@@ -1294,7 +1294,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                                     constant float4 *environment = nullptr,
                                     float3 emissiveFactor = float3(0.0f),
                                     float2 clearcoat = float2(0.0f),
-                                    constant float4 *diffusion = nullptr) {
+                                    constant float4 *diffusion = nullptr,
+                                    float wetnessMask = 1.0f) {
     float normalLengthSquared = dot(in.normal, in.normal);
     float3 clearcoatNormal = normalLengthSquared > 1e-8f
         ? in.normal * rsqrt(normalLengthSquared) : float3(0, 1, 0);
@@ -1303,6 +1304,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float coverage = 0.0f;
     if (environment) {
         float wet = environment[0].z * saturate(n.y);
+        if (environment[0].y == 2.0f) wet *= wetnessMask;
         base *= 1.0f - 0.3f * wet * (1.0f - metallic);
         coverage = environment[0].w * wet;
         // A distinct top layer replaces the legacy roughness reduction.
@@ -1746,7 +1748,7 @@ static float4 shade_mapped(Varying in, constant Camera &camera, constant float4 
         n = mapped2 > 1e-8f ? mapped * rsqrt(mapped2) : n;
     }
     return shade_material_normal(in, camera, sampledFactors, sample_mapped(baseColor, uvSampler, in.uv, gradients).rgb, n,
-                                 sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat, diffusion);
+                                 sunVisibility, upper, lower, hasEnvironment, environment, emissiveFactor, clearcoat, diffusion, data.a);
 }
 
 fragment float4 street_fragment_skin_mapped(SkinSurface in [[stage_in]], constant Camera &camera [[buffer(0)]],

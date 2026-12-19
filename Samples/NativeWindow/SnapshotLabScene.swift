@@ -20,15 +20,21 @@ enum SnapshotLabScene {
     private static let weatherOrigin = WorldPosition(meters: [-8, -1.25, -10])!
 
     static func run(weather: Bool = false) throws {
-        let meshes = try makeMeshes(weather: weather)
+        let storefront = weather && WeatherStorefront.enabled
+        let meshes = try storefront ? WeatherStorefront.meshes() : makeMeshes(weather: weather)
         let workingSet: NativeSceneSnapshotWorkingSet?
-        if weather { workingSet = try makeWeatherWorkingSet() } else { workingSet = nil }
+        if weather { workingSet = try makeWeatherWorkingSet(storefront: storefront) } else { workingSet = nil }
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
             meshes: meshes, viewIdentifier: viewID,
             title: weather ? "AEGIS Weather Lab · Synthetic Content" : "AEGIS Generic Scene Lab · Synthetic Content",
             cadence: .adaptive(maximum: .oneTwenty), workingSet: workingSet,
             snapshotProvider: { aspect, frame, elapsed in
-                makeSnapshot(aspectRatio: aspect, frameIdentifier: frame, elapsedSeconds: elapsed, weather: weather)
+                if storefront {
+                    return storefrontSnapshot(aspect: aspect, frame: frame, time: elapsed, film: true,
+                                              masked: true, night: false,
+                                              approach: 0.5 - 0.5 * cos(elapsed * .pi / 8))
+                }
+                return makeSnapshot(aspectRatio: aspect, frameIdentifier: frame, elapsedSeconds: elapsed, weather: weather)
             }
         ) {
             presentNativeHostStartupFailure(failure)
@@ -225,10 +231,18 @@ enum SnapshotLabScene {
         return SceneLocalLightSet([point, spot])
     }()
 
-    static func makeWeatherWorkingSet() throws -> NativeSceneSnapshotWorkingSet {
+    static func storefrontSnapshot(aspect: Float, frame: UInt64, time: Double, film: Bool,
+                                   masked: Bool, night: Bool, approach: Double) -> RenderSceneSnapshot? {
+        guard time.isFinite, time >= 0, let sky = weatherAtmosphere(time, waterFilm: film) else { return nil }
+        return WeatherStorefront.snapshot(viewID: viewID, aspect: aspect, frame: frame,
+                                          sky: sky, masked: masked, night: night, approach: approach)
+    }
+
+    static func makeWeatherWorkingSet(storefront: Bool = false) throws -> NativeSceneSnapshotWorkingSet {
         let mib = 1_024 * 1_024
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 3,
-            maximumResourceBytes: 16 * mib, maximumTextures: 8, maximumDrawCalls: 3),
+            maximumResourceBytes: 16 * mib, maximumTextures: storefront ? 32 : 8,
+            maximumDrawCalls: storefront ? 11 : 3),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
                 maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 272 * mib,
                 maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: 272 * mib,
@@ -291,7 +305,7 @@ enum SnapshotLabScene {
                          baseColor: color, metallicRoughness: factors)
     }
 
-    private static func makeBox() -> SceneMesh? {
+    static func makeBox() -> SceneMesh? {
         let faces: [(SIMD3<Float>, [SIMD3<Float>])] = [
             ([0, 0, 1], [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]]),
             ([0, 0, -1], [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]]),

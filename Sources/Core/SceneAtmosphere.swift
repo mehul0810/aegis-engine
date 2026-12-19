@@ -13,6 +13,9 @@ public struct SceneAtmosphere: Equatable, Sendable {
     public let reflectsWetSurfaces: Bool
     /// Request a matching distant background from the native snapshot host.
     public let usesHazeBackground: Bool
+    /// Multiply wetness by the linear metallic-roughness texture alpha in mapped
+    /// snapshot materials. Missing maps retain full exposure to rain.
+    public let usesWetnessMask: Bool
 
     public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float) {
         self.init(linearHazeColor: linearHazeColor, extinctionPerMeter: extinctionPerMeter,
@@ -21,6 +24,13 @@ public struct SceneAtmosphere: Equatable, Sendable {
 
     public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float,
                  reflectsWetSurfaces: Bool, usesHazeBackground: Bool = false) {
+        self.init(linearHazeColor: linearHazeColor, extinctionPerMeter: extinctionPerMeter,
+                  wetness: wetness, reflectsWetSurfaces: reflectsWetSurfaces,
+                  usesHazeBackground: usesHazeBackground, usesWetnessMask: false)
+    }
+
+    public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float,
+                 reflectsWetSurfaces: Bool, usesHazeBackground: Bool, usesWetnessMask: Bool) {
         guard (0...1).contains(linearHazeColor.x), (0...1).contains(linearHazeColor.y),
               (0...1).contains(linearHazeColor.z), (0...1).contains(extinctionPerMeter),
               (0...1).contains(wetness) else { return nil }
@@ -29,6 +39,7 @@ public struct SceneAtmosphere: Equatable, Sendable {
         self.wetness = wetness
         self.reflectsWetSurfaces = reflectsWetSurfaces
         self.usesHazeBackground = usesHazeBackground
+        self.usesWetnessMask = usesWetnessMask
     }
 
     /// A zero-effect setting suitable for existing scenes.

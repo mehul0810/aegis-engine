@@ -1,7 +1,7 @@
 import AegisCore
 import Metal
 
-/// Fragment slot 2, snapshot ABI 4. Two header vectors plus four per emitter,
+/// Fragment slot 2, snapshot ABI 8. Two header vectors plus four per emitter,
 /// at most 2,080 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
@@ -23,7 +23,9 @@ struct SceneSnapshotEnvironment {
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
         packed.reserveCapacity(2 + lights.count * 4)
-        packed.append([0, atmosphere == nil ? 0 : 1, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
+        // Header y carries the atmosphere mode without growing the per-view payload.
+        let mode: Float = atmosphere == nil ? 0 : (haze.usesWetnessMask ? 2 : 1)
+        packed.append([0, mode, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
         packed.append(SIMD4(haze.linearHazeColor, haze.extinctionPerMeter))
         for selection in lights where selection.light.visibilityMask & visible != 0 {
             let light = selection.light

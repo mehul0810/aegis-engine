@@ -7,9 +7,15 @@ import Metal
 @MainActor
 func verifyWeatherMetal() throws {
     let width = 960, height = 540, stride = width * 4
-    let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: SnapshotLabScene.makeMeshes(weather: true))
+    let storefront = WeatherStorefront.enabled
+    let meshes = try storefront ? WeatherStorefront.meshes() : SnapshotLabScene.makeMeshes(weather: true)
+    let limits = try SnapshotLabScene.makeWeatherWorkingSet(storefront: storefront)
+    let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes,
+        budget: limits.rendererBudget, sharedBudget: limits.sharedBudget)
     let targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
-                                                   width: width, height: height)
+                                                   width: width, height: height,
+                                                   allocationBudgetBytes: limits.maximumTargetAllocationBytes,
+                                                   residencyBudget: limits.targetBudget)
     let sky = try ProceduralSkyPass(device: renderer.device, colorFormat: .bgra8Unorm_srgb)
     guard let skyConfig = ProceduralSkyPass.Configuration(
         forward: [0, -sin(0.13), -cos(0.13)], right: [1, 0, 0], up: [0, cos(0.13), -sin(0.13)],
@@ -20,10 +26,15 @@ func verifyWeatherMetal() throws {
     guard let buffer = renderer.device.makeBuffer(length: stride * height, options: .storageModeShared)
     else { throw SceneSnapshotRendererError.resourceAllocation }
 
-    func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false) throws -> Data {
-        guard let scene = SnapshotLabScene.makeSnapshot(aspectRatio: Float(width) / Float(height),
-            frameIdentifier: 1, elapsedSeconds: time, weather: true, waterFilm: film)
-        else { throw SnapshotLabSceneError.invalidFixture }
+    func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
+                masked: Bool = true, night: Bool = false, approach: Double = 0) throws -> Data {
+        let aspect = Float(width) / Float(height)
+        let snapshot = storefront
+            ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: 1, time: time,
+                                                  film: film, masked: masked, night: night, approach: approach)
+            : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: 1,
+                                           elapsedSeconds: time, weather: true, waterFilm: film)
+        guard let scene = snapshot else { throw SnapshotLabSceneError.invalidFixture }
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[SnapshotLabScene.viewID],
@@ -52,16 +63,45 @@ func verifyWeatherMetal() throws {
     let storm = try render(8, true)
     guard try render(0, true) == clear, try render(16, true) == clear,
           control != storm, try render(8, true) == storm else { throw SnapshotLabSceneError.invalidFixture }
-    let withSky = try render(0, false, skyEnabled: true)
-    // This fixed fixture's sphere covers this pixel. The sky must remain behind
-    // opaque geometry while changing the uncovered part of the frame.
-    let foreground = (260 * width + 430) * 4
-    guard withSky != clear,
-          withSky[foreground..<(foreground + 4)] == clear[foreground..<(foreground + 4)],
-          try render(0, false, skyEnabled: true) == withSky
-    else { throw SnapshotLabSceneError.invalidFixture }
+    var captures = [("clear", clear), ("control", control), ("storm", storm)]
+    if storefront {
+        let uniform = try render(8, true, masked: false)
+        let night = try render(8, true, night: true)
+        // The central strip just outside the sill lies under the awning.
+        // Further down the frame exposed stones must still catch the lights.
+        func changes(_ first: Data, _ second: Data, rows: Range<Int>) -> Int {
+            var count = 0
+            for y in rows {
+                for x in 400..<560 {
+                    let offset = y * stride + x * 4
+                    if first[offset+2] != second[offset+2] { count += 1 }
+                }
+            }
+            return count
+        }
+        guard changes(storm, control, rows: 340..<350) == 0,
+              changes(storm, uniform, rows: 340..<350) > 800,
+              changes(storm, control, rows: 430..<490) > 1000,
+              try render(0, true, masked: false) == clear, uniform != storm, night != storm,
+              try render(8, true, night: true) == night else { throw SnapshotLabSceneError.invalidFixture }
+        let threshold = try render(8, true, approach: 0.85)
+        let inside = try render(8, true, approach: 1)
+        guard threshold != storm, inside != threshold,
+              try render(8, false, approach: 1) == inside,
+              try render(8, true) == storm else { throw SnapshotLabSceneError.invalidFixture }
+        captures += [("uniform", uniform), ("night", night), ("threshold", threshold), ("inside", inside)]
+    } else {
+        let withSky = try render(0, false, skyEnabled: true)
+        // This fixed fixture's sphere covers this pixel. The sky must remain behind
+        // opaque geometry while changing the uncovered part of the frame.
+        let foreground = (260 * width + 430) * 4
+        guard withSky != clear,
+              withSky[foreground..<(foreground + 4)] == clear[foreground..<(foreground + 4)],
+              try render(0, false, skyEnabled: true) == withSky
+        else { throw SnapshotLabSceneError.invalidFixture }
+    }
     if let directory = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"] {
-        for (name, pixels) in [("clear", clear), ("control", control), ("storm", storm)] {
+        for (name, pixels) in captures {
             guard let provider = CGDataProvider(data: pixels as CFData),
                   let space = CGColorSpace(name: CGColorSpace.sRGB),
                   let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,

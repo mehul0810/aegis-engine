@@ -85,3 +85,40 @@ On the separate 240-frame direct SDR street route at 3840×2160, GPU p95 measure
 ## Qualification boundary
 
 The [Level 3 record](capability-qualification-v1.md) needs a frozen budget, independently pinned representative workload, per-tier physical evidence, failure and recovery results, and review. No subsystem promotion follows from these checks alone. The [physical capture contract](physical-mac-performance-capture.md) accepts a supported profile on the available device. Neither a specific older OS installation nor a different chip model is a prerequisite for work on the current device.
+
+## Opt-in storefront rain exposure
+
+Build with `swift build -c release`. For a windowless check, run
+
+```sh
+out="$(mktemp -d)"
+AEGIS_STOREFRONT=1 AEGIS_WEATHER_EVIDENCE_DIR="$out" .build/release/aegis-demo --snapshot-weather-check
+```
+
+For a visible, repeating 16-second approach and return use
+`AEGIS_STOREFRONT=1 .build/release/aegis-demo --snapshot-weather-lab`.
+Omit the storefront variable to keep the original weather lab.
+
+In a generic snapshot, opt in with `SceneAtmosphere.usesWetnessMask`.
+A linear metallic-roughness map's alpha scales rain exposure before
+substrate darkening, roughness changes and film lighting. A value of 0
+shelters the material and 255 receives the full view wetness. Green and
+blue retain their original meanings. Maps use the existing linear mip
+chain and filtered sample. No additional shader lookup or texture slot
+is required. See [snapshot ABI 8](../adr/0132-snapshot-metal-library-artifact.md).
+
+This original sample uses two meshes, 11 draws, eight warm local lights
+and a 16 MiB logical renderer limit. Its 960×540 checks compare clear,
+storm without film, storm with film, uniform exposure and a night lighting
+control. Compare the central 160 columns at rows 340–349 for shelter and
+430–489 for exposed paving. The former must have zero red-channel changes
+when toggling the film and more than 800 when disabling the mask. The
+latter must change more than 1,000 red samples when toggling the film.
+The threshold and inside views hold storm lighting fixed. The interior
+must match with film disabled and the return must reproduce the original
+storm view exactly.
+
+The exposure map represents authored shelter and surface variation.
+It does not simulate falling rain, runoff, local light occlusion or
+reflections of scene geometry. The fixture is diagnostic art. Offscreen
+readback does not qualify continuous gameplay or a physical display.
