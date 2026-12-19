@@ -1,0 +1,147 @@
+import AegisAssets
+import AegisCore
+import Darwin
+import Foundation
+
+/// An engine-owned headless crossing. One grid step takes a second.
+enum LivingWorldCheck {
+    private typealias Grid = SectorWalkability
+    private typealias Generation = WorldSectorGeneration<Int, Int, Grid>
+    private typealias Window = WorldSectorWindow<UInt64, Generation>
+    private enum Failure: Error { case setup, route, conflict, state, storage }
+    private static let base = WorldPosition(meters: [1e12, 0, -1e12])!
+
+    private static func path() throws -> [UInt64] {
+        guard let bounds = WorldSectorLocalBounds(minimum: .zero, maximum: [2, 1, 1]),
+              var window = Window(maximumSectors: 3, maximumSectorBytes: 512, maximumResidentBytes: 1536),
+              let destination = base.offset(by: [5.5, 0, 0]) else { throw Failure.setup }
+        let manifests = try (1...3).map { index -> WorldSectorManifest in
+            let id = UInt64(index)
+            guard let origin = base.offset(by: [Double(index - 1) * 2, 0, 0]) else { throw Failure.setup }
+            var seams = [WorldSectorSeam]()
+            if index > 1 { seams.append(.init(id: id - 1, neighborSectorID: id - 1)) }
+            if index < 3 { seams.append(.init(id: id, neighborSectorID: id + 1)) }
+            return try .init(sectorID: id, generationID: 1, origin: origin, localBounds: bounds,
+                             residentBytes: 512, seams: seams)
+        }
+        let predicted = try SectorPrediction.ordered([manifests[2], manifests[1]], from: base,
+                                                     to: destination, maximumCount: 2, maximumBytes: 1024)
+        guard predicted.map(\.sectorID) == [2, 3] else { throw Failure.route }
+        let requests = ([manifests[0]] + predicted).map {
+            Window.Request(id: $0.sectorID, origin: $0.origin, residentBytes: $0.residentBytes,
+                           generationID: $0.generationID)
+        }
+        try window.reconcile(requests, validate: Generation.matches) { request in
+            let manifest = manifests[Int(request.id) - 1]
+            let portals = Dictionary(uniqueKeysWithValues: manifest.seams.map {
+                ($0, Grid.Cell($0.neighborSectorID < request.id ? 0 : 1, 0))
+            })
+            guard let grid = Grid(version: 1, width: 2, height: 1, walkable: [true, true], portals: portals)
+            else { throw Failure.setup }
+            return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 0),
+                collision: .init(manifest: manifest, payload: 0), walkability: .init(manifest: manifest, payload: grid))
+        }
+        let route = Grid.discover(in: window, from: .init(id: 1, generationID: 1), cell: .zero,
+                                  to: .init(id: 3, generationID: 1), cell: [1, 0],
+                                  maximumRegions: 3, maximumExpansions: 5)
+        guard case let .path(segments, 5) = route else { throw Failure.route }
+        let cells = segments.flatMap { segment in segment.cells.map { _ in segment.sector.id } }
+        guard cells == [1, 1, 2, 2, 3, 3] else { throw Failure.route }
+        return cells
+    }
+
+    private static func simulate(reverse: Bool) throws -> ([ReplayStateCheckpoint], WorldStatePage) {
+        let cells = try path()
+        var roster = try PopulationRoster(capacity: 2, maximumPerCell: 2, maximumChanges: 2)
+        let people: [PopulationRoster.Member] = [.init(id: 1, cell: 1), .init(id: 2, cell: 2)]
+        try roster.apply(tick: 0, spawning: reverse ? people.reversed() : people)
+        let routine = try PopulationRoutine(period: 24, entries: [.init(start: 0, action: 1),
+                                                                 .init(start: 6, action: 2)])
+        guard let dry = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
+                                           rainPermille: 0, wetnessPermille: 0),
+              let storm = EnvironmentWeather(windXCentimetersPerSecond: 30, windZCentimetersPerSecond: 0,
+                                             rainPermille: 1000, wetnessPermille: 1000),
+              let weather = EnvironmentTransition(startMillisecondOfDay: 0, durationMilliseconds: 4000,
+                                                   from: dry, to: storm) else { throw Failure.setup }
+        var junction = try IntersectionControl(movements: [.init(id: 1, kind: .crossing, zones: 1),
+                                                          .init(id: 2, kind: .lane, zones: 1)],
+                                               capacity: 2, maximumWaitTicks: 3)
+        var held = [IntersectionControl.Permit]()
+        var progress = 0
+        var track = SurfaceTrack(seed: 1)
+        var observations = [ReplayStateCheckpoint]()
+        for tick: UInt64 in 1...8 {
+            let sample = weather.sample(elapsedMilliseconds: tick * 1000).weather
+            let shelter = sample.rainPermille >= 500 && progress < cells.count - 1
+            let action = try routine.action(at: tick, interruptions: shelter ?
+                [.init(action: 3, priority: 1, start: tick, end: tick + 1)] : [])
+            let requests: [IntersectionControl.Request] = tick == 1 ? [.init(agent: 2, movement: 2)] :
+                (tick == 2 && action == 3 ? [.init(agent: 1, movement: 1)] : [])
+            let result = try junction.advance(tick: tick, green: [1, 2], arrivals: requests,
+                                              cleared: tick == 3 || tick == 7 ? held : [])
+            held = result.active
+            guard held.count <= 1 else { throw Failure.conflict }
+            if tick == 2 {
+                guard result.waiting == [1], held.first?.agent == 2 else { throw Failure.conflict }
+                let avoidance = try NPCLocalAvoidance.choose(position: .zero, preferred: [1, 0], radius: 0.3,
+                    maxSpeed: 1, horizon: 1, neighbors: [.init(id: 2, position: [1, 0], velocity: .zero, radius: 0.6)])
+                guard case let .velocity(v) = avoidance, v != [1, 0] else { throw Failure.conflict }
+            }
+            if tick == 3 { try roster.apply(tick: tick, despawning: [2]) }
+            guard track.advance(seconds: 1) else { throw Failure.state }
+            if action == 3 && (held.first?.agent == 1 || progress >= 4) {
+                progress += 1
+                let cell = cells[progress]
+                if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
+                guard let position = base.offset(by: [Double(progress), 0, 0]),
+                      track.contact(id: tick, grounded: true, at: position, sector: cell, origin: base,
+                                    maximumAxisOffsetMeters: 8, heading: 0, material: .stone, weather: sample,
+                                    exposure: cell == 3 ? 0 : 1, force: 1, footwear: .soft, action: .walk) != nil
+                else { throw Failure.state }
+            }
+            observations.append(.init(tick: UInt32(tick), subsystem: "action", value: Int64(action)))
+            observations.append(.init(tick: UInt32(tick), subsystem: "crossing", value: Int64(held.first?.agent ?? 0)))
+            observations.append(.init(tick: UInt32(tick), subsystem: "position", value: Int64(progress)))
+        }
+        guard progress == 5, roster.cell(of: 1) == 3, roster.members.count == 1, held.isEmpty,
+              observations.suffix(3).first?.value == 2,
+              track.marks(relativeTo: base, maximumAxisOffsetMeters: 8)?.map(\.contactID) == [6, 7]
+        else { throw Failure.state }
+        var page = WorldStatePage(region: 1, tick: 8)
+        try page.set(entity: 1, cell: cells[progress], value: Int64(progress))
+        try page.set(entity: 3, cell: 3, value: 1)
+        try page.enqueue(id: 1, tick: 10, entity: 3, value: 0)
+        try page.enqueue(id: 2, tick: 10, entity: 1, value: 4)
+        return (observations, page)
+    }
+
+    static func run(_ arguments: [String]) throws {
+        guard arguments.isEmpty || (arguments.count == 2 && ["--record", "--restore"].contains(arguments[0])
+            && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
+        let (trace, original) = try simulate(reverse: false)
+        let (other, replay) = try simulate(reverse: true)
+        guard try ReplayCheckpointComparator.compare(expected: trace, actual: other) == .matched(checkpointCount: 24),
+              original == replay else { throw Failure.state }
+        var page = original
+        if !arguments.isEmpty {
+            let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            if arguments[0] == "--record" {
+                guard mkdir(directory.path, 0o700) == 0 else { throw Failure.storage }
+                try page.save(to: CheckpointStore(directory: directory))
+            } else {
+                guard let saved = try WorldStatePage.load(from: CheckpointStore(directory: directory), region: 1),
+                      saved == original else { throw Failure.storage }
+                page = saved
+            }
+        }
+        var continuous = original
+        for tick: UInt64 in 9...12 {
+            guard try continuous.advance(to: tick, maximumEvents: 2, apply: { event, _ in event.value })
+            else { throw Failure.state }
+        }
+        guard try !page.advance(to: 12, maximumEvents: 1, apply: { event, _ in event.value }),
+              try page.advance(to: 12, maximumEvents: 1, apply: { event, _ in event.value }),
+              page == continuous, page.deltas[3]?.value == 0, page.deltas[1]?.value == 4 else { throw Failure.state }
+        print("Living world check passed. 3 sectors, 24 checkpoints, 2 sheltered steps, 2 dormant events.")
+    }
+}

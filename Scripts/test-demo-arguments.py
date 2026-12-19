@@ -126,6 +126,33 @@ def streamed_route_census(report, frames):
 
 
 class DemoArgumentsTest(unittest.TestCase):
+    def test_living_world_fresh_process_and_failed_restore(self):
+        with tempfile.TemporaryDirectory() as folder:
+            page = Path(folder) / "district"
+
+            def check(mode, expected):
+                result = subprocess.run([DEMO, "--living-world-check", mode, page],
+                                        timeout=15, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    self.assertIn("24 checkpoints", result.stdout)
+                else:
+                    self.assertNotIn("passed", result.stdout)
+                    self.assertNotIn(str(page), result.stderr)
+
+            check("--record", 0)
+            files = list(page.iterdir())
+            self.assertEqual(len(files), 1)
+            original = files[0].read_bytes()
+            check("--record", 1)
+            self.assertEqual(files[0].read_bytes(), original)
+            check("--restore", 0)
+            files[0].write_bytes(original[:-1])
+            check("--restore", 1)
+            self.assertEqual(files[0].read_bytes(), original[:-1])
+            files[0].write_bytes(original)
+            check("--restore", 0)
+
     def replay_process(self, code, *args):
         result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
