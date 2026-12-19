@@ -985,6 +985,7 @@ RELEASE_MIN_SECONDS = (1800, 1800, 7200)
 
 def _validate_release(entry, root, location, errors):
     """Release v1 binds a reviewed runtime scope to a content-addressed dossier."""
+    before = len(errors)
     digest = _qualification_digest(entry.get("releaseSHA256"), location + ".releaseSHA256", errors)
     if not digest:
         return
@@ -1067,9 +1068,12 @@ def _validate_release(entry, root, location, errors):
                 value = _qualification_number(session.get(metric), key + "." + metric, errors, minimum)
                 if limit is not None and value is not None and value > limit:
                     errors.append(key + ": exceeded " + metric)
+    if len(errors) == before:
+        return dossier["packageSHA256"]
 
 
-def validate_document(document: Any, root: Path = ROOT) -> list[str]:
+def validate_document(document: Any, root: Path = ROOT, *,
+                      release_packages: dict[str, str] | None = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
         return ["root: expected a JSON object"]
@@ -1158,7 +1162,9 @@ def validate_document(document: Any, root: Path = ROOT) -> list[str]:
                                     f"capabilities.{qualification_id}.qualification", errors,
                                     qualification_file_budget)
             if level == 4 and len(errors) == before:
-                _validate_release(entry, root, label, errors)
+                package = _validate_release(entry, root, label, errors)
+                if release_packages is not None and package is not None:
+                    release_packages[qualification_id] = package
 
     graph: dict[str, list[str]] = {}
     for identifier, entry in capability_by_id.items():

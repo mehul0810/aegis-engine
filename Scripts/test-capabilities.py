@@ -432,10 +432,20 @@ class CapabilityRegistryTests(unittest.TestCase):
                 path = folder / (entry["releaseSHA256"] + ".json")
                 path.write_text(json.dumps(release))
                 errors = []
-                validator._validate_release(entry, root, "fixture", errors)
+                package = validator._validate_release(entry, root, "fixture", errors)
+                self.assertEqual(package, None if errors else release["packageSHA256"])
                 return errors
 
             self.assertEqual(check(), [])
+            entry.update(maturityLevel=4, maturity="release_ready")
+            # Redirect only dossier reads to the disposable fixture.
+            validate_release = validator._validate_release
+            packages = {}
+            with patch.object(validator, "_validate_release",
+                              side_effect=lambda item, _, label, errors:
+                              validate_release(item, root, label, errors)):
+                self.assertEqual(validator.validate_document(doc, release_packages=packages), [])
+            self.assertEqual(packages[entry["id"]], release["packageSHA256"])
             (folder / (entry["releaseSHA256"] + ".json")).write_text('{"v":1e999}')
             errors = []
             validator._validate_release(entry, root, "fixture", errors)

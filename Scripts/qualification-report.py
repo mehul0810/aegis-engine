@@ -112,7 +112,8 @@ def report(data, engine, binary, game=None, benchmark=None):
 
 def inventory(document, engine=None, consumer_revision=None):
     """A matching receipt identifies a tested scope. Never infer dependency or HEAD coverage."""
-    require(not VALIDATOR["validate_document"](document), "registry contract")
+    packages = {}
+    require(not VALIDATOR["validate_document"](document, release_packages=packages), "registry contract")
     pins = (engine, consumer_revision)
     if pins != (None, None):
         require(all(isinstance(p, str) and re.fullmatch("[0-9a-f]{40}", p) for p in pins), "pin pair")
@@ -123,7 +124,9 @@ def inventory(document, engine=None, consumer_revision=None):
         row = dict(id=entry["id"], level=level, receipt="absent",
                    lowerLevelDependencies=[d for d in entry["dependencies"] if levels[d] < 3])
         if level == 4:
-            row["releaseSHA256"] = entry["releaseSHA256"]
+            row.update(releaseSHA256=entry["releaseSHA256"], packageSHA256=packages[entry["id"]],
+                       hardwareByTier={r["tier"]: r["hardwareReport"]["sha256"]
+                                       for r in entry["qualification"]["tierResults"]})
         if level >= 3:
             q = entry["qualification"]
             recorded = (q["engineRevision"], q["consumer"]["revision"])
@@ -161,6 +164,17 @@ def release_preflight(report, requested):
     require(report["engineRevision"] and report["consumerRevision"], "explicit pins")
     require(0 < len(requested) <= len(rows) and len(set(requested)) == len(requested)
             and set(requested) <= set(rows), "distinct known capabilities")
+    released = [rows[name] for name in requested if "releaseSHA256" in rows[name]]
+    shared_gaps = []
+    if released:
+        if len({row["packageSHA256"] for row in released}) > 1:
+            shared_gaps.append("different-release-packages")
+        # Pairwise overlap is insufficient for a combined candidate.
+        common = set(released[0]["hardwareByTier"].items())
+        for row in released[1:]:
+            common.intersection_update(row["hardwareByTier"].items())
+        if not common:
+            shared_gaps.append("no-common-hardware-report")
     result = []
     for name in requested:
         row = rows[name]
@@ -169,6 +183,8 @@ def release_preflight(report, requested):
             gaps.append(row["receipt"])
         if "releaseSHA256" not in row:
             gaps.append("missing-release-dossier")
+        else:
+            gaps.extend(shared_gaps)
         if row["lowerLevelDependencies"]:
             gaps.append("dependency-below-level-three")
         result.append(dict(id=name, gaps=gaps))

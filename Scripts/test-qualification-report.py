@@ -107,7 +107,7 @@ class BridgeTests(unittest.TestCase):
         report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=[
             dict(id="a", receipt="match", lowerLevelDependencies=[]),
             dict(id="b", receipt="different-pins", releaseSHA256="c"*64,
-                 lowerLevelDependencies=["c"]),
+                 packageSHA256="d"*64, hardwareByTier={"mac": "e"*64}, lowerLevelDependencies=["c"]),
             dict(id="c", receipt="absent", lowerLevelDependencies=[])])
         check = bridge["release_preflight"]
         rows = check(report, ["b", "a", "c"])
@@ -119,6 +119,25 @@ class BridgeTests(unittest.TestCase):
                 check(report, names)
         with self.assertRaises(ValueError):
             check(dict(report, engineRevision=None), ["a"])
+
+    def test_release_set_needs_one_package_and_common_tier_report(self):
+        rows = [dict(id=n, receipt="match", releaseSHA256=n*64, packageSHA256="f"*64,
+                     hardwareByTier={k: k*64 for k in tiers}, lowerLevelDependencies=[])
+                for n, tiers in zip("abc", ("ab", "bc", "ac"))]
+        report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=rows)
+        check = bridge["release_preflight"]
+        self.assertEqual([r["gaps"] for r in check(report, ["a", "b", "c"])],
+                         [["no-common-hardware-report"]] * 3)
+        rows[2]["hardwareByTier"]["b"] = "d"*64
+        self.assertTrue(all(r["gaps"] for r in check(report, ["a", "b", "c"])))
+        rows[2]["packageSHA256"] = "e"*64
+        self.assertEqual(check(report, ["a", "b", "c"])[0]["gaps"],
+                         ["different-release-packages", "no-common-hardware-report"])
+        self.assertFalse(any(r["gaps"] for r in check(report, ["a", "b"])))
+        rows[2]["hardwareByTier"]["b"] = "b"*64
+        self.assertEqual(check(report, ["c", "b"])[0]["gaps"], ["different-release-packages"])
+        rows[2]["packageSHA256"] = "f"*64
+        self.assertFalse(any(r["gaps"] for r in check(report, ["a", "b", "c"])))
 
     def test_inventory_keeps_scopes_and_pin_pairs_separate(self):
         doc, error = bridge["VALIDATOR"]["load_registry"]()

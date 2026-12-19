@@ -46,6 +46,9 @@ pin match. No automatic promotion, signing, deployment or global hardware claim.
 Add one `--release-scope ID` per requested capability to
 `python3 Scripts/qualification-report.py --inventory --engine SHA --consumer SHA`.
 The report retains historical receipts and returns 1 for missing dossiers,
-unmatched receipts or direct dependencies below Level 3, and 2 on invalid
-input. Exit 0 means only that these inventory checks found no gap. Check
-package identity and shared hardware coverage separately during review.
+unmatched receipts or direct dependencies below Level 3. It also returns 1
+if the requested dossiers identify different packages or lack a single tier
+ID and hardware report digest shared across the entire set. Invalid input
+returns 2. Exit 0 means only that the inventory checks found no gap.
+Reviewers still verify the package bytes, output modes, display configuration
+and combined workload on the target device.

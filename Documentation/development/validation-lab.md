@@ -155,9 +155,18 @@ The report validates the registry before emitting any scope. A Level 3 row
 shows its precise workload, scope, exclusions, review time, frozen budget
 digest and runtime or offline capture digests. Without a requested pair the
 status is `recorded`. With both commits supplied it is `match` or
-`different-pins`. Other levels report `absent` for the v1 receipt. Status 2
-signals a rejected request or registry. Status 0 means the inventory was read
-successfully, even if every row is absent or on different pins.
+`different-pins`. Level 4 retains the receipt and adds
+`releaseSHA256`, `packageSHA256` and `hardwareByTier`. Lower levels without
+receipts report `absent`. Status 2 signals a rejected request or registry.
+Without a release scope, status 0 means the inventory was read successfully.
+
+For a combined candidate, repeat `--release-scope ID` with both pins supplied.
+Status 1 identifies gaps in the requested set. For `different-release-packages`,
+compare the package digests and retest on one build. For
+`no-common-hardware-report`, find the missing tier and hardware digest
+in each row and collect matching evidence. Pairwise overlap is insufficient.
+A shared report does not verify output modes or physical presentation.
+See [release review requirements](../adr/0217-release-evidence.md).
 
 This inspection cannot authenticate private artifacts, transfer an approval
 to another revision, score a dependent system or change maturity. Use the
