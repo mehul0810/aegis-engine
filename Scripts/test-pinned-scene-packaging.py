@@ -35,6 +35,21 @@ RELOCATOR = load_script("pinned_scene_relocator", PACKAGING_SCRIPTS / "check-rel
 
 
 class PinnedScenePackagingTests(unittest.TestCase):
+    def test_resource_manifest_tracks_bytes_and_rejects_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(PhaseError):
+                RELOCATOR.resource_manifest(root)
+            (root / "fixture.bundle").mkdir()
+            resource = root / "fixture.bundle" / "test"
+            resource.write_bytes(b"abc")
+            self.assertEqual(RELOCATOR.resource_manifest(root), {
+                "fixture.bundle/test": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            })
+            (root / "link").symlink_to(resource)
+            with self.assertRaises(PhaseError):
+                RELOCATOR.resource_manifest(root)
+
     def test_deadline_stops_a_real_stalled_child_and_reports_the_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
             pid_file = Path(temporary) / "child.pid"

@@ -2,8 +2,12 @@
 """Package PinnedScene and check the relocated app after discarding its build tree."""
 
 import argparse
+import hashlib
+import json
 import os
+import platform
 import plistlib
+import re
 from pathlib import Path
 import signal
 import shutil
@@ -75,6 +79,32 @@ def check_deployment_floor(declared, build_info):
         raise PhaseError(f"Expected macOS 14.0 in plist and Mach-O, got {declared!r} and {versions!r}")
 
 
+def resource_manifest(root):
+    """Inventory only regular bundled files, without following directory links."""
+    remaining = 512 * 1024 * 1024
+    if root.is_symlink() or not root.is_dir():
+        raise PhaseError("Expected a resource directory")
+    entries = {}
+    for count, path in enumerate(root.rglob("*"), 1):
+        if count > 4096 or path.is_symlink():
+            raise PhaseError("Unexpected resource count or link")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise PhaseError("Unexpected resource type")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise PhaseError("Resource byte limit exceeded")
+                digest.update(chunk)
+        entries[path.relative_to(root).as_posix()] = digest.hexdigest()
+    if not entries:
+        raise PhaseError("No bundled resources")
+    return entries
+
+
 def check_relocation(
     output,
     *,
@@ -100,6 +130,11 @@ def check_relocation(
             scripts.mkdir(parents=True)
             for name in ("Package.swift", "Package.resolved"):
                 shutil.copy2(sample / name, package / name)
+            lock = (package / "Package.resolved").read_bytes()
+            pins = [p["state"]["revision"] for p in json.loads(lock)["pins"]
+                    if p["identity"] == "aegis-engine"]
+            if len(pins) != 1 or not re.fullmatch("[0-9a-f]{40}", pins[0]):
+                raise PhaseError("Expected one locked AEGIS revision")
             # SwiftPM resolves every declared target even for a release build.
             for name in ("Sources", "Tests"):
                 shutil.copytree(sample / name, package / name)
@@ -121,6 +156,8 @@ def check_relocation(
                 ],
                 cwd=package,
             )
+            if (package / "Package.resolved").read_bytes() != lock:
+                raise PhaseError("Dependency lock changed during packaging")
             (original / app.name).rename(app)
     except BaseException:
         if not app.exists():
@@ -151,6 +188,19 @@ def check_relocation(
                 env={"PATH": os.defpath},
                 timeout=relocation_timeout,
             )
+        def inspect(label, command):
+            return run_phase(label, command, timeout=relocation_timeout, capture_stdout=True).strip()
+
+        receipt = dict(schemaVersion=1, engineRevision=pins[0],
+                       lockSHA256=hashlib.sha256(lock).hexdigest(),
+                       architectures=inspect("architectures", ["/usr/bin/lipo", "-archs", executable]).split(),
+                       toolchain=inspect("Swift toolchain", ["swift", "--version"]),
+                       minimumOS="14.0", hostOS=platform.mac_ver()[0],
+                       executableSHA256=inspect("executable digest", ["/usr/bin/shasum", "-a", "256", executable]).split()[0],
+                       resourceSHA256=resource_manifest(app / "Contents/Resources"),
+                       signatureVerified=True, headlessChecksPassed=True)
+        with (output / "relocation.json").open("x") as stream:
+            json.dump(receipt, stream, sort_keys=True, indent=2)
     except PhaseError as exc:
         raise PhaseError(f"{exc}; relocated app retained at {app}") from exc
     print(f"Relocated headless checks passed: {app}")

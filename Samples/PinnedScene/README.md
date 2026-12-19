@@ -80,6 +80,13 @@ the relocated signature and runs the existing `--inspect`, `--play-check`, and i
 checks from an empty working directory with a clean environment. It leaves the app available for
 testing the same binary on another Mac.
 
+After the signature, deployment target and headless checks pass, the checker writes
+`relocation.json` beside the app. It records the locked engine revision, lock and
+executable digests, resource digests by relative path, architectures, Swift toolchain,
+host OS and deployment floor. Resources must be regular files in real directories
+with at most 4,096 entries and 512 MiB in total. Run on each required OS separately.
+The receipt covers headless execution on its recorded host only.
+
 The packager and relocation checker reject an existing output directory. Each Swift build phase
 has a 900-second deadline, each signing or signature-verification phase has a 120-second deadline,
 and each relocated signature or headless smoke phase has a 60-second deadline. Override these with
