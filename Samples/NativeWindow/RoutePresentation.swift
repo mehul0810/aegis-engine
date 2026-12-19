@@ -91,23 +91,48 @@ final class RoutePresentation {
         return ticket
     }
 
-    func confirm(_ ticket: Ticket) async throws {
+    private func callbackTime(_ ticket: Ticket) async throws -> Double {
         CATransaction.flush()
         for _ in 0..<150 {
-            if let time = ticket.time.withLock({ $0 }) {
-                guard visible, time.isFinite, time >= ticket.registered, time > previous else {
-                    failure = time == 0 ? .zeroPresentationTime : .invalidPresentationTime
-                    throw RenderError.badCommand("Invalid presentation \(time) after \(previous); \(presentationState)")
-                }
-                if count == 0 { FileHandle.standardError.write(Data("First presented drawable \(time)\n".utf8)) }
-                previous = time
-                count += 1
-                return
-            }
+            if let time = ticket.time.withLock({ $0 }) { return time }
             try await Task.sleep(for: .milliseconds(10))
         }
         failure = .presentationTimeout
         throw RenderError.badCommand("Missing presentation callback after \(count) frames; \(presentationState)")
+    }
+
+    /// One neutral clear before the snapshot workload, never a scene retry.
+    /// A zero callback here is diagnostic only. No scene ticket takes this path.
+    func clearBeforeTraversal(renderer: SceneSnapshotRenderer, width: Int, height: Int) async throws {
+        guard count == 0 else { throw RenderError.resources }
+        let ticket = try await acquire(width: width, height: height)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = ticket.drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.05, 1)
+        let frame = try renderer.beginFrame()
+        try frame.withRenderCommandEncoder(descriptor: pass) { _ in }
+        try frame.present(ticket.drawable)
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        guard frame.status == .completed else { throw RenderError.resources }
+        let time = try await callbackTime(ticket)
+        print("Startup clear callback (outside route)", time)
+        guard visible, time == 0 || (time.isFinite && time >= ticket.registered) else {
+            throw RenderError.badCommand("Invalid startup clear; \(presentationState)")
+        }
+    }
+
+    func confirm(_ ticket: Ticket) async throws {
+        let time = try await callbackTime(ticket)
+        guard visible, time.isFinite, time >= ticket.registered, time > previous else {
+            failure = time == 0 ? .zeroPresentationTime : .invalidPresentationTime
+            throw RenderError.badCommand("Invalid presentation \(time) after \(previous); \(presentationState)")
+        }
+        if count == 0 { FileHandle.standardError.write(Data("First presented drawable \(time)\n".utf8)) }
+        previous = time
+        count += 1
     }
 
     func verifySnapshotRoute() throws {

@@ -484,7 +484,11 @@ extension ContinuityRoute {
                 } catch RuntimeSession<ContinuityRoute>.StartError.busy(.running) { }
                 retained = try runtime.retainResource(route.targets)
                 if let room { try await RoomRoute(host: route).run(pack: room) }
-                else { try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle, fourK: fourK) }
+                else {
+                    try await route.presentation?.clearBeforeTraversal(
+                        renderer: route.renderer, width: route.width, height: route.height)
+                    try await route.traverse(checkpoint: checkpoint, visual: visual, cycle: cycle, fourK: fourK)
+                }
                 mismatches.formUnion(route.mismatches)
                 let frame = try route.renderer.beginFrame()
                 guard let fence = route.renderer.device.makeSharedEvent() else { throw RenderError.resources }

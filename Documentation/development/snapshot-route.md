@@ -14,7 +14,17 @@ position survive two changes of local frame at a 1e12 m base. Each crossing
 rejects a distant origin before switching. Every frame checks the floor ray
 within 1 mm and compares all BGRA bytes against the unshifted frame.
 Only the window mode requires a positive presentation timestamp for each tick.
-Offscreen parity passed on M1 Max. The window was occluded, leaving presentation open.
+Each visible snapshot session submits one neutral clear before starting
+the route. Log its callback separately, including zero. Missing callbacks,
+lost visibility and GPU errors fail startup. The clear never contributes
+to the 53 route callbacks. No scene ticket may be skipped or retried.
+
+In a local release preview on M1 Max, macOS 27.0.1, the first scene
+callback without a startup clear returned zero despite reported visibility.
+With the separate clear, both clears reported zero and both sessions joined
+53 positive, ordered scene callbacks apiece. Both matched reference pixels
+and drained the ledger. The initial drawable was 640×360. This is a short
+presentation check, not a sustained frame-rate or native 4K result.
 
 ## Lifecycle
 
