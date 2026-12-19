@@ -134,14 +134,23 @@ enum LivingWorldCheck {
                 page = saved
             }
         }
+        let route = try path()
+        func resume(_ event: WorldStatePage.Event, _ old: WorldStatePage.Delta) throws -> WorldStatePage.Delta {
+            guard event.entity == 1 else { return .init(cell: old.cell, value: event.value) }
+            guard let step = Int(exactly: event.value), route.indices.contains(step) else { throw Failure.route }
+            return .init(cell: route[step], value: event.value)
+        }
         var continuous = original
+        try continuous.enqueue(id: 3, tick: 11, entity: 1, value: 3)
+        try page.enqueue(id: 3, tick: 11, entity: 1, value: 3)
         for tick: UInt64 in 9...12 {
-            guard try continuous.advance(to: tick, maximumEvents: 2, apply: { event, _ in event.value })
+            guard try continuous.advanceEntities(to: tick, maximumEvents: 2, apply: resume)
             else { throw Failure.state }
         }
-        guard try !page.advance(to: 12, maximumEvents: 1, apply: { event, _ in event.value }),
-              try page.advance(to: 12, maximumEvents: 1, apply: { event, _ in event.value }),
-              page == continuous, page.deltas[3]?.value == 0, page.deltas[1]?.value == 4 else { throw Failure.state }
-        print("Living world check passed. 3 sectors, 24 checkpoints, 2 sheltered steps, 2 dormant events.")
+        guard try !page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+              try !page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+              try page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+              page == continuous, page.deltas[3]?.value == 0, page.deltas[1] == .init(cell: 2, value: 3) else { throw Failure.state }
+        print("Living world check passed. 3 sectors, 24 checkpoints, 2 sheltered steps, 3 dormant events.")
     }
 }

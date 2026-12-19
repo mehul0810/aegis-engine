@@ -52,6 +52,29 @@ final class WorldStatePageTests: XCTestCase {
         }
     }
 
+    func testDormantMovesSurviveSplitBatchAndRollback() throws {
+        try withStore { store, _ in
+            func move(_ event: WorldStatePage.Event, _ old: WorldStatePage.Delta) -> WorldStatePage.Delta {
+                .init(cell: old.cell + 1, value: old.value * 10 + event.value)
+            }
+            let original = try fixture()
+            var reference = original
+            XCTAssertThrowsError(try reference.advanceEntities(to: 5, maximumEvents: 2) { event, old in
+                if event.id == 3 { throw WorldStatePage.Failure.invalid }
+                return move(event, old)
+            })
+            XCTAssertEqual(reference, original)
+            XCTAssertTrue(try reference.advanceEntities(to: 5, maximumEvents: 2, apply: move))
+            XCTAssertEqual(reference.deltas[2], .init(cell: 5, value: 478))
+            var split = original
+            XCTAssertFalse(try split.advanceEntities(to: 5, maximumEvents: 1, apply: move))
+            try split.save(to: store)
+            var restored = try XCTUnwrap(WorldStatePage.load(from: store, region: 9))
+            XCTAssertTrue(try restored.advanceEntities(to: 5, maximumEvents: 1, apply: move))
+            XCTAssertEqual(restored, reference)
+        }
+    }
+
     func testReducerAndPublicationFailureLeaveLastGoodState() throws {
         try withStore { store, root in
             let original = try fixture()

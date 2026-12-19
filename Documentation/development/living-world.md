@@ -22,7 +22,7 @@ Acceptance requires the same 24 action, crossing and position observations
 over eight ticks with reversed spawn order. On restart, the fixture runs
 again to establish a reference. The saved page must match that reference.
 Two same-tick events applied in separate batches must match a continuously
-advanced page. This restores world deltas and pending events only.
+advanced page. A third event moves the actor back into sector 2 after reload. This restores world deltas and pending events only.
 `Scripts/test-demo-arguments.py` also checks refusal to overwrite, failed
 restore after truncation and recovery from the original bytes.
 

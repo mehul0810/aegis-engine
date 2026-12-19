@@ -8,6 +8,11 @@ public struct WorldStatePage: Equatable, Sendable {
     public struct Delta: Equatable, Sendable {
         public let cell: UInt64
         public let value: Int64
+
+        public init(cell: UInt64, value: Int64) {
+            self.cell = cell
+            self.value = value
+        }
     }
 
     public struct Event: Equatable, Sendable {
@@ -51,13 +56,24 @@ public struct WorldStatePage: Equatable, Sendable {
     @discardableResult
     public mutating func advance(to target: UInt64, maximumEvents: Int,
                                  apply: (Event, Int64) throws -> Int64) throws -> Bool {
+        try advanceEntities(to: target, maximumEvents: maximumEvents) { event, previous in
+            Delta(cell: previous.cell, value: try apply(event, previous.value))
+        }
+    }
+
+    /// Atomically update both cell and value inside this region. The game validates
+    /// membership and interprets event values. Throw to reject an entire batch.
+    /// A later event for the same entity observes the staged result.
+    @discardableResult
+    public mutating func advanceEntities(to target: UInt64, maximumEvents: Int,
+                                         apply: (Event, Delta) throws -> Delta) throws -> Bool {
         guard target >= tick, (1...Self.maximumBatch).contains(maximumEvents) else { throw Failure.invalid }
         var staged: [UInt64: Delta] = [:]
         var count = 0
         for event in pending.prefix(maximumEvents) {
             guard event.tick <= target else { break }
             guard let old = staged[event.entity] ?? deltas[event.entity] else { throw Failure.invalid }
-            staged[event.entity] = Delta(cell: old.cell, value: try apply(event, old.value))
+            staged[event.entity] = try apply(event, old)
             count += 1
         }
         for (entity, value) in staged {

@@ -54,3 +54,9 @@ a same-tick checkpoint and store reopen. It injects a pre-publication error
 and truncates a disposable generation. Physical disk exhaustion, separate
 process restarts, full-scale traversal, save latency and independent game
 qualification remain open under [#88](https://github.com/mehul0810/aegis-engine/issues/88).
+
+Use `advanceEntities(to:maximumEvents:apply:)` when a dormant actor moves
+between cells inside one region. Return the new cell and scalar together.
+Reject invalid destinations by throwing from the pure reducer. Later events
+in the same batch see staged moves. This uses the existing page format and
+does not transfer ownership between regions.
