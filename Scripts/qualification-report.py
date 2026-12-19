@@ -128,6 +128,10 @@ def inventory(document, engine=None, consumer_revision=None):
             q = entry["qualification"]
             recorded = (q["engineRevision"], q["consumer"]["revision"])
             state = "recorded" if engine is None else ("match" if pins == recorded else "different-pins")
+            if state == "different-pins":
+                row["mismatchedPins"] = [name for name, requested, tested
+                                         in zip(("engine", "consumer"), pins, recorded)
+                                         if requested != tested]
             runs = q["tierResults"] if q["workload"]["kind"] == "runtime" else [q["offlineRun"]]
             row.update(receipt=state, engineRevision=recorded[0], consumerRevision=recorded[1],
                        workload=q["workload"], scope=q["supportedScope"], exclusions=q["exclusions"],
@@ -138,6 +142,17 @@ def inventory(document, engine=None, consumer_revision=None):
     return dict(schemaVersion=1, engineRevision=engine, consumerRevision=consumer_revision,
                 counts={str(n): list(levels.values()).count(n) for n in range(5)},
                 rows=rows, promotion=False)
+
+
+def inventory_table(report):
+    yield "Capability | Level | Receipt | Mismatched revisions | Release gaps if requested"
+    gaps = {entry["id"]: entry["gaps"] for entry in report.get("releasePreflight", [])}
+    for row in report["rows"]:
+        name = row["id"]
+        mismatches = ", ".join(row.get("mismatchedPins", [])) or "-"
+        release = (", ".join(gaps[name]) or "none") if name in gaps else "unchecked"
+        yield f"{name} | {row['level']} | {row['receipt']} | {mismatches} | {release}"
+    yield "Inventory only. No approval or promotion."
 
 
 def release_preflight(report, requested):
@@ -165,6 +180,7 @@ def main():
                                      epilog="For every registered scope use --inventory [--engine SHA --consumer SHA].")
     if sys.argv[1:2] == ["--inventory"]:
         parser.add_argument("--inventory", action="store_true")
+        parser.add_argument("--table", action="store_true")
         parser.add_argument("--engine")
         parser.add_argument("--consumer")
         parser.add_argument("--release-scope", action="append", metavar="CAPABILITY")
@@ -175,7 +191,10 @@ def main():
             inventory_result = inventory(document, args.engine, args.consumer)
             if args.release_scope:
                 inventory_result["releasePreflight"] = release_preflight(inventory_result, args.release_scope)
-            print(LAB["encode"](inventory_result).decode())
+            if args.table:
+                print("\n".join(inventory_table(inventory_result)))
+            else:
+                print(LAB["encode"](inventory_result).decode())
             if any(item["gaps"] for item in inventory_result.get("releasePreflight", [])):
                 return 1
             return 0

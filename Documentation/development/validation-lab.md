@@ -59,6 +59,10 @@ incomplete or different results, 2 for invalid input/environment and 130 for
 cancellation. These are synthetic diagnostics, never physical frame ledgers or
 Level 3 records. Use the existing physical capture evaluator for qualification.
 
+Weather receipt comparison and matrix reporting also check the 960 × 540
+dimensions, all three PNG digest fields and distinct storm and control digests.
+This catches inconsistent records without authenticating the underlying images.
+
 To add a scenario, first provide a bounded, fail-closed command in an existing
 development executable. Register its fixed flag, availability, capability ID
 and owning issue in CATALOG. Add output checks and failure tests, then exercise
@@ -140,6 +144,12 @@ Run `python3 Scripts/qualification-report.py --inventory` to list all entries
 in registry order, count each level and identify direct dependencies below
 Level 3. Add `--engine ENGINE_COMMIT --consumer CONSUMER_COMMIT` together to
 check a specific pair of full lowercase commit hashes.
+
+Add `--table` after `--inventory` for a readable summary. Rows with different
+pins identify which of the engine and consumer revisions differ. The JSON
+field `mismatchedPins` appears only on those rows. The table also shows gaps
+for each requested `--release-scope`, with all other scopes marked unchecked.
+Use JSON for the full revision and evidence digests.
 
 The report validates the registry before emitting any scope. A Level 3 row
 shows its precise workload, scope, exclusions, review time, frozen budget

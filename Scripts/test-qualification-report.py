@@ -25,6 +25,26 @@ def fixture(records, status="incomplete", revision=engine):
 
 
 class BridgeTests(unittest.TestCase):
+    def test_weather_rechecks_control_even_with_recomputed_digest(self):
+        images = dict(clear="1"*64, control="2"*64, storm="3"*64)
+        good = dict(pngSHA256=images, width=960, height=540)
+
+        def receipt(result):
+            record = dict(row("weather", "passed"), binarySHA256=binary, elapsedMS=4,
+                          result=result, resultSHA256=digest(encode(result)))
+            return fixture([record], "passed")
+
+        for bad in (None, dict(good, width=480), dict(good, pngSHA256={}),
+                    dict(good, pngSHA256=dict(images, clear="invalid")),
+                    dict(good, pngSHA256=dict(images, storm=images["control"]))):
+            with self.assertRaises(ValueError):
+                bridge["report"](receipt(bad), engine, binary)
+            with self.assertRaises(ValueError):
+                lab["compare"](json.loads(receipt(bad)), json.loads(receipt(good)))
+        report = bridge["report"](receipt(good), engine, binary)
+        self.assertEqual(next(r for r in report["rows"] if r["id"] == "weather")["lab"],
+                         "diagnostic-only")
+
     def test_cli_generates_lab_report_outside_inventory_mode(self):
         root = Path(bridge["ROOT"])
         script = Path(__file__).with_name("qualification-report.py")
@@ -104,6 +124,15 @@ class BridgeTests(unittest.TestCase):
             altered = bridge["inventory"](doc, *changed)
             match = next(r for r in altered["rows"] if r["id"] == item["id"])
             self.assertEqual(match["receipt"], "different-pins")
+            self.assertEqual(match["mismatchedPins"], [["engine"], ["consumer"]][index])
+        both = bridge["inventory"](doc, "a"*40, "b"*40)
+        row = next(r for r in both["rows"] if r["id"] == item["id"])
+        self.assertEqual(row["mismatchedPins"], ["engine", "consumer"])
+        both["releasePreflight"] = bridge["release_preflight"](both, [item["id"]])
+        table = list(bridge["inventory_table"](both))
+        self.assertIn("different-pins | engine, consumer | different-pins", next(
+            line for line in table if line.startswith(item["id"] + " |")))
+        self.assertTrue(any(line.endswith(" | unchecked") for line in table))
         for bad in ((None, pins[1]), (pins[0], None), ("HEAD", pins[1])):
             with self.assertRaises(ValueError):
                 bridge["inventory"](doc, *bad)

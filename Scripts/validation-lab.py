@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import selectors
 import signal
 import subprocess
@@ -121,9 +122,22 @@ def weather(argv):
                     or data[16:24] != bytes.fromhex("000003c00000021c")):
                 raise ValueError("invalid image")
             images[name] = digest(data)
-        if images["control"] == images["storm"]:
-            raise ValueError("weather did not change")
-        return {"pngSHA256": images, "width": 960, "height": 540}
+        result = {"pngSHA256": images, "width": 960, "height": 540}
+        validate_weather(result)
+        return result
+
+
+def validate_weather(result):
+    # A valid digest of a supplied result does not establish the image control.
+    images = result.get("pngSHA256") if isinstance(result, dict) else None
+    if (not isinstance(images, dict) or set(images) != {"clear", "control", "storm"}
+            or any(not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
+                   for value in images.values())
+            or any(type(result.get(key)) is not int or result[key] != expected
+                   for key, expected in (("width", 960), ("height", 540)))):
+        raise ValueError("invalid weather receipt")
+    if images["control"] == images["storm"]:
+        raise ValueError("weather did not change")
 
 
 def check(name, data):
@@ -195,6 +209,9 @@ def compare(baseline, candidate):
             raise ValueError("unsupported comparison")
         if digest(encode(before["result"])) != before["resultSHA256"]:
             raise ValueError("invalid baseline digest")
+        if before["id"] == "weather":
+            validate_weather(before["result"])
+            validate_weather(after["result"])
         after["matchesBaseline"] = before["resultSHA256"] == after["resultSHA256"]
         after["baselineBinarySHA256"] = before["binarySHA256"]
         if not after["matchesBaseline"]:
@@ -220,7 +237,6 @@ def attach_consumer(row, name, revision, qualification):
 
 
 def matrix(data, revision):
-    import re
     import runpy
     if len(data) > LIMIT:
         raise ValueError("oversized receipt")
@@ -260,6 +276,8 @@ def matrix(data, revision):
                         or ("result" in record and digest(encode(record["result"])) != record["resultSHA256"])
                         or (name in ("temporal", "recovery") and record["repeatExact"] is not True)):
                     raise ValueError("invalid diagnostic receipt")
+                if name == "weather":
+                    validate_weather(record.get("result"))
         cap = caps[item["capability"]]
         row = dict(id=name, capability=cap["id"], issue=item["issue"], lab=state,
                    consumer="missing", requiredWorkload=consumer_gate(name), diagnostic=record)
