@@ -175,8 +175,14 @@ def release_preflight(report, requested):
     return result
 
 
+class ReportParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes the offending token, which may be a private filename.
+        self.exit(2, "Invalid qualification report arguments. Use --help for usage.\n")
+
+
 def main():
-    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__,
+    parser = ReportParser(allow_abbrev=False, description=__doc__,
                                      epilog="For every registered scope use --inventory [--engine SHA --consumer SHA].")
     if sys.argv[1:2] == ["--inventory"]:
         parser.add_argument("--inventory", action="store_true")
@@ -208,8 +214,10 @@ def main():
         parser.add_argument("--" + option)
     parser.add_argument("--table", action="store_true")
     args = parser.parse_args()
+    stage = "checkout"
     try:
         engine = LAB["capture"](["/usr/bin/git", "rev-parse", "HEAD"], 5).decode().strip()
+        stage = "pins"
         game = None
         fields = [args.candidate, args.capture, args.consumer, args.budget, args.reviewed_sha256]
         require(re.fullmatch("[0-9a-f]{64}", args.binary_sha256), "binary digest")
@@ -217,9 +225,13 @@ def main():
             require(re.fullmatch("[0-9a-f]{64}", args.benchmark_sha256), "benchmark digest")
         if any(v is not None for v in fields):
             require(all(fields), "incomplete expectation")
+            stage = "consumer"
             game = consumer(read(args.candidate), read(args.capture), engine, args.consumer,
                             args.budget, args.reviewed_sha256)
-        result = report(read(args.lab, LAB["LIMIT"]), engine, args.binary_sha256, game, args.benchmark_sha256)
+        stage = "lab-file"
+        data = read(args.lab, LAB["LIMIT"])
+        stage = "lab-validation"
+        result = report(data, engine, args.binary_sha256, game, args.benchmark_sha256)
         if args.table:
             print("Workload | Issue | Lab | Consumer | Owner")
             for row in result["rows"]:
@@ -229,8 +241,11 @@ def main():
             print(LAB["encode"](result).decode())
         return int(any(r["lab"] == "fail" for r in result["rows"]))
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError,
-            subprocess.TimeoutExpired):
-        print('{"schemaVersion":1,"status":"rejected","check":"pins, budget, review and receipt hashes"}')
+            subprocess.TimeoutExpired) as error:
+        # Report only fixed labels. Paths and exception messages may contain private evidence.
+        if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+            stage += "-timeout"
+        print(json.dumps(dict(schemaVersion=1, status="rejected", check=stage)))
         return 2
 
 

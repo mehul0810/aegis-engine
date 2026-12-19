@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import runpy
@@ -5,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 bridge = runpy.run_path(str(Path(__file__).with_name("qualification-report.py")))
 lab = bridge["LAB"]
@@ -68,13 +71,37 @@ class BridgeTests(unittest.TestCase):
             completed = subprocess.run([sys.executable, str(script), str(receipt),
                                         "--binary-sha256", binary], cwd=root,
                                        capture_output=True, text=True)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         output = json.loads(completed.stdout)
         recovery = next(row for row in output["rows"] if row["id"] == "recovery")
         self.assertEqual(recovery["lab"], "diagnostic-only")
         self.assertEqual(recovery["consumer"], "missing")
         self.assertEqual(output["performance"], "unsupported")
         self.assertFalse(output["promotion"])
+
+    def test_cli_usage_does_not_echo_unknown_arguments(self):
+        script = Path(__file__).with_name("qualification-report.py")
+        for options in (["--inventory"], ["lab", "--binary-sha256", binary]):
+            result = subprocess.run([sys.executable, str(script), *options, "--unknown=/private/file"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("--help", result.stderr)
+            self.assertNotIn("private", result.stderr)
+
+    def test_cli_rejects_without_exposing_input_or_exception(self):
+        for failure, stage in [(TimeoutError("private"), "checkout-timeout"),
+                               (ValueError("private"), "checkout"),
+                               (None, "lab-file")]:
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                output = io.StringIO()
+                with patch.object(sys, "argv", ["report", str(Path(directory) / "private"),
+                                               "--binary-sha256", binary]), \
+                     patch.dict(lab, capture=Mock(side_effect=failure, return_value=engine.encode())), \
+                     contextlib.redirect_stdout(output):
+                    self.assertEqual(bridge["main"](), 2)
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    schemaVersion=1, status="rejected", check=stage))
 
     def test_release_preflight_requires_one_pinned_set(self):
         report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=[
