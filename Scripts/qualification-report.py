@@ -181,7 +181,9 @@ def release_preflight(report, requested):
         gaps = []
         if row["receipt"] != "match":
             gaps.append(row["receipt"])
-        if "releaseSHA256" not in row:
+        if row.get("workload", {}).get("kind") == "offline_tool":
+            gaps.append("unsupported-offline-release")
+        elif "releaseSHA256" not in row:
             gaps.append("missing-release-dossier")
         else:
             gaps.extend(shared_gaps)

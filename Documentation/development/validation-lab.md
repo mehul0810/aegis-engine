@@ -161,7 +161,11 @@ receipts report `absent`. Status 2 signals a rejected request or registry.
 Without a release scope, status 0 means the inventory was read successfully.
 
 For a combined candidate, repeat `--release-scope ID` with both pins supplied.
-Status 1 identifies gaps in the requested set. For `different-release-packages`,
+Status 1 identifies gaps in the requested set. The gap
+`unsupported-offline-release` means the reviewed workload is an offline tool.
+Release contract v1 only accepts runtime dossiers. A runtime soak cannot
+qualify an offline build tool. Keep its existing qualification until a
+separate offline release contract is approved. For `different-release-packages`,
 compare the package digests and retest on one build. For
 `no-common-hardware-report`, find the missing tier and hardware digest
 in each row and collect matching evidence. Pairwise overlap is insufficient.

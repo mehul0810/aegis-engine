@@ -120,6 +120,22 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(dict(report, engineRevision=None), ["a"])
 
+    def test_offline_receipts_cannot_use_runtime_release_dossiers(self):
+        doc, error = bridge["VALIDATOR"]["load_registry"]()
+        self.assertIsNone(error)
+        offline = next(c for c in doc["capabilities"]
+                       if c.get("qualification", {}).get("workload", {}).get("kind") == "offline_tool")
+        q = offline["qualification"]
+        report = bridge["inventory"](doc, q["engineRevision"], q["consumer"]["revision"])
+        keys = [offline["id"]]
+        result = bridge["release_preflight"](report, keys)
+        self.assertIn("unsupported-offline-release", result[0]["gaps"])
+        self.assertNotIn("missing-release-dossier", result[0]["gaps"])
+        self.assertNotIn("different-pins", result[0]["gaps"])
+        report["releasePreflight"] = result
+        self.assertTrue(any("unsupported-offline-release" in line
+                            for line in bridge["inventory_table"](report)))
+
     def test_release_set_needs_one_package_and_common_tier_report(self):
         rows = [dict(id=n, receipt="match", releaseSHA256=n*64, packageSHA256="f"*64,
                      hardwareByTier={k: k*64 for k in tiers}, lowerLevelDependencies=[])
