@@ -28,6 +28,33 @@ WINDOW_FIXTURE = "scene-document-rebased-window-v1"
 WINDOW_RENDER_CASES = ((1, False, 3), (1, True, 1), (999_999_998, True, 1))
 
 
+def validate_driving_route(report: dict) -> None:
+    # At 60 Hz, 45 steps at 3.3 m/s leave the walker at z=4.525.
+    # After 12 interaction steps, drive n advances n(n+1)/1200 metres
+    # until speed caps. Step 151 first exceeds 19 m. The car then stops
+    # at the footprint edge inset by its 2.35 m radius.
+    if (type(report) is not dict or type(report.get("schemaVersion")) is not int
+            or report["schemaVersion"] != 1 or report.get("status") != "completed"
+            or type(report.get("steps")) is not int or report["steps"] != 417
+            or report.get("driving") is not True or report.get("goalReached") is not True
+            or report.get("goalZMeters") != -20 or type(report.get("arrivalStep")) is not int
+            or report["arrivalStep"] != 45 + 12 + 151):
+        raise ValueError("inconsistent driving objective")
+    for key, z in (("finalPlayerPosition", 4.525), ("finalVehiclePosition", -23.65)):
+        point = report.get(key)
+        if (type(point) is not list or len(point) != 2
+                or any(type(value) not in (int, float) for value in point)
+                or not -0.001 <= point[0] <= 0.001 or not z - 0.001 <= point[1] <= z + 0.001):
+            raise ValueError("invalid final route position")
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate report field")
+    return result
+
+
 class TechniqueEvidenceError(ValueError):
     pass
 
@@ -251,8 +278,8 @@ def run_target(package: Path, target: str, disable_swiftpm_sandbox: bool,
             f"stderr:\n{result.stderr.strip()}"
         )
     try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as error:
+        return json.loads(result.stdout, object_pairs_hook=unique_fields)
+    except ValueError as error:
         raise SystemExit(
             f"Candidate-checkout consumer {target} did not emit its JSON report.\n"
             f"stdout:\n{result.stdout.strip()}\n"
@@ -378,8 +405,10 @@ let package = Package(
         else:
             print(f"Candidate engine dependency: source=working-tree checkoutHEAD={engine_revision}", flush=True)
         report = run_target(package, "CleanRoomGame", args.disable_swiftpm_sandbox, environment, exact_revision)
-        if report.get("schemaVersion") != 1 or report.get("status") != "completed" or report.get("goalReached") is not True:
-            raise SystemExit(f"Candidate-checkout consumer route did not reach its goal: {report}")
+        try:
+            validate_driving_route(report)
+        except ValueError as error:
+            raise SystemExit(f"Candidate-checkout route rejected: {error}") from error
         print(
             "Candidate-checkout consumer route passed: "
             f"steps={report['steps']} driving={report['driving']} goalReached={report['goalReached']}"

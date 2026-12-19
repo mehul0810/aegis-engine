@@ -3,6 +3,7 @@
 
 import json
 import re
+import runpy
 import argparse
 import os
 import subprocess
@@ -41,7 +42,31 @@ def parsed_dependencies(disable_sandbox: bool) -> list[dict]:
         raise SystemExit(f"SwiftPM returned an invalid parsed manifest: {error}") from error
 
 
+def check_route_controls() -> None:
+    candidate = runpy.run_path(str(Path(__file__).with_name("run-clean-room-candidate.py")))
+    validate = candidate["validate_driving_route"]
+    try:
+        json.loads('{"driving":false,"driving":true}', object_pairs_hook=candidate["unique_fields"])
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("Duplicate report fields accepted")
+    good = dict(schemaVersion=1, status="completed", steps=417, driving=True, goalReached=True,
+                goalZMeters=-20, arrivalStep=208, finalPlayerPosition=[0, 4.525], finalVehiclePosition=[0, -23.65])
+    validate(good)
+    for change in (dict(schemaVersion=True), dict(steps=417.0), dict(driving=False), dict(goalReached=1),
+                   dict(goalZMeters=-15), dict(arrivalStep=58), dict(arrivalStep=418),
+                   dict(finalVehiclePosition=[0, 2]), dict(finalVehiclePosition=[1, -23.65]),
+                   dict(finalPlayerPosition=[0, float("nan")]), dict(finalVehiclePosition=[-13, 0])):
+        try:
+            validate({**good, **change})
+        except ValueError:
+            continue
+        raise SystemExit("Contradictory route evidence accepted")
+
+
 def main() -> None:
+    check_route_controls()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--disable-swiftpm-sandbox",
