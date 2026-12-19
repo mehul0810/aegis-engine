@@ -76,6 +76,44 @@ def invoke(executable, source, destination, *, binary=False, direct_binary=False
     return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
+def check_layered_paint(executable, root):
+    document = fixture()
+    extension = "KHR_materials_clearcoat"
+    document["extensionsUsed"] = [extension]
+    paint = document["materials"][1]
+    paint["pbrMetallicRoughness"].update(metallicFactor=0.75, roughnessFactor=0.5)
+    coat = {"clearcoatFactor": 0.875, "clearcoatRoughnessFactor": 0.125}
+    paint["extensions"] = {extension: coat}
+    source, glb = root / "paint.gltf", root / "paint.glb"
+    source.write_text(json.dumps(document), encoding="utf-8")
+    glb.write_bytes(make_glb(json.loads(source.read_text(encoding="utf-8"))))
+    for kind, signature, version in (("json", None, 8), ("sectioned", b"AEGISMSH", 5),
+                                     ("compact", b"AEGMSHBN", 4)):
+        products = []
+        for item in (source, glb):
+            output = root / f"{item.name}.{kind}"
+            run = invoke(executable, item, output, direct_binary=kind == "sectioned", binary=kind == "compact")
+            if run.returncode:
+                raise SystemExit(f"paint {kind} import failed: {run.stdout}{run.stderr}")
+            products.append(output.read_bytes())
+        if products[0] != products[1]:
+            raise SystemExit(f"paint {kind} output differs between glTF and GLB")
+        if signature:
+            if not products[0].startswith(signature) or int.from_bytes(products[0][8:10], "little") != version:
+                raise SystemExit(f"wrong paint {kind} signature or version")
+        else:
+            packed = json.loads(products[0])
+            plain, layered = packed["materials"]
+            if (packed["version"] != version or [s["material"] for s in packed["submeshes"]] != [0, 1]
+                    or any(plain.get(k, 0) != 0 or layered.get(k) != v for k, v in coat.items())):
+                raise SystemExit("clearcoat did not stay on the authored submesh")
+    coat["clearcoatFactor"] = 1.01
+    source.write_text(json.dumps(document), encoding="utf-8")
+    denied = root / "invalid-paint.json"
+    if invoke(executable, source, denied).returncode == 0 or denied.exists():
+        raise SystemExit("out-of-range coat must fail without a published pack")
+
+
 def make_glb(document):
     entry = document["buffers"][0]
     prefix = "data:application/octet-stream;base64,"
@@ -221,6 +259,7 @@ def main():
         if glb_output.read_bytes() != outputs[0].read_bytes():
             raise SystemExit("GLB and JSON glTF did not compile to identical legacy V6 bytes")
 
+        check_layered_paint(executable, root)
         emissive_document = fixture()
         emissive_document["materials"][0]["emissiveFactor"] = [0.1, 0.4, 1.0]
         emissive_source = root / "emissive.gltf"
@@ -378,7 +417,7 @@ def main():
         if result.returncode == 0 or (root / "symlink-output.json").exists():
             raise SystemExit("compiler followed a symlink input")
 
-    print("Static glTF/GLB CLI: deterministic legacy V6 and emission V7 JSON, both binary formats with legacy-compatible versions, embedded sRGB/linear/normal channels, emissive-factor round trips, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
+    print("Static glTF/GLB CLI: deterministic legacy V6, emission V7 and clearcoat V8 JSON, both binary formats with legacy-compatible versions, embedded sRGB/linear/normal channels, emissive-factor round trips, tangents, no overwrite, malformed input, external path and symlink rejection passed.")
 
 
 if __name__ == "__main__":
