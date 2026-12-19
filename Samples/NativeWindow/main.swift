@@ -359,6 +359,7 @@ do {
         exit(EXIT_SUCCESS)
     }
     if routeArguments == ["--rig-clip-check"] {
+        try RigMotion.verifyPoseSearch()
         print(String(decoding: try JSONEncoder().encode(RigLab.verifyControls()), as: UTF8.self))
         exit(EXIT_SUCCESS)
     }
