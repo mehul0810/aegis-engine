@@ -84,6 +84,17 @@ class LabTests(unittest.TestCase):
             with self.assertRaises(error):
                 lab.capture([sys.executable, "-c", code], timeout=0.5)
 
+    def test_missed_pipe_notification_does_not_reject_completed_command(self):
+        import time
+
+        def quiet(wait):
+            time.sleep(min(0.02, wait))
+            return []
+
+        with patch.object(lab.selectors.DefaultSelector, "select", side_effect=quiet):
+            self.assertEqual(lab.capture([sys.executable, "-c", "print('revision')"], timeout=2),
+                             b"revision\n")
+
     def test_interruption_reaps_the_active_process(self):
         spawned = []
         popen = subprocess.Popen

@@ -87,13 +87,20 @@ def capture(argv, timeout=TIMEOUT, evidence=None):
                           stderr=subprocess.DEVNULL, start_new_session=True) as process:
         try:
             data = bytearray()
+            # Read the pipe itself even when a short-lived command exits without
+            # a readiness notification. Never block on an inherited writer.
+            os.set_blocking(process.stdout.fileno(), False)
             with selectors.DefaultSelector() as poll:
                 poll.register(process.stdout, selectors.EVENT_READ)
                 while True:
                     remaining = end - time.monotonic()
-                    if remaining <= 0 or not poll.select(remaining):
+                    if remaining <= 0:
                         raise TimeoutError
-                    chunk = os.read(process.stdout.fileno(), 8192)
+                    try:
+                        chunk = os.read(process.stdout.fileno(), 8192)
+                    except BlockingIOError:
+                        poll.select(min(remaining, 0.1))
+                        continue
                     if not chunk:
                         break
                     data.extend(chunk)
