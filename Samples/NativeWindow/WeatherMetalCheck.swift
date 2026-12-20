@@ -28,11 +28,11 @@ func verifyWeatherMetal() throws {
 
     func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
                 masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil,
-                panels: Bool = true) throws -> Data {
+                panels: Bool = true, glazed: Bool = true) throws -> Data {
         let aspect = Float(width) / Float(height)
         let snapshot = storefront
             ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: 1, time: time,
-                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime, panels: panels)
+                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime, panels: panels, glazed: glazed)
             : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: 1,
                                            elapsedSeconds: time, weather: true, waterFilm: film)
         guard let scene = snapshot else { throw SnapshotLabSceneError.invalidFixture }
@@ -68,6 +68,20 @@ func verifyWeatherMetal() throws {
     if storefront {
         let uniform = try render(8, true, masked: false)
         let night = try render(8, true, night: true)
+        let open = try render(8, true, night: true, glazed: false)
+        var changed = 0
+        for y in 160..<240 {
+            for x in 0..<width {
+                let offset = y * stride + x * 4
+                if (0..<3).contains(where: { open[offset+$0] != night[offset+$0] }) {
+                    guard x < 360 || x >= 600 else { throw SnapshotLabSceneError.invalidFixture }
+                    changed += 1
+                }
+            }
+        }
+        guard changed > 5000 else { throw SnapshotLabSceneError.invalidFixture }
+        print("Glass pixels changed outside the doorway: \(changed)")
+        captures.append(("unglazed", open))
         let point = try render(8, true, night: true, panels: false)
         // The central strip just outside the sill lies under the awning.
         // Further down the frame exposed stones must still catch the lights.
@@ -103,9 +117,11 @@ func verifyWeatherMetal() throws {
               changes(storm, control, rows: 430..<490) > 1000,
               try render(0, true, masked: false) == clear, uniform != storm, night != storm,
               try render(8, true, night: true) == night else { throw SnapshotLabSceneError.invalidFixture }
+        let sill = try render(8, true, approach: 0.44)
         let threshold = try render(8, true, approach: 0.85)
         let inside = try render(8, true, approach: 1)
-        guard threshold != storm, inside != threshold,
+        guard threshold != storm, inside != threshold, sill != threshold, sill != storm,
+              try render(8, true, approach: 0.44) == sill,
               try render(8, false, approach: 1) == inside,
               try render(8, true) == storm else { throw SnapshotLabSceneError.invalidFixture }
         let falling = try render(8, true, night: true, rainTime: 0)
@@ -116,7 +132,7 @@ func verifyWeatherMetal() throws {
               try render(8, true, approach: 1, rainTime: 0.25) == inside
         else { throw SnapshotLabSceneError.invalidFixture }
         captures += [("rain", falling), ("rainNext", later)]
-        captures += [("point", point), ("uniform", uniform), ("night", night), ("threshold", threshold), ("inside", inside)]
+        captures += [("point", point), ("uniform", uniform), ("night", night), ("sill", sill), ("threshold", threshold), ("inside", inside)]
     } else {
         let withSky = try render(0, false, skyEnabled: true)
         // This fixed fixture's sphere covers this pixel. The sky must remain behind

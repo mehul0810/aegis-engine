@@ -107,14 +107,17 @@ blue retain their original meanings. Maps use the existing linear mip
 chain and filtered sample. No additional shader lookup or texture slot
 is required. See [snapshot ABI 8](../adr/0132-snapshot-metal-library-artifact.md).
 
-This original sample uses two meshes, 12 opaque draws, eight warm local lights
+This original sample uses three meshes, 13 opaque draws, 17 local lights (including nine shelf spots)
 and a 16 MiB logical renderer limit. Its 960×540 checks compare clear,
 storm without film, storm with film, uniform exposure and a night lighting
 control. Compare the central 160 columns at rows 340–349 for shelter and
 430–489 for exposed paving. The former must have zero red-channel changes
 when toggling the film and more than 800 when disabling the mask. The
 latter must change more than 1,000 red samples when toggling the film.
-The threshold and inside views hold storm lighting fixed. The interior
+The sill, threshold and inside views hold storm lighting fixed. The
+`sill.png` checkpoint at 44% approach shows the staggered exterior slabs,
+sill and square terrazzo tiles. It must repeat exactly and differ from
+both the street and closer threshold captures. The interior
 must match with film disabled and the return must reproduce the original
 storm view exactly.
 
@@ -126,9 +129,9 @@ readback does not qualify continuous gameplay or a physical display.
 ### Falling rain
 
 The same storefront switch enables two extra night captures, `rain.png`
-and `rainNext.png`, separated by a simulated 1/60 second. The original
-seven images isolate surface wetness from precipitation. At full intensity
-the lab submits 2,048 streaks in one additional draw (13 total), falling
+and `rainNext.png`, separated by a simulated 1/60 second. The non-rain
+images isolate surface wetness from precipitation. At full intensity
+the lab submits 2,048 streaks in one additional draw (15 total with glass), falling
 four metres in half a second outside the awning. The shader clips against
 opaque depth. The dry and interior controls must match exactly with and
 without precipitation. Repeating a full fall must return identical pixels.
@@ -137,7 +140,7 @@ Supply one `SceneRainVolume` per snapshot and reserve `maximumRainStreaks`
 in the renderer budget. The default is zero. A volume spans 0.5–128 metres
 per axis in a game-selected world location. Each selected view must resolve
 both corners inside its local coordinate budget. Up to 4,096 streaks use
-the caller's phase, intensity and visibility mask. The GPU derives vertical
+the caller's phase, intensity and visibility mask. The GPU derives vertical or slanted
 trails from deterministic seeds and caps length at 64 pixels. Each streak
 is two triangles. An insufficient streak or draw budget fails before encoding.
 
@@ -177,3 +180,29 @@ feather approximates the footprint. This replaces the point highlight
 only on the water layer, retaining Fresnel response and squared range fade.
 It does not integrate a full area-light BRDF, trace visibility or reflect
 arbitrary surroundings. Direct substrate lighting still uses the center.
+
+### Glazing, contact shading and drift
+
+The fixed approach splits the building and trim by finish. Faces that face
+away from both ends of this straight camera path are omitted. Other camera
+paths and shadow passes would require full geometry. Three timber panels
+use a setup-time atlas with eight-centimetre contact falloff around the
+projected shelf and carton edges. The depth gap between each carton
+and the backing reduces its contribution. This is static shading, with no visibility
+queries for moving objects.
+
+Opt into `SceneGlazing` with `allowsGlazing` and reserve one draw. One XY
+sheet may have a full-height opening. Linear upper and lower radiance form
+a gradient. Analytic lamp reflections use the selected panel lights.
+Compare `unglazed.png` to `night.png`. At least 5,001 pixels must change
+in rows 160–239 outside the central 240 columns, with no RGB changes
+inside those columns. The renderer test separately checks a reflected
+lamp aligned with the view and the transmitted opaque color at normal
+incidence. No refraction, overlapping panes or general scene reflections
+are supported.
+
+Rain draws after glass. Keep the volume on the camera side of the sheet.
+The storefront sets X/Z drift to (0.85, -0.18) metres per fall. A nonzero
+drift varies droplet length, opacity and lateral displacement by seed.
+Displacement per axis cannot exceed half the smaller of the horizontal
+extent and fall height. The original uniform vertical path uses zero drift.

@@ -237,7 +237,7 @@ enum SnapshotLabScene {
     }()
 
     static func storefrontSnapshot(aspect: Float, frame: UInt64, time: Double, film: Bool,
-                                   masked: Bool, night: Bool, approach: Double, rainTime: Double?, panels: Bool = true) -> RenderSceneSnapshot? {
+                                   masked: Bool, night: Bool, approach: Double, rainTime: Double?, panels: Bool = true, glazed: Bool = true) -> RenderSceneSnapshot? {
         guard time.isFinite, time >= 0, let sky = weatherAtmosphere(time, waterFilm: film) else { return nil }
         var rain: SceneRainVolume?
         if let rainTime {
@@ -245,19 +245,21 @@ enum SnapshotLabScene {
                   let field = SceneRainVolume(minimum: WorldPosition(meters: [-6,0,-0.3])!,
                     maximum: WorldPosition(meters: [6,4,4.5])!,
                     phase: Float(rainTime.truncatingRemainder(dividingBy: 0.5) * 2),
-                    intensity: Float(weatherState(time).weather.rainPermille) / 1000, streaks: 2048)
+                    intensity: Float(weatherState(time).weather.rainPermille) / 1000, streaks: 2048,
+                    driftMeters: [0.85, -0.18])
             else { return nil }
             rain = field
         }
         return WeatherStorefront.snapshot(viewID: viewID, aspect: aspect, frame: frame,
-                                          sky: sky, masked: masked, night: night, approach: approach, rain: rain, panels: panels)
+                                          sky: sky, masked: masked, night: night, approach: approach, rain: rain, panels: panels, glazed: glazed)
     }
 
     static func makeWeatherWorkingSet(storefront: Bool = false) throws -> NativeSceneSnapshotWorkingSet {
         let mib = 1_024 * 1_024
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 3,
             maximumResourceBytes: 16 * mib, maximumTextures: storefront ? 32 : 8,
-            maximumDrawCalls: storefront ? 13 : 3, maximumRainStreaks: storefront ? 2048 : 0),
+            maximumDrawCalls: storefront ? 15 : 3, maximumRainStreaks: storefront ? 2048 : 0,
+            allowsGlazing: storefront),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 0,
                 maximumStagingEstimatedBytes: 0, maximumResidentEstimatedBytes: 272 * mib,
                 maximumInFlightRetirementEstimatedBytes: 0, maximumTotalEstimatedBytes: 272 * mib,
