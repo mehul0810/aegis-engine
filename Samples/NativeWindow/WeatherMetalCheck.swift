@@ -23,14 +23,13 @@ func verifyWeatherMetal() throws {
         zenith: [0.1, 0.24, 0.45], horizon: [0.55, 0.65, 0.72], ground: [0.2, 0.2, 0.2],
         sunDirection: [0, 1, 0], sunColor: [1, 0.8, 0.6], sunAngularRadius: 0.02)
     else { throw SnapshotLabSceneError.invalidFixture }
-    guard let buffer = renderer.device.makeBuffer(length: stride * height, options: .storageModeShared)
-    else { throw SceneSnapshotRendererError.resourceAllocation }
+    let readback = try WeatherReadback(device: renderer.device, width: width, height: height)
 
-    var frameID: UInt64 = 0
+    @MainActor
     func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
                 masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil,
                 panels: Bool = true, glazed: Bool = true, bounce: Bool = true) throws -> Data {
-        frameID += 1
+        let frameID = readback.nextFrameID()
         let aspect = Float(width) / Float(height)
         let snapshot = storefront
             ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: frameID, time: time,
@@ -49,17 +48,7 @@ func verifyWeatherMetal() throws {
         }
         _ = try renderer.encode(snapshot: scene, viewIdentifier: SnapshotLabScene.viewID, renderTargets: targets,
                                 pass: pass, frame: frame)
-        try frame.withBlitCommandEncoder { blit in
-            blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: width, height: height, depth: 1),
-                      to: buffer, destinationOffset: 0, destinationBytesPerRow: stride,
-                      destinationBytesPerImage: stride * height)
-        }
-        try frame.submit()
-        try frame.waitUntilCompleted()
-        guard frame.status == .completed else { throw SnapshotLabSceneError.invalidFixture }
-        return Data(bytes: buffer.contents(), count: stride * height)
+        return try readback.finish(frame, texture: targets.colorTexture)
     }
     let clear = try render(0, false)
     let control = try render(8, false)
@@ -187,4 +176,40 @@ func verifyWeatherMetal() throws {
         }
     }
     print("Weather Metal check passed.")
+}
+
+/// The shared buffer stays on the same actor from encoding through completed readback.
+@MainActor
+private final class WeatherReadback {
+    private let buffer: any MTLBuffer
+    private let width, height, stride: Int
+    private var frameID: UInt64 = 0
+
+    init(device: any MTLDevice, width: Int, height: Int) throws {
+        self.width = width
+        self.height = height
+        self.stride = width * 4
+        guard let buffer = device.makeBuffer(length: stride * height, options: .storageModeShared)
+        else { throw SceneSnapshotRendererError.resourceAllocation }
+        self.buffer = buffer
+    }
+
+    func nextFrameID() -> UInt64 {
+        frameID += 1
+        return frameID
+    }
+
+    func finish(_ frame: SceneSnapshotFrame, texture: any MTLTexture) throws -> Data {
+        try frame.withBlitCommandEncoder { blit in
+            blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: width, height: height, depth: 1),
+                      to: buffer, destinationOffset: 0, destinationBytesPerRow: stride,
+                      destinationBytesPerImage: stride * height)
+        }
+        try frame.submit()
+        try frame.waitUntilCompleted()
+        guard frame.status == .completed else { throw SnapshotLabSceneError.invalidFixture }
+        return Data(bytes: buffer.contents(), count: stride * height)
+    }
 }
