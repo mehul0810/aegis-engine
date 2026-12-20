@@ -662,7 +662,8 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
     if ((flags & 2048u) != 0) {
         // The same filtered blocker list used by opaque receivers also
         // shelters reflected sky. Keep direct emitter highlights separate.
-        uint start = 2 + 4*count + 2*min((flags >> 2) & 15u, 12u);
+        uint panels = min((flags >> 2) & 15u, 12u);
+        uint start = 2 + 4*count + 2*panels;
         uint boxes = min((flags >> 6) & 31u, 16u);
         float3 origin = camera.eye.xyz + in.relative;
         bool3 parallel = abs(ray) < 1e-7f;
@@ -672,6 +673,16 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
             float3 lo = environment[start+2*i].xyz - origin;
             float3 hi = environment[start+2*i+1].xyz - origin;
             cover = max(cover, proxy_coverage(lo,hi,ray,inv,parallel,0.028f));
+        }
+        // Only the lit +Z side of a diffuse panel can replace reflected sky.
+        if (ray.z < -1e-5f) {
+            for (uint i = 0; i < panels; ++i) {
+                float4 panel = environment[2 + 4*count + 2*i];
+                float4 radiance = environment[3 + 4*count + 2*i];
+                float3 relative = in.relative - (panel.xyz - camera.eye.xyz);
+                float weight = reflected_panel(relative, ray, float2(panel.w, radiance.w), 0.11f);
+                incident = mix(incident, radiance.rgb, weight);
+            }
         }
         incident *= 1.f - 0.78f*cover;
     }
@@ -1490,6 +1501,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     if (environment) {
         uint offset = 2 + 4 * min(uint(environment[0].x), 32u);
         float3 bounce = float3(0);
+        float3 coatRay = reflect(-v, clearcoatNormal);
         for (uint i = 0; i < panels; ++i) {
             float4 geometry = environment[offset + 2*i];
             float4 outgoing = environment[offset + 2*i + 1];
@@ -1498,6 +1510,13 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             float2 extent = float2(geometry.w, outgoing.w);
             // opening_irradiance uses the opposite local Z convention.
             bounce += opening_irradiance(float3(p.xy,-p.z), float3(n.xy,-n.z), extent, outgoing.rgb);
+            // Replace the coat's environment in the reflected solid angle.
+            // The Fresnel blend below still controls the total reflected energy.
+            if (skylight && clearcoat.x > 0 && coatRay.z < -1e-5f) {
+                float hit = reflected_panel(p, coatRay, extent, max(0.05f, clearcoat.y));
+                upper = mix(upper, outgoing.rgb, hit);
+                lower = mix(lower, outgoing.rgb, hit);
+            }
             if (coverage > 0 && ray.z < -1e-5f) {
                 float weight = reflected_panel(p, ray, extent, mix(0.28f,0.12f,coverage));
                 reflectedScene = mix(reflectedScene, outgoing.rgb, weight);
@@ -1534,9 +1553,9 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                             * smoothstep(0.5f, 2.5f, span) * span / (span + lo.y);
                         obscurance = max(obscurance, shelter);
                         // Screen-independent sky visibility for glossy coated surfaces.
-                        if (clearcoat.x > 0.f && ray.y > 0.001f) {
-                            float t = lo.y / ray.y;
-                            float2 q = t * ray.xz;
+                        if (clearcoat.x > 0.f && coatRay.y > 0.001f) {
+                            float t = lo.y / coatRay.y;
+                            float2 q = t * coatRay.xz;
                             float2 outside = max(lo.xz - q, q - hi.xz);
                             float blur = 0.02f + t * clearcoat.y * clearcoat.y;
                             float blocked = 1.f - smoothstep(-blur, blur, max(outside.x, outside.y));

@@ -10,7 +10,12 @@ extension HomeBuilder {
     ) {
         typealias Point = SIMD3<Float>
         let scale: Float = female ? 0.94 : 1
-        let sine = sin(yaw), cosine = cos(yaw)
+        // The head turns slightly toward the raised hand and settles with
+        // the wrist. Rotate positions and normals about the same neck axis.
+        let nod: Float = greeting ? 0.12 + 0.05*cos(phase*2) : 0
+        let neck = Point(0,1.54,0)
+        let turn = simd_quatf(angle:nod,axis:[0,1,0])
+        let rotation = simd_quatf(angle:-yaw,axis:[0,1,0])
         let stride = walking || swimming ? sin(phase) : 0
         // The pelvis dips at double support. Compensate at the stance foot below.
         let lift: Float = swimming ? -1.44 + 0.022 * cos(phase) : -0.024 * stride * stride
@@ -20,9 +25,8 @@ extension HomeBuilder {
         let support: Float = female ? 1 : -1
         let sway: Float = resting ? support * 0.043 : (walking ? -0.027 * cos(phase) : 0)
         func world(_ point: Point) -> Point {
-            let x = point.x + sway, z = point.z
-            let rotated = Point(x * cosine - z * sine, point.y + lift, x * sine + z * cosine)
-            return anchor + rotated * scale
+            let local = point.y > neck.y && abs(point.x) < 0.14 ? neck + turn.act(point-neck) : point
+            return anchor + rotation.act(local + Point(sway,lift,0)) * scale
         }
 
         // Cross sections run from bottom to top. Keep the same seam around each
@@ -55,7 +59,8 @@ extension HomeBuilder {
                     slope += right * ((upper.width - lower.width) * cos(angle))
                     slope += back * ((upper.depth - lower.depth) * sin(angle))
                     let n = simd_normalize(simd_cross(slope, tangent))
-                    normals.append(Point(n.x * cosine - n.z * sine, n.y, n.x * sine + n.z * cosine))
+                    let head = section.center.y > neck.y && abs(section.center.x) < 0.14
+                    normals.append(rotation.act(head ? turn.act(n) : n))
                 }
                 let center = world(section.center)
                 for i in 0..<count {
@@ -224,10 +229,21 @@ extension HomeBuilder {
                     (wrist - forearm * 0.11, 0.037, 0.039)
                 ], along: forearm)
             }
-            let fingers = wrist + simd_normalize(wrist - elbow) * 0.144
-            limb(.skin, wrist, fingers, 0.029, 0.039, 0.021)
-            let palm = (fingers + wrist) * 0.5
-            let thumb = palm + Point(-side * 0.017, 0.01, -0.049)
+            let direction = simd_normalize(wrist - elbow)
+            let open = greeting && side < 0
+            let across = simd_normalize(simd_cross(direction, open ? Point(0,0,1) : Point(side,0,0)))
+            let palm = wrist + direction * 0.078
+            let lateral = simd_normalize(simd_cross(direction,across))
+            shape(.skin, 6, [(wrist,0.03,0.028),(palm,open ? 0.039 : 0.022,open ? 0.019 : 0.039)], along:direction)
+            for digit in 0..<4 {
+                let offset = Float(digit)-1.5
+                let knuckle = palm + across * (offset*0.018) - direction*0.006
+                let length: Float = [0.074,0.084,0.079,0.062][digit]
+                let tip = knuckle + direction*length + across*(open ? offset*0.009 : 0)
+                    + lateral*(open ? 0.003 : 0.018)
+                shape(.skin, 5, [(knuckle,0.009,0.01),(tip,0.006,0.007)], along:tip-knuckle)
+            }
+            let thumb = palm + (open ? across * 0.056 : Point(-side * 0.017, 0.01, -0.049))
             let base = wrist + Point(0, 0, -0.018)
             shape(.skin, 6, [(base, 0.016, 0.015), (thumb, 0.011, 0.01)], along: thumb - base)
         }

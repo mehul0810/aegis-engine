@@ -9,9 +9,18 @@ enum HomeFinish: UInt16, CaseIterable {
     case daylight, lawn, brick, paving, plaster, limestone, concrete, oak, walnut, charcoal, brass, linen, cream, rust, teal
     case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim, fern, reed, straw, aggregate, asphalt
 
+    case moss, drive, paint, tire, windscreen, chrome, tailLamp, headlamp
+
     private var color: HomePoint {
         switch self {
-        case .daylight,.aggregate: [1,1,1]
+        case .drive: [0.32,0.31,0.28]
+        case .paint: [0.014,0.085,0.24]
+        case .tire: [0.015,0.015,0.017]
+        case .windscreen: [0.014,0.032,0.047]
+        case .chrome: [0.72,0.75,0.8]
+        case .tailLamp: [0.58,0.014,0.006]
+        case .headlamp: [0.72,0.82,0.95]
+        case .daylight,.aggregate,.moss: [1,1,1]
         case .brick: [0.47,0.148,0.064]
         case .plaster: [0.79,0.74,0.64]
         case .paving,.limestone: [0.66,0.54,0.39]
@@ -49,7 +58,7 @@ enum HomeFinish: UInt16, CaseIterable {
     // Original grain, mineral strata and fabric weave. Keep the sampler within the
     // mesh contract's normalized UV range, including the borders of each face.
     private func texture(_ contacts: [HomeSolid], singleTexel: Bool = false) -> SceneMesh.BaseColor? {
-        guard [.asphalt,.lawn,.brick,.paving,.oak,.walnut,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
+        guard [.drive,.asphalt,.lawn,.brick,.paving,.oak,.walnut,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
         else { return nil }
         var bytes = [UInt8]()
         var seed: UInt32 = 891
@@ -63,6 +72,15 @@ enum HomeFinish: UInt16, CaseIterable {
                 let band = y + 3*sin(0.064*x + 0.04*y) + 5*cos(0.021*x)
                 var value: Float = 0.93 + noise * 0.07
                 switch self {
+                case .drive:
+                    // Slab UVs in metres relative to the parked coupe. Soft chassis
+                    // occlusion and four tighter contacts at the tire patches.
+                    let dx = abs((x/255-0.5)*3.8)
+                    let dz = abs(6.4-y/255*10)
+                    let body = hypot(max(0,dx-0.68),max(0,dz-1.86))
+                    let tire = hypot((dx-0.84)*8,(dz-1.34)*6)
+                    value *= 1 - 0.64*exp(-body*body*6) - 0.29*exp(-tire*tire)
+                    if i%51 == 0 || j%17 == 0 { value *= 0.65 }
                 case .asphalt:
                     let edge = abs(y-127.5)
                     let tire = abs(abs(edge-63)-29)
@@ -155,14 +173,15 @@ enum HomeFinish: UInt16, CaseIterable {
     func material(sheltered: Bool, contacts: [HomeSolid], poolPhase: Float, singleTexel: Bool) throws -> SceneMesh.Material? {
         let handle = SceneMesh.MaterialHandle(rawValue: rawValue)
         switch self {
+        case .moss: return try HomeSurface.moss.material(handle)
         case .daylight: return try HomeSurface.park.material(handle)
         case .lawn: return try HomeSurface.meadow.material(handle,contact:texture(contacts))
         case .aggregate: return try HomeSurface.aggregate.material(handle)
         default: break
         }
-        let metal: Float = [.brass,.steel].contains(self) ? 0.94 : 0
-        let roughness: Float = [.water,.glass].contains(self) ? 0.065 :
-            [.ceramic,.marble,.steel,.brass,.tile].contains(self) ? 0.24 : 0.76
+        let metal: Float = [.brass,.steel,.chrome].contains(self) ? 0.94 : self == .paint ? 0.48 : 0
+        let roughness: Float = self == .skin ? 0.49 : [.water,.glass,.windscreen,.chrome].contains(self) ? 0.065 :
+            [.paint,.tailLamp,.headlamp,.ceramic,.marble,.steel,.brass,.tile].contains(self) ? 0.24 : 0.76
         let albedo = texture(contacts, singleTexel: singleTexel)
         var roughMap = sheltered ? SceneMesh.LinearTexture(width: 1,height: 1,rgba: [255,255,255,0]) : nil
         var relief = self == .water ? poolDetail(phase: poolPhase) : nil
@@ -190,8 +209,8 @@ enum HomeFinish: UInt16, CaseIterable {
             baseColor: albedo, metallicRoughness: .init(metallic: metal, roughness: roughness),
             metallicRoughnessMap: roughMap, normalMap: relief,
             emissiveFactor: self == .light ? [1,0.65,0.32] : .zero,
-            clearcoatFactor: self == .water ? 1 : self == .walnut ? 0.24 : 0,
-            clearcoatRoughnessFactor: self == .water ? 0.17 : 0.36)
+            clearcoatFactor: [.water,.paint,.windscreen,.headlamp,.tailLamp].contains(self) ? 1 : self == .walnut ? 0.24 : 0,
+            clearcoatRoughnessFactor: self == .water ? 0.17 : self == .walnut ? 0.36 : 0.1)
     }
 }
 

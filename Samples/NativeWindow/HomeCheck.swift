@@ -56,6 +56,22 @@ extension HomeScene {
         let fresh = try HomeScene().walk
         try fresh.restore(from: store)
         try check(fresh.state == saved && fresh.partner == companion,"fresh session")
+        fresh.state.player = [4.1,0,10.6]
+        do {
+            _ = try fresh.payload()
+            throw HomeCheckError.failed("saved inside vehicle")
+        } catch CheckpointStore.Failure.invalid {}
+        fresh.state.player = [2.5,0,10.6]
+        guard var legacy = try JSONSerialization.jsonObject(with:fresh.payload()) as? [String:Any],
+              var home = legacy["home"] as? [String:Any] else { throw HomeCheckError.failed("legacy record") }
+        legacy.removeValue(forKey:"driveway")
+        home["player"] = [4.1,0,10.6]
+        legacy["home"] = home
+        let prior = directory.appendingPathComponent("prior")
+        try HomeWalk.publish(JSONSerialization.data(withJSONObject:legacy),in:prior)
+        fresh.state = HomeState()
+        try fresh.restore(from:CheckpointStore(directory:prior))
+        try check(fresh.state.player == [2.5,0,10.6],"prior garden save")
         try press(15)
         try press(1,120)
         try press(14)
@@ -133,10 +149,10 @@ extension HomeScene {
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
                     indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
-                    grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true) throws -> Data {
+                    grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
                                        indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly,
-                                       grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood) else { throw HomeCheckError.failed("snapshot") }
+                                       grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood, parked: parked, succulents: succulents) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -221,6 +237,15 @@ extension HomeScene {
             throw HomeCheckError.failed("street visibility or recovery")
         }
         captures.append(("approach",approach))
+        walk.state.player = [1.32,0,14.44]
+        walk.state.yaw = atan2(Float(2.78),3.84)
+        walk.state.pitch = -0.17
+        let parking = try render()
+        guard walk.destination(from:[4.1,0,13.2],to:[4.1,0,13]) == nil,
+              walk.destination(from:[2.5,0,11],to:[2.5,0,10.95]) != nil,
+              try render(parked:false) != parking, try render(succulents:false) != parking,
+              try render() == parking else { throw HomeCheckError.failed("parking collision or recovery") }
+        captures.append(("parking",parking))
         walk.state.player = [0,0,13.8]
         walk.state.yaw = .pi
         walk.state.pitch = 0.04

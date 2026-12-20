@@ -63,7 +63,7 @@ The stair and pool transitions use authored support surfaces. The partner can fo
 
 The [raster skylight](../adr/0132-snapshot-metal-library-artifact.md) changes with weather. The sample derives roughness and tangent-space relief from seven procedural finishes. The pool and walnut have a clearcoat layer. Reflected sky uses the blocker approximation, without general scene reflections or water transmission. The leaf surfaces have curved shading normals. The pool combines five periodic wave components with a 192 × 192 tangent normal map for each of eight phases. The coating follows the geometric normal while the sky occlusion proxy follows the detail normal. Their highlights can diverge. The partner captures are fixed inspection cameras. A regression compares the actual sole vertices of each standing figure with all four greeting poses.
 
-The front studies use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). The mesh geometry is original. The surface and sky sources are listed below.
+The house, coupe and streetscape use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). The additional plant, surface and sky sources are listed below.
 
 Production human and landscape assets, full moving-surface history, whole-property weather, general NPC navigation and sustained display testing remain open. Follow the [physical capture contract](physical-mac-performance-capture.md) before making cadence claims.
 
@@ -151,7 +151,7 @@ swift test -j 2 --filter SceneEnvironmentTests.testReflectedSkyUsesBlockerSilhou
 
 ## Photographic surfaces and neighborhood
 
-The sample uses three assets under [Poly Haven's CC0 license](https://polyhaven.com/license).
+The original surface cook uses three assets under [Poly Haven's CC0 license](https://polyhaven.com/license).
 Only the packed runtime derivatives ship. No network access is needed to play.
 
 | Asset | Author | Use |
@@ -194,3 +194,48 @@ The residential check rejects changed and truncated bytes, reloads each
 valid resource and verifies that removing the neighborhood changes both
 the approach and gate views. Restoring it must reproduce the original pixels.
 ``street.png`` looks back across the street from inside the gate.
+
+
+## Driveway and garden border
+
+The 3.8 m apron opens onto the road. A separate path leads to the door.
+The original coupe is stationary. Player and camera collision use its
+conservative envelope. Older checkpoints on the former lawn inside this
+envelope move laterally to the clear strip at x = 2.5 m. All other saved
+fields and normal validation still apply. A new checkpoint cannot be
+created inside the car.
+
+The raster route adds a body shadow proxy, soft underbody and wheel contact
+in the paving and eight instanced succulents. The bounded trace omits these
+details and retains bare concrete. The windshield is an opaque coated material.
+Architectural glass and the pool's clearcoat now reflect finite, front-facing
+bounce panels under the snapshot skylight. These panels approximate selected
+walls. They cannot reproduce arbitrary moving geometry or refraction.
+The sampled figures use separate fingers and turn toward the raised hand.
+They remain procedural and lack production skin, hair and facial animation.
+
+For the separate offline border cook, use Python 3 and FFmpeg 9.0.2.
+Place these inputs in one directory. Source hashes are checked before decode.
+
+* From [ambientCG Ground 037](https://ambientcg.com/view?id=Ground037)
+  ([CC0](https://docs.ambientcg.com/license/)), extract the Color, NormalGL and
+  Roughness images from Ground037_1K-JPG.zip. The moss is surface
+  photogrammetry, rescaled to the narrow garden beds.
+* From [Poly Haven Cheiridopsis](https://polyhaven.com/a/cheiridopsis_succulent)
+  ([CC0](https://polyhaven.com/license)), use the 1K glTF package.
+  Name the descriptor plant.gltf and diffuse JPEG leaf.jpg. Keep
+  cheiridopsis_succulent.bin unchanged. The cook takes one opaque primitive
+  with 2,566 triangles, without the flower cards. Positions are stored in
+  sixteenths of a metre, converted back and scaled for planting at runtime.
+  The model's individual scan provenance and leaf transmission are unverified.
+
+```sh
+python3 Scripts/cook-house-surfaces.py --border "$inputs" "$out/border" || exit 1
+for file in moss.surface succulent.mesh.json; do
+  cmp "$out/border/$file" "Samples/NativeWindow/HouseFixtures/$file" || exit 1
+done
+```
+
+The residential checks write parking.png alongside the existing views.
+They toggle the car and succulent instances independently, verify changed
+pixels and require an exact return to the original image.

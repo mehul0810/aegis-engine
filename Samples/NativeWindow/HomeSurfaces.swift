@@ -5,10 +5,11 @@ import Foundation
 // Private, fixed-size Courtyard House resources. Only the offline cook
 // reads external formats. The renderer still receives validated SceneMesh data.
 enum HomeSurface: String, CaseIterable {
-    case meadow, aggregate, park
+    case moss, meadow, aggregate, park
 
     private var digest: String {
         switch self {
+        case .moss: "3072073607d09dba5f9256718a28967b62b46468ddeb85d0e1626587ab277a4c"
         case .meadow: "b509813a820e2c50851a8810e6563af59712ca651386b0687e91e11fa623e9a0"
         case .aggregate: "9454bf3cde5838e09bb285e125ffa9bb1dab91e7cf2651829620d0c4d0134284"
         case .park: "411a4ac74e751ed8574fe30716bb65ffce5837ac68904a2835fb0de3ae917dc2"
@@ -17,6 +18,7 @@ enum HomeSurface: String, CaseIterable {
 
     private var size: Int {
         switch self {
+        case .moss: 256*256*7
         case .meadow: 128*128*7
         case .aggregate: 512*512*7
         case .park: 1024*512*3
@@ -50,7 +52,7 @@ enum HomeSurface: String, CaseIterable {
         }
         let lawn = self == .meadow
         guard !lawn || (contact?.width == 256 && contact?.height == 256) else { return nil }
-        let tile = lawn ? 128 : 512
+        let tile = lawn ? 128 : self == .moss ? 256 : 512
         let width = lawn ? 1024 : tile, height = lawn ? 426 : tile
         let pixels = tile*tile
         var color = [UInt8](), normal = [UInt8](), factors = [UInt8]()

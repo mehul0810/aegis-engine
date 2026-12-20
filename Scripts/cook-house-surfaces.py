@@ -1,5 +1,8 @@
-"""Offline-only Poly Haven material packing for the Courtyard House sample."""
+"""Offline-only CC0 material packing for the Courtyard House sample."""
 import argparse
+import base64
+import json
+import struct
 from array import array
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +11,12 @@ import sys
 
 # See Documentation/development/courtyard-house.md for CC0 sources and tool version.
 SOURCES = {
+    "leaf.jpg": "b58531b626a09af4e74e5c9763f5133cf92bed1ade2801936ebc901b54b4f245",
+    "plant.gltf": "4db4005db3e8fea6fc7b99cddbd0904fd3f5f5ddceccbabe05b7fa04ede9bcd8",
+    "cheiridopsis_succulent.bin": "9f6dcd10acd9799d0cfe17edbaf3350f10028f2ecde152aafde86bd95513d347",
+    "Ground037_1K-JPG_Color.jpg": "d92bec8a35b9cb16ec79b421ca0f572a7400286eae109beafa266629ef49a6cf",
+    "Ground037_1K-JPG_NormalGL.jpg": "ea59dbdcfa5bf2f28bdd4aa896d4e5f96c4cce5939100dcc6db4bbbcdebfe38d",
+    "Ground037_1K-JPG_Roughness.jpg": "3786b088e981aae562f06b6477972d379cffd09a5cc542ab42f9ffd94f9bcb0e",
     "concrete_floor_01_diff_1k.jpg": "db7c800f1464359b5f359fc743e82ac51b34e014fdfd53844f4af34bb1949229",
     "concrete_floor_01_nor_gl_1k.jpg": "28be1f6fa82eeab137c84954bf7ea0f5d8a4434352d01c29f15e20926eb7227e",
     "concrete_floor_01_rough_1k.jpg": "f5239e1c6db5f0ddb4c2397e881a5938ab511386aab19a23c20d40f4ab2c181b",
@@ -18,11 +27,16 @@ SOURCES = {
 }
 
 
-def decode(root, name, width, height, fmt, stride):
+def pinned(root, name):
     with (root / name).open("rb") as source:
         data = source.read(4_000_001)
     if len(data) > 4_000_000 or sha256(data).hexdigest() != SOURCES[name]:
         raise ValueError(f"unexpected source: {name}")
+    return data
+
+
+def decode(root, name, width, height, fmt, stride):
+    data = pinned(root, name)
     pixels = subprocess.run([
         "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-i", "pipe:0",
         "-frames:v", "1", "-vf", f"scale={width}:{height}:flags=area+accurate_rnd+bitexact",
@@ -33,8 +47,33 @@ def decode(root, name, width, height, fmt, stride):
     return pixels
 
 
+def succulent(root):
+    # Only the pinned opaque primitive. Accessors 4–7 are tightly packed.
+    doc = json.loads(pinned(root, "plant.gltf"))
+    data = pinned(root, "cheiridopsis_succulent.bin")
+
+    def values(index, fmt):
+        view = doc["bufferViews"][index]
+        start = view["byteOffset"]
+        return struct.iter_unpack("<" + fmt, data[start:start + view["byteLength"]])
+
+    # Use sixteenth-metre authoring units to retain the smallest leaf triangles.
+    vertices = [[round(v, 7) for v in (16*x, 16*(y + 0.0129683), 16*z, *normal, *uv)]
+                for (x, y, z), normal, uv in zip(values(4, "3f"), values(5, "3f"), values(6, "2f"))]
+    indices = [i for i, in values(7, "H")]
+    pixels = decode(root, "leaf.jpg", 256, 256, "rgba", 4)
+    material = {"id": 0, "linearColor": [1, 1, 1], "metallicRoughness": {"metallic": 0, "roughness": 0.57},
+                "baseColor": {"width": 256, "height": 256, "srgbRGBA": base64.b64encode(pixels).decode()}}
+    pack = {"version": 6, "vertices": vertices, "indices": indices, "materials": [material],
+            "submeshes": [{"indexStart": 0, "indexCount": len(indices), "material": 0}]}
+    return json.dumps(pack, separators=(",", ":")).encode()
+
+
 def surface(root, name, size):
     def pixels(channel):
+        if name == "Ground037":
+            suffix = {"diff": "Color", "nor_gl": "NormalGL", "rough": "Roughness"}[channel]
+            return decode(root, f"{name}_1K-JPG_{suffix}.jpg", size, size, "rgb24", 3)
         return decode(root, f"{name}_{channel}_1k.jpg", size, size, "rgb24", 3)
 
     color = pixels("diff")
@@ -65,7 +104,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--border", action="store_true")
     args = parser.parse_args()
+    if args.border:
+        plant = succulent(args.inputs)
+        ground = surface(args.inputs, "Ground037", 256)
+        args.output.mkdir()
+        (args.output / "succulent.mesh.json").write_bytes(plant)
+        (args.output / "moss.surface").write_bytes(ground)
+        print("succulent", sha256(plant).hexdigest(), "moss", sha256(ground).hexdigest())
+        return
     products = {"meadow": surface(args.inputs, "leafy_grass", 128),
                 "aggregate": surface(args.inputs, "concrete_floor_01", 512),
                 "park": horizon(args.inputs)}

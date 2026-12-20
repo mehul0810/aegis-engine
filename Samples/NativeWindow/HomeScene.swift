@@ -13,6 +13,11 @@ final class HomeScene {
     private let surroundings, vault, shell, front, left, right: [ID]
     private let broadleaf: ID
     private let understory: [ID]
+    private let car: [ID]
+    private let succulent: ID
+    private static let parking = HomePoint(4.1,0.012,10.6)
+    static let vehicle = HomeSolid(low: parking - HomePoint(1.07,0,2.28),
+                                   high: parking + HomePoint(1.07,1.48,2.28))
     private let planter, palmNear, palmFar: ID
     private static let palms: [(Float, Float, Float)] = [
         (-7.8, -12.8, 4.2), (7.8, -10.8, 5.7), (-6.7, 9.3, 4.4), (6.95, 9.9, 4.8)
@@ -55,13 +60,27 @@ final class HomeScene {
         let trunks = Self.palms.map { x, z, height in
             HomeSolid(low: [x-0.14,0,z-0.14], high: [x+0.14,height,z+0.14])
         }
+        let vehicle = Self.vehicle
         blockers = house.blockers
-        solids = house.cameraBlocks + garden.cameraBlocks + trunks + pots + Self.panes.map {
+        solids = house.cameraBlocks + garden.cameraBlocks + trunks + [vehicle] + pots + Self.panes.map {
             HomeSolid(low: HomePoint($0.minimum.meters), high: HomePoint($0.maximum.meters))
         }
         // Decorative meshes clip the camera only. Keep the saved walking space compatible.
-        walk = try HomeWalk(solids: house.solids + garden.solids + trunks)
+        walk = try HomeWalk(solids: house.solids + garden.solids + trunks + [vehicle])
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
+        var coupe = HomeBuilder()
+        // Keep tire contact and body shading with the raster vehicle.
+        coupe.box(.drive,[0,-0.06,1.4],[3.8,0.12,10])
+        coupe.parkedCoupe()
+        car = try coupe.append(to: &meshes)
+        guard let file = Bundle.module.url(forResource:"succulent",withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        else { throw HomeCheckError.failed("missing succulent") }
+        let plant = try StaticMeshPack.read(from:file)
+        guard plant.vertices.count == 1933, plant.indices.count == 7698, plant.materials.count == 1,
+              plant.vertices.allSatisfy({ simd_length($0.position) < 3.84 && $0.position.y >= 0 })
+        else { throw HomeCheckError.failed("succulent envelope") }
+        succulent = ID(rawValue: UInt64(meshes.count+10))!
+        meshes.append(.init(identifier:succulent,mesh:plant))
         var street = HomeBuilder()
         street.neighborhood()
         surroundings = try street.append(to: &meshes)
@@ -183,7 +202,7 @@ final class HomeScene {
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
                   indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
-                  grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true) -> RenderSceneSnapshot? {
+                  grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
@@ -229,6 +248,7 @@ final class HomeScene {
             }
         }
         add(shell)
+        if backdrop && parked { add(car,Self.parking) }
         if backdrop && neighborhood { add(surroundings) }
         if backdrop && !rain && !night { add(vault) }
         if backdrop && grasses {
@@ -246,6 +266,9 @@ final class HomeScene {
                 for i in 0..<3 {
                     plant(broadleaf,782+i,[Float(i)*1.75+0.6,0,27.45],1.24+Float(i)*0.13,Float(i)*1.7)
                 }
+            }
+            for (i, root) in HomeBorder.succulents.enumerated() where succulents {
+                plant(succulent,790+i,root,(2.1+0.31*Float(i%3))/16,Float(i)*2.37)
             }
             for (i, bed) in HomeBorder.plants.enumerated() {
                 plant(understory[i%2],730+i,bed.root,bed.radius,bed.seed*1.31)
@@ -312,6 +335,13 @@ final class HomeScene {
             guard let trunk = SceneSunBlocker(minimum: WorldPosition(meters:[Double(x)-0.12,0,Double(z)-0.12])!,
                 maximum: WorldPosition(meters:[Double(x)+0.12,Double(height),Double(z)+0.12])!) else { return nil }
             shadowsForView.append(trunk)
+        }
+        if backdrop && parked {
+            let center = SIMD3<Double>(Self.parking)
+            guard let body = SceneSunBlocker(minimum: WorldPosition(meters:center - [0.83,-0.13,2.06])!,
+                                             maximum: WorldPosition(meters:center + [0.83,0.86,2.06])!)
+            else { return nil }
+            shadowsForView.append(body)
         }
         cast(walk.partner)
         if showPlayer && !s.swimming { cast(s.player) }

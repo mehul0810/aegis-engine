@@ -371,7 +371,7 @@ class DemoArgumentsTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
             self.assertIn("Home route passed", result.stdout)
             self.assertIn("16 frames with readback", result.stdout)
-            for name in ("poolTrace", "frontTrace", "hero", "garden", "evening", "living", "rain"):
+            for name in ("poolTrace", "frontTrace", "hero", "garden", "parking", "evening", "living", "rain"):
                 self.assertGreater((Path(directory) / (name + ".png")).stat().st_size, 1024)
 
     def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):

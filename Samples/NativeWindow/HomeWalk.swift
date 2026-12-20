@@ -239,7 +239,8 @@ final class HomeWalk {
 
     private struct Record: Codable {
         let schema: Int
-        let home: HomeState
+        var home: HomeState
+        let driveway: Bool?
         let companion: HomePoint
         let yaw: Float
         let ticks, wave: Int
@@ -256,7 +257,7 @@ final class HomeWalk {
     }
 
     func payload() throws -> Data {
-        let record = Record(schema: 1,home: state,companion: partner,yaw: partnerYaw,ticks: ticks,
+        let record = Record(schema: 1,home: state,driveway: true,companion: partner,yaw: partnerYaw,ticks: ticks,
                             wave: wave,distance: distance,moving: moving,strolling: strolling,accompanying: accompanying)
         let data = try JSONEncoder().encode(record)
         _ = try decode(data)
@@ -278,7 +279,14 @@ final class HomeWalk {
     }
 
     private func decode(_ data: Data) throws -> Record {
-        let record = try JSONDecoder().decode(Record.self,from:data)
+        var record = try JSONDecoder().decode(Record.self,from:data)
+        // Pre-driveway records could stand on this unobstructed patch of lawn.
+        // Only migrate grounded positions in that footprint. The normal saved
+        // state and collision checks below still apply to the destination.
+        let point = record.home.player
+        if record.driveway == nil, point.y == 0, HomeScene.vehicle.intersects(point) {
+            record.home.player.x = 2.5
+        }
         let s = record.home
         guard record.schema == 1, (0...1_000_000_000).contains(record.ticks),
               (0...130).contains(record.wave), (0...1e8).contains(record.distance),

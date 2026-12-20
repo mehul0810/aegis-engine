@@ -5,8 +5,12 @@ enum HomeBorder {
     static let bushes: [(root: HomePoint, radius: Float)] = [
         ([-6.6,0,7.25],1.34), ([-5.94,0,8.62],0.89), ([-7.41,0,8.75],1.52),
         ([-5.4,0,9.34],0.68), ([-4.51,0,10.8],0.84),
-        ([7.48,0,7.84],1.62), ([6.28,0,9.34],1.15), ([7.47,0,10.33],0.95),
-        ([5.23,0,9.94],0.76), ([4.82,0,11.31],0.55)
+        ([7.48,0,7.84],1.62), ([8.48,0,9.34],1.15), ([7.47,0,10.33],0.95),
+        ([6.9,0,11.45],0.76), ([7.8,0,11.31],0.55)
+    ]
+    static let succulents: [HomePoint] = [
+        [1.69,0,8.59], [1.86,0,9.38], [1.58,0,10.12], [1.77,0,11.04],
+        [1.64,0,11.63], [6.41,0,10.65], [6.52,0,12.04], [6.36,0,12.71]
     ]
     static let beds: [(Float, Float, Float)] = [
         (2.23, 7.62, 0.82), (3.52, 7.92, 1.2), (4.86, 7.93, 1.45),
@@ -14,12 +18,10 @@ enum HomeBorder {
         (1.86, 10.75, 0.62), (2.72, 11.1, 0.82), (3.58, 11.58, 0.91)
     ]
 
-    static let plants: [(root: HomePoint, radius: Float, seed: Float)] = [Float(-1),1].flatMap { side in
+    static let plants: [(root: HomePoint, radius: Float, seed: Float)] =
         beds.enumerated().map { i, bed in
-            let shift: Float = side > 0 ? 0.27 : 0
-            return (HomePoint(side * bed.0, 0, bed.1 + shift), bed.2, Float(i) + side)
+            (HomePoint(-bed.0, 0, bed.1), bed.2, Float(i)-1)
         }
-    }
 }
 
 extension HomeBuilder {
@@ -145,6 +147,14 @@ extension HomeBuilder {
     }
 
     mutating func garden() {
+        // Open apron across the sidewalk, separated from the pedestrian path.
+        box(.concrete,[4.1,-0.052,12],[3.8,0.12,10])
+        for side: Float in [-1,1] {
+            box(.limestone,[4.1+side*1.94,-0.026,11],[0.08,0.088,8])
+            for i in 0..<4 {
+                box(.moss,[side < 0 ? 1.64 : 6.59,-0.03,8.6+Float(i)*1.2],[1,0.064,1.2])
+            }
+        }
         // Leave the pool open down to its tiled bed. The deck meets the sill at y = 0.
         box(.lawn, [0, -0.125, 10], [24, 0.24, 10])
         for side: Float in [-1, 1] {
@@ -204,7 +214,8 @@ extension HomeBuilder {
         for side: Float in [-1, 1] {
             box(.plaster, [side * 12, 1, 0], [0.18, 2, 30], solid: true)
             box(.limestone, [side * 12, 2.04, 0], [0.24, 0.08, 30])
-            box(.concrete, [side * 6.75, 0.6, 14.92], [10.5, 1.2, 0.16], solid: true)
+            let inner: Float = side < 0 ? 1.5 : 6.1
+            box(.concrete,[side*(12+inner)/2,0.6,14.92],[12-inner,1.2,0.16],solid:true)
             for z: Float in [7.8, 12.2, -13.95] {
                 let x: Float = side * (z < 0 ? 3.3 : 1.48)
                 box(.charcoal, [x, 0.27, z], [0.14, 0.54, 0.14], solid: true)
