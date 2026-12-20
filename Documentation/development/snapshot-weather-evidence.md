@@ -206,3 +206,29 @@ The storefront sets X/Z drift to (0.85, -0.18) metres per fall. A nonzero
 drift varies droplet length, opacity and lateral displacement by seed.
 Displacement per axis cannot exceed half the smaller of the horizontal
 extent and fall height. The original uniform vertical path uses zero drift.
+
+### Reflected color and moving-camera checks
+
+The storefront adds nine `SceneBouncePanel` rectangles for the rear wall,
+counter fronts and columns. The snapshot API accepts up to 12 game-selected
+XY rectangles facing +Z. The renderer samples local point and spot lighting
+at each center, multiplies by diffuse reflectance and divides by π. The
+existing opening approximation transfers this light to PBR receivers.
+The wet film also reflects these rectangles over the sky, with roughness
+softening their edges. Directional light, arbitrary surfaces, occlusion
+along the bounce and recursive lighting are outside this model. Avoid
+overlapping proxies for the same source of diffuse energy.
+
+Compare `direct.png` with `night.png` and `dryDirect.png` with `clear.png`.
+All other inputs in each pair match. The renderer tests isolate indirect
+red light and reflected sky loss using independent center-pixel calculations.
+The close view also exercises two-segment front bevels on the shelf rims,
+cabinetry, pulls and packages, a 256×384 wood map and 256×256 wrapping map.
+Both have matching roughness maps and remain dry under the shelter.
+
+The fixed storm camera advances twice by 14.1 mm from the sill. Each step
+must change the mean absolute encoded RGB by 0.05 to 8 levels out of 255.
+A deliberate jump to the threshold must exceed 8. Reverse travel and a
+return after the jump must reproduce the same pixels. This detects gross
+discontinuities and state leaks. It does not measure local shimmer,
+reprojection, display timing or stability in a moving game.

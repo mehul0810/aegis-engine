@@ -237,7 +237,7 @@ enum SnapshotLabScene {
     }()
 
     static func storefrontSnapshot(aspect: Float, frame: UInt64, time: Double, film: Bool,
-                                   masked: Bool, night: Bool, approach: Double, rainTime: Double?, panels: Bool = true, glazed: Bool = true) -> RenderSceneSnapshot? {
+                                   masked: Bool, night: Bool, approach: Double, rainTime: Double?, panels: Bool = true, glazed: Bool = true, bounce: Bool = true) -> RenderSceneSnapshot? {
         guard time.isFinite, time >= 0, let sky = weatherAtmosphere(time, waterFilm: film) else { return nil }
         var rain: SceneRainVolume?
         if let rainTime {
@@ -251,7 +251,7 @@ enum SnapshotLabScene {
             rain = field
         }
         return WeatherStorefront.snapshot(viewID: viewID, aspect: aspect, frame: frame,
-                                          sky: sky, masked: masked, night: night, approach: approach, rain: rain, panels: panels, glazed: glazed)
+                                          sky: sky, masked: masked, night: night, approach: approach, rain: rain, panels: panels, glazed: glazed, bounce: bounce)
     }
 
     static func makeWeatherWorkingSet(storefront: Bool = false) throws -> NativeSceneSnapshotWorkingSet {

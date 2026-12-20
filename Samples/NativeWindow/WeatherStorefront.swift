@@ -175,37 +175,63 @@ enum WeatherStorefront {
             return low*(1-t) + high*t
         }
         func byte(_ value: Float) -> UInt8 { UInt8(clamping: Int(value.rounded())) }
-        for y in 0..<256 {
-            for x in 0..<128 {
+        // The varnish follows the grain. Worn edges and open pores scatter
+        // more light. Alpha remains zero so rain never wets sheltered fittings.
+        var varnish = [UInt8](), wrapping = [UInt8]()
+        for y in 0..<384 {
+            for x in 0..<256 {
                 let u = Float(x), v = Float(y)
-                let grain = lattice[y*128+x]
+                let grain = lattice[(y*256+x) % lattice.count]
+                let clouds = noise(u/62, v/71)
+                let flecks = noise(u/8, v/7)
+                let edge = min(x,255-x,y,383-y)
+                let wear: Float = edge < 3 ? 18 + 6*flecks : 0
+                let fiber = u + 10*clouds + 2.8*noise(u/22, v/40)
+                let band = noise(fiber/16, v/156)
+                let pore = max(0, noise(fiber/3, v/31))
+                let ring = sin(fiber*0.82 + band*4) * (6 + 4*flecks)
+                let wood = 207 + 20*band - 45*pore*pore + 6*grain + wear + ring
+                timber += [byte(wood), byte(wood+5*band), byte(wood+9*band), 255]
+                let roughness = 140 + 54*pore + 16*flecks + wear + 8*grain
+                varnish += [0,byte(roughness),0,0]
+            }
+        }
+        for y in 0..<256 {
+            for x in 0..<256 {
+                let u = Float(x)/2, v = Float(y)
+                let grain = lattice[(y*256+x) % lattice.count]
                 let clouds = noise(u/31, v/47)
                 let flecks = noise(u/4, v/5)
-                let edge = min(x,127-x,y,255-y)
-                let wear: Float = edge < 2 ? 12 + 6*flecks : 0
-                let fiber = u + 5*clouds + 1.4*noise(u/11, v/27)
-                let band = noise(fiber/8, v/104)
-                let pore = max(0, noise(fiber/2, v/21))
-                let wood = 216 + 22*band - 39*pore*pore + 6*grain + wear
-                timber += [byte(wood), byte(wood+5*band), byte(wood+9*band), 255]
-                let pits = max(0, -flecks - 0.43)
-                let mineral = byte(216 + 16*clouds + 10*grain - 85*pits*pits + wear)
-                plaster += [mineral, mineral, mineral, 255]
-                // Slightly skewed shipping label, grouped bars and a folded tape seam.
-                let row = y + (x-93)/18
-                let paper = 198 + 10*clouds + 13*grain + 5*flecks + wear
-                if (72...117).contains(x) && (39...102).contains(row) {
-                    let bar = (77...112).contains(x) && (48...66).contains(row)
-                    let ink = (bar && lattice[x/2] > 0) ||
-                        ((76...79).contains(row) && (78...109).contains(x)) ||
-                        ((86...89).contains(row) && (78...98).contains(x))
-                    let value: UInt8 = ink ? 37 : byte(243 + 4*grain)
+                let edge = min(x,255-x,y,255-y)
+                let wear: Float = edge < 3 ? 12 + 6*flecks : 0
+                if x.isMultiple(of: 2) {
+                    let pits = max(0, -flecks - 0.43)
+                    let mineral = byte(216 + 16*clouds + 10*grain - 85*pits*pits + wear)
+                    plaster += [mineral, mineral, mineral, 255]
+                }
+                // Original abstract routing marks, with no address or encoded data.
+                let row = y + (x-190)/21
+                if (137...239).contains(x) && (28...104).contains(row) {
+                    let bar = (144...231).contains(x) && (35...56).contains(row)
+                    let rule = (144...231).contains(x) && (62...63).contains(row)
+                    let stamp = (210...231).contains(x) && (71...94).contains(row)
+                    let line = (145...202).contains(x) && (70...95).contains(row)
+                    let ink = (bar && lattice[x/2] > 0) || rule ||
+                        (stamp && (x < 214 || row > 90 || lattice[x/4 + (row/4)*128] > 0)) ||
+                        (line && row%7 < 3 && lattice[x/5 + (row/7)*128] > -0.6)
+                    let value: UInt8 = ink ? 35 : byte(245 + 5*grain)
                     kraft += [value, value, value, 255]
+                    wrapping += [0,220,0,0]
                 } else {
-                    let seam = abs(x-56)
-                    let shade: Float = seam == 0 ? 70 : (seam <= 10 ? 32 : 0)
+                    let paper = 199 + 10*clouds + 13*grain + 5*flecks + wear
+                    let seam = abs(u - 54 + 0.7*clouds)
+                    let tape = seam <= 10
+                    let shade: Float = seam < 0.8 ? 79 : (tape ? 26 : 0)
                     let tone = paper - shade
                     kraft += [byte(tone), byte(tone-33), byte(tone-68), 255]
+                    let wrinkle = noise(u/1.7, v/17)
+                    let roughness = tape ? 95 + 32*wrinkle : 241 + 11*grain
+                    wrapping += [0,byte(roughness),0,0]
                 }
             }
         }
@@ -230,7 +256,7 @@ enum WeatherStorefront {
                     }
                     let shade = 1 - 0.64 * pow(1-distance/0.08,2)
                     let seam = (col % 32 == 0) ? Float(0.63) : 1
-                    let tone = byte(Float(timber[(row*128+col/2)*4]) * shade * seam)
+                    let tone = byte(Float(timber[(row*2*256+col)*4]) * shade * seam)
                     backing += [tone,tone,tone,255]
                 }
             }
@@ -257,9 +283,12 @@ enum WeatherStorefront {
                 terrazzo += [byte(value),byte(value*0.96),byte(value*0.88),255]
             }
         }
-        let woodMap = SceneMesh.BaseColor(width: 128, height: 256, rgba: timber)
+        guard let woodMap = SceneMesh.BaseColor(width: 256, height: 384, rgba: timber),
+              let woodFinish = SceneMesh.LinearTexture(width: 256, height: 384, rgba: varnish),
+              let parcelMap = SceneMesh.BaseColor(width: 256, height: 256, rgba: kraft),
+              let parcelFinish = SceneMesh.LinearTexture(width: 256, height: 256, rgba: wrapping),
+              let dry = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0,255,255,0]) else { return nil }
         let wallMap = SceneMesh.BaseColor(width: 128, height: 256, rgba: plaster)
-        let parcelMap = SceneMesh.BaseColor(width: 128, height: 256, rgba: kraft)
         // Partition by finish so each material still has a single draw.
         func assemble(_ finishes: [Finish]) -> SceneMesh? {
             var vertices: [SceneMesh.Vertex] = []
@@ -271,6 +300,16 @@ enum WeatherStorefront {
                 let start = indices.count
                 for (index, box) in boxes.enumerated() {
                     let (center, size) = box
+                    // The pickup shelves face +Z throughout the approach. Round
+                    // their exposed rims without growing the contact boxes.
+                    let radius: Float
+                    switch finish {
+                    case .pearl, .clay: radius = 0.009
+                    case .shelf: radius = 0.008
+                    case .oak, .walnut, .brass:
+                        radius = center.z < -4 ? min(0.010, min(size.x, size.y, size.z) * 0.25) : 0
+                    default: radius = 0
+                    }
                     // This lab moves on one straight line. A flat face behind
                     // both endpoint half-spaces is invisible for the entire walk.
                     guard cube.vertices.count == 24 else { return nil }
@@ -279,25 +318,73 @@ enum WeatherStorefront {
                         let face = center + normal * size * 0.5
                         guard simd_dot(streetEye - face, normal) > 0 ||
                               simd_dot(insideEye - face, normal) > 0 else { continue }
-                        guard vertices.count + 4 <= SceneMesh.vertexLimit else { return nil }
+                        let rounded = normal.z == 1 && radius > 0
+                        guard vertices.count + (rounded ? 20 : 4) <= SceneMesh.vertexLimit else { return nil }
                         let offset = UInt16(vertices.count)
-                        for corner in cube.vertices[first..<(first+4)] {
-                            var uv = corner.uv
+                        func mapped(_ source: SIMD2<Float>) -> SIMD2<Float> {
+                            var uv = source
                             if finish == .shelf { uv = ShelfContacts.uv(uv, row: normal.y > 0 ? index : 9) }
                             if finish == .stone {
                                 if index == 0 && normal.y > 0 { uv.y *= 0.75 }
                                 else { uv = uv * SIMD2<Float>(0.10,0.20) + SIMD2<Float>(0,0.78) }
                             }
                             if finish == .backing { uv.y = (Float(index) + 0.01 + 0.98*uv.y) / 3 }
+                            // Cut boards from different regions of the same stock.
+                            // The color and roughness maps share the resulting coordinates.
+                            if finish == .oak || finish == .walnut {
+                                let width = min(1, max(0.25, size.x / 0.68))
+                                let height = min(1, max(0.25, size.y / 0.92))
+                                if index.isMultiple(of: 2) { uv.y = 1 - uv.y }
+                                uv.x = uv.x * width + (1 - width) * Float(index*7 % 17) / 16
+                                uv.y = uv.y * height + (1 - height) * Float(index*5 % 13) / 12
+                                uv = simd_clamp(uv, .zero, .one)
+                            }
                             if finish == .pearl || finish == .clay {
                                 if index.isMultiple(of: 3) { uv = 1 - uv }
+                                if index % 5 == 1 { uv.x = 0.10 + 0.88 * uv.x }
+                                if index % 5 == 2 { uv.y = 0.45 + 0.55 * uv.y }
                                 // Tape continues over the top. Labels belong on one face only.
                                 if normal.z != 1 { uv.y = 0.48 + 0.5 * uv.y }
                                 if normal.x != 0 { uv.x *= 0.30 }
                             }
-                            vertices.append(.init(position: center + corner.position * size * 0.5, normal: normal, uv: uv))
+                            return uv
+                        }
+                        let half = size * 0.5
+                        for corner in cube.vertices[first..<(first+4)] {
+                            var extent = half
+                            if rounded { extent -= V(radius, radius, 0) }
+                            else if corner.position.z > 0 { extent.z -= radius }
+                            let local = corner.position * extent
+                            let uv = rounded ? SIMD2(local.x / size.x + 0.5, local.y / size.y + 0.5) : corner.uv
+                            vertices.append(.init(position: center + local, normal: normal, uv: mapped(uv)))
                         }
                         indices += [offset, offset+1, offset+2, offset, offset+2, offset+3]
+                        guard rounded else { continue }
+                        // Two segments per edge meet at the box mitres. Each strip
+                        // shares its inner edge with the front and ends tangent
+                        // to the shortened flank at the original box extent.
+                        for edge in 0..<4 {
+                            let next = (edge + 1) % 4
+                            let a = cube.vertices[first + edge].position
+                            let b = cube.vertices[first + next].position
+                            let outward = V(a.x + b.x, a.y + b.y, 0) * 0.5
+                            var left = offset + UInt16(edge), right = offset + UInt16(next)
+                            for step in 1...2 {
+                                let diagonal = Float(0.5).squareRoot()
+                                let inset = step == 1 ? radius * (1 - diagonal) : 0
+                                let depth = step == 1 ? inset : radius
+                                let direction = step == 1 ? (normal + outward) * diagonal : outward
+                                let start = UInt16(vertices.count)
+                                for corner in [a, b] {
+                                    let local = corner * (half - V(inset, inset, depth))
+                                    let uv = SIMD2(local.x / size.x + 0.5, local.y / size.y + 0.5)
+                                    vertices.append(.init(position: center + local, normal: direction, uv: mapped(uv)))
+                                }
+                                indices += [left, start, start+1, left, start+1, right]
+                                left = start
+                                right = start + 1
+                            }
+                        }
                     }
                 }
                 let handle = SceneMesh.MaterialHandle(rawValue: UInt16(finish.rawValue))
@@ -317,11 +404,16 @@ enum WeatherStorefront {
                 case .pearl, .clay: albedo = parcelMap
                 default: albedo = nil
                 }
+                let surface: SceneMesh.LinearTexture
+                switch finish {
+                case .oak, .walnut: surface = woodFinish
+                case .pearl, .clay: surface = parcelFinish
+                default: surface = dry
+                }
                 guard let factors = SceneMesh.MetallicRoughness(metallic: finish == .brass ? 0.9 : 0,
                         roughness: finish == .brass || finish == .enamel ? 0.32 : 0.76),
-                      let dry = SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0,255,255,0]),
                       let material = SceneMesh.Material(handle: handle, linearColor: colors[finish.rawValue], baseColor: albedo,
-                        metallicRoughness: factors, metallicRoughnessMap: dry,
+                        metallicRoughness: factors, metallicRoughnessMap: surface,
                         emissiveFactor: finish == .lamp ? [1,0.64,0.29] : .zero),
                       let range = SceneMesh.Submesh(indexRange: start..<indices.count, material: handle)
                 else { return nil }
@@ -452,9 +544,28 @@ enum WeatherStorefront {
         return SceneLocalLightSet(strips + sconces + taskLights)
     }
 
+    // Coarse diffuse surfaces coincident with the facade, counters and back wall.
+    private static let bouncePanels: [SceneBouncePanel] = {
+        var panels: [SceneBouncePanel] = []
+        func add(_ center: SIMD3<Double>, _ half: SIMD2<Float>, _ color: SIMD3<Float>) {
+            panels.append(SceneBouncePanel(center: WorldPosition(meters: center)!,
+                                            halfSizeMeters: half, albedo: color)!)
+        }
+        for x: Double in [-4,0,4] {
+            add([x,1.4,-4.81], [1.775,1.3], [0.28,0.105,0.04])
+            if x != 0 { add([x,0.58,-1.9675], [1.75,0.39], [0.34,0.14,0.045]) }
+        }
+        for x: Double in [-2,2] {
+            for y: Double in [1.04,2.12] {
+                add([x,y,-1.86], [0.21,0.51], [0.48,0.40,0.31])
+            }
+        }
+        return panels
+    }()
+
     static func snapshot(viewID: SceneRenderIdentifier, aspect: Float, frame: UInt64,
                          sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
-                         rain: SceneRainVolume?, panels: Bool, glazed: Bool) -> RenderSceneSnapshot? {
+                         rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
         let camera = SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
@@ -482,6 +593,7 @@ enum WeatherStorefront {
             absorption: 0.085, upper: night ? [0.13,0.23,0.39] : [0.63,0.76,0.94],
             lower: [0.035,0.032,0.028]) else { return nil }
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
-            instances: instances, budget: budget, localLights: lighting, atmospheres: [viewID: atmosphere], rain: rain, glazing: glazed ? sheet : nil)
+            instances: instances, budget: budget, localLights: lighting, atmospheres: [viewID: atmosphere], rain: rain, glazing: glazed ? sheet : nil,
+            bouncePanels: bounce ? bouncePanels : [])
     }
 }

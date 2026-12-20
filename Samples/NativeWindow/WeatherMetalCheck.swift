@@ -26,14 +26,16 @@ func verifyWeatherMetal() throws {
     guard let buffer = renderer.device.makeBuffer(length: stride * height, options: .storageModeShared)
     else { throw SceneSnapshotRendererError.resourceAllocation }
 
+    var frameID: UInt64 = 0
     func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
                 masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil,
-                panels: Bool = true, glazed: Bool = true) throws -> Data {
+                panels: Bool = true, glazed: Bool = true, bounce: Bool = true) throws -> Data {
+        frameID += 1
         let aspect = Float(width) / Float(height)
         let snapshot = storefront
-            ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: 1, time: time,
-                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime, panels: panels, glazed: glazed)
-            : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: 1,
+            ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: frameID, time: time,
+                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime, panels: panels, glazed: glazed, bounce: bounce)
+            : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frameID,
                                            elapsedSeconds: time, weather: true, waterFilm: film)
         guard let scene = snapshot else { throw SnapshotLabSceneError.invalidFixture }
         let frame = try renderer.beginFrame()
@@ -68,6 +70,11 @@ func verifyWeatherMetal() throws {
     if storefront {
         let uniform = try render(8, true, masked: false)
         let night = try render(8, true, night: true)
+        let direct = try render(8, true, night: true, bounce: false)
+        let dryDirect = try render(0, false, bounce: false)
+        guard dryDirect != clear, direct != night, try render(8, true, night: true) == night
+        else { throw SnapshotLabSceneError.invalidFixture }
+        captures += [("direct", direct), ("dryDirect", dryDirect)]
         let open = try render(8, true, night: true, glazed: false)
         var changed = 0
         for y in 160..<240 {
@@ -118,8 +125,30 @@ func verifyWeatherMetal() throws {
               try render(0, true, masked: false) == clear, uniform != storm, night != storm,
               try render(8, true, night: true) == night else { throw SnapshotLabSceneError.invalidFixture }
         let sill = try render(8, true, approach: 0.44)
+        // Two 14.1 mm steps under fixed lighting, then reverse. Measure encoded
+        // RGB only. This detects large pops, not subpixel shimmer or display cadence.
+        let middle = try render(8, true, approach: 0.442)
+        let near = try render(8, true, approach: 0.444)
+        guard try render(8, true, approach: 0.442) == middle,
+              try render(8, true, approach: 0.44) == sill else { throw SnapshotLabSceneError.invalidFixture }
         let threshold = try render(8, true, approach: 0.85)
         let inside = try render(8, true, approach: 1)
+        func meanChange(_ a: Data, _ b: Data) -> Double {
+            var sum = 0
+            for pixel in 0..<(width * height) {
+                for channel in 0..<3 {
+                    let offset = pixel * 4 + channel
+                    sum += abs(Int(a[offset]) - Int(b[offset]))
+                }
+            }
+            return Double(sum) / Double(width * height * 3)
+        }
+        let first = meanChange(sill, middle), second = meanChange(middle, near)
+        let cut = meanChange(sill, threshold)
+        print("Approach mean RGB change in 8-bit levels, two steps and cut:", first, second, cut)
+        let stepRange = 0.05...8.0
+        guard stepRange.contains(first), stepRange.contains(second), cut > stepRange.upperBound,
+              try render(8, true, approach: 0.444) == near else { throw SnapshotLabSceneError.invalidFixture }
         guard threshold != storm, inside != threshold, sill != threshold, sill != storm,
               try render(8, true, approach: 0.44) == sill,
               try render(8, false, approach: 1) == inside,
