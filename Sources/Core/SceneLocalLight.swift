@@ -17,6 +17,21 @@ public struct SceneSpotCone: Equatable, Sendable {
     }
 }
 
+/// Two-sided, world-aligned highlight shape for the wet film only.
+/// Direct substrate lighting and CPU irradiance still use the point center.
+public struct SceneLightPanel: Equatable, Sendable {
+    public enum Plane: Sendable { case xy, xz }
+    public let plane: Plane
+    public let halfSizeMeters: SIMD2<Float>
+
+    public init?(plane: Plane, halfSizeMeters: SIMD2<Float>) {
+        guard (0.005...16).contains(halfSizeMeters.x),
+              (0.005...16).contains(halfSizeMeters.y) else { return nil }
+        self.plane = plane
+        self.halfSizeMeters = halfSizeMeters
+    }
+}
+
 /// One unshadowed emitter in absolute metres. A missing cone selects point emission.
 public struct SceneLocalLight: Equatable, Sendable {
     public static let maximumRangeMeters: Float = 4_096
@@ -28,10 +43,21 @@ public struct SceneLocalLight: Equatable, Sendable {
     public let rangeMeters: Float
     public let visibilityMask: UInt64
     public let spotCone: SceneSpotCone?
+    public let reflectionPanel: SceneLightPanel?
 
     public init?(identifier: SceneRenderIdentifier, position: WorldPosition, linearColor: SIMD3<Float>,
                  intensity: Float, rangeMeters: Float, visibilityMask: UInt64 = .max,
                  spotCone: SceneSpotCone? = nil) {
+        self.init(identifier: identifier, position: position, linearColor: linearColor, intensity: intensity,
+                  rangeMeters: rangeMeters, visibilityMask: visibilityMask, spotCone: spotCone, reflectionPanel: nil)
+    }
+
+    public init?(identifier: SceneRenderIdentifier, position: WorldPosition, linearColor: SIMD3<Float>,
+                 intensity: Float, rangeMeters: Float, visibilityMask: UInt64 = .max,
+                 spotCone: SceneSpotCone? = nil, reflectionPanel: SceneLightPanel?) {
+        if let panel = reflectionPanel {
+            guard spotCone == nil, simd_length(panel.halfSizeMeters) <= rangeMeters else { return nil }
+        }
         guard (0...1).contains(linearColor.x), (0...1).contains(linearColor.y),
               (0...1).contains(linearColor.z),
               (0...SceneRenderDirectionalLight.maximumIntensity).contains(intensity),
@@ -43,6 +69,7 @@ public struct SceneLocalLight: Equatable, Sendable {
         self.rangeMeters = rangeMeters
         self.visibilityMask = visibilityMask
         self.spotCone = spotCone
+        self.reflectionPanel = reflectionPanel
     }
 }
 

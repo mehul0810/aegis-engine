@@ -375,7 +375,8 @@ static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3
         uint count = min(uint(environment[0].x), 32u);
         for (uint i = 0; i < count; ++i) {
             float3 toward;
-            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, camera.eye.xyz, in.eyeRelative, toward);
+            constant float4 *emitter = environment + 2 + 4 * i;
+            float3 radiance = snapshot_radiance(emitter, camera.eye.xyz, in.eyeRelative, toward);
             lit += base * radiance * saturate(dot(n, toward));
         }
     }
@@ -541,15 +542,29 @@ static float water_fresnel(float cosine) {
     return 0.0204f + 0.9796f * pow(1.0f - cosine, 5.0f);
 }
 
+// Approximate reflection of a finite rectangular emitter in its local xy plane.
+// Smooth the projected footprint by the roughness of the reflecting surface.
+static float reflected_panel(float3 p, float3 ray, float2 halfSize, float roughness) {
+    if (!all(isfinite(p)) || !all(isfinite(ray)) || !all(isfinite(halfSize))
+        || !isfinite(roughness) || roughness < 0 || any(halfSize <= 0) || abs(ray.z) < 1e-5f) return 0;
+    float t = -p.z / ray.z;
+    if (t <= 0) return 0;
+    float2 q = abs(p.xy+t*ray.xy);
+    float width = max(0.005f, t*roughness*roughness);
+    float2 contribution = 1-smoothstep(halfSize-width,halfSize+width,q);
+    return contribution.x * contribution.y;
+}
+
 static float3 surface_direct(float3 n, float3 v, float3 l, float3 base,
                              float metallic, float roughness, float coverage,
                              float3 clearcoatNormal, float2 clearcoat,
-                             constant float4 *diffusion = nullptr) {
+                             constant float4 *diffusion = nullptr, float panelFilm = -1.0f) {
     float3 substrate = material_direct(n, v, l, base, metallic, roughness, diffusion);
     if (coverage > 0.0f) {
         float transmission = (1.0f - water_fresnel(saturate(dot(n, v))))
                            * (1.0f - water_fresnel(saturate(dot(n, l))));
-        float3 film = material_direct(n, v, l, float3(0.0204f), 1.0f, mix(0.38f, 0.22f, coverage));
+        float3 film = panelFilm >= 0.0f ? float3(panelFilm)
+            : material_direct(n, v, l, float3(0.0204f), 1.0f, mix(0.38f, 0.22f, coverage));
         substrate = mix(substrate, substrate * transmission + film, coverage);
     }
     return clearcoat_over_direct(substrate, clearcoatNormal, v, l, clearcoat);
@@ -1264,19 +1279,6 @@ static float aperture(float3 receiver, float3 emitter, float2 halfSize, float ra
     return transmission.x * transmission.y;
 }
 
-// Approximate reflection of a finite rectangular emitter in its local xy plane.
-// Smooth the projected footprint by the roughness of the reflecting surface.
-static float reflected_panel(float3 p, float3 ray, float2 halfSize, float roughness) {
-    if (!all(isfinite(p)) || !all(isfinite(ray)) || !all(isfinite(halfSize))
-        || !isfinite(roughness) || roughness < 0 || any(halfSize <= 0) || abs(ray.z) < 1e-5f) return 0;
-    float t = -p.z / ray.z;
-    if (t <= 0) return 0;
-    float2 q = abs(p.xy+t*ray.xy);
-    float width = max(0.005f, t*roughness*roughness);
-    float2 contribution = 1-smoothstep(halfSize-width,halfSize+width,q);
-    return contribution.x * contribution.y;
-}
-
 static float3 planar_film(float3 under, float3 reflected, float cosine, float coverage) {
     if (!all(isfinite(under))) return 0;
     if (!all(isfinite(reflected)) || !isfinite(cosine) || !isfinite(coverage)) return under;
@@ -1393,10 +1395,22 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         uint count = min(uint(environment[0].x), 32u);
         for (uint i = 0; i < count; ++i) {
             float3 toward;
-            float3 radiance = snapshot_radiance(environment + 2 + 4 * i, camera.eye.xyz, in.eyeRelative, toward);
+            constant float4 *emitter = environment + 2 + 4 * i;
+            float3 radiance = snapshot_radiance(emitter, camera.eye.xyz, in.eyeRelative, toward);
             if (any(radiance > 0.0f)) {
+                float panelFilm = -1.0f;
+                if (coverage > 0 && emitter[3].y > 0) {
+                    float3 p = in.eyeRelative - (emitter[0].xyz - camera.eye.xyz);
+                    float3 ray = reflect(-v, n);
+                    bool horizontal = emitter[3].w > 0;
+                    float footprint = reflected_panel(horizontal ? p.xzy : p, horizontal ? ray.xzy : ray,
+                                                      emitter[3].yz, mix(0.38f, 0.22f, coverage));
+                    // Cancel point falloff for reflected radiance, keeping the range fade.
+                    panelFilm = dot(n, toward) > 0 && dot(n, v) > 0
+                        ? footprint * water_fresnel(saturate(dot(n, v))) * (1.0f + dot(p, p)) : 0.0f;
+                }
                 lit += surface_direct(n, v, toward, base, metallic, roughness, coverage,
-                                      clearcoatNormal, clearcoat) * radiance;
+                                      clearcoatNormal, clearcoat, nullptr, panelFilm) * radiance;
             }
         }
     }

@@ -1,7 +1,7 @@
 import AegisCore
 import Metal
 
-/// Fragment slot 2, snapshot ABI 8. Two header vectors plus four per emitter,
+/// Fragment slot 2, snapshot ABI 10. Two header vectors plus four per emitter,
 /// at most 2,080 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
@@ -46,7 +46,9 @@ struct SceneSnapshotEnvironment {
             packed.append(SIMD4(selection.localPosition, light.rangeMeters))
             packed.append(SIMD4(light.linearColor, light.intensity))
             packed.append(SIMD4(cone?.direction ?? .zero, cone?.outerCosine ?? -1))
-            packed.append([cone?.innerCosine ?? 0, 0, 0, 0])
+            let panel = light.reflectionPanel
+            let size = panel?.halfSizeMeters ?? .zero
+            packed.append([cone?.innerCosine ?? 0, size.x, size.y, panel?.plane == .xz ? 1 : 0])
         }
         packed[0].x = Float((packed.count - 2) / 4)
         vectors = packed

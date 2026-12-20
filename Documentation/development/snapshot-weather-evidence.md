@@ -159,3 +159,21 @@ occluder is a lower bound on combined coverage. This approximation also
 darkens direct diffuse color. It cannot track moved parcels or individual
 lamps. The regression compares the three-face result with independent
 numerical area integration to an absolute tolerance of 0.00003.
+
+### Finite lamp highlights
+
+Run the release demo with `AEGIS_STOREFRONT=1` and
+`--snapshot-weather-check`. Set `AEGIS_WEATHER_EVIDENCE_DIR` to an empty
+directory for matched 960×540 SDR frames. Compare `point.png` with
+`night.png` at identical exposure. The only input change is the reflection
+shape of three horizontal strips and two vertical sconces. The emitter
+centers coincide with the visible luminous faces. The clear, disabled-film
+and sheltered controls must stay unchanged.
+
+A point light can opt into a two-sided `SceneLightPanel`. Each half-size
+is 0.005–16 m and the half-diagonal must fit the light range. The reflected
+view ray meets a world-aligned rectangle. A roughness-dependent edge
+feather approximates the footprint. This replaces the point highlight
+only on the water layer, retaining Fresnel response and squared range fade.
+It does not integrate a full area-light BRDF, trace visibility or reflect
+arbitrary surroundings. Direct substrate lighting still uses the center.

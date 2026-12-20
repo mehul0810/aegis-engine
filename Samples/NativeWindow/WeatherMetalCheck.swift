@@ -27,11 +27,12 @@ func verifyWeatherMetal() throws {
     else { throw SceneSnapshotRendererError.resourceAllocation }
 
     func render(_ time: Double, _ film: Bool, skyEnabled: Bool = false,
-                masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil) throws -> Data {
+                masked: Bool = true, night: Bool = false, approach: Double = 0, rainTime: Double? = nil,
+                panels: Bool = true) throws -> Data {
         let aspect = Float(width) / Float(height)
         let snapshot = storefront
             ? SnapshotLabScene.storefrontSnapshot(aspect: aspect, frame: 1, time: time,
-                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime)
+                                                  film: film, masked: masked, night: night, approach: approach, rainTime: rainTime, panels: panels)
             : SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: 1,
                                            elapsedSeconds: time, weather: true, waterFilm: film)
         guard let scene = snapshot else { throw SnapshotLabSceneError.invalidFixture }
@@ -67,6 +68,7 @@ func verifyWeatherMetal() throws {
     if storefront {
         let uniform = try render(8, true, masked: false)
         let night = try render(8, true, night: true)
+        let point = try render(8, true, night: true, panels: false)
         // The central strip just outside the sill lies under the awning.
         // Further down the frame exposed stones must still catch the lights.
         func changes(_ first: Data, _ second: Data, rows: Range<Int>) -> Int {
@@ -79,7 +81,24 @@ func verifyWeatherMetal() throws {
             }
             return count
         }
-        guard changes(storm, control, rows: 340..<350) == 0,
+        // Removing the point highlight alone must not satisfy the comparison.
+        var brighter = 0
+        for y in 380..<height {
+            for x in 0..<width {
+                let red = y * stride + x * 4 + 2
+                if Int(night[red]) - Int(point[red]) >= 4 { brighter += 1 }
+            }
+        }
+        print("Wet panel pixels brighter by at least four red levels: \(brighter)")
+        print("Panel vs point, sheltered and exposed:", changes(night, point, rows: 340..<350),
+              changes(night, point, rows: 430..<490))
+        print("Film vs disabled, uniform and exposed:", changes(storm, control, rows: 340..<350),
+              changes(storm, uniform, rows: 340..<350), changes(storm, control, rows: 430..<490))
+        guard brighter > 1000, try render(0, true, panels: false) == clear,
+              try render(8, false, panels: false) == control,
+              changes(night, point, rows: 340..<350) == 0,
+              changes(night, point, rows: 430..<490) > 1000,
+              changes(storm, control, rows: 340..<350) == 0,
               changes(storm, uniform, rows: 340..<350) > 800,
               changes(storm, control, rows: 430..<490) > 1000,
               try render(0, true, masked: false) == clear, uniform != storm, night != storm,
@@ -97,7 +116,7 @@ func verifyWeatherMetal() throws {
               try render(8, true, approach: 1, rainTime: 0.25) == inside
         else { throw SnapshotLabSceneError.invalidFixture }
         captures += [("rain", falling), ("rainNext", later)]
-        captures += [("uniform", uniform), ("night", night), ("threshold", threshold), ("inside", inside)]
+        captures += [("point", point), ("uniform", uniform), ("night", night), ("threshold", threshold), ("inside", inside)]
     } else {
         let withSky = try render(0, false, skyEnabled: true)
         // This fixed fixture's sphere covers this pixel. The sky must remain behind

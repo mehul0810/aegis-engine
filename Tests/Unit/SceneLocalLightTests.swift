@@ -7,6 +7,22 @@ final class SceneLocalLightTests: XCTestCase {
         WorldPosition(meters: [x, y, z])!
     }
 
+    func testWetReflectionPanelRequiresFiniteDimensionsAndPointRange() throws {
+        for size: SIMD2<Float> in [[0,1], [1,-1], [.nan,1], [1,.infinity], [17,1]] {
+            XCTAssertNil(SceneLightPanel(plane: .xz, halfSizeMeters: size))
+        }
+        let panel = try XCTUnwrap(SceneLightPanel(plane: .xy, halfSizeMeters: [3,4]))
+        func emitter(_ range: Float, cone: SceneSpotCone? = nil) -> SceneLocalLight? {
+            SceneLocalLight(identifier: SceneRenderIdentifier(rawValue: 1)!, position: world(),
+                            linearColor: [1,1,1], intensity: 1, rangeMeters: range,
+                            spotCone: cone, reflectionPanel: panel)
+        }
+        XCTAssertEqual(emitter(5)?.reflectionPanel, panel)
+        XCTAssertNil(emitter(4.99))
+        XCTAssertNil(emitter(6, cone: SceneSpotCone(direction: [0,1,0], innerCosine: 1, outerCosine: 0)))
+        XCTAssertNil(light(1).reflectionPanel)
+    }
+
     private func view(_ id: UInt64, origin: WorldPosition, mask: UInt64 = .max,
                       maximumOffset: Double = 100) -> SceneRenderView {
         let camera = SceneCameraPose(position: origin, orientation: .identity)

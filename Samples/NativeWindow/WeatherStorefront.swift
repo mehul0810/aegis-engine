@@ -9,6 +9,8 @@ import simd
 enum WeatherStorefront {
     static let enabled = ProcessInfo.processInfo.environment["AEGIS_STOREFRONT"] == "1"
     private static let origin = WorldPosition(meters: .zero)!
+    private static let streetEye = SIMD3<Float>(0,1.6,4.3)
+    private static let insideEye = SIMD3<Float>(0,1.6,-2.75)
     private static let building = SceneRenderIdentifier(rawValue: 20)!
     private static let ground = SceneRenderIdentifier(rawValue: 21)!
 
@@ -42,9 +44,26 @@ enum WeatherStorefront {
         block(.frame, [0,2.93,-1.32], [16,0.12,1.9])
         block(.enamel, [0,2.82,-0.4], [16,0.22,0.12])
         block(.brass, [0,2.72,-0.33], [16,0.025,0.02])
+        // Folded fascia, standing seams and separate soffit ribs catch grazing light.
+        block(.brass, [0,2.91,-0.33], [16,0.012,0.02])
+        for seam in -6...6 {
+            let x = Float(seam) * 0.8
+            block(.frame, [x,2.82,-0.33], [0.016,0.17,0.024])
+            block(.walnut, [x,2.86,-1.53], [0.047,0.02,1.74])
+        }
         for x: Float in [-6,-2,2,6] {
             block(.plaster, [x,1.45,-2.1], [0.42,2.9,0.48])
             block(.stone, [x,0.24,-2.1], [0.49,0.48,0.56])
+            block(.frame, [x,0.052,-2.1], [0.56,0.104,0.63])
+            block(.stone, [x,0.49,-2.1], [0.53,0.044,0.60])
+            block(.brass, [x,0.52,-2.1], [0.46,0.016,0.52])
+            block(.stone, [x,2.75,-2.1], [0.52,0.18,0.58])
+            block(.walnut, [x,2.64,-2.1], [0.48,0.04,0.54])
+            for side: Float in [-1,1] {
+                block(.oak, [x+0.184*side,1.58,-1.855], [0.034,2.08,0.04])
+                block(.brass, [x+0.081*side,1.56,-1.751], [0.014,0.50,0.02])
+                block(.frame, [x,1.56+0.243*side,-1.776], [0.216,0.032,0.115])
+            }
             block(.frame, [x,1.56,-1.83], [0.18,0.54,0.09])
             block(.lamp, [x,1.56,-1.77], [0.13,0.45,0.05])
         }
@@ -54,6 +73,11 @@ enum WeatherStorefront {
             block(.frame, [x,2.36,-2], [3.6,0.06,0.12])
             for i in -3...3 {
                 block(.frame, [x+Float(i)*0.46,2.64,-2], [0.04,0.52,0.1])
+            }
+            block(.brass, [x,2.862,-1.036], [2.78,0.016,0.025])
+            block(.oak, [x,2.31,-1.98], [3.56,0.042,0.18])
+            for i in -3...3 {
+                block(.brass, [x+Float(i)*0.46,2.38,-1.94], [0.067,0.064,0.032])
             }
             block(.lamp, [x,2.85,-1.1], [2.7,0.04,0.09])
             block(.walnut, [x,1.4,-4.87], [3.55,2.6,0.12])
@@ -80,6 +104,8 @@ enum WeatherStorefront {
             if x == 0 { continue }
             block(.enamel, [x,0.52,-2.45], [3.6,0.98,0.83])
             block(.stone, [x,1.04,-2.45], [3.65,0.075,0.97])
+            block(.walnut, [x,0.968,-1.97], [3.53,0.065,0.11])
+            block(.brass, [x,1.03,-1.961], [3.58,0.017,0.018])
             block(.brass, [x,0.14,-2.02], [3.6,0.06,0.035])
             for i in -9...9 {
                 block(i.isMultiple(of: 3) ? .walnut : .oak,
@@ -124,13 +150,22 @@ enum WeatherStorefront {
             let start = indices.count
             for (index, box) in boxes.enumerated() {
                 let (center, size) = box
-                guard vertices.count + cube.vertices.count <= SceneMesh.vertexLimit else { return nil }
-                let offset = UInt16(vertices.count)
-                vertices += cube.vertices.map {
-                    let uv = finish == .shelf ? ShelfContacts.uv($0.uv, row: $0.normal.y > 0 ? index : 9) : $0.uv
-                    return .init(position: center + $0.position * size * 0.5, normal: $0.normal, uv: uv)
+                // This lab moves on one straight line. A flat face behind
+                // both endpoint half-spaces is invisible for the entire walk.
+                guard cube.vertices.count == 24 else { return nil }
+                for first in stride(from: 0, to: 24, by: 4) {
+                    let normal = cube.vertices[first].normal
+                    let face = center + normal * size * 0.5
+                    guard simd_dot(streetEye - face, normal) > 0 ||
+                          simd_dot(insideEye - face, normal) > 0 else { continue }
+                    guard vertices.count + 4 <= SceneMesh.vertexLimit else { return nil }
+                    let offset = UInt16(vertices.count)
+                    for corner in cube.vertices[first..<(first+4)] {
+                        let uv = finish == .shelf ? ShelfContacts.uv(corner.uv, row: normal.y > 0 ? index : 9) : corner.uv
+                        vertices.append(.init(position: center + corner.position * size * 0.5, normal: normal, uv: uv))
+                    }
+                    indices += [offset, offset+1, offset+2, offset, offset+2, offset+3]
                 }
-                indices += cube.indices.map { offset + $0 }
             }
             let handle = SceneMesh.MaterialHandle(rawValue: UInt16(finish.rawValue))
             let albedo: SceneMesh.BaseColor?
@@ -239,31 +274,38 @@ enum WeatherStorefront {
            metallicRoughness: surface, metallicRoughnessMap: mask, normalMap: bumps)
     }
 
-    private static let lighting: SceneLocalLightSet? = {
+    private static let lighting = makeLighting(panels: true)
+    private static let pointLighting = makeLighting(panels: false)
+
+    private static func makeLighting(panels: Bool) -> SceneLocalLightSet? {
+        let sconce = SceneLightPanel(plane: .xy, halfSizeMeters: [0.065, 0.225])!
+        let strip = SceneLightPanel(plane: .xz, halfSizeMeters: [1.35, 0.045])!
         let sconces = [-2.0, 2].enumerated().map { index, x in
             SceneLocalLight(identifier: .init(rawValue: UInt64(121 + index))!,
-                position: WorldPosition(meters: [x,1.55,-1.55])!,
-                linearColor: [1,0.52,0.18], intensity: 14, rangeMeters: 6)!
+                position: WorldPosition(meters: [x,1.56,-1.745])!,
+                linearColor: [1,0.52,0.18], intensity: 14, rangeMeters: 6,
+                reflectionPanel: panels ? sconce : nil)!
         }
         let strips = [-4.0, 0, 4].enumerated().flatMap { index, x in
             [SceneLocalLight(identifier: .init(rawValue: UInt64(101 + index))!,
-                position: WorldPosition(meters: [x,2.55,-1.1])!,
-                linearColor: [1,0.58,0.26], intensity: 18, rangeMeters: 6)!,
+                position: WorldPosition(meters: [x,2.83,-1.1])!,
+                linearColor: [1,0.58,0.26], intensity: 18, rangeMeters: 6,
+                reflectionPanel: panels ? strip : nil)!,
              SceneLocalLight(identifier: .init(rawValue: UInt64(111 + index))!,
                 position: WorldPosition(meters: [x,2.1,-3.55])!,
                 linearColor: [1,0.56,0.23], intensity: 5, rangeMeters: 3)!]
         }
         return SceneLocalLightSet(strips + sconces)
-    }()
+    }
 
     static func snapshot(viewID: SceneRenderIdentifier, aspect: Float, frame: UInt64,
                          sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
-                         rain: SceneRainVolume?) -> RenderSceneSnapshot? {
+                         rain: SceneRainVolume?, panels: Bool) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
-        let z = 4.3 - 7.05 * approach
-        let camera = SceneCameraPose(position: WorldPosition(meters: [0,1.6,z])!,
+        let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
+        let camera = SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
             orientation: SceneRenderOrientation(xyzw: [Float(sin(-0.065)),0,0,Float(cos(-0.065))])!)
-        guard let lighting, let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.0472,
+        guard let lighting = panels ? Self.lighting : pointLighting, let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.0472,
                 aspectRatio: aspect, nearPlaneMeters: 0.1, farPlaneMeters: 100),
               let sun = SceneRenderDirectionalLight(directionTowardLight: [-0.6,0.8,0.35],
                 linearColor: [0.7,0.83,1], intensity: night ? 0.24 : 2.5 - sky.wetness * 1.5),

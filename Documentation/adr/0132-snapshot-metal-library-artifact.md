@@ -174,3 +174,11 @@ a positive streak budget. That opt-in also requires the library for empty
 mesh lists. The rain draw runs last inside the existing opaque encoder.
 It reads depth before the attachment is discarded, writes no depth and
 blends RGB only. This avoids an additional depth store or full-size target.
+
+## ABI 10 and wet highlights
+
+The fourth local-light vector keeps the spot inner cosine in x. The yz
+components now store panel half-size in metres (zero for point and spot).
+The w component selects XY (0) or XZ (1). This keeps the 32-light limit
+and 2,080-byte maximum payload. Rebuild both resources together. The old
+library would silently treat a requested rectangle as a point.
