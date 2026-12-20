@@ -14,7 +14,8 @@ struct SceneTraceGeometry {
         let rotation: simd_quatf
     }
 
-    init(meshes: [SceneRenderMesh], snapshot: RenderSceneSnapshot, view: SceneRenderView) throws {
+    init(meshes: [SceneRenderMesh], snapshot: RenderSceneSnapshot, view: SceneRenderView,
+         opacity: [SceneRenderIdentifier: Float] = [:]) throws {
         guard meshes.count <= 64, snapshot.instances.count <= 64 else {
             throw SceneSnapshotRendererError.invalidBudget
         }
@@ -109,7 +110,7 @@ struct SceneTraceGeometry {
                     // Preserve the primitive ordinal across BVH splits and pose changes.
                     data.append(SIMD4(p, Float(slot)))
                     data.append(SIMD4(q, Float(leaves.count + 1)))
-                    data.append(SIMD4(r, 0))
+                    data.append(SIMD4(r, opacity[item.name] ?? 1))
                     data.append(normal(a))
                     data.append(normal(b))
                     data.append(normal(c))

@@ -6,6 +6,9 @@ import Metal
 /// Matched linear controls before the shared display transform. No window capture.
 @MainActor
 func verifyTracedStorefront() throws {
+    if ProcessInfo.processInfo.environment["AEGIS_TRACE_4K"] == "1" {
+        return try verifyNativeTrace()
+    }
     let hd = ProcessInfo.processInfo.environment["AEGIS_TRACE_HD"] == "1"
     let width = hd ? 960 : 480, height = hd ? 540 : 270
     let meshes = try WeatherStorefront.meshes(complete: true)
@@ -128,7 +131,7 @@ func verifyTracedStorefront() throws {
     print("Traced storefront check passed.")
 }
 
-private func traceDisplay(_ image: SceneTraceRenderer.Result) -> Data {
+func traceDisplay(_ image: SceneTraceRenderer.Result) -> Data {
     func encode(_ value: Float16) -> UInt8 {
         let x = Float(value)
         let y = min(1, x * (2.51*x + 0.03) / (x * (2.43*x + 0.59) + 0.14))

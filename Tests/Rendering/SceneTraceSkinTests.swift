@@ -57,11 +57,11 @@ final class SceneTraceSkinTests: XCTestCase {
         let instance = SceneRenderInstance(identifier: id, entityIdentifier: id, meshIdentifier: id,
                                             previousPose: pose, currentPose: pose)
         let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1, maximumLogicalBytes: 65536)!
-        func render(_ frame: UInt64, _ overrides: [SceneRenderMesh]) throws -> SceneTraceRenderer.Result {
+        func render(_ frame: UInt64, _ overrides: [SceneRenderMesh], history: Bool = false) throws -> SceneTraceRenderer.Result {
             let scene = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1,
                 views: [view], instances: [instance], budget: budget))
             return try renderer.render(scene, viewID: id, cameraCutEpoch: 0, seed: 0,
-                                       diffuse: false, reflections: false, deformedMeshes: overrides)
+                                       diffuse: false, reflections: false, deformedMeshes: overrides, skinnedHistory: history)
         }
         let initial = try render(1, [])
         let moved = try render(2, [bend])
@@ -73,5 +73,31 @@ final class SceneTraceSkinTests: XCTestCase {
         XCTAssertEqual(try render(3, []).pixels, initial.pixels)
         XCTAssertThrowsError(try render(4, [bend,bend]))
         XCTAssertEqual(try render(4, [bend]).pixels, moved.pixels)
+
+        let start = try render(5, [], history: true)
+        let tracked = try render(6, [bend], history: true)
+        XCTAssertEqual(start.history, .currentFrameOnly(.streamedSceneChanged))
+        XCTAssertEqual(tracked.history, .framesCompatible)
+        var retainedOnMovingLimb = 0
+        for i in tracked.pixels.indices {
+            if initial.pixels[i].x == 0 && moved.pixels[i].x > 0 && tracked.pixels[i].w == 2 {
+                retainedOnMovingLimb += 1
+            }
+            if moved.pixels[i].x == 0 {
+                XCTAssertEqual(tracked.pixels[i], [0,0,0,1])
+            }
+        }
+        XCTAssertGreaterThan(retainedOnMovingLimb, 25)
+        XCTAssertThrowsError(try render(7, [bend,bend], history: true))
+        XCTAssertEqual(try render(7, [], history: true).pixels, initial.pixels)
+        let base = rest.mesh
+        let shifted = base.vertices.map {
+            SceneMesh.Vertex(position: $0.position, normal: $0.normal, uv: [1,1], tangent: $0.tangent)
+        }
+        let remap = try XCTUnwrap(SceneMesh(vertices: shifted, indices: base.indices,
+                                            materials: base.materials, submeshes: base.submeshes))
+        let replacement = SceneRenderMesh(identifier: id, mesh: remap)
+        XCTAssertThrowsError(try render(8, [replacement], history: true))
+        XCTAssertEqual(try render(8, [replacement]).history, .currentFrameOnly(.initial))
     }
 }

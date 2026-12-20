@@ -15,13 +15,22 @@ enum WeatherStorefront {
     private static let fittings = SceneRenderIdentifier(rawValue: 22)!
     private static let ground = SceneRenderIdentifier(rawValue: 21)!
 
-    static func meshes(complete: Bool = false) throws -> [SceneRenderMesh] {
-        guard let cube = SnapshotLabScene.makeBox(), let facade = facade(cube, complete: complete),
-              let pavement = pavement() else { throw SnapshotLabSceneError.invalidFixture }
-        return facade + [.init(identifier: ground, mesh: pavement)]
+    static let panes = SceneRenderIdentifier(rawValue: 42)!
+
+    static func meshes(complete: Bool = false, detailed: Bool = false) throws -> [SceneRenderMesh] {
+        guard !detailed || complete, let cube = SnapshotLabScene.makeBox(),
+              let facade = facade(cube, complete: complete, detailed: detailed),
+              let pavement = pavement(detailed: detailed) else { throw SnapshotLabSceneError.invalidFixture }
+        var meshes = facade + [SceneRenderMesh(identifier: ground, mesh: pavement)]
+        if detailed {
+            guard let windows = windowGlass(), let foliage = plants(),
+                  let leaves = SceneRenderIdentifier(rawValue: 43) else { throw SnapshotLabSceneError.invalidFixture }
+            meshes += [.init(identifier: panes, mesh: windows), .init(identifier: leaves, mesh: foliage)]
+        }
+        return meshes
     }
 
-    private static func facade(_ cube: SceneMesh, complete: Bool) -> [SceneRenderMesh]? {
+    private static func facade(_ cube: SceneMesh, complete: Bool, detailed: Bool) -> [SceneRenderMesh]? {
         typealias V = SIMD3<Float>
         enum Finish: Int, CaseIterable {
             case plaster, enamel, frame, oak, walnut, brass, pearl, lamp, stone, clay, shelf, backing
@@ -156,6 +165,29 @@ enum WeatherStorefront {
                       [x+Float(i)*0.18,0.58,-2], [0.145,0.78,0.065])
             }
         }
+        if detailed {
+            // Return walls close the street corners. A row of recessed evening
+            // windows across the street appears only in secondary rays.
+            for sign: Float in [-1,1] {
+                block(.plaster, [sign*7.12,1.45,-2.23], [1.94,2.9,0.38])
+                block(.stone, [sign*7.12,0.27,-2], [1.94,0.54,0.12])
+                block(.walnut, [sign*7.12,0.57,-1.97], [1.94,0.05,0.1])
+                block(.frame, [sign*6.38,1.72,-2.01], [0.075,2.25,0.08])
+                block(.plaster, [sign*10,3.1,8.1], [19.95,6.2,0.22])
+                for bay in 0..<5 {
+                    let x = sign * (4.0 + Float(bay)*3.35)
+                    block(.frame, [x,2,7.94], [2.45,3.8,0.13])
+                    block(.stone, [x,0.76,7.82], [2.55,0.10,0.25])
+                    let width: Float = bay.isMultiple(of: 2) ? 2.15 : 0.62
+                    block(.lamp, [x,2.48,7.845], [width,1.18,0.05])
+                }
+            }
+            for x in planterAxes {
+                block(.stone, [x,0.17,-1.57], [0.78,0.34,0.45])
+                block(.frame, [x,0.35,-1.57], [0.82,0.04,0.49])
+                block(.walnut, [x,0.37,-1.57], [0.73,0.015,0.4])
+            }
+        }
         // Bake correlated variation at setup. Reuse the same bounded lattice at
         // different scales instead of repeating a diagonal or sinusoidal print.
         var timber = [UInt8](), plaster = [UInt8](), kraft = [UInt8]()
@@ -189,7 +221,12 @@ enum WeatherStorefront {
                 let band = noise(fiber/16, v/156)
                 let pore = max(0, noise(fiber/3, v/31))
                 let ring = sin(fiber*0.82 + band*4) * (6 + 4*flecks)
-                let wood = 207 + 20*band - 45*pore*pore + 6*grain + wear + ring
+                var wood = 207 + 20*band - 45*pore*pore + 6*grain + wear + ring
+                if detailed {
+                    let knot = simd_length(SIMD2((u-89)/11, (v-123)/28))
+                    let veins = noise(fiber/5, v/175)
+                    wood += 24*veins - max(0, 1-knot/3) * (42 + 20*sin(12*knot))
+                }
                 timber += [byte(wood), byte(wood+5*band), byte(wood+9*band), 255]
                 let roughness = 140 + 54*pore + 16*flecks + wear + 8*grain
                 varnish += [0,byte(roughness),0,0]
@@ -306,7 +343,8 @@ enum WeatherStorefront {
                     case .pearl, .clay: radius = 0.009
                     case .shelf: radius = 0.008
                     case .oak, .walnut, .brass:
-                        radius = center.z < -4 ? min(0.010, min(size.x, size.y, size.z) * 0.25) : 0
+                        let board = detailed && size.x == 0.145 && size.y == 0.78
+                        radius = board ? 0.005 : center.z < -4 ? min(0.010, min(size.x, size.y, size.z) * 0.25) : 0
                     default: radius = 0
                     }
                     // This lab moves on one straight line. A flat face behind
@@ -478,7 +516,7 @@ enum WeatherStorefront {
         }
     }
 
-    private static func pavement() -> SceneMesh? {
+    private static func pavement(detailed: Bool) -> SceneMesh? {
         // 64 texels per metre. The awning ends at z=-0.34. An irregular
         // transition beyond the drip line represents partial surface drainage.
         var color = [UInt8](), map = [UInt8](), normals = [UInt8]()
@@ -496,8 +534,21 @@ enum WeatherStorefront {
                 seed = seed &* 1664525 &+ 1013904223
                 let grain = Int(seed >> 27)
                 let tone = Float(118 + slab + grain - (joint ? 60 : 0))
-                let value = UInt8(tone * min(1, 0.4 + (z+2)*0.9))
-                color += [value, value, value + 3, 255]
+                if detailed {
+                    // Mineral banding, isolated aggregate, and moisture in the
+                    // recessed joints break up the machine-cut slab pattern.
+                    let ridge = sin(17*z + 3*sin(4*x+z) + 0.14*Float(grain))
+                    let mineral = 5*ridge + 4*sin(7*x-z + 3*ridge)
+                    let pit: Float = grain < 2 ? 11 : 0
+                    let edge: Float = min(row%26,26-row%26,stagger%51,51-stagger%51) <= 1 ? 14 : 0
+                    let ash = Int((tone + (15.5-Float(grain))*0.64 + mineral - pit - edge) * min(1, 0.4 + (z+2)*0.9))
+                    let warmth = (slab - 11) / 2
+                    color += [UInt8(clamping: ash + warmth), UInt8(clamping: ash),
+                              UInt8(clamping: ash + 3 - warmth), 255]
+                } else {
+                    let value = UInt8(tone * min(1, 0.4 + (z+2)*0.9))
+                    color += [value, value, value + 3, 255]
+                }
                 let contour = sin(2*x + cos(4*z)) + sin(5*z + cos(3*x)) + 0.23*sin(13*x+7*z)
                 let exposure = min(1, max(0, (z + 0.55) * 3))
                 let retention = min(1, max(0.1, 0.6 + contour * 0.55 + Float(grain) / 210))
@@ -578,7 +629,8 @@ enum WeatherStorefront {
     static func snapshot(viewID: SceneRenderIdentifier, aspect: Float, frame: UInt64,
                          sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
                          rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool,
-                         meshIDs: [SceneRenderIdentifier]? = nil) -> RenderSceneSnapshot? {
+                         meshIDs: [SceneRenderIdentifier]? = nil,
+                         poses: [SceneRenderIdentifier: SceneRenderPose] = [:]) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
         let camera = SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
@@ -599,7 +651,7 @@ enum WeatherStorefront {
               let pose = SceneRenderPose(position: origin, orientation: .identity) else { return nil }
         let instances = (meshIDs ?? [building, fittings, ground]).map {
             SceneRenderInstance(identifier: $0, entityIdentifier: $0, meshIdentifier: $0,
-                                previousPose: pose, currentPose: pose)
+                                previousPose: poses[$0] ?? pose, currentPose: poses[$0] ?? pose)
         }
         guard let sheet = SceneGlazing(minimum: WorldPosition(meters: [-5.80,1.07,-2.04])!,
             maximum: WorldPosition(meters: [5.80,2.34,-2.04])!, openingFraction: 2.20/5.80,
@@ -608,5 +660,63 @@ enum WeatherStorefront {
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
             instances: instances, budget: budget, localLights: lighting, atmospheres: [viewID: atmosphere], rain: rain, glazing: glazed ? sheet : nil,
             bouncePanels: bounce ? bouncePanels : [])
+    }
+}
+
+extension WeatherStorefront {
+    private static let planterAxes: [Float] = [-2.64, 4.96]
+
+    // Each glazed bay has a slight rake and two leaves meeting at its existing
+    // mullion. Keep the opening clear and the sill edge inside its rebate.
+    private static func windowGlass() -> SceneMesh? {
+        var vertices = [SceneMesh.Vertex]()
+        var indices = [UInt16]()
+        for x: Float in [-4,4] {
+            let divider = x < 0 ? x + 0.84 : x - 0.32
+            for (left, right) in [(x-1.79,divider), (divider,x+1.79)] {
+                let offset = UInt16(vertices.count)
+                let normal = simd_normalize(SIMD3<Float>(0,0.032,1.24))
+                for point in [SIMD3<Float>(left,1.07,-2.024), [right,1.07,-2.024],
+                              [right,2.31,-2.056], [left,2.31,-2.056]] {
+                    vertices.append(.init(position: point, normal: normal))
+                }
+                indices += [offset,offset+1,offset+2,offset,offset+2,offset+3]
+            }
+        }
+        return SceneMesh(vertices: vertices, indices: indices, linearColor: [0.82,0.92,0.95],
+                         metallicRoughness: .init(metallic: 0, roughness: 0.09))
+    }
+
+    // Four triangles per blade. The bent tips and raised midribs catch
+    // different parts of the canopy light without cutout textures.
+    private static func plants() -> SceneMesh? {
+        typealias V = SIMD3<Float>
+        var vertices = [SceneMesh.Vertex]()
+        var indices = [UInt16]()
+        for x in planterAxes {
+            for i in 0..<24 {
+                let angle = Float(i)*2.39996 + x
+                let reach = Float(i*7 % 13)/12
+                let root = V(x + Float(i%3-1)*0.22,0.37,-1.57)
+                let radial = V(cos(angle),0,sin(angle))
+                let width = V(-radial.z,0,radial.x) * 0.038
+                let height: Float = 0.46 - reach*0.21
+                let bend = root + radial*(0.045 + reach*0.072) + V(0,height*0.62,0)
+                let spine = bend - radial*0.014
+                let tip = root + radial*(0.084 + reach*0.185) + V(0,height,0)
+                for side: Float in [-1,1] {
+                    let rim = bend + width*side
+                    for point in [root,tip] {
+                        let normal = simd_normalize(simd_cross(spine-point, rim-point))
+                        for v in [point,spine,rim] {
+                            indices.append(UInt16(vertices.count))
+                            vertices.append(.init(position: v, normal: normal))
+                        }
+                    }
+                }
+            }
+        }
+        return SceneMesh(vertices: vertices, indices: indices, linearColor: [0.09,0.23,0.052],
+                         metallicRoughness: .init(metallic: 0, roughness: 0.54))
     }
 }

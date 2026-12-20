@@ -17,13 +17,17 @@ struct Hit {
     float distance;
     float2 bary;
     int triangle;
+    float transmission;
 };
 
 // Preorder escape indices point past the whole subtree. No traversal stack
 // or recursion. Shadow queries stop at the first blocker inside the segment.
 static Hit closest(thread const Scene &scene, float3 origin, float3 dir,
                    float nearT, float farT, bool shadow) {
-    Hit best = {farT, float2(0), -1};
+    Hit best = {farT, float2(0), -1, 1};
+    bool blend = scene.options[5].x > 0;
+    float crossed[8];
+    uint layers = 0;
     uint count = min(uint(scene.u[7].x), 32767u);
     bool3 parallel = abs(dir) < 1e-10f;
     float3 inverse = 1.f / select(dir, float3(1), parallel);
@@ -46,6 +50,8 @@ static Hit closest(thread const Scene &scene, float3 origin, float3 dir,
         if (hi.w < 0.f) continue;
         int id = int(hi.w);
         device const float4 *tri = scene.triangles + id*8;
+        float opacity = blend ? tri[2].w : 1.f;
+        if (opacity == 0.f) continue;
         float3 e1 = tri[1].xyz-tri[0].xyz, e2 = tri[2].xyz-tri[0].xyz;
         float3 h = cross(dir,e2);
         float det = dot(h,e1);
@@ -57,8 +63,23 @@ static Hit closest(thread const Scene &scene, float3 origin, float3 dir,
         float v = dot(dir,q)/det;
         if (v < 0 || u+v > 1) continue;
         float t = dot(e2,q)/det;
-        if (t >= nearT && t < best.distance) {
-            best = Hit{t,float2(u,v),id};
+        if (t < nearT || t >= farT || t > best.distance) continue;
+        // A shadow segment only needs the product of transmissions. Keep
+        // distances to avoid counting a shared triangle edge twice.
+        if (shadow && opacity < 1.f) {
+            bool duplicate = false;
+            for (uint j = 0; j < layers; ++j)
+                duplicate |= crossed[j] == t;
+            if (duplicate) continue;
+            if (layers < 8) {
+                crossed[layers++] = t;
+                best.transmission *= 1.f-opacity;
+                continue;
+            }
+            // Treat excess coverage as opaque.
+        }
+        if (t < best.distance || (blend && opacity == 1.f)) {
+            best = Hit{t,float2(u,v),id,0};
             if (shadow) break;
         }
     }
@@ -186,7 +207,9 @@ static float3 direct(thread const Scene &scene, Surface s, float3 view, bool glo
         }
         float nl = saturate(dot(s.normal,l));
         if (nl <= 0 || dot(s.face,l) <= 0 || !any(energy > 0.f)) continue;
-        if (closest(scene,start,l,0.00001f,limit-0.0002f,true).triangle >= 0) continue;
+        Hit blocker = closest(scene,start,l,0.00001f,limit-0.0002f,true);
+        if (blocker.triangle >= 0) continue;
+        energy *= blocker.transmission;
         energy *= pane(scene,start,l,0.00001f,i == 0 ? 1e12f : limit).w;
         float3 h = normalize(view+l);
         float3 f = fresnel(s.f0,dot(view,h));
@@ -221,6 +244,32 @@ static float3 cosineRay(float3x3 basis, float2 xi) {
     return basis*float3(sqrt(xi.y)*float2(cos(angle),sin(angle)),sqrt(1.f-xi.y));
 }
 
+// Coverage compositing on arbitrary triangles. Resolve each ray in depth
+// order, never drawing through the ninth nonzero layer. Only the opaque
+// endpoint receives additional shadow and bounce rays. The eight foreground
+// samples use emission and a diffuse + Fresnel environment approximation.
+static Hit composite(thread const Scene &scene, float3 origin, float3 dir,
+                     float nearT, float farT, thread float4 &front, thread Hit &first) {
+    front = float4(0,0,0,1);
+    Hit hit = closest(scene,origin,dir,nearT,farT,false);
+    first = hit;
+    if (scene.options[5].x == 0) return hit;
+    for (uint i = 0; i < 8 && hit.triangle >= 0; ++i) {
+        float opacity = scene.triangles[8*hit.triangle+2].w;
+        if (opacity >= 1.f) break;
+        Surface s = resolve(scene,hit,origin,dir);
+        float3 f = fresnel(s.f0,dot(s.normal,-dir));
+        float3 layer = s.emission + scene.u[6].rgb * ((1.f-f)*s.albedo + (scene.u[7].w > 0 ? f : float3(0)));
+        front.rgb += front.w*opacity*layer;
+        front.w *= 1.f-opacity;
+        // A shared diagonal is one intersection. At coincident depth an
+        // opaque triangle wins in closest(), so the next layer stays hidden.
+        nearT = as_type<float>(as_type<uint>(hit.distance) + 1u);
+        hit = closest(scene,origin,dir,nearT,farT,false);
+    }
+    return hit;
+}
+
 // Only the diffuse path can continue to a second vertex. Account for
 // transmission and emission at each segment before advancing throughput.
 static float3 incident(thread const Scene &scene, Surface s, float3 dir,
@@ -229,7 +278,11 @@ static float3 incident(thread const Scene &scene, Surface s, float3 dir,
     for (uint i = 0; i < min(depth,2u); ++i) {
         if (dot(s.face,dir) <= 0) break;
         float3 start = offsetPoint(s);
-        Hit hit = closest(scene,start,dir,0.00001f,transportRange(scene),false);
+        float4 front;
+        Hit first;
+        Hit hit = composite(scene,start,dir,0.00001f,transportRange(scene),front,first);
+        radiance += throughput*front.rgb;
+        throughput *= front.w;
         float4 glass = pane(scene,start,dir,0.00001f,hit.triangle < 0 ? 1e12f : hit.distance);
         radiance += throughput*glass.rgb;
         throughput *= glass.w;
@@ -253,6 +306,8 @@ static float4 mirrorGuide(thread const Scene &scene, Surface s, float3 dir) {
     if (dot(s.face,dir) <= 0) return float4(0);
     float3 start = offsetPoint(s);
     Hit hit = closest(scene,start,dir,0.00001f,transportRange(scene),false);
+    if (hit.triangle >= 0 && scene.options[5].x > 0 && scene.triangles[8*hit.triangle+2].w < 1.f)
+        return float4(0,0,0,-3.f); // Mixed reflected depths reject history.
     float transmission = pane(scene,start,dir,0.00001f,hit.triangle < 0 ? 1e12f : hit.distance).w;
     if (hit.triangle < 0) return float4(0,0,0,transmission < 1.f ? -2.f : -1.f);
     return float4(start + hit.distance*dir, identity(scene,hit,transmission));
@@ -276,6 +331,8 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
                         device const float4 *triangles [[buffer(2)]],
                         device const float4 *materials [[buffer(3)]],
                         device const uchar4 *texels [[buffer(4)]],
+                        device const float4 *previousTriangles [[buffer(5)]],
+                        texture2d<float,access::write> previousPosition [[texture(6)]],
                         texture2d<float,access::write> color [[texture(0)]],
                         texture2d<float,access::write> surface [[texture(1)]],
                         texture2d<float,access::write> irradiance [[texture(2)]],
@@ -292,7 +349,33 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
     float2 ndc = ((float2(pixel)+0.5f+u[8].xy)/float2(size)*2.f-1.f);
     float3 dir = normalize(u[3].xyz + u[1].xyz*ndc.x*u[1].w - u[2].xyz*ndc.y*u[2].w);
     float projection = max(dot(dir,u[3].xyz),1e-6f);
-    Hit hit = closest(scene,u[0].xyz,dir,u[0].w/projection,u[3].w/projection,false);
+    float4 front;
+    Hit first;
+    Hit hit = composite(scene,u[0].xyz,dir,u[0].w/projection,u[3].w/projection,front,first);
+    // A transparent stack cannot be reprojected from its last depth alone.
+    bool mixed = front.w < 1.f;
+    // Smooth transparent foreground receives one non-recursive scene
+    // reflection. Keep deeper layers and indirect rays on the environment.
+    if (mixed && u[7].w > 0.f) {
+        Surface window = resolve(scene,first,u[0].xyz,dir);
+        if (window.alpha < 0.015f && window.metallic == 0.f) {
+            float3 r = reflect(dir,window.normal);
+            float film = sheetReflectance(dot(-dir,window.normal));
+            float3 image = incident(scene,window,r,1,float2(0));
+            // Replace only the covered front layer's environment term.
+            // Coverage approaching zero must also remove its reflection.
+            float coverage = triangles[8*first.triangle+2].w;
+            float3 f = fresnel(window.f0,dot(-dir,window.normal));
+            float3 environment = u[6].rgb*((1.f-f)*window.albedo + f);
+            front.rgb += coverage * film * (image-environment);
+        }
+    }
+    float4 old = 0;
+    if (options[5].z > 0 && hit.triangle >= 0 && !mixed) {
+        device const float4 *tri = previousTriangles + 8*hit.triangle;
+        old = float4(tri[0].xyz*(1-hit.bary.x-hit.bary.y) + tri[1].xyz*hit.bary.x + tri[2].xyz*hit.bary.y,1);
+    }
+    previousPosition.write(old,pixel);
     float4 glass = pane(scene,u[0].xyz,dir,u[0].w/projection,hit.distance);
     // A primary pane can reflect a source outside the camera frustum.
     // After reflection the ray points away from this single sheet.
@@ -311,6 +394,8 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
             guideHit.w = -1.f;
         }
     }
+    glass.rgb = front.rgb + front.w*glass.rgb;
+    glass.w *= front.w;
     if (hit.triangle < 0) {
         color.write(float4(glass.rgb + glass.w*u[6].rgb,1),pixel);
         guide.write(float4(0),pixel);
@@ -343,6 +428,10 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
         // radius. Keep the original single-sample sequence for the baseline.
         for (uint i = 0; i < samples; ++i) {
             float2 uv = samples == 4 ? fract(xi + 0.5f*float2(i&1u,i>>1)) : xi;
+            // Latin hypercube: cover four distinct azimuth and radius
+            // strata rather than sharing two radii across opposing rays.
+            if (options[5].y > 0 && samples == 4)
+                uv = fract(xi + 0.25f*float2(i,(i*2u+i/2u)%4u));
             float3 h = basis*microNormal(transpose(basis)*view,s.alpha,uv);
             float3 l = reflect(dir,h);
             float nl = dot(s.normal,l);
@@ -357,14 +446,19 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
     guide.write(guideHit,pixel);
     irradiance.write(float4(clamp(incoming,0.f,65504.f),sampled ? 1.f : 0.f),pixel);
     weight.write(float4(glass.w*diffuse,s.alpha),pixel);
-    reflection.write(float4(clamp(reflected,0.f,65504.f),s.metallic),pixel);
+    // Negative metal guide marks a uniform tint. Textured metals cannot
+    // share filtered radiance just because their diffuse weight matches.
+    device const float4 *mat = materials + 4*uint(triangles[hit.triangle*8].w);
+    bool uniformMetal = options[5].y > 0 && s.metallic > 0 && mat[2].x < 0 &&
+                        mat[3].y <= 1 && mat[3].z <= 1 && s.alpha >= 0.1f;
+    reflection.write(float4(clamp(reflected,0.f,65504.f),uniformMetal ? -1.f : s.metallic),pixel);
     color.write(float4(clamp(result,0.f,65504.f),1),pixel);
-    surface.write(float4(s.position,identity(scene,hit,glass.w)),pixel);
+    surface.write(float4(s.position,mixed ? -1.f-identity(scene,hit,1.f) : identity(scene,hit,glass.w)),pixel);
 }
 
 // Filter incident light before applying the receiver texture. Keep direct
 // shadows, emission and smooth reflections at their original pixel.
-kernel void scene_trace_filter(constant float4 &options [[buffer(0)]],
+kernel void scene_trace_filter(constant float4 *settings [[buffer(0)]],
                                texture2d<float,access::read> directLight [[texture(0)]],
                                texture2d<float,access::read> hits [[texture(1)]],
                                texture2d<float,access::read> incoming [[texture(2)]],
@@ -372,6 +466,8 @@ kernel void scene_trace_filter(constant float4 &options [[buffer(0)]],
                                texture2d<float,access::read> reflected [[texture(4)]],
                                texture2d<float,access::write> output [[texture(5)]],
                                uint2 p [[thread_position_in_grid]]) {
+    float4 options = settings[0];
+    bool denoise = settings[1].y > 0;
     int2 extent(output.get_width(),output.get_height());
     if (any(int2(p) >= extent)) return;
     float id = hits.read(p).w;
@@ -381,7 +477,7 @@ kernel void scene_trace_filter(constant float4 &options [[buffer(0)]],
     float3 centerGlossy = reflected.read(p).rgb;
     float3 diffuse = 0, glossy = 0;
     float dw = 1, gw = 1;
-    if (id > 0 && options.y > 0) {
+    if ((id > 0 || (denoise && id < -1.f)) && options.y > 0) {
         for (int y = -2; y <= 2; ++y) {
             for (int x = -2; x <= 2; ++x) {
                 int2 q = int2(p) + int2(x,y);
@@ -394,12 +490,28 @@ kernel void scene_trace_filter(constant float4 &options [[buffer(0)]],
                     diffuse += (neighbor.rgb - centerDiffuse) * w;
                     dw += w;
                 }
+                // The specular component already includes transmission.
+                // A common endpoint cannot identify the foreground stack.
+                if (id < 0.f) continue;
                 // Diffuse similarity cannot distinguish two colored metals.
+                if (reflected.read(p).w < 0.f && reflected.read(tap).w < 0.f) {
+                    glossy += (reflected.read(tap).rgb - centerGlossy) * w;
+                    gw += w;
+                    continue;
+                }
                 if (reflected.read(p).w > 0.f || reflected.read(tap).w > 0.f ||
                     !any(receiver.rgb > 0.f) || !any(weights.read(tap).rgb > 0.f)) continue;
                 float4 other = weights.read(tap);
                 float4 diff = abs(other-receiver);
-                if (receiver.w < 0.1f || max(max(diff.x,diff.y),max(diff.z,diff.w)) > 0.04f) continue;
+                if (max(max(diff.x,diff.y),max(diff.z,diff.w)) > 0.04f) continue;
+                if (receiver.w < 0.1f) {
+                    // Leave sharp mirrors untouched. Restrict glossy smoothing
+                    // to nearby taps with similar radiance and surface finish.
+                    if (!denoise || receiver.w < 0.015f || x*x+y*y > 2 || diff.w > 0.008f) continue;
+                    float3 value = reflected.read(tap).rgb;
+                    float3 contrast = abs(value-centerGlossy)/(value+centerGlossy+0.04f);
+                    w *= 1.f/(1.f+6.f*dot(contrast,contrast));
+                }
                 glossy += (reflected.read(tap).rgb - centerGlossy) * w;
                 gw += w;
             }

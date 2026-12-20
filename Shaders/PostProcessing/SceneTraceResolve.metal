@@ -17,6 +17,16 @@ static uint2 trace_anchor(uint2 pixel, float2 location, float2 size) {
                        float2(0), size - 1.f));
 }
 
+// At a staircase corner exactly one horizontal and one vertical neighbor
+// lie across the silhouette. A straight boundary or one-pixel ridge lacks
+// that orientation. Never search for edges using albedo variation alone.
+static int2 trace_corner(texture2d<float, access::read> hits, uint2 p, uint2 size, float id) {
+    if (any(p == 0u) || any(p + 1u >= size)) return int2(0);
+    int dx = int(hits.read(p + uint2(1,0)).w != id) - int(hits.read(p - uint2(1,0)).w != id);
+    int dy = int(hits.read(p + uint2(0,1)).w != id) - int(hits.read(p - uint2(0,1)).w != id);
+    return int2(dx,dy);
+}
+
 kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture(0)]],
                                 texture2d<float, access::read> hits [[texture(1)]],
                                 texture2d<float, access::read> previous [[texture(2)]],
@@ -24,6 +34,7 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
                                 texture2d<float, access::write> resolved [[texture(4)]],
                                 texture2d<float, access::read> mirror [[texture(5)]],
                                 texture2d<float, access::read> previousMirror [[texture(6)]],
+                                texture2d<float, access::read> previousPosition [[texture(7)]],
                                 constant float4 *camera [[buffer(0)]],
                                 uint2 pixel [[thread_position_in_grid]]) {
     uint2 extent(resolved.get_width(), resolved.get_height());
@@ -64,6 +75,20 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
         }
         now += correction / max(total, 1e-6f);
     }
+    bool edgeAA = !upscale && camera[6].w == 1.f;
+    bool corner = false;
+    if (edgeAA) {
+        int2 direction = trace_corner(hits, anchor, inputSize, hit.w);
+        corner = all(direction != 0);
+        if (corner) {
+            uint2 x = uint2(int2(anchor) + int2(direction.x,0));
+            uint2 y = uint2(int2(anchor) + int2(0,direction.y));
+            // Mean uncovered area for a uniformly phased unit-slope edge
+            // is the integral of t²/2 over [0,1]. Keep the two taps local.
+            float3 across = (current.read(x).rgb + current.read(y).rgb) * 0.5f;
+            now = mix(now, across, 1.f / 6.f);
+        }
+    }
     float4 result = float4(all(isfinite(now)) ? now : float3(0), 1);
     // Every rejection returns the fresh sample with a new history count.
     do {
@@ -72,9 +97,17 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
             any(abs(camera[4].xy) > 0.5f) ||
             previous.get_width() != extent.x || previous.get_height() != extent.y ||
             previousHits.get_width() != inputSize.x || previousHits.get_height() != inputSize.y) break;
-        if (!all(isfinite(hit)) || hit.w < 1 || hit.w != floor(hit.w)) break;
+        if (corner || !all(isfinite(hit)) || hit.w < 1 || hit.w != floor(hit.w)) break;
+        bool deformed = camera[6].z == 1.f;
+        float3 previousPoint = hit.xyz;
+        if (deformed) {
+            if (previousPosition.get_width() != inputSize.x || previousPosition.get_height() != inputSize.y) break;
+            float4 point = previousPosition.read(anchor);
+            if (!all(isfinite(point)) || point.w != 1.f) break;
+            previousPoint = point.xyz;
+        }
         float zNear = camera[0].w, zFar = camera[3].w;
-        float3 offset = hit.xyz - camera[0].xyz;
+        float3 offset = previousPoint - camera[0].xyz;
         float z = dot(offset, camera[3].xyz);
         if (!(zNear > 0 && zFar > zNear && z >= zNear && z <= zFar &&
               camera[1].w > 0 && camera[2].w > 0)) break;
@@ -98,6 +131,8 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
         float2 center = float2(source) + 0.5f;
         float4 priorHit = previousHits.read(source);
         if (!all(isfinite(priorHit)) || priorHit.w != hit.w) break;
+        // A prior edge contains two surfaces and cannot safely move with one.
+        if (edgeAA && all(trace_corner(previousHits, source, inputSize, priorHit.w) != 0)) break;
         float3 priorOffset = priorHit.xyz - camera[0].xyz;
         float priorZ = dot(priorOffset, camera[3].xyz);
         if (!(priorZ >= zNear && priorZ <= zFar)) break;
@@ -106,7 +141,7 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
         // Check both camera depth and world-space separation. Allow 2.5
         // pixel widths at the closer hit to accommodate oblique surfaces.
         float width = 2.f * min(z, priorZ) * max(camera[1].w / size.x, camera[2].w / size.y);
-        float separation = distance(hit.xyz, priorHit.xyz);
+        float separation = distance(previousPoint, priorHit.xyz);
         if (!isfinite(width) || !isfinite(separation) || width <= 0 ||
             abs(z - priorZ) > 2.5f * width || separation > 2.5f * width) break;
         // A stable primary hit does not imply a stable reflected object.
@@ -133,7 +168,8 @@ kernel void scene_trace_resolve(texture2d<float, access::read> current [[texture
         float3 history = old.rgb;
         // Orbiting a mirror can preserve both the hit point and the pixel
         // while changing its reflected direction.
-        bool moved = any(camera[5].xyz != camera[0].xyz);
+        // Deformation can also move cast shadows on stationary receivers.
+        bool moved = deformed || any(camera[5].xyz != camera[0].xyz);
         // A phase shift alone does not constitute camera motion. Clamping
         // against a different phase would erase detail at the input Nyquist limit.
         float2 motion = upscale ? target + camera[4].xy - (float2(anchor) + 0.5f + jitter)

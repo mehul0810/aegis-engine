@@ -39,6 +39,9 @@ public final class SceneTraceRenderer {
     private let queue: any MTLCommandQueue
     private let meshes: [SceneRenderMesh]
     private let width, height: Int
+    private let native4K: Bool
+    private let opacity: [SceneRenderIdentifier: Float]
+    private let motion: any MTLTexture
     public let outputWidth, outputHeight: Int
     private let trace, filter, resolve: any MTLComputePipelineState
     private let raw, direct, irradiance, weight, reflection: any MTLTexture
@@ -46,12 +49,24 @@ public final class SceneTraceRenderer {
     private var geometry: Geometry?
     private var history: History?
 
+    /// Native 4K reserves full-size guides for serial offline comparisons.
+    /// Opacity is straight alpha per registered mesh. Recreate to change it.
     public init(device: any MTLDevice, meshes: [SceneRenderMesh], width: Int, height: Int,
-                reconstructionScale: Int = 1) throws {
-        guard (1...2).contains(reconstructionScale), (1...1024).contains(width), (1...1024).contains(height), width * height <= 524_288,
+                reconstructionScale: Int = 1, native4K: Bool = false,
+                opacity: [SceneRenderIdentifier: Float] = [:]) throws {
+        let standard = (1...1024).contains(width) && (1...1024).contains(height) && width * height <= 524_288
+        let uhd = width == 3840 && height == 2160 && reconstructionScale == 1 &&
+            device.hasUnifiedMemory && device.recommendedMaxWorkingSetSize >= 4 * 1024 * 1024 * 1024
+        guard (1...2).contains(reconstructionScale), native4K ? uhd : standard,
+              opacity.count <= 64,
               (1...64).contains(meshes.count),
               meshes.reduce(0, { $0 + $1.mesh.logicalByteCount }) <= 48 * 1024 * 1024
         else { throw SceneSnapshotRendererError.invalidBudget }
+        guard opacity.allSatisfy({ key, value in
+            (0...1).contains(value) && meshes.contains { $0.identifier == key }
+        }) else { throw SceneSnapshotRendererError.invalidView }
+        self.native4K = native4K
+        self.opacity = opacity.filter { $0.value < 1 }
         guard let queue = device.makeCommandQueue() else { throw RenderError.resources }
         self.device = device
         self.queue = queue
@@ -77,6 +92,7 @@ public final class SceneTraceRenderer {
             guard let result = device.makeTexture(descriptor: d) else { throw RenderError.resources }
             return result
         }
+        motion = try texture(.rgba32Float)
         direct = try texture(.rgba16Float)
         irradiance = try texture(.rgba16Float)
         weight = try texture(.rgba16Float)
@@ -99,7 +115,7 @@ public final class SceneTraceRenderer {
 
     /// Overrides replace vertex streams only. Do not accept material, topology
     /// or registry changes as animation. Compare before reusing the previous BVH.
-    private func overrides(_ inputs: [SceneRenderMesh]) throws -> [SceneRenderIdentifier: SceneMesh] {
+    private func overrides(_ inputs: [SceneRenderMesh], skinnedHistory: Bool) throws -> [SceneRenderIdentifier: SceneMesh] {
         guard inputs.count <= meshes.count,
               inputs.reduce(0, { $0 + $1.mesh.logicalByteCount }) <= 48 * 1024 * 1024
         else { throw SceneSnapshotRendererError.invalidBudget }
@@ -110,6 +126,10 @@ public final class SceneTraceRenderer {
                   input.mesh.vertices.count == base.vertices.count,
                   input.mesh.indices == base.indices, input.mesh.submeshes == base.submeshes,
                   input.mesh.materials == base.materials else { throw SceneSnapshotRendererError.invalidPose }
+            // A UV remap does not preserve material correspondence.
+            if skinnedHistory && !zip(input.mesh.vertices, base.vertices).allSatisfy({ $0.uv == $1.uv }) {
+                throw SceneSnapshotRendererError.invalidPose
+            }
             result[input.identifier] = input.mesh
         }
         return result
@@ -122,10 +142,14 @@ public final class SceneTraceRenderer {
                        diffuse: Bool = true, reflections: Bool = true,
                        spatialFilter: Bool = false, secondBounce: Bool = false,
                        stableReflections: Bool = false, glazing: Bool = false,
-                       deformedMeshes: [SceneRenderMesh] = []) throws -> Result {
+                       deformedMeshes: [SceneRenderMesh] = [],
+                       edgeAntialiasing: Bool = false, skinnedHistory: Bool = false,
+                       denoiseReflections: Bool = false) throws -> Result {
         let prior = history
         history = nil
-        guard let view = snapshot.views.first(where: { $0.identifier == viewID }),
+        guard opacity.isEmpty || !glazing || snapshot.glazing == nil,
+              !edgeAntialiasing || outputWidth == width,
+              let view = snapshot.views.first(where: { $0.identifier == viewID }),
               abs(view.projection.aspectRatio - Float(width) / Float(height)) < 0.001,
               snapshot.instances.count <= 64, abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5,
               let pose = view.cameraPose(at: snapshot.interpolationAlpha),
@@ -143,15 +167,21 @@ public final class SceneTraceRenderer {
             return SceneRenderInstance(identifier: instance.identifier, entityIdentifier: instance.entityIdentifier,
                 meshIdentifier: instance.meshIdentifier, previousPose: resolved, currentPose: resolved)
         }.sorted { $0.identifier.rawValue < $1.identifier.rawValue }
-        let replacements = try overrides(deformedMeshes)
+        let replacements = try overrides(deformedMeshes, skinnedHistory: skinnedHistory)
         let geometryKey = GeometryKey(instances: placements, overrides: replacements, origin: view.worldOrigin,
                                       limit: view.maximumAxisOffsetMeters, mask: view.visibilityMask)
-        let changed = geometry?.key != geometryKey
+        let oldGeometry = geometry
+        let changed = oldGeometry?.key != geometryKey
+        // Primitive ordinals only correspond across a vertex-only update.
+        // A different placement, layer set, origin or clipping limit resets.
+        let canReproject = changed && skinnedHistory && oldGeometry?.key.instances == placements &&
+            oldGeometry?.key.origin == view.worldOrigin && oldGeometry?.key.mask == view.visibilityMask &&
+            oldGeometry?.key.limit == view.maximumAxisOffsetMeters
         if changed {
             let resolvedMeshes = meshes.map { input in
                 SceneRenderMesh(identifier: input.identifier, mesh: replacements[input.identifier] ?? input.mesh)
             }
-            let data = try SceneTraceGeometry(meshes: resolvedMeshes, snapshot: snapshot, view: view)
+            let data = try SceneTraceGeometry(meshes: resolvedMeshes, snapshot: snapshot, view: view, opacity: opacity)
             let buffers = try [upload(data.nodes), upload(data.triangles), upload(data.materials), upload(data.texels)]
             geometry = Geometry(key: geometryKey, buffers: buffers, triangles: data.triangles.count / 8)
         }
@@ -167,14 +197,16 @@ public final class SceneTraceRenderer {
         // tree, then tests a shadow ray for the sun and each selected light.
         let bounces = diffuse ? (secondBounce ? 2 : 1) : 0
         let samples = reflections ? (stableReflections ? 4 : 1) : 0
-        let paneRay = glazing && snapshot.glazing != nil && reflections ? 1 : 0
-        let paths = (1 + bounces + samples + paneRay) * (2 + lights.count) + (samples == 4 ? 1 : 0)
+        let paneRay = reflections && (!opacity.isEmpty || (glazing && snapshot.glazing != nil)) ? 1 : 0
+        let traversals = opacity.isEmpty ? 1 : 9
+        let paths = (1 + bounces + samples + paneRay) * (traversals + 1 + lights.count) + (samples == 4 ? 1 : 0)
         // Preserve the original command budget. Larger workloads use disjoint
         // scanline bands with a completion fence before any neighborhood reads.
         let visitsPerRow = width * (geometry.triangles * 2 - 1) * paths
         let rows = min(height, 150_000_000_000 / visitsPerRow)
         let extended = outputWidth != width || bounces > 1 || samples > 1 || paneRay > 0
-        guard rows > 0, height <= rows * (extended ? 16 : 1) else { throw SceneSnapshotRendererError.invalidBudget }
+        let maxBands = native4K ? 256 : (extended || !opacity.isEmpty ? 16 : 1)
+        guard rows > 0, height <= rows * maxBands else { throw SceneSnapshotRendererError.invalidBudget }
         let sky = snapshot.atmospheres[viewID]
         var lighting = [Row(sun?.directionTowardLight ?? [0,1,0], sun?.intensity ?? 0),
                         Row(sun?.linearColor ?? .zero, Float(lights.count)),
@@ -199,11 +231,14 @@ public final class SceneTraceRenderer {
         }
         lighting.append(Row(Float(bounces), Float(samples), glass[1].x > glass[0].x ? 1 : 0, 0))
         lighting += glass
+        let quality = Row(opacity.isEmpty ? 0 : 1, denoiseReflections ? 1 : 0,
+                          skinnedHistory ? 1 : 0, edgeAntialiasing ? 1 : 0)
+        lighting.append(quality)
         var decision = TemporalHistoryContract.frameDecision(previous: prior?.key, current: key)
         if decision == .framesCompatible, let prior {
             if prior.frame == .max || snapshot.frameIdentifier != prior.frame + 1 {
                 decision = .currentFrameOnly(.skippedFrame)
-            } else if changed || prior.lighting != lighting || camera[1].w != prior.camera[1].w ||
+            } else if (changed && !canReproject) || prior.lighting != lighting || camera[1].w != prior.camera[1].w ||
                         camera[2].w != prior.camera[2].w || camera[0].w != prior.camera[0].w || camera[3].w != prior.camera[3].w {
                 decision = .currentFrameOnly(.streamedSceneChanged)
             }
@@ -211,6 +246,8 @@ public final class SceneTraceRenderer {
         let slot = 1 - (prior?.slot ?? 1)
         let sample = Row(jitter.x,jitter.y,0,0)
         var uniforms = camera + lighting
+        let deforming = canReproject && decision == .framesCompatible
+        uniforms[4 + transport + 5].z = deforming ? 1 : 0
         uniforms[8].x = jitter.x
         uniforms[8].y = jitter.y
         uniforms[7].y = Float(seed % 4096)
@@ -232,21 +269,23 @@ public final class SceneTraceRenderer {
             encoder.endEncoding()
         }
         let components = [direct, hits[slot], irradiance, weight, reflection]
+        let previousTriangles = oldGeometry?.buffers[1] ?? geometry.buffers[1]
         for y in stride(from: 0, to: height, by: rows) {
             guard let band = queue.makeCommandBuffer() else { throw RenderError.resources }
             uniforms[4 + transport].w = Float(y)
-            try encode(band, trace, uniforms, geometry.buffers, components + [mirrors[slot]],
+            try encode(band, trace, uniforms, geometry.buffers + [previousTriangles], components + [mirrors[slot], motion],
                        columns: width, rows: min(height-y, rows))
             try submit(band)
         }
         guard let command = queue.makeCommandBuffer() else { throw RenderError.resources }
-        try encode(command, filter, [lighting[3]], [], components + [raw], columns: width, rows: height)
+        try encode(command, filter, [lighting[3], quality], [], components + [raw], columns: width, rows: height)
         var previous = prior?.camera ?? (camera + [sample])
         previous[4].z = decision == .framesCompatible ? 1 : 0
         previous[4].w = 32
-        previous += [Row(eye, samples == 4 ? 1 : 0), sample]
+        previous += [Row(eye, samples == 4 ? 1 : 0),
+                     Row(jitter.x, jitter.y, deforming ? 1 : 0, edgeAntialiasing ? 1 : 0)]
         try encode(command, resolve, previous, [],
-                   [raw, hits[slot], colors[1-slot], hits[1-slot], colors[slot], mirrors[slot], mirrors[1-slot]],
+                   [raw, hits[slot], colors[1-slot], hits[1-slot], colors[slot], mirrors[slot], mirrors[1-slot], motion],
                    columns: outputWidth, rows: outputHeight)
         try submit(command)
         var pixels = [SIMD4<Float16>](repeating: .zero, count: outputWidth * outputHeight)

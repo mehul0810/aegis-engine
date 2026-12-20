@@ -300,3 +300,33 @@ rendering. Its mean absolute red error after 32 frames must be below
 60% of the first phase error. This small reference tests detail recovery.
 The storefront checks measure repeatability and history use at 1080p,
 not native 1080p equivalence, physical presentation or sustained performance.
+
+## Native 3840×2160 trace
+
+Use a fresh output directory for the [UHD reference](../adr/0223-native-trace-motion.md).
+Allow for the full-size GPU resources and CPU copies. This is an offline
+check in the native sample with synchronous readback.
+
+```sh
+swift build -c release -j 2
+out=$(mktemp -d)
+AEGIS_STOREFRONT=1 AEGIS_TRACE_STOREFRONT=1 AEGIS_TRACE_4K=1 \
+  AEGIS_WEATHER_EVIDENCE_DIR="$out" .build/release/aegis-demo --snapshot-weather-check
+swift test -j 2 --filter SceneTrace
+```
+
+The detailed scene adds street returns, opposite windows, folded leaves,
+varied timber and paving, angled display panes and a small diagnostic
+skinned pennant. The `exterior` frame accumulates six samples. More than
+half the output must retain all six. The three `move` frames change both
+the camera and clip time. Each must reuse some history and discard some.
+A cut must reproduce the first sample exactly, including history length.
+
+The moving-edge control compares 16 positions with analytic diagonal
+coverage and requires squared error below 55% of unfiltered point sampling.
+The reflection control compares eight seeds at four positions with disjoint
+reference seeds. The skin test requires reuse on at least 26 newly occupied
+limb pixels and fresh uncovered background. Opacity tests cover crossing
+layers, shared edges, a submicrometre gap, zero coverage and overflow.
+They do not establish a general refractive material model, per-texel alpha,
+animated human quality, a full city environment or physical display timing.

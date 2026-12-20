@@ -9,7 +9,7 @@ final class SceneTraceTransportTests: XCTestCase {
 
     // A mirror fills the view. Only reflected rays can see the red edge
     // behind the camera. Translating two pixels changes that edge's visibility.
-    private func fixture(returnPath: Bool = false) throws -> SceneTraceRenderer {
+    private func fixture(returnPath: Bool = false, glossy: Bool = false) throws -> SceneTraceRenderer {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let surface = try XCTUnwrap(SceneMesh(vertices: [
             .init(position: [-10,-10,-2], normal: [0,0,1]),
@@ -20,7 +20,7 @@ final class SceneTraceTransportTests: XCTestCase {
             .init(position: [0.43,10,1], normal: [0,0,-1])
         ], indices: [0,1,2,3,4,5], materials: [
             .init(handle: .init(rawValue: 0), linearColor: [1,1,1],
-                  metallicRoughness: .init(metallic: returnPath ? 0 : 1, roughness: 0.08),
+                  metallicRoughness: .init(metallic: returnPath || glossy ? 0 : 1, roughness: glossy ? 0.25 : 0.08),
                   emissiveFactor: returnPath ? [0,1,0] : .zero)!,
             .init(handle: .init(rawValue: 1), linearColor: [1,1,1], emissiveFactor: returnPath ? .zero : [1,0,0])!
         ], submeshes: [
@@ -43,6 +43,37 @@ final class SceneTraceTransportTests: XCTestCase {
         let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1, maximumLogicalBytes: 65536)!
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1,
             views: [view], instances: [item], budget: budget, localLights: nil, rain: nil, glazing: sheet))
+    }
+
+    func testGlossyFilterAgainstIndependentSeedsAtFourCameraPositions() throws {
+        let renderer = try fixture(glossy: true)
+        var rawError = 0.0, filteredError = 0.0
+        for x in [-0.18, -0.06, 0.06, 0.18] {
+            let input = try scene(1, x: x)
+            // Frame 1 repeated so no temporal history can hide noise.
+            func draw(_ seed: UInt32, filtered: Bool) throws -> [Double] {
+                try renderer.render(input, viewID: id, cameraCutEpoch: 0, seed: seed, diffuse: false,
+                    spatialFilter: true, stableReflections: true, denoiseReflections: filtered)
+                    .pixels.map { Double($0.x) }
+            }
+            var reference = [Double](repeating: 0, count: 24*24)
+            for seed: UInt32 in 100..<132 {
+                let sample = try draw(seed, filtered: false)
+                for i in reference.indices { reference[i] += sample[i]/32 }
+            }
+            for seed: UInt32 in 0..<8 {
+                let raw = try draw(seed, filtered: false)
+                let filtered = try draw(seed, filtered: true)
+                for i in reference.indices {
+                    let a = raw[i] - reference[i], b = filtered[i] - reference[i]
+                    rawError += a*a
+                    filteredError += b*b
+                }
+            }
+        }
+        print("Glossy squared error: \(rawError) -> \(filteredError)")
+        XCTAssertGreaterThan(rawError, 0)
+        XCTAssertLessThan(filteredError, rawError * 0.8)
     }
 
     func testSecondBounceReturnsLightOnlyViaTheOppositeWall() throws {
