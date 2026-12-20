@@ -86,6 +86,8 @@ public final class EngineRuntime: @unchecked Sendable {
     private let subsystemRuntime: EngineSubsystemRuntime?
     private let ownedJobSystem: EngineJobSystem?
     private var runtimeState = EngineRuntimeState.created
+    // Protected by lock. Startup hooks may register owners, their rollback destructors may not.
+    private var disposingStartupResources = false
     private var nextResourceIdentifier: UInt64 = 1
     private var resources: [UInt64: AnyObject] = [:]
 
@@ -119,30 +121,36 @@ public final class EngineRuntime: @unchecked Sendable {
     public var jobMetrics: EngineJobSystemMetrics? { ownedJobSystem?.metrics }
 
     public func start() throws {
-        lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
-
-        try synchronized {
-            guard runtimeState == .created else {
-                throw EngineRuntimeError.invalidState(operation: .start, currentState: runtimeState)
+        var discarded: [UInt64: AnyObject] = [:]
+        let failure: (any Error)? = try lifecycleLock.withLock {
+            try synchronized {
+                guard runtimeState == .created else {
+                    throw EngineRuntimeError.invalidState(operation: .start, currentState: runtimeState)
+                }
+                runtimeState = .starting
             }
-            runtimeState = .starting
+            do {
+                try subsystemRuntime?.start()
+            } catch {
+                synchronized {
+                    disposingStartupResources = true
+                    swap(&resources, &discarded)
+                }
+                return error
+            }
+            synchronized { runtimeState = .running }
+            return nil
         }
-
-        do {
-            try subsystemRuntime?.start()
-        } catch {
-            let releasedResources = synchronized { () -> [AnyObject] in
+        if let failure {
+            // A destructor can reenter or wait for another executor. Keep the session
+            // non-retryable until all runtime-owned references have been dropped.
+            discarded.removeAll()
+            synchronized {
+                disposingStartupResources = false
                 runtimeState = .created
-                let values = Array(resources.values)
-                resources.removeAll(keepingCapacity: false)
-                return values
             }
-            withExtendedLifetime(releasedResources) {}
-            throw error
+            throw failure
         }
-
-        synchronized { runtimeState = .running }
     }
 
     /// Advances a value-owned clock using this session's fixed-step policy.
@@ -239,7 +247,7 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Registers a resource that remains strongly owned until its handle or the runtime releases it.
     public func retainResource<Resource: AnyObject>(_ resource: Resource) throws -> EngineResourceHandle<Resource> {
         let identifier = try synchronized { () throws -> UInt64 in
-            guard runtimeState == .starting || runtimeState == .running else {
+            guard !disposingStartupResources, runtimeState == .starting || runtimeState == .running else {
                 throw EngineRuntimeError.invalidState(operation: .retainResource, currentState: runtimeState)
             }
             guard resources.count < configuration.maximumOwnedResources else {
@@ -261,7 +269,9 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Drain asynchronously, then call this method again on the lifecycle executor.
     @discardableResult
     public func shutdown() -> EngineRuntimeShutdownReport {
-        stopAdmission()
+        guard closeAdmission() else {
+            return EngineRuntimeShutdownReport(completed: false, releasedResourceCount: 0)
+        }
         let releasedResources: [AnyObject] = {
             lifecycleLock.lock()
             defer { lifecycleLock.unlock() }
@@ -286,8 +296,9 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Stops all new work and waits up to `timeout` seconds for jobs to retire. This async method
     /// never runs synchronous subsystem hooks. After `.drained`, call `shutdown()` on the lifecycle
     /// executor to release resources. A timeout is diagnostic only and leaves owners intact.
+    /// During startup rollback a drain returns `.cancelled` without closing the retryable executor.
     public func shutdownAndDrain(timeout: TimeInterval) async -> EngineRuntimeDrainResult {
-        stopAdmission()
+        guard closeAdmission() else { return .cancelled }
         if let ownedJobSystem {
             switch await ownedJobSystem.drain(timeout: timeout) {
             case .drained: break
@@ -302,18 +313,22 @@ public final class EngineRuntime: @unchecked Sendable {
     /// Closes job admission and gates clock/resource access without releasing owners. A native
     /// host closes frame admission first, waits for GPU retirement, then drains jobs and shuts down.
     public func stopAdmission() {
+        _ = closeAdmission()
+    }
+
+    private func closeAdmission() -> Bool {
         lifecycleLock.lock()
         sessionGateLock.lock()
-        let shouldClose = synchronized { () -> Bool in
-            guard runtimeState != .stopped, runtimeState != .starting else { return false }
-            runtimeState = .stopping
-            return true
+        let phase = synchronized { () -> EngineRuntimeState in
+            if runtimeState != .stopped && runtimeState != .starting { runtimeState = .stopping }
+            return runtimeState
         }
         sessionGateLock.unlock()
         lifecycleLock.unlock()
         // The state gates submissions now. Cancel only after unlocking the lifecycle;
         // concurrent stop calls can safely help close the scheduler's idempotent gate.
-        if shouldClose { ownedJobSystem?.stopAdmission() }
+        if phase == .stopping { ownedJobSystem?.stopAdmission() }
+        return phase != .starting
     }
 
     fileprivate func resource(for identifier: UInt64) -> AnyObject? {

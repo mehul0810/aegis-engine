@@ -194,6 +194,59 @@ final class EngineRuntimeTests: XCTestCase {
         XCTAssertNil(handle.resource)
     }
 
+    @MainActor
+    func testRollbackDisposalRejectsReentryAndPreservesJobAdmission() async throws {
+        final class Probe {
+            weak var runtime: EngineRuntime?
+            init(_ runtime: EngineRuntime) { self.runtime = runtime }
+            deinit {
+                guard let runtime else { return XCTFail("Lost runtime during rollback") }
+                XCTAssertEqual(runtime.state, .starting)
+                XCTAssertFalse(runtime.shutdown().completed)
+                XCTAssertThrowsError(try runtime.start())
+                XCTAssertThrowsError(try runtime.retainResource(MarkerResource()))
+                // A second executor must be able to observe the closed gate
+                // without waiting for this destructor or closing the job pool.
+                let done = DispatchSemaphore(value: 0)
+                Task.detached {
+                    let result = await runtime.shutdownAndDrain(timeout: 1)
+                    XCTAssertEqual(result, .cancelled)
+                    done.signal()
+                }
+                XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
+            }
+        }
+        final class Owner: @unchecked Sendable {
+            weak var runtime: EngineRuntime?
+            var handle: EngineResourceHandle<Probe>?
+        }
+        let owner = Owner()
+        let jobs = try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 2, activeProcessorCount: 1))
+        let runtime = try EngineRuntime(configuration: configuration(), subsystems: [
+            EngineSubsystem(identifier: "display", start: {
+                if owner.handle == nil, let runtime = owner.runtime {
+                    owner.handle = try runtime.retainResource(Probe(runtime))
+                    throw StartupRegistration.Failure.unavailable
+                }
+            }, stop: {})
+        ], jobSystemConfiguration: jobs)
+        owner.runtime = runtime
+        XCTAssertThrowsError(try runtime.start()) {
+            XCTAssertEqual(($0 as? EngineSubsystemStartFailure)?.receipt.rollbackOrder, ["display"])
+        }
+        XCTAssertEqual(runtime.state, .created)
+        XCTAssertEqual(runtime.ownedResourceCount, 0)
+        XCTAssertNil(try XCTUnwrap(owner.handle).resource)
+        try runtime.start()
+        let job = try runtime.submitJob(estimatedMemoryBytes: 1) { 42 }
+        let value = try await job.value()
+        XCTAssertEqual(value, 42)
+        let result = await runtime.shutdownAndDrain(timeout: 2)
+        XCTAssertEqual(result, .drained)
+        XCTAssertTrue(runtime.shutdown().completed)
+    }
+
     func testRetryAfterStartupRollbackIsolatesStaleResourceHandles() throws {
         let registration = StartupRegistration()
         let runtime = try EngineRuntime(configuration: configuration(maximumOwnedResources: 1), subsystems: [

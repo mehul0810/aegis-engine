@@ -16,8 +16,8 @@ dependency ordering and partial-start rollback as remaining Core work.
 Add `EngineSubsystemRuntime` in Core. A game or host supplies up to 64 uniquely named subsystem
 descriptors with dependencies and synchronous start/stop hooks. Construction validates all IDs,
 dependencies, capacity, and cycles before any hook can run. A stable topological order preserves
-registration order among independent subsystems. Startup failure stops only successfully started
-subsystems, in reverse order, and reports the failed subsystem, underlying error, and rollback
+registration order among independent subsystems. Startup failure stops the failing subsystem
+first and its started predecessors in reverse order, and reports the underlying error and rollback
 order. The runtime returns to its created state so the caller can retry. Successful shutdown is
 reverse ordered, idempotent, and terminal.
 
@@ -26,9 +26,16 @@ reverse ordered, idempotent, and terminal.
 `EngineRuntime` now has a throwing initializer that owns the optional subsystem graph. Its
 `.starting` state lets hooks register bounded resources before the session becomes `.running`; a
 failed graph start rolls back started subsystems, releases startup-registered resources, and
-returns the session to `.created`. Shutdown marks the session stopped, runs subsystem hooks in
-reverse dependency order while registered resources are still alive, then releases those
-resources. The graph remains synchronous: lifecycle calls should use one executor, and hooks must
+returns the session to `.created`. During this disposal interval the runtime stays
+`.starting`, detaches all handles and rejects new owners. It drops its references
+outside the locks so a destructor can observe the closed gate on another executor.
+Nested shutdown reports incomplete and a drain returns `.cancelled` without retiring the
+job system. Only the caller can retry once disposal has returned. Other strong references
+can still extend a resource's lifetime.
+
+Shutdown runs subsystem hooks in reverse dependency order while registered resources are
+still alive, marks the session stopped and releases those resources. The graph remains
+synchronous. Lifecycle calls should use one executor, and hooks must
 not call runtime lifecycle methods recursively. Native-host integration, asynchronous resource
 draining, GPU completion waits, configuration loading, and byte-level memory accounting remain
 separate work.
