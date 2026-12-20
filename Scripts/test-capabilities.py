@@ -576,6 +576,110 @@ class CapabilityRegistryTests(unittest.TestCase):
                 with self.subTest(key=key), patch.dict(target, {key:invalid}):
                     self.assertTrue(check())
 
+    def test_offline_release_requires_a_single_reviewed_sustained_candidate(self):
+        doc, q = self._level_three_candidate("offline_tool")
+        entry = doc["capabilities"][-1]
+        entry.update(maturityLevel=4, maturity="release_ready")
+        limits = dict(frozenAtUTC="2026-12-05T00:00:00Z", minCooksPerHour=4, p99CookMS=60000,
+                      peakResidentBytes=10000, growthBytes=100)
+        profile = dict(hostSHA256=canonical_digest(q["offlineRun"]["physicalHost"]),
+                       inputSHA256="1"*64, outputSHA256="2"*64, toolVersion="1.0",
+                       presentationInapplicableReason="Batch tool writes files only.", limits=limits)
+        release = dict(qualificationSHA256=canonical_digest(q), packageSHA256="a"*64, offline=profile)
+        candidate = canonical_digest(release)
+        release.update(schemaVersion=2, reviewSHA256="9"*64, reviewer="Independent synthetic reviewer",
+                       decision="approved", reviewedAtUTC="2026-12-06T00:00:00Z")
+        controls = {k: dict(result="passed", sha256=canonical_digest(k), candidateSHA256=candidate)
+                    for k in validator.OFFLINE_CONTROLS}
+        sessions = [dict(startUTC=f"2026-12-05T0{i}:00:00Z", endUTC=f"2026-12-05T0{j}:00:00Z",
+                         result="passed", captureSHA256=canonical_digest(i), candidateSHA256=candidate,
+                         completedCooks=4*(j-i), p99CookMS=50000, peakResidentBytes=9000, growthBytes=0)
+                    for i, j in [(0, 1), (1, 2), (2, 4)]]
+        profile.update(controls=controls, sessions=sessions)
+        def approval():
+            return canonical_digest(dict(candidateSHA256=candidate, controls=controls, sessions=sessions,
+                                         **{k: release[k] for k in ("reviewSHA256", "reviewer",
+                                                                    "reviewedAtUTC", "decision")}))
+        release["approvalSHA256"] = approval()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "Documentation/development/release-evidence"
+            folder.mkdir(parents=True)
+
+            def write():
+                entry["releaseSHA256"] = canonical_digest(release)
+                (folder / (entry["releaseSHA256"] + ".json")).write_text(json.dumps(release))
+
+            def check():
+                write()
+                errors = []
+                result = validator._validate_release(entry, root, "fixture", errors)
+                self.assertEqual(result, None if errors else release["packageSHA256"])
+                return errors
+
+            self.assertEqual(check(), [])
+            packages = {}
+            validate_release = validator._validate_release
+            with patch.object(validator, "_validate_release", side_effect=lambda item, _, label, errors:
+                              validate_release(item, root, label, errors)):
+                self.assertEqual(validator.validate_document(doc, release_packages=packages), [])
+            self.assertEqual(packages[entry["id"]], release["packageSHA256"])
+            for target, key, change in [(sessions[0], "growthBytes", 1),
+                                        (release, "reviewer", "A different reviewer")]:
+                with patch.dict(target, {key: change}):
+                    self.assertTrue(any("stale approval" in e for e in check()))
+            for target, key, invalid in [
+                    (release, "packageSHA256", "b"*64), (release, "reviewSHA256", None),
+                    (release, "reviewSHA256", q["offlineRun"]["runEvidenceSha256"]),
+                    (release, "reviewSHA256", sessions[1]["captureSHA256"]),
+                    (release, "reviewSHA256", controls["upgrade"]["sha256"]),
+                    (release, "reviewer", ""), (release, "decision", "pending"),
+                    (release, "schemaVersion", 1), (release, "tiers", {}),
+                    (release, "reviewedAtUTC", "2026-12-05T03:59:59Z"),
+                    (profile, "hostSHA256", "a"*64), (profile, "toolVersion", "2.0"),
+                    (profile, "presentationInapplicableReason", ""),
+                    (profile, "inputSHA256", "3"*64), (profile, "outputSHA256", "3"*64),
+                    (profile, "controls", {}), (limits, "minCooksPerHour", 1),
+                    (controls["upgrade"], "candidateSHA256", "d"*64),
+                    (controls["interruptedOutput"], "result", "failed"),
+                    (sessions[0], "captureSHA256", q["offlineRun"]["runEvidenceSha256"]),
+                    (sessions[0], "completedCooks", True), (sessions[1], "p99FrameMS", 5),
+                    (sessions[1], "startUTC", "2026-12-05T00:59:59Z"),
+                    (sessions[1], "candidateSHA256", "d"*64),
+                    (sessions[1], "captureSHA256", sessions[0]["captureSHA256"]),
+                    (sessions[2], "endUTC", "2026-12-05T03:59:59Z"),
+                    (sessions[2], "completedCooks", 7), (sessions[2], "growthBytes", 101),
+                    (sessions[2], "peakResidentBytes", 9000.5), (sessions[2], "p99CookMS", 60001)]:
+                with self.subTest(key=key), patch.dict(target, {key: invalid}):
+                    with patch.dict(release, approvalSHA256=approval()):
+                        self.assertTrue(check())
+            # Rebind the entire candidate to an earlier freeze. The captures
+            # still cannot predate the exact reviewed Level 3 qualification.
+            with patch.dict(release, copy.deepcopy(release)):
+                earlier = release["offline"]
+                earlier["limits"]["frozenAtUTC"] = "2025-12-05T00:00:00Z"
+                frozen = {k: v for k, v in earlier.items() if k not in ("controls", "sessions")}
+                old = canonical_digest(dict(qualificationSHA256=canonical_digest(q),
+                                            packageSHA256=release["packageSHA256"], offline=frozen))
+                for receipt in [*earlier["controls"].values(), *earlier["sessions"]]:
+                    receipt["candidateSHA256"] = old
+                for field in ("startUTC", "endUTC"):
+                    for session in earlier["sessions"]:
+                        session[field] = session[field].replace("2026", "2025")
+                release["approvalSHA256"] = canonical_digest(dict(
+                    candidateSHA256=old, controls=earlier["controls"], sessions=earlier["sessions"],
+                    **{k: release[k] for k in ("reviewSHA256", "reviewer", "reviewedAtUTC", "decision")}))
+                self.assertTrue(any("predates qualification" in e for e in check()))
+            runtime = synthetic_qualification(entry["id"], "runtime")
+            with patch.dict(entry, qualification=runtime), patch.dict(release, qualificationSHA256=canonical_digest(runtime)):
+                self.assertIn("unsupported release version", check()[0])
+            write()
+            folder.rename(root / "redirected")
+            folder.symlink_to(root / "redirected", target_is_directory=True)
+            errors = []
+            validator._validate_release(entry, root, "fixture", errors)
+            self.assertTrue(errors)
+
     def test_level_three_requires_explicit_evidence(self) -> None:
         candidate, qualification = self._level_three_candidate()
         qualification["evidence"] = []

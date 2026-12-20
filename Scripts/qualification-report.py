@@ -125,9 +125,14 @@ def inventory(document, engine=None, consumer_revision=None, *, expanded_evidenc
         row = dict(id=entry["id"], level=level, receipt="absent",
                    lowerLevelDependencies=[d for d in entry["dependencies"] if levels[d] < 3])
         if level == 4:
-            row.update(releaseSHA256=entry["releaseSHA256"], packageSHA256=packages[entry["id"]],
-                       hardwareByTier={r["tier"]: r["hardwareReport"]["sha256"]
-                                       for r in entry["qualification"]["tierResults"]})
+            row.update(releaseSHA256=entry["releaseSHA256"], packageSHA256=packages[entry["id"]])
+            qualification = entry["qualification"]
+            if qualification["workload"]["kind"] == "offline_tool":
+                row["offlineHostSHA256"] = VALIDATOR["_canonical_sha256"](
+                    qualification["offlineRun"]["physicalHost"])
+            else:
+                row["hardwareByTier"] = {r["tier"]: r["hardwareReport"]["sha256"]
+                                         for r in qualification["tierResults"]}
         if level >= 3:
             q = entry["qualification"]
             recorded = (q["engineRevision"], q["consumer"]["revision"])
@@ -237,22 +242,28 @@ def release_preflight(report, requested):
     if released:
         if len({row["packageSHA256"] for row in released}) > 1:
             shared_gaps.append("different-release-packages")
-        # Pairwise overlap is insufficient for a combined candidate.
-        common = set(released[0]["hardwareByTier"].items())
-        for row in released[1:]:
-            common.intersection_update(row["hardwareByTier"].items())
-        if not common:
-            shared_gaps.append("no-common-hardware-report")
+        tools = [row for row in released if row.get("workload", {}).get("kind") == "offline_tool"]
+        if tools:
+            if len(tools) != len(released):
+                shared_gaps.append("mixed-release-workloads")
+            if len({row["offlineHostSHA256"] for row in tools}) != 1:
+                shared_gaps.append("different-offline-hosts")
+        else:
+            # Pairwise overlap is insufficient for a combined candidate.
+            common = set(released[0]["hardwareByTier"].items())
+            for row in released[1:]:
+                common.intersection_update(row["hardwareByTier"].items())
+            if not common:
+                shared_gaps.append("no-common-hardware-report")
     result = []
     for name in requested:
         row = rows[name]
         gaps = []
         if row["receipt"] != "match":
             gaps.append(row["receipt"])
-        if row.get("workload", {}).get("kind") == "offline_tool":
-            gaps.append("unsupported-offline-release")
-        elif "releaseSHA256" not in row:
-            gaps.append("missing-release-dossier")
+        if "releaseSHA256" not in row:
+            offline = row.get("workload", {}).get("kind") == "offline_tool"
+            gaps.append("missing-offline-release-dossier" if offline else "missing-release-dossier")
         else:
             gaps.extend(shared_gaps)
         if row["lowerLevelDependencies"]:

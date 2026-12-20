@@ -175,16 +175,17 @@ shows its precise workload, scope, exclusions, review time, frozen budget
 digest and runtime or offline capture digests. Without a requested pair the
 status is `recorded`. With both commits supplied it is `match` or
 `different-pins`. Level 4 retains the receipt and adds
-`releaseSHA256`, `packageSHA256` and `hardwareByTier`. Lower levels without
+`releaseSHA256`, `packageSHA256` and either `hardwareByTier` for runtime
+or `offlineHostSHA256` for offline tools. Lower levels without
 receipts report `absent`. Status 2 signals a rejected request or registry.
 Without a release scope, status 0 means the inventory was read successfully.
 
 For a combined candidate, repeat `--release-scope ID` with both pins supplied.
 Status 1 identifies gaps in the requested set. The gap
-`unsupported-offline-release` means the reviewed workload is an offline tool.
-Release contract v1 only accepts runtime dossiers. A runtime soak cannot
-qualify an offline build tool. Keep its existing qualification until a
-separate offline release contract is approved. For `different-release-packages`,
+`missing-offline-release-dossier` requires the [offline contract](../adr/0217-release-evidence.md#offline-tools).
+For `mixed-release-workloads`, assess the tool and runtime separately.
+For `different-offline-hosts`, collect matching physical host evidence
+for all tools in the package. For `different-release-packages`,
 compare the package digests and retest on one build. For
 `no-common-hardware-report`, find the missing tier and hardware digest
 in each row and collect matching evidence. Pairwise overlap is insufficient.

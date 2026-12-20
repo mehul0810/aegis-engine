@@ -984,71 +984,134 @@ def _validate_index(references: dict[str, list[str]], root: Path, errors: list[s
 
 RELEASE_CONTROLS = ("cleanInstall", "restartReplay", "failureRecovery", "hardwareFallback",
                     "visualReview", "apiCompatibility", "resourceDrain")
+OFFLINE_CONTROLS = RELEASE_CONTROLS + (
+    "distributionRights", "signing", "notarization", "cleanRepeat", "malformedInput",
+    "interruptedOutput", "upgrade", "rollback")
 RELEASE_MIN_SECONDS = (1800, 1800, 7200)
 
 
+def _offline_profile(dossier, q, location, errors):
+    profile = _qualification_object(dossier.get("offline"), location, errors)
+    if profile is None:
+        return None
+    fields = {"hostSHA256", "toolVersion", "inputSHA256", "outputSHA256",
+              "presentationInapplicableReason", "limits", "controls", "sessions"}
+    _qualification_fields(profile, fields, fields, location, errors)
+    if profile.get("hostSHA256") != _canonical_sha256(q["offlineRun"]["physicalHost"]):
+        errors.append(location + ": expected the qualified offline host")
+    for field in ("inputSHA256", "outputSHA256"):
+        _qualification_digest(profile.get(field), location + "." + field, errors)
+    _qualification_string(profile.get("toolVersion"), location + ".toolVersion", errors, 128)
+    _qualification_string(profile.get("presentationInapplicableReason"), location + ".reason", errors)
+    return profile
+
+
+def _offline_session(session, limits, start, end, location, errors):
+    fields = {"startUTC", "endUTC", "captureSHA256", "candidateSHA256", "result",
+              "completedCooks", "p99CookMS", "peakResidentBytes", "growthBytes"}
+    _qualification_fields(session, fields, fields, location, errors)
+    count = _qualification_integer(session.get("completedCooks"), location + ".completedCooks", errors)
+    minimum = _qualification_number(limits.get("minCooksPerHour"), location + ".minCooksPerHour",
+                                    errors, 0.000001)
+    if count and minimum and start and end and count * 3600 < minimum * (end - start).total_seconds():
+        errors.append(location + ": insufficient sustained throughput")
+
+
 def _validate_release(entry, root, location, errors):
-    """Release v1 binds a reviewed runtime scope to a content-addressed dossier."""
+    """Keep the runtime and tool evidence contracts mutually exclusive."""
     before = len(errors)
     digest = _qualification_digest(entry.get("releaseSHA256"), location + ".releaseSHA256", errors)
     if not digest:
         return
-    directory = root / "Documentation" / "development" / "release-evidence"
-    path = directory / (digest + ".json")
-    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
-        errors.append(location + ": missing or unsafe release dossier")
-        return
-    dossier, error = load_registry(path)
+    member = INDEX.parent / "release-evidence" / (digest + ".json")
     try:
+        dossier = _decode_document(_read_member(root, member, MAX_REGISTRY_BYTES))
         actual = _canonical_sha256(dossier)
         expected = _canonical_sha256(entry["qualification"])
-    except (ValueError, RecursionError):
-        errors.append(location + ": invalid canonical release data")
+    except (OSError, ValueError, RecursionError):
+        errors.append(location + ": missing, unsafe or invalid release dossier")
         return
-    if error or not isinstance(dossier, dict) or actual != digest:
+    if not isinstance(dossier, dict) or actual != digest:
         errors.append(location + ": invalid release dossier digest or document")
         return
     q = entry["qualification"]
-    if q["workload"]["kind"] != "runtime" or dossier.get("qualificationSHA256") != expected:
-        errors.append(location + ": expected exact reviewed runtime qualification")
+    offline = q["workload"]["kind"] == "offline_tool"
+    if dossier.get("qualificationSHA256") != expected:
+        errors.append(location + ": expected exact reviewed qualification")
         return
-    if type(dossier.get("schemaVersion")) is not int or dossier["schemaVersion"] != 1:
-        errors.append(location + ": unsupported release version")
+    if type(dossier.get("schemaVersion")) is not int or dossier["schemaVersion"] != (2 if offline else 1):
+        errors.append(location + ": unsupported release version for workload")
+        return
     _qualification_digest(dossier.get("packageSHA256"), location + ".package", errors)
     _qualification_string(dossier.get("reviewer"), location + ".reviewer", errors, 128)
     if dossier.get("decision") != "approved":
         errors.append(location + ": release approval required")
     approved = _qualification_utc_timestamp(dossier.get("reviewedAtUTC"), location + ".review", errors)
-    if approved and approved < _parse_qualification_utc_timestamp(q["review"]["reviewedAtUTC"]):
+    qualified = _parse_qualification_utc_timestamp(q["review"]["reviewedAtUTC"])
+    if approved and approved < qualified:
         errors.append(location + ": release review predates qualification")
-    tiers = dossier.get("tiers")
-    if not isinstance(tiers, dict) or set(tiers) != set(q["requiredTiers"]):
-        errors.append(location + ": release tiers must match qualification")
-        return
     seen = set()
-    for result in q["tierResults"]:
-        name = result["tier"]
+    if offline:
+        fields = {"schemaVersion", "qualificationSHA256", "packageSHA256", "reviewer",
+                  "decision", "reviewedAtUTC", "offline", "reviewSHA256", "approvalSHA256"}
+        _qualification_fields(dossier, fields, fields, location, errors)
+        _qualification_digest(dossier.get("reviewSHA256"), location + ".reviewSHA256", errors)
+        profile = _offline_profile(dossier, q, location + ".offline", errors)
+        if len(errors) != before:
+            return
+        # Every receipt must refer to the same frozen candidate. Changing the
+        # package, host or budget must invalidate old controls and captures.
+        candidate = _canonical_sha256(dict(
+            qualificationSHA256=expected, packageSHA256=dossier["packageSHA256"],
+            offline={k: v for k, v in profile.items() if k not in ("controls", "sessions")}))
+        approval = dict(candidateSHA256=candidate, controls=profile["controls"], sessions=profile["sessions"],
+                        **{k: dossier[k] for k in ("reviewSHA256", "reviewer", "reviewedAtUTC", "decision")})
+        if dossier["approvalSHA256"] != _canonical_sha256(approval):
+            errors.append(location + ": stale approval for offline evidence")
+        seen.update(item["sha256"] for item in q["evidence"])
+        seen.update([profile["inputSHA256"], profile["outputSHA256"], dossier["packageSHA256"]])
+        if dossier["reviewSHA256"] in seen:
+            errors.append(location + ": release review must have its own artifact")
+        seen.add(dossier["reviewSHA256"])
+        profiles = [("offline", profile)]
+    else:
+        tiers = dossier.get("tiers")
+        if "offline" in dossier or not isinstance(tiers, dict) or set(tiers) != set(q["requiredTiers"]):
+            errors.append(location + ": release tiers must match qualification")
+            return
+        profiles = list(tiers.items())
+        hardware = {r["tier"]: r["hardwareReport"]["sha256"] for r in q["tierResults"]}
+    for name, raw in profiles:
         label = location + "." + name
-        tier = _qualification_object(tiers[name], label, errors)
+        tier = _qualification_object(raw, label, errors)
         if tier is None:
             continue
-        if tier.get("hardwareSHA256") != result["hardwareReport"]["sha256"]:
+        if not offline and tier.get("hardwareSHA256") != hardware[name]:
             errors.append(label + ": hardware mismatch")
         controls = tier.get("controls")
-        if not isinstance(controls, dict) or set(controls) != set(RELEASE_CONTROLS):
+        if not isinstance(controls, dict) or set(controls) != set(OFFLINE_CONTROLS if offline else RELEASE_CONTROLS):
             errors.append(label + ": incomplete control evidence")
         else:
             for key, value in controls.items():
                 if not isinstance(value, dict) or value.get("result") != "passed":
                     errors.append(label + "." + key + ": control did not pass")
                     continue
-                _qualification_digest(value.get("sha256"), label + "." + key, errors)
+                artifact = _qualification_digest(value.get("sha256"), label + "." + key, errors)
+                if offline:
+                    if value.get("candidateSHA256") != candidate:
+                        errors.append(label + "." + key + ": different offline candidate")
+                    if artifact == dossier["reviewSHA256"]:
+                        errors.append(label + "." + key + ": review reused as control")
+                    seen.add(artifact)
         limits = _qualification_object(tier.get("limits"), label + ".limits", errors)
         sessions = _qualification_array(tier.get("sessions"), label + ".sessions", errors, 3, 3)
         if not limits or not sessions:
             errors.append(label + ": require two sustained runs and a soak")
             continue
         previous = _qualification_utc_timestamp(limits.get("frozenAtUTC"), label + ".freeze", errors)
+        if offline:
+            fields = {"frozenAtUTC", "minCooksPerHour", "p99CookMS", "peakResidentBytes", "growthBytes"}
+            _qualification_fields(limits, fields, fields, label + ".limits", errors)
         for index, (session, duration) in enumerate(zip(sessions, RELEASE_MIN_SECONDS)):
             key = f"{label}.sessions[{index}]"
             if not _qualification_object(session, key, errors):
@@ -1060,16 +1123,25 @@ def _validate_release(entry, root, location, errors):
                     start < previous or end > approved or (end - start).total_seconds() < duration):
                 errors.append(key + ": invalid ordering or insufficient duration")
             previous = end
+            if offline:
+                if start and start < qualified:
+                    errors.append(key + ": offline session predates qualification")
+                if session.get("candidateSHA256") != candidate:
+                    errors.append(key + ": different offline candidate")
+                _offline_session(session, limits, start, end, key, errors)
             evidence = _qualification_digest(session.get("captureSHA256"), key + ".capture", errors)
             if evidence in seen:
                 errors.append(key + ": duplicate capture")
             seen.add(evidence)
             if session.get("result") != "passed":
                 errors.append(key + ": session did not pass")
-            for metric in ("p99FrameMS", "peakResidentBytes", "growthBytes"):
-                minimum = 0 if metric == "growthBytes" else 0.000001
-                limit = _qualification_number(limits.get(metric), label + "." + metric, errors, minimum)
-                value = _qualification_number(session.get(metric), key + "." + metric, errors, minimum)
+            latency = "p99CookMS" if offline else "p99FrameMS"
+            for metric in (latency, "peakResidentBytes", "growthBytes"):
+                integer = offline and metric.endswith("Bytes")
+                parse = _qualification_integer if integer else _qualification_number
+                minimum = 0 if metric == "growthBytes" else (1 if integer else 0.000001)
+                limit = parse(limits.get(metric), label + "." + metric, errors, minimum)
+                value = parse(session.get(metric), key + "." + metric, errors, minimum)
                 if limit is not None and value is not None and value > limit:
                     errors.append(key + ": exceeded " + metric)
     if len(errors) == before:

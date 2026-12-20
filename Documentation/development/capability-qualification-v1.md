@@ -5,7 +5,7 @@ resolves it into the original schema version 2 in memory. A capability claiming 
 Level 3 (`production_validated`) must include an additive `qualification` object
 validated by `Scripts/validate-capabilities.py`. The validator does not change
 the interpretation of Levels 0–2. A record on any of those levels is ignored.
-Level 4 (`release_ready`) retains the reviewed runtime record and requires
+Level 4 (`release_ready`) retains the reviewed runtime or offline record and requires
 [additional release evidence](../adr/0217-release-evidence.md).
 
 The record is versioned separately with `schemaVersion: 1`. It binds the

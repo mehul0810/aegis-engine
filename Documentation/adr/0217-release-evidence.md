@@ -1,10 +1,12 @@
-# ADR 0217: Require release evidence in addition to runtime qualification
+# ADR 0217: Require release evidence in addition to functional qualification
 
 ## Decision
 
 A release claim retains the complete Level 3 record. Previously changing a
-level to 4 skipped the Level 3 validator. The initial policy covers runtime
-workloads only. Neither a CI result nor a diagnostic preview authorizes release.
+level to 4 skipped the Level 3 validator. The reviewed workload selects the
+contract. Neither a CI result nor a diagnostic preview authorizes release.
+
+## Runtime workloads
 
 `releaseSHA256` identifies a regular JSON file at
 `Documentation/development/release-evidence/<digest>.json` under the same
@@ -33,6 +35,56 @@ Reject interruptions, missing frames and failed controls in review. Retain
 failed trials separately. See the synthetic round trip in
 [the validator tests](../../Scripts/test-capabilities.py).
 
+## Offline tools
+
+Version 2 is exclusive to a reviewed `offline_tool` workload. Retain the
+same digest convention, qualification, package and approval fields as v1.
+Require `reviewSHA256` for the independent release review and replace
+`tiers` with one `offline` object. The review must cover the exact signed
+package, reproducible build, tool version, host and original input and output
+manifests. Inspect licensing for the tool, dependencies and distributed content.
+Keep restricted material outside the registry.
+
+Before testing, freeze the following fields in `offline`.
+
+- `hostSHA256` hashes the canonical Level 3 `offlineRun.physicalHost`.
+  Inspect raw run records to confirm the same physical host. Two machines
+  can share a public configuration digest.
+- `toolVersion` identifies the executable. `inputSHA256` and `outputSHA256`
+  identify the exact input and expected output manifests, including format,
+  options and file hashes. Verify these against the reviewed workload.
+- `presentationInapplicableReason` explains why the tool has no interactive
+  drawable, frame pacing or display target. Inspect generated content in the
+  consuming application for `visualReview`.
+- `limits` contains `frozenAtUTC`, positive `minCooksPerHour` and
+  `p99CookMS`, positive integer `peakResidentBytes` and nonnegative integer
+  `growthBytes`. Use the same drained checkpoints as the runtime protocol.
+
+Compute `candidateSHA256` over the canonical JSON object containing just
+`qualificationSHA256`, `packageSHA256` and this frozen `offline` object.
+Then add `controls` and `sessions` to `offline`. Each individual control
+and session must include that candidate digest in its receipt.
+
+Require all v1 controls plus `distributionRights`, `signing`, `notarization`,
+`cleanRepeat`, `malformedInput`, `interruptedOutput`, `upgrade` and
+`rollback`. Check byte-identical fresh cooks and restart, refusal without
+partial publication, preservation of last-good data and subsequent valid
+recovery. Verify tool and output compatibility on the supported host.
+
+Keep the same ordered 30, 30 and 120 minute minima. Record `completedCooks`
+for the entire session, `p99CookMS` in place of frame time and both byte
+measurements. Count only complete matching outputs. Divide count by elapsed
+wall hours including stalls. Any incorrect output fails the run. Verify
+continuous activity and capture identities independently. The Level 3 run
+cannot serve as a release session.
+
+Start sessions only after the Level 3 review and the limit freeze. Use
+distinct artifacts for captures and the independent release review. Record
+`approvalSHA256` over the canonical object with `candidateSHA256`, completed
+`controls`, ordered `sessions`, `reviewSHA256`, `reviewer`, `reviewedAtUTC`
+and `decision`. Check this against the reviewer's retained decision. A
+digest detects mismatches and cannot authenticate an approver.
+
 ## Consequences
 
 The validator checks identity, chronology, bounds and declared results.
@@ -47,8 +99,9 @@ Add one `--release-scope ID` per requested capability to
 `python3 Scripts/qualification-report.py --inventory --engine SHA --consumer SHA`.
 The report retains historical receipts and returns 1 for missing dossiers,
 unmatched receipts or direct dependencies below Level 3. It also returns 1
-if the requested dossiers identify different packages or lack a single tier
-ID and hardware report digest shared across the entire set. Invalid input
+if the requested dossiers identify different packages or mix tool and runtime
+workloads. Runtime dossiers must share a tier ID and hardware report digest
+across the entire set. Tool dossiers must share a qualified host digest. Invalid input
 returns 2. Exit 0 means only that the inventory checks found no gap.
 Reviewers still verify the package bytes, output modes, display configuration
 and combined workload on the target device.

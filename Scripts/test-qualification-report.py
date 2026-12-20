@@ -129,12 +129,25 @@ class BridgeTests(unittest.TestCase):
         report = bridge["inventory"](doc, q["engineRevision"], q["consumer"]["revision"])
         keys = [offline["id"]]
         result = bridge["release_preflight"](report, keys)
-        self.assertIn("unsupported-offline-release", result[0]["gaps"])
+        self.assertIn("missing-offline-release-dossier", result[0]["gaps"])
         self.assertNotIn("missing-release-dossier", result[0]["gaps"])
         self.assertNotIn("different-pins", result[0]["gaps"])
         report["releasePreflight"] = result
-        self.assertTrue(any("unsupported-offline-release" in line
+        self.assertTrue(any("missing-offline-release-dossier" in line
                             for line in bridge["inventory_table"](report)))
+
+    def test_offline_preflight_separates_packages_hosts_and_runtime(self):
+        rows = [dict(id=n, receipt="match", releaseSHA256=n*64, packageSHA256="f"*64,
+                     workload={"kind": "offline_tool"}, offlineHostSHA256="e"*64,
+                     lowerLevelDependencies=[]) for n in "ab"]
+        report = dict(engineRevision="a"*40, consumerRevision="b"*40, rows=rows)
+        def gaps():
+            return bridge["release_preflight"](report, ["a", "b"])[0]["gaps"]
+        self.assertEqual(gaps(), [])
+        with patch.dict(rows[1], offlineHostSHA256="a"*64, packageSHA256="b"*64):
+            self.assertEqual(gaps(), ["different-release-packages", "different-offline-hosts"])
+        with patch.dict(rows[1], workload={"kind": "runtime"}, hardwareByTier={"mac": "e"*64}):
+            self.assertEqual(gaps(), ["mixed-release-workloads"])
 
     def test_release_set_needs_one_package_and_common_tier_report(self):
         rows = [dict(id=n, receipt="match", releaseSHA256=n*64, packageSHA256="f"*64,
