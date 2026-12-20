@@ -73,6 +73,77 @@ extension HomeBuilder {
         }
     }
 
+    // Non-playable surrounds sit outside the fence. Separate meshes let
+    // the triangle reference retain its original intersection budget.
+    mutating func neighborhood() {
+        box(.asphalt,[0,-0.25,20.5],[78,0.24,7])
+        for side: Float in [-1,1] {
+            let curb = 20.5 + side*3.55
+            box(.concrete,[0,-0.13,curb],[78,0.23,0.22])
+            box(.limestone,[0,-0.09,curb+side*1.04],[78,0.16,1.86])
+            box(.grass,[side*24,-0.22,0],[24,0.4,30])
+            let x = 20*side
+            let z: Float = side < 0 ? -2.3 : 1.5
+            // Offset the neighboring rooflines, with a deep reveal on
+            // the elevation facing the garden and a shaded timber screen.
+            let h: Float = side < 0 ? 6.3 : 7.15
+            box(.cream,[x,h/2,z],[10,h,12])
+            for base in [Float(0),h/2] {
+                let level = base+h*0.25
+                box(.charcoal,[side*14.95,level,z],[0.16,1.86,9.94])
+                box(.glass,[side*14.84,level,z],[0.08,1.68,9.72])
+                box(.plaster,[side*19.7,base+h/2,z],[11.86,0.21,12.6])
+                for i in -3...3 {
+                    box(.charcoal,[side*14.77,level,z+Float(i)*1.6],[0.11,1.74,0.08])
+                }
+                for i in 0..<7 {
+                    box(.walnut,[side*14.3,level,z+side*(2.7+Float(i)*0.24)],[0.38,h/2,0.12])
+                }
+            }
+            box(.concrete,[side*18,0.8,14.85],[11.92,1.6,0.24])
+            box(.bark,[side*11.8,2.1,25.2],[0.16,4.2,0.16])
+            box(.charcoal,[side*11.8,4.18,24.6],[0.29,0.14,1.38])
+            box(.light,[side*11.8,4.09,24.1],[0.22,0.045,0.32])
+        }
+        for i in -5...5 {
+            box(.cream,[Float(i)*5,-0.127,20.5],[2.4,0.004,0.09])
+            box(.concrete,[Float(i)*5,-0.009,25.1],[0.023,0.005,1.84])
+        }
+        for drain: Float in [-7, 3.6, 12] {
+            box(.charcoal,[drain,-0.126,23.72],[0.76,0.01,0.39])
+            for slot in -3...3 {
+                box(.steel,[drain+0.097*Float(slot),-0.118,23.72],[0.031,0.01,0.34])
+            }
+        }
+        box(.grass,[0,-0.22,32],[78,0.4,12])
+        for i in -2...2 {
+            let x = Float(i)*13
+            let height: Float = i.isMultiple(of:2) ? 4.1 : 6.7
+            box(.plaster,[x,height/2,33],[11,height,9])
+            box(.charcoal,[x,height-1.56,28.42],[9.4,1.9,0.18])
+            box(.cream,[x,height,33],[11.8,0.28,9.7])
+            // The neighbor opposite the entrance has a recessed timber
+            // porch, glazed bays and a low garden wall with a walk-through.
+            let sign: Float = i.isMultiple(of:2) ? 1 : -1
+            let entry = x - sign*3.4
+            box(.walnut,[entry,1.43,28.22],[2.35,2.86,0.29])
+            box(.charcoal,[entry,3.05,27.67],[3.46,0.18,1.9])
+            box(.light,[entry,2.94,27.7],[1.46,0.04,0.072])
+            box(.brass,[entry+0.71,1.29,28.03],[0.05,0.69,0.11])
+            box(.limestone,[entry,0.01,27.02],[2.5,0.08,2.04])
+            box(.concrete,[x+sign*1.58,0.42,26.31],[7.8,0.88,0.32])
+            box(.cream,[x+sign*1.58,0.91,26.31],[7.9,0.12,0.43])
+            for k in 0..<5 {
+                let mid = x + sign*(Float(k)*1.28-1.25)
+                box(.glass,[mid,height-1.56,28.28],[1.21,1.67,0.11])
+                if height > 5 { box(.walnut,[mid,1.64,28.28],[0.54,3.25,0.36]) }
+            }
+            for k in 0..<6 {
+                box(.charcoal,[entry+sign*(1.3+0.15*Float(k)),1.49,27.07],[0.07,2.98,0.17])
+            }
+        }
+    }
+
     mutating func garden() {
         // Leave the pool open down to its tiled bed. The deck meets the sill at y = 0.
         box(.lawn, [0, -0.125, 10], [24, 0.24, 10])
@@ -124,7 +195,7 @@ extension HomeBuilder {
             for side: Float in [-1,1] {
                 let edge = side * 1.08
                 let width = abs(edge - seam) - 0.016
-                box(.limestone, [(edge + seam) * 0.5, -0.045, z], [width, 0.11, 0.821])
+                box(.aggregate, [(edge + seam) * 0.5, -0.045, z], [width, 0.11, 0.821])
             }
         }
         for side: Float in [-1,1] {

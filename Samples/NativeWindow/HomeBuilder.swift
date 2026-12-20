@@ -7,14 +7,15 @@ typealias HomePoint = SIMD3<Float>
 
 enum HomeFinish: UInt16, CaseIterable {
     case daylight, lawn, brick, paving, plaster, limestone, concrete, oak, walnut, charcoal, brass, linen, cream, rust, teal
-    case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim, fern, reed, straw
+    case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim, fern, reed, straw, aggregate, asphalt
 
     private var color: HomePoint {
         switch self {
-        case .daylight: [1,1,1]
+        case .daylight,.aggregate: [1,1,1]
         case .brick: [0.47,0.148,0.064]
         case .plaster: [0.79,0.74,0.64]
         case .paving,.limestone: [0.66,0.54,0.39]
+        case .asphalt: [0.108,0.101,0.096]
         case .concrete: [0.35,0.33,0.30]
         case .oak: [0.53,0.28,0.12]
         case .walnut: [0.19,0.076,0.034]
@@ -47,36 +48,27 @@ enum HomeFinish: UInt16, CaseIterable {
 
     // Original grain, mineral strata and fabric weave. Keep the sampler within the
     // mesh contract's normalized UV range, including the borders of each face.
-    private func texture(_ contacts: [HomeSolid]) -> SceneMesh.BaseColor? {
-        if self == .daylight {
-            // A continuous azimuth seam and a constant pole for the distant sky.
-            var pixels = [UInt8]()
-            for j in 0..<256 {
-                let h = Float(j)/255
-                for i in 0..<512 {
-                    let a = Float(i)*2*Float.pi/511
-                    let wisp = sin(7*a+17*h+sin(11*a)) + 0.5*cos(21*a-48*h+2*sin(4*a))
-                    let cloud = max(0,wisp-0.35)*0.22*sin(h * .pi)
-                    let t = min(1,h*1.24)
-                    let rgb = HomePoint(243,245,247) - HomePoint(113,56,14)*t + HomePoint(96,46,12)*cloud
-                    pixels += [UInt8(rgb.x),UInt8(rgb.y),UInt8(rgb.z),255]
-                }
-            }
-            return .init(width:512,height:256,rgba:pixels)
-        }
-        guard [.lawn,.brick,.paving,.oak,.walnut,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
+    private func texture(_ contacts: [HomeSolid], singleTexel: Bool = false) -> SceneMesh.BaseColor? {
+        guard [.asphalt,.lawn,.brick,.paving,.oak,.walnut,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
         else { return nil }
         var bytes = [UInt8]()
         var seed: UInt32 = 891
         let roots: [(root: HomePoint, radius: Float)] = self == .lawn ? HomeBorder.bushes + HomeBorder.plants.map { ($0.root, $0.radius) } : []
-        let rows = self == .brick ? 1024 : 256
+        let width = singleTexel ? 1 : self == .asphalt ? 1024 : 256
+        let rows = singleTexel ? 1 : self == .brick ? 1024 : 256
         for j in 0..<rows {
-            for i in 0..<256 {
+            for i in 0..<width {
                 seed = seed &* 1664525 &+ 1013904223
                 let x = Float(i), y = Float(j), noise = Float(seed >> 24)/255
                 let band = y + 3*sin(0.064*x + 0.04*y) + 5*cos(0.021*x)
                 var value: Float = 0.93 + noise * 0.07
                 switch self {
+                case .asphalt:
+                    let edge = abs(y-127.5)
+                    let tire = abs(abs(edge-63)-29)
+                    let wear = 0.16*exp(-tire*tire*0.018)
+                    let grit = 0.14*(noise-0.5) + 0.041*sin(x*0.29+band*0.04)
+                    value = 0.93 + grit - wear - 0.27*exp((edge-128)*0.14)
                 case .oak,.walnut,.bark:
                     let grain = x + 0.75*sin(y*0.037+x*0.068) + 0.22*cos(y*0.074)
                     value -= 0.12 * abs(sin(grain*0.71)) + 0.065*cos(grain*0.23)
@@ -122,7 +114,7 @@ enum HomeFinish: UInt16, CaseIterable {
                         shade = max(shade, max(0,1-d2)*max(0,1-d2))
                     }
                     let path = max(0,abs(px)-1.17,5.6-pz,pz-15)
-                    value -= 0.23*noise + 0.06*cos(x*0.35)*sin(y*0.27)
+                    value = 0.98 + 0.02*cos(x*0.35)*sin(y*0.27)
                     value *= (1-0.60*shade)*(1-0.18*exp(-path*6))
                 case .grass: value -= 0.4 * noise
                 case .linen: value -= (i+j)%2 == 0 ? 0.12 : 0
@@ -133,7 +125,7 @@ enum HomeFinish: UInt16, CaseIterable {
                 bytes += [c,c,c,255]
             }
         }
-        return .init(width: 256, height: rows, rgba: bytes)
+        return .init(width: width, height: rows, rgba: bytes)
     }
 
     // Sub-grid slopes for the eight authored pool phases. Each frequency completes
@@ -160,11 +152,18 @@ enum HomeFinish: UInt16, CaseIterable {
         return .init(width:size,height:size,rgba:bytes)
     }
 
-    func material(sheltered: Bool, contacts: [HomeSolid], poolPhase: Float) -> SceneMesh.Material? {
+    func material(sheltered: Bool, contacts: [HomeSolid], poolPhase: Float, singleTexel: Bool) throws -> SceneMesh.Material? {
+        let handle = SceneMesh.MaterialHandle(rawValue: rawValue)
+        switch self {
+        case .daylight: return try HomeSurface.park.material(handle)
+        case .lawn: return try HomeSurface.meadow.material(handle,contact:texture(contacts))
+        case .aggregate: return try HomeSurface.aggregate.material(handle)
+        default: break
+        }
         let metal: Float = [.brass,.steel].contains(self) ? 0.94 : 0
         let roughness: Float = [.water,.glass].contains(self) ? 0.065 :
             [.ceramic,.marble,.steel,.brass,.tile].contains(self) ? 0.24 : 0.76
-        let albedo = texture(contacts)
+        let albedo = texture(contacts, singleTexel: singleTexel)
         var roughMap = sheltered ? SceneMesh.LinearTexture(width: 1,height: 1,rgba: [255,255,255,0]) : nil
         var relief = self == .water ? poolDetail(phase: poolPhase) : nil
         if let albedo, [.brick,.walnut,.oak,.paving,.limestone,.plaster,.marble].contains(self) {
@@ -190,7 +189,7 @@ enum HomeFinish: UInt16, CaseIterable {
         return SceneMesh.Material(handle: .init(rawValue: rawValue), linearColor: color,
             baseColor: albedo, metallicRoughness: .init(metallic: metal, roughness: roughness),
             metallicRoughnessMap: roughMap, normalMap: relief,
-            emissiveFactor: self == .light ? [1,0.65,0.32] : self == .daylight ? [0.27,0.49,0.75] : .zero,
+            emissiveFactor: self == .light ? [1,0.65,0.32] : .zero,
             clearcoatFactor: self == .water ? 1 : self == .walnut ? 0.24 : 0,
             clearcoatRoughnessFactor: self == .water ? 0.17 : 0.36)
     }
@@ -217,16 +216,16 @@ struct HomeBuilder {
         // Distant raster backdrop only. Traced rays use their own environment.
         func point(_ i: Int, _ j: Int) -> SceneMesh.Vertex {
             let u = Float(i)/48, v = Float(j)/10
-            let azimuth = u*2*Float.pi, altitude = v*1.67-0.1
+            let azimuth = 6.22-u*2*Float.pi, altitude = v*(Float.pi/2+0.12)-0.12
             let radius: Float = j == 10 ? 0 : 74*cos(altitude)
             return .init(position:[radius*cos(azimuth),74*sin(altitude),radius*sin(azimuth)],
-                         normal:[0,1,0],uv:[u,v])
+                         normal:[0,1,0],uv:[u,0.5-altitude/Float.pi])
         }
         for i in 0..<48 {
             for j in 0..<10 {
                 let a = point(i,j), b = point(i+1,j), c = point(i,j+1), d = point(i+1,j+1)
-                faces[.daylight,default:[]] += [a,b,c]
-                if j < 9 { faces[.daylight,default:[]] += [b,d,c] }
+                faces[.daylight,default:[]] += [a,c,b]
+                if j < 9 { faces[.daylight,default:[]] += [b,c,d] }
             }
         }
     }
@@ -241,8 +240,16 @@ struct HomeBuilder {
         }
         for index in Self.cube.indices {
             let v = Self.cube.vertices[Int(index)]
+            var uv = v.uv
+            if finish == .aggregate {
+                // Crop distinct portions of a two-metre square for each slab.
+                let span = SIMD2<Float>(v.normal.x == 0 ? size.x : size.z,
+                                        v.normal.y == 0 ? size.y : size.z)*0.5
+                let offset = SIMD2<Float>(sin(center.z*7),cos(center.x*9+center.z))*0.5+0.5
+                uv = uv*span + offset*(1-span)
+            }
             faces[finish, default: []].append(.init(position: center + v.position*size*0.5,
-                                                    normal: v.normal, uv: v.uv))
+                                                    normal: v.normal, uv: uv))
         }
     }
 
@@ -290,7 +297,11 @@ struct HomeBuilder {
         for finish in HomeFinish.allCases {
             guard let list = faces[finish] else { continue }
             let contacts = finish == .paving ? solids.filter { $0.low.y < 0.1 && $0.high.y > 0.05 } : []
-            guard let material = finish.material(sheltered: sheltered,contacts: contacts,poolPhase: poolPhase) else { throw HomeCheckError.failed("mesh group \(registry.count)") }
+            // All 42 collar poses sample exactly the clamped corner texel.
+            // Preserve full linen maps on furniture and any future UV-mapped pose.
+            let corner = finish == .linen && list.allSatisfy { $0.uv == .zero }
+            guard let material = try finish.material(sheltered: sheltered, contacts: contacts,
+                poolPhase: poolPhase, singleTexel: corner) else { throw HomeCheckError.failed("mesh group \(registry.count)") }
             var offset = 0
             while offset < list.count {
                 if materials.count == SceneMesh.materialLimit || vertices.count + 3 > SceneMesh.vertexLimit {

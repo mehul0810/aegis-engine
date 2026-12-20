@@ -63,7 +63,7 @@ The stair and pool transitions use authored support surfaces. The partner can fo
 
 The [raster skylight](../adr/0132-snapshot-metal-library-artifact.md) changes with weather. The sample derives roughness and tangent-space relief from seven procedural finishes. The pool and walnut have a clearcoat layer. Reflected sky uses the blocker approximation, without general scene reflections or water transmission. The leaf surfaces have curved shading normals. The pool combines five periodic wave components with a 192 × 192 tangent normal map for each of eight phases. The coating follows the geometric normal while the sky occlusion proxy follows the detail normal. Their highlights can diverge. The partner captures are fixed inspection cameras. A regression compares the actual sole vertices of each standing figure with all four greeting poses.
 
-The front studies use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). No external meshes or photographs ship with the sample.
+The front studies use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). The mesh geometry is original. The surface and sky sources are listed below.
 
 Production human and landscape assets, full moving-surface history, whole-property weather, general NPC navigation and sustained display testing remain open. Follow the [physical capture contract](physical-mac-performance-capture.md) before making cadence claims.
 
@@ -96,7 +96,7 @@ tree](../adr/0221-scene-trace.md).
 
 ## Palm assets and daylight
 
-Four stable instances share two original, metric Blender exports. The near
+Four garden instances share two original, metric Blender exports. The near
 model has 416 separate leaflets and 1,000 triangles. The 200-triangle version
 uses continuous blades. Selection uses eye distance below 14 metres for the
 near mesh. Both packs remain resident. This discrete switch can pop and
@@ -148,3 +148,49 @@ and covered reflected sky and checks the legacy path without a skylight.
 ```sh
 swift test -j 2 --filter SceneEnvironmentTests.testReflectedSkyUsesBlockerSilhouetteAndRestoresClearPane
 ```
+
+## Photographic surfaces and neighborhood
+
+The sample uses three assets under [Poly Haven's CC0 license](https://polyhaven.com/license).
+Only the packed runtime derivatives ship. No network access is needed to play.
+
+| Asset | Author | Use |
+| --- | --- | --- |
+| [Leafy Grass](https://polyhaven.com/a/leafy_grass) | Charlotte Baglioni | Lawn with a green tint and baked planting contact |
+| [Concrete Floor 01](https://polyhaven.com/a/concrete_floor_01) | Rob Tuytel | Individually cropped approach slabs |
+| [J&E Gray Park](https://polyhaven.com/a/je_gray_park) | Greg Zaal | Daylight background from the 1K Radiance HDR |
+
+Both surface captures cover two metres per side. The diffuse planes are
+sRGB. The linear normal and roughness planes use the house tangent frame
+and a dielectric metalness of zero. Normal strength and tint are artistic
+choices. These are not measured BRDFs. The daylight backdrop uses a fixed
+exposure and shoulder. It does not drive the scene lighting. Neighboring
+houses, road and curbs are decorative geometry outside the walkable area.
+The trace reference omits those meshes and the panorama. The two palms
+across the road use the near mesh throughout. The original four inside
+the garden retain their distance-based selection.
+
+For legacy textured snapshots with a skylight, both SDR and HDR paths
+fade undersampled synthetic grain to its mean over a half to one cell
+footprint. This keeps the sky from acquiring unfiltered noise. The shader
+bindings and ABI remain unchanged. To stay within 64 MiB of logical renderer
+resources, the sample stores only the clamped corner texel for linen groups
+whose UVs are all zero. UV-mapped furniture still uses the complete weave.
+
+To reproduce the cook with FFmpeg 9.0.2 and Python 3, put the original
+1K JPG diffuse, GL normal and roughness files from each texture page
+and the 1K HDR in a local directory. The script lists the seven expected
+filenames and pins their SHA-256 hashes. Give it a fresh output path.
+
+```sh
+out=$(mktemp -d)
+python3 Scripts/cook-house-surfaces.py "$inputs" "$out/cooked" || exit 1
+for name in meadow aggregate park; do
+  cmp "$out/cooked/$name.surface" "Samples/NativeWindow/HouseFixtures/$name.surface" || exit 1
+done
+```
+
+The residential check rejects changed and truncated bytes, reloads each
+valid resource and verifies that removing the neighborhood changes both
+the approach and gate views. Restoring it must reproduce the original pixels.
+``street.png`` looks back across the street from inside the gate.

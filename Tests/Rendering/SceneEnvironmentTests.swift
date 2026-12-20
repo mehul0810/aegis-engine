@@ -16,7 +16,8 @@ final class SceneEnvironmentTests: XCTestCase {
         let rowBytes = 256
 
         init(device: any MTLDevice, normal: SIMD3<Float> = [0, 0, 1], pbr: Bool = false,
-             mask: UInt8? = nil, budget: SceneSnapshotRendererBudget = .standard) throws {
+             mask: UInt8? = nil, baseColor: SceneMesh.BaseColor? = nil,
+             budget: SceneSnapshotRendererBudget = .standard) throws {
             let vertices = [
                 SceneMesh.Vertex(position: [-2, -2, 0], normal: normal),
                 SceneMesh.Vertex(position: [2, -2, 0], normal: normal),
@@ -26,7 +27,7 @@ final class SceneEnvironmentTests: XCTestCase {
                 try XCTUnwrap(SceneMesh.LinearTexture(width: 1, height: 1, rgba: [0, 255, 0, alpha]))
             }
             let mesh = try XCTUnwrap(SceneMesh(vertices: vertices, indices: [0, 1, 2],
-                                               linearColor: [0.5, 0.5, 0.5],
+                                               linearColor: [0.5, 0.5, 0.5], baseColor: baseColor,
                                                metallicRoughness: pbr ? .init(metallic: 0, roughness: 0.9) : nil,
                                                metallicRoughnessMap: map))
             renderer = try SceneSnapshotRenderer(device: device, color: .rgba16Float,
@@ -220,6 +221,26 @@ final class SceneEnvironmentTests: XCTestCase {
             XCTAssertEqual(hazy[channel], expected, accuracy: 0.003)
             XCTAssertEqual(clear[channel], neutral[channel], accuracy: 0.001)
         }
+    }
+
+    func testTexturedSkyFiltersSubpixelGrainAndRestoresLegacy() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let white = try XCTUnwrap(SceneMesh.BaseColor(width:1, height:1, rgba:[255,255,255,255]))
+        let harness = try Harness(device: device, baseColor: white)
+        let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [1,1,1], ground: .zero))
+        let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0,
+            wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false, skylight: sky))
+        let plain = try snapshot(origin: origin, views: [camera])
+        let filtered = try snapshot(origin: origin, views: [camera], atmospheres: [id(1): atmosphere])
+        let baseline = try harness.render(plain, view:id(1)).0
+        let rgb = try harness.render(filtered, view:id(1)).0
+        // A center pixel spans many grain cells. Zero direct light leaves
+        // only the white texture, half tint, ambient term and mean gain.
+        for i in 0..<3 { XCTAssertEqual(rgb[i], 0.5 * 0.4 * 0.985, accuracy:0.001) }
+        XCTAssertNotEqual(baseline, rgb)
+        XCTAssertEqual(try harness.render(plain, view:id(1)).0, baseline)
     }
 
     func testSnapshotSkylightUsesFilteredOffsetsAndRestoresFallback() throws {

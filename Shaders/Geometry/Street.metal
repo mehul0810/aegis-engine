@@ -364,13 +364,20 @@ static float3 snapshot_haze(float3 lit, float meters, constant float4 *environme
 }
 
 static float4 shade_street(Varying in, constant Camera &camera, bool hdr, float3 sampledColor,
-                           float sunVisibility, constant float4 *environment = nullptr) {
+                           float sunVisibility, constant float4 *environment = nullptr,
+                           bool filterGrain = false) {
     const float3 light = directionalLightDirection(camera, float3(-0.64, 0.74, 0.33));
     const float3 lightRadiance = directionalLightRadiance(camera, float3(1.0f));
     float3 n = normalize(in.normal);
     float diffuse = max(0.0, dot(n, light));
     float noise = fract(sin(dot(floor(in.grainXZ * 120.0), float2(17.331, 89.137))) * 4317.15);
     float grain = in.material < 1.5 ? mix(0.87, 1.10, noise) : 1.0;
+    // A mip-filtered color map can still shimmer when the synthetic grain
+    // beneath it is subpixel. Converge to the mean of its uniform distribution.
+    if (filterGrain && in.material < 1.5f) {
+        float2 footprint = fwidth(in.grainXZ * 120.f);
+        grain = mix(grain, 0.985f, smoothstep(0.5f, 1.f, max(footprint.x, footprint.y)));
+    }
     float3 base = in.color.rgb * sampledColor * grain;
     if (environment) base *= 1.0f - 0.3f * environment[0].z * saturate(n.y);
     float3 v = normalize(environment && environment[0].x > 0 ? -in.eyeRelative : camera.eye.xyz - in.world);
@@ -439,13 +446,15 @@ fragment float4 street_snapshot_fragment_textured(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]],
         texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
-    return shade_street(in, camera, false, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment);
+    return shade_street(in, camera, false, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment,
+                        (uint(environment[0].y) & 2048u) != 0);
 }
 fragment float4 street_snapshot_fragment_textured_hdr(
         Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]],
         texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]]) {
-    return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment);
+    return shade_street(in, camera, true, baseColor.sample(materialSampler, in.uv).rgb, 1.0f, environment,
+                        (uint(environment[0].y) & 2048u) != 0);
 }
 
 #else

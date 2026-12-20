@@ -10,7 +10,7 @@ final class HomeScene {
     typealias ID = SceneRenderIdentifier
     var meshes = [SceneRenderMesh]()
     let walk: HomeWalk
-    private let vault, shell, front, left, right: [ID]
+    private let surroundings, vault, shell, front, left, right: [ID]
     private let broadleaf: ID
     private let understory: [ID]
     private let planter, palmNear, palmFar: ID
@@ -62,6 +62,9 @@ final class HomeScene {
         // Decorative meshes clip the camera only. Keep the saved walking space compatible.
         walk = try HomeWalk(solids: house.solids + garden.solids + trunks)
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
+        var street = HomeBuilder()
+        street.neighborhood()
+        surroundings = try street.append(to: &meshes)
         var background = HomeBuilder()
         background.daylightVault()
         vault = try background.append(to: &meshes)
@@ -180,7 +183,7 @@ final class HomeScene {
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
                   indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
-                  grasses: Bool = true, reflectedSky: Bool = true) -> RenderSceneSnapshot? {
+                  grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
@@ -226,6 +229,7 @@ final class HomeScene {
             }
         }
         add(shell)
+        if backdrop && neighborhood { add(surroundings) }
         if backdrop && !rain && !night { add(vault) }
         if backdrop && grasses {
             func plant(_ mesh: ID, _ number: Int, _ root: HomePoint, _ radius: Float, _ yaw: Float) {
@@ -235,6 +239,13 @@ final class HomeScene {
                     scale: HomePoint(repeating:radius))!
                 instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:mesh,
                                        previousPose:pose,currentPose:pose))
+            }
+            if neighborhood {
+                plant(palmNear,780,[-6.48,0,26.25],1.14,1.4)
+                plant(palmNear,781,[6.48,0,26.25],1,1.0)
+                for i in 0..<3 {
+                    plant(broadleaf,782+i,[Float(i)*1.75+0.6,0,27.45],1.24+Float(i)*0.13,Float(i)*1.7)
+                }
             }
             for (i, bed) in HomeBorder.plants.enumerated() {
                 plant(understory[i%2],730+i,bed.root,bed.radius,bed.seed*1.31)

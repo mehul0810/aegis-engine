@@ -112,6 +112,12 @@ extension HomeScene {
 
     func verify(uhd: Bool, frontMovie: Bool = false) async throws {
         if !frontMovie {
+            for surface in HomeSurface.allCases {
+                var damaged = try surface.load()
+                damaged[0] ^= 1
+                guard !surface.accepts(damaged), !surface.accepts(damaged.dropLast()),
+                      surface.accepts(try surface.load()) else { throw HomeCheckError.failed("surface recovery") }
+            }
             try verifyGreetingContact()
             try HomeScene().walk.verifyCompanion()
             try await exercise()
@@ -127,10 +133,10 @@ extension HomeScene {
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
                     indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
-                    grasses: Bool = true, reflectedSky: Bool = true) throws -> Data {
+                    grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
                                        indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly,
-                                       grasses: grasses, reflectedSky: reflectedSky) else { throw HomeCheckError.failed("snapshot") }
+                                       grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -210,7 +216,19 @@ extension HomeScene {
         walk.state.player = [-3.4,0.66,17.9]
         walk.state.yaw = atan2(Float(3.4),12.5)
         walk.state.pitch = 0.113
-        captures.append(("approach",try render()))
+        let approach = try render()
+        guard try render(neighborhood:false) != approach, try render() == approach else {
+            throw HomeCheckError.failed("street visibility or recovery")
+        }
+        captures.append(("approach",approach))
+        walk.state.player = [0,0,13.8]
+        walk.state.yaw = .pi
+        walk.state.pitch = 0.04
+        let street = try render()
+        guard try render(neighborhood:false) != street, try render() == street else {
+            throw HomeCheckError.failed("gate visibility or recovery")
+        }
+        captures.append(("street",street))
         walk.state = HomeState()
         walk.state.thirdPerson = true
         captures.append(("hero",try render()))
