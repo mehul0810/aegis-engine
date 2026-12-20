@@ -27,7 +27,11 @@ locked. Multiple operations do not form an atomic game tick.
 - [Vehicles](../../Sources/Physics/Swift/VehicleController.swift) sample four
   stationary or kinematic road contacts and validate the cumulative chassis
   velocity before applying any wheel impulses. The consumer supplies road
-  friction. Virtual character floor snap is adjustable independently of slope
+  friction as one value or per supporting ray via `frictionAtContact`.
+  Sample an immutable road state. Invalid values outside 0...4, nonfinite
+  values and thrown errors abort the tick before drivetrain or chassis
+  changes. These are contact coefficients, not a calibrated wet tire model.
+  Virtual character floor snap is adjustable independently of slope
   and stair limits. Seat clearance tests solid bodies, excluding virtual actors.
 - [Ragdolls](../../Sources/Physics/Swift/RagdollSkeleton.swift) use a parent-first
   tree of 2 to 64 caller-owned bodies with swing and twist limits. Close the

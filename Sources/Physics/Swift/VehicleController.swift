@@ -36,8 +36,21 @@ public struct VehicleController: Sendable {
     public mutating func apply(in world: PhysicsWorld, chassis: PhysicsBody, seconds: Float,
                                input: WheelDrivetrain.Input, friction: Float,
                                lateralResistance: Float) throws -> Int {
+        guard friction.isFinite, (0...4).contains(friction) else { throw PhysicsError.invalidInput }
+        return try apply(in: world, chassis: chassis, seconds: seconds, input: input,
+                         frictionAtContact: { _ in friction }, lateralResistance: lateralResistance)
+    }
+
+    /// Resolve grip independently at each supporting ray hit, in wheel order.
+    /// Sample a consistent surface snapshot without mutating the world. Return
+    /// a coefficient in 0...4, capped by the tire, or throw to abort this tick
+    /// before any wheel state or chassis impulses are committed.
+    @discardableResult
+    public mutating func apply(in world: PhysicsWorld, chassis: PhysicsBody, seconds: Float,
+                               input: WheelDrivetrain.Input,
+                               frictionAtContact: (PhysicsRayHit) throws -> Float,
+                               lateralResistance: Float) throws -> Int {
         guard seconds.isFinite, (0.001...0.05).contains(seconds),
-              friction.isFinite, (0...4).contains(friction),
               lateralResistance.isFinite, (0...1_000_000).contains(lateralResistance) else {
             throw PhysicsError.invalidInput
         }
@@ -59,9 +72,11 @@ public struct VehicleController: Sendable {
             guard let hit = contact, hit.distance > 0, -simd_dot(down, hit.normal) >= 0.5 else {
                 guard nextWheels[index].drivetrain.step(seconds: seconds, input: controls,
                     normal: -down, forward: heading, relativeVelocity: .zero,
-                    normalLoad: 0, friction: friction) != nil else { throw PhysicsError.invalidInput }
+                    normalLoad: 0, friction: 0) != nil else { throw PhysicsError.invalidInput }
                 continue
             }
+            let friction = try frictionAtContact(hit)
+            guard friction.isFinite, (0...4).contains(friction) else { throw PhysicsError.invalidInput }
             let alignment = -simd_dot(down, hit.normal)
             let projected = heading - hit.normal * simd_dot(heading, hit.normal)
             guard simd_length_squared(projected) > 0.000001 else { throw PhysicsError.invalidInput }

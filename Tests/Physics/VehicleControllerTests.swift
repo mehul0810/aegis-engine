@@ -2,7 +2,7 @@ import AegisPhysics
 import XCTest
 
 final class VehicleControllerTests: XCTestCase {
-    private func run(friction: Float, steering: Float, brake: Bool) throws -> SIMD3<Float> {
+    private func fixture() throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
         let world = try PhysicsWorld(maxBodies: 2)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [100, 0.5, 100], motion: .stationary)
         let chassis = try world.createBox(position: [0, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],
@@ -17,7 +17,12 @@ final class VehicleControllerTests: XCTestCase {
             return try XCTUnwrap(VehicleController.Wheel(mount: position, suspension: suspension,
                                                         drivetrain: drive, steers: index >= 2, driven: true))
         }
-        var vehicle = try XCTUnwrap(VehicleController(wheels: wheels))
+        return (world, chassis, try XCTUnwrap(VehicleController(wheels: wheels)))
+    }
+
+    private func run(friction: Float, steering: Float, brake: Bool) throws -> SIMD3<Float> {
+        let (world, chassis, initial) = try fixture()
+        var vehicle = initial
         for tick in 0..<360 {
             let braking = brake && tick >= 180
             let input = WheelDrivetrain.Input(throttle: braking ? 0 : 1, brake: braking ? 1 : 0, steering: steering)
@@ -26,6 +31,58 @@ final class VehicleControllerTests: XCTestCase {
             try world.step(seconds: 1.0 / 60)
         }
         return try world.transform(of: chassis).position
+    }
+
+    func testSplitGripChangesAccelerationAndMirrorsYaw() throws {
+        func launch(left: Float, right: Float) throws -> (speed: Float, yaw: Float) {
+            let (world, chassis, initial) = try fixture()
+            var vehicle = initial
+            // The first tick spins up the wheels. The second transfers torque to the road.
+            for _ in 0..<2 {
+                let count = try vehicle.apply(in: world, chassis: chassis, seconds: 1.0 / 60,
+                    input: .init(throttle: 1), frictionAtContact: { $0.position.x < 0 ? left : right },
+                    lateralResistance: 2_000)
+                XCTAssertEqual(count, 4)
+                try world.step(seconds: 1.0 / 60)
+            }
+            let center = try world.transform(of: chassis).position
+            let a = try world.velocity(at: center - SIMD3<Float>(1, 0, 0), of: chassis)
+            let b = try world.velocity(at: center + SIMD3<Float>(1, 0, 0), of: chassis)
+            return ((a.z + b.z) / 2, (a.z - b.z) / 2)
+        }
+        let dry = try launch(left: 1, right: 1)
+        let wet = try launch(left: 0.05, right: 0.05)
+        let leftDry = try launch(left: 1, right: 0.05)
+        let rightDry = try launch(left: 0.05, right: 1)
+        XCTAssertGreaterThan(dry.speed, leftDry.speed)
+        XCTAssertGreaterThan(leftDry.speed, wet.speed)
+        XCTAssertEqual(leftDry.speed, rightDry.speed, accuracy: 0.0001)
+        XCTAssertEqual(dry.yaw, 0, accuracy: 0.0001)
+        XCTAssertGreaterThan(leftDry.yaw, 0.001)
+        XCTAssertEqual(leftDry.yaw, -rightDry.yaw, accuracy: 0.0001)
+    }
+
+    func testBadLastSurfaceSampleAbortsWholeTickAndAllowsRetry() throws {
+        let (world, chassis, initial) = try fixture()
+        var vehicle = initial
+        let center = try world.transform(of: chassis).position
+        for invalid in [Float.nan, .infinity, -0.01, 4.01] {
+            var samples = 0
+            XCTAssertThrowsError(try vehicle.apply(in: world, chassis: chassis, seconds: 1.0 / 60,
+                input: .init(throttle: 1), frictionAtContact: { _ in
+                    samples += 1
+                    return samples == 4 ? invalid : 1
+                }, lateralResistance: 2_000)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+            }
+            XCTAssertEqual(samples, 4)
+            XCTAssertTrue(vehicle.wheels.allSatisfy { $0.drivetrain.angularVelocity == 0 })
+            XCTAssertEqual(try world.velocity(at: center, of: chassis), .zero)
+        }
+        XCTAssertEqual(try vehicle.apply(in: world, chassis: chassis, seconds: 1.0 / 60,
+            input: .init(throttle: 1), frictionAtContact: { _ in 1 }, lateralResistance: 2_000), 4)
+        XCTAssertTrue(vehicle.wheels.allSatisfy { $0.drivetrain.angularVelocity > 0 })
+        XCTAssertGreaterThan(try world.velocity(at: center, of: chassis).y, 0)
     }
 
     func testDryWetSteeringAndBrakingReplay() throws {
