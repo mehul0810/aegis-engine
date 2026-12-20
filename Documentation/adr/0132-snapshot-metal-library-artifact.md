@@ -292,3 +292,14 @@ with the matching manifest. ABI 14 artifacts use the usual source fallback.
 The [Courtyard House](../development/courtyard-house.md) opts in. The
 snapshot renderer tests exercise a grazing light with channel-dependent
 diffusion and a glass layer with a blue reflection in front and behind it.
+
+### Mapped material replay
+
+The hosted 960 × 540 Courtyard replay detected a reset mismatch at (545, 213)
+on the rear timber screen. The mapped fragment still inferred texture
+footprints from neighbouring fragments. It now computes the UV gradients
+on the current triangle once for colour, metallic-roughness and normal
+sampling, as the skin path already does. Entry points, vertex outputs and
+bindings are unchanged. ABI 15 still applies. Rebuild the optional library
+against the updated source and library pins. The whole-frame byte equality
+check remains the regression test.

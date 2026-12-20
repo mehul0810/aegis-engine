@@ -2098,13 +2098,15 @@ fragment float4 street_fragment_material_mapped(Varying in [[stage_in]], constan
 }
 
 fragment float4 street_snapshot_fragment_material_mapped(
-        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
         constant float4 *environment [[buffer(2)]],
         constant float4 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
         texture2d<float> metallicRoughness [[texture(1)]], texture2d<float> normalMap [[texture(2)]],
         sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
-    return shade_mapped(in, camera, factors, baseColor, metallicRoughness, normalMap, materialSampler, 1.0f,
-                        float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
+    // Keep all three maps on this triangle's footprint, including at thin edges.
+    float4 gradients = surface.gradients();
+    return shade_mapped(surface.center(), camera, factors, baseColor, metallicRoughness, normalMap, materialSampler, 1.0f,
+                        float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer, &gradients);
 }
 
 // Filter coverage instead of normal direction, and shade the discrete

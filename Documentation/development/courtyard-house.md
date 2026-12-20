@@ -451,10 +451,12 @@ contribution required from the deck fill. Restoring the lights must reproduce
 the whole image byte for byte. This checks that the path contributes to
 the subject. It cannot grade realism.
 
-In the snapshot renderer, the textured metallic-roughness fragment without
-normal or factor maps now uses the same explicit UV gradients as the skinned
-material path. Interpolating on the current triangle keeps the mip footprint
-local to narrow leaves. The entrance reset in `--residential-temporal-check`
+The snapshot renderer uses the same explicit UV gradients for textured
+metallic-roughness materials with or without normal and factor maps.
+Interpolating on the current triangle keeps the mip footprint local to
+narrow leaves and timber slats. The living room reset in `--residential-check`
+covers the mapped rear screen through glass after the portrait camera cuts.
+The entrance reset in `--residential-temporal-check`
 exercises this case with the scanned plant in front of the timber screen.
 A mismatch in HDR colour or depth before scaling fails the run even if the
 two final SDR images look the same.

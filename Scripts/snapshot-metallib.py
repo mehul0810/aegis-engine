@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("Shaders/Geometry/Street.metal")
-SOURCE_SHA256 = "ebf4afd998c625b458dd3990b1e55c04b633d4fba5e239c8e9f6ea6663562606"
+SOURCE_SHA256 = "aee5b4577692a7323fe160f548bf37102f627a2f5f9bef909bec5485f2af639c"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 TARGET = "air64-apple-macos14.0"
