@@ -67,6 +67,8 @@ jobs:
       - run: swift --version
       - run: python3 Scripts/check-security-policy.py
       - run: swift build -c release
+      - name: Check demo arguments and Courtyard House on Metal
+        run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources
@@ -130,8 +132,6 @@ jobs:
         run: bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
       - name: Check asset tool version handling
         run: python3 Scripts/test-asset-regression-tool-versions.py
-      - name: Check demo arguments and Courtyard House on Metal
-        run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check image probe reference and sampling inputs
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --ibl-image-sampling-report > /dev/null

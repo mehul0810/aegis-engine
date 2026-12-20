@@ -368,8 +368,11 @@ class DemoArgumentsTest(unittest.TestCase):
         from courtyard_quality import check_route, inspect_small, SMALL
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
-            result = subprocess.run([str(DEMO), "--residential-check"], check=True, env=env,
+            result = subprocess.run([str(DEMO), "--residential-check"], env=env,
                                     capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0,
+                             f"{len(list(Path(directory).glob('*.png')))} captures written\n"
+                             f"{result.stdout[-1200:]}\n{result.stderr[-1200:]}")
             self.assertIn("Home route passed", result.stdout)
             self.assertIn("16 frames with readback", result.stdout)
             for name in ("poolTrace", "frontTrace", "hero", "garden", "parking", "evening", "living", "rain",
