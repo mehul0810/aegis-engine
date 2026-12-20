@@ -13,6 +13,8 @@ parent directory that you control. The example leaves the two complete
 projects in that directory for inspection.
 
 ```sh
+(
+set -eu
 engine="$PWD"
 swift build -c release -j 2 --product aegis-scene
 cli="$(swift build -c release --show-bin-path)/aegis-scene"
@@ -20,11 +22,16 @@ work="$(mktemp -d)"
 cd "$work"
 python3 "$engine/Scripts/create-clean-room-game.py" Drive --scene-cli "$cli" \
   --recipe "$(cat "$engine/Examples/CleanRoomGame/Recipe/drive.json")"
+python3 "$engine/Scripts/create-clean-room-game.py" Drive --verify --scene-cli "$cli" \
+  --recipe "$(cat "$engine/Examples/CleanRoomGame/Recipe/drive.json")"
 "$cli" validate Drive/Sources/CleanRoomGame/scene.json --assets Drive/assets.json --format json
 swift run --package-path Drive --force-resolved-versions -c release -j 2 CleanRoomGame
 python3 "$engine/Scripts/create-clean-room-game.py" Near --scene-cli "$cli" \
   --recipe '{"schemaVersion":1,"goalZMeters":-12}'
+python3 "$engine/Scripts/create-clean-room-game.py" Near --verify --scene-cli "$cli" \
+  --recipe '{"schemaVersion":1,"goalZMeters":-12}'
 swift run --package-path Near --force-resolved-versions -c release -j 2 CleanRoomGame
+)
 ```
 
 The supported brief is “enter the vehicle, drive down the lane and reach a
@@ -43,6 +50,24 @@ the marker as its goal, walks 45 steps, holds interact for 12 steps and drives
 for 360 steps. The JSON result reports the first arrival, driving state and
 goal. Both drives should finish all 417 steps, and the closer goal should
 have a smaller `arrivalStep`.
+
+## Verify before the first build
+
+Run `--verify` with the original recipe, trusted checkout and scene CLI.
+The generator stages a fresh copy in the trusted parent directory and
+compares every file, including the manifest, lock and receipt. It does
+not run SwiftPM or execute files from the project. Success returns
+`status: verified` and the reproduced provenance. The verification is for
+an exclusively owned, pristine directory at the time of comparison.
+It cannot protect against a concurrent writer or later modification.
+
+The subshell stops on failure before running a rejected manifest.
+Missing, changed, symlinked, hard-linked or unexpected entries fail verification. This
+includes build output and intentional edits. Preserve the existing project
+and regenerate under another name to compare changes. For
+`template.unreviewed_lock`, restore a trusted checkout of the generator and
+both templates. Never repair a failed comparison by running the submitted
+manifest. Keep the source checkout and original brief under your control.
 
 ## Rejection and recovery
 

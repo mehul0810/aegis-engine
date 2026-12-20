@@ -20,6 +20,9 @@ TEMPLATE = CONSUMER / "Recipe"
 SCENE = EXAMPLES / "SceneDocumentConsumer"
 SOURCES = Path("Sources/CleanRoomGame")
 ORIGIN = 1_000_000_000_000
+# The reviewed lock also binds Package.swift through SwiftPM's originHash.
+# Refresh only with a reviewed recipe update and a real resolved build.
+RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
 
 
 def recipe(raw):
@@ -44,20 +47,25 @@ def json_bytes(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def read_file(path, maximum=16384):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def read_file(path, maximum=16384, *, directory=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("template.expected_regular_file")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (directory is not None and info.st_nlink != 1):
+            raise ValueError("template.expected_regular_file" if directory is None
+                             else "verification.unreadable_or_unsafe_entry")
         data = source.read(maximum + 1)
     if not 0 < len(data) <= maximum:
-        raise ValueError("template.invalid_file_size")
+        raise ValueError("template.invalid_file_size" if directory is None else "verification.changed_file")
     return data
 
 
 def checked_pins(root):
     manifest = read_file(root / "Package.swift")
-    lock = json.loads(read_file(root / "Package.resolved"))
+    raw = read_file(root / "Package.resolved")
+    if hashlib.sha256(raw).hexdigest() != RECIPE_LOCK_SHA256:
+        raise ValueError("template.unreviewed_lock")
+    lock = json.loads(raw)
     try:
         pins = {pin["identity"]: pin["state"]["revision"] for pin in lock["pins"]}
         if (lock["version"] == 3 and lock["originHash"] == hashlib.sha256(manifest).hexdigest()
@@ -80,12 +88,39 @@ def publish(staged, name):
         raise OSError(number, os.strerror(number))
 
 
-def create(name, spec, cli):
+def verify_project(name, staged):
+    """Compare the pristine tree without following links or running any project code."""
+    def compare(parent, leaf, expected):
+        fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            # Only the trusted, newly generated tree determines the walk and its depth.
+            remaining = {p.name: p for p in expected.iterdir()}
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    source = remaining.pop(entry.name, None)
+                    if source is None:
+                        raise ValueError("verification.unexpected_entry")
+                    if source.is_dir():
+                        compare(fd, entry.name, source)
+                    elif read_file(entry.name, directory=fd) != read_file(source):
+                        raise ValueError("verification.changed_file")
+            if remaining:
+                raise ValueError("verification.missing_entry")
+        finally:
+            os.close(fd)
+
+    try:
+        compare(None, name, staged)
+    except OSError:
+        raise ValueError("verification.unreadable_or_unsafe_entry") from None
+
+
+def create(name, spec, cli, *, verify=False):
     if sys.platform != "darwin":
         raise ValueError("host.requires_macos")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", name):
         raise ValueError("destination.expected_simple_leaf_name")
-    if os.path.lexists(name):
+    if not verify and os.path.lexists(name):
         raise FileExistsError
     if not cli.is_file() or not os.access(cli, os.X_OK):
         raise ValueError("tool.expected_aegis_scene_executable")
@@ -129,7 +164,10 @@ def create(name, spec, cli):
         receipt = {"schemaVersion": 1, "scope": "engine_owned_headless_drive",
                    "pins": pins, "filesSHA256": hashes}
         (root / "provenance.json").write_bytes(json_bytes(receipt))
-        publish(root, name)
+        if verify:
+            verify_project(name, root)
+        else:
+            publish(root, name)
         return receipt
 
 
@@ -138,9 +176,11 @@ def main():
     parser.add_argument("destination", help="New project name in this directory, e.g. Drive")
     parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20}')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
+    parser.add_argument("--verify", action="store_true",
+                        help="Compare an unbuilt project with fresh generation. Do not publish or execute it.")
     args = parser.parse_args()
     try:
-        result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve())
+        result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(), verify=args.verify)
     except FileExistsError:
         code = "destination.exists_choose_an_unused_name"
     except subprocess.TimeoutExpired:
@@ -152,7 +192,7 @@ def main():
     except OSError as error:
         code = f"filesystem.error_{error.errno}"
     else:
-        print(json_bytes({"status": "created", **result}).decode(), end="")
+        print(json_bytes({"status": "verified" if args.verify else "created", **result}).decode(), end="")
         return
     print(json.dumps({"status": "failed", "code": code}))
     sys.exit(1)

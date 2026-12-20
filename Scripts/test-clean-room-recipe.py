@@ -24,16 +24,49 @@ def require(value, message):
         raise SystemExit(message)
 
 
+def check_template_lock(root):
+    checked = runpy.run_path(str(CREATE))["checked_pins"]
+    copy = root / "Template"
+    copy.mkdir()
+    manifest = (BRIEF.parent / "Package.swift.in").read_bytes()
+    lock = (BRIEF.parent / "Package.resolved.in").read_bytes()
+    (copy / "Package.swift").write_bytes(manifest)
+    path = copy / "Package.resolved"
+    path.write_bytes(lock)
+    pins = checked(copy)
+    for change in (
+        lock.replace(b"untoldengine", b"wrongowner"),
+        lock.replace(b'"state" : {', b'"state" : {"branch":"main",', 1),
+        lock.replace(b'"version" : 3', b'"version":2,"version" : 3'),
+        lock.replace(pins["joltphysics"].encode(), b"1" * 40),
+    ):
+        require(change != lock, "Tamper control no longer targets a lock field")
+        path.write_bytes(change)
+        try:
+            checked(copy)
+        except ValueError:
+            continue
+        raise SystemExit("Unreviewed template lock accepted")
+    path.write_bytes(lock)
+    require(checked(copy) == pins, "Corrected template refused")
+
+
 def run(root, cli):
-    def generate(name, spec, failure=None, tool=cli):
-        child = subprocess.run([sys.executable, CREATE, name, "--scene-cli", tool, "--recipe", spec],
+    check_template_lock(root)
+
+    def generate(name, spec, failure=None, tool=cli, verify=False):
+        command = [sys.executable, CREATE, name, "--scene-cli", tool, "--recipe", spec]
+        if verify:
+            command.append("--verify")
+        child = subprocess.run(command,
                                cwd=root, capture_output=True, timeout=10)
         report = json.loads(child.stdout)
         if failure:
             require(child.returncode == 1 and report.get("status") == "failed"
                     and report.get("code", "").startswith(failure), f"Unexpected rejection: {report}")
         else:
-            require(child.returncode == 0 and report.get("status") == "created", f"Generation failed: {report}")
+            expected = "verified" if verify else "created"
+            require(child.returncode == 0 and report.get("status") == expected, f"Generation failed: {report}")
         return report
 
     brief = BRIEF.read_text()
@@ -42,6 +75,8 @@ def run(root, cli):
     report = generate("Drive", brief)
     generation = time.monotonic() - started
     require(report == generate("Replay", brief), "Identical recipe returned different provenance")
+    verified = dict(report, status="verified")
+    require(verified == generate("Drive", brief, verify=True), "Pre-build verification changed provenance")
     files = {p.relative_to(project): p.read_bytes() for p in project.rglob("*") if p.is_file()}
     replay = root / "Replay"
     require(files == {p.relative_to(replay): p.read_bytes() for p in replay.rglob("*") if p.is_file()},
@@ -73,6 +108,45 @@ def run(root, cli):
     generate("Near", brief, "scene.edit_v1_failed", "/usr/bin/false")
     require(all((project / k).read_bytes() == v for k, v in files.items()), "Original project changed")
     generate("Near", '{"schemaVersion":1,"goalZMeters":-12}')
+    generate("Near", brief, "verification.changed_file", verify=True)
+    generate("Link", brief, "verification.unreadable_or_unsafe_entry", verify=True)
+    # Compare against trusted regeneration, even if a changed project
+    # updates its own receipt. Never execute a submitted manifest.
+    swift = replay / "Package.swift"
+    changed = b"// unrelated project\n"
+    swift.write_bytes(changed)
+    receipt = json.loads((replay / "provenance.json").read_bytes())
+    receipt["filesSHA256"]["Package.swift"] = hashlib.sha256(changed).hexdigest()
+    (replay / "provenance.json").write_text(json.dumps(receipt))
+    generate("Replay", brief, "verification.changed_file", verify=True)
+    require(swift.read_bytes() == changed, "Verification overwrote changed input")
+    for name in ("Package.swift", "provenance.json"):
+        (replay / name).write_bytes(files[Path(name)])
+    sources = replay / "Sources"
+    sources.rename(root / "Hold")
+    generate("Replay", brief, "verification.missing_entry", verify=True)
+    sources.symlink_to(root / "Hold", target_is_directory=True)
+    generate("Replay", brief, "verification.unreadable_or_unsafe_entry", verify=True)
+    sources.unlink()
+    os.mkfifo(sources)
+    generate("Replay", brief, "verification.unreadable_or_unsafe_entry", verify=True)
+    sources.unlink()
+    (root / "Hold").rename(sources)
+    alias = root / "Shared.swift"
+    os.link(swift, alias)
+    generate("Replay", brief, "verification.unreadable_or_unsafe_entry", verify=True)
+    alias.unlink()
+    require(verified == generate("Replay", brief, verify=True), "Hardlink recovery failed")
+    swift.rename(alias)
+    swift.symlink_to(alias)
+    generate("Replay", brief, "verification.unreadable_or_unsafe_entry", verify=True)
+    swift.unlink()
+    alias.rename(swift)
+    extra = (replay / SCENE).with_name("Unlisted.swift")
+    extra.write_text("// extra source")
+    generate("Replay", brief, "verification.unexpected_entry", verify=True)
+    extra.unlink()
+    require(verified == generate("Replay", brief, verify=True), "Pre-build recovery failed")
 
     # A replaced template leaf must fail immediately even if its target exists or blocks.
     read_file = runpy.run_path(str(CREATE))["read_file"]
