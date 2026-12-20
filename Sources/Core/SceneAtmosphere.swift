@@ -4,6 +4,17 @@ import simd
 /// A homogeneous, view-wide atmosphere in linear RGB. It does not encode a sky,
 /// precipitation, shadowing or spatially varying volumes.
 public struct SceneAtmosphere: Equatable, Sendable {
+    /// Optional incident radiance gradient for snapshot raster PBR. Independent of fog density.
+    public struct Skylight: Equatable, Sendable {
+        public let zenith, ground: SIMD3<Float>
+        public init?(zenith: SIMD3<Float>, ground: SIMD3<Float>) {
+            guard (0..<3).allSatisfy({ (0...16).contains(zenith[$0]) && (0...16).contains(ground[$0]) })
+            else { return nil }
+            self.zenith = zenith
+            self.ground = ground
+        }
+    }
+    public let skylight: Skylight?
     public let linearHazeColor: SIMD3<Float>
     /// Beer–Lambert extinction coefficient in inverse metres.
     public let extinctionPerMeter: Float
@@ -31,6 +42,15 @@ public struct SceneAtmosphere: Equatable, Sendable {
 
     public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float,
                  reflectsWetSurfaces: Bool, usesHazeBackground: Bool, usesWetnessMask: Bool) {
+        self.init(linearHazeColor: linearHazeColor, extinctionPerMeter: extinctionPerMeter, wetness: wetness,
+                  reflectsWetSurfaces: reflectsWetSurfaces, usesHazeBackground: usesHazeBackground,
+                  usesWetnessMask: usesWetnessMask, skylight: nil)
+    }
+
+    public init?(linearHazeColor: SIMD3<Float>, extinctionPerMeter: Float, wetness: Float,
+                 reflectsWetSurfaces: Bool, usesHazeBackground: Bool, usesWetnessMask: Bool,
+                 skylight: Skylight?) {
+        self.skylight = skylight
         guard (0...1).contains(linearHazeColor.x), (0...1).contains(linearHazeColor.y),
               (0...1).contains(linearHazeColor.z), (0...1).contains(extinctionPerMeter),
               (0...1).contains(wetness) else { return nil }

@@ -40,7 +40,7 @@ let package = Package(
         .target(name: "AegisMetal4Support", path: "Sources/Metal4Support", publicHeadersPath: "include"),
         .target(name: "AegisPlatform", dependencies: ["AegisCore", "AegisMetal", "AegisMetal4Support"], path: "Sources/Platform"),
         .executableTarget(name: "AegisDemo", dependencies: ["AegisAssets", "AegisPlatform", "AegisPhysics"],
-                          path: "Samples/NativeWindow", resources: [.copy("SectorFixtures")]),
+                          path: "Samples/NativeWindow", resources: [.copy("SectorFixtures"), .copy("HouseFixtures")]),
         .executableTarget(name: "AegisBenchmark", dependencies: ["AegisCore", "AegisMetal", "AegisAssets"],
                           path: "Benchmarks/GPU"),
         .executableTarget(name: "AegisSceneCLI", dependencies: ["AegisCore", "AegisAssets"],

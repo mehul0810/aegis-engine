@@ -40,6 +40,7 @@ public final class SceneTraceRenderer {
     private let meshes: [SceneRenderMesh]
     private let width, height: Int
     private let native4K: Bool
+    private let extendedGeometry: Bool
     private let opacity: [SceneRenderIdentifier: Float]
     private let motion: any MTLTexture
     public let outputWidth, outputHeight: Int
@@ -51,9 +52,20 @@ public final class SceneTraceRenderer {
 
     /// Native 4K reserves full-size guides for serial offline comparisons.
     /// Opacity is straight alpha per registered mesh. Recreate to change it.
-    public init(device: any MTLDevice, meshes: [SceneRenderMesh], width: Int, height: Int,
+    public convenience init(device: any MTLDevice, meshes: [SceneRenderMesh], width: Int, height: Int,
                 reconstructionScale: Int = 1, native4K: Bool = false,
                 opacity: [SceneRenderIdentifier: Float] = [:]) throws {
+        try self.init(device: device, meshes: meshes, width: width, height: height,
+                      reconstructionScale: reconstructionScale, native4K: native4K,
+                      extendedGeometry: false, opacity: opacity)
+    }
+
+    /// Permit up to 32,768 triangles using a wider tree. Per-command visit
+    /// and band limits still apply to the actual node count and lighting.
+    public init(device: any MTLDevice, meshes: [SceneRenderMesh], width: Int, height: Int,
+                reconstructionScale: Int = 1, native4K: Bool = false, extendedGeometry: Bool,
+                opacity: [SceneRenderIdentifier: Float] = [:]) throws {
+        self.extendedGeometry = extendedGeometry
         let standard = (1...1024).contains(width) && (1...1024).contains(height) && width * height <= 524_288
         let uhd = width == 3840 && height == 2160 && reconstructionScale == 1 &&
             device.hasUnifiedMemory && device.recommendedMaxWorkingSetSize >= 4 * 1024 * 1024 * 1024
@@ -181,7 +193,8 @@ public final class SceneTraceRenderer {
             let resolvedMeshes = meshes.map { input in
                 SceneRenderMesh(identifier: input.identifier, mesh: replacements[input.identifier] ?? input.mesh)
             }
-            let data = try SceneTraceGeometry(meshes: resolvedMeshes, snapshot: snapshot, view: view, opacity: opacity)
+            let data = try SceneTraceGeometry(meshes: resolvedMeshes, snapshot: snapshot, view: view,
+                                              opacity: opacity, extendedGeometry: extendedGeometry)
             let buffers = try [upload(data.nodes), upload(data.triangles), upload(data.materials), upload(data.texels)]
             geometry = Geometry(key: geometryKey, buffers: buffers, triangles: data.triangles.count / 8)
         }
@@ -202,7 +215,8 @@ public final class SceneTraceRenderer {
         let paths = (1 + bounces + samples + paneRay) * (traversals + 1 + lights.count) + (samples == 4 ? 1 : 0)
         // Preserve the original command budget. Larger workloads use disjoint
         // scanline bands with a completion fence before any neighborhood reads.
-        let visitsPerRow = width * (geometry.triangles * 2 - 1) * paths
+        let nodes = SceneTraceGeometry.nodeCount(geometry.triangles)
+        let visitsPerRow = width * nodes * paths
         let rows = min(height, 150_000_000_000 / visitsPerRow)
         let extended = outputWidth != width || bounces > 1 || samples > 1 || paneRay > 0
         let maxBands = native4K ? 256 : (extended || !opacity.isEmpty ? 16 : 1)
@@ -211,7 +225,7 @@ public final class SceneTraceRenderer {
         var lighting = [Row(sun?.directionTowardLight ?? [0,1,0], sun?.intensity ?? 0),
                         Row(sun?.linearColor ?? .zero, Float(lights.count)),
                         Row(sky?.linearHazeColor ?? .zero, sky?.wetness ?? 0),
-                        Row(Float(geometry.triangles * 2 - 1), spatialFilter ? 1 : 0, diffuse ? 1 : 0, reflections ? 1 : 0),
+                        Row(Float(nodes), spatialFilter ? 1 : 0, diffuse ? 1 : 0, reflections ? 1 : 0),
                         Row(0, 0, sky?.usesWetnessMask == true ? 1 : 0, sky?.reflectsWetSurfaces == true ? 1 : 0)]
         for selection in lights {
             let light = selection.light

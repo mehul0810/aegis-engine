@@ -236,3 +236,22 @@ packaged shaders require a rebuild and a new manifest. Source compilation
 remains the default. The snapshot, ABI and [house](../development/courtyard-house.md)
 checks cover admission, binding and opt-in lighting. No release artifact is
 published by the sample.
+
+## ABI 14 and optional raster skylight
+
+A view may supply a bounded scene-linear zenith and ground gradient through
+`SceneAtmosphere.Skylight`. Fog color and density remain independent. Bit 11
+in the second header scalar selects two additional float4 rows after the
+visible blockers. The shader masks the five blocker bits before locating the
+gradient. Slot 2 is at most 188 rows (3,008 bytes). Existing callers omit the
+gradient and retain the previous ambient response. Rebuild packaged libraries
+and manifests together for ABI 14.
+
+The snapshot PBR path reuses the analytic environment approximation. Nearby
+boxes attenuate indirect illumination, wide overhead boxes approximate shelter
+and their undersides occlude sky on clearcoat reflections. Only the
+strongest coverage contributes at overlaps. These proxies have no reflected
+surface color and can miss detailed geometry. The separate triangle tracer
+does not consume the raster skylight. Tests cover invalid endpoints, the
+maximum panel and blocker counts, a known linear-light value, a ceiling and
+recovery of the original fallback.

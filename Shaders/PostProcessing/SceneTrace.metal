@@ -28,7 +28,7 @@ static Hit closest(thread const Scene &scene, float3 origin, float3 dir,
     bool blend = scene.options[5].x > 0;
     float crossed[8];
     uint layers = 0;
-    uint count = min(uint(scene.u[7].x), 32767u);
+    uint count = min(uint(scene.u[7].x), 43691u);
     bool3 parallel = abs(dir) < 1e-10f;
     float3 inverse = 1.f / select(dir, float3(1), parallel);
     uint index = 0;
@@ -177,7 +177,7 @@ static float4 pane(thread const Scene &scene, float3 origin, float3 dir,
 // Offset the primitive ordinal by the scene triangle cap for rays
 // crossing glass, keeping aperture and glazed histories disjoint.
 static float identity(thread const Scene &scene, Hit hit, float transmission) {
-    return scene.triangles[8*hit.triangle+1].w + (transmission < 1.f ? 16384.f : 0.f);
+    return scene.triangles[8*hit.triangle+1].w + (transmission < 1.f ? 32768.f : 0.f);
 }
 
 // Directional, point and spot sources. Secondary hits return diffuse and

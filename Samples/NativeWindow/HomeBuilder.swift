@@ -11,7 +11,7 @@ enum HomeFinish: UInt16, CaseIterable {
 
     private var color: HomePoint {
         switch self {
-        case .brick: [0.57,0.205,0.094]
+        case .brick: [0.47,0.148,0.064]
         case .plaster: [0.79,0.74,0.64]
         case .paving,.limestone: [0.66,0.54,0.39]
         case .concrete: [0.35,0.33,0.30]
@@ -32,7 +32,7 @@ enum HomeFinish: UInt16, CaseIterable {
         case .leaf: [0.036,0.14,0.037]
         case .sage: [0.19,0.31,0.083]
         case .bark: [0.16,0.083,0.037]
-        case .water: [0.018,0.29,0.34]
+        case .water: [0.012,0.32,0.37]
         case .tile: [0.07,0.31,0.32]
         case .glass: [0.23,0.41,0.44]
         case .skin: [0.54,0.256,0.141]
@@ -60,11 +60,11 @@ enum HomeFinish: UInt16, CaseIterable {
                     value -= 0.12 * abs(sin(grain*0.71)) + 0.065*cos(grain*0.23)
                     if self == .walnut && i%32 == 0 { value *= 0.76 }
                 case .brick:
-                    let row = j/4
-                    let u = i + (row%2)*16
-                    let tint = Float((row*47+u/32*31)%13)*0.018
+                    let row = j/5
+                    let u = i + (row%2)*19
+                    let tint = Float((row*47+u/38*31)%13)*0.018
                     value -= tint + noise*0.07
-                    if j%4 == 0 || u%32 == 0 { value *= 0.66 }
+                    if j%5 == 0 || u%38 == 0 { value *= 0.52 }
                 case .paving:
                     // Top-face UVs cover the entire ground floor, with +Z at v=0.
                     let px = (x/255-0.5)*16.2, pz = (0.5-y/255)*10.2
@@ -96,14 +96,61 @@ enum HomeFinish: UInt16, CaseIterable {
         return .init(width: 256, height: 256, rgba: bytes)
     }
 
-    func material(sheltered: Bool, contacts: [HomeSolid]) -> SceneMesh.Material? {
+    // Sub-grid slopes for the eight authored pool phases. Each frequency completes
+    // a whole number of cycles so the last-to-first transition has no extra jump.
+    private func poolDetail(phase: Float) -> SceneMesh.LinearTexture? {
+        let size = 192
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(size*size*4)
+        for j in 0..<size {
+            for i in 0..<size {
+                let x = 6 * (Float(i)+0.5)/Float(size)
+                let v = 5 * (Float(j)+0.5)/Float(size)
+                let a = 0.0018 * cos(18*x + 11*v + phase)
+                let b = 0.0015 * cos(7*x - 24*v - phase)
+                let c = 0.0008 * cos(36*x - 16*v + 2*phase)
+                let dx = 18*a + 7*b + 36*c
+                let dv = 11*a - 24*b - 16*c
+                bytes += [UInt8(clamping: Int((127.5-127.5*dx).rounded())),
+                          UInt8(clamping: Int((127.5-127.5*dv).rounded())),255,255]
+            }
+        }
+        return .init(width:size,height:size,rgba:bytes)
+    }
+
+    func material(sheltered: Bool, contacts: [HomeSolid], poolPhase: Float) -> SceneMesh.Material? {
         let metal: Float = [.brass,.steel].contains(self) ? 0.94 : 0
         let roughness: Float = [.water,.glass].contains(self) ? 0.065 :
             [.ceramic,.marble,.steel,.brass,.tile].contains(self) ? 0.24 : 0.76
+        let albedo = texture(contacts)
+        var roughMap = sheltered ? SceneMesh.LinearTexture(width: 1,height: 1,rgba: [255,255,255,0]) : nil
+        var relief = self == .water ? poolDetail(phase: poolPhase) : nil
+        if let albedo, [.brick,.walnut,.oak,.paving,.limestone,.plaster,.marble].contains(self) {
+            // Correlate small surface grooves with the finish, retaining the shelter mask.
+            let w = albedo.width, h = albedo.height
+            func height(_ x: Int, _ y: Int) -> Int {
+                Int(albedo.rgba[4 * (min(h-1,max(0,y))*w + min(w-1,max(0,x)))])
+            }
+            var normals = [UInt8](), factors = [UInt8]()
+            normals.reserveCapacity(w*h*4)
+            factors.reserveCapacity(w*h*4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let dx = height(x-1,y)-height(x+1,y)
+                    let dy = height(x,y-1)-height(x,y+1)
+                    normals += [UInt8(clamping:128+dx/2),UInt8(clamping:128+dy/2),255,255]
+                    factors += [255,UInt8(clamping: 350-height(x,y)/2),255,sheltered ? 0 : 255]
+                }
+            }
+            relief = .init(width:w,height:h,rgba:normals)
+            roughMap = .init(width:w,height:h,rgba:factors)
+        }
         return SceneMesh.Material(handle: .init(rawValue: rawValue), linearColor: color,
-            baseColor: texture(contacts), metallicRoughness: .init(metallic: metal, roughness: roughness),
-            metallicRoughnessMap: sheltered ? .init(width: 1,height: 1,rgba: [255,255,255,0]) : nil,
-            emissiveFactor: self == .light ? [1,0.65,0.32] : .zero)
+            baseColor: albedo, metallicRoughness: .init(metallic: metal, roughness: roughness),
+            metallicRoughnessMap: roughMap, normalMap: relief,
+            emissiveFactor: self == .light ? [1,0.65,0.32] : .zero,
+            clearcoatFactor: self == .water ? 1 : self == .walnut ? 0.24 : 0,
+            clearcoatRoughnessFactor: self == .water ? 0.17 : 0.36)
     }
 }
 
@@ -117,6 +164,7 @@ struct HomeSolid {
 
 @MainActor
 struct HomeBuilder {
+    var poolPhase: Float = 0
     private static let cube = SnapshotLabScene.makeBox()!
     private var faces = [HomeFinish: [SceneMesh.Vertex]]()
     private(set) var blockers = [SceneSunBlocker]()
@@ -150,7 +198,8 @@ struct HomeBuilder {
                          _ na: HomePoint,_ nb: HomePoint,_ nc: HomePoint) {
         for (p,n) in [(a,na),(b,nb),(c,nc)] {
             let normal = simd_clamp(n,HomePoint(repeating:-1),HomePoint(repeating:1))
-            faces[finish, default: []].append(.init(position:p,normal:normal))
+            let uv: SIMD2<Float> = finish == .water ? [(p.x+3)/6,(-8-p.z)/5] : .zero
+            faces[finish, default: []].append(.init(position:p,normal:normal,uv:uv))
         }
     }
 
@@ -160,6 +209,16 @@ struct HomeBuilder {
         var vertices = [SceneMesh.Vertex](), materials = [SceneMesh.Material](), parts = [SceneMesh.Submesh]()
         func flush() throws {
             guard !vertices.isEmpty else { return }
+            // Box UV +U follows +X on horizontal faces, and up cross normal on walls.
+            // Unmapped triangles sharing this batch also need an orthogonal tangent.
+            if materials.contains(where: { $0.normalMap != nil }) {
+                vertices = vertices.map { v in
+                    let n = v.normal
+                    let axis: HomePoint = abs(n.y) > 0.99 ? [0,0,-n.y] : [0,1,0]
+                    let tangent = simd_normalize(simd_cross(axis,n))
+                    return .init(position:v.position, normal:n, uv:v.uv, tangent: SIMD4(tangent,1))
+                }
+            }
             guard let mesh = SceneMesh(vertices: vertices, indices: vertices.indices.map(UInt16.init),
                                         materials: materials, submeshes: parts),
                   let id = SceneRenderIdentifier(rawValue: UInt64(registry.count+10))
@@ -171,7 +230,7 @@ struct HomeBuilder {
         for finish in HomeFinish.allCases {
             guard let list = faces[finish] else { continue }
             let contacts = finish == .paving ? solids.filter { $0.low.y < 0.1 && $0.high.y > 0.05 } : []
-            guard let material = finish.material(sheltered: sheltered,contacts: contacts) else { throw HomeCheckError.failed("mesh group \(registry.count)") }
+            guard let material = finish.material(sheltered: sheltered,contacts: contacts,poolPhase: poolPhase) else { throw HomeCheckError.failed("mesh group \(registry.count)") }
             var offset = 0
             while offset < list.count {
                 if materials.count == SceneMesh.materialLimit || vertices.count + 3 > SceneMesh.vertexLimit {

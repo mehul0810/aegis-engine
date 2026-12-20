@@ -63,6 +63,49 @@ final class SceneTraceRendererTests: XCTestCase {
         }
     }
 
+    func testExtendedTraversalFindsLastLeafAndRecoversAfterExcessTriangle() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        // Only the last primitive of the last full mesh intersects the camera.
+        // A stale traversal clamp would skip the entire visible subtree.
+        let vertices = [-40, 0].flatMap { x -> [SceneMesh.Vertex] in
+            let u = Float(x)
+            return [.init(position: [u-4,-4,0], normal: [0,0,1]),
+                    .init(position: [u+4,-4,0], normal: [0,0,1]),
+                    .init(position: [u,4,0], normal: [0,0,1])]
+        }
+        func mesh(_ name: UInt64, copies: Int) throws -> SceneRenderMesh {
+            let indices: [UInt16] = Array(repeating: [0,1,2] as [UInt16], count: copies).flatMap { $0 } + [3,4,5]
+            let value = try XCTUnwrap(SceneMesh(vertices: vertices, indices: indices,
+                linearColor: .zero, emissiveFactor: [1,0,0]))
+            return SceneRenderMesh(identifier: id(name), mesh: value)
+        }
+        let renderer = try SceneTraceRenderer(device: device, meshes: [mesh(1,copies: 4095), mesh(2,copies: 0)],
+                                              width: 8, height: 8, extendedGeometry: true)
+        let view = try scene(1).views[0]
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 9,
+                                                             maximumLogicalBytes: 65536))
+        func render(_ frame: UInt64, excess: Bool = false) throws -> SceneTraceRenderer.Result {
+            let instances = (1...(excess ? 9 : 8)).map { i -> SceneRenderInstance in
+                let point = WorldPosition(meters: [i == 8 ? 0 : -20,0,-2])!
+                let pose = SceneRenderPose(position: point, orientation: .identity)!
+                return .init(identifier: id(UInt64(i)), entityIdentifier: id(UInt64(i)),
+                             meshIdentifier: id(i == 9 ? 2 : 1), previousPose: pose, currentPose: pose)
+            }
+            let input = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1,
+                views: [view], instances: instances, budget: budget))
+            return try renderer.render(input, viewID: id(1), cameraCutEpoch: 0, seed: 0,
+                                       diffuse: false, reflections: false)
+        }
+        let first = try render(1)
+        XCTAssertEqual(first.triangles, 32_768)
+        XCTAssertTrue(first.pixels.allSatisfy { $0 == [1,0,0,1] })
+        XCTAssertTrue(try render(2).pixels.allSatisfy { $0.w == 2 })
+        XCTAssertThrowsError(try render(3, excess: true)) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .invalidBudget)
+        }
+        XCTAssertEqual(try render(4).pixels, first.pixels)
+    }
+
     func testFilterDoesNotDarkenDiffuseTexelsNextToMetal() throws {
         let texels = (0..<512).flatMap { x -> [UInt8] in [0,255,x < 256 ? 0 : 255,255] }
         let map = try XCTUnwrap(SceneMesh.LinearTexture(width: 512, height: 1, rgba: texels))

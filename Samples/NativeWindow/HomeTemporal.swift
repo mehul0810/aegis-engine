@@ -2,18 +2,60 @@ import AegisCore
 import AegisMetal
 import Foundation
 import Metal
+import simd
 
 extension HomeScene {
-    /// Only the camera moves. Keep the entire property at one simulation tick.
-    /// The regular house renderer remains available without MetalFX.
+    // The house has a fixed zero origin and alpha 1. Project both silhouettes into
+    // the current view, including pixels uncovered by object motion. A near-plane
+    // crossing or an unbounded edit must discard the entire history instead.
+    private func reactiveBounds(_ changed: [SceneRenderInstance], vp: simd_float4x4,
+                                width: Int, height: Int) -> [MTLRegion]? {
+        guard changed.count <= 8 else { return nil }
+        var regions = [MTLRegion]()
+        for item in changed {
+            guard let mesh = meshes.first(where: { $0.identifier == item.meshIdentifier })?.mesh else { return nil }
+            let pose = item.currentPose
+            let rotation = simd_quatf(vector: pose.orientation.xyzw)
+            let translation = HomePoint(pose.position.meters)
+            var low = SIMD2<Float>(repeating: 1), high = SIMD2<Float>(repeating: 0)
+            for vertex in mesh.vertices {
+                let point = translation + rotation.act(vertex.position * pose.scale)
+                let clip = vp * SIMD4<Float>(point, 1)
+                guard clip.w > 0, clip.z > 0 else { return nil }
+                let uv = SIMD2<Float>(clip.x, -clip.y) / clip.w * 0.5 + 0.5
+                guard uv.x.isFinite, uv.y.isFinite else { return nil }
+                low = simd_min(low, uv)
+                high = simd_max(high, uv)
+            }
+            // Dilate for jitter and sample support, keeping conversion bounded.
+            let x = max(0, Int(max(0,low.x) * Float(width)) - 4)
+            let y = max(0, Int(max(0,low.y) * Float(height)) - 4)
+            let right = min(width, Int(min(1,high.x) * Float(width)) + 5)
+            let bottom = min(height, Int(min(1,high.y) * Float(height)) + 5)
+            regions.append(MTLRegionMake2D(x,y,right-x,bottom-y))
+        }
+        return regions
+    }
+
+    /// Preserve the camera-only control, then advance the playable pool scene.
+    /// Depth reprojection cannot follow changed poses or swapped wave meshes.
     func verifyTemporal() throws {
         let width = 3840, height = 2160, w = 2560, h = 1440
         let limits = try limits()
         let renderer = try SceneSnapshotRenderer(color: .rgba16Float,meshes: meshes,
             budget: limits.rendererBudget,sharedBudget: limits.sharedBudget)
         let device = renderer.device
-        let scaler = try HDRTemporalUpscalePass(device: device,inputWidth: w,inputHeight: h,
-            outputWidth: width,outputHeight: height,maximumTextureBytes: 96*1024*1024)
+        // Two 2560x1440 R8 surfaces (upload and mask) fit the same 96 MiB
+        // logical budget alongside motion and output. All submissions are serial.
+        let budget = 96*1024*1024
+        let scaler: HDRTemporalUpscalePass
+        do {
+            scaler = try HDRTemporalUpscalePass(device: device,inputWidth: w,inputHeight: h,
+                outputWidth: width,outputHeight: height,reactive: true,maximumTextureBytes: budget-2*w*h)
+        } catch HDRTemporalUpscalePass.Failure.unsupported {
+            scaler = try HDRTemporalUpscalePass(device: device,inputWidth: w,inputHeight: h,
+                outputWidth: width,outputHeight: height,maximumTextureBytes: budget)
+        }
         func target(_ format: MTLPixelFormat,_ usage: MTLTextureUsage) throws -> any MTLTexture {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: w,height: h,mipmapped: false)
             d.storageMode = .private
@@ -21,6 +63,9 @@ extension HomeScene {
             guard let texture = device.makeTexture(descriptor:d) else { throw RenderError.resources }
             return texture
         }
+        let mask = try scaler.requiredReactiveUsage.map { try target(.r8Unorm,$0) }
+        let upload = mask == nil ? nil : device.makeBuffer(length:w*h,options:.storageModeShared)
+        guard mask == nil || upload != nil else { throw RenderError.resources }
         let color = try target(.rgba16Float,scaler.requiredInputUsage)
         let depth = try target(.depth32Float,scaler.requiredDepthUsage)
         guard let queue = device.makeCommandQueue(),
@@ -40,23 +85,84 @@ extension HomeScene {
                                        [0.125,0.278],[-0.125,-0.278],[0.375,0.056],[-0.4375,0.389]]
         var captures = [(String,Data)]()
         let start = ContinuousClock.now
-        for i in 0...16 {
-            let cut = i == 0 || i == 16
-            walk.state.player = [i == 16 ? 0 : Float(i)*0.038,0,13.8]
-            walk.state.pitch = 0.23
-            let jitter = phases[i%8]
+        var previous = [SceneRenderInstance]()
+        for i in 0...21 {
+            let cut = i == 0 || i == 16 || i == 17 || i == 21
+            switch i {
+            case 0...16:
+                walk.state.player = [i == 16 ? 0 : Float(i)*0.038,0,13.8]
+                walk.state.pitch = 0.23
+            case 17, 21:
+                if i == 17 {
+                    try walk.update([.focus(true), .key(2,down:true)],time:0)
+                } else {
+                    try walk.update([.key(15,down:true), .key(15,down:false)],time:1)
+                }
+                walk.state.player = [0,0,-14.36]
+                walk.state.yaw = .pi
+                walk.state.pitch = 0.12
+            case 18:
+                try walk.update([],time:3.1/60)
+                try walk.update([],time:7.1/60)
+                guard walk.ticks == 7, walk.moving else { throw HomeCheckError.failed("deck strafe") }
+            case 19:
+                try walk.update([.key(2,down:false)],time:8.1/60)
+                guard walk.ticks == 8 else { throw HomeCheckError.failed("pool advance") }
+            default: break // Repeat the changed scene to verify history resumes.
+            }
+            let jitter = phases[cut ? 0 : i%8]
             guard let snapshot = snapshot(16/9,UInt64(i+1)) else { throw HomeCheckError.failed("HDR view") }
+            let changed = previous != snapshot.instances
+            let replaced = previous.map(\.meshIdentifier) != snapshot.instances.map(\.meshIdentifier)
+            guard (cut || changed) == (cut || i == 18 || i == 19),
+                  i != 18 || !replaced, i != 19 || replaced
+            else { throw HomeCheckError.failed("unexpected scene history at \(i)") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let vp = try renderer.encodeTemporalInput(snapshot:snapshot,viewIdentifier:SnapshotLabScene.viewID,
                                                       pass:pass,frame:frame,jitter:jitter)
             try frame.submit()
             try frame.waitUntilCompleted()
-            guard frame.status == .completed, let command = queue.makeCommandBuffer(),
-                  let output = scaler.encode(source:color,depth:depth,viewProjection:vp,reset:cut,
-                                               jitter:jitter,command:command), scaler.lastReset == cut
+            guard frame.status == .completed, let command = queue.makeCommandBuffer()
+            else { throw HomeCheckError.failed("temporal input") }
+            var reset = cut || changed
+            if let mask, let upload {
+                if i == 0 {
+                    guard scaler.encode(source:color,depth:depth,viewProjection:vp,reset:true,
+                        jitter:jitter,reactiveMask:color,command:command) == nil
+                    else { throw HomeCheckError.failed("wrong mask format accepted") }
+                }
+                memset(upload.contents(), 0, w*h)
+                if changed && !cut {
+                    let old = previous.filter { !snapshot.instances.contains($0) }
+                    let new = snapshot.instances.filter { !previous.contains($0) }
+                    if let regions = reactiveBounds(old+new, vp:vp, width:w, height:h) {
+                        for r in regions {
+                            for row in r.origin.y..<(r.origin.y+r.size.height) {
+                                memset(upload.contents().advanced(by:row*w+r.origin.x),255,r.size.width)
+                            }
+                        }
+                        let bytes = UnsafeBufferPointer(start:upload.contents().assumingMemoryBound(to:UInt8.self),count:w*h)
+                        let area = bytes.reduce(0) { $0 + ($1 == 255 ? 1 : 0) }
+                        guard !old.isEmpty, !new.isEmpty, area > 0, area < w*h/2 else {
+                            throw HomeCheckError.failed("invalid reactive coverage")
+                        }
+                        print("MetalFX reactive pixels at frame \(i): \(area) / \(w*h)")
+                        reset = false
+                    }
+                    guard !reset else { throw HomeCheckError.failed("missing local history") }
+                }
+                guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+                blit.copy(from:upload,sourceOffset:0,sourceBytesPerRow:w,sourceBytesPerImage:w*h,
+                          sourceSize:MTLSize(width:w,height:h,depth:1),to:mask,destinationSlice:0,
+                          destinationLevel:0,destinationOrigin:MTLOrigin())
+                blit.endEncoding()
+            }
+            previous = snapshot.instances
+            guard let output = scaler.encode(source:color,depth:depth,viewProjection:vp,reset:reset,
+                                               jitter:jitter,reactiveMask:mask,command:command), scaler.lastReset == reset
             else { throw HomeCheckError.failed("temporal admission or history") }
-            let capture = cut || i == 15
+            let capture = cut || i == 15 || i == 19
             guard let sample = command.makeBlitCommandEncoder() else { throw RenderError.resources }
             sample.copy(from:scaler.motion,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(x:w/2,y:h/2,z:0),
                         sourceSize:MTLSize(width:1,height:1,depth:1),to:probe,destinationOffset:0,
@@ -75,7 +181,9 @@ extension HomeScene {
             // At the centre of this view the previous position lies to the right
             // during the lateral walk. Jitter alone must generate no motion at a cut.
             let motion = probe.contents().load(as: SIMD2<Float16>.self)
-            guard abs(motion.y) < 0.05, cut ? abs(motion.x) < 0.05 : (1...12).contains(motion.x)
+            let still = reset || i == 19 || i == 20
+            let range: ClosedRange<Float16> = i == 18 ? 5...65 : 1...12
+            guard abs(motion.y) < 0.05, still ? abs(motion.x) < 0.05 : range.contains(motion.x)
             else { throw HomeCheckError.failed("camera motion at \(i): \(motion)") }
             if capture {
                 let pixels = buffer.contents().bindMemory(to: SIMD4<Float16>.self,capacity:width*height)
@@ -95,7 +203,9 @@ extension HomeScene {
         }
         guard captures[0].1 != captures[1].1, captures[0].1 == captures[2].1
         else { throw HomeCheckError.failed("MetalFX movement or cut mismatch") }
-        print("MetalFX 2560x1440 to 3840x2160, camera pan and reset, 17 serial frames including three readbacks and conversion: \(start.duration(to:.now))")
+        guard captures[3].1 != captures[4].1, captures[3].1 == captures[5].1
+        else { throw HomeCheckError.failed("MetalFX pool movement or reset mismatch") }
+        print("MetalFX 2560x1440 to 3840x2160, pan, deck strafe, pose and wave \(mask == nil ? "resets" : "reactive masks"), history reuse and replay, 22 serial frames including six readbacks and conversion: \(start.duration(to:.now))")
         try writeWeatherCaptures(captures,width:width,height:height)
     }
 }

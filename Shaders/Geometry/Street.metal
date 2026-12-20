@@ -1420,6 +1420,19 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float3 toEye = environment && environment[0].x > 0 ? -in.eyeRelative : camera.eye.xyz - in.world;
     float3 v = toEye * rsqrt(max(dot(toEye, toEye), 1e-8f));
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
+    // Snapshot ABI 14. Counts are for visible entries after host-side filtering.
+    uint flags = environment ? uint(environment[0].y) : 0u;
+    uint boxes = min((flags >> 6) & 31u, 16u);
+    uint panels = min((flags >> 2) & 15u, 12u);
+    bool skylight = (flags & 2048u) != 0;
+    if (skylight) {
+        uint start = 2 + 4 * min(uint(environment[0].x), 32u) + 2 * (panels + boxes);
+        // Smooth two-sided sheets can interpolate a normal facing away from the eye.
+        if (dot(n, v) < 0.f) n = -n;
+        upper = environment[start].rgb;
+        lower = environment[start + 1].rgb;
+        hasEnvironment = true;
+    }
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
                                 : base * (1.0f - metallic) * 0.03f;
     float3 ray = reflect(-v, n);
@@ -1427,7 +1440,6 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float skyWeight = 1;
     if (environment) {
         uint offset = 2 + 4 * min(uint(environment[0].x), 32u);
-        uint panels = min((uint(environment[0].y) >> 2) & 15u, 12u);
         float3 bounce = float3(0);
         for (uint i = 0; i < panels; ++i) {
             float4 geometry = environment[offset + 2*i];
@@ -1446,8 +1458,9 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
         lit += base * (1.f - metallic) * bounce;
         // Bounded slab intersections in view-local metres. Use a parallel-axis
         // test instead of dividing by zero for an axis-aligned sun.
-        uint boxes = min(uint(environment[0].y) >> 6, 16u);
-        if (boxes > 0 && dot(n, sun) > 0) {
+        if (boxes > 0 && (skylight || dot(n, sun) > 0)) {
+            float obscurance = 0.f;
+            float reflectionOcclusion = 0.f;
             float3 p = in.world + n * 0.004f;
             bool3 parallel = abs(sun) < 1e-7f;
             float3 inv = 1.0f / select(sun, float3(1.0f), parallel);
@@ -1455,6 +1468,33 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             for (uint i = 0; i < boxes; ++i) {
                 float3 lo = environment[offset + 2*i].xyz - p;
                 float3 hi = environment[offset + 2*i + 1].xyz - p;
+                if (skylight) {
+                    // Fade indirect contact at nearby proxies. Ignore a receiver's own
+                    // plane and boxes behind it. Max avoids double counting overlaps.
+                    float3 nearest = clamp(float3(0), lo, hi);
+                    float d2 = dot(nearest, nearest);
+                    float facing = saturate(dot(nearest, n) * rsqrt(max(1e-6f, d2)));
+                    obscurance = max(obscurance, facing * (1.f - smoothstep(0.f, 0.64f, d2)));
+                    // Estimate shelter from an overhead rectangle. Use its shorter span
+                    // to avoid treating narrow rails as ceilings. Fade past the eaves.
+                    float span = min(hi.x - lo.x, hi.z - lo.z);
+                    if (lo.y > 0.f && span > 0.5f) {
+                        float edge = max(max(lo.x, -hi.x), max(lo.z, -hi.z));
+                        float spread = 0.12f + lo.y * 0.42f;
+                        float shelter = (1.f - smoothstep(-spread, spread, edge))
+                            * smoothstep(0.5f, 2.5f, span) * span / (span + lo.y);
+                        obscurance = max(obscurance, shelter);
+                        // Screen-independent sky visibility for glossy coated surfaces.
+                        if (clearcoat.x > 0.f && ray.y > 0.001f) {
+                            float t = lo.y / ray.y;
+                            float2 q = t * ray.xz;
+                            float2 outside = max(lo.xz - q, q - hi.xz);
+                            float blur = 0.02f + t * clearcoat.y * clearcoat.y;
+                            float blocked = 1.f - smoothstep(-blur, blur, max(outside.x, outside.y));
+                            reflectionOcclusion = max(reflectionOcclusion, blocked);
+                        }
+                    }
+                }
                 if (any(parallel & ((lo > 0) | (hi < 0)))) continue;
                 float3 t0 = select(min(lo*inv, hi*inv), float3(-1e30f), parallel);
                 float3 t1 = select(max(lo*inv, hi*inv), float3(1e30f), parallel);
@@ -1465,6 +1505,9 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                     sunVisibility = min(sunVisibility, 1.0f - smoothstep(0.f, 0.008f + enter*0.006f, leave-enter));
                 }
             }
+            lit *= 1.f - 0.78f * obscurance;
+            upper *= 1.f - 0.82f * reflectionOcclusion;
+            lower *= 1.f - 0.82f * reflectionOcclusion;
         }
     }
     if (coverage > 0.0f) {

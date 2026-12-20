@@ -11,6 +11,10 @@ final class HomeScene {
     var meshes = [SceneRenderMesh]()
     let walk: HomeWalk
     private let shell, front, left, right: [ID]
+    private let planter: ID
+    private static let placements: [HomePoint] = [
+        [-2.54,0,5.94], [2.54,0,6.32], [-3.68,0,-5.78], [3.68,0,-5.78]
+    ]
     private var waves = [[ID]]()
     private var figures = [[ID]]()
     private let panes: [SceneGlazing] = [
@@ -18,7 +22,7 @@ final class HomeScene {
     ].map { (x: (Double,Double,Double)) in
         SceneGlazing(minimum: WorldPosition(meters: [x.0,x.2+0.8,5.045])!,
                      maximum: WorldPosition(meters: [x.1,x.2+2.71,5.045])!,
-                     absorption: 0.18,upper: [0.46,0.67,0.88],lower: [0.12,0.19,0.09])!
+                     absorption: 0.24,upper: [0.46,0.67,0.88],lower: [0.12,0.19,0.09])!
     }
     private let blockers: [SceneSunBlocker]
     private let solids: [HomeSolid]
@@ -34,12 +38,24 @@ final class HomeScene {
                 house.box(.oak, [6.8,h-0.1,3-(Float(i)+0.5)*6/17], [1.6,0.2,6/17])
             }
         }
+        guard let url = Bundle.module.url(forResource: "planter", withExtension: "mesh.json",
+                                          subdirectory: "HouseFixtures") else { throw HomeCheckError.failed("missing planter") }
+        let asset = try StaticMeshPack.read(from: url)
+        guard asset.materials.count == 7, asset.submeshes.count == 7,
+              asset.vertices.allSatisfy({ abs($0.position.x) <= 0.7 && abs($0.position.z) <= 0.7 &&
+                  (0...1.7).contains($0.position.y) }) else { throw HomeCheckError.failed("planter envelope") }
+        let pots = Self.placements.map {
+            HomeSolid(low: $0 - HomePoint(0.28,0,0.28), high: $0 + HomePoint(0.28,0.54,0.28))
+        }
         blockers = house.blockers
-        solids = house.cameraBlocks + garden.cameraBlocks + panes.map {
+        solids = house.cameraBlocks + garden.cameraBlocks + pots + panes.map {
             HomeSolid(low: HomePoint($0.minimum.meters), high: HomePoint($0.maximum.meters))
         }
+        // Decorative meshes clip the camera only. Keep the saved walking space compatible.
         walk = try HomeWalk(solids: house.solids + garden.solids)
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
+        planter = ID(rawValue: UInt64(meshes.count+10))!
+        meshes.append(.init(identifier: planter, mesh: asset))
         for step in 0..<8 {
             var pool = HomeBuilder()
             pool.poolSurface(phase: Float(step)*(.pi/4))
@@ -79,6 +95,18 @@ final class HomeScene {
         }
     }
 
+    func verifyGreetingContact() throws {
+        func soles(_ pose: Int) -> [HomePoint] {
+            meshes.filter { figures[pose].contains($0.identifier) }
+                .flatMap { $0.mesh.vertices }.map(\.position).filter { $0.y < 0.02 }
+        }
+        for base in [0,21] {
+            let idle = soles(base)
+            guard !idle.isEmpty, (17...20).allSatisfy({ soles(base+$0) == idle })
+            else { throw HomeCheckError.failed("greeting shifted feet") }
+        }
+    }
+
     func limits() throws -> NativeSceneSnapshotWorkingSet {
         let mib = 1_048_576
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 128, maximumInstances: 64,
@@ -112,24 +140,29 @@ final class HomeScene {
                       orientation: SceneRenderOrientation(xyzw: rot.vector)!),simd_distance(position,eye)>0.64)
     }
 
-    func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true) -> RenderSceneSnapshot? {
+    func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
+                  indirect: Bool = true, plants: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
         let night = s.weather == 2, rain = s.weather == 1
-        guard let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.03, aspectRatio: aspect,
+        guard let skyLight = SceneAtmosphere.Skylight(
+                zenith: night ? [0.045,0.065,0.12] : rain ? [0.33,0.39,0.46] : [0.345,0.435,0.545],
+                ground: night ? [0.012,0.011,0.018] : rain ? [0.08,0.085,0.09] : [0.17,0.119,0.075]),
+              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.03, aspectRatio: aspect,
                 nearPlaneMeters: 0.07, farPlaneMeters: 120),
               let sun = SceneRenderDirectionalLight(directionTowardLight: [-0.63,0.58,0.51],
-                linearColor: night ? [0.48,0.65,1] : [1,0.89,0.73], intensity: night ? 0.18 : rain ? 1.1 : 3.2),
+                linearColor: night ? [0.48,0.65,1] : [1,0.89,0.73], intensity: night ? 0.18 : rain ? 0.86 : 2.54),
               let view = SceneRenderView(identifier: viewID, previousCameraPose: eye, currentCameraPose: eye,
                 projection: projection, worldOrigin: WorldPosition(meters: .zero)!, maximumAxisOffsetMeters: 128,
                 directionalLight: sun),
               let sky = SceneAtmosphere(linearHazeColor: night ? [0.018,0.031,0.08] :
-                rain ? [0.31,0.36,0.42] : [0.48,0.69,0.91], extinctionPerMeter: rain ? 0.025 : 0.006,
-                wetness: rain ? 1 : 0, reflectsWetSurfaces: rain, usesHazeBackground: true, usesWetnessMask: true),
+                rain ? [0.31,0.36,0.42] : [0.48,0.69,0.91], extinctionPerMeter: rain ? 0.025 : 0.002,
+                wetness: rain ? 1 : 0, reflectsWetSurfaces: rain, usesHazeBackground: true, usesWetnessMask: true,
+                skylight: skyLighting ? skyLight : nil),
               let glazing = SceneGlazing(minimum: WorldPosition(meters: [-2.8,0,-5])!,
                 maximum: WorldPosition(meters: [2.8,2.8,-5])!, openingFraction: s.rear ? 0.5 : 0,
-                absorption: 0.06, upper: [0.49,0.61,0.72], lower: [0.07,0.049,0.042]),
+                absorption: 0.14, upper: [0.49,0.61,0.72], lower: [0.07,0.049,0.042]),
               let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 64, maximumLogicalBytes: 65536)
         else { return nil }
         var instances = [SceneRenderInstance]()
@@ -142,6 +175,15 @@ final class HomeScene {
             }
         }
         add(shell)
+        if plants {
+            for (index, center) in Self.placements.enumerated() {
+                let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(center))!,
+                    orientation: SceneRenderOrientation(xyzw: simd_quatf(angle: Float(index)*1.87,axis:[0,1,0]).vector)!)!
+                let id = ID(rawValue: UInt64(700+index))!
+                instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:planter,
+                                       previousPose:pose,currentPose:pose))
+            }
+        }
         add(front,[s.front ? -2.08 : 0,0,0])
         add(left,[s.rear ? -1.4 : 0,0,0])
         add(right,[s.rear ? 1.4 : 0,0,0])
@@ -156,7 +198,7 @@ final class HomeScene {
         let points: [SIMD3<Double>] = [[-4.4,2.15,-1.8],[2.8,2.6,-1.4],[0,2.55,3],[0,5.9,0],[0,2.75,-5.6],[-1.35,1.6,5.72],[1.35,1.6,5.72],[-4.2,5.8,4.1],[5.8,5.9,4.3],[-5.3,2.2,4.0],[3.3,0.72,7.1],[-3.3,0.72,7.1]]
         let lights = points.enumerated().map { index,p in
             SceneLocalLight(identifier: ID(rawValue: UInt64(600+index))!, position: WorldPosition(meters:p)!,
-                linearColor: [1,0.63,0.34], intensity: night ? (index > 9 ? 4 : 12) : (index >= 5 ? 4.5 : 9), rangeMeters: 6)!
+                linearColor: [1,0.63,0.34], intensity: night ? (index > 9 ? 3 : 8) : (index >= 5 ? 1.4 : index < 3 ? 11 : 6.5), rangeMeters: 6)!
         }
         let field = SceneRainVolume(minimum: WorldPosition(meters: [-10,0,-15])!,
             maximum: WorldPosition(meters: [10,8,-7.1])!, phase: Float(tick%30)/30,
@@ -174,7 +216,7 @@ final class HomeScene {
         if showPlayer && !s.swimming { cast(s.player) }
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
             instances: instances,budget: budget, localLights: s.lamps ? SceneLocalLightSet(lights) : nil,
-            atmospheres: [viewID:sky],rain: rain && eye.position.meters.z < -5 ? field : nil,glazing: glazing,bouncePanels: [],
+            atmospheres: [viewID:sky],rain: rain && eye.position.meters.z < -5 ? field : nil,glazing: glazing,bouncePanels: indirect ? Self.houseBouncePanels : [],
             sunBlockers: shadows ? shadowsForView : [],rasterPanes: windows ? panes : [])
     }
 

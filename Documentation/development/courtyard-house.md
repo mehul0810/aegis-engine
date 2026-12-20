@@ -37,7 +37,7 @@ Use an unused directory in a private location for a disposable session. Recordin
 
 Set `AEGIS_WEATHER_EVIDENCE_DIR` to an existing empty directory for PNG output. Each check drives the same action handler through doors, greeting, pool, return, stairs, rooms and reset, round-trips a disposable checkpoint and checks focus loss. The test then compares fixed offscreen views and times 12 camera pan frames with synchronous readback. The optional 3840 × 2160 check uses native targets. The default is 960 × 540.
 
-The pool reference accumulates 16 stationary frames with two diffuse bounces and reflection filtering. The smaller check also records a six-frame moving trace, tests rejected and retained history, then cuts to the pool. The traced view uses one rear glazing sheet. The raster views include four additional front panes. Disabling the extra windows or the sunlight blockers must change the front image. Restoring both must reproduce it exactly.
+The pool reference accumulates 16 stationary frames with two diffuse bounces and reflection filtering. The smaller check also records a six-frame moving trace, tests rejected and retained history, then cuts to the pool. The traced view uses one rear glazing sheet. The raster views include four additional front panes. Disabling the extra windows, the gradient skylight or the sunlight blockers must change the front image. Restoring all three must reproduce it exactly. The pool reference is exported with a filmic curve in `poolTrace.png` and with the same clamped sRGB transfer as the live SDR target in `poolTraceSRGB.png`. The latter removes a display-curve difference. The two renderers still differ in geometry support, material shading and light transport.
 
 ## Front camera pass and MetalFX
 
@@ -55,12 +55,41 @@ set -o pipefail
 
 The movie emits 360 native raster frames to a pipe. A daylight approach starts beyond the garden wall and cuts to an evening retreat. The camera moves independently of the frozen simulation. The encoded 30 fps timeline carries no display timing evidence.
 
-The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. The final cut must reproduce the initial SDR readback. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
+The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks their padded screen rectangles in a reactive mask, retaining camera history elsewhere. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
 
 ## Scope
 
 The stair and pool transitions use authored support surfaces. The partner can follow on the deck, yield, take shelter and move poolside. The figures use sampled procedural poses. The water cycles through eight surface meshes with normals derived from the wave field. Rain streaks cover the pool area when the camera is outside the rear glazing. Ground-floor paving includes baked contact shading. The house and figures cast approximate directional shadows from selected boxes. They cannot represent detailed limb contact or general dynamic global illumination.
 
+The [raster skylight](../adr/0132-snapshot-metal-library-artifact.md) changes with weather. The sample derives roughness and tangent-space relief from seven procedural finishes. The pool and walnut have a clearcoat layer. Reflected sky uses the blocker approximation, without general scene reflections or water transmission. The leaf surfaces have curved shading normals. The pool combines five periodic wave components with a 192 × 192 tangent normal map for each of eight phases. The coating follows the geometric normal while the sky occlusion proxy follows the detail normal. Their highlights can diverge. The partner captures are fixed inspection cameras. A regression compares the actual sole vertices of each standing figure with all four greeting poses.
+
 The front studies use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). No external meshes or photographs ship with the sample.
 
 Production human and landscape assets, full moving-surface history, whole-property weather, general NPC navigation and sustained display testing remain open. Follow the [physical capture contract](physical-mac-performance-capture.md) before making cadence claims.
+
+## Cooked planting and lighting
+
+The house uses one original fluted planter mesh four times. The model is
+decorative, with camera bounds only to preserve the walkable area of existing
+checkpoints. The saved Blender file is editable. Rebuild from the repository
+root using Blender 5.3 and a new directory for each cook.
+
+```sh
+out=$(mktemp -d)
+for take in a b; do
+  /Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --disable-autoexec \
+    --python-exit-code 1 --python Scripts/generate-house-planter.py -- "$out/$take" || exit 1
+  .build/release/aegis-benchmark --compile-static-gltf "$out/$take/planter.gltf" "$out/$take/planter.mesh.json" || exit 1
+done
+cmp "$out/a/planter.gltf" "$out/b/planter.gltf"
+cmp "$out/a/planter.mesh.json" "$out/b/planter.mesh.json"
+cmp "$out/a/planter.mesh.json" Samples/NativeWindow/HouseFixtures/planter.mesh.json
+```
+
+The residential check separately disables the planters and indirect light
+in front and rear views, then demands exact recovery. Three authored +Z
+rectangles approximate light reflected by the front brick pier and exposed
+rear wall. Directional exposure scales incident sunlight before the diffuse
+bounce. These panels do not test visibility through intervening partitions.
+The triangle reference uses its own lighting and opts into the [wider
+tree](../adr/0221-scene-trace.md).

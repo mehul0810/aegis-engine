@@ -112,6 +112,7 @@ extension HomeScene {
 
     func verify(uhd: Bool, frontMovie: Bool = false) async throws {
         if !frontMovie {
+            try verifyGreetingContact()
             try HomeScene().walk.verifyCompanion()
             try await exercise()
         }
@@ -124,8 +125,10 @@ extension HomeScene {
             residencyBudget: limits.targetBudget)
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
-        func render(shadows: Bool = true, windows: Bool = true) throws -> Data {
-            guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows) else { throw HomeCheckError.failed("snapshot") }
+        func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
+                    indirect: Bool = true, plants: Bool = true) throws -> Data {
+            guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
+                                       indirect: indirect, plants: plants) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -190,14 +193,23 @@ extension HomeScene {
         walk.state.player = [0,0,13.8]
         walk.state.pitch = 0.23
         let garden = try render()
-        guard try render(shadows:false) != garden, try render(windows:false) != garden,
-              try render() == garden else { throw HomeCheckError.failed("front shadow or glazing control") }
+        guard try render(skyLighting:false) != garden, try render(shadows:false) != garden, try render(windows:false) != garden,
+              try render() == garden else { throw HomeCheckError.failed("front sky, shadow or glazing control") }
+        guard try render(plants:false) != garden, try render(indirect:false) != garden,
+              try render() == garden else { throw HomeCheckError.failed("front planter or bounce") }
         captures.append(("garden",garden))
         walk.state.weather = 2
         captures.append(("evening",try render()))
         walk.state = HomeState()
         walk.state.thirdPerson = true
         captures.append(("hero",try render()))
+        walk.state = HomeState()
+        walk.state.player = [2.2,0,-9.4]
+        walk.state.yaw = .pi
+        walk.state.pitch = -0.23
+        captures.append(("partner",try render()))
+        walk.state.female = true
+        captures.append(("partnerSwap",try render()))
         walk.state = HomeState()
         guard try render() == initial else { throw HomeCheckError.failed("reset image") }
         let start = ContinuousClock.now
@@ -210,12 +222,15 @@ extension HomeScene {
         walk.state.player = [0,0,-14.36]
         walk.state.yaw = .pi
         walk.state.pitch = 0.12
-        captures.append(("pool",try render()))
+        let pool = try render()
+        guard try render(plants:false) != pool, try render(indirect:false) != pool,
+              try render() == pool else { throw HomeCheckError.failed("rear planter or bounce") }
+        captures.append(("pool",pool))
         try writeWeatherCaptures(captures,width:width,height:height)
         guard let scene = snapshot(16/9,1) else { throw HomeCheckError.failed("trace view") }
         let ids = Set(scene.instances.map(\.meshIdentifier))
         let tracer = try SceneTraceRenderer(device: renderer.device, meshes: meshes.filter { ids.contains($0.identifier) },
-            width: width,height: height,native4K: uhd)
+            width: width,height: height,native4K: uhd,extendedGeometry: true)
         if !uhd {
             // Reproject a moving view through the same bounded trace path.
             walk.state.player = [0,0,13.8]
@@ -261,5 +276,7 @@ extension HomeScene {
               image.pixels.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite && min($0.x,$0.y,$0.z)>=0 })
         else { throw HomeCheckError.failed("trace pixels") }
         try writeWeatherCaptures([("poolTrace",traceDisplay(image))],width:width,height:height)
+        // Match the raster target's SDR transfer separately from the filmic reference.
+        try writeWeatherCaptures([("poolTraceSRGB",traceDisplay(image, filmic: false))],width:width,height:height)
     }
 }

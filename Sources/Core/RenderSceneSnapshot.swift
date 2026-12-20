@@ -354,8 +354,20 @@ public struct SceneBouncePanel: Equatable, Sendable {
     public let albedo: SIMD3<Float>
     public let visibilityMask: UInt64
 
+    /// Author-supplied visible fraction of the directional source at this panel.
+    /// The renderer does not trace from a panel to the sun or to receivers.
+    public let directionalExposure: Float
+
     public init?(center: WorldPosition, halfSizeMeters: SIMD2<Float>, albedo: SIMD3<Float>,
                  visibilityMask: UInt64 = .max) {
+        self.init(center: center, halfSizeMeters: halfSizeMeters, albedo: albedo,
+                  directionalExposure: 0, visibilityMask: visibilityMask)
+    }
+
+    public init?(center: WorldPosition, halfSizeMeters: SIMD2<Float>, albedo: SIMD3<Float>,
+                 directionalExposure: Float, visibilityMask: UInt64 = .max) {
+        guard (0...1).contains(directionalExposure) else { return nil }
+        self.directionalExposure = directionalExposure
         guard (0.02...16).contains(halfSizeMeters.x), (0.02...16).contains(halfSizeMeters.y),
               (0..<3).allSatisfy({ (0...1).contains(albedo[$0]) }) else { return nil }
         self.center = center

@@ -4,6 +4,15 @@ import simd
 /// Immutable upload for one local view. Keep off-camera triangles for secondary rays.
 /// The reference uses interpolated vertex normals, not normal maps or clearcoat.
 struct SceneTraceGeometry {
+    static let standardLimit = 16_384
+    static let extendedLimit = 32_768
+
+    // Keep the legacy binary tree byte-identical for existing workloads.
+    // Wide trees pack four children per branch except at most one partial branch.
+    static func nodeCount(_ count: Int) -> Int {
+        count <= standardLimit ? 2 * count - 1 : count + (count + 1) / 3
+    }
+
     let nodes, triangles, materials: [SIMD4<Float>]
     let texels: [UInt8]
 
@@ -15,7 +24,7 @@ struct SceneTraceGeometry {
     }
 
     init(meshes: [SceneRenderMesh], snapshot: RenderSceneSnapshot, view: SceneRenderView,
-         opacity: [SceneRenderIdentifier: Float] = [:]) throws {
+         opacity: [SceneRenderIdentifier: Float] = [:], extendedGeometry: Bool = false) throws {
         guard meshes.count <= 64, snapshot.instances.count <= 64 else {
             throw SceneSnapshotRendererError.invalidBudget
         }
@@ -43,7 +52,8 @@ struct SceneTraceGeometry {
                     bytes += material.metallicRoughnessMap?.rgba.count ?? 0
                 }
             }
-            guard count <= 16_384, slots <= 128, bytes <= 32 * 1024 * 1024 else {
+            guard count <= (extendedGeometry ? Self.extendedLimit : Self.standardLimit),
+                  slots <= 128, bytes <= 32 * 1024 * 1024 else {
                 throw SceneSnapshotRendererError.invalidBudget
             }
             guard let pose = instance.pose(at: snapshot.interpolationAlpha),
@@ -121,8 +131,11 @@ struct SceneTraceGeometry {
             }
         }
         var tree = [SIMD4<Float>]()
-        tree.reserveCapacity(4 * count - 2)
-        Self.emit(leaves[...], into: &tree)
+        // At most 43,691 nodes (two rows each) plus 32,768 triangles
+        // (eight rows each) fit in 5,592,416 bytes, excluding materials and texels.
+        tree.reserveCapacity(2 * Self.nodeCount(count))
+        Self.emit(leaves[...], wide: count > Self.standardLimit, into: &tree)
+        guard tree.count == 2 * Self.nodeCount(count) else { throw SceneSnapshotRendererError.invalidBudget }
         nodes = tree
         triangles = data
         materials = table
@@ -134,18 +147,18 @@ struct SceneTraceGeometry {
         let triangle: Int
     }
 
-    /// Median split bounds recursion to 15 levels. Every subtree with N leaves
-    /// occupies exactly 2N-1 nodes, so its forward escape is known at entry.
-    private static func emit(_ leaves: ArraySlice<Leaf>, into output: inout [SIMD4<Float>]) {
+    /// Depth-first escape traversal works for either fanout. Backpatch the
+    /// forward escape once the last child is written. Depth is at most 15.
+    private static func emit(_ leaves: ArraySlice<Leaf>, wide: Bool, into output: inout [SIMD4<Float>]) {
         var low = leaves[leaves.startIndex].low
         var high = leaves[leaves.startIndex].high
         for leaf in leaves.dropFirst() {
             low = simd_min(low, leaf.low)
             high = simd_max(high, leaf.high)
         }
-        let escape = output.count / 2 + 2 * leaves.count - 1
+        let start = output.count
         let triangle = leaves.count == 1 ? leaves[leaves.startIndex].triangle : -1
-        output.append(SIMD4(low, Float(escape)))
+        output.append(SIMD4(low, Float(start / 2 + 1)))
         output.append(SIMD4(high, Float(triangle)))
         guard leaves.count > 1 else { return }
         let span = high - low
@@ -155,8 +168,24 @@ struct SceneTraceGeometry {
             let b = $1.low[axis] + $1.high[axis]
             return a == b ? $0.triangle < $1.triangle : a < b
         }
-        let middle = sorted.count / 2
-        emit(sorted[..<middle], into: &output)
-        emit(sorted[middle...], into: &output)
+        if wide {
+            // A full four-way subtree has 1 + 3k leaves. Distribute triples
+            // evenly, leaving any remainder together in the smallest child.
+            let children = min(sorted.count, 4)
+            let extra = sorted.count - children
+            let triples = extra / 3
+            var cursor = 0
+            for i in 0..<children {
+                let groups = triples / children + (i < triples % children ? 1 : 0)
+                let end = cursor + 1 + 3 * groups + (i == children - 1 ? extra % 3 : 0)
+                emit(sorted[cursor..<end], wide: true, into: &output)
+                cursor = end
+            }
+        } else {
+            let middle = sorted.count / 2
+            emit(sorted[..<middle], wide: false, into: &output)
+            emit(sorted[middle...], wide: false, into: &output)
+        }
+        output[start].w = Float(output.count / 2)
     }
 }

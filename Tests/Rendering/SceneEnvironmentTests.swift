@@ -222,6 +222,41 @@ final class SceneEnvironmentTests: XCTestCase {
         }
     }
 
+    func testSnapshotSkylightUsesFilteredOffsetsAndRestoresFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let harness = try Harness(device: device, pbr: true, mask: 0)
+        let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [1,0.6,0.2], ground: [0,0.2,0.4]))
+        let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0,
+            wetness: 1, reflectsWetSurfaces: true, usesHazeBackground: false, usesWetnessMask: true, skylight: sky))
+        let panel = try XCTUnwrap(SceneBouncePanel(center: origin, halfSizeMeters: [1,1], albedo: .zero))
+        let box = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(origin.offset(by: [2,2,2])),
+                                               maximum: XCTUnwrap(origin.offset(by: [3,3,3]))))
+        let base = try snapshot(origin: origin, views: [camera])
+        let before = try harness.render(base, view: id(1)).0
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
+                                                            maximumLogicalBytes: 65536))
+        let lit = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 2, interpolationAlpha: 1, views: [camera],
+            instances: base.instances, budget: budget, localLights: nil, atmospheres: [id(1): atmosphere],
+            rain: nil, glazing: nil, bouncePanels: Array(repeating: panel, count: SceneBouncePanel.maximumCount),
+            sunBlockers: Array(repeating: box, count: SceneSunBlocker.maximumCount), rasterPanes: []))
+        let rgb = try harness.render(lit, view: id(1)).0
+        // Vertical surface seen at normal incidence. Both lobes see the mean sky.
+        let expected = SIMD3<Float>(0.5,0.4,0.3) * (0.5 * 0.96 + 0.04)
+        for channel in 0..<3 { XCTAssertEqual(rgb[channel], expected[channel], accuracy: 0.002) }
+        XCTAssertNotEqual(before, rgb)
+        let roof = try XCTUnwrap(SceneSunBlocker(minimum: XCTUnwrap(origin.offset(by: [-4,1,-7])),
+                                                maximum: XCTUnwrap(origin.offset(by: [4,1.2,1]))))
+        let covered = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 3, interpolationAlpha: 1, views: [camera],
+            instances: base.instances, budget: budget, localLights: nil, atmospheres: [id(1): atmosphere],
+            rain: nil, glazing: nil, bouncePanels: [], sunBlockers: [roof], rasterPanes: []))
+        let shade = try harness.render(covered, view: id(1)).0
+        XCTAssertGreaterThan(shade.x, 0)
+        XCTAssertLessThan(shade.x, rgb.x * 0.5)
+        XCTAssertEqual(try harness.render(base, view: id(1)).0, before)
+    }
+
     func testWaterFilmMatchesFresnelAndLeavesDryAndVerticalSurfacesAlone() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
@@ -296,6 +331,44 @@ final class SceneEnvironmentTests: XCTestCase {
         XCTAssertNil(try make(inputs, bytes: required-1))
         XCTAssertNil(try make(inputs + [panel(0)]))
         XCTAssertNil(try make([panel(99.5)]))
+    }
+
+    func testPanelDirectionalExposureIsBoundedAndDefaultsToZero() throws {
+        let center = try XCTUnwrap(WorldPosition(meters: .zero))
+        let legacy = try XCTUnwrap(SceneBouncePanel(center: center, halfSizeMeters: [1,1], albedo: [1,1,1]))
+        XCTAssertEqual(legacy.directionalExposure, 0)
+        for bad: Float in [-0.01,1.01,.nan,.infinity] {
+            XCTAssertNil(SceneBouncePanel(center: center, halfSizeMeters: [1,1], albedo: [1,1,1],
+                                          directionalExposure: bad))
+        }
+    }
+
+    func testPanelDirectionalBounceHasCosineFalloffAndRejectsBacklight() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let harness = try Harness(device: device, normal: [0,0.8,0.6], pbr: true)
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let base = try view(1, origin: origin)
+        let center = try XCTUnwrap(WorldPosition(meters: [0,1.92,-3.56]))
+        func sample(_ z: Float, _ exposure: Float) throws -> SIMD3<Float> {
+            let sun = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [4,0,z],
+                linearColor: [1,1,1], intensity: 2))
+            let camera = try XCTUnwrap(SceneRenderView(identifier: id(1),
+                previousCameraPose: base.previousCameraPose, currentCameraPose: base.currentCameraPose,
+                projection: base.projection, worldOrigin: origin, maximumAxisOffsetMeters: 100, directionalLight: sun))
+            let panel = try XCTUnwrap(SceneBouncePanel(center: center, halfSizeMeters: [0.5,0.5],
+                albedo: [1,0,0], directionalExposure: exposure))
+            let scene = try snapshot(origin: origin, views: [camera], bouncePanels: [panel])
+            return try harness.render(scene, view: id(1)).0
+        }
+        let off = try sample(3, 0)
+        let change = try sample(3, 0.5) - off
+        let d2: Float = 1.42*1.42 + 0.56*0.56
+        let weight: Float = (1.42*0.8 - 0.56*0.6) * 0.56 / d2 / (1 + Float.pi*d2)
+        XCTAssertEqual(change.x, 0.5 * weight * (0.6 / Float.pi), accuracy: 0.0003)
+        XCTAssertEqual(change.y, 0, accuracy: 0.0001)
+        XCTAssertEqual(change.z, 0, accuracy: 0.0001)
+        XCTAssertEqual(try sample(-3, 1), try sample(-3, 0))
+        XCTAssertEqual(try sample(3, 0), off)
     }
 
     func testOneBounceLightAndReflectedSkyReplacement() throws {

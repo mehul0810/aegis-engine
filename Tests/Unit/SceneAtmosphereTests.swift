@@ -13,6 +13,15 @@ final class SceneAtmosphereTests: XCTestCase {
         XCTAssertNil(atmosphere.transmittance(distanceMeters: -1))
     }
 
+    func testSkylightIsOptionalAndBounded() {
+        XCTAssertNil(SceneAtmosphere.neutral.skylight)
+        for bad: Float in [.nan, .infinity, -0.01, 16.01] {
+            XCTAssertNil(SceneAtmosphere.Skylight(zenith: [bad,0,0], ground: .zero))
+            XCTAssertNil(SceneAtmosphere.Skylight(zenith: .zero, ground: [0,0,bad]))
+        }
+        XCTAssertNotNil(SceneAtmosphere.Skylight(zenith: [16,16,16], ground: .zero))
+    }
+
     func testValidationRejectsInvalidInputs() throws {
         XCTAssertNil(SceneAtmosphere(linearHazeColor: [.nan, 0, 0], extinctionPerMeter: 0, wetness: 0))
         XCTAssertNil(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: .infinity, wetness: 0))

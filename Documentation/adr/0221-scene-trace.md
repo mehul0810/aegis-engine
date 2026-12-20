@@ -41,3 +41,18 @@ Reprojection tracks primary visibility only. Moving reflections can lag,
 and disoccluded pixels start noisy. Same-resolution accumulation and CPU
 readback are for comparison. Interactive presentation, upscaling, production
 denoising, pinned consumer fidelity and sustained frame budgets remain open.
+
+## Opt-in extended geometry
+
+The default remains 16,384 triangles. Callers passing `extendedGeometry: true`
+may submit up to 32,768. Above the original limit a four-way tree uses
+N + ceil((N − 1) / 3) nodes. Each subtree stores its own escape offset so
+the shader still skips a missed subtree in one step. The maximum is 43,691
+nodes. The triangle rows and tree occupy at most 5,592,416 bytes per upload
+before materials, texels, staging, cached history or allocator overhead.
+
+The per-command node visit and band limits remain in force. A scene below
+the triangle cap can still exceed its workload budget. The shader keeps
+primitive identities in float32 surfaces and uses an offset of 32,768 for
+glass. The lab exercises the wider layout with repeated instances of one
+cooked mesh. This remains a serial comparison path.

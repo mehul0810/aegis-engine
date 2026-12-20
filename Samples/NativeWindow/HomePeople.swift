@@ -14,7 +14,11 @@ extension HomeBuilder {
         let stride = walking || swimming ? sin(phase) : 0
         // The pelvis dips at double support. Compensate at the stance foot below.
         let lift: Float = swimming ? -1.44 + 0.022 * cos(phase) : -0.024 * stride * stride
-        let sway: Float = walking ? -0.027 * cos(phase) : (greeting ? 0.027 : 0)
+        // Rest on one leg, leaving the other knee unlocked. The foot offsets
+        // cancel the lateral pelvis translation to keep the soles planted.
+        let resting = !walking && !swimming
+        let support: Float = female ? 1 : -1
+        let sway: Float = resting ? support * 0.043 : (walking ? -0.027 * cos(phase) : 0)
         func world(_ point: Point) -> Point {
             let x = point.x + sway, z = point.z
             let rotated = Point(x * cosine - z * sine, point.y + lift, x * sine + z * cosine)
@@ -84,8 +88,9 @@ extension HomeBuilder {
         let waist: Float = female ? 0.135 : 0.163
         let hip: Float = female ? 0.183 : 0.171
         shape(.denim, 10, [
-            ([0, 0.84, 0], hip * 0.83, 0.097),
-            ([0, 0.935, 0.014], hip, 0.124),
+            ([0, 0.855, 0.01], hip * 0.51, 0.052),
+            ([0, 0.895, 0.014], hip * 0.96, 0.106),
+            ([0, 0.935, 0.014], hip, 0.122),
             ([0, 1.04, 0], waist, 0.106)
         ])
         shape(shirt, 12, [
@@ -130,12 +135,12 @@ extension HomeBuilder {
             ])
         }
         shape(.skin, 6, [
-            ([0, 1.604, -0.118], 0.016, 0.019),
+            ([0, 1.604, -0.116], 0.016, 0.019),
             ([0, 1.653, -0.113], 0.008, 0.008)
         ])
         shape(.rust, 6, [
-            ([0, 1.579, -0.114], 0.018, 0.004),
-            ([0, 1.583, -0.114], 0.021, 0.005)
+            ([0, 1.579, -0.111], 0.018, 0.005),
+            ([0, 1.583, -0.111], 0.021, 0.006)
         ])
 
         for side: Float in [-1, 1] {
@@ -164,9 +169,12 @@ extension HomeBuilder {
 
             let swing = stride * side
             let rise: Float = walking || swimming ? max(0, side * cos(phase)) : 0
-            let x = side * (walking ? 0.071 : 0.094)
-            let knee = Point(x, 0.5 + 0.062 * rise, -0.036 - 0.15 * swing - 0.073 * rise)
-            let ankle = Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1), -0.292 * swing)
+            let relaxed = resting && side != support
+            let x = side * (walking ? 0.071 : relaxed ? 0.13 : 0.094)
+            let knee = Point(x - sway * 0.5, 0.5 + 0.062 * rise,
+                             relaxed ? -0.112 : -0.036 - 0.15 * swing - 0.073 * rise)
+            let ankle = Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
+                              relaxed ? -0.098 : -0.292 * swing)
             limb(.denim, [side * 0.094, 0.954, 0.015 - 0.038 * swing], knee, 0.086, 0.085, 0.063)
             limb(.denim, knee, ankle, 0.061, 0.069, 0.046)
             shape(.charcoal, 8, [
@@ -179,7 +187,7 @@ extension HomeBuilder {
                 (ankle + [0, 0.013, -0.008], 0.052, 0.075)
             ])
 
-            let root = Point(side * shoulder, 1.4, 0.046 * swing)
+            let root = Point(side * shoulder, 1.4 - side * sway * 0.28, 0.046 * swing)
             var elbow = Point(side * 0.236, 1.102, 0.032 + 0.126 * swing)
             var wrist = Point(side * 0.224, 0.863, -0.075 + 0.226 * swing)
             if greeting && side < 0 {
@@ -188,17 +196,28 @@ extension HomeBuilder {
             } else if swimming {
                 elbow = [side * 0.435, 1.306, -0.106]
                 wrist = [side * 0.55, 1.387, -0.32 + 0.064 * swing]
+            } else if relaxed {
+                elbow = [side * 0.246, 1.12, 0.045]
+                wrist = [side * 0.205, 0.916, -0.137]
             }
             let cuff = root + (elbow - root) * 0.61
             let sleeve = cuff - root
             shape(shirt, 8, [
-                (root - sleeve * 0.28, 0.046, 0.05),
-                (root + sleeve * 0.08, 0.077, 0.086),
+                (root - sleeve * 0.29, 0.022, 0.026),
+                (root - sleeve * 0.16, 0.062, 0.066),
+                (root + sleeve * 0.11, 0.078, 0.086),
                 (root + sleeve * 0.64, 0.081, 0.085),
                 (cuff, 0.069, 0.072)
             ], along: sleeve)
             limb(.skin, cuff, elbow, 0.057, 0.054, 0.044)
             limb(.skin, elbow, wrist, 0.045, 0.048, 0.03)
+            if side < 0 {
+                let forearm = wrist - elbow
+                shape(.charcoal, 8, [
+                    (wrist - forearm * 0.19, 0.039, 0.041),
+                    (wrist - forearm * 0.11, 0.037, 0.039)
+                ], along: forearm)
+            }
             let fingers = wrist + simd_normalize(wrist - elbow) * 0.144
             limb(.skin, wrist, fingers, 0.029, 0.039, 0.021)
             let palm = (fingers + wrist) * 0.5

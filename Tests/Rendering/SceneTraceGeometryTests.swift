@@ -7,7 +7,7 @@ final class SceneTraceGeometryTests: XCTestCase {
     private func id(_ value: UInt64) -> SceneRenderIdentifier { .init(rawValue: value)! }
 
     private func make(_ names: [UInt64], duplicate: Bool = false, copies: Int = 1,
-                      offset: Double = 0) throws -> SceneTraceGeometry {
+                      offset: Double = 0, extended: Bool = false) throws -> SceneTraceGeometry {
         let origin = WorldPosition(meters: [1e10,0,0])!
         let camera = SceneCameraPose(position: origin, orientation: .identity)
         let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1, aspectRatio: 1,
@@ -41,7 +41,8 @@ final class SceneTraceGeometryTests: XCTestCase {
         let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 65, maximumLogicalBytes: 65536)!
         let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 0.5,
             views: [view], instances: instances, budget: budget))
-        return try SceneTraceGeometry(meshes: duplicate ? [input,input] : [input], snapshot: snapshot, view: view)
+        return try SceneTraceGeometry(meshes: duplicate ? [input,input] : [input], snapshot: snapshot, view: view,
+                                      extendedGeometry: extended)
     }
 
     func testTraversalEscapesAndStableViewLocalIdentity() throws {
@@ -62,6 +63,36 @@ final class SceneTraceGeometryTests: XCTestCase {
         XCTAssertEqual(geometry.triangles[7], [0,1,0,0])
         XCTAssertEqual(geometry.materials, [[1,0,0,0.25],[0,0,0,0.75],[0,1,1,0],[1,1,1,0]])
         XCTAssertEqual(geometry.texels, [17,19,23,255,3,5,7,11])
+    }
+
+    func testExtendedTreeEscapesAndOrdinalsAtCapacity() throws {
+        let names: [UInt64] = [1,2,4,5,6,7,8,9]
+        let geometry = try make(names, copies: 4096, extended: true)
+        XCTAssertEqual(geometry.nodes.count, 43_691 * 2)
+        XCTAssertEqual(geometry.triangles.count, 32_768 * 8)
+        XCTAssertEqual(geometry.triangles[32_767 * 8 + 1].w, 32_768)
+        var index = 0
+        var seen = Set<Int>()
+        func walk(_ depth: Int) throws {
+            guard depth <= 15, index < 43_691 else { throw SceneSnapshotRendererError.invalidBudget }
+            let end = Int(geometry.nodes[2 * index].w)
+            let leaf = Int(geometry.nodes[2 * index + 1].w)
+            index += 1
+            if leaf < 0 {
+                var children = 0
+                while index < end {
+                    try walk(depth + 1)
+                    children += 1
+                }
+                XCTAssertTrue((2...4).contains(children))
+            } else {
+                seen.insert(leaf)
+            }
+            XCTAssertEqual(index, end)
+        }
+        try walk(1)
+        XCTAssertEqual(index, 43_691)
+        XCTAssertEqual(seen, Set(0..<32_768))
     }
 
     func testInvalidGeometryDoesNotPreventSubsequentValidBuild() throws {

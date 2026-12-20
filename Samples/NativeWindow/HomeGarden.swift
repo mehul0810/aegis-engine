@@ -78,17 +78,15 @@ extension HomeBuilder {
         for side: Float in [-1,1] {
             for i in 0..<8 {
                 let x = side*(1.62+Float(i)*0.72)
-                let z: Float = -14.35
-                let radius = 0.42+Float((i*7)%11)*0.064
-                shrub([x,0,z],radius: radius,seed: i)
+                let z: Float = -14.26 + 0.17 * sin(Float(i)*2.7 + side)
+                let radius = 0.62+Float((i*7)%11)*0.064
+                shrub([x,0,z],radius: radius,seed: side < 0 ? i : i+5)
             }
             for i in 0..<5 {
                 let x = side*(2.5+Float(i)*0.48)
                 shrub([x,3.97,-6.88],radius: 0.46,seed: 5+i)
             }
-            for x: Float in [3.9,6.9] {
-                shrub([x*side,0,-5.55],radius: 0.85,seed: 7)
-            }
+            shrub([6.9*side,0,-5.55],radius: 0.85,seed: 7)
             let beds: [(Float, Float, Float)] = [
                 (2.23, 7.62, 0.82), (3.52, 7.92, 1.2), (4.86, 7.93, 1.45),
                 (5.9, 8.61, 1.25), (3.7, 8.94, 0.8), (2.32, 9.43, 0.96),
@@ -123,52 +121,77 @@ extension HomeBuilder {
         }
     }
 
+    // A quadratic arch gives both faces a continuous shading normal through
+    // the bend. Narrow the tip and roll the edges away from the midrib.
+    private mutating func blade(_ finish: HomeFinish, _ root: HomePoint, _ angle: Float,
+                                reach: Float, lift: Float, drop: Float, width: Float,
+                                segments: Int) -> HomePoint {
+        let radial = HomePoint(cos(angle),0,sin(angle))
+        let across = HomePoint(-radial.z,0,radial.x)
+        let up = HomePoint(0,1,0)
+        func point(_ step: Int, _ edge: Float) -> (HomePoint,HomePoint) {
+            let t = Float(step)/Float(segments)
+            let slope = lift - 2*drop*t
+            let spine = root + radial*(reach*t) + up*(t*(lift-drop*t))
+            let normal = simd_normalize(up*reach - radial*slope)
+            let roll = edge*0.47 + t*sin(angle*3.1)*0.32
+            let offset = across*(edge*width*sin(.pi*t))
+            return (spine+offset, simd_normalize(normal+across*roll))
+        }
+        typealias Vertex = (HomePoint,HomePoint)
+        func leafFace(_ a: Vertex,_ b: Vertex,_ c: Vertex) {
+            smooth(finish,a.0,b.0,c.0,a.1,b.1,c.1)
+            smooth(finish,a.0,c.0,b.0,-a.1,-c.1,-b.1)
+        }
+        var left = point(0,0), right = left
+        for step in 1...segments {
+            let edge: Float = step == segments ? 0 : 1
+            let l = point(step,-edge), r = point(step,edge)
+            if step > 1 { leafFace(left,right,l) }
+            if step < segments { leafFace(right,r,l) }
+            left = l
+            right = r
+        }
+        return point(segments-1,0).0
+    }
+
     private mutating func shrub(_ root: HomePoint, radius: Float, seed: Int) {
         for i in 0..<10 {
             let angle = Float(i)*2.39996+Float(seed)
-            let axis = HomePoint(cos(angle),0,sin(angle))
-            let width = HomePoint(-axis.z,0,axis.x) * (radius*0.115)
-            let height = radius*(0.25+Float((i+seed)%7)*0.148)
-            let middle = root + axis*(radius*0.36) + HomePoint(0,height*0.82,0)
-            let tip = root + axis*(radius*(0.68+0.12*sin(angle))) + HomePoint(0,height,0)
-            let finish: HomeFinish = i%4 == 0 ? .sage : .leaf
-            triangle(finish,root,middle-width,middle+width)
-            triangle(finish,middle-width,tip,middle+width)
+            let height = radius*(0.46+Float((i+seed)%7)*0.146)
+            let reach = radius*(0.87+0.16*sin(angle))
+            _ = blade(i%4 == 0 ? .sage : .leaf, root, angle, reach: reach,
+                      lift: height*1.85, drop: height, width: radius*0.125, segments: 2)
         }
     }
 
-    // Vary the tip droop and heights of the lanceolate leaves around each root.
-    // Blossoms are attached at the bend rather than scattered in world space.
     private mutating func flowerBed(_ root: HomePoint, radius: Float, seed: Float) {
         let up = HomePoint(0,1,0)
+        // Spend the saved middle sections on root cover and denser foliage.
+        func rim(_ i: Int) -> HomePoint {
+            let a = Float(i%10)*(.pi/5)
+            let r = radius*(0.68+0.09*sin(3*a+seed))
+            return root + HomePoint(cos(a)*r,0,sin(a)*r)
+        }
         for i in 0..<10 {
+            triangle(.bark,root+up*0.048,rim(i+1),rim(i))
+        }
+        for i in 0..<12 {
             let angle = seed * 1.31 + Float(i) * 2.399963
-            let radial = HomePoint(cos(angle),0,sin(angle))
-            let tangent = HomePoint(-radial.z,0,radial.x)
-            let reach = radius * (0.56 + 0.22 * cos(2.15 * angle))
+            let reach = radius * (0.67 + 0.22 * cos(2.15 * angle))
             let height = radius * (0.61 + 0.34 * sin(3.3 * angle))
-            let width = tangent * (radius * 0.105)
-            let a = root + radial * (reach * 0.22) + up * (height * 0.53)
-            let b = root + radial * (reach * 0.56) + up * (height * 0.91)
-            let c = root + radial * (reach * 0.83) + up * height
-            let tip = root + radial * reach + up * (height * 0.81)
             let tone: HomeFinish = i % 3 == 0 ? .sage : .leaf
-            let twist = width * 0.6 + up * (0.052 * radius)
-            triangle(tone, root, a-width, a+width)
-            triangle(tone, a-width, b-width, b+width)
-            triangle(tone, a-width, b+width, a+width)
-            triangle(tone, b-width, c-twist, c+twist)
-            triangle(tone, b-width, c+twist, b+width)
-            triangle(tone, c-twist, tip, c+twist)
-            if i % 4 == 0 {
+            let c = blade(tone, root+up*0.048, angle, reach: reach, lift: 2.68*height,
+                          drop: 1.86*height, width: radius*0.093, segments: 3)
+            if i % 6 == 0 {
                 let petal: HomeFinish = seed < 3 ? .rust : .cream
                 for j in 0..<5 {
                     let theta = angle + Float(j) * (.pi * 0.4)
                     let axis = HomePoint(cos(theta),0,sin(theta))
-                    let rim = c + axis * 0.078 + up * 0.045
+                    let rimPoint = c + axis * 0.078 + up * 0.045
                     let half = HomePoint(-axis.z,0,axis.x) * 0.033
-                    triangle(petal,c,rim+half,rim-half)
-                    triangle(petal,c,rim-half,rim+half)
+                    triangle(petal,c,rimPoint+half,rimPoint-half)
+                    triangle(petal,c,rimPoint-half,rimPoint+half)
                 }
             }
         }
@@ -177,16 +200,23 @@ extension HomeBuilder {
     // Phase is in radians. Each wave completes one period per loop. Normals
     // come from the same continuous height field at shared grid vertices.
     mutating func poolSurface(phase: Float) {
+        poolPhase = phase
         func sample(_ i: Int, _ j: Int) -> (point: HomePoint, normal: HomePoint) {
             let x = Float(i)*6/26 - 3
             let z = Float(j)*5/26 - 13
             let a = 2.7*x + z + phase
             let b = 3.5*z - x - phase
             let c = 5.1*x - 3.6*z + phase
-            let height = 0.012*sin(a) + 0.008*cos(b) + 0.003*sin(c)
+            // Cross-ripples stay below the grid Nyquist limit on both axes.
+            let d = 8.2*x + 5.6*z - phase
+            let e = 4.7*x - 9.1*z - phase
+            let ripple = 0.004*sin(d) + 0.003*cos(e)
+            let height = 0.012*sin(a) + 0.008*cos(b) + 0.003*sin(c) + ripple
             let dx = 0.0324*cos(a) + 0.008*sin(b) + 0.0153*cos(c)
             let dz = 0.012*cos(a) - 0.028*sin(b) - 0.0108*cos(c)
-            let normal = HomePoint(-dx,1,-dz)
+            let rippleX = 0.0328*cos(d) - 0.0141*sin(e)
+            let rippleZ = 0.0224*cos(d) + 0.0273*sin(e)
+            let normal = HomePoint(-dx-rippleX,1,-dz-rippleZ)
             return ([x,-0.09+height,z], normal / simd_length(normal))
         }
         for i in 0..<26 {
@@ -216,33 +246,20 @@ extension HomeBuilder {
         crown(top, radius: 0.56 * scale, palm: false)
     }
 
-    // Golden-angle phyllotaxis with a raised central rib and drooping palm tips.
-    private mutating func crown(_ root: SIMD3<Float>, radius: Float, palm: Bool) {
-        let up = SIMD3<Float>(0, radius, 0)
-        for i in 0..<(palm ? 9 : 7) {
+    // The palm budget accommodates twelve arching fronds with three
+    // interior cross sections each. Small potted plants use two sections.
+    private mutating func crown(_ root: HomePoint, radius: Float, palm: Bool) {
+        for i in 0..<(palm ? 12 : 7) {
             let angle: Float = Float(i) * 2.399963 + root.x + root.z
-            let axis = SIMD3<Float>(cos(angle), 0, sin(angle)) * radius
-            let width = SIMD3<Float>(-sin(angle), 0, cos(angle)) * (radius * 0.17)
             let finish: HomeFinish = i % 3 == 0 ? .sage : .leaf
             let lift: Float = Float(i % 4) * 0.16
-            let rib = root + axis * 0.44 + up * (0.38 + lift)
-            let left = rib - width - up * 0.08, right = rib + width - up * 0.08
-            triangle(finish, root, left, rib)
-            triangle(finish, root, rib, right)
             if palm {
-                let arch = root + axis * 0.77 + up * (0.29 + lift)
-                let l = arch - width * 0.71 - up * 0.08, r = arch + width * 0.71 - up * 0.08
-                let tip = root + axis + up * (lift - 0.24)
-                triangle(finish, left, l, rib)
-                triangle(finish, rib, l, arch)
-                triangle(finish, rib, arch, r)
-                triangle(finish, rib, r, right)
-                triangle(finish, l, tip, arch)
-                triangle(finish, arch, tip, r)
+                let reach = radius*(1.07 - lift*0.52 + 0.09*cos(angle*2.3))
+                _ = blade(finish,root,angle,reach: reach,lift: radius*(1.59+lift*1.7),
+                          drop: radius*(1.96-lift),width: radius*0.116,segments: 4)
             } else {
-                let tip = root + axis * (1 - lift) + up * (0.48 + lift * 1.8)
-                triangle(finish, left, tip, rib)
-                triangle(finish, rib, tip, right)
+                _ = blade(finish,root,angle,reach: radius*(1-lift),lift: radius*(1.38+lift*1.8),
+                          drop: radius*0.9,width: radius*0.17,segments: 3)
             }
         }
     }

@@ -11,6 +11,7 @@ public final class HDRTemporalUpscalePass {
     public var requiredInputUsage: MTLTextureUsage { scaler.colorTextureUsage }
     public var requiredDepthUsage: MTLTextureUsage { [.shaderRead, scaler.depthTextureUsage] }
     public private(set) var lastReset = true
+    package let requiredReactiveUsage: MTLTextureUsage?
     private let scaler: any MTLFXTemporalScaler
     private let pipeline: any MTLComputePipelineState
     private let output: any MTLTexture
@@ -68,8 +69,17 @@ public final class HDRTemporalUpscalePass {
 
     /// Budget covers logical motion and HDR output storage, excluding driver
     /// scratch space, alignment and caller-owned input textures.
-    public init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
-                outputWidth: Int, outputHeight: Int, maximumTextureBytes: Int) throws {
+    public convenience init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                            outputWidth: Int, outputHeight: Int, maximumTextureBytes: Int) throws {
+        try self.init(device: device, inputWidth: inputWidth, inputHeight: inputHeight,
+                      outputWidth: outputWidth, outputHeight: outputHeight, reactive: false,
+                      maximumTextureBytes: maximumTextureBytes)
+    }
+
+    /// A reactive pass requires an input-sized R8 mask from the caller on every frame.
+    package init(device: any MTLDevice, inputWidth: Int, inputHeight: Int,
+                outputWidth: Int, outputHeight: Int, reactive: Bool,
+                maximumTextureBytes: Int) throws {
         guard (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
               inputWidth > 0, inputHeight > 0, inputWidth < outputWidth, inputHeight < outputHeight,
               inputWidth * 2 >= outputWidth, inputWidth * outputHeight == inputHeight * outputWidth
@@ -86,6 +96,11 @@ public final class HDRTemporalUpscalePass {
         info.depthTextureFormat = .depth32Float
         info.motionTextureFormat = .rg16Float
         info.outputTextureFormat = .rgba16Float
+        if reactive {
+            guard #available(macOS 14.4, *) else { throw Failure.unsupported }
+            info.isReactiveMaskTextureEnabled = true
+            info.reactiveMaskTextureFormat = .r8Unorm
+        }
         info.isAutoExposureEnabled = false
         info.requiresSynchronousInitialization = true
         guard let effect = info.makeTemporalScaler(device: device) else { throw Failure.unsupported }
@@ -110,6 +125,11 @@ public final class HDRTemporalUpscalePass {
         rigid.fragmentFunction = library.makeFunction(name: "rigidVelocity")
         rigid.colorAttachments[0].pixelFormat = .rg16Float
         rigidPipeline = try device.makeRenderPipelineState(descriptor: rigid)
+        if #available(macOS 14.4, *), reactive {
+            requiredReactiveUsage = effect.reactiveTextureUsage
+        } else {
+            requiredReactiveUsage = nil
+        }
         scaler = effect
         self.inputWidth = inputWidth
         self.inputHeight = inputHeight
@@ -131,6 +151,13 @@ public final class HDRTemporalUpscalePass {
     public func encode(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
                        reset: Bool, jitter: SIMD2<Float> = .zero, rigidDraws: [RigidDraw],
                        command: any MTLCommandBuffer) -> (any MTLTexture)? {
+        encode(source: source, depth: depth, viewProjection: viewProjection, reset: reset,
+               jitter: jitter, rigidDraws: rigidDraws, reactiveMask: nil, command: command)
+    }
+
+    package func encode(source: any MTLTexture, depth: any MTLTexture, viewProjection: simd_float4x4,
+                        reset: Bool, jitter: SIMD2<Float>, rigidDraws: [RigidDraw] = [],
+                        reactiveMask: (any MTLTexture)?, command: any MTLCommandBuffer) -> (any MTLTexture)? {
         let clear = reset || discontinuity || previous?.command.status != .completed
         discontinuity = true
         func valid(_ t: any MTLTexture, _ format: MTLPixelFormat, _ usage: MTLTextureUsage) -> Bool {
@@ -146,6 +173,9 @@ public final class HDRTemporalUpscalePass {
               valid(source, .rgba16Float, requiredInputUsage), valid(depth, .depth32Float, requiredDepthUsage),
               abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5, finite(viewProjection),
               viewProjection.determinant.isFinite, viewProjection.determinant != 0 else { return nil }
+        if let usage = requiredReactiveUsage {
+            guard let reactiveMask, valid(reactiveMask, .r8Unorm, usage) else { return nil }
+        } else if reactiveMask != nil { return nil }
         guard rigidDraws.count <= 1024,
               rigidDraws.allSatisfy({ $0.vertices.device === output.device }),
               rigidDraws.reduce(0, { $0 + $1.count }) <= 2_000_000 else { return nil }
@@ -192,6 +222,7 @@ public final class HDRTemporalUpscalePass {
             }
             draw.endEncoding()
         }
+        if #available(macOS 14.4, *), let reactiveMask { scaler.reactiveMaskTexture = reactiveMask }
         scaler.colorTexture = source
         scaler.depthTexture = depth
         scaler.motionTexture = motion
