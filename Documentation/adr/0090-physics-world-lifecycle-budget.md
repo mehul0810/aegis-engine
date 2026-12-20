@@ -117,14 +117,26 @@ Run the [allocation control](../../Scripts/test-jolt-character-admission.cpp)
 in its own process. It temporarily substitutes throwing allocation hooks for
 the character-sized request in a serial world, restores the hooks, fills all
 16 slots, checks native overflow refusal, moves the survivor and reuses its
-slot. Never install these hooks in a host. The command uses Swift 6.4's
-macOS release object layout and the same pinned headers and NDEBUG setting.
+slot. Never install these hooks in a host.
+
+## Clone publication
+
+The native clone validates distinct live body slots before it acquires a
+second world. Its bounded mapping stays private until state restoration
+succeeds. The caller may overlap the source and destination ID buffers.
+On refusal the mapping is unchanged. Native tokens already issued are never
+reused. A throwing owner insertion destroys the unpublished Jolt body before
+the partial world releases the remaining bodies and its reservation.
+
+Run the [clone control](../../Scripts/test-jolt-clone.cpp) in a fresh process.
+It compiles the bridge directly to exhaust the test process's private token
+counter on the second body. It also checks duplicate refusal, an overlapping
+reverse mapping, source advancement after failure and world slot recovery.
+The [release checks](../../Scripts/test-jolt-admission.sh) run both controls
+with the pinned headers and release objects. Missing or ambiguous products
+fail the check. Use a clean build if switching SwiftPM build systems.
 
 ```sh
 swift build -c release -j 2 &&
-probe_dir=$(mktemp -d) &&
-xcrun --sdk macosx clang++ -std=c++17 -DNDEBUG -I .build/checkouts/JoltPhysics \
-  -I Sources/Physics/CBridge/include Scripts/test-jolt-character-admission.cpp \
-  .build/release/AegisPhysicsBridge.o .build/release/JoltPhysics.o -o "$probe_dir/check" &&
-  "$probe_dir/check"
+bash Scripts/test-jolt-admission.sh "$(swift build -c release --show-bin-path)"
 ```

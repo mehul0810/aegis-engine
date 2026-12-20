@@ -38,6 +38,9 @@ void aegis_physics_scratch_limit(AegisPhysicsWorld *world, uint32_t bytes);
 uint32_t aegis_physics_reserve_peak(AegisPhysicsWorld *world);
 uint32_t aegis_physics_scratch_peak(AegisPhysicsWorld *world);
 void aegis_physics_destroy(AegisPhysicsWorld *world);
+/* Supply every live body exactly once. On success new_ids follows old_ids order.
+   The ID buffers may overlap. Failure leaves new_ids unchanged.
+   If supplied, out_result must be separate from both buffers. */
 AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                                        const uint64_t *old_ids, uint64_t *new_ids, uint32_t count,
                                        int32_t *out_result);

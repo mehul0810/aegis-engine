@@ -36,6 +36,7 @@
 
 using namespace JPH;
 static constexpr uint32_t maximum_active_worlds = AEGIS_PHYSICS_MAX_ACTIVE_WORLDS;
+static constexpr uint32_t maximum_bodies = 256;
 static std::atomic<uint32_t> active_worlds{0};
 
 static bool reserve_world_slot() {
@@ -204,7 +205,7 @@ struct PhysicsWorkers {
 // Copy values only. Never call back into the game or acquire the world mutex here.
 struct ContactBuffer final : public ContactListener {
     struct Slot { BodyID id; uint64_t token = 0; bool sensor = false; };
-    Slot previous[256];
+    Slot previous[maximum_bodies];
     std::mutex mutex;
     const uint32_t capacity;
     std::unique_ptr<AegisContact[]> events;
@@ -246,7 +247,7 @@ struct ContactBuffer final : public ContactListener {
     void OnContactRemoved(const SubShapeIDPair &pair) override {
         const auto a = pair.GetBody1ID(), b = pair.GetBody2ID();
         // The body may already have been removed or its slot reused.
-        if (a.GetIndex() >= 256 || b.GetIndex() >= 256) { append({}); return; }
+        if (a.GetIndex() >= maximum_bodies || b.GetIndex() >= maximum_bodies) { append({}); return; }
         const Slot &left = previous[a.GetIndex()], &right = previous[b.GetIndex()];
         if (left.id != a || right.id != b) { append({}); return; }
         append({left.token, right.token, 0, pair.GetSubShapeID1().GetValue(), pair.GetSubShapeID2().GetValue(),
@@ -358,7 +359,7 @@ static std::atomic<uint64_t> next_character{1};
 uint32_t aegis_physics_max_active_worlds(void) { return maximum_active_worlds; }
 AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gravity, int32_t *out_result) {
     if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_FAILED;
-    if (maximum < 1 || maximum > 256 || !valid_vector(gravity, 1000)) return nullptr;
+    if (maximum < 1 || maximum > maximum_bodies || !valid_vector(gravity, 1000)) return nullptr;
     return create_world(maximum, 16, gravity, out_result).release();
 }
 int aegis_physics_fund_reserve(AegisPhysicsWorld *world) {
@@ -859,15 +860,18 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
                                        const uint64_t *old_ids, uint64_t *new_ids, uint32_t count,
                                        int32_t *out_result) {
     if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_FAILED;
-    if (!world || (count && (!old_ids || !new_ids))) return nullptr;
+    if (!world || count > maximum_bodies || (count && (!old_ids || !new_ids))) return nullptr;
     try {
         std::lock_guard guard(world->mutex);
         if (world->failed || count != world->bodies.size() || !world->characters.empty() || !world->joints.empty() || !world->chainMembership.empty()) return nullptr;
         // Ensure every ID appears exactly once before constructing anything.
-        std::unordered_map<uint64_t, bool> seen;
+        bool seen[maximum_bodies]{};
         for (uint32_t i = 0; i < count; ++i) {
-            if (world->bodies.find(old_ids[i]) == world->bodies.end()
-                || !seen.emplace(old_ids[i], true).second) return nullptr;
+            const auto it = world->bodies.find(old_ids[i]);
+            if (it == world->bodies.end()) return nullptr;
+            const auto slot = it->second.native.GetIndex();
+            if (slot >= maximum_bodies || seen[slot]) return nullptr;
+            seen[slot] = true;
         }
         int32_t create_result = AEGIS_PHYSICS_WORLD_CREATE_FAILED;
         AegisPhysicsWorldOwner copy = create_world(world->maximum, world->maximumCharacters,
@@ -880,23 +884,31 @@ AegisPhysicsWorld *aegis_physics_clone(AegisPhysicsWorld *world,
         world->system.SaveState(recorder);
         if (recorder.IsFailed()) return nullptr;
         auto &destination = copy->system.GetBodyInterface();
+        uint64_t pending[maximum_bodies];
         for (uint32_t i = 0; i < count; ++i) {
             auto &record = world->bodies.at(old_ids[i]);
             BodyLockRead source(world->system.GetBodyLockInterface(), record.native);
             if (!source.Succeeded()) return nullptr;
             auto settings = source.GetBody().GetBodyCreationSettings();
-            Body *created = destination.CreateBodyWithID(record.native, settings);
-            if (!created) return nullptr;
             uint64_t token = next_body.load(std::memory_order_relaxed);
             while (token != UINT64_MAX &&
                    !next_body.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
-            if (token == UINT64_MAX) { destination.DestroyBody(created->GetID()); return nullptr; }
-            created->SetUserData(token);
-            copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass});
+            if (token == UINT64_MAX) return nullptr;
+            settings.mUserData = token;
+            Body *created = destination.CreateBodyWithID(record.native, settings);
+            if (!created) return nullptr;
+            try {
+                copy->bodies.emplace(token, Record{created->GetID(), record.motion, record.mass});
+            } catch (...) {
+                // The body has an ID but has not yet entered the broad phase.
+                destination.DestroyBody(record.native);
+                throw;
+            }
             destination.AddBody(created->GetID(), EActivation::DontActivate);
-            new_ids[i] = token;
+            pending[i] = token;
         }
         if (!copy->system.RestoreState(recorder) || recorder.IsFailed()) return nullptr;
+        if (count) std::copy_n(pending, count, new_ids);
         if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_OK;
         return copy.release();
     } catch (const std::bad_alloc &) {

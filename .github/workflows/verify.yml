@@ -76,6 +76,8 @@ jobs:
       - run: swift --version
       - run: python3 Scripts/check-security-policy.py
       - run: swift build -c release
+      - name: Verify isolated character allocation and clone rollback
+        run: bash Scripts/test-jolt-admission.sh "$(swift build -c release --show-bin-path)"
       - name: Check demo arguments and Courtyard House on Metal
         run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check headless scene authoring diagnostics
