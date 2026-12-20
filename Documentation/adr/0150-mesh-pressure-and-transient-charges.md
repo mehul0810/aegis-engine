@@ -18,6 +18,22 @@ allocates two 64 MiB estimates for its two loaders, including preflight and
 boot in the same ledger. This is a sample allowance of four times the maximum
 input size. It does not bound the decoder's actual working set.
 
+For meshes without a separate sector reservation, use
+`StaticMeshPack.readResident(from:budget:estimatedDecodePeakBytes:estimatedResidentBytes:)`.
+The decode peak must include the output. On success the same lease moves to
+CPU residency under the ledger lock. The resident estimate must cover the
+logical mesh bytes and fit within the decode estimate. Failed decode or
+transition drops only the candidate. Publish the new owner before releasing
+the previous one. Keep the returned `ResidentMesh` alive while using its mesh,
+including any asynchronous use. Copying the mesh value alone does not keep
+the reservation. Callers with a separate CPU sector reservation should keep
+using the decode-only overload to avoid charging the same owner twice.
+
+The [native snapshot route](../../Samples/NativeWindow/RouteResidency.swift)
+uses 4 MiB for decode and 4 KiB for each of its small resident CPU fixtures.
+It checks required owner identity during optional shedding and across sector
+replacement. Renderer allocations retain separate owners.
+
 A [mesh table](../../Sources/Render/SceneMeshResourceTable.swift) can opt into
 upload accounting. Each [registered upload](../../Sources/Render/StreetRenderer.swift)
 reserves its logical geometry and mip allowance plus the conversion lookup
@@ -45,7 +61,11 @@ does not automatically alter a game's quality profile or install an OS listener.
 ## Validation
 
 - [Decode regressions](../../Tests/Security/StaticMeshPackTests.swift) check
-  rejection before file access and lease return on missing, invalid and valid inputs.
+  rejection before file access, simultaneous old and new charges, denial, retained
+  ownership, malformed replacement and valid recovery. Run the release
+  `aegis-demo --snapshot-route-check --offscreen` for two 32-tick sessions.
+  Require two crossings and zero outstanding reservations after each drain.
+  Scripted pressure and offscreen pixels cannot establish OS pressure recovery or display cadence.
 - [Mesh tests](../../Tests/Rendering/SceneMeshResourceTableTests.swift) cover
   staging rejection, retry, protected handles, pending retirement and recovery.
   [Native activation](../../Tests/Rendering/NativeStreetMeshStreamTests.swift)

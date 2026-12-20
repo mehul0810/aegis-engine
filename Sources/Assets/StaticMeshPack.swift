@@ -34,14 +34,48 @@ public enum StaticMeshPack {
     /// account for the returned mesh for as long as it remains resident.
     public static func read(from url: URL, decodeBudget: ResourceResidencyBudget,
                             estimatedDecodePeakBytes: Int) throws -> SceneMesh {
-        guard estimatedDecodePeakBytes > 0,
-              let estimate = ResourceResidencyEstimate(logicalByteCount: 0,
-                                                        estimatedByteCount: estimatedDecodePeakBytes) else {
-            throw StaticMeshPackDecodeBudgetError.invalidEstimate
-        }
-        let reservation = try decodeBudget.admit(estimate, to: .decodePeak)
+        let reservation = try reserveDecode(estimatedDecodePeakBytes, in: decodeBudget)
         defer { _ = decodeBudget.release(reservation) }
         return try read(from: url)
+    }
+
+    /// Keep this owner alive while using its CPU mesh. A detached value copy of `mesh`
+    /// does not retain the charge. GPU resources and in-flight work need their own owners.
+    public final class ResidentMesh: Sendable {
+        public let mesh: SceneMesh
+        private let reservation: ResourceResidencyLease
+
+        fileprivate init(mesh: SceneMesh, reservation: ResourceResidencyLease) {
+            self.mesh = mesh
+            self.reservation = reservation
+        }
+    }
+
+    /// Transfer one decode reservation directly to CPU residency, without a release gap.
+    /// Supply a peak that covers the decoded output and a resident estimate covering
+    /// at least the mesh's logical payload. These are estimates, not allocation limits.
+    public static func readResident(from url: URL, budget: ResourceResidencyBudget,
+                                    estimatedDecodePeakBytes: Int, estimatedResidentBytes: Int) throws -> ResidentMesh {
+        guard estimatedResidentBytes > 0, estimatedResidentBytes <= estimatedDecodePeakBytes else {
+            throw StaticMeshPackDecodeBudgetError.invalidEstimate
+        }
+        let reservation = try reserveDecode(estimatedDecodePeakBytes, in: budget)
+        let mesh = try read(from: url)
+        let bytes = mesh.logicalByteCount
+        guard bytes <= estimatedResidentBytes,
+              let estimate = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: estimatedResidentBytes)
+        else { throw StaticMeshPackDecodeBudgetError.invalidEstimate }
+        guard try budget.transition(reservation, to: .resident, estimate: estimate) else {
+            throw CancellationError()
+        }
+        return ResidentMesh(mesh: mesh, reservation: reservation)
+    }
+
+    private static func reserveDecode(_ bytes: Int, in budget: ResourceResidencyBudget) throws -> ResourceResidencyLease {
+        guard let estimate = ResourceResidencyEstimate(logicalByteCount: 0, estimatedByteCount: bytes) else {
+            throw StaticMeshPackDecodeBudgetError.invalidEstimate
+        }
+        return try budget.admit(estimate, to: .decodePeak)
     }
 
     static func readData(from url: URL, maximumBytes: Int) throws -> Data {

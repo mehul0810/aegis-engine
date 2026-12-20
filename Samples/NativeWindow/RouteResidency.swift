@@ -11,10 +11,7 @@ final class RouteResidency {
         maximumResidentEstimatedBytes: limit, maximumInFlightRetirementEstimatedBytes: limit,
         maximumTotalEstimatedBytes: limit, maximumTotalLogicalBytes: limit, maximumLiveLeaseCount: 24)!)
 
-    struct Asset: Sendable {
-        let mesh: SceneMesh
-        let lease: ResourceResidencyLease
-    }
+    typealias Asset = StaticMeshPack.ResidentMesh
 
     var required: Asset?
     var prefetch: Asset?
@@ -23,11 +20,8 @@ final class RouteResidency {
         guard (0...2).contains(index),
               let url = Bundle.module.url(forResource: "sector-\(index)", withExtension: "mesh.json",
                                           subdirectory: "SectorFixtures") else { throw Failure.missing }
-        let mesh = try StaticMeshPack.read(from: url, decodeBudget: ledger, estimatedDecodePeakBytes: 4 << 20)
-        let bytes = mesh.logicalByteCount
-        guard bytes <= 4096, let size = ResourceResidencyEstimate(logicalByteCount: bytes, estimatedByteCount: 4096)
-        else { throw Failure.missing }
-        return Asset(mesh: mesh, lease: try ledger.admit(size, to: .resident))
+        return try StaticMeshPack.readResident(from: url, budget: ledger,
+                                               estimatedDecodePeakBytes: 4 << 20, estimatedResidentBytes: 4096)
     }
 
     enum Failure: Error { case missing, leak }
@@ -77,10 +71,10 @@ final class RouteResidency {
     @MainActor
     func checkPressure(_ runtime: EngineRuntime) async throws {
         let before = ledger.snapshot
-        let identity = required?.lease
+        let identity = required
         prefetch = nil
         guard ledger.snapshot.currentEstimatedByteCount == before.currentEstimatedByteCount - 4096,
-              required?.lease === identity, required != nil else { throw Failure.leak }
+              required === identity, required != nil else { throw Failure.leak }
         prefetch = try await loadOptional(runtime)
         guard ledger.snapshot.currentEstimatedByteCount == before.currentEstimatedByteCount else { throw Failure.leak }
     }

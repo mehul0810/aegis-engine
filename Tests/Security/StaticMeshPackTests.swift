@@ -66,6 +66,70 @@ final class StaticMeshPackTests: XCTestCase {
         XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
     }
 
+    func testResidentMeshUsesOneLeaseAndDenialPreservesThePriorOwner() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let peak = 4 << 20
+        let budget = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: peak, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 4096, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: peak + 4096, maximumTotalLogicalBytes: 4096, maximumLiveLeaseCount: 2)))
+        func load(_ bytes: Int = 4096) throws -> StaticMeshPack.ResidentMesh {
+            try StaticMeshPack.readResident(from: file, budget: budget,
+                                            estimatedDecodePeakBytes: peak, estimatedResidentBytes: bytes)
+        }
+        for invalid in [0, -1, peak + 1] {
+            XCTAssertThrowsError(try load(invalid)) {
+                XCTAssertEqual($0 as? StaticMeshPackDecodeBudgetError, .invalidEstimate)
+            }
+        }
+        XCTAssertEqual(budget.snapshot.peakLiveLeaseCount, 0)
+        // No file exists yet. Preflight must reject before trying to open it.
+        let full = try budget.admit(try XCTUnwrap(.init(logicalByteCount: 0, estimatedByteCount: peak)),
+                                    to: .decodePeak)
+        XCTAssertThrowsError(try load()) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .decodePeak, requiredEstimatedByteCount: 2 * peak, limit: peak))
+        }
+        XCTAssertTrue(budget.release(full))
+        XCTAssertThrowsError(try load()) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .ENOENT)
+        }
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        let data = try bytes()
+        try data.write(to: file)
+        XCTAssertThrowsError(try load(1)) {
+            XCTAssertEqual($0 as? StaticMeshPackDecodeBudgetError, .invalidEstimate)
+        }
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        var active: StaticMeshPack.ResidentMesh? = try load()
+        var retained = active
+        active = nil
+        XCTAssertEqual(budget.snapshot.peakLiveLeaseCount, 1)
+        XCTAssertEqual(budget.snapshot.peakEstimatedByteCount, peak)
+        XCTAssertEqual(budget.snapshot.resident.logicalByteCount, retained?.mesh.logicalByteCount)
+        XCTAssertThrowsError(try load()) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .phaseBudgetExceeded(phase: .resident, requiredEstimatedByteCount: 8192, limit: 4096))
+        }
+        try Data("{".utf8).write(to: file)
+        XCTAssertThrowsError(try load()) {
+            XCTAssertEqual($0 as? StaticMeshPackError, .malformed)
+        }
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 1)
+        XCTAssertEqual(budget.snapshot.currentEstimatedByteCount, 4096)
+        XCTAssertEqual(budget.snapshot.decodePeak.estimatedByteCount, 0)
+        XCTAssertEqual(retained?.mesh, try StaticMeshPack.decode(data))
+        retained = nil
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        try data.write(to: file)
+        let replacement = try load()
+        withExtendedLifetime(replacement) {
+            XCTAssertEqual(budget.snapshot.resident.estimatedByteCount, 4096)
+        }
+        XCTAssertEqual(budget.snapshot.peakEstimatedByteCount, peak + 4096)
+    }
+
     func testRejectsEveryTruncatedPrefixOfValidVersionedJSONMesh() throws {
         let valid = try bytes()
         XCTAssertLessThanOrEqual(valid.count, StaticMeshPack.maximumBytes)

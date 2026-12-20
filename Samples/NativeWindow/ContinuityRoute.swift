@@ -268,7 +268,7 @@ final class ContinuityRoute {
             }
             let cell = Int(x) - Int(active.manifest.sectorID) * 2
             guard active.manifest.contains(point), active.manifest.generationID == UInt64(crossings + 1),
-                  active.render.payload.lease === assets.required?.lease,
+                  active.render.payload === assets.required,
                   case .path = active.walkability.payload.route(from: [0, 0], to: [cell, 0], maximumExpansions: 2),
                   let local = point.relative(to: frameOrigin, maximumAxisOffsetMeters: 16),
                   frameOrigin.offset(by: Point(local)) == point,
