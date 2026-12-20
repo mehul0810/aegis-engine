@@ -182,3 +182,15 @@ components now store panel half-size in metres (zero for point and spot).
 The w component selects XY (0) or XZ (1). This keeps the 32-light limit
 and 2,080-byte maximum payload. Rebuild both resources together. The old
 library would silently treat a requested rectangle as a point.
+
+## ABI 11 and transparent composition
+
+The library adds `street_glass_vertex` and `street_glass_fragment`.
+Rebuild both resources. The optional glass draw uses premultiplied RGB
+over opaque depth, then foreground rain uses straight alpha. Both test
+depth without writing it, preserve target alpha and share the opaque
+encoder. A single coplanar sheet avoids ordering arbitrary transparent
+meshes. The caller must place rain in front of the glass. The rain
+viewport vector's zw fields now carry X/Z drift in metres per fall.
+Zero keeps the previous vertical path. Both effects require explicit
+budget opt-in and count against the total draw limit.

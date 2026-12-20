@@ -78,6 +78,7 @@ public final class SceneSnapshotRenderer {
     private let meshTriangleCounts: [SceneRenderIdentifier: Int]
     private let meshBoundingRadii: [SceneRenderIdentifier: Double]
     private let lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]
+    private let glassPipeline: SceneRainPipeline?
     private let rainPipeline: SceneRainPipeline?
     private let depthState: any MTLDepthStencilState
     private let materialTextureSampler: (any MTLSamplerState)?
@@ -215,7 +216,7 @@ public final class SceneSnapshotRenderer {
         self.materialTextureSampler = materialTextureSampler
 
         let library: (any MTLLibrary)?
-        if meshInputs.isEmpty && budget.maximumRainStreaks == 0 {
+        if meshInputs.isEmpty && budget.maximumRainStreaks == 0 && !budget.allowsGlazing {
             library = nil
             shaderLibrarySelection = nil
         } else {
@@ -231,6 +232,11 @@ public final class SceneSnapshotRenderer {
             }
         }
 
+        if budget.allowsGlazing, let library {
+            glassPipeline = try SceneRainPipeline(device: device, library: library, format: color, glazing: true)
+        } else {
+            glassPipeline = nil
+        }
         if budget.maximumRainStreaks > 0, let library {
             rainPipeline = try SceneRainPipeline(device: device, library: library, format: color)
         } else {
@@ -520,7 +526,24 @@ public final class SceneSnapshotRenderer {
             else { throw SceneSnapshotRendererError.invalidView }
             precipitation = SceneRainPipeline.Draw(pipeline: rainPipeline, count: rain.streaks,
                 minimumPhase: SIMD4(low, rain.phase), extentIntensity: SIMD4(high - low, rain.intensity),
-                viewport: [Float(color.width), Float(color.height)])
+                viewport: [Float(color.width), Float(color.height)], driftMeters: rain.driftMeters)
+        }
+        var glass: [SIMD4<Float>] = []
+        var glassCount = 0
+        var draws = plan.drawCalls + (precipitation == nil ? 0 : 1)
+        if let sheet = snapshot.glazing, sheet.visibilityMask & layerMask & plan.view.visibilityMask != 0 {
+            guard glassPipeline != nil else { throw SceneSnapshotRendererError.invalidBudget }
+            draws += 1
+            guard draws <= budget.maximumDrawCalls else {
+                throw SceneSnapshotRendererError.tooManyDrawCalls(actual: draws, limit: budget.maximumDrawCalls)
+            }
+            let view = plan.view
+            guard let low = sheet.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                  let high = sheet.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters)
+            else { throw SceneSnapshotRendererError.invalidView }
+            glass = [SIMD4(low, sheet.openingFraction), SIMD4(high, sheet.absorption),
+                     SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)]
+            glassCount = sheet.openingFraction > 0 ? 2 : 1
         }
         let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
@@ -605,6 +628,15 @@ public final class SceneSnapshotRenderer {
                 )
             }
         }
+        if glassCount > 0, let glassPipeline {
+            encoder.setRenderPipelineState(glassPipeline.pipeline)
+            encoder.setDepthStencilState(glassPipeline.depth)
+            glass.withUnsafeBytes {
+                encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
+                encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: glassCount)
+        }
         precipitation?.encode(encoder)
         encoder.endEncoding()
         if tracksLOD { previousLOD = plan.lodSelections }
@@ -612,9 +644,9 @@ public final class SceneSnapshotRenderer {
                                              viewIdentifier: viewIdentifier,
                                              submittedInstances: plan.instances.count,
                                              submittedLocalLights: plan.environment.lightCount,
-                                             drawCalls: plan.drawCalls + (precipitation == nil ? 0 : 1),
+                                             drawCalls: draws,
                                              usedCameraIndex: plan.usedCameraIndex,
-                                             submittedTriangles: plan.groups.reduce(2 * (precipitation?.count ?? 0)) { total, group in
+                                             submittedTriangles: plan.groups.reduce(2 * (glassCount + (precipitation?.count ?? 0))) { total, group in
                                                  total + meshTriangleCounts[group.meshIdentifier, default: 0]
                                                      * group.instanceRange.count
                                              })

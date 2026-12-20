@@ -16,7 +16,7 @@ struct Camera {
     float4 textureFootprintScale;
 };
 
-// One deterministic vertical fall per instance. Clip each trail to the authored
+// One deterministic fall per instance. Clip each trail to the authored
 // volume and cap its projected length so near-camera work stays bounded.
 struct RainVertex {
     float4 position [[position]];
@@ -39,8 +39,26 @@ vertex RainVertex street_rain_vertex(uint id [[vertex_id]], uint drop [[instance
                          rain_random(drop*3+3));
     float3 head = field[0].xyz + unit * field[1].xyz;
     float lengthMeters = min(0.12f, (1.f-unit.y)*field[1].y);
+    float2 drift = field[2].zw;
+    bool windy = any(drift != 0.f);
+    float size = 1.f;
+    if (windy) {
+        size = rain_random(drop+16384u);
+        drift *= mix(1.f, 0.68f, size);
+        // Sample the top in a reduced rectangle so both endpoints (and
+        // therefore the entire swept segment) stay inside the emitter.
+        float2 travel = clamp(drift, -field[1].xz, field[1].xz);
+        float2 start = max(-travel, 0.f) + unit.xz * (field[1].xz - abs(travel));
+        head.xz = field[0].xz + start + travel * (1.f-unit.y);
+        drift = travel;
+        lengthMeters = min(lengthMeters, mix(0.045f, 0.12f, size));
+    }
     float4 a = camera.viewProjection * float4(head,1);
     float4 b = a + camera.viewProjection[1] * lengthMeters;
+    if (windy && field[1].y > 0.f) {
+        b -= (camera.viewProjection[0] * drift.x + camera.viewProjection[2] * drift.y)
+           * (lengthMeters / field[1].y);
+    }
     if (!all(isfinite(a)) || !all(isfinite(b)) || min(a.w,b.w) < 0.45f)
         return {float4(0,0,-1,1),float2(0),0};
     float2 viewport = field[2].xy;
@@ -55,6 +73,7 @@ vertex RainVertex street_rain_vertex(uint id [[vertex_id]], uint drop [[instance
     float3 ndc = mix(a.xyz/a.w, b.xyz/b.w, t);
     ndc.xy += side * uv.x * 1.8f / viewport;
     float opacity = field[1].w * smoothstep(0.45f,1.f,a.w) * min(0.26f,0.52f/a.w);
+    if (windy) opacity *= mix(0.3f, 1.f, size) * smoothstep(0.f, 0.035f, unit.y);
     return {float4(ndc,1),uv,opacity};
 }
 
@@ -569,6 +588,57 @@ static float3 surface_direct(float3 n, float3 v, float3 l, float3 base,
     }
     return clearcoat_over_direct(substrate, clearcoatNormal, v, l, clearcoat);
 }
+
+static float glass_fresnel(float cosine) {
+    if (!isfinite(cosine)) return 0;
+    return 0.04f + 0.96f * powr(1.0f - saturate(abs(cosine)), 5.0f);
+}
+
+// Premultiplied, scene-linear sheet. Parallel interfaces and neutral
+// absorption only. Blend one / oneMinusSourceAlpha against opaque depth.
+static float4 pane(float3 reflection, float cosine, float absorption) {
+    if (!all(isfinite(reflection)) || !isfinite(cosine) || !isfinite(absorption)) return 0;
+    float f = glass_fresnel(cosine);
+    float film = 2*f / (1+f);
+    return float4(clamp(reflection,0.0f,65504.0f)*film, film+(1-film)*saturate(absorption));
+}
+
+#ifndef AEGIS_SURFACE_LIBRARY
+struct SheetVertex {
+    float4 position [[position]];
+    float3 relative;
+};
+
+vertex SheetVertex street_glass_vertex(uint id [[vertex_id]], uint index [[instance_id]],
+        constant float4 *sheet [[buffer(0)]], constant Camera &camera [[buffer(2)]]) {
+    const float2 corners[6] = {{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}};
+    float2 uv = corners[id];
+    if (sheet[0].w > 0) {
+        float span = 0.5f * (1.f - sheet[0].w);
+        uv.x = uv.x * span + (index == 0 ? 0.f : 1.f - span);
+    }
+    float3 p = float3(mix(sheet[0].xy, sheet[1].xy, uv), sheet[0].z);
+    return {camera.viewProjection * float4(p,1), p - camera.eye.xyz};
+}
+
+fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *sheet [[buffer(1)]], constant float4 *environment [[buffer(2)]]) {
+    float3 ray = normalize(in.relative) * float3(1,1,-1);
+    float3 incident = mix(sheet[3].rgb, sheet[2].rgb, smoothstep(-0.15f,0.22f,ray.y));
+    uint count = min(uint(environment[0].x), 32u);
+    for (uint i = 0; i < count; ++i) {
+        constant float4 *light = environment + 2 + 4*i;
+        if (light[3].y <= 0) continue;
+        float3 p = in.relative - (light[0].xyz - camera.eye.xyz);
+        float fade = saturate(1.f - dot(p,p)/(light[0].w*light[0].w));
+        bool horizontal = light[3].w > 0;
+        float hit = reflected_panel(horizontal ? p.xzy : p, horizontal ? ray.xzy : ray,
+                                    light[3].yz, 0.11f);
+        incident += light[1].rgb * (light[1].w * fade * fade * hit);
+    }
+    return pane(incident, ray.z, sheet[1].w);
+}
+#endif
 
 #ifdef AEGIS_SURFACE_LIBRARY
 // The caller supplies unit vectors and finite scene-linear reflectance.
@@ -1259,11 +1329,6 @@ static float3 indirect(Surface s, float3 n, float3 v, float3 upper, float3 lower
     return material_environment(n, v, s.base, s.metal, s.roughness, upper, lower);
 }
 
-static float glass_fresnel(float cosine) {
-    if (!isfinite(cosine)) return 0;
-    return 0.04f + 0.96f * powr(1.0f - saturate(abs(cosine)), 5.0f);
-}
-
 // Visibility between a receiver and an emitter across a local z=0 opening.
 // The center is the origin and halfSize contains the positive half extents.
 // The penumbra shrinks as the receiver approaches the opening.
@@ -1283,15 +1348,6 @@ static float3 planar_film(float3 under, float3 reflected, float cosine, float co
     if (!all(isfinite(under))) return 0;
     if (!all(isfinite(reflected)) || !isfinite(cosine) || !isfinite(coverage)) return under;
     return mix(under, max(reflected,0.0f), saturate(coverage)*water_fresnel(saturate(cosine)));
-}
-
-// Premultiplied, scene-linear sheet. Parallel interfaces and neutral
-// absorption only. Blend one / oneMinusSourceAlpha against opaque depth.
-static float4 pane(float3 reflection, float cosine, float absorption) {
-    if (!all(isfinite(reflection)) || !isfinite(cosine) || !isfinite(absorption)) return 0;
-    float f = glass_fresnel(cosine);
-    float film = 2*f / (1+f);
-    return float4(clamp(reflection,0.0f,65504.0f)*film, film+(1-film)*saturate(absorption));
 }
 
 // Visibility lost under a projected segment. Endpoints follow the

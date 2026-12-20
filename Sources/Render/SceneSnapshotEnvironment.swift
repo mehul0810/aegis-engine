@@ -1,7 +1,7 @@
 import AegisCore
 import Metal
 
-/// Fragment slot 2, snapshot ABI 10. Two header vectors plus four per emitter,
+/// Fragment slot 2, snapshot ABI 11. Two header vectors plus four per emitter,
 /// at most 2,080 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]

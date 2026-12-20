@@ -11,18 +11,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path("Shaders/Geometry/Street.metal")
-SOURCE_SHA256 = "1587cf20449b771339a3e71a9ee8177adb00e7c3a7512c2b72af14cd401e98b5"
+SOURCE_SHA256 = "246075748a8dde21a6b071566bf81323e74d61e89e408c27ed411833cca666e0"
 LIBRARY = "SceneSnapshot.metallib"
 MANIFEST = "SceneSnapshot.json"
 TARGET = "air64-apple-macos14.0"
 LANGUAGE = "metal3.1"
 # These are the functions selected by SceneSnapshotRenderer.makePipeline.
 FUNCTIONS = {
-    "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_tangent", "street_rain_vertex"],
+    "vertex": ["street_snapshot_vertex", "street_snapshot_vertex_tangent", "street_rain_vertex", "street_glass_vertex"],
     "fragment": [
         "street_snapshot_fragment", "street_snapshot_fragment_hdr", "street_snapshot_fragment_material",
         "street_snapshot_fragment_textured", "street_snapshot_fragment_textured_hdr",
-        "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment",
+        "street_snapshot_fragment_material_textured", "street_snapshot_fragment_material_mapped", "street_rain_fragment", "street_glass_fragment",
     ],
 }
 
@@ -43,7 +43,7 @@ def library_manifest(directory):
         raise ValueError(f"invalid Metal library signature: {LIBRARY}")
     contract = {
         "schemaVersion": 1,
-        "shaderABI": 10,
+        "shaderABI": 11,
         "metalTarget": TARGET,
         "language": LANGUAGE,
         "sourceSHA256": SOURCE_SHA256,

@@ -82,7 +82,7 @@ final class SceneEnvironmentTests: XCTestCase {
 
     private func snapshot(origin: WorldPosition, views: [SceneRenderView], lights: [SceneLocalLight] = [],
                           atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
-                          rain: SceneRainVolume? = nil) throws -> RenderSceneSnapshot {
+                          rain: SceneRainVolume? = nil, glazing: SceneGlazing? = nil) throws -> RenderSceneSnapshot {
         let pose = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -3])),
                                                 orientation: .identity))
         let instance = SceneRenderInstance(identifier: id(2), entityIdentifier: id(3), meshIdentifier: id(4),
@@ -90,7 +90,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
                                                               maximumLogicalBytes: 1_048_576))
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: views,
-            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain))
+            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain, glazing: glazing))
     }
 
     func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {
@@ -273,6 +273,56 @@ final class SceneEnvironmentTests: XCTestCase {
         }
     }
 
+    func testSheetTransmissionDepthOpeningAndRecovery() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        func sheet(_ z: Double, gap: Float = 0, absorption: Float = 0.25) -> SceneGlazing? {
+            SceneGlazing(minimum: WorldPosition(meters: [-1,-1,z])!, maximum: WorldPosition(meters: [1,1,z])!,
+                         openingFraction: gap, absorption: absorption, upper: [2,1,0], lower: [2,1,0])
+        }
+        XCTAssertNil(sheet(-2, gap: 1))
+        XCTAssertNil(sheet(-2, absorption: .nan))
+        func scene(_ z: Double, gap: Float = 0) throws -> RenderSceneSnapshot {
+            try snapshot(origin: origin, views: [camera], glazing: XCTUnwrap(sheet(z, gap: gap)))
+        }
+        func harness(_ draws: Int) throws -> Harness {
+            try Harness(device: device, budget: XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1,
+                maximumInstances: 1, maximumResourceBytes: 1 << 20, maximumTextures: 0,
+                maximumDrawCalls: draws, maximumRainStreaks: 1, allowsGlazing: true)))
+        }
+        let plain = try snapshot(origin: origin, views: [camera])
+        let limited = try harness(1)
+        XCTAssertThrowsError(try limited.render(scene(-2), view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .tooManyDrawCalls(actual: 2, limit: 1))
+        }
+        let base = try limited.render(plain, view: id(1)).0
+        let full = try harness(2)
+        let rain = try XCTUnwrap(SceneRainVolume(minimum: WorldPosition(meters: [-1,0,-1.5])!,
+            maximum: WorldPosition(meters: [1,1,-1])!, phase: 0, intensity: 1, streaks: 1))
+        let combined = try snapshot(origin: origin, views: [camera], rain: rain, glazing: sheet(-2))
+        XCTAssertThrowsError(try full.render(combined, view: id(1))) {
+            XCTAssertEqual($0 as? SceneSnapshotRendererError, .tooManyDrawCalls(actual: 3, limit: 2))
+        }
+        XCTAssertEqual(try full.render(scene(-4), view: id(1)).0, base)
+        XCTAssertEqual(try full.render(scene(-2, gap: 0.4), view: id(1)).0, base)
+        let front = try full.render(scene(-2), view: id(1)).0
+        // Two dielectric interfaces at normal incidence. The sheet absorbs 25% of transmitted light.
+        let reflectance: Float = 2 * 0.04 / 1.04
+        let expected = SIMD3<Float>(2,1,0) * reflectance + base * ((1 - reflectance) * 0.75)
+        for i in 0..<3 { XCTAssertEqual(front[i], expected[i], accuracy: 0.002) }
+        let panel = try XCTUnwrap(SceneLightPanel(plane: .xy, halfSizeMeters: [0.5,0.5]))
+        func reflected(_ face: SceneLightPanel?) throws -> SIMD3<Float> {
+            let lamp = try XCTUnwrap(SceneLocalLight(identifier: id(10), position: WorldPosition(meters: [0,0,-1])!,
+                linearColor: [1,0,0], intensity: 1, rangeMeters: 4, reflectionPanel: face))
+            return try full.render(snapshot(origin: origin, views: [camera], lights: [lamp], glazing: sheet(-2)), view: id(1)).0
+        }
+        let delta = try reflected(panel) - reflected(nil)
+        XCTAssertEqual(delta.x, reflectance * (15.0/16) * (15.0/16), accuracy: 0.002)
+        XCTAssertEqual(delta.y, 0, accuracy: 0.002)
+        XCTAssertEqual(try full.render(plain, view: id(1)).0, base)
+    }
+
     func testRainVolumeBoundsAndSnapshotPayload() throws {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let camera = try view(1, origin: origin)
@@ -281,6 +331,16 @@ final class SceneEnvironmentTests: XCTestCase {
                             phase: phase, intensity: strength, streaks: count)
         }
         XCTAssertEqual(try XCTUnwrap(rain(2, phase: 1)), try XCTUnwrap(rain(2)))
+        func windy(_ drift: SIMD2<Float>) -> SceneRainVolume? {
+            SceneRainVolume(minimum: origin, maximum: WorldPosition(meters: [1,2,3])!,
+                            phase: 0, intensity: 1, streaks: 1, driftMeters: drift)
+        }
+        XCTAssertEqual(windy(.zero), rain(1))
+        XCTAssertNotNil(windy([-0.5, 1]))
+        XCTAssertNil(windy([0.51, 0]))
+        XCTAssertNil(windy([0, -1.01]))
+        XCTAssertNil(windy([.nan, 0]))
+        XCTAssertNil(windy([0, .infinity]))
         XCTAssertNil(rain(-1))
         XCTAssertNil(rain(129))
         XCTAssertNil(rain(2, phase: .nan))
@@ -309,10 +369,11 @@ final class SceneEnvironmentTests: XCTestCase {
                 maximumResourceBytes: 1 << 20, maximumTextures: 0, maximumDrawCalls: draws,
                 maximumRainStreaks: 512))
         }
-        func rain(_ z: Double, count: Int = 512, mask: UInt64 = 1) throws -> RenderSceneSnapshot {
+        func rain(_ z: Double, count: Int = 512, mask: UInt64 = 1,
+                  drift: SIMD2<Float> = .zero, phase: Float = 0.25) throws -> RenderSceneSnapshot {
             let field = try XCTUnwrap(SceneRainVolume(minimum: WorldPosition(meters: [-0.3,-0.3,z])!,
-                maximum: WorldPosition(meters: [0.3,0.3,z+0.5])!, phase: 0.25,
-                intensity: 1, streaks: count, visibilityMask: mask))
+                maximum: WorldPosition(meters: [0.3,0.3,z+0.5])!, phase: phase,
+                intensity: 1, streaks: count, visibilityMask: mask, driftMeters: drift))
             return try snapshot(origin: origin, views: [camera], rain: field)
         }
         let limited = try Harness(device: device, budget: budget(1))
@@ -326,7 +387,16 @@ final class SceneEnvironmentTests: XCTestCase {
         }
         XCTAssertEqual(try harness.render(rain(-4), view: id(1)).0, dry)
         XCTAssertEqual(try harness.render(rain(-2, mask: 2), view: id(1), layers: 1).0, dry)
-        XCTAssertNotEqual(try harness.render(rain(-2), view: id(1)).0, dry)
+        let vertical = try harness.render(rain(-2), view: id(1)).0
+        XCTAssertNotEqual(vertical, dry)
+        let drift = SIMD2<Float>(0.25, -0.2)
+        let windy = try harness.render(rain(-2, drift: drift), view: id(1)).0
+        XCTAssertNotEqual(windy, dry)
+        XCTAssertNotEqual(windy, vertical)
+        XCTAssertEqual(try harness.render(rain(-4, drift: drift), view: id(1)).0, dry)
+        XCTAssertEqual(try harness.render(rain(-2, drift: drift, phase: 0), view: id(1)).0,
+                       try harness.render(rain(-2, drift: drift, phase: 1), view: id(1)).0)
+        XCTAssertEqual(try harness.render(rain(-2), view: id(1)).0, vertical)
     }
 
     func testRendererRejectsSubnormalEmitterRangeBeforeEncoding() throws {

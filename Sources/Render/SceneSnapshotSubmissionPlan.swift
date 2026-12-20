@@ -24,6 +24,7 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
     public let maximumTextures: Int
     public let maximumDrawCalls: Int
     public let maximumRainStreaks: Int
+    public let allowsGlazing: Bool
     /// Logical bytes in mesh buffers, texture mip texels and three in-flight transform buffers.
     /// Driver metadata and pipeline-state allocations are excluded.
     public let maximumResourceBytes: Int
@@ -45,6 +46,14 @@ public struct SceneSnapshotRendererBudget: Equatable, Sendable {
 
     public init?(maximumMeshes: Int, maximumInstances: Int, maximumResourceBytes: Int,
                  maximumTextures: Int, maximumDrawCalls: Int, maximumRainStreaks: Int) {
+        self.init(maximumMeshes: maximumMeshes, maximumInstances: maximumInstances, maximumResourceBytes: maximumResourceBytes,
+                  maximumTextures: maximumTextures, maximumDrawCalls: maximumDrawCalls, maximumRainStreaks: maximumRainStreaks,
+                  allowsGlazing: false)
+    }
+
+    public init?(maximumMeshes: Int, maximumInstances: Int, maximumResourceBytes: Int,
+                 maximumTextures: Int, maximumDrawCalls: Int, maximumRainStreaks: Int, allowsGlazing: Bool) {
+        self.allowsGlazing = allowsGlazing
         guard (0...SceneRainVolume.maximumStreaks).contains(maximumRainStreaks),
               (1...Self.maximumMeshCount).contains(maximumMeshes),
               (0...Self.maximumInstanceCount).contains(maximumInstances),

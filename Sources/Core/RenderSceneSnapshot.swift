@@ -319,6 +319,32 @@ public struct SceneRenderSnapshotBudget: Equatable, Sendable {
     }
 }
 
+/// A vertical XY sheet, optionally split by a centered full-height opening.
+/// The incident environment is a linear RGB horizon gradient. The caller
+/// places any rain in front of the sheet, never behind or straddling it.
+public struct SceneGlazing: Equatable, Sendable {
+    public let minimum, maximum: WorldPosition
+    public let openingFraction, absorption: Float
+    public let upper, lower: SIMD3<Float>
+    public let visibilityMask: UInt64
+
+    public init?(minimum: WorldPosition, maximum: WorldPosition, openingFraction: Float = 0,
+                 absorption: Float, upper: SIMD3<Float>, lower: SIMD3<Float>, visibilityMask: UInt64 = .max) {
+        let span = maximum.meters - minimum.meters
+        guard span.z == 0, (0.05...64).contains(span.x), (0.05...64).contains(span.y),
+              (0...0.95).contains(openingFraction), (0...1).contains(absorption),
+              (0..<3).allSatisfy({ (0...16).contains(upper[$0]) && (0...16).contains(lower[$0]) })
+        else { return nil }
+        self.minimum = minimum
+        self.maximum = maximum
+        self.openingFraction = openingFraction
+        self.absorption = absorption
+        self.upper = upper
+        self.lower = lower
+        self.visibilityMask = visibilityMask
+    }
+}
+
 /// Immutable renderer-neutral input for one frame, shared across multiple game-selected views.
 /// Opaque mesh IDs resolve in the consuming game's asset registry; this value owns no assets or GPU resources.
 public struct RenderSceneSnapshot: Equatable, Sendable {
@@ -331,6 +357,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     /// An omitted entry preserves the renderer's original fog. An explicit neutral entry disables it.
     public let atmospheres: [SceneRenderIdentifier: SceneAtmosphere]
     public let rain: SceneRainVolume?
+    public let glazing: SceneGlazing?
     /// Logical element payload only; array capacity, temporary validation scratch, referenced assets,
     /// and driver/GPU memory are excluded. Snapshot budgets cap instance count before scratch allocation.
     public let logicalElementByteCount: Int
@@ -360,6 +387,17 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
                  atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
                  maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
                  rain: SceneRainVolume?) {
+        self.init(frameIdentifier: frameIdentifier, interpolationAlpha: interpolationAlpha,
+                  views: views, instances: instances, budget: budget, localLights: localLights,
+                  atmospheres: atmospheres, maximumLightsPerView: maximumLightsPerView, rain: rain, glazing: nil)
+    }
+
+    public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
+                 views: [SceneRenderView], instances: [SceneRenderInstance],
+                 budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
+                 atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                 maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
+                 rain: SceneRainVolume?, glazing: SceneGlazing?) {
         guard interpolationAlpha.isFinite, (0...1).contains(interpolationAlpha),
               (1...budget.maximumViews).contains(views.count),
               atmospheres.count <= views.count,
@@ -393,6 +431,15 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
             }
         }
         self.rain = rain
+        self.glazing = glazing
+        if let glazing {
+            payload += MemoryLayout<SceneGlazing>.stride
+            for view in views where glazing.visibilityMask & view.visibilityMask != 0 {
+                guard let lo = glazing.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      let hi = glazing.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      hi.x > lo.x, hi.y > lo.y else { return nil }
+            }
+        }
         guard payload <= budget.maximumLogicalBytes else { return nil }
         var selections: [SceneRenderIdentifier: [SceneViewLocalLight]] = [:]
         if let localLights {
