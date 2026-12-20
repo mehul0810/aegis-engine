@@ -1,18 +1,19 @@
 import AegisCore
 import Metal
+import simd
 
-/// Fragment slot 2, snapshot ABI 11. Two header vectors plus four per emitter,
-/// at most 2,080 bytes copied once per view. No references survive encoding.
+/// Fragment slot 2, snapshot ABI 12. Two header vectors, four per emitter and two per panel,
+/// at most 2,464 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
     private let vectors: [SIMD4<Float>]
-    var lightCount: Int { (vectors.count - 2) / 4 }
+    var lightCount: Int { Int(vectors[0].x) }
 
     init(snapshot: RenderSceneSnapshot, view: SceneRenderView, layerMask: UInt64,
          frustum: SceneSnapshotCameraFrustum?) throws {
         let atmosphere = snapshot.atmospheres[view.identifier]
         let lights = snapshot.lightsByView[view.identifier] ?? []
-        if lights.isEmpty && atmosphere == nil {
+        if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty {
             vectors = Self.empty
             return
         }
@@ -22,7 +23,7 @@ struct SceneSnapshotEnvironment {
         let visible = layerMask & view.visibilityMask
         let haze = atmosphere ?? .neutral
         var packed: [SIMD4<Float>] = []
-        packed.reserveCapacity(2 + lights.count * 4)
+        packed.reserveCapacity(2 + lights.count * 4 + snapshot.bouncePanels.count * 2)
         // Header y carries the atmosphere mode without growing the per-view payload.
         let mode: Float = atmosphere == nil ? 0 : (haze.usesWetnessMask ? 2 : 1)
         packed.append([0, mode, haze.wetness, haze.reflectsWetSurfaces ? 1 : 0])
@@ -51,6 +52,23 @@ struct SceneSnapshotEnvironment {
             packed.append([cone?.innerCosine ?? 0, size.x, size.y, panel?.plane == .xz ? 1 : 0])
         }
         packed[0].x = Float((packed.count - 2) / 4)
+        // Evaluate the Lambertian source once per view, before shading receivers.
+        // Include off-camera lights that can reach a visible reflecting surface.
+        for panel in snapshot.bouncePanels where panel.visibilityMask & visible != 0 {
+            guard let center = panel.center.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters)
+            else { throw SceneSnapshotRendererError.invalidView }
+            var irradiance = SIMD3<Float>.zero
+            for light in lights where light.light.visibilityMask & visible != 0 {
+                let delta = SIMD3<Double>(light.localPosition) - SIMD3<Double>(center)
+                guard delta.z > 0, let incident = light.radiance(at: center) else { continue }
+                irradiance += incident * Float(delta.z / simd_length(delta))
+            }
+            let outgoing = irradiance * panel.albedo / Float.pi
+            packed.append(SIMD4(center, panel.halfSizeMeters.x))
+            packed.append(SIMD4(outgoing, panel.halfSizeMeters.y))
+            // Low two bits retain the atmosphere mode. The upper bits count panels.
+            packed[0].y += 4
+        }
         vectors = packed
     }
 

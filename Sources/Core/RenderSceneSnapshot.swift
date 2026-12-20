@@ -345,6 +345,26 @@ public struct SceneGlazing: Equatable, Sendable {
     }
 }
 
+/// One opaque XY rectangle facing +Z. The caller supplies the diffuse
+/// reflectance of an existing surface for a single indirect lighting bounce.
+public struct SceneBouncePanel: Equatable, Sendable {
+    public static let maximumCount = 12
+    public let center: WorldPosition
+    public let halfSizeMeters: SIMD2<Float>
+    public let albedo: SIMD3<Float>
+    public let visibilityMask: UInt64
+
+    public init?(center: WorldPosition, halfSizeMeters: SIMD2<Float>, albedo: SIMD3<Float>,
+                 visibilityMask: UInt64 = .max) {
+        guard (0.02...16).contains(halfSizeMeters.x), (0.02...16).contains(halfSizeMeters.y),
+              (0..<3).allSatisfy({ (0...1).contains(albedo[$0]) }) else { return nil }
+        self.center = center
+        self.halfSizeMeters = halfSizeMeters
+        self.albedo = albedo
+        self.visibilityMask = visibilityMask
+    }
+}
+
 /// Immutable renderer-neutral input for one frame, shared across multiple game-selected views.
 /// Opaque mesh IDs resolve in the consuming game's asset registry; this value owns no assets or GPU resources.
 public struct RenderSceneSnapshot: Equatable, Sendable {
@@ -358,6 +378,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     public let atmospheres: [SceneRenderIdentifier: SceneAtmosphere]
     public let rain: SceneRainVolume?
     public let glazing: SceneGlazing?
+    public let bouncePanels: [SceneBouncePanel]
     /// Logical element payload only; array capacity, temporary validation scratch, referenced assets,
     /// and driver/GPU memory are excluded. Snapshot budgets cap instance count before scratch allocation.
     public let logicalElementByteCount: Int
@@ -398,6 +419,22 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
                  atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
                  maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
                  rain: SceneRainVolume?, glazing: SceneGlazing?) {
+        self.init(frameIdentifier: frameIdentifier, interpolationAlpha: interpolationAlpha,
+                  views: views, instances: instances, budget: budget, localLights: localLights,
+                  atmospheres: atmospheres, maximumLightsPerView: maximumLightsPerView, rain: rain,
+                  glazing: glazing, bouncePanels: [])
+    }
+
+    public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
+                 views: [SceneRenderView], instances: [SceneRenderInstance],
+                 budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
+                 atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                 maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
+                 rain: SceneRainVolume?, glazing: SceneGlazing?, bouncePanels: [SceneBouncePanel]) {
+        guard bouncePanels.count <= SceneBouncePanel.maximumCount else { return nil }
+        // All accepted reflected rays travel toward -Z. Stable far-to-near
+        // order lets a feathered edge reveal the surface behind it.
+        self.bouncePanels = bouncePanels.sorted { $0.center.meters.z < $1.center.meters.z }
         guard interpolationAlpha.isFinite, (0...1).contains(interpolationAlpha),
               (1...budget.maximumViews).contains(views.count),
               atmospheres.count <= views.count,
@@ -422,6 +459,16 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         // At most 16 atmospheres and 16 × 32 selected lights. Count each retained copy.
         let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
         var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
+        payload += bouncePanels.count * MemoryLayout<SceneBouncePanel>.stride
+        for panel in bouncePanels {
+            let half = SIMD3<Double>(Double(panel.halfSizeMeters.x), Double(panel.halfSizeMeters.y), 0)
+            guard let lower = panel.center.offset(by: -half), let upper = panel.center.offset(by: half) else { return nil }
+            for view in views where panel.visibilityMask & view.visibilityMask != 0 {
+                guard let a = lower.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      let b = upper.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                      a.x < b.x, a.y < b.y else { return nil }
+            }
+        }
         if let rain {
             payload += MemoryLayout<SceneRainVolume>.stride
             for view in views where rain.visibilityMask & view.visibilityMask != 0 {

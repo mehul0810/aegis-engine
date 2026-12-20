@@ -194,3 +194,20 @@ meshes. The caller must place rain in front of the glass. The rain
 viewport vector's zw fields now carry X/Z drift in metres per fall.
 Zero keeps the previous vertical path. Both effects require explicit
 budget opt-in and count against the total draw limit.
+
+## ABI 12 and diffuse bounce panels
+
+Rebuild the library and manifest together. The environment header's mode
+now stores the atmosphere mode in the low two bits and a panel count in
+the upper bits. The first two vectors and four vectors per light retain
+their size. Up to twelve pairs follow the last packed light. Each pair
+holds a local center and half-width, then linear outgoing radiance and
+half-height. The maximum per-view fragment payload is 2,464 bytes.
+
+Only opt-in PBR snapshots use these rectangles. They face +Z, so rays
+that can hit them always travel toward decreasing Z. Stable ascending
+world Z therefore permits far-to-near coverage blending without sorting
+at each fragment. Overlapping coplanar panels use submission order.
+The CPU samples at most 12 × 32 selected light contributions per view,
+including off-camera lights illuminating panels. The shader examines at
+most 12 panels per fragment. No history buffers or extra draws are needed.

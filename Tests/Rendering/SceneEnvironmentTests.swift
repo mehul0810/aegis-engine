@@ -82,7 +82,8 @@ final class SceneEnvironmentTests: XCTestCase {
 
     private func snapshot(origin: WorldPosition, views: [SceneRenderView], lights: [SceneLocalLight] = [],
                           atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
-                          rain: SceneRainVolume? = nil, glazing: SceneGlazing? = nil) throws -> RenderSceneSnapshot {
+                          rain: SceneRainVolume? = nil, glazing: SceneGlazing? = nil,
+                          bouncePanels: [SceneBouncePanel] = []) throws -> RenderSceneSnapshot {
         let pose = try XCTUnwrap(SceneRenderPose(position: XCTUnwrap(origin.offset(by: [0, 0, -3])),
                                                 orientation: .identity))
         let instance = SceneRenderInstance(identifier: id(2), entityIdentifier: id(3), meshIdentifier: id(4),
@@ -90,7 +91,7 @@ final class SceneEnvironmentTests: XCTestCase {
         let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 2, maximumInstances: 1,
                                                               maximumLogicalBytes: 1_048_576))
         return try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: views,
-            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain, glazing: glazing))
+            instances: [instance], budget: budget, localLights: SceneLocalLightSet(lights), atmospheres: atmospheres, rain: rain, glazing: glazing, bouncePanels: bouncePanels))
     }
 
     func testPointLightFalloffAndSpotCutoffMatchIndependentCPUReference() throws {
@@ -271,6 +272,71 @@ final class SceneEnvironmentTests: XCTestCase {
                 XCTAssertNotEqual(try sample(plain, 0, false), try sample(plain, 0.75, false))
             }
         }
+    }
+
+    func testBouncePanelBoundsAndPayload() throws {
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        XCTAssertNil(SceneBouncePanel(center: origin, halfSizeMeters: [.nan,1], albedo: .zero))
+        XCTAssertNil(SceneBouncePanel(center: origin, halfSizeMeters: [1,0], albedo: .zero))
+        XCTAssertNil(SceneBouncePanel(center: origin, halfSizeMeters: [1,1], albedo: [1,2,0]))
+        func panel(_ x: Double) throws -> SceneBouncePanel {
+            try XCTUnwrap(SceneBouncePanel(center: XCTUnwrap(origin.offset(by: [x,0,0])),
+                                          halfSizeMeters: [1,1], albedo: [1,1,1]))
+        }
+        func make(_ panels: [SceneBouncePanel], bytes: Int = 8192) throws -> RenderSceneSnapshot? {
+            let limits = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 0,
+                                                                  maximumLogicalBytes: bytes))
+            return RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: [camera],
+                instances: [], budget: limits, localLights: nil, rain: nil, glazing: nil, bouncePanels: panels)
+        }
+        let inputs = Array(repeating: try panel(99), count: 12)
+        let required = try XCTUnwrap(make([])).logicalElementByteCount + 12 * MemoryLayout<SceneBouncePanel>.stride
+        XCTAssertNotNil(try make(inputs, bytes: required))
+        XCTAssertNil(try make(inputs, bytes: required-1))
+        XCTAssertNil(try make(inputs + [panel(0)]))
+        XCTAssertNil(try make([panel(99.5)]))
+    }
+
+    func testOneBounceLightAndReflectedSkyReplacement() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let harness = try Harness(device: device, normal: [0,0.8,0.6], pbr: true, mask: 255)
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        // The central reflected ray is (0,0.96,-0.28). It hits the panel at two metres.
+        let center = try XCTUnwrap(WorldPosition(meters: [0,1.92,-3.56]))
+        let red = try XCTUnwrap(SceneBouncePanel(center: center, halfSizeMeters: [0.5,0.5], albedo: [1,0,0]))
+        let dark = try XCTUnwrap(SceneBouncePanel(center: center, halfSizeMeters: [0.5,0.5], albedo: .zero))
+        let lamp = try XCTUnwrap(SceneLocalLight(identifier: id(10), position: XCTUnwrap(center.offset(by: [0,0,1])),
+                                                linearColor: [1,1,1], intensity: 4, rangeMeters: 4))
+        func sample(_ panels: [SceneBouncePanel], wet: Float = 0, lit: Bool = false) throws -> SIMD3<Float> {
+            let sky = try XCTUnwrap(SceneAtmosphere(linearHazeColor: [0,0,1], extinctionPerMeter: 0,
+                wetness: wet, reflectsWetSurfaces: true, usesHazeBackground: false, usesWetnessMask: true))
+            let frame = try snapshot(origin: origin, views: [camera], lights: lit ? [lamp] : [],
+                                     atmospheres: [id(1): sky], bouncePanels: panels)
+            return try harness.render(frame, view: id(1)).0
+        }
+        let off = try sample([])
+        XCTAssertEqual(try sample([red]), off)
+        let change = try sample([red], lit: true) - sample([], lit: true)
+        let d2: Float = 1.42*1.42 + 0.56*0.56
+        let weight: Float = (1.42*0.8 - 0.56*0.6) * 0.56 / d2 / (1 + Float.pi*d2)
+        let radiance: Float = 2 * (15.0/16) * (15.0/16) / Float.pi
+        XCTAssertEqual(change.x, 0.5 * weight * radiance, accuracy: 0.0005)
+        XCTAssertEqual(change.y, 0, accuracy: 0.0001)
+        let loss = try sample([], wet: 1) - sample([dark], wet: 1)
+        XCTAssertEqual(loss.z, 0.8 * (0.0204 + 0.9796 * pow(Float(0.4),5)), accuracy: 0.0002)
+        // A nearer half-covered black edge must not leak sky through the
+        // fully covered dark surface behind it, regardless of input order.
+        let edge = try XCTUnwrap(SceneBouncePanel(center: WorldPosition(meters: [0.5,0.96,-3.28])!,
+                                                 halfSizeMeters: [0.5,0.5], albedo: .zero))
+        let mixed = try sample([edge,red], wet: 1, lit: true)
+        XCTAssertEqual(mixed, try sample([red,edge], wet: 1, lit: true))
+        XCTAssertLessThan(mixed.x, try sample([red], wet: 1, lit: true).x)
+        let behind = try sample([dark], wet: 1)
+        XCTAssertEqual(try sample([edge,dark], wet: 1), behind)
+        XCTAssertEqual(try sample([dark,edge], wet: 1), behind)
+        XCTAssertEqual(try sample([]), off)
     }
 
     func testSheetTransmissionDepthOpeningAndRecovery() throws {

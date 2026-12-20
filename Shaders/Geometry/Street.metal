@@ -355,7 +355,7 @@ static float3 snapshot_radiance(constant float4 *emitter, float3 eye, float3 rel
 }
 
 static float3 snapshot_haze(float3 lit, float meters, constant float4 *environment) {
-    if (environment && environment[0].y > 0.0f) {
+    if (environment && (uint(environment[0].y) & 3u) != 0u) {
         float extinction = environment[1].w;
         if (extinction == 0.0f) return lit;
         return mix(environment[1].rgb, lit, exp(-extinction * meters));
@@ -639,6 +639,20 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
     return pane(incident, ray.z, sheet[1].w);
 }
 #endif
+
+// Irradiance from a bounded rectangular emitter along +Z in local space.
+// Project onto the opening and attenuate by the two facing cosines.
+static float3 opening_irradiance(float3 p, float3 n, float2 extent, float3 light) {
+    if (!all(isfinite(p)) || !all(isfinite(n)) || !all(isfinite(light)) ||
+        !all(isfinite(extent)) || any(extent<=0.f) || any(extent>128.f) || p.z>=0.f) return 0;
+    float3 ray=float3(clamp(p.xy,-extent,extent),0)-p;
+    float d2=dot(ray,ray), area=4.f*extent.x*extent.y;
+    float nn=dot(n,n);
+    if (!isfinite(d2) || !isfinite(nn) || nn<1.e-10f || d2<1.e-10f) return 0;
+    ray*=rsqrt(d2);
+    float weight=saturate(dot(ray,n*rsqrt(nn)))*ray.z*area/(area+M_PI_F*d2);
+    return clamp(light,0.f,65504.f)*weight;
+}
 
 #ifdef AEGIS_SURFACE_LIBRARY
 // The caller supplies unit vectors and finite scene-linear reflectance.
@@ -1045,20 +1059,6 @@ static float3 height_normal(float3 normal, float3 dx, float3 dy, float2 dh) {
     return normalize(n-slope*rsqrt(max(1.f,ss)));
 }
 
-// Irradiance from a bounded rectangular emitter along +Z in local space.
-// Project onto the opening and attenuate by the two facing cosines.
-static float3 opening_irradiance(float3 p, float3 n, float2 extent, float3 light) {
-    if (!all(isfinite(p)) || !all(isfinite(n)) || !all(isfinite(light)) ||
-        !all(isfinite(extent)) || any(extent<=0.f) || any(extent>128.f) || p.z>=0.f) return 0;
-    float3 ray=float3(clamp(p.xy,-extent,extent),0)-p;
-    float d2=dot(ray,ray), area=4.f*extent.x*extent.y;
-    float nn=dot(n,n);
-    if (!isfinite(d2) || !isfinite(nn) || nn<1.e-10f || d2<1.e-10f) return 0;
-    ray*=rsqrt(d2);
-    float weight=saturate(dot(ray,n*rsqrt(nn)))*ray.z*area/(area+M_PI_F*d2);
-    return clamp(light,0.f,65504.f)*weight;
-}
-
 // Bounded warp-aligned half-vector lobe. Direction vectors point away
 // from the surface. The caller supplies irradiance and its material tint.
 static float fiber_lobe(float3 n, float3 warp, float3 light, float3 view,
@@ -1409,7 +1409,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float coverage = 0.0f;
     if (environment) {
         float wet = environment[0].z * saturate(n.y);
-        if (environment[0].y == 2.0f) wet *= wetnessMask;
+        if ((uint(environment[0].y) & 3u) == 2u) wet *= wetnessMask;
         base *= 1.0f - 0.3f * wet * (1.0f - metallic);
         coverage = environment[0].w * wet;
         // A distinct top layer replaces the legacy roughness reduction.
@@ -1422,11 +1422,34 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     const float3 sun = directionalLightDirection(camera, float3(-0.64f, 0.74f, 0.33f));
     float3 lit = hasEnvironment ? material_environment(n, v, base, metallic, factors.y, upper, lower)
                                 : base * (1.0f - metallic) * 0.03f;
+    float3 ray = reflect(-v, n);
+    float3 reflectedScene = float3(0);
+    float skyWeight = 1;
+    if (environment) {
+        uint offset = 2 + 4 * min(uint(environment[0].x), 32u);
+        uint panels = min(uint(environment[0].y) >> 2, 12u);
+        float3 bounce = float3(0);
+        for (uint i = 0; i < panels; ++i) {
+            float4 geometry = environment[offset + 2*i];
+            float4 outgoing = environment[offset + 2*i + 1];
+            float3 p = in.eyeRelative - (geometry.xyz - camera.eye.xyz);
+            if (p.z <= 0.001f) continue;
+            float2 extent = float2(geometry.w, outgoing.w);
+            // opening_irradiance uses the opposite local Z convention.
+            bounce += opening_irradiance(float3(p.xy,-p.z), float3(n.xy,-n.z), extent, outgoing.rgb);
+            if (coverage > 0 && ray.z < -1e-5f) {
+                float weight = reflected_panel(p, ray, extent, mix(0.28f,0.12f,coverage));
+                reflectedScene = mix(reflectedScene, outgoing.rgb, weight);
+                skyWeight *= 1.f - weight;
+            }
+        }
+        lit += base * (1.f - metallic) * bounce;
+    }
     if (coverage > 0.0f) {
         float nv = saturate(dot(n, v));
         float reflected = coverage * water_fresnel(nv);
-        float sky = smoothstep(-0.02f, 0.12f, reflect(-v, n).y);
-        lit = mix(lit, environment[1].rgb * sky, reflected);
+        float sky = smoothstep(-0.02f, 0.12f, ray.y);
+        lit = mix(lit, environment[1].rgb * (sky * skyWeight) + reflectedScene, reflected);
     }
     if (hasEnvironment) {
         lit = clearcoat_over_environment(lit, clearcoatNormal, v, upper, lower, clearcoat);
@@ -1457,7 +1480,6 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                 float panelFilm = -1.0f;
                 if (coverage > 0 && emitter[3].y > 0) {
                     float3 p = in.eyeRelative - (emitter[0].xyz - camera.eye.xyz);
-                    float3 ray = reflect(-v, n);
                     bool horizontal = emitter[3].w > 0;
                     float footprint = reflected_panel(horizontal ? p.xzy : p, horizontal ? ray.xzy : ray,
                                                       emitter[3].yz, mix(0.38f, 0.22f, coverage));
