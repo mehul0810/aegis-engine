@@ -137,6 +137,7 @@ class DemoArgumentsTest(unittest.TestCase):
                 if expected == 0:
                     self.assertIn("24 checkpoints", result.stdout)
                     self.assertIn("5 spatial cues", result.stdout)
+                    self.assertIn("1 recovered load, 3 vehicle yield ticks", result.stdout)
                 else:
                     self.assertNotIn("passed", result.stdout)
                     self.assertNotIn(str(page), result.stderr)

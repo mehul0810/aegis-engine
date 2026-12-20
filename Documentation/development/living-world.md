@@ -39,3 +39,11 @@ subscription order. A four-frame offline PCM check requires right-only
 output and complete retirement on each step. Both spawn orders must
 deliver strikes 3 through 7 exactly once. This is a synthetic impulse
 check. It does not open an audio device or assess sound quality.
+
+After the saved events resume, the same check shifts the three-resident
+window from sectors 1–3 to 2–4. A mismatched payload must leave sectors 2
+and 3 available. Retry must load only 4. A pedestrian crosses first while
+a planar vehicle waits three ticks, then proceeds once the junction is
+clear. The pedestrian returns to sector 2 and only sector 1 reloads on
+the reverse shift. These are direct assertions after the original 24
+checkpoints. They exercise neither Jolt wheel contacts nor rendered traffic.
