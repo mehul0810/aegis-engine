@@ -268,7 +268,16 @@ struct RigMotion {
         return distance * 0.36 - (extended ? 0.24 * Self.ease((sampleTime - 480) / 64) : 0)
     }
 
-    var heading: Float { Self.ease((sampleTime - 246) / 64) * .pi / 2 }
+    private static let pivotTick = 246
+    var heading: Float { Self.ease((sampleTime - Float(Self.pivotTick)) / 64) * .pi / 2 }
+
+    // Look into the turn during double support. Hand off to the authored
+    // chest and neck twist by mid-pivot, including fractional replay samples.
+    private var turnLook: Float {
+        guard extended else { return 0 }
+        let offset = sampleTime - Float(Self.pivotTick)
+        return 0.20 * Self.ease((offset + 16) / 16) * (1 - Self.ease(offset / 32))
+    }
 
     private func foot(right: Bool) -> Foot {
         var forward: Float = 0, height: Float = 0, angle: Float = 0
@@ -291,7 +300,7 @@ struct RigMotion {
             forward = next
             height = ground(next)
         }
-        let turn = min(1, max(0, (sampleTime - (right ? 246 : 278)) / 32))
+        let turn = min(1, max(0, (sampleTime - Float(Self.pivotTick) - (right ? 0 : 32)) / 32))
         if turn > 0 {
             angle = Self.ease(turn) * .pi / 2
             lift = 0.07 * pow(sin(.pi * turn), 2)
@@ -327,7 +336,7 @@ struct RigMotion {
         case 544: next = .idle
         case 190: next = .stop
         case 220: next = .idle
-        case 246: next = .turn
+        case Self.pivotTick: next = .turn
         case 310: next = extended ? .stop : .idle
         case 334 where extended: next = .idle
         default: next = nil
@@ -367,9 +376,10 @@ struct RigMotion {
             guard let sample = value else { throw RenderError.resources }
             try RigExpression.apply(sample, to: &locals)
         }
-        if let other = neighbor {
+        let look = turnLook + (neighbor?.glance ?? 0)
+        if look != 0 {
             let i = Bone.head.rawValue, original = locals[i]
-            let glance = simd_quatf(angle: other.glance, axis: Self.y) * simd_quatf(vector: original.rotationXYZW)
+            let glance = simd_quatf(angle: look, axis: Self.y) * simd_quatf(vector: original.rotationXYZW)
             guard let pose = Skeleton.Transform(translation: original.translation, rotationXYZW: glance.vector)
             else { throw RenderError.resources }
             locals[i] = pose

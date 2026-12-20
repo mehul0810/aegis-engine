@@ -122,7 +122,11 @@ camera and `--slow` for half-speed playback.
 These courses extend the route to 576 ticks and six clips with 1,170 keys.
 After the initial transfer, a 0.72 m walk cycle uses the controller's
 accepted forward distance. The authored controller eases to a stop before
-a 90-degree pivot. A second settling clip precedes contact, release and
+a 90-degree pivot. On these extended courses the head begins turning
+16 ticks before the feet and leads by 0.20 radians at the pivot. The lead
+fades over 32 ticks. Replay checks head direction in the composed pose,
+limits the anticipatory step to 0.020 radians and checks final alignment
+within 0.005 radians. A second settling clip precedes contact, release and
 a 0.24 m sidestep. Each stance latches all 16 bottom-ring vertices and
 the point below the ankle. Check all 12 stances. The ramp is a planar
 8 percent grade. The stairs rise 10 cm at 0.90 and 1.26 m. Only the level

@@ -16,6 +16,7 @@ struct RigMeasurements: Encodable {
     var vertices = 0, indices = 0, joints = 0, keys = 0, logicalSkinBytes = 0, paletteBytes = 0
     var plant: Float = 0, uncontrolled: Float = 0, clearance: Float = 0, penetration: Float = 0
     var jointStep: Float = 0, rotationStep: Float = 0, rootStep: Float = 0
+    var prePivotYaw: Float = 0, prePivotStep: Float = 0, settledYawError: Float = 0
     var cameraStep: Float = 0, cameraDelta: Float = 0
     var positionError: Float = 0, basisError: Float = 0
     var cpuP95 = 0.0, cpuP99 = 0.0, gpuP95 = 0.0, gpuP99 = 0.0
@@ -86,6 +87,8 @@ struct RigMeasurements: Encodable {
             && stances == (extended ? 12 : 10) && stanceDrift <= 0.002
             && plant <= 0.002 && penetration <= 0.002 && clearance >= 0.05 && uncontrolled > 0.02 && plants > 0
             && jointStep <= 0.09 && rotationStep <= 0.3 && rootStep <= 0.025
+            && (!extended || ((0.19...0.21).contains(prePivotYaw) && prePivotStep <= 0.020
+                              && settledYawError <= 0.005))
             && cameraStep <= 0.025 && cameraDelta <= 0.004
             && boneLengthError <= 0.0001 && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
@@ -102,6 +105,24 @@ struct RigMeasurements: Encodable {
         guard let current = motion.rig.globalMatrices(for: motion.pose),
               let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
+        // Check the final skinned pose's facing, independently of clip time
+        // and the look controller. The base must stay planted until tick 246.
+        if motion.extended && ((230...246).contains(motion.sampleTime) || motion.sampleTime == 310) {
+            let head = RigMotion.Bone.head.rawValue
+            let forward = current[head].columns.2
+            let yaw = atan2(forward.x, forward.z)
+            if motion.sampleTime == 310 {
+                settledYawError = abs(yaw - .pi / 2)
+            } else {
+                let last = prior[head].columns.2
+                prePivotStep = max(prePivotStep, abs(yaw - atan2(last.x, last.z)))
+                guard abs(current[0].columns.2.x) <= 0.001,
+                      motion.sampleTime != 230 || abs(yaw) <= 0.005,
+                      motion.sampleTime != 238 || abs(yaw - 0.10) <= 0.005
+                else { throw RenderError.badCommand("Unexpected pre-pivot facing") }
+                if motion.sampleTime == 246 { prePivotYaw = yaw }
+            }
+        }
         if let observer = motion.neighbor, let prior = previous.neighbor {
             let dz = RigNeighbor.lane - motion.travel
             let separation = simd_length(SIMD2(observer.x,dz))
