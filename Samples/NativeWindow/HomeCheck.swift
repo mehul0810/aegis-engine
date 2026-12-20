@@ -126,9 +126,11 @@ extension HomeScene {
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                    indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false) throws -> Data {
+                    indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
+                    grasses: Bool = true, reflectedSky: Bool = true) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
-                                       indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly) else { throw HomeCheckError.failed("snapshot") }
+                                       indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly,
+                                       grasses: grasses, reflectedSky: reflectedSky) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -195,6 +197,8 @@ extension HomeScene {
         let garden = try render()
         guard try render(skyLighting:false) != garden, try render(shadows:false) != garden, try render(windows:false) != garden,
               try render() == garden else { throw HomeCheckError.failed("front sky, shadow or glazing control") }
+        guard try render(grasses:false) != garden, try render(reflectedSky:false) != garden,
+              try render() == garden else { throw HomeCheckError.failed("border or reflected sky recovery") }
         guard try render(distantPalmsOnly:true) != garden, try render() == garden
         else { throw HomeCheckError.failed("palm detail or recovery") }
         guard try render(plants:false) != garden, try render(indirect:false) != garden,

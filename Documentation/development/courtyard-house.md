@@ -122,3 +122,29 @@ uses its own environment. The two front trunks cast box shadows. Leaflets
 do not cast individual raster shadows. The returning wave changes the
 pool normal map. It does not simulate reflected scene geometry. The face
 has a shaped brow ridge and remains diagnostic at conversation distance.
+
+## Front border and reflected light
+
+The walking renderer instances two 96-blade grass meshes across the 18
+front rosettes and a folded broadleaf shrub at ten positions near the palms.
+The same planting centers drive a baked contact falloff
+on the lawn. This detail layer is decorative and omitted from the bounded
+triangle reference along with the sky vault. The rectangular brick map
+uses 256 × 1024 texels for the tall pier. Its running bond, normal and
+roughness variation are procedural. Material values remain artistic estimates.
+
+With a snapshot skylight, the Metal surface shader fades box shadows inside
+their projected edges. Glass rays use those boxes to attenuate the incident
+sky, leaving sheet transmission and separate panel highlights intact.
+The sheet radiance follows the selected weather. The entry sconces and
+first pair of path lights supply rectangular highlights. These approximations
+cannot reflect arbitrary geometry or occlude individual light sources.
+
+The residential check independently suppresses the fine grass layer and
+front reflected environment and requires pixel changes and exact recovery.
+The Metal test below samples the center ray against clear, half-covered
+and covered reflected sky and checks the legacy path without a skylight.
+
+```sh
+swift test -j 2 --filter SceneEnvironmentTests.testReflectedSkyUsesBlockerSilhouetteAndRestoresClearPane
+```

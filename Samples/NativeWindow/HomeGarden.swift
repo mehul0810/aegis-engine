@@ -1,7 +1,78 @@
 import Foundation
 import simd
 
+enum HomeBorder {
+    static let bushes: [(root: HomePoint, radius: Float)] = [
+        ([-6.6,0,7.25],1.34), ([-5.94,0,8.62],0.89), ([-7.41,0,8.75],1.52),
+        ([-5.4,0,9.34],0.68), ([-4.51,0,10.8],0.84),
+        ([7.48,0,7.84],1.62), ([6.28,0,9.34],1.15), ([7.47,0,10.33],0.95),
+        ([5.23,0,9.94],0.76), ([4.82,0,11.31],0.55)
+    ]
+    static let beds: [(Float, Float, Float)] = [
+        (2.23, 7.62, 0.82), (3.52, 7.92, 1.2), (4.86, 7.93, 1.45),
+        (5.9, 8.61, 1.25), (3.7, 8.94, 0.8), (2.32, 9.43, 0.96),
+        (1.86, 10.75, 0.62), (2.72, 11.1, 0.82), (3.58, 11.58, 0.91)
+    ]
+
+    static let plants: [(root: HomePoint, radius: Float, seed: Float)] = [Float(-1),1].flatMap { side in
+        beds.enumerated().map { i, bed in
+            let shift: Float = side > 0 ? 0.27 : 0
+            return (HomePoint(side * bed.0, 0, bed.1 + shift), bed.2, Float(i) + side)
+        }
+    }
+}
+
 extension HomeBuilder {
+    // Fold paired oval leaves along a shared midrib. Alternate their
+    // bearing along each cane so repeated clumps present different profiles.
+    mutating func broadleaf() {
+        let up = HomePoint(0,1,0)
+        for stem in 0..<10 {
+            let a = Float(stem)*2.399963
+            let radial = HomePoint(cos(a),0,sin(a))
+            let side = HomePoint(-radial.z,0,radial.x)
+            let spread = 0.19 + 0.051*Float(stem)
+            let end = radial*spread + up*(1.12 - 0.68*spread + 0.08*cos(a*3))
+            let base = radial*0.092
+            for axis in [side,radial] {
+                let w = axis*0.009
+                triangle(.fern,base-w,base+w,end+w)
+                triangle(.fern,base-w,end+w,end-w)
+            }
+            for k in 0..<14 {
+                let t = 0.23 + Float(k)*0.059
+                let root = base + (end-base)*t
+                let yaw = a + Float(k)*2.4
+                let along = HomePoint(cos(yaw),0,sin(yaw))
+                let across = HomePoint(-along.z,0,along.x)
+                let length = 0.29 + 0.066*sin(3*yaw)
+                let mid = root + along*(0.46*length) + up*(0.064+0.052*t)
+                let tip = root + along*length + up*(t*0.24-0.11)
+                let finish: HomeFinish = k > 10 || k%6 == 1 ? .sage : .leaf
+                for sign: Float in [-1,1] {
+                    let edge = mid + across*(sign*length*0.32) - up*0.033
+                    triangle(finish,root,mid,edge)
+                    triangle(finish,mid,tip,edge)
+                }
+            }
+        }
+    }
+
+    // Layer fine arching grasses under broad rosettes. Each clump stays
+    // within a single mesh so the entire border shares two draw groups.
+    mutating func understory(tall: Bool) {
+        for i in 0..<96 {
+            let a = Float(i) * 2.399963
+            let r = 0.14 + 0.48 * sqrt(Float(i)/96)
+            let root = HomePoint(r*cos(a),0.012,r*sin(a))
+            let h = (tall ? Float(0.58) : 0.34) * (1.16-r) * (0.84+0.24*sin(7*a))
+            let reach = (0.32 + 0.12*cos(a*11)) * (tall ? 0.83 : 1)
+            let tone: HomeFinish = i%7 == 0 ? .straw : i%3 == 0 ? .reed : .fern
+            _ = blade(tone,root,a+0.87*sin(3*a),reach:reach,lift:2.45*h,drop:1.83*h,
+                      width:tall ? 0.021 : 0.031,segments:4)
+        }
+    }
+
     mutating func garden() {
         // Leave the pool open down to its tiled bed. The deck meets the sill at y = 0.
         box(.lawn, [0, -0.125, 10], [24, 0.24, 10])
@@ -87,16 +158,9 @@ extension HomeBuilder {
                 shrub([x,3.97,-6.88],radius: 0.46,seed: 5+i)
             }
             shrub([6.9*side,0,-5.55],radius: 0.85,seed: 7)
-            let beds: [(Float, Float, Float)] = [
-                (2.23, 7.62, 0.82), (3.52, 7.92, 1.2), (4.86, 7.93, 1.45),
-                (5.9, 8.61, 1.25), (3.7, 8.94, 0.8), (2.32, 9.43, 0.96),
-                (1.86, 10.75, 0.62), (2.72, 11.1, 0.82), (3.58, 11.58, 0.91)
-            ]
-            for (i, bed) in beds.enumerated() {
-                let shift: Float = side > 0 ? 0.27 : 0
-                let root = HomePoint(side * bed.0, 0, bed.1 + shift)
-                flowerBed(root, radius: bed.2, seed: Float(i) + side)
-            }
+        }
+        for bed in HomeBorder.plants {
+            flowerBed(bed.root, radius: bed.radius, seed: bed.seed)
         }
         for i in 0..<11 {
             let x = -7.2+Float(i)*0.83

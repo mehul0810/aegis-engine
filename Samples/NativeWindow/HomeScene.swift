@@ -11,6 +11,8 @@ final class HomeScene {
     var meshes = [SceneRenderMesh]()
     let walk: HomeWalk
     private let vault, shell, front, left, right: [ID]
+    private let broadleaf: ID
+    private let understory: [ID]
     private let planter, palmNear, palmFar: ID
     private static let palms: [(Float, Float, Float)] = [
         (-7.8, -12.8, 4.2), (7.8, -10.8, 5.7), (-6.7, 9.3, 4.4), (6.95, 9.9, 4.8)
@@ -20,7 +22,7 @@ final class HomeScene {
     ]
     private var waves = [[ID]]()
     private var figures = [[ID]]()
-    private let panes: [SceneGlazing] = [
+    private static let panes: [SceneGlazing] = [
         (-7.98,-3.16,0.0),(-7.62,1.76,3.4),(3.46,7.72,0),(3.46,7.72,3.4)
     ].map { (x: (Double,Double,Double)) in
         SceneGlazing(minimum: WorldPosition(meters: [x.0,x.2+0.8,5.045])!,
@@ -54,7 +56,7 @@ final class HomeScene {
             HomeSolid(low: [x-0.14,0,z-0.14], high: [x+0.14,height,z+0.14])
         }
         blockers = house.blockers
-        solids = house.cameraBlocks + garden.cameraBlocks + trunks + pots + panes.map {
+        solids = house.cameraBlocks + garden.cameraBlocks + trunks + pots + Self.panes.map {
             HomeSolid(low: HomePoint($0.minimum.meters), high: HomePoint($0.maximum.meters))
         }
         // Decorative meshes clip the camera only. Keep the saved walking space compatible.
@@ -63,6 +65,20 @@ final class HomeScene {
         var background = HomeBuilder()
         background.daylightVault()
         vault = try background.append(to: &meshes)
+        var bush = HomeBuilder()
+        bush.broadleaf()
+        let shrub = try bush.append(to:&meshes)
+        guard shrub.count == 1 else { throw HomeCheckError.failed("broadleaf mesh budget") }
+        broadleaf = shrub[0]
+        var clumps = [ID]()
+        for tall in [false,true] {
+            var patch = HomeBuilder()
+            patch.understory(tall:tall)
+            let ids = try patch.append(to:&meshes)
+            guard ids.count == 1 else { throw HomeCheckError.failed("understory mesh budget") }
+            clumps.append(ids[0])
+        }
+        understory = clumps
         planter = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier: planter, mesh: asset))
         func palm(_ name: String, triangles: Int) throws -> SceneMesh {
@@ -163,13 +179,26 @@ final class HomeScene {
     }
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                  indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true) -> RenderSceneSnapshot? {
+                  indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
+                  grasses: Bool = true, reflectedSky: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
         let night = s.weather == 2, rain = s.weather == 1
+        // Match the incident sheet radiance to the time of day, independent
+        // of the optional skylight contribution to opaque materials.
+        let upper: HomePoint = night ? [0.092,0.135,0.24] : rain ? [0.42,0.49,0.56] : [1.25,1.68,2.15]
+        let lower: HomePoint = night ? [0.018,0.015,0.011] : [0.12,0.17,0.073]
+        // The rear sliding doors sit under a two-metre deck. Retain the
+        // sheltered daytime horizon here to keep the interior legible.
+        let rearSky: HomePoint = night || rain ? upper : [0.49,0.61,0.72]
+        let rearGround: HomePoint = night || rain ? lower : [0.07,0.049,0.042]
+        let panes = Self.panes.map { pane in
+            SceneGlazing(minimum:pane.minimum, maximum:pane.maximum, absorption:pane.absorption,
+                         upper:reflectedSky ? upper : .zero, lower:reflectedSky ? lower : .zero)!
+        }
         guard let skyLight = SceneAtmosphere.Skylight(
-                zenith: night ? [0.045,0.065,0.12] : rain ? [0.33,0.39,0.46] : [0.345,0.435,0.545],
+                zenith: night ? [0.059,0.081,0.14] : rain ? [0.33,0.39,0.46] : [0.345,0.435,0.545],
                 ground: night ? [0.012,0.011,0.018] : rain ? [0.08,0.085,0.09] : [0.17,0.119,0.075]),
               let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.03, aspectRatio: aspect,
                 nearPlaneMeters: 0.07, farPlaneMeters: 120),
@@ -184,7 +213,7 @@ final class HomeScene {
                 skylight: skyLighting ? skyLight : nil),
               let glazing = SceneGlazing(minimum: WorldPosition(meters: [-2.8,0,-5])!,
                 maximum: WorldPosition(meters: [2.8,2.8,-5])!, openingFraction: s.rear ? 0.5 : 0,
-                absorption: 0.14, upper: [0.49,0.61,0.72], lower: [0.07,0.049,0.042]),
+                absorption: 0.14, upper: rearSky, lower: rearGround),
               let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 64, maximumLogicalBytes: 65536)
         else { return nil }
         var instances = [SceneRenderInstance]()
@@ -198,6 +227,22 @@ final class HomeScene {
         }
         add(shell)
         if backdrop && !rain && !night { add(vault) }
+        if backdrop && grasses {
+            func plant(_ mesh: ID, _ number: Int, _ root: HomePoint, _ radius: Float, _ yaw: Float) {
+                let id = ID(rawValue: UInt64(number))!
+                let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(root))!,
+                    orientation: SceneRenderOrientation(xyzw: simd_quatf(angle:yaw,axis:[0,1,0]).vector)!,
+                    scale: HomePoint(repeating:radius))!
+                instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:mesh,
+                                       previousPose:pose,currentPose:pose))
+            }
+            for (i, bed) in HomeBorder.plants.enumerated() {
+                plant(understory[i%2],730+i,bed.root,bed.radius,bed.seed*1.31)
+            }
+            for (i, bush) in HomeBorder.bushes.enumerated() {
+                plant(broadleaf,750+i,bush.root,bush.radius,Float(i)*2.4)
+            }
+        }
         if plants {
             for (index, center) in Self.placements.enumerated() {
                 let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(center))!,
@@ -229,10 +274,16 @@ final class HomeScene {
         }
         let pose = walk.wave>0 ? 17+(tick/6)%4 : walk.strolling ? 1+(tick/9)%8 : 0
         add(figures[(s.female ? 0 : 21)+pose],walk.partner,walk.partnerYaw)
-        let points: [SIMD3<Double>] = [[-4.4,2.15,-1.8],[2.8,2.6,-1.4],[0,2.55,3],[0,5.9,0],[0,2.75,-5.6],[-1.35,1.6,5.72],[1.35,1.6,5.72],[-4.2,5.8,4.1],[5.8,5.9,4.3],[-5.3,2.2,4.0],[3.3,0.72,7.1],[-3.3,0.72,7.1]]
+        let points: [SIMD3<Double>] = [[-4.4,2.15,-1.8],[2.8,2.6,-1.4],[0,2.55,3],[0,5.9,0],[0,2.75,-5.6],[-1.35,1.52,5.29],[1.35,1.52,5.29],[-4.2,5.8,4.1],[5.8,5.9,4.3],[-5.3,2.2,4.0],[1.48,0.59,7.8],[-1.48,0.59,7.8]]
         let lights = points.enumerated().map { index,p in
-            SceneLocalLight(identifier: ID(rawValue: UInt64(600+index))!, position: WorldPosition(meters:p)!,
-                linearColor: [1,0.63,0.34], intensity: night ? (index > 9 ? 3 : 8) : (index >= 5 ? 1.4 : index < 3 ? 11 : 6.5), rangeMeters: 6)!
+            let panel: SceneLightPanel?
+            switch index {
+            case 5,6: panel = .init(plane:.xy,halfSizeMeters:[0.039,0.295])
+            case 10,11: panel = .init(plane:.xy,halfSizeMeters:[0.065,0.05])
+            default: panel = nil
+            }
+            return SceneLocalLight(identifier: ID(rawValue: UInt64(600+index))!, position: WorldPosition(meters:p)!,
+                linearColor: [1,0.63,0.34], intensity: night ? (index > 9 ? 3 : 8) : (index >= 5 ? 1.4 : index < 3 ? 11 : 6.5), rangeMeters: 6, reflectionPanel:panel)!
         }
         let field = SceneRainVolume(minimum: WorldPosition(meters: [-10,0,-15])!,
             maximum: WorldPosition(meters: [10,8,-7.1])!, phase: Float(tick%30)/30,

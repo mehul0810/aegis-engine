@@ -7,7 +7,7 @@ typealias HomePoint = SIMD3<Float>
 
 enum HomeFinish: UInt16, CaseIterable {
     case daylight, lawn, brick, paving, plaster, limestone, concrete, oak, walnut, charcoal, brass, linen, cream, rust, teal
-    case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim
+    case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim, fern, reed, straw
 
     private var color: HomePoint {
         switch self {
@@ -30,6 +30,9 @@ enum HomeFinish: UInt16, CaseIterable {
         case .light: [1,0.84,0.54]
         case .soil: [0.08,0.04,0.018]
         case .grass,.lawn: [0.13,0.23,0.043]
+        case .fern: [0.047,0.105,0.018]
+        case .reed: [0.118,0.205,0.028]
+        case .straw: [0.29,0.33,0.083]
         case .leaf: [0.036,0.14,0.037]
         case .sage: [0.19,0.31,0.083]
         case .bark: [0.16,0.083,0.037]
@@ -65,7 +68,9 @@ enum HomeFinish: UInt16, CaseIterable {
         else { return nil }
         var bytes = [UInt8]()
         var seed: UInt32 = 891
-        for j in 0..<256 {
+        let roots: [(root: HomePoint, radius: Float)] = self == .lawn ? HomeBorder.bushes + HomeBorder.plants.map { ($0.root, $0.radius) } : []
+        let rows = self == .brick ? 1024 : 256
+        for j in 0..<rows {
             for i in 0..<256 {
                 seed = seed &* 1664525 &+ 1013904223
                 let x = Float(i), y = Float(j), noise = Float(seed >> 24)/255
@@ -77,14 +82,15 @@ enum HomeFinish: UInt16, CaseIterable {
                     value -= 0.12 * abs(sin(grain*0.71)) + 0.065*cos(grain*0.23)
                     if self == .walnut && i%32 == 0 { value *= 0.76 }
                 case .brick:
-                    let row = j/5
-                    let u = i + (row%2)*19
-                    let tint = Float((row*47+u/38*31)%13)*0.018
+                    // 1.7 x 7.08 m pier. A running bond with 236 x 83 mm courses.
+                    let row = j/12
+                    let u = i + (row%2)*18
+                    let tint = Float((row*47+u/36*31)%13)*0.018
                     let fired = sin(x*0.13 + band*0.36) * cos(y*0.63)
                     value -= tint + noise*0.07 + 0.045*fired
                     // Water staining at the plinth of the projecting brick pier.
-                    value *= 1 - 0.23*exp(-Float(min(j,255-j))*0.18)*(0.7+0.3*cos(x*0.27))
-                    if j%5 == 0 || u%38 == 0 { value *= 0.52 }
+                    value *= 1 - 0.23*exp(-Float(min(j,rows-1-j))*0.045)*(0.7+0.3*cos(x*0.27))
+                    if j%12 == 0 || u%36 == 0 { value *= 0.76 }
                 case .plaster:
                     let floatMarks = sin(x*0.047+sin(y*0.1))*cos(y*0.06+x*0.013)
                     value -= 0.035 + 0.031*floatMarks + 0.009*cos(band*0.93)
@@ -99,14 +105,25 @@ enum HomeFinish: UInt16, CaseIterable {
                     }
                     value *= 1-0.46*exp(-sqrt(nearest)*6)
                     if i%24 == 0 || j%38 == 0 { value *= 0.93 }
-                case .marble,.limestone:
+                case .limestone:
+                    let vein = sin(0.12*band + 0.034*x + 0.34*sin(x*0.14))
+                    value -= 0.087*exp(-abs(vein)*9) + 0.046*cos(band*0.11+x*0.018)
+                    if noise < 0.037 { value *= 0.78 }
+                case .marble:
                     value -= 0.22 * exp(-abs(sin(band*0.085+x*0.03))*12) + 0.035*cos(band*0.15)
                 case .lawn:
-                    let px = abs((x/255-0.5)*24), pz = 15-y/255*10
-                    let border = max(0,px-1.22,5.6-pz,pz-12.2)
-                    let patch = max(0,abs(px-3.4)-1.5,abs(pz-8.1)-0.46)
-                    value -= 0.27*noise + 0.04*cos(x*0.35)*sin(y*0.27)
-                    value *= 1-0.46*exp(-patch*1.75)-0.16*exp(-border*5)
+                    // Match the top-face UV orientation. A soft root footprint follows
+                    // each planting, including the offset between opposite beds.
+                    let px = (x/255-0.5)*24, pz = 15-y/255*10
+                    var shade: Float = 0
+                    for bed in roots {
+                        let dx = px-bed.root.x, dz = pz-bed.root.z
+                        let d2 = (dx*dx+dz*dz)/(bed.radius*bed.radius)
+                        shade = max(shade, max(0,1-d2)*max(0,1-d2))
+                    }
+                    let path = max(0,abs(px)-1.17,5.6-pz,pz-15)
+                    value -= 0.23*noise + 0.06*cos(x*0.35)*sin(y*0.27)
+                    value *= (1-0.60*shade)*(1-0.18*exp(-path*6))
                 case .grass: value -= 0.4 * noise
                 case .linen: value -= (i+j)%2 == 0 ? 0.12 : 0
                 case .tile: if i%16 == 0 || j%16 == 0 { value = 0.63 }
@@ -116,7 +133,7 @@ enum HomeFinish: UInt16, CaseIterable {
                 bytes += [c,c,c,255]
             }
         }
-        return .init(width: 256, height: 256, rgba: bytes)
+        return .init(width: 256, height: rows, rgba: bytes)
     }
 
     // Sub-grid slopes for the eight authored pool phases. Each frequency completes

@@ -596,6 +596,29 @@ static float glass_fresnel(float cosine) {
 
 // Premultiplied, scene-linear sheet. Parallel interfaces and neutral
 // absorption only. Blend one / oneMinusSourceAlpha against opaque depth.
+// Ray and box in receiver-relative metres. Fade the projected silhouette
+// by the apparent source radius. Keep the legacy hard path for unlit skies.
+static float proxy_coverage(float3 lo, float3 hi, float3 ray, float3 inv,
+                            bool3 parallel, float radius) {
+    if (any(parallel & ((lo > 0) | (hi < 0)))) return 0.f;
+    float3 t0 = select(min(lo*inv, hi*inv), float3(-1e30f), parallel);
+    float3 t1 = select(max(lo*inv, hi*inv), float3(1e30f), parallel);
+    float enter = max(t0.x, max(t0.y, t0.z));
+    float leave = min(t1.x, min(t1.y, t1.z));
+    if (enter <= 0.f || leave <= enter) return 0.f;
+    float cover = smoothstep(0.f, 0.008f + enter*0.006f, leave-enter);
+    if (radius <= 0.f) return cover;
+    // Three pairs of parallel edges bound the projected box. Ignore an
+    // edge family that projects to a point along an axis-aligned ray.
+    float3 extent = (hi-lo)*0.5f;
+    float3 d = abs(ray);
+    float3 span = extent.yzx*d.zxy + extent.zxy*d.yzx;
+    float3 distance = span - abs(cross((lo+hi)*0.5f, ray));
+    float3 length2 = d.yzx*d.yzx + d.zxy*d.zxy;
+    float3 inset = select(distance*rsqrt(max(length2,1e-8f)), float3(1e8f), length2 < 1e-8f);
+    return cover * smoothstep(0.f, max(0.002f, enter*radius), min(inset.x,min(inset.y,inset.z)));
+}
+
 static float4 pane(float3 reflection, float cosine, float absorption) {
     if (!all(isfinite(reflection)) || !isfinite(cosine) || !isfinite(absorption)) return 0;
     float f = glass_fresnel(cosine);
@@ -626,6 +649,23 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
     float3 ray = normalize(in.relative) * float3(1,1,-1);
     float3 incident = mix(sheet[3].rgb, sheet[2].rgb, smoothstep(-0.15f,0.22f,ray.y));
     uint count = min(uint(environment[0].x), 32u);
+    uint flags = uint(environment[0].y);
+    if ((flags & 2048u) != 0) {
+        // The same filtered blocker list used by opaque receivers also
+        // shelters reflected sky. Keep direct emitter highlights separate.
+        uint start = 2 + 4*count + 2*min((flags >> 2) & 15u, 12u);
+        uint boxes = min((flags >> 6) & 31u, 16u);
+        float3 origin = camera.eye.xyz + in.relative;
+        bool3 parallel = abs(ray) < 1e-7f;
+        float3 inv = 1.f / select(ray, float3(1.f), parallel);
+        float cover = 0.f;
+        for (uint i = 0; i < boxes; ++i) {
+            float3 lo = environment[start+2*i].xyz - origin;
+            float3 hi = environment[start+2*i+1].xyz - origin;
+            cover = max(cover, proxy_coverage(lo,hi,ray,inv,parallel,0.028f));
+        }
+        incident *= 1.f - 0.78f*cover;
+    }
     for (uint i = 0; i < count; ++i) {
         constant float4 *light = environment + 2 + 4*i;
         if (light[3].y <= 0) continue;
@@ -1495,15 +1535,8 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                         }
                     }
                 }
-                if (any(parallel & ((lo > 0) | (hi < 0)))) continue;
-                float3 t0 = select(min(lo*inv, hi*inv), float3(-1e30f), parallel);
-                float3 t1 = select(max(lo*inv, hi*inv), float3(1e30f), parallel);
-                float enter = max(t0.x, max(t0.y, t0.z));
-                float leave = min(t1.x, min(t1.y, t1.z));
-                // Exclude the receiver's own proxy. Fade grazing intersections.
-                if (enter > 0.0f && leave > enter) {
-                    sunVisibility = min(sunVisibility, 1.0f - smoothstep(0.f, 0.008f + enter*0.006f, leave-enter));
-                }
+                float cover = proxy_coverage(lo, hi, sun, inv, parallel, skylight ? 0.015f : 0.f);
+                sunVisibility = min(sunVisibility, 1.f - cover);
             }
             lit *= 1.f - 0.78f * obscurance;
             upper *= 1.f - 0.82f * reflectionOcclusion;

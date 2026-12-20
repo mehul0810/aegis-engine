@@ -462,6 +462,40 @@ final class SceneEnvironmentTests: XCTestCase {
         XCTAssertEqual(try full.render(plain, view: id(1)).0, base)
     }
 
+    func testReflectedSkyUsesBlockerSilhouetteAndRestoresClearPane() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal device unavailable") }
+        let origin = try XCTUnwrap(WorldPosition(meters: .zero))
+        let camera = try view(1, origin: origin)
+        let harness = try Harness(device: device, budget: XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 1,
+            maximumInstances: 1, maximumResourceBytes: 1 << 20, maximumTextures: 0,
+            maximumDrawCalls: 2, maximumRainStreaks: 1, allowsGlazing: true)))
+        let sky = try XCTUnwrap(SceneAtmosphere.Skylight(zenith: [1,1,1], ground: .zero))
+        let atmosphere = try XCTUnwrap(SceneAtmosphere(linearHazeColor: .zero, extinctionPerMeter: 0,
+            wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: false, usesWetnessMask: false, skylight: sky))
+        let sheet = try XCTUnwrap(SceneGlazing(minimum: WorldPosition(meters: [-1,-1,-2])!,
+            maximum: WorldPosition(meters: [1,1,-2])!, absorption: 0, upper: [1,1,1], lower: [1,1,1]))
+        let budget = try XCTUnwrap(SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1,
+                                                            maximumLogicalBytes: 65536))
+        let panel = try XCTUnwrap(SceneBouncePanel(center: origin, halfSizeMeters: [1,1], albedo: .zero))
+        func sample(_ left: Double, enabled: Bool = true) throws -> Float {
+            let box = try XCTUnwrap(SceneSunBlocker(minimum: WorldPosition(meters: [left,-1,-1])!,
+                                                   maximum: WorldPosition(meters: [1,1,-0.5])!))
+            let scene = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1,
+                views: [camera], instances: [], budget: budget, localLights: nil,
+                atmospheres: enabled ? [id(1):atmosphere] : [:], rain: nil, glazing: sheet,
+                bouncePanels: [panel], sunBlockers: [box], rasterPanes: []))
+            return try harness.render(scene, view: id(1)).0.x
+        }
+        // The center ray is parallel to X and Y and meets the box one metre
+        // from the glass. A 14 mm inset gives half of the 28 mm falloff.
+        let clear = try sample(0.1)
+        XCTAssertEqual(clear, 2*0.04/1.04, accuracy: 0.002)
+        XCTAssertEqual(try sample(-1), clear*0.22, accuracy: 0.002)
+        XCTAssertEqual(try sample(-0.014), clear*0.61, accuracy: 0.002)
+        XCTAssertEqual(try sample(-1, enabled:false), clear)
+        XCTAssertEqual(try sample(0.1), clear)
+    }
+
     func testRainVolumeBoundsAndSnapshotPayload() throws {
         let origin = try XCTUnwrap(WorldPosition(meters: .zero))
         let camera = try view(1, origin: origin)
