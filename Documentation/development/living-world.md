@@ -22,9 +22,25 @@ Acceptance requires the same 24 action, crossing and position observations
 over eight ticks with reversed spawn order. On restart, the fixture runs
 again to establish a reference. The saved page must match that reference.
 Two same-tick events applied in separate batches must match a continuously
-advanced page. A third event moves the actor back into sector 2 after reload. This restores world deltas and pending events only.
+advanced page. A third event moves the actor back into sector 2 after reload.
 `Scripts/test-demo-arguments.py` also checks refusal to overwrite, failed
 restore after truncation and recovery from the original bytes.
+
+Before the rain, the walker hears a request from contact 4. A stronger
+occluded stimulus from 5 must never enter memory. The page at tick 8 stores
+the observation, contact location and pending return step together. After
+restart the walker must choose the same route at tick 9 without new stimuli.
+Removing the request from consideration must instead leave the walker idle.
+The six-cell route allows six search expansions, two observations and two
+stimuli per decision. Only two roster members can be active.
+
+At tick 11, check the walker and contact share a sector and that the walker
+reached the requested cell. A departed contact must receive nothing. Otherwise
+the fourth event updates the contact's scalar once at tick 12, including
+after duplicate delivery attempts. The original observation has expired by
+then. An earlier V2 district retains its three events and has no social effect.
+This example owns the meaning of the contact ID and scalar. It does not
+measure crowd decision latency or model a conversation.
 
 The route uses [sector planning](sector-planning.md), [population](population.md),
 [intersection control](intersection.md), [surface tracks](surface-tracks.md)

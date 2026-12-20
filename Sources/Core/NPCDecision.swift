@@ -54,6 +54,42 @@ public struct NPCDecision: Sendable {
         public let sense: Sense
         public let observedAt: UInt64
         public let strength: Double
+
+        public init(id: UInt64, cell: Cell, sense: Sense, observedAt: UInt64, strength: Double) {
+            self.id = id
+            self.cell = cell
+            self.sense = sense
+            self.observedAt = observedAt
+            self.strength = strength
+        }
+    }
+
+    /// Last observations in a game-defined local coordinate space. Never
+    /// persist a path, search frontier, or a claim that the target still exists.
+    public struct Knowledge: Sendable, Equatable {
+        public let space: UInt64
+        public let tick: UInt64
+        public let capacity: Int
+        public let memoryTicks: UInt64
+        public let observations: [Memory]
+
+        /// For bounded storage adapters. Require canonical ordering by stable ID.
+        public init?(space: UInt64, tick: UInt64, capacity: Int, memoryTicks: UInt64,
+                     observations: [Memory]) {
+            guard NPCDecision.validRetention(capacity, memoryTicks), observations.count <= capacity else { return nil }
+            var previous: UInt64?
+            for item in observations {
+                guard previous.map({ $0 < item.id }) ?? true, NPCDecision.valid(item.cell),
+                      item.strength.isFinite, (0...1).contains(item.strength),
+                      item.observedAt <= tick, tick - item.observedAt <= memoryTicks else { return nil }
+                previous = item.id
+            }
+            self.space = space
+            self.tick = tick
+            self.capacity = capacity
+            self.memoryTicks = memoryTicks
+            self.observations = observations
+        }
     }
     public enum Route: Equatable, Sendable {
         case idle
@@ -79,15 +115,40 @@ public struct NPCDecision: Sendable {
     private var routeRevision: UInt64?
     private var search: WalkabilityTile.Search?
 
+    private static func validRetention(_ capacity: Int, _ ticks: UInt64) -> Bool {
+        (1...32).contains(capacity) && (1...36000).contains(ticks)
+    }
+
     /// cosHalfFOV uses -1 for a full circle and 1 for directly ahead.
     public init?(memoryCapacity: Int, memoryTicks: UInt64, sightRadius: Int, cosHalfFOV: Double) {
-        guard (1...32).contains(memoryCapacity), (1...36000).contains(memoryTicks),
+        guard Self.validRetention(memoryCapacity, memoryTicks),
               (0...4096).contains(sightRadius), cosHalfFOV.isFinite,
               (-1...1).contains(cosHalfFOV) else { return nil }
         capacity = memoryCapacity
         self.memoryTicks = memoryTicks
         self.sightRadius = sightRadius
         sightCosine = cosHalfFOV
+    }
+
+    /// Capture after a successful decision. Change space when coordinates
+    /// change meaning, even if a new grid happens to have the same dimensions.
+    public func knowledge(in space: UInt64) -> Knowledge? {
+        guard let tick = previousTick else { return nil }
+        return Knowledge(space: space, tick: tick, capacity: capacity, memoryTicks: memoryTicks,
+                         observations: memories.values.sorted { $0.id < $1.id })
+    }
+
+    /// Resume after the last fully simulated tick. Age observations across
+    /// dormancy without learning about events that the actor did not perceive.
+    public init?(resuming knowledge: Knowledge, in space: UInt64, through tick: UInt64,
+                 sightRadius: Int, cosHalfFOV: Double) {
+        guard knowledge.space == space, tick >= knowledge.tick else { return nil }
+        self.init(memoryCapacity: knowledge.capacity, memoryTicks: knowledge.memoryTicks,
+                  sightRadius: sightRadius, cosHalfFOV: cosHalfFOV)
+        previousTick = tick
+        for item in knowledge.observations where tick - item.observedAt <= memoryTicks {
+            memories[item.id] = item
+        }
     }
 
     /// Scores are in 0...1. An invalid score rejects the tick without changing

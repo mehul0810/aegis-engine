@@ -1,3 +1,4 @@
+import AegisCore
 import Foundation
 
 /// A bounded, caller-owned group of changed entities. Each page has an exclusive
@@ -25,12 +26,16 @@ public struct WorldStatePage: Equatable, Sendable {
     public static let maximumDeltas = 1_024
     public static let maximumPending = 512
     public static let maximumBatch = 64
+    /// Fourteen full observation sets fit alongside all deltas and events
+    /// in one checkpoint generation. Games choose how to group regions.
+    public static let maximumObservers = 14
     public let region: UInt64
     /// Current tick. Events due at this tick can remain during partial advancement.
     public private(set) var tick: UInt64
     public private(set) var deltas: [UInt64: Delta] = [:]
     public private(set) var pending: [Event] = []
     public private(set) var lastIssuedID: UInt64 = 0
+    public private(set) var knowledge: [UInt64: NPCDecision.Knowledge] = [:]
 
     public init(region: UInt64, tick: UInt64) {
         self.region = region
@@ -40,6 +45,17 @@ public struct WorldStatePage: Equatable, Sendable {
     public mutating func set(entity: UInt64, cell: UInt64, value: Int64) throws {
         guard deltas.count < Self.maximumDeltas || deltas[entity] != nil else { throw Failure.capacity }
         deltas[entity] = Delta(cell: cell, value: value)
+    }
+
+    /// Publish a current observation set with this entity's state. Dormant
+    /// advancement preserves the timestamp. Clear before reusing an identity.
+    public mutating func setKnowledge(_ value: NPCDecision.Knowledge?, for entity: UInt64) throws {
+        guard deltas[entity] != nil else { throw Failure.invalid }
+        if let value {
+            guard value.tick == tick else { throw Failure.invalid }
+            guard knowledge.count < Self.maximumObservers || knowledge[entity] != nil else { throw Failure.capacity }
+        }
+        knowledge[entity] = value
     }
 
     /// Issue positive, strictly increasing IDs even when due ticks are out of order.
@@ -100,9 +116,10 @@ public struct WorldStatePage: Equatable, Sendable {
 
     private static let v1 = Data("AEGWLD01".utf8)
     private static let v2 = Data("AEGWLD02".utf8)
+    private static let v3 = Data("AEGWLD03".utf8)
 
     private func encoded() -> Data {
-        var bytes = Self.v2
+        var bytes = knowledge.isEmpty ? Self.v2 : Self.v3
         func write(_ word: UInt64) {
             withUnsafeBytes(of: word.bigEndian) { bytes.append(contentsOf: $0) }
         }
@@ -111,6 +128,7 @@ public struct WorldStatePage: Equatable, Sendable {
         write(UInt64(deltas.count))
         write(lastIssuedID)
         write(UInt64(pending.count))
+        if !knowledge.isEmpty { write(UInt64(knowledge.count)) }
         for (id, delta) in deltas.sorted(by: { $0.key < $1.key }) {
             write(id)
             write(delta.cell)
@@ -122,13 +140,30 @@ public struct WorldStatePage: Equatable, Sendable {
             write(event.entity)
             write(UInt64(bitPattern: event.value))
         }
+        for (entity, state) in knowledge.sorted(by: { $0.key < $1.key }) {
+            write(entity)
+            write(state.space)
+            write(state.tick)
+            write(UInt64(state.capacity))
+            write(state.memoryTicks)
+            write(UInt64(state.observations.count))
+            for item in state.observations {
+                write(item.id)
+                write(UInt64(bitPattern: Int64(item.cell.x)))
+                write(UInt64(bitPattern: Int64(item.cell.y)))
+                write(item.sense == .sight ? 0 : 1)
+                write(item.observedAt)
+                write(item.strength.bitPattern)
+            }
+        }
         return bytes
     }
 
     private static func decode(_ bytes: Data, region: UInt64) throws -> Self {
         let legacy = bytes.starts(with: v1)
-        let header = legacy ? 32 : 48
-        guard (legacy || bytes.starts(with: v2)), bytes.count >= header else { throw Failure.invalid }
+        let hasKnowledge = bytes.starts(with: v3)
+        let header = legacy ? 32 : (hasKnowledge ? 56 : 48)
+        guard (legacy || hasKnowledge || bytes.starts(with: v2)), bytes.count >= header else { throw Failure.invalid }
         var offset = bytes.startIndex + 8
         func read() -> UInt64 {
             defer { offset += 8 }
@@ -139,8 +174,10 @@ public struct WorldStatePage: Equatable, Sendable {
         let entities = read()
         page.lastIssuedID = legacy ? 0 : read()
         let events = legacy ? 0 : read()
+        let observers = hasKnowledge ? read() : 0
         guard entities <= UInt64(maximumDeltas), events <= UInt64(maximumPending),
-              bytes.count == header + Int(entities) * 24 + Int(events) * 32 else { throw Failure.invalid }
+              !hasKnowledge || (1...UInt64(maximumObservers)).contains(observers),
+              bytes.count >= header + Int(entities) * 24 + Int(events) * 32 else { throw Failure.invalid }
         var previous: UInt64?
         for _ in 0..<entities {
             let id = read()
@@ -158,6 +195,26 @@ public struct WorldStatePage: Equatable, Sendable {
             }
             page.pending.append(event)
         }
+        previous = nil
+        for _ in 0..<observers {
+            guard bytes.endIndex - offset >= 48 else { throw Failure.invalid }
+            let entity = read(), space = read(), tick = read(), capacity = read(), age = read(), count = read()
+            guard page.deltas[entity] != nil, previous.map({ $0 < entity }) ?? true, tick <= page.tick,
+                  capacity <= 32, count <= capacity, bytes.endIndex - offset >= Int(count) * 48
+            else { throw Failure.invalid }
+            previous = entity
+            var items = [NPCDecision.Memory]()
+            for _ in 0..<count {
+                let id = read(), x = Int64(bitPattern: read()), y = Int64(bitPattern: read()), sense = read()
+                guard sense <= 1, let cx = Int(exactly: x), let cy = Int(exactly: y) else { throw Failure.invalid }
+                items.append(.init(id: id, cell: [cx, cy], sense: sense == 0 ? .sight : .hearing,
+                                   observedAt: read(), strength: Double(bitPattern: read())))
+            }
+            guard let state = NPCDecision.Knowledge(space: space, tick: tick, capacity: Int(capacity),
+                                                    memoryTicks: age, observations: items) else { throw Failure.invalid }
+            page.knowledge[entity] = state
+        }
+        guard offset == bytes.endIndex else { throw Failure.invalid }
         return page
     }
 }

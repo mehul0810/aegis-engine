@@ -136,8 +136,10 @@ enum LivingWorldCheck {
         guard roster.members == [.init(id: 1, cell: walker.cell)] else { throw Failure.state }
     }
 
-    private static func simulate(reverse: Bool) throws -> ([ReplayStateCheckpoint], WorldStatePage) {
+    private static func simulate(reverse: Bool) throws -> ([ReplayStateCheckpoint], WorldStatePage, NPCDecision) {
         let cells = try path()
+        guard var mind = NPCDecision(memoryCapacity: 2, memoryTicks: 10, sightRadius: 6, cosHalfFOV: 0)
+        else { throw Failure.setup }
         var roster = try PopulationRoster(capacity: 2, maximumPerCell: 2, maximumChanges: 2)
         let people: [PopulationRoster.Member] = [.init(id: 1, cell: 1), .init(id: 2, cell: 2)]
         try roster.apply(tick: 0, spawning: reverse ? people.reversed() : people)
@@ -175,6 +177,16 @@ enum LivingWorldCheck {
         _ = try contacts.subscribe(.gameplay) { confirmed.append($0.id) }
         var observations = [ReplayStateCheckpoint]()
         for tick: UInt64 in 1...8 {
+            // A call for help precedes the storm. A stronger occluded stimulus
+            // must not displace it, even when the spawn order is reversed.
+            let calls: [NPCDecision.Stimulus] = [
+                .init(id: 4, cell: [3, 0], visible: false, hearingRadius: 4, strength: 0.75),
+                .init(id: 5, cell: [1, 0], visible: true, hearingRadius: 0, strength: 1)]
+            let perception = try mind.advance(tick: tick, observer: [progress, 0], facing: [1, 0],
+                stimuli: tick == 1 ? (reverse ? Array(calls.reversed()) : calls) : [],
+                grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in false },
+                utility: { memory, _ in memory.strength })
+            guard perception.attention?.id == 4, perception.attention?.observedAt == 1 else { throw Failure.state }
             let sample = weather.sample(elapsedMilliseconds: tick * 1000).weather
             guard street.advance(weather: sample, exposure: 1, seconds: 1),
                   floor.advance(weather: sample, exposure: 0, seconds: 1),
@@ -227,46 +239,118 @@ enum LivingWorldCheck {
         try page.set(entity: 3, cell: 3, value: 1)
         try page.enqueue(id: 1, tick: 10, entity: 3, value: 0)
         try page.enqueue(id: 2, tick: 10, entity: 1, value: 4)
-        return (observations, page)
+        return (observations, page, mind)
+    }
+
+    /// Replan from the actual shelter location. The contact directory and
+    /// meaning of an acknowledgement belong to this sample.
+    private static func rendezvous(_ mind: inout NPCDecision, page: inout WorldStatePage) throws {
+        guard let start = page.deltas[1]?.value, let x = Int(exactly: start),
+              let grid = NPCNavigationGrid(revision: 2, width: 6, height: 1,
+                                           walkable: Array(repeating: true, count: 6), blockers: [])
+        else { throw Failure.setup }
+        func decide(_ agent: inout NPCDecision, available: Bool) throws -> NPCDecision.Result {
+            try agent.advance(tick: 9, observer: [x, 0], facing: [-1, 0], stimuli: [], grid: grid,
+                routeExpansionBudget: 6, hasLineOfSight: { _, _ in false },
+                utility: { memory, age in
+                    available && memory.id == 4 ? memory.strength / Double(age + 1) : 0
+                })
+        }
+        var cancelled = mind
+        guard try decide(&cancelled, available: false).route == .idle else { throw Failure.state }
+        let choice = try decide(&mind, available: true)
+        guard let target = choice.attention, target.id == 4, target.sense == .hearing,
+              case let .path(steps) = choice.route, steps == [[5, 0], [4, 0], [3, 0]],
+              page.pending.last?.value == Int64(steps[1].x) else { throw Failure.route }
+        try page.enqueue(id: 3, tick: 11, entity: 1, value: Int64(steps[2].x))
+    }
+
+    /// Recheck the contact at arrival. The original call alone is insufficient.
+    private static func acknowledge(_ page: inout WorldStatePage) throws {
+        guard page.tick == 11, page.pending.isEmpty, let walker = page.deltas[1],
+              let request = page.knowledge[1]?.observations.first,
+              let contact = page.deltas[request.id], contact.value == 0, contact.cell == walker.cell,
+              walker.value == Int64(request.cell.x) else { return }
+        try page.enqueue(id: 4, tick: 12, entity: request.id, value: 1)
     }
 
     static func run(_ arguments: [String]) throws {
         guard arguments.isEmpty || (arguments.count == 2 && ["--record", "--restore"].contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
-        let (trace, original) = try simulate(reverse: false)
-        let (other, replay) = try simulate(reverse: true)
+        let (trace, original, live) = try simulate(reverse: false)
+        let (other, replay, reversedMind) = try simulate(reverse: true)
         guard try ReplayCheckpointComparator.compare(expected: trace, actual: other) == .matched(checkpointCount: 24),
-              original == replay else { throw Failure.state }
+              original == replay, let retained = live.knowledge(in: original.region),
+              retained.observations.count == 1, retained == reversedMind.knowledge(in: original.region)
+        else { throw Failure.state }
         var page = original
+        try page.setKnowledge(retained, for: 1)
+        try page.set(entity: 4, cell: 2, value: 0)
         if !arguments.isEmpty {
             let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
             if arguments[0] == "--record" {
                 guard mkdir(directory.path, 0o700) == 0 else { throw Failure.storage }
                 try page.save(to: CheckpointStore(directory: directory))
             } else {
-                guard let saved = try WorldStatePage.load(from: CheckpointStore(directory: directory), region: 1),
-                      saved == original else { throw Failure.storage }
+                guard let saved = try WorldStatePage.load(from: CheckpointStore(directory: directory), region: 1)
+                else { throw Failure.storage }
+                guard saved == page || saved == original else { throw Failure.storage }
                 page = saved
             }
         }
         let route = try path()
         func resume(_ event: WorldStatePage.Event, _ old: WorldStatePage.Delta) throws -> WorldStatePage.Delta {
+            if event.entity == 4 {
+                guard old.value == 0, event.value == 1 else { throw Failure.state }
+                return .init(cell: old.cell, value: 1)
+            }
             guard event.entity == 1 else { return .init(cell: old.cell, value: event.value) }
             guard let step = Int(exactly: event.value), route.indices.contains(step) else { throw Failure.route }
             return .init(cell: route[step], value: event.value)
         }
-        var continuous = original
-        try continuous.enqueue(id: 3, tick: 11, entity: 1, value: 3)
-        try page.enqueue(id: 3, tick: 11, entity: 1, value: 3)
-        for tick: UInt64 in 9...12 {
+        var continuous = page
+        if let known = page.knowledge[1] {
+            guard var restored = NPCDecision(resuming: known, in: page.region, through: page.tick,
+                                             sightRadius: 6, cosHalfFOV: 0) else { throw Failure.state }
+            var uninterrupted = live
+            try rendezvous(&uninterrupted, page: &continuous)
+            try rendezvous(&restored, page: &page)
+            guard restored.knowledge(in: page.region) == uninterrupted.knowledge(in: page.region)
+            else { throw Failure.state }
+        } else {
+            // Old saves contain the original return trip but no evidence of a call.
+            try continuous.enqueue(id: 3, tick: 11, entity: 1, value: 3)
+            try page.enqueue(id: 3, tick: 11, entity: 1, value: 3)
+        }
+        for tick: UInt64 in 9...11 {
             guard try continuous.advanceEntities(to: tick, maximumEvents: 2, apply: resume)
             else { throw Failure.state }
         }
-        guard try !page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
-              try !page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+        guard try !page.advanceEntities(to: 11, maximumEvents: 1, apply: resume),
+              try !page.advanceEntities(to: 11, maximumEvents: 1, apply: resume),
+              try page.advanceEntities(to: 11, maximumEvents: 1, apply: resume), page == continuous
+        else { throw Failure.state }
+        if let known = page.knowledge[1] {
+            var departed = page
+            try departed.set(entity: 4, cell: 3, value: 0)
+            try acknowledge(&departed)
+            guard departed.pending.isEmpty else { throw Failure.state }
+            try acknowledge(&continuous)
+            try acknowledge(&page)
+            try acknowledge(&page)
+            guard page.pending.count == 1,
+                  let expired = NPCDecision(resuming: known, in: page.region, through: 12,
+                                            sightRadius: 6, cosHalfFOV: 0),
+                  expired.knowledge(in: page.region)?.observations.isEmpty == true else { throw Failure.state }
+        }
+        guard try continuous.advanceEntities(to: 12, maximumEvents: 2, apply: resume),
               try page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+              try page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
+              page.deltas[4]?.value == (page.knowledge.isEmpty ? nil : 1),
               page == continuous, page.deltas[3]?.value == 0, page.deltas[1] == .init(cell: 2, value: 3) else { throw Failure.state }
         _ = try path(continuing: page)
-        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, 3 dormant events, 5 spatial cues.")
+        let count = page.lastIssuedID
+        let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement"
+        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, \(report).")
     }
 }

@@ -1,4 +1,5 @@
 import AegisAssets
+import AegisCore
 import Foundation
 import XCTest
 
@@ -120,6 +121,60 @@ final class WorldStatePageTests: XCTestCase {
             try withStore { store, _ in
                 try store.save(payload("AEGWLD02", words), validate: { _ in })
                 XCTAssertThrowsError(try WorldStatePage.load(from: store, region: 9))
+            }
+        }
+    }
+
+    func testFullKnowledgePageUsesOneGenerationAndSurvivesPublicationFailure() throws {
+        try withStore { store, _ in
+            let observations: [NPCDecision.Memory] = (0..<32).map {
+                .init(id: UInt64($0), cell: [-1, $0], sense: $0 == 0 ? .sight : .hearing,
+                      observedAt: 4, strength: 0.75)
+            }
+            let known = try XCTUnwrap(NPCDecision.Knowledge(space: .max, tick: 6, capacity: 32,
+                                                           memoryTicks: 10, observations: observations))
+            var page = WorldStatePage(region: 9, tick: 6)
+            XCTAssertThrowsError(try page.setKnowledge(known, for: 1))
+            for id in 1...WorldStatePage.maximumDeltas {
+                try page.set(entity: UInt64(id), cell: 2, value: 1)
+            }
+            for id in 1...WorldStatePage.maximumPending {
+                try page.enqueue(id: UInt64(id), tick: 10, entity: 1, value: 1)
+            }
+            try page.save(to: store)
+            let original = page
+            for id in (1...WorldStatePage.maximumObservers).reversed() {
+                try page.setKnowledge(known, for: UInt64(id))
+            }
+            XCTAssertThrowsError(try page.setKnowledge(known, for: 15))
+            try page.setKnowledge(known, for: 1)
+            XCTAssertThrowsError(try page.save(to: store) { throw WorldStatePage.Failure.invalid })
+            XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), original)
+            XCTAssertTrue(try page.advance(to: 9, maximumEvents: 1) { _, old in old })
+            XCTAssertThrowsError(try page.setKnowledge(known, for: 1))
+            try page.save(to: store)
+            XCTAssertEqual(try store.load()?.count, 63_192)
+            XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), page)
+            for id in Array(page.knowledge.keys) { try page.setKnowledge(nil, for: id) }
+            try page.save(to: store)
+            XCTAssertTrue(try XCTUnwrap(store.load()).starts(with: "AEGWLD02".utf8))
+        }
+    }
+
+    func testChecksummedMalformedKnowledgeRejectsBeforePublication() throws {
+        let valid: [UInt64] = [9, 5, 1, 0, 0, 1, 1, 2, 3,
+                               1, 9, 5, 2, 4, 1, 4, 0, 0, 1, 5, Double(1).bitPattern]
+        for (index, value): (Int, UInt64) in [(5, 0), (5, .max), (9, 2), (11, 6), (12, .max),
+                                             (14, .max), (14, 2), (16, 1_000_001), (18, 2), (19, 6),
+                                             (20, Double.nan.bitPattern)] {
+            try withStore { store, _ in
+                var bad = valid
+                bad[index] = value
+                let bytes = payload("AEGWLD03", bad)
+                try store.save(bytes, validate: { _ in })
+                XCTAssertThrowsError(try WorldStatePage.load(from: store, region: 9))
+                XCTAssertThrowsError(try fixture().save(to: store))
+                XCTAssertEqual(try store.load(), bytes)
             }
         }
     }

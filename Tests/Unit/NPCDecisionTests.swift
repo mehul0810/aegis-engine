@@ -2,6 +2,51 @@ import AegisCore
 import XCTest
 
 final class NPCDecisionTests: XCTestCase {
+    func testDormantKnowledgeExpiresAndNeverRestoresCachedRoutes() throws {
+        var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 2, memoryTicks: 5, sightRadius: 3, cosHalfFOV: 0))
+        XCTAssertNil(mind.knowledge(in: 9))
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 3, height: 1,
+            walkable: [true, true, true], blockers: []))
+        let stimuli = [3, 1, 2].map { NPCDecision.Stimulus(id: UInt64($0), cell: [2, 0],
+            visible: true, hearingRadius: 0, strength: 1) }
+        func choose(_ actor: inout NPCDecision, _ tick: UInt64, _ budget: UInt) throws -> NPCDecision.Result {
+            try actor.advance(tick: tick, observer: .zero, facing: [1, 0], stimuli: tick == 1 ? stimuli : [],
+                grid: grid, routeExpansionBudget: budget, hasLineOfSight: { _, _ in true }, utility: { _, _ in 1 })
+        }
+        let first = try choose(&mind, 1, 3)
+        XCTAssertEqual(first.route, .path([[0, 0], [1, 0], [2, 0]]))
+        XCTAssertEqual(first.attention?.id, 2)
+        let state = try XCTUnwrap(mind.knowledge(in: 9))
+        XCTAssertEqual(state.observations.map(\.id), [2, 3])
+        func resume(_ space: UInt64, _ tick: UInt64) -> NPCDecision? {
+            NPCDecision(resuming: state, in: space, through: tick, sightRadius: 3, cosHalfFOV: 0)
+        }
+        XCTAssertNil(resume(10, 5))
+        XCTAssertNil(resume(9, 0))
+        var restored = try XCTUnwrap(resume(9, 4))
+        XCTAssertThrowsError(try choose(&restored, 4, 1))
+        XCTAssertEqual(try choose(&restored, 5, 0).route, .deferred)
+        XCTAssertEqual(try choose(&restored, 6, 3), try choose(&mind, 6, 3))
+        XCTAssertEqual(try choose(&restored, 7, 3).route, .idle)
+        XCTAssertEqual(resume(9, .max)?.knowledge(in: 9)?.observations, [])
+    }
+
+    func testKnowledgeRejectsInvalidOrAmbiguousObservations() throws {
+        func record(_ id: UInt64, tick: UInt64 = 5, strength: Double = 1) -> NPCDecision.Memory {
+            .init(id: id, cell: .zero, sense: .hearing, observedAt: tick, strength: strength)
+        }
+        func state(_ records: [NPCDecision.Memory]) -> NPCDecision.Knowledge? {
+            .init(space: 1, tick: 6, capacity: 2, memoryTicks: 4, observations: records)
+        }
+        XCTAssertNil(state([record(1), record(1)]))
+        XCTAssertNil(state([record(2), record(1)]))
+        XCTAssertNil(state([record(1), record(2), record(3)]))
+        XCTAssertNil(state([record(1, tick: 1)]))
+        XCTAssertNil(state([record(1, tick: 7)]))
+        XCTAssertNil(state([record(1, strength: .nan)]))
+        XCTAssertNotNil(state([record(0, tick: 2), record(.max)]))
+    }
+
     func testSmallBudgetMakesProgressAndGridRevisionInvalidatesFrontier() throws {
         var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 20, sightRadius: 0, cosHalfFOV: 0))
         let goal = NPCDecision.Stimulus(id: 1, cell: [5, 0], visible: false, hearingRadius: 10, strength: 1)

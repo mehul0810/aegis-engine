@@ -43,16 +43,17 @@ All fields after the eight-byte magic are big-endian 64-bit words. Signed
 values use two's complement. The common header stores region, tick and
 delta count. V2 (`AEGWLD02`) adds the last issued ID and pending count.
 Deltas store entity, cell and value in ascending entity order. Events store
-ID, tick, entity and value in delivery order. Counts and exact byte lengths
-are checked before parsing records. Maximum payload size is 41,008 bytes.
+ID, tick, entity and value in delivery order. Readers check record bounds
+before decoding and reject trailing data. Maximum V2 payload size is 41,008 bytes.
 The synthetic V1 migration fixture (`AEGWLD01`) contains only the common
 header and deltas. Its first subsequent save emits V2.
 
 Run `swift test --filter WorldStatePageTests`. The fixture changes a door,
 moves an item and compares dormant catch-up to continuous updates, including
 a same-tick checkpoint and store reopen. It injects a pre-publication error
-and truncates a disposable generation. Physical disk exhaustion, separate
-process restarts, full-scale traversal, save latency and independent game
+and truncates a disposable generation. The [district crossing](living-world.md)
+also restarts in a fresh process. Physical disk exhaustion,
+full-scale traversal, save latency and independent game
 qualification remain open under [#88](https://github.com/mehul0810/aegis-engine/issues/88).
 
 Use `advanceEntities(to:maximumEvents:apply:)` when a dormant actor moves
@@ -60,3 +61,35 @@ between cells inside one region. Return the new cell and scalar together.
 Reject invalid destinations by throwing from the pure reducer. Later events
 in the same batch see staged moves. This uses the existing page format and
 does not transfer ownership between regions.
+
+## Durable observations
+
+Use `NPCDecision.knowledge(in:)` after a successful tick and
+`page.setKnowledge(_:for:)` on the registered observer at that tick. The
+game assigns the space ID. Change it if the meaning of the local coordinates
+changes. Replace or clear knowledge before reusing an entity identity.
+Only the last observed sense, location, time and strength survive. The game
+owns relationships, task state, whether a target remains valid and the
+utility of uncertain information.
+
+```swift
+guard let saved = page.knowledge[observerID],
+      var actor = NPCDecision(resuming: saved, in: spaceID, through: page.tick,
+                              sightRadius: 6, cosHalfFOV: 0)
+else { throw GameError.incompatibleState }
+```
+
+Finish dormant event batches first. Resume through the last completed tick,
+then advance on a later tick. The original retention policy ages observations
+over the entire gap. Use the new grid and budget for replanning. A new
+search may defer movement even if a previously loaded path was available.
+Apply the game's explicit migration policy when older pages have no observations.
+
+Pages with knowledge use V3 (`AEGWLD03`). The header adds one observer count
+after pending count. Following deltas and events, each observer stores entity,
+space, decision tick, capacity, lifetime in ticks and observation count.
+Each observation stores ID, signed x and y, sense (0 sight or 1 hearing),
+observation tick and IEEE 754 binary64 strength bits. Both collections use
+strictly increasing ID order. A maximum of 14 observers with 32 observations
+each brings the largest page to 63,192 bytes. Empty knowledge maps emit V2.
+Earlier readers cannot open V3. See [ADR 0226](../adr/0226-dormant-observations.md).
