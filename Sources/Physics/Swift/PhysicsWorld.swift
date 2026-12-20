@@ -475,6 +475,10 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func applyImpulse(_ impulse: SIMD3<Float>, to body: PhysicsBody) throws {
         lock.lock()
         defer { lock.unlock() }
+        try applyImpulseLocked(impulse, to: body)
+    }
+
+    private func applyImpulseLocked(_ impulse: SIMD3<Float>, to body: PhysicsBody) throws {
         guard Self.valid(impulse, limit: 100_000) else { throw PhysicsError.invalidInput }
         let record = try find(body)
         guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
@@ -644,12 +648,26 @@ public final class PhysicsWorld: @unchecked Sendable {
         try step(seconds: seconds, workerLimit: scheduling.currentLimit)
     }
 
+    /// Apply a center-of-mass impulse and advance one admitted solver step under
+    /// the same world lock. On capacity refusal no impulse or time is consumed.
+    /// Retry only after restoring the scratch grant. A solver failure is terminal.
+    public func step(seconds: Float, applyingImpulse impulse: SIMD3<Float>, to body: PhysicsBody) throws {
+        try step(seconds: seconds, workerLimit: scheduling.currentLimit, impulse: (body, impulse))
+    }
+
     func step(seconds: Float, workerLimit: Int) throws {
+        try step(seconds: seconds, workerLimit: workerLimit, impulse: nil)
+    }
+
+    private func step(seconds: Float, workerLimit: Int, impulse: (PhysicsBody, SIMD3<Float>)?) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !failed else { throw PhysicsError.simulationFailed }
         guard seconds.isFinite, seconds > 0, seconds <= 0.05 else { throw PhysicsError.invalidInput }
         try admitSolver()
+        if let (body, value) = impulse {
+            try applyImpulseLocked(value, to: body)
+        }
         let threshold: UInt32
         switch scheduling {
         case .serial: threshold = 1

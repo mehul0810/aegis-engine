@@ -36,13 +36,25 @@ swift build -c release
 .build/release/aegis-demo --snapshot-interaction-metal-check
 .build/release/aegis-benchmark --scene-snapshot-culling-report
 swift test -c release --filter EntitySimulationTests
-swift test --filter 'NativeSceneInputTests|NativeSceneOverlayTests|PhysicsWorldTests|WorldSectorStreamTests'
+swift test --filter 'NativeSceneInputTests|NativeSceneOverlayTests|PhysicsWorldTests|ContactDeliveryTests|WorldSectorStreamTests'
 ```
 
 The interaction check drives the sample's action handler with keyboard and
 controller events. It exercises cancel, remap, pause, settings, resume, an
-obsolete binding and interruption. Two 1,800-tick physics replays compare every
-pose and cell, with ten launch attempts per run and bidirectional crossings.
+obsolete binding and interruption. Both remapped inputs exercise one refused
+launch through the fixed-step handler. The lab owns its full primary arena
+and restores that allowance for one retry before consuming the pending input.
+Tick count, pose and observed sense must match an uninterrupted launch.
+These are normalized input events, without physical devices or a window.
+
+Two 1,800-tick physics replays compare every
+pose, cell, pedestrian position and attention flag, with ten accepted launches
+per run and bidirectional crossings. The second run lowers the scratch grant
+before the launch at tick 180. Refusal must preserve launch eligibility,
+velocity, direction, tick count, pedestrian position and observed sense.
+The check restores the normal grant and retries that launch once before
+comparing with the uninterrupted run. This exercises admission without
+exhausting the solver arena.
 The [box surface contract](../adr/0162-box-contact-surfaces.md) also has
 separate fast-impact, friction, clone and retirement tests.
 

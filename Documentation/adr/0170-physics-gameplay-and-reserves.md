@@ -57,6 +57,14 @@ the second stack until it unwinds. A small configured limit can exercise this
 path without constructing a pathological scene. Without a second arena a lower
 watermark uses the remainder of the primary arena.
 
+For a single center-of-mass impulse tied to the next tick, use
+`PhysicsWorld.step(seconds:applyingImpulse:to:)`. It checks solver admission,
+applies the impulse and advances under one world lock. A capacity refusal
+leaves the tick, velocity and contact timeline unchanged. The caller can
+restore its grant and resubmit that input once. Commit game-side input
+consumption only after success. Separate `applyImpulse` calls remain immediate.
+There is no rollback of an update that fails inside the native solver.
+
 If needsScratchRecovery is true, the previous operation completed. Raise the
 working limit to at least peakScratchBytes before another solver operation.
 Do not retry the completed call. A single block must fit one arena. Exhausting

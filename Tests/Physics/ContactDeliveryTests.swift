@@ -112,6 +112,44 @@ final class ContactDeliveryTests: XCTestCase {
         XCTAssertEqual(observed, Set(bodies).union([sensor]))
     }
 
+    func testImpulseStepRefusalKeepsVelocityAndContactTimelineForRetry() throws {
+        let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
+        try world.enableContactEvents()
+        let sensor = try world.createBox(position: .zero, halfExtent: [2, 2, 2], motion: .queryOnly)
+        let ball = try world.createSphere(position: .zero, radius: 0.5, motion: .dynamic)
+        try world.step(seconds: 0.01)
+        XCTAssertEqual(try world.drainContactEvents().events.map(\.step), [1])
+        let before = try world.transform(of: ball)
+        try world.setScratchWorkingLimit(bytes: 1)
+        for _ in 0..<3 {
+            XCTAssertThrowsError(try world.step(seconds: 0.01, applyingImpulse: [1, 0, 0], to: ball)) {
+                XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+            }
+        }
+        try world.setScratchWorkingLimit(bytes: PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+        XCTAssertThrowsError(try world.step(seconds: .nan, applyingImpulse: [1, 0, 0], to: ball)) {
+            XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+        }
+        XCTAssertThrowsError(try world.step(seconds: 0.01, applyingImpulse: [.infinity, 0, 0], to: ball)) {
+            XCTAssertEqual($0 as? PhysicsError, .invalidInput)
+        }
+        XCTAssertThrowsError(try world.step(seconds: 0.01, applyingImpulse: [1, 0, 0], to: sensor)) {
+            XCTAssertEqual($0 as? PhysicsError, .requiresDynamicBody)
+        }
+        // The native velocity cap rejects this finite impulse before the solver runs.
+        XCTAssertThrowsError(try world.step(seconds: 0.01, applyingImpulse: [501, 0, 0], to: ball)) {
+            XCTAssertEqual($0 as? PhysicsError, .simulationFailed)
+        }
+        XCTAssertEqual(try world.transform(of: ball), before)
+        XCTAssertEqual(try world.velocity(at: .zero, of: ball), .zero)
+        XCTAssertTrue(try world.drainContactEvents().events.isEmpty)
+        try world.step(seconds: 0.01, applyingImpulse: [1, 0, 0], to: ball)
+        XCTAssertEqual(try world.transform(of: ball).position.x, 0.01, accuracy: 0.0001)
+        let events = try world.drainContactEvents().events
+        XCTAssertEqual(events.map(\.step), [2])
+        XCTAssertEqual(events.map(\.phase), [.persisted])
+    }
+
     func testReserveCompletesOnceAndBlocksNextTickUntilRebudgeted() throws {
         let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
         let ball = try world.createSphere(position: .zero, radius: 0.5, motion: .dynamic)

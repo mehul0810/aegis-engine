@@ -45,8 +45,8 @@ final class SnapshotInteractionLab {
         return try Actions.Bindings(bindings)
     }
 
-    private init() throws {
-        simulation = try InteractionSimulation()
+    private init(simulation: InteractionSimulation) throws {
+        self.simulation = simulation
         actions = Actions(bindings: try Self.bindings(key: 0, button: 0), focused: false)
         overlay.onActivate = { [weak self] index in
             guard let self, self.focused, self.menu.select(index) else { return }
@@ -145,7 +145,7 @@ final class SnapshotInteractionLab {
         previousTime = elapsed
         for _ in 0..<clock.advance(elapsedSeconds: delta).fixedSteps {
             let oldCell = simulation.cell
-            try simulation.step(launch: launchPending)
+            try simulation.stepWithRecovery(launch: launchPending)
             launchPending = false
             if simulation.cell != oldCell {
                 caption = "Box crossed into cell \(simulation.cell)"
@@ -155,7 +155,7 @@ final class SnapshotInteractionLab {
     }
 
     static func run() throws {
-        let session = try SnapshotInteractionLab()
+        let session = try SnapshotInteractionLab(simulation: InteractionSimulation())
         let input = NativeSceneInput()
         var failed = false
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
@@ -187,7 +187,7 @@ final class SnapshotInteractionLab {
     /// Exercise the same menu and fixed-step update as the window without synthesizing OS events.
     static func verify() throws {
         for pad in [false, true] {
-            let session = try SnapshotInteractionLab()
+            let session = try SnapshotInteractionLab(simulation: InteractionSimulation(initialScratchLimit: 1))
             var now = 0.0
             try session.update([.connected(0), .focus(true)], elapsed: now)
             func tap(_ key: UInt16, _ button: NativeControllerButton) throws {
@@ -226,9 +226,15 @@ final class SnapshotInteractionLab {
             try tap(53, .east)
             guard session.simulation.tickCount == 0 else { throw Failure.replayMismatch }
             try tap(49, .west)
-            guard session.simulation.ready else { throw Failure.replayMismatch }
+            guard session.simulation.ready, session.simulation.tickCount == 1,
+                  session.simulation.needsScratchRecovery else { throw Failure.replayMismatch }
             try tap(38, .north)
-            guard !session.simulation.ready else { throw Failure.replayMismatch }
+            let reference = try InteractionSimulation()
+            try reference.step(launch: false)
+            try reference.step(launch: true)
+            guard !session.simulation.ready, !session.launchPending, !session.simulation.needsScratchRecovery,
+                  session.simulation.tickCount == 2, session.simulation.pose == reference.pose,
+                  session.simulation.observation == reference.observation else { throw Failure.replayMismatch }
             for _ in 0..<30 {
                 now += 1.0 / 60
                 try session.update([], elapsed: now)

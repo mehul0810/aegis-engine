@@ -38,13 +38,16 @@ final class InteractionSimulation {
     var tickCount: UInt64 { entities.completedTicks }
     var ready: Bool { stationaryTicks >= 12 }
 
-    init() throws {
+    var needsScratchRecovery: Bool { world.needsScratchRecovery }
+
+    init(initialScratchLimit: Int = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld) throws {
         guard let mind = NPCDecision(memoryCapacity: 4, memoryTicks: 70, sightRadius: 8, cosHalfFOV: 0),
               let grid = NPCNavigationGrid(revision: 1, width: 11, height: 1,
                                            walkable: Array(repeating: true, count: 11), blockers: []) else {
             throw Failure.invalidFixture
         }
         let world = try PhysicsWorld(maxBodies: 4)
+        try world.setScratchWorkingLimit(bytes: initialScratchLimit)
         let surface = PhysicsSurface(friction: 1, restitution: 0.15)
         _ = try world.createBox(position: [0, Self.floorHeight - 0.5, -3],
                                 halfExtent: [8, 0.5, 7], motion: .stationary,
@@ -70,20 +73,33 @@ final class InteractionSimulation {
         self.lastPosition = initial
     }
 
+    /// The lab owns the entire primary arena. Retry a refused tick once against
+    /// that funded capacity before the input host consumes its pending action.
+    func stepWithRecovery(launch: Bool) throws {
+        do {
+            try step(launch: launch)
+        } catch PhysicsError.capacityReached where world.needsScratchRecovery {
+            try world.setScratchWorkingLimit(bytes: PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+            try step(launch: launch)
+        }
+    }
+
     /// A launch is accepted only after the box settles. This prevents key repeat
     /// or input accumulated in flight from adding unbounded energy.
     func step(launch: Bool) throws {
         var launched = false
         if launch && stationaryTicks >= 12 {
             // Correct slow drift over repeated launches by choosing the inward direction.
-            if lastPosition.x < 1.2 { direction = 1 }
-            if lastPosition.x > 4.0 { direction = -1 }
-            try world.applyImpulse([direction * 3, 2, 0], to: body)
+            var launchDirection = direction
+            if lastPosition.x < 1.2 { launchDirection = 1 }
+            if lastPosition.x > 4.0 { launchDirection = -1 }
+            try world.step(seconds: Self.stepSeconds, applyingImpulse: [launchDirection * 3, 2, 0], to: body)
             launched = true
-            direction = -direction
+            direction = -launchDirection
             stationaryTicks = 0
+        } else {
+            try world.step(seconds: Self.stepSeconds)
         }
-        try world.step(seconds: Self.stepSeconds)
         let transform = try world.transform(of: body)
         let point = transform.position
         guard point.x.isFinite, point.y.isFinite, point.z.isFinite,
@@ -148,7 +164,7 @@ final class InteractionSimulation {
     /// Verifies launch, both seam directions, repeated settled launches, bounds,
     /// and exact same-build replay. This does not exercise native presentation.
     static func verify() throws {
-        func replay() throws -> [(SceneRenderPose, UInt64, SIMD2<Float>, Bool)] {
+        func replay(refuseLaunch: Bool) throws -> [(SceneRenderPose, UInt64, SIMD2<Float>, Bool)] {
             let simulation = try InteractionSimulation()
             var results: [(SceneRenderPose, UInt64, SIMD2<Float>, Bool)] = []
             results.reserveCapacity(1_800)
@@ -161,6 +177,24 @@ final class InteractionSimulation {
             for tick in 0..<1_800 {
                 let launch = tick.isMultiple(of: 180)
                 guard !launch || simulation.ready else { throw Failure.verificationFailed }
+                if refuseLaunch && tick == 180 {
+                    let world = simulation.world
+                    let velocity = try world.velocity(at: simulation.lastPosition, of: simulation.body)
+                    let direction = simulation.direction
+                    let observer = simulation.pedestrianPosition
+                    let sense = simulation.observation
+                    try world.setScratchWorkingLimit(bytes: 1)
+                    do {
+                        try simulation.step(launch: true)
+                        throw Failure.verificationFailed
+                    } catch PhysicsError.capacityReached { }
+                    guard simulation.tickCount == UInt64(tick), simulation.ready,
+                          simulation.direction == direction, simulation.pedestrianPosition == observer,
+                          simulation.observation == sense,
+                          try world.velocity(at: simulation.lastPosition, of: simulation.body) == velocity
+                    else { throw Failure.verificationFailed }
+                    try world.setScratchWorkingLimit(bytes: PhysicsWorld.scratchAllocatorCapacityBytesPerWorld)
+                }
                 try simulation.step(launch: launch)
                 if previous != simulation.cell { crossings += 1 }
                 previous = simulation.cell
@@ -185,8 +219,8 @@ final class InteractionSimulation {
             }
             return results
         }
-        let first = try replay()
-        let second = try replay()
+        let first = try replay(refuseLaunch: false)
+        let second = try replay(refuseLaunch: true)
         guard first.count == second.count,
               zip(first, second).allSatisfy({ $0.0.0 == $0.1.0 && $0.0.1 == $0.1.1 &&
                   $0.0.2 == $0.1.2 && $0.0.3 == $0.1.3 }) else {
