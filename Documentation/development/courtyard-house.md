@@ -57,6 +57,70 @@ The movie emits 360 native raster frames to a pipe. A daylight approach starts b
 
 The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. In addition to the six output readbacks, the four cut frames reuse the output staging buffer to compare SHA-256 digests of the source HDR color and depth. Both the entrance and pool must reproduce their respective inputs exactly. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks padded bounds of each old and new projected triangle in a reactive mask. The wave replacement must cover fewer pixels than whole-mesh rectangles. Both masks use identical dilation. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
 
+## Visual regression review
+
+Build the current checkout in release mode first. Keep the output local.
+The default captures two 960 × 540 replays. Add `--full` to capture two
+3840 × 2160 replays and eight native/MetalFX pairs. The full run needs
+the [native trace budget](../adr/0223-native-trace-motion.md) and a supported
+temporal scaler. Leave at least 1 GiB free for the local report and images.
+
+```sh
+swift build -c release -j 2
+out=$(mktemp -d)
+python3 -B Scripts/benchmark-courtyard.py "$out/first"
+python3 -B Scripts/benchmark-courtyard.py "$out/second" --baseline "$out/first/current"
+python3 -B Scripts/benchmark-courtyard.py "$out/uhd" --full
+```
+
+Open `index.html` inside a report directory. Choose a comparison, select a
+view and drag the divider or use the arrow keys. Follow the image links for
+full resolution. Keep the directory together. The JSON records the checkout
+base and dirty flag, executable and packaged asset/shader hashes, GPU, OS,
+active mode, thresholds and paired measurements. Rebuild after any source
+change. A clean checkout alone cannot prove which Swift code built a binary.
+
+* Exit 0 covers the selected automated checks. Exit 1 records threshold
+  failures. Exit 2 means the run was incomplete. A failed launch or unsupported
+  device can leave partial captures and logs, never a replacement baseline.
+* The replay must match in decoded sRGB across all 23 raster views and
+  both pool trace outputs, plus the moving front reference at the smaller
+  size. The optional baseline compares the 23 raster views against a trusted
+  pre-existing directory. Use the same route, dimensions, environment and
+  camera settings. Preserve the previous revision separately. The tool
+  never accepts or updates a baseline on the reviewer's behalf.
+* The regression limits are 0.01 mean absolute RGB error on a zero-to-one
+  scale, minimum 0.97 mean block SSIM, and at most 0.02 RGB error in a
+  centered square about one quarter of frame height across for portraits.
+  SSIM uses non-overlapping 8 × 8 blocks of sRGB luma, population moments,
+  and constants 0.01² and 0.03². The lower-face control separately requires
+  a change of at least two code values on one channel across 5% of its
+  region at a fixed head and hand transform. Review the crops for appearance.
+* `--residential-temporal-check --paired` needs an empty
+  `AEGIS_WEATHER_EVIDENCE_DIR`. The benchmark supplies it. Compare frames
+  0, 15, 16, 17, 18, 19, 20 and 21 at 3840 × 2160 against zero-jitter native
+  raster. The input to MetalFX is 2560 × 1440. Require RGB error ≤ 0.035
+  and mean block SSIM ≥ 0.85. For adjacent frames 17–20, require the mean
+  absolute change in signed luma error ≤ 0.045. This screen-space signal
+  can flag instability but cannot isolate ghosting. Both paths must repeat
+  the two cuts exactly. Native 19 and 20 must match when stationary.
+  These are regression budgets for the lab, not human perception thresholds.
+* The optional `--photos DIR` compares rights-cleared registered photographs
+  for garden, parking, lounge and kitchen. Supply one same-size sRGB PNG
+  per view and a local `references.json` keyed by those four basenames
+  without the extension. Each value needs `kind` set to `registered photograph`,
+  the file's lowercase `sha256` and nonempty `source`, `rights` and `alignment`
+  strings. Confirm rights, lens, lighting, crop and registration manually.
+  A matching digest cannot prove provenance. Photographs stay outside the
+  output. Interpret their measurements manually, never as a realism score.
+* For optional physical evidence, use `--bundle DIR --profile FILE` with the
+  [existing three-run protocol](physical-mac-performance-capture.md) and
+  a clean matching build. Use scene ID `courtyard-house` and 3840 × 2160
+  output at 60 FPS. No profile or live capture is manufactured here.
+  The display preflight only evaluates the current mode for the native M1 Max
+  target. Both the pan totals and paired timings include synchronous readback.
+  Paired timing also includes partial PNG I/O. Neither measures fresh FPS.
+
 ## Scope
 
 The stair and pool transitions use authored support surfaces. The partner can follow on the deck, yield, take shelter and move poolside. The figures use sampled procedural poses. The water cycles through eight surface meshes with normals derived from the wave field. Rain streaks cover the pool area when the camera is outside the rear glazing. Ground-floor paving includes baked contact shading. The house and figures cast approximate directional shadows from selected boxes. They cannot represent detailed limb contact or general dynamic global illumination.

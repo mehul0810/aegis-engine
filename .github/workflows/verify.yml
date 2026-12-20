@@ -7,7 +7,6 @@ permissions:
 jobs:
   swift:
     runs-on: macos-26
-    # Include both pinned builds and the clean-room candidate before asset checks.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -48,11 +47,26 @@ jobs:
       - name: Run Swift tests and HDR/SDR color readbacks
         run: swift test
       - run: python3 Scripts/run-parser-corpus.py
-      - run: swift build -c release
       - name: Build the pinned scene against its exact engine revision
         run: swift build -c release --force-resolved-versions --package-path Samples/PinnedScene
       - name: Check pinned panel migration and rollback against the candidate
         run: python3 Samples/PinnedScene/Scripts/check.py Samples/PinnedScene/.build/release/PinnedScene --candidate .
+      - run: python3 Scripts/test-compare-route-png.py
+      - name: Check Courtyard asset budgets and visual regression controls
+        run: python3 -B Scripts/test-courtyard-quality.py
+
+  # Keep release products with their consumers. Never reuse debug or
+  # instrumented objects to produce benchmark evidence.
+  release:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - run: python3 Scripts/check-security-policy.py
+      - run: swift build -c release
       - name: Check headless scene authoring diagnostics
         run: python3 Scripts/test-scene-authoring-cli.py "$(swift build -c release --show-bin-path)/aegis-scene"
       - name: Compile Metal shader sources
@@ -116,7 +130,8 @@ jobs:
         run: bash Scripts/run-asset-regressions.sh "$(swift build -c release --show-bin-path)"
       - name: Check asset tool version handling
         run: python3 Scripts/test-asset-regression-tool-versions.py
-      - run: python3 Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
+      - name: Check demo arguments and Courtyard House on Metal
+        run: python3 -B Scripts/test-demo-arguments.py "$(swift build -c release --show-bin-path)/aegis-demo"
       - name: Check image probe reference and sampling inputs
         run: >-
           "$(swift build -c release --show-bin-path)/aegis-benchmark" --ibl-image-sampling-report > /dev/null

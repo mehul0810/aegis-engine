@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Courtyard House | Visual regression review</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;background:#121819;color:#eef3ed;font:16px/1.5 system-ui,sans-serif;--line:#374544;--mint:#98e7ca;--gold:#ffd090}
+body{margin:0 auto;padding:2.4vw 4vw;max-width:1510px}
+header,nav,footer,.bar{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:15px;font-size:.82rem;letter-spacing:.12em}
+h1{font-size:clamp(2rem,4vw,3.7rem);font-weight:530;line-height:1.08;letter-spacing:-.045em;margin:.55em 0 .25em}
+h2{font-weight:540;letter-spacing:-.025em;margin:1.25em 0 .55em}
+p,small{color:#bfccca}p{margin:.4em 0 1em}a,.good{color:var(--mint)}
+.warn{color:var(--gold)}
+section{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);margin:24px 0}
+article{padding:15px;background:#1b2525}
+strong{display:block;font-size:1.23rem;font-weight:560}
+select{background:#1b2525;color:inherit;font:inherit;padding:10px;border:1px solid #617775;max-width:100%}
+:focus-visible{outline:3px solid var(--gold);outline-offset:4px}
+figure{position:relative;margin:14px 0;aspect-ratio:16/9;background:#090e0f;--edge:50%}
+img{display:block;position:absolute;inset:0;width:100%}
+#left{clip-path:inset(0 calc(100% - var(--edge)) 0 0)}
+i{position:absolute;top:0;bottom:0;left:var(--edge);border-left:2px solid white}
+input{flex:1;min-width:100px;accent-color:var(--mint);height:32px}
+.metrics{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:right}
+td,th{padding:8px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td:first-child,th:first-child{text-align:left}th{font-weight:500;color:#c3d4ce}
+details{margin:20px 0}summary{cursor:pointer;color:var(--mint)}
+footer{margin:35px 0;border-top:1px solid var(--line);padding-top:20px}
+@media(max-width:760px){section{grid-template-columns:1fr 1fr}header{font-size:.72rem}strong{font-size:1.05rem}.bar{gap:5px}article{padding:10px}nav label{display:grid;max-width:100%}}
+</style>
+<header><b>AEGIS &nbsp; / &nbsp; RENDER LAB</b><span id="machine"></span></header>
+<h1>Courtyard House</h1>
+<p id="status" role="status"></p>
+<section id="cards"></section>
+<nav aria-label="Select an image pair"><label>Comparison &nbsp; <select id="mode"></select></label>
+<label>Checkpoint &nbsp; <select id="view"></select></label></nav>
+<figure><img id="right" alt="Candidate"><img id="left" alt="Reference"><i></i></figure>
+<div class="bar"><a id="first"></a><input type="range" min="0" max="100" value="50" aria-label="Percentage of left frame visible"><a id="second"></a></div>
+<p id="values" aria-live="polite"></p>
+<h2>Checkpoint measurements</h2>
+<div class="metrics" tabindex="0" role="region" aria-label="Checkpoint measurements">
+<table><thead><tr><th>View</th><th>RGB error</th><th>Block SSIM</th><th>Center error</th><th>Temporal residual</th><th>Luminance, left → right</th><th>Detail, left → right</th></tr></thead><tbody></tbody></table></div>
+<p>Lower errors and higher structural similarity indicate closer matches. Detail includes aliasing. Temporal residual compares changes in screen-space error on consecutive deck frames only. A match is not a realism grade.</p>
+<h2>Performance context</h2>
+<p id="timings"></p><p id="runs"></p>
+<h2>Review still required</h2>
+<p id="reviews"></p><p id="physical"></p>
+<details><summary>Lighting, expression and resource checks</summary><p id="checks"></p></details>
+<footer><span id="revision"></span><a href="report.json">Inspect JSON evidence</a></footer>
+<script>
+"use strict";
+const data=/*REPORT*/;
+const el=id=>document.getElementById(id);
+const text=(id,value)=>{el(id).textContent=value};
+const number=x=>x==null?'—':x.toFixed(5);
+const groups=[];
+function add(name,rows,a,b,dir,other){
+  if(!rows.length)return;
+  el('mode').add(new Option(name,groups.length));
+  groups.push({rows,a,b,dir,other});
+}
+add('Native and MetalFX',data.temporal,'Native','MetalFX','native','metalFX');
+add('Previous and current',data.baseline,'Previous','Current','baseline','current');
+add('Same build replay',data.replay,'First','Repeat','current','repeat');
+const n=data.replay.filter(f=>f.matched).length;
+text('machine',data.hardware.gpu+'  /  '+data.outputSize.join(' × ')+'  /  OFFSCREEN');
+text('status',data.failures.length?'Failed checks · '+data.failures.join(', '):'Offscreen checks passed for the tested scope. Inspect the images before accepting the change.');
+el('status').className=data.failures.length?'warn':'good';
+for(const [label,value,ok] of [
+ ['Exact replay',n+' / '+data.replay.length,n===data.replay.length],
+ ['Lowest MetalFX SSIM',data.temporal.length?number(Math.min(...data.temporal.map(f=>f.difference.blockSSIM))):'Not run',data.temporal.length&&data.temporal.every(f=>f.difference.blockSSIM>=data.temporalLimits.blockSSIM)],
+ ['Physical profile',data.physical.profileStatus,data.physical.profileStatus==='qualified'],
+ ['Photo reference',data.photos.status,false]]){
+ const card=document.createElement('article');
+ const title=document.createElement('small'), result=document.createElement('strong');
+ title.textContent=label;result.textContent=value;result.className=ok?'good':'warn';
+ card.append(title,result);el('cards').append(card);
+}
+const group=()=>groups[el('mode').selectedIndex];
+let request=0;
+async function show(){
+ const id=++request, figure=document.querySelector('figure');
+ figure.style.visibility='hidden';text('values','Loading image pair…');
+ const {rows,a,b,dir,other}=group(), f=rows[el('view').selectedIndex];
+ for(const [img,link,label,folder] of [['left','first',a,dir],['right','second',b,other]]){
+  el(img).src=folder+'/'+f.name;el(img).alt=label+' '+f.name;
+  el(link).href=el(img).src;text(link,label);
+ }
+ try{await Promise.all([...document.images].map(img=>img.decode()))}
+ catch{if(id===request)text('values','Image pair unavailable. Restore the complete report folder and select this view again.');return}
+ if(id!==request)return;
+ figure.style.visibility='visible';
+ text('values',f.name+' · RGB error '+number(f.difference.rgbMAE)+' · Block SSIM '+number(f.difference.blockSSIM)+(f.matched?' · Exact pixel match':''));
+}
+function select(){
+ const table=document.querySelector('tbody');
+ table.replaceChildren();el('view').replaceChildren();
+ for(const f of group().rows){
+  el('view').add(new Option(f.name.slice(0,-4)));
+  const row=table.insertRow(), d=f.difference;
+  const pair=key=>number(f.reference[key])+' → '+number(f.candidate[key]);
+  for(const value of [f.name,number(d.rgbMAE),number(d.blockSSIM),number(d.centerMAE),number(d.temporalResidualMAE),pair('meanLuminance'),pair('meanAdjacentLuminanceDelta')])row.insertCell().textContent=value;
+ }
+ show();
+}
+el('mode').onchange=select;el('view').onchange=show;
+document.querySelector('input').oninput=e=>document.querySelector('figure').style.setProperty('--edge',e.target.value+'%');
+const pct=values=>values.map(x=>(x*100).toFixed(1)+'%').join(' / ');
+text('timings','Twelve-frame pan including synchronous readback · first '+data.current.panReadbackMS.toFixed(2)+' ms · repeat '+data.repeat.panReadbackMS.toFixed(2)+' ms. These totals include CPU work and GPU waits.');
+if(data.physical.runs)text('runs',data.physical.runs.map((r,i)=>'Physical run '+(i+1)+' · '+r.observedDistinctPresentedFrameFPS.toFixed(2)+' fresh FPS · CPU / GPU p95 '+r.timingMs.renderCPU.p95.toFixed(2)+' / '+r.timingMs.renderGPU.p95.toFixed(2)+' ms · peak '+(r.memoryHighWaterBytes.processPhysicalFootprint/1048576).toFixed(1)+' MiB · peak thermal state '+r.thermal.highest).join(' | '));
+text('checks','Lower face change '+pct(data.current.expressionCoverage)+' · Floor return '+pct(data.current.lightingCoverage['floor return'])+' · Deck fill '+pct(data.current.lightingCoverage['deck sky'])+' · Logical renderer bytes '+data.current.rendererBytes.toLocaleString());
+text('reviews','Inspect eyes, mouth contact, fingers, hair, cloth, glass edges, planting and contact shadows. Check moving footage for shimmer and ghosting. '+(data.photos.frames?'Registered photo measurements are in the JSON evidence.':'No registered photographs were compared.'));
+text('physical','Native 4K/60 display preflight · '+data.hardware.preflight+'. '+data.hardware.detail+' No physical cadence can be inferred from these readbacks.');
+text('revision','Base '+data.baseRevision.slice(0,12)+(data.dirty?' + local changes':'')+' · Binary '+data.binarySHA256.slice(0,12));
+select();
+</script></html>

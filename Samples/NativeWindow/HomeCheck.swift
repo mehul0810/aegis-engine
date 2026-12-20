@@ -355,7 +355,21 @@ extension HomeScene {
             let neutral = walk.state
             try walk.update([.key(14,down:true),.key(14,down:false)],time:1)
             let smile = try render()
-            guard walk.wave > 0, smile != face, try render(expression:false) != smile, try render() == smile else { throw HomeCheckError.failed("greeting") }
+            let held = try render(expression:false)
+            // Compare the lower face with the same hand and head transform.
+            // A changed background or waving arm cannot satisfy this control.
+            var expressive = 0
+            for y in height/2..<(height/2 + 2*radius) {
+                for x in (width/2-radius)..<(width/2+radius) {
+                    let i = 4*(y*width+x)
+                    if (0..<3).contains(where: { abs(Int(smile[i+$0])-Int(held[i+$0])) >= 2 }) {
+                        expressive += 1
+                    }
+                }
+            }
+            print("Greeting lower face: \(expressive)/\(4*radius*radius) pixels")
+            guard walk.wave > 0, smile != face, expressive >= radius*radius/5,
+                  try render() == smile else { throw HomeCheckError.failed("greeting") }
             captures.append((female ? "smileF" : "smileM",smile))
             try walk.update([.key(15,down:true),.key(15,down:false)],time:1)
             walk.state = neutral

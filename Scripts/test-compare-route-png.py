@@ -70,6 +70,10 @@ with tempfile.TemporaryDirectory() as folder:
 
     image.write_bytes(png(17, 0))
     replay = report("--replay", 0)
+    single = json.loads(subprocess.check_output([tool, "--inspect", "2", "1", first, name], timeout=15))
+    assert "allPixelsMatched" not in single and len(single["frames"]) == 1
+    pair = report("--quality", 0)["frames"][0]
+    assert single["frames"][0]["rgba"] == pair["candidateRGBA"] == pair["referenceRGBA"]
     frame = replay["frames"][0]
     assert replay["allPixelsMatched"] and frame["matched"]
     assert frame["reference"]["pngSHA256"] != frame["candidate"]["pngSHA256"]
@@ -87,3 +91,18 @@ with tempfile.TemporaryDirectory() as folder:
     assert measured["highlightFractionAt0_9"] == 0.5
     assert math.isclose(measured["meanAdjacentLuminanceDelta"], 1)
     print("PNG comparison, controls and recovery passed")
+
+    # Native vs reconstructed controls. Compression alone is not drift.
+    pristine = image.read_bytes()
+    (first / name).write_bytes(pristine)
+    same = report("--quality", 0)["frames"][0]["difference"]
+    assert same["rgbMAE"] == 0 and math.isclose(same["blockSSIM"], 1)
+    (first / "two.png").write_bytes(pristine)
+    (second / "two.png").write_bytes(png(0, pixels=bytes([0, 255, 255, 255, 255, 0, 0, 0, 255])))
+    pair = json.loads(subprocess.check_output([tool, "--sequence", "2", "1", first, second,
+                                               name, "two.png"], timeout=15))["frames"]
+    assert "temporalResidualMAE" not in pair[0]["difference"]
+    inverted = pair[1]["difference"]
+    assert inverted["rgbMAE"] == 1 and inverted["blockSSIM"] < 0
+    assert math.isclose(inverted["temporalResidualMAE"], 1)
+    print("Paired structure and temporal residual controls passed")

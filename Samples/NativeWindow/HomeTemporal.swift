@@ -56,7 +56,7 @@ extension HomeScene {
 
     /// Preserve the camera-only control, then advance the playable pool scene.
     /// Depth reprojection cannot follow changed poses or swapped wave meshes.
-    func verifyTemporal() throws {
+    func verifyTemporal(paired: Bool = false) throws {
         let width = 3840, height = 2160, w = 2560, h = 1440
         let limits = try limits()
         let renderer = try SceneSnapshotRenderer(color: .rgba16Float,meshes: meshes,
@@ -73,8 +73,8 @@ extension HomeScene {
             scaler = try HDRTemporalUpscalePass(device: device,inputWidth: w,inputHeight: h,
                 outputWidth: width,outputHeight: height,maximumTextureBytes: budget)
         }
-        func target(_ format: MTLPixelFormat,_ usage: MTLTextureUsage) throws -> any MTLTexture {
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: w,height: h,mipmapped: false)
+        func target(_ format: MTLPixelFormat,_ usage: MTLTextureUsage, native: Bool = false) throws -> any MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format,width: native ? width : w,height: native ? height : h,mipmapped: false)
             d.storageMode = .private
             d.usage = usage.union([.renderTarget,.shaderRead])
             guard let texture = device.makeTexture(descriptor:d) else { throw RenderError.resources }
@@ -98,6 +98,41 @@ extension HomeScene {
         pass.depthAttachment.loadAction = .clear
         pass.depthAttachment.storeAction = .store
         pass.depthAttachment.clearDepth = 1
+        // Paired diagnostic only. One extra 4K RGBA16F + depth32F pair,
+        // independent of the original 96 MiB scaler admission limit.
+        var reference: MTLRenderPassDescriptor?
+        if paired {
+            guard ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"]?.isEmpty == false,
+                  width*height*12 <= 96*1024*1024,
+                  let native = pass.copy() as? MTLRenderPassDescriptor else {
+                throw HomeCheckError.failed("paired check needs an evidence directory and 4K target budget")
+            }
+            native.colorAttachments[0].texture = try target(.rgba16Float,[],native:true)
+            native.depthAttachment.texture = try target(.depth32Float,[],native:true)
+            reference = native
+        }
+        func read(_ output: any MTLTexture, into command: any MTLCommandBuffer) throws {
+            guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
+            blit.copy(from:output,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(),
+                      sourceSize:MTLSize(width:width,height:height,depth:1),to:buffer,destinationOffset:0,
+                      destinationBytesPerRow:width*8,destinationBytesPerImage:width*height*8)
+            blit.endEncoding()
+        }
+        func sdr() throws -> Data {
+            let pixels = buffer.contents().bindMemory(to: SIMD4<Float16>.self,capacity:width*height)
+            var bytes = Data(capacity:width*height*4)
+            for index in 0..<(width*height) {
+                let p = pixels[index]
+                guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { throw HomeCheckError.failed("HDR pixels") }
+                for v in [p.z,p.y,p.x] {
+                    let x = max(0,Float(v))
+                    let y = x <= 0.0031308 ? 12.92*x : 1.055*pow(x,1/2.4)-0.055
+                    bytes.append(UInt8(clamping:Int((255*y).rounded())))
+                }
+                bytes.append(255)
+            }
+            return bytes
+        }
         let phases: [SIMD2<Float>] = [[0,-0.167],[-0.25,0.167],[0.25,-0.389],[-0.375,-0.056],
                                        [0.125,0.278],[-0.125,-0.278],[0.375,0.056],[-0.4375,0.389]]
         var captures = [(String,Data)]()
@@ -206,18 +241,15 @@ extension HomeScene {
             guard let output = scaler.encode(source:color,depth:depth,viewProjection:vp,reset:reset,
                                                jitter:jitter,reactiveMask:mask,command:command), scaler.lastReset == reset
             else { throw HomeCheckError.failed("temporal admission or history") }
-            let capture = cut || i == 15 || i == 19
+            let checkpoint = cut || i == 15 || i == 19
+            let capture = checkpoint || (paired && (i == 18 || i == 20))
             guard let sample = command.makeBlitCommandEncoder() else { throw RenderError.resources }
             sample.copy(from:scaler.motion,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(x:w/2,y:h/2,z:0),
                         sourceSize:MTLSize(width:1,height:1,depth:1),to:probe,destinationOffset:0,
                         destinationBytesPerRow:256,destinationBytesPerImage:256)
             sample.endEncoding()
             if capture {
-                guard let blit = command.makeBlitCommandEncoder() else { throw RenderError.resources }
-                blit.copy(from:output,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(),
-                          sourceSize:MTLSize(width:width,height:height,depth:1),to:buffer,destinationOffset:0,
-                          destinationBytesPerRow:width*8,destinationBytesPerImage:width*height*8)
-                blit.endEncoding()
+                try read(output, into:command)
             }
             command.commit()
             command.waitUntilCompleted()
@@ -230,19 +262,29 @@ extension HomeScene {
             guard abs(motion.y) < 0.05, still ? abs(motion.x) < 0.05 : range.contains(motion.x)
             else { throw HomeCheckError.failed("camera motion at \(i): \(motion)") }
             if capture {
-                let pixels = buffer.contents().bindMemory(to: SIMD4<Float16>.self,capacity:width*height)
-                var bytes = Data(capacity:width*height*4)
-                for index in 0..<(width*height) {
-                    let p = pixels[index]
-                    guard p.x.isFinite && p.y.isFinite && p.z.isFinite else { throw HomeCheckError.failed("HDR pixels") }
-                    for v in [p.z,p.y,p.x] {
-                        let x = max(0,Float(v))
-                        let y = x <= 0.0031308 ? 12.92*x : 1.055*pow(x,1/2.4)-0.055
-                        bytes.append(UInt8(clamping:Int((255*y).rounded())))
+                let bytes = try sdr()
+                // Preserve the original six-output cut and history checks.
+                if checkpoint { captures.append(("metalFX\(i)",bytes)) }
+                if let reference {
+                    if !checkpoint {
+                        try writeWeatherCaptures([("metalFX\(i)",bytes)],width:width,height:height)
                     }
-                    bytes.append(255)
+                    // Reuse the completed readback buffer only after copying the
+                    // reconstructed pixels. No reference enters scaler history.
+                    let native = try renderer.beginFrame()
+                    defer { native.abandon() }
+                    _ = try renderer.encodeTemporalInput(snapshot:snapshot,viewIdentifier:SnapshotLabScene.viewID,
+                        pass:reference,frame:native,jitter:.zero)
+                    try native.submit()
+                    try native.waitUntilCompleted()
+                    guard native.status == .completed, let copy = queue.makeCommandBuffer(),
+                          let texture = reference.colorAttachments[0].texture else { throw RenderError.resources }
+                    try read(texture, into:copy)
+                    copy.commit()
+                    copy.waitUntilCompleted()
+                    guard copy.status == .completed else { throw RenderError.resources }
+                    try writeWeatherCaptures([("native\(i)",try sdr())],width:width,height:height)
                 }
-                captures.append(("metalFX\(i)",bytes))
             }
         }
         for startIndex in [0,3] {
@@ -257,7 +299,8 @@ extension HomeScene {
                 throw HomeCheckError.failed("MetalFX reset (\(changed) bytes changed) after \(name), first differing byte \(offset)")
             }
         }
-        print("MetalFX 2560x1440 to 3840x2160, pan, deck strafe, pose and wave \(mask == nil ? "resets" : "reactive masks"), history reuse and replay, 22 serial frames including six output readbacks, four input checks and conversion: \(start.duration(to:.now))")
+        let readbacks = paired ? "eight output and eight native readbacks with partial PNG I/O" : "six output readbacks"
+        print("MetalFX 2560x1440 to 3840x2160, pan, deck strafe, pose and wave \(mask == nil ? "resets" : "reactive masks"), history reuse and replay, 22 serial frames including \(readbacks), four input checks and conversion: \(start.duration(to:.now))")
         try writeWeatherCaptures(captures,width:width,height:height)
     }
 }

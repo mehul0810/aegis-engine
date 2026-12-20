@@ -363,8 +363,9 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
-    @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
+    @unittest.skipUnless(WITH_METAL or os.environ.get("GITHUB_ACTIONS") == "true", "Requires offscreen Metal")
     def test_residential_route(self):
+        from courtyard_quality import check_route, inspect_small, SMALL
         with tempfile.TemporaryDirectory() as directory:
             env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
             result = subprocess.run([str(DEMO), "--residential-check"], check=True, env=env,
@@ -377,6 +378,10 @@ class DemoArgumentsTest(unittest.TestCase):
 
             self.assertNotEqual((Path(directory) / "portraitF.png").read_bytes(),
                                 (Path(directory) / "portraitM.png").read_bytes())
+            evidence = check_route(Path(directory), result.stdout, SMALL)
+            inspect_small(Path(directory))
+            print("Courtyard Metal route passed", len(evidence["pngSHA256"]), "captures,",
+                  evidence["rendererBytes"], "logical renderer bytes")
 
     def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,

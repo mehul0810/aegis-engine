@@ -12,11 +12,12 @@ func fail(_ message: String) -> Never {
 }
 
 var args = CommandLine.arguments
-let mode = ["--measure", "--replay"].contains(args.dropFirst().first ?? "") ? args.remove(at: 1) : nil
+let mode = ["--measure", "--replay", "--quality", "--sequence", "--inspect"].contains(args.dropFirst().first ?? "") ? args.remove(at: 1) : nil
+if mode == "--inspect", args.count >= 5 { args.insert("",at:4) }
 guard (6...37).contains(args.count), let width = Int(args[1]), let height = Int(args[2]),
       (1...4096).contains(width), (1...4096).contains(height),
       width * height * (args.count - 5) <= 64 * 1024 * 1024 else {
-    fail("usage: swift Scripts/compare-route-png.swift [--measure|--replay] WIDTH HEIGHT FIRST SECOND FRAME.png [FRAME.png ...]")
+    fail("usage: swift Scripts/compare-route-png.swift [--measure|--replay|--quality|--sequence] WIDTH HEIGHT FIRST SECOND FRAME.png [FRAME.png ...] or --inspect WIDTH HEIGHT DIRECTORY FRAME.png ...")
 }
 let names = args.dropFirst(5)
 guard Set(names).count == names.count, names.allSatisfy({
@@ -124,11 +125,66 @@ func measurements(_ bytes: [UInt8], sha: String) -> [String: Any] {
             "highlightFractionAt0_9": bright/count, "meanAdjacentLuminanceDelta": edges/Double(max(1, neighbors))]
 }
 
+// Paired diagnostics on display-referred sRGB. Non-overlapping luma blocks
+// use population moments and unit range. This is not a perceptual verdict.
+func difference(_ a: [UInt8], _ b: [UInt8], previous: inout [Float]) -> [String: Double] {
+    let count = width * height
+    let sequence = mode == "--sequence"
+    let continuing = !previous.isEmpty
+    if sequence && !continuing { previous = Array(repeating: 0, count: count) }
+    var error = 0.0, center = 0.0, structure = 0.0, delta = 0.0
+    var centerCount = 0, blocks = 0
+    let radius = max(1, height / 8)
+    func luma(_ bytes: [UInt8], _ i: Int) -> Double {
+        (0.2126 * Double(bytes[i]) + 0.7152 * Double(bytes[i+1]) + 0.0722 * Double(bytes[i+2])) / 255
+    }
+    for row in stride(from: 0, to: height, by: 8) {
+        for col in stride(from: 0, to: width, by: 8) {
+            var x = 0.0, y = 0.0, xx = 0.0, yy = 0.0, xy = 0.0, n = 0.0
+            for j in row..<min(height, row+8) {
+                for k in col..<min(width, col+8) {
+                    let p = j*width+k, i = 4*p
+                    let u = luma(a,i), v = luma(b,i)
+                    x += u; y += v; xx += u*u; yy += v*v; xy += u*v; n += 1
+                    var rgb = 0
+                    for c in 0..<3 { rgb += abs(Int(a[i+c])-Int(b[i+c])) }
+                    error += Double(rgb)
+                    if abs(j-height/2) < radius && abs(k-width/2) < radius {
+                        center += Double(rgb)
+                        centerCount += 1
+                    }
+                    if sequence {
+                        let residual = Float(u-v)
+                        if continuing { delta += Double(abs(residual-previous[p])) }
+                        previous[p] = residual
+                    }
+                }
+            }
+            x /= n; y /= n
+            let light = (2*x*y + 0.0001) / (x*x + y*y + 0.0001)
+            let covariance = xy/n - x*y
+            let variance = max(0, xx/n - x*x) + max(0, yy/n - y*y)
+            structure += light * (2*covariance + 0.0009) / (variance + 0.0009)
+            blocks += 1
+        }
+    }
+    var result = ["rgbMAE": error / (765*Double(count)), "centerMAE": center / (765*Double(centerCount)),
+                  "blockSSIM": max(-1, min(1, structure/Double(blocks)))]
+    if continuing { result["temporalResidualMAE"] = delta/Double(count) }
+    return result
+}
+
+var previous = [Float]()
 var frames = [[String: Any]]()
 var drift = false
 for name in names {
     autoreleasepool {
-        let (a, firstHash) = pixels(args[3], name), (b, secondHash) = pixels(args[4], name)
+        let (a, firstHash) = pixels(args[3], name)
+        if mode == "--inspect" {
+            frames.append(["name":name, "rgba":SHA256.hash(data:a).map { String(format:"%02x",$0) }.joined()])
+            return
+        }
+        let (b, secondHash) = pixels(args[4], name)
         var firstChange: [String: Int]?
         if a != b, let i = a.indices.first(where: { a[$0] != b[$0] }) {
             guard mode != nil else {
@@ -141,13 +197,18 @@ for name in names {
             var frame: [String: Any] = ["name": name, "matched": firstChange == nil,
                 "reference": measurements(a, sha: firstHash), "candidate": measurements(b, sha: secondHash)]
             if let firstChange { frame["firstChange"] = firstChange }
+            if mode == "--quality" || mode == "--sequence" {
+                frame["difference"] = difference(a,b,previous:&previous)
+                frame["referenceRGBA"] = SHA256.hash(data: a).map { String(format:"%02x",$0) }.joined()
+                frame["candidateRGBA"] = SHA256.hash(data: b).map { String(format:"%02x",$0) }.joined()
+            }
             frames.append(frame)
         }
     }
 }
 if let mode {
-    let report: [String: Any] = ["mode": String(mode.dropFirst(2)), "width": width, "height": height,
-                                 "allPixelsMatched": !drift, "frames": frames]
+    var report: [String: Any] = ["mode": String(mode.dropFirst(2)), "width": width, "height": height, "frames": frames]
+    if mode != "--inspect" { report["allPixelsMatched"] = !drift }
     let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     FileHandle.standardOutput.write(Data([10]))
