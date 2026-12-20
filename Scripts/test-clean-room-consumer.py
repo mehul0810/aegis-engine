@@ -79,7 +79,9 @@ def main() -> None:
     root_manifest = (ROOT / "Package.swift").read_text(encoding="utf-8")
     source = (CONSUMER / "Sources" / "CleanRoomGame" / "main.swift").read_text(encoding="utf-8")
     resolved = json.loads((CONSUMER / "Package.resolved").read_text(encoding="utf-8"))
-    capabilities = json.loads((ROOT / "CAPABILITIES.json").read_text(encoding="utf-8"))
+    validator = runpy.run_path(str(ROOT / "Scripts/validate-capabilities.py"))
+    capabilities, error = validator["load_registry"]()
+    require(error is None and not validator["validate_document"](capabilities), "Invalid capability index.")
 
     revisions = re.findall(r'revision:\s*"([0-9a-f]{40})"', manifest)
     require(len(revisions) == 1, "Clean-room package must contain one exact 40-character AEGIS revision pin.")
@@ -117,7 +119,7 @@ def main() -> None:
 
     entries = {entry["id"]: entry for entry in capabilities["capabilities"]}
     external = entries.get("external_game_consumer")
-    require(external is not None, "CAPABILITIES.json does not describe external_game_consumer.")
+    require(external is not None, "The capability index does not describe external_game_consumer.")
     require("Examples/CleanRoomGame/Package.swift" in external.get("evidence", []),
             "The external-game capability must link to this consumer fixture.")
     print(f"Clean-room consumer pin verified: {revisions[0]}")

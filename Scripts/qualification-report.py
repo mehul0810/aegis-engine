@@ -110,10 +110,11 @@ def report(data, engine, binary, game=None, benchmark=None):
                 performance="unsupported", promotion=False)
 
 
-def inventory(document, engine=None, consumer_revision=None):
+def inventory(document, engine=None, consumer_revision=None, *, expanded_evidence=None):
     """A matching receipt identifies a tested scope. Never infer dependency or HEAD coverage."""
     packages = {}
-    require(not VALIDATOR["validate_document"](document, release_packages=packages), "registry contract")
+    require(not VALIDATOR["validate_document"](document, release_packages=packages,
+                                               expanded_evidence=expanded_evidence), "registry contract")
     pins = (engine, consumer_revision)
     if pins != (None, None):
         require(all(isinstance(p, str) and re.fullmatch("[0-9a-f]{40}", p) for p in pins), "pin pair")
@@ -145,6 +146,73 @@ def inventory(document, engine=None, consumer_revision=None):
     return dict(schemaVersion=1, engineRevision=engine, consumerRevision=consumer_revision,
                 counts={str(n): list(levels.values()).count(n) for n in range(5)},
                 rows=rows, promotion=False)
+
+
+def roadmap(changed):
+    """Plan a conservative review. Neither a graph edge nor a family is approval."""
+    require(len(changed) <= 128 and all(
+        0 < len(p) <= 256 and "\\" not in p and all(c.isprintable() for c in p)
+        and all(part not in ("", ".", "..") for part in p.split("/")) for p in changed), "paths")
+    document, families = VALIDATOR["load_index"]()
+    paths = {}
+    summary = inventory(document, expanded_evidence=paths)
+    entries = {c["id"]: c for c in document["capabilities"]}
+    owners = {}
+    for key, entry in entries.items():
+        evidence = set(entry["evidence"]) | set(paths.get(key, []))
+        if entry["maturityLevel"] >= 3:
+            sha = VALIDATOR["_canonical_sha256"](entry["qualification"])
+            evidence.add(f"Documentation/development/qualifications/{sha}.json")
+        for path in evidence:
+            owners.setdefault(path, set()).add(key)
+
+    direct = {key for path in changed for key in owners.get(path, ())}
+    unknown = sum(path not in owners for path in set(changed))
+    # Evidence links describe examples. Shared build inputs can affect products
+    # whose individual receipts never name the shader, package or toolchain.
+    shared = any(p in ("Package.swift", "Package.resolved", "CMakeLists.txt", "VERSION")
+                 or p.startswith(("Shaders/", "Configuration/", "Vendor/", ".github/workflows/"))
+                 for p in changed)
+    affected = set(entries) if unknown or shared else direct.copy()
+    # The validated graph is acyclic. Visit prerequisites before dependants.
+    order = []
+    visited = set()
+
+    def visit(key):
+        if key in visited:
+            return
+        for parent in entries[key]["dependencies"]:
+            visit(parent)
+            if parent in affected:
+                affected.add(key)
+        visited.add(key)
+        order.append(key)
+
+    for key in entries:
+        visit(key)
+    for family in families:
+        related = family["relatedCapabilities"]
+        family["relatedLevels"] = {key: entries[key]["maturityLevel"] for key in related}
+    return dict(schemaVersion=1, counts=summary["counts"], promotion=False,
+                refresh=dict(unmappedPathCount=unknown, sharedInput=shared, direct=sorted(direct),
+                             reviewOrder=[key for key in order if key in affected]),
+                families=families, implementationRoadmap=document["implementationRoadmap"])
+
+
+def roadmap_table(report):
+    yield "Registered scopes by level: " + ", ".join(
+        f"L{level} {count}" for level, count in report["counts"].items())
+    yield "Related scopes do not qualify a whole family or a different revision."
+    refresh = report["refresh"]
+    if refresh["unmappedPathCount"] or refresh["sharedInput"]:
+        yield "Shared or unmapped input. Review all scopes."
+    if refresh["reviewOrder"]:
+        yield "Review order: " + ", ".join(refresh["reviewOrder"])
+    yield "Family | Issues | Related scopes | Next gate"
+    for row in report["families"]:
+        owners = " ".join("#" + str(i) for i in row["issues"])
+        scopes = ", ".join(f"{k} L{v}" for k, v in row["relatedLevels"].items())
+        yield " | ".join((row["id"], owners, scopes or "unmapped", row["nextGate"]))
 
 
 def inventory_table(report):
@@ -201,7 +269,19 @@ class ReportParser(argparse.ArgumentParser):
 
 def main():
     parser = ReportParser(allow_abbrev=False, description=__doc__,
-                                     epilog="For every registered scope use --inventory [--engine SHA --consumer SHA].")
+                          epilog="Use --inventory [--engine SHA --consumer SHA] or --roadmap [--changed PATH] [--table].")
+    if sys.argv[1:2] == ["--roadmap"]:
+        parser.add_argument("--roadmap", action="store_true")
+        parser.add_argument("--changed", action="append", default=[], metavar="PATH")
+        parser.add_argument("--table", action="store_true")
+        args = parser.parse_args()
+        try:
+            plan = roadmap(args.changed)
+            print("\n".join(roadmap_table(plan)) if args.table else LAB["encode"](plan).decode())
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            print('{"schemaVersion":1,"status":"rejected","check":"registry or changed paths"}')
+            return 2
     if sys.argv[1:2] == ["--inventory"]:
         parser.add_argument("--inventory", action="store_true")
         parser.add_argument("--table", action="store_true")

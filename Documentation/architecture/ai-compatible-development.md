@@ -9,7 +9,7 @@ AEGIS is a repository that AI coding tools can inspect and change directly. The 
 ## Repository contract
 
 - [`AGENTS.md`](../../AGENTS.md) is the canonical engineering instruction file. Tool-specific shims should stay small and point to it.
-- [`CAPABILITIES.json`](../../CAPABILITIES.json) is the machine-readable inventory of implemented, partial, research-only, missing, and unverified capabilities. Each entry links to repo evidence and names its limits.
+- [The capability index](../development/capability-index.json) is the machine-readable inventory of implemented, partial, research-only, missing, and unverified capabilities. Each entry links to repo evidence and names its limits.
 - SwiftPM is the build system. Current entry points are `swift test`, `swift build -c release`, `swift run -c release aegis-demo`, and `swift run -c release aegis-benchmark` with the arguments documented in [`README.md`](../../README.md). There is no unified `aegis` CLI, project generator, or general game-scaffolding command.
 - Keep consumer game rules and private content in the game repository. Integrate an exact reviewed AEGIS revision rather than tracking a moving branch.
 - [`Examples/CleanRoomGame`](../../Examples/CleanRoomGame/README.md) is a headless external-package check pinned to one exact AEGIS revision. CI verifies SwiftPM's parsed remote pin, runs with the lockfile enforced, and separately builds the route against the candidate checkout. The candidate package also compiles a separate [`SceneDocumentConsumer`](../../Examples/SceneDocumentConsumer/scene-v1.json) that loads versioned JSON, resolves game-owned IDs through `AegisAssets`, creates `SceneSnapshotRenderer`, submits the selected view, and checks same-frame pixels when Metal is available. These are experimental contracts, not a stable general game SDK or graphics-quality result.
@@ -24,7 +24,7 @@ The [starter public API inventory](../development/starter-sdk-boundary.md) maps 
 
 ## Current onboarding sequence
 
-1. Read `CAPABILITIES.json`; open the linked source and tests before relying on a feature.
+1. Run `python3 Scripts/validate-capabilities.py` and `python3 Scripts/qualification-report.py --roadmap --table`. Read the linked source and tests before relying on a feature. Use `--inventory` for exact scopes and pins.
 2. Use the existing SwiftPM products and APIs. If the desired consumer surface does not exist, record the gap and propose a smallest testable engine increment; do not fabricate an API or silently place game rules in engine code.
 3. Keep a game checkout separate and pin its engine dependency to an exact reviewed revision.
 4. Run the validation commands required by `AGENTS.md`; for renderer changes, include the existing Metal benchmark and visible native sample checks when available.
@@ -58,5 +58,5 @@ These are engine-owned examples. A general project generator, stable SDK,
 independent game iteration and reproducible distribution remain open. The
 next exercise needs game-owned updates, visible presentation and resize,
 a material and residency workflow, and an independent developer or agent
-working from a clean, reviewed pin. Use the [capability registry](../../CAPABILITIES.json)
+working from a clean, reviewed pin. Use the [capability registry](../development/capability-index.json)
 to check the scope of each subsystem.

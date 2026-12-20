@@ -140,6 +140,25 @@ This bridge cannot qualify 4K, a new hardware tier or an offline workflow.
 
 ## Registry inventory
 
+Generate the production roadmap from the validated [discovery index](capability-index.json).
+
+```sh
+python3 Scripts/qualification-report.py --roadmap --table
+python3 Scripts/qualification-report.py --roadmap --changed Sources/Core/EngineRuntime.swift
+python3 Scripts/qualification-report.py --roadmap --changed Shaders/Geometry/Street.metal --table
+```
+
+The JSON output includes maturity counts, issue owners, family gaps and implementation
+gates. `relatedLevels` describes individual entries. An empty family mapping means
+there is no corresponding registered scope. No family inherits approval.
+Repeat `--changed` for up to 128 repository-relative paths of at most 256 characters.
+The command compares names without opening supplied paths. `refresh.reviewOrder`
+includes direct evidence owners and transitive dependants, prerequisites first.
+Shared build and shader inputs or any unknown path trigger review of all scopes.
+Evidence links cannot enumerate every indirect dependency. Inspect callers, resource
+changes and pin pairs even for scopes outside this advisory list. With no paths
+the command reports the roadmap without scheduling any refresh.
+
 Run `python3 Scripts/qualification-report.py --inventory` to list all entries
 in registry order, count each level and identify direct dependencies below
 Level 3. Add `--engine ENGINE_COMMIT --consumer CONSUMER_COMMIT` together to

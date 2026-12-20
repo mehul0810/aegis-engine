@@ -11,7 +11,30 @@
 
 ## Current implementation state
 
-[`CAPABILITIES.json`](CAPABILITIES.json) is the machine-readable source of truth for capability maturity, evidence, dependencies, technical debt, security risks, performance bottlenecks, hardware gaps, and the ordered implementation gates. It uses Levels 0–4; a feature must not be called production validated or release ready without the evidence required by its gate. Fourteen Level 3 records cover bounded consumer workloads on Apple M1 Max. Each record identifies its tested revisions, supported scope and exclusions. Physical presentation, other hardware tiers and whole-engine release readiness remain unverified by these runs.
+Use the [current capability index](Documentation/development/capability-index.json) and
+[qualification contract](Documentation/development/capability-qualification-v1.md).
+Generate current maturity counts, family gaps and issue owners with
+`python3 Scripts/qualification-report.py --roadmap --table`. A family can reference
+multiple scoped records without qualifying the whole system. The [v2 snapshot](CAPABILITIES.json)
+preserves the pre-migration evidence. Do not infer current support from it.
+
+### Production execution order
+
+1. Stabilize startup and shutdown, native failures, active reservations and recovery
+   (#147, #13, #4). Keep one public lifecycle and require a failed start followed by
+   retry, job drain and zero owners. Validate isolated native failure modes before increasing loads.
+2. Reproduce the [regional measurement](Documentation/development/functional-qualification-2026-12-17.md)
+   on matched revisions. Attribute CPU, GPU, memory and presentation costs separately
+   (#5, #93, #127). Use those measurements to choose one bounded rendering or simulation change.
+3. Exercise the public specification, asset cook, replay, diagnosis and relocated package
+   through an independent project (#15, #90, #6, #91, #28). Extend the existing labs with independent
+   work on anatomical definitions (#199) and durable actor state (#200).
+4. Integrate independently reviewed motion, visual, spatial audio and living-world workloads.
+   Require measured transitions across active and dormant tiers and compare multiple
+   genres (#16, #185–188). Keep optional online and hardware paths out of baseline admission.
+5. Qualify exact consumer and engine pairs (#184). Review legal and installation controls
+   (#33, #180), the separate offline tool gate (#201) and sustained sessions per physical profile.
+   Scope every decision to its measured workload and keep untested profiles open.
 
 The immediate dependency order is: (1) runtime lifecycle and resource contracts; (2) render graph and generic scene submission; (3) reusable asset/material pipeline; (4) independently validated lighting and reflections; (5) queried hardware capabilities and adaptive profiles; (6) game-configured world streaming; and (7) rigging, physics, gameplay, and independent AI-agent production workflows. The first data-only scene-source contract is experimental and does not complete the asset or game workflow gates. These are engine workstreams, not ceilings on a consuming game's map size, genre, or content.
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import importlib.util
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -59,7 +60,10 @@ class LabTests(unittest.TestCase):
 
     def test_discovery_and_inspection(self):
         catalog = json.loads(subprocess.check_output([sys.executable, path, "list"]))
-        ids = {i["id"] for i in json.loads((lab.ROOT / "CAPABILITIES.json").read_bytes())["capabilities"]}
+        validator = runpy.run_path(str(lab.ROOT / "Scripts/validate-capabilities.py"))
+        registry, error = validator["load_registry"]()
+        self.assertIsNone(error)
+        ids = {i["id"] for i in registry["capabilities"]}
         self.assertEqual(len(catalog["scenarios"]), len(lab.CATALOG))
         for scenario in catalog["scenarios"]:
             self.assertIn(scenario["capability"], ids)

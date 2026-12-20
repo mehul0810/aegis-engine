@@ -1,6 +1,7 @@
 # Capability qualification record v1
 
-The capability registry keeps schema version 2. A capability claiming maturity
+The [discovery index](capability-index.json) uses schema version 3. The validator
+resolves it into the original schema version 2 in memory. A capability claiming maturity
 Level 3 (`production_validated`) must include an additive `qualification` object
 validated by `Scripts/validate-capabilities.py`. The validator does not change
 the interpretation of Levels 0–2. A record on any of those levels is ignored.
@@ -115,4 +116,24 @@ look up that capability ID for its remaining implementation paths. The validator
 reads only this fixed index, with the same 256 KiB, depth and duplicate-key
 checks as the registry. It requires matching IDs and checks the combined list
 of up to 16 implementation paths per capability for containment and existence.
-Qualification records, digests and review decisions remain inline in the registry.
+
+### Loading the discovery index
+
+For each Level 3 or 4 scope, `qualificationSHA256` is the lowercase SHA-256 of
+the complete v1 qualification including its review. Store the exact canonical
+UTF-8 JSON bytes in `qualifications/<digest>.json`. Use sorted keys,
+no extra whitespace, unescaped Unicode, finite numbers and no trailing newline.
+The reader accepts only a regular file under the fixed directory. It checks
+the raw digest, canonical digest and capability ID before applying the existing
+validation rules. No inline override or legacy fallback is allowed in the index.
+The index and evidence map each remain bounded to 256 KiB and depth 64.
+Qualification files have a separate 64 KiB limit per record, 2 MiB in aggregate
+and at most 128 references. Keep superseded records for historical review.
+
+Run `python3 Scripts/validate-capabilities.py` from the project root. For old
+clients, `--export-v2` writes the validated inline document on standard output
+if it fits the old bound. Check exit status before publishing that output.
+Larger inventories require an index-aware client. The unchanged root
+[CAPABILITIES.json](../../CAPABILITIES.json) preserves the v2 snapshot from
+`f787357`. It does not follow later changes. Use the [inventory and refresh
+commands](validation-lab.md#registry-inventory) for current work.

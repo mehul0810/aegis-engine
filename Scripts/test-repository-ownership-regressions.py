@@ -52,7 +52,7 @@ def create_fixture(root: Path, *, with_placeholder: bool = False) -> tuple[Path,
     (root / "Documentation/development/repository-map.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
-    (root / "CAPABILITIES.json").write_text("{}\n", encoding="utf-8")
+    (root / "Documentation/development/capability-index.json").write_text("{}\n", encoding="utf-8")
     (root / "README.md").write_text("# Fixture README\n", encoding="utf-8")
     (root / "ARCHITECTURE.md").write_text("# Fixture architecture\n", encoding="utf-8")
     (root / "Documentation/development/repository-and-stack.md").write_text(

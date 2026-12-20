@@ -3,18 +3,24 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
+import os
 import re
+import stat
 import sys
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-REGISTRY = ROOT / "CAPABILITIES.json"
+INDEX = Path("Documentation/development/capability-index.json")
+REGISTRY = ROOT / INDEX
 MAX_REGISTRY_BYTES = 256 * 1024
+MAX_RECORD_BYTES = 64 * 1024
+MAX_RECORD_TOTAL_BYTES = 2 * 1024 * 1024
 MAX_JSON_NESTING_DEPTH = 64
 EVIDENCE_INDEX = "Documentation/development/evidence-index.json"
 MAX_CAPABILITIES = 128
@@ -953,22 +959,18 @@ def _validate_streetpack_limits(street: dict[str, Any], root: Path, errors: list
             errors.append(f"StreetPack registry limit {name} does not match its implementation")
 
 
-def _validate_index(references: dict[str, list[str]], root: Path, errors: list[str]) -> None:
+def _validate_index(references: dict[str, list[str]], root: Path, errors: list[str],
+                    expanded: dict[str, list[str]] | None = None) -> None:
     """Expand only the fixed repository index, never arbitrary evidence files."""
     if not references:
         return
-    path = root / EVIDENCE_INDEX
     try:
-        resolved = path.resolve(strict=True)
-        resolved.relative_to(root.resolve())
-        if not resolved.is_file():
-            raise ValueError("expected a file")
+        index = _decode_document(_read_member(root, Path(EVIDENCE_INDEX), MAX_REGISTRY_BYTES))
     except (OSError, ValueError, RuntimeError) as error:
         errors.append(f"evidence index: {error}")
         return
-    index, error = load_registry(resolved)
-    if error or not isinstance(index, dict) or index.keys() != references.keys():
-        errors.append(f"evidence index: {error or 'expected exactly the referencing capability IDs'}")
+    if not isinstance(index, dict) or index.keys() != references.keys():
+        errors.append("evidence index: expected exactly the referencing capability IDs")
         return
     for key, direct in references.items():
         paths = index[key]
@@ -976,6 +978,8 @@ def _validate_index(references: dict[str, list[str]], root: Path, errors: list[s
             errors.append(f"evidence index: invalid paths for {key}")
             continue
         _validate_evidence(direct + paths, root, f"index.{key}", errors)
+    if expanded is not None and not errors:
+        expanded.update(index)
 
 
 RELEASE_CONTROLS = ("cleanInstall", "restartReplay", "failureRecovery", "hardwareFallback",
@@ -1073,6 +1077,7 @@ def _validate_release(entry, root, location, errors):
 
 
 def validate_document(document: Any, root: Path = ROOT, *,
+                      expanded_evidence: dict[str, list[str]] | None = None,
                       release_packages: dict[str, str] | None = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
@@ -1203,7 +1208,7 @@ def validate_document(document: Any, root: Path = ROOT, *,
     for identifier in graph:
         visit(identifier)
 
-    _validate_index(indexed, root, errors)
+    _validate_index(indexed, root, errors, expanded_evidence)
     roadmap = document.get("implementationRoadmap")
     if not isinstance(roadmap, list) or not 1 <= len(roadmap) <= MAX_ROADMAP_ITEMS:
         errors.append(f"implementationRoadmap: expected 1..{MAX_ROADMAP_ITEMS} entries")
@@ -1246,22 +1251,112 @@ def validate_document(document: Any, root: Path = ROOT, *,
     return errors
 
 
+def _decode_document(raw: bytes) -> Any:
+    text = raw.decode("utf-8-sig")
+    if _exceeds_json_nesting_depth(text):
+        raise ValueError(f"registry nesting exceeds {MAX_JSON_NESTING_DEPTH} levels")
+    return json.loads(text, object_pairs_hook=_pairs_without_duplicate_keys,
+                      parse_constant=_reject_json_constant)
+
+
+def _read_member(root: Path, member: Path, limit: int) -> bytes:
+    """Walk fixed relative components without following links or blocking on a FIFO."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in member.parts[:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(member.name, flags, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+                raise ValueError(f"{member.name}: expected regular file of 1..{limit} bytes")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(limit + 1)
+            if len(data) != info.st_size:
+                raise ValueError(f"{member.name}: size changed during read")
+            return data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def load_index(root: Path = ROOT) -> tuple[dict, list]:
+    """Resolve only the repository index. Evidence files never trigger further reads."""
+    document = _decode_document(_read_member(root, INDEX, MAX_REGISTRY_BYTES))
+    if (not isinstance(document, dict) or type(document.get("schemaVersion")) is not int
+            or document["schemaVersion"] != 3):
+        raise ValueError("expected capability index version 3")
+    entries = document.get("capabilities")
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_CAPABILITIES:
+        raise ValueError("invalid index capability count")
+    remaining = MAX_RECORD_TOTAL_BYTES
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or "qualification" in entry:
+            raise ValueError(f"capabilities[{i}]: expected index entry without inline qualification")
+        if entry.get("maturityLevel") not in (3, 4):
+            if "qualificationSHA256" in entry:
+                raise ValueError(f"capabilities[{i}]: unexpected qualification reference")
+            continue
+        digest = entry.pop("qualificationSHA256", None)
+        if not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+            raise ValueError(f"capabilities[{i}]: invalid qualification SHA-256")
+        relative = INDEX.parent / "qualifications" / (digest + ".json")
+        raw = _read_member(root, relative, min(remaining, MAX_RECORD_BYTES))
+        remaining -= len(raw)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(f"capabilities[{i}]: qualification file digest mismatch")
+        record = _decode_document(raw)
+        if (not isinstance(record, dict) or record.get("capabilityId") != entry.get("id")
+                or _canonical_sha256(record) != digest):
+            raise ValueError(f"capabilities[{i}]: wrong qualification owner or noncanonical record")
+        entry["qualification"] = record
+    families = document.pop("families", None)
+    if not isinstance(families, list) or not 1 <= len(families) <= MAX_ROADMAP_ITEMS:
+        raise ValueError("expected bounded capability families")
+    ids = {e["id"] for e in entries if isinstance(e.get("id"), str)}
+    mapped, names = set(), set()
+    for family in families:
+        if not isinstance(family, dict) or set(family) != {"id", "issues", "relatedCapabilities", "nextGate"}:
+            raise ValueError("invalid family fields")
+        name, related, issues = family["id"], family["relatedCapabilities"], family["issues"]
+        if (not _is_nonempty_string(name, 128) or not ID_PATTERN.fullmatch(name) or name in names
+                or not _is_nonempty_string(family["nextGate"])
+                or not isinstance(issues, list) or not 1 <= len(issues) <= 32
+                or not all(type(n) is int and 0 < n <= 2**31 - 1 for n in issues)
+                or len(set(issues)) != len(issues)
+                or not isinstance(related, list) or len(related) > MAX_CAPABILITIES
+                or not all(isinstance(k, str) and k in ids for k in related)
+                or len(set(related)) != len(related)):
+            raise ValueError("invalid family, issue or capability mapping")
+        names.add(name)
+        mapped.update(related)
+    if mapped != ids:
+        raise ValueError("missing capability family mapping")
+    document["schemaVersion"] = 2
+    return document, families
+
+
 def load_registry(path: Path = REGISTRY) -> tuple[Any | None, str | None]:
     try:
+        if path == REGISTRY:
+            return load_index(ROOT)[0], None
         with path.open("rb") as source:
             raw = source.read(MAX_REGISTRY_BYTES + 1)
         if len(raw) > MAX_REGISTRY_BYTES:
             return None, f"registry exceeds {MAX_REGISTRY_BYTES} bytes"
-        text = raw.decode("utf-8-sig")
-        if _exceeds_json_nesting_depth(text):
-            return None, f"registry nesting exceeds {MAX_JSON_NESTING_DEPTH} levels"
-        return json.loads(text, object_pairs_hook=_pairs_without_duplicate_keys,
-                          parse_constant=_reject_json_constant), None
+        return _decode_document(raw), None
     except (OSError, ValueError, RecursionError) as error:
         return None, str(error)
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--export-v2", action="store_true", help="emit the validated inline compatibility document")
+    args = parser.parse_args()
     document, read_error = load_registry()
     if read_error is not None:
         print(f"capability registry: {read_error}", file=sys.stderr)
@@ -1272,7 +1367,14 @@ def main() -> int:
         for error in errors:
             print(f"- {error}", file=sys.stderr)
         return 1
-    print(f"Capability registry valid ({len(document['capabilities'])} entries)")
+    if args.export_v2:
+        encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        if len(encoded) + 1 > MAX_REGISTRY_BYTES:
+            print("registry exceeds the v2 compatibility limit, use the compact index", file=sys.stderr)
+            return 1
+        sys.stdout.buffer.write(encoded + b"\n")
+    else:
+        print(f"Capability registry valid ({len(document['capabilities'])} entries)")
     return 0
 
 

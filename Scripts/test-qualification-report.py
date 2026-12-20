@@ -155,6 +155,38 @@ class BridgeTests(unittest.TestCase):
         rows[2]["packageSHA256"] = "f"*64
         self.assertFalse(any(r["gaps"] for r in check(report, ["a", "b", "c"])))
 
+    def test_roadmap_cli_expands_dependency_refresh_without_promotion(self):
+        command = [sys.executable, "-B", str(Path(__file__).with_name("qualification-report.py")), "--roadmap"]
+        def inspect(*paths):
+            args = [arg for p in paths for arg in ("--changed", p)]
+            return json.loads(subprocess.check_output(command + args))
+        path = "Sources/Core/EngineRuntime.swift"
+        result = inspect(path, path)
+        self.assertFalse(result["promotion"])
+        self.assertEqual(result["refresh"]["direct"], ["engine_lifecycle"])
+        order = result["refresh"]["reviewOrder"]
+        self.assertEqual(len(order), len(set(order)))
+        self.assertLess(order.index("engine_lifecycle"), order.index("job_system"))
+        self.assertLess(order.index("job_system"), order.index("generic_world_streaming"))
+        self.assertNotIn("heightfield_normal", order)
+        self.assertEqual(inspect()["refresh"]["reviewOrder"], [])
+        unknown = inspect("unmapped.bin")
+        self.assertEqual(unknown["refresh"]["unmappedPathCount"], 1)
+        self.assertEqual(len(unknown["refresh"]["reviewOrder"]), sum(result["counts"].values()))
+        shader = inspect("Shaders/Geometry/Street.metal")["refresh"]
+        self.assertIn("pbr_materials_and_hdr", shader["direct"])
+        self.assertTrue(shader["sharedInput"])
+        self.assertIn("generic_scene_render_snapshots", shader["reviewOrder"])
+        self.assertIn("temporal_reconstruction_and_metalfx", shader["reviewOrder"])
+        self.assertEqual(inspect("Package.swift")["refresh"]["reviewOrder"], shader["reviewOrder"])
+        self.assertTrue(all("maturityLevel" not in family for family in result["families"]))
+        self.assertIn("runtime_reliability", subprocess.check_output(command + ["--table"], text=True))
+        for values in (["../secret"], ["/secret"], ["x"] * 129):
+            result = subprocess.run(command + [a for p in values for a in ("--changed", p)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("secret", result.stdout + result.stderr)
+
     def test_inventory_keeps_scopes_and_pin_pairs_separate(self):
         doc, error = bridge["VALIDATOR"]["load_registry"]()
         self.assertIsNone(error)

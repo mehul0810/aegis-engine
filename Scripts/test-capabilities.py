@@ -7,6 +7,9 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -231,12 +234,123 @@ class CapabilityRegistryTests(unittest.TestCase):
     def test_repository_registry_and_evidence_are_valid(self) -> None:
         self.assertEqual(validator.validate_document(self.document), [])
 
+    def test_v2_qualification_history_is_retained_across_refreshes(self):
+        path = ROOT / "CAPABILITIES.json"
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         "f9aba7c70072c2b8c42619ed9479d8075e8c980cd11901abf9ca3580e1a28b72")
+        legacy, error = validator.load_registry(path)
+        self.assertIsNone(error)
+        for entry in legacy["capabilities"]:
+            if "qualification" in entry:
+                sha = canonical_digest(entry["qualification"])
+                path = validator.INDEX.parent / "qualifications" / (sha + ".json")
+                raw = validator._read_member(ROOT, path, validator.MAX_RECORD_BYTES)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), sha)
+                self.assertEqual(json.loads(raw), entry["qualification"])
+
+    def test_v2_export_is_complete_or_refused(self):
+        output = subprocess.run([sys.executable, "-B", validator.__file__, "--export-v2"], capture_output=True)
+        expected = json.dumps(self.document, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if len(expected) <= validator.MAX_REGISTRY_BYTES:
+            self.assertEqual(output.returncode, 0)
+            self.assertEqual(output.stdout, expected)
+        else:
+            self.assertEqual(output.returncode, 1)
+            self.assertEqual(output.stdout, b"")
+        with patch.object(validator, "MAX_REGISTRY_BYTES", validator.REGISTRY.stat().st_size), \
+             patch.object(sys, "argv", ["validator", "--export-v2"]), patch.object(sys, "stdout") as out, \
+             patch.object(sys, "stderr") as err:
+            self.assertEqual(validator.main(), 1)
+            out.buffer.write.assert_not_called()
+            self.assertIn("v2 compatibility limit", str(err.write.call_args_list))
+
+    def test_index_fails_closed_and_recovers(self):
+        entry = next(c for c in self.document["capabilities"] if "qualification" in c)
+        record = entry["qualification"]
+        digest = canonical_digest(record)
+        raw = (validator.REGISTRY.parent / "qualifications" / (digest + ".json")).read_bytes()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            index = root / validator.INDEX
+            directory = index.parent / "qualifications"
+            directory.mkdir(parents=True)
+            path = directory / (digest + ".json")
+            item = dict(id=entry["id"], maturityLevel=3, qualificationSHA256=digest)
+
+            family = dict(id="scope", issues=[1], relatedCapabilities=[entry["id"]], nextGate="Review")
+
+            def write(*items, families=None):
+                index.write_text(json.dumps(dict(schemaVersion=3, capabilities=items,
+                                                 families=[family] if families is None else families)))
+
+            write(item)
+            with self.assertRaises(FileNotFoundError):
+                validator.load_index(root)
+            for bad in (b"", raw + b" ", b"x" * (validator.MAX_RECORD_BYTES + 1)):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    validator.load_index(root)
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(ValueError):
+                validator.load_index(root)
+            path.unlink()
+            outside = root / "other"
+            outside.write_bytes(raw)
+            path.symlink_to(outside)
+            with self.assertRaises(OSError):
+                validator.load_index(root)
+            path.unlink()
+            path.write_bytes(raw)
+            directory.rename(root / "records")
+            directory.symlink_to(root / "records")
+            with self.assertRaises(OSError):
+                validator.load_index(root)
+            directory.unlink()
+            (root / "records").rename(directory)
+            for change in (dict(id="other"), dict(qualificationSHA256="../bad"),
+                           dict(qualificationSHA256=None), dict(qualification=record), dict(maturityLevel=2)):
+                write(dict(item, **change))
+                with self.assertRaises(ValueError):
+                    validator.load_index(root)
+            write(item, item)
+            with patch.object(validator, "MAX_RECORD_TOTAL_BYTES", 2 * len(raw) - 1):
+                with self.assertRaises(ValueError):
+                    validator.load_index(root)
+            for bad in (b'{"id":1,"id":1}', b'{"n":NaN}', b'[' * 65 + b']' * 65, raw + b"\n"):
+                sha = hashlib.sha256(bad).hexdigest()
+                (directory / (sha + ".json")).write_bytes(bad)
+                write(dict(item, qualificationSHA256=sha))
+                with self.assertRaises(ValueError):
+                    validator.load_index(root)
+            for invalid in ([], [family, family], [dict(family, issues=[True])],
+                            [dict(family, relatedCapabilities=["other"])], [dict(family, relatedCapabilities=[])]):
+                write(item, families=invalid)
+                with self.assertRaises(ValueError):
+                    validator.load_index(root)
+            write(item)
+            restored, families = validator.load_index(root)
+            self.assertEqual(families, [family])
+            self.assertEqual(restored["capabilities"][0]["qualification"], record)
+
     def test_evidence_index_preserves_combined_path_limit_and_containment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / validator.EVIDENCE_INDEX
             path.parent.mkdir(parents=True)
             (root / "proof").touch()
+            for special in ("fifo", "link"):
+                if special == "fifo":
+                    os.mkfifo(path)
+                else:
+                    target = root / "untrusted"
+                    target.write_text('{"scope":["proof"]}')
+                    path.symlink_to(target)
+                errors, paths = [], {}
+                validator._validate_index({"scope": []}, root, errors, paths)
+                self.assertTrue(errors)
+                self.assertFalse(paths)
+                path.unlink()
             def check(data: str) -> list[str]:
                 path.write_text(data, encoding="utf-8")
                 errors: list[str] = []

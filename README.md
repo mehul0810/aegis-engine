@@ -9,7 +9,7 @@ A native macOS game-engine project for Apple Silicon, built around an original, 
 
 ## AI coding tools
 
-AI coding tools can work directly in this repository. [`AGENTS.md`](AGENTS.md) is the canonical instruction source; [`CAPABILITIES.json`](CAPABILITIES.json) lists what exists and its limits; the [AI-compatible development guide](Documentation/architecture/ai-compatible-development.md) describes the current workflow and gaps. The [clean-room consumer](Examples/CleanRoomGame/README.md) tests an exact SwiftPM pin and a small headless route; its candidate-checkout path loads an experimental [scene document](Documentation/development/scene-document.md), resolves a game-owned static mesh, and adapts it to the renderer input contract. No MCP gateway or model service is required. The engine does not yet provide a stable production SDK, project generator, or one-shot game builder, so agents must use the APIs and commands that exist and report unsupported requirements instead of guessing.
+AI coding tools can work directly in this repository. [`AGENTS.md`](AGENTS.md) is the canonical instruction source; [the capability index](Documentation/development/capability-index.json) lists what exists and its limits; the [AI-compatible development guide](Documentation/architecture/ai-compatible-development.md) describes the current workflow and gaps. The [clean-room consumer](Examples/CleanRoomGame/README.md) tests an exact SwiftPM pin and a small headless route; its candidate-checkout path loads an experimental [scene document](Documentation/development/scene-document.md), resolves a game-owned static mesh, and adapts it to the renderer input contract. No MCP gateway or model service is required. The engine does not yet provide a stable production SDK, project generator, or one-shot game builder, so agents must use the APIs and commands that exist and report unsupported requirements instead of guessing.
 
 Games define their own world extent. The current 256 m `StreetPack` bound belongs only to a bundled lab format; it is not an engine-wide map limit. Large worlds still need game-selected streaming and resource budgets, with bounded individual inputs and active work.
 
@@ -106,7 +106,7 @@ The headless benchmark exercises the same simulation and render path, checks tha
 
 ## Code boundaries
 
-See the generated [repository ownership map](Documentation/development/repository-ownership.md) for current SwiftPM targets, their source/resource paths, consumer entry points, supported asset and shader workflows, and empty placeholders. The map is checked against `Package.swift` in CI; the [capability registry](CAPABILITIES.json) describes evidence and maturity limits.
+See the generated [repository ownership map](Documentation/development/repository-ownership.md) for current SwiftPM targets, their source/resource paths, consumer entry points, supported asset and shader workflows, and empty placeholders. The map is checked against `Package.swift` in CI; the [capability registry](Documentation/development/capability-index.json) describes evidence and maturity limits.
 
 Gameplay, authored content, and mission rules should move out of the lab domain as the original game's target takes shape. Do not grow the example scene into engine APIs accidentally.
 

@@ -1,6 +1,6 @@
 # Capability implementation details
 
-Use the exact supported scope, evidence, exclusions and revisions in the [registry](../../CAPABILITIES.json) for qualification. The implementation notes below also cover experimental paths.
+Use the exact supported scope, evidence, exclusions and revisions in the [registry](capability-index.json) for qualification. The implementation notes below also cover experimental paths.
 
 ## bounded_checkpoint_store
 

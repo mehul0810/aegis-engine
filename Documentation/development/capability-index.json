@@ -1,0 +1,1521 @@
+{
+  "schemaVersion": 3,
+  "project": "AEGIS Engine",
+  "worldExtent": {
+    "policy": "game_defined",
+    "engineWideMaximumExtentMeters": null,
+    "meaning": "The engine defines no global map-area or world-coordinate maximum. Each game chooses its world extent and partitioning, subject to its own hardware and content budgets.",
+    "boundedOperations": "Bound each input file, asset, partition, decompression operation, active work set, resident resource budget, and allocation. Local safety limits do not cap the total world extent.",
+    "labFormats": [
+      {
+        "id": "StreetPack",
+        "scope": "laboratory_only",
+        "limits": {
+          "maximumBytes": 32768,
+          "maximumBuildings": 64,
+          "maximumInteriors": 8,
+          "maximumFootprintMeters": 256,
+          "maximumAbsoluteCoordinateMeters": 1024
+        },
+        "evidence": [
+          "Sources/Assets/StreetPack.swift",
+          "Tests/Security/ScenePackTests.swift"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "id": "repository.ai_tool_workflow",
+      "area": "tooling",
+      "summary": "Canonical agent instructions, lightweight tool context files, and an evidence-linked capability registry support direct work in the checkout. A development-only validation lab exposes a shared CLI and AppKit scenario catalog.",
+      "limitations": "No agent gateway, model service, general game generator, or automated cross-tool compatibility matrix is provided. The separate headless driving recipe accepts one bounded objective.",
+      "evidence": [
+        "AGENTS.md",
+        "GEMINI.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": []
+    },
+    {
+      "id": "bounded_checkpoint_store",
+      "area": "assets",
+      "summary": "Two replay bookmarks",
+      "limitations": "Replays a bounded prefix. See qualification.exclusions.",
+      "evidence": [
+        "Scripts/test-snapshot-restart.py",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [],
+      "qualificationSHA256": "f0b74f7905c3bd744c120e9c2a642026ce3eaa2c3f067cbd621fbd1102491a20"
+    },
+    {
+      "id": "external_game_consumer",
+      "area": "tooling",
+      "summary": "Pinned native SwiftPM CLI consumer",
+      "limitations": "No foreground launch, installed app, physical input, upgrade, live save or stable SDK claim. See qualification.exclusions.",
+      "evidence": [
+        "Package.swift",
+        "README.md",
+        "Examples/CleanRoomGame/Package.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "repository.ai_tool_workflow"
+      ],
+      "qualificationSHA256": "5ff01b91325e9ee5133625aa0ebce608033cb78778290bb08497cd70e12909db"
+    },
+    {
+      "id": "engine_lifecycle",
+      "area": "core",
+      "summary": "Offscreen host restart",
+      "limitations": "Synchronous offscreen sessions only. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "16774fc41d1505ed13aefb496eddea4fc90d9f523a018e1ae33b9a40f2f0f75f"
+    },
+    {
+      "id": "resource_accounting_and_residency",
+      "area": "memory",
+      "summary": "Logical reservation accounting",
+      "limitations": "No aggregate ledger for these two owners, GPU retirement, physical residency or pressure guarantee. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Platform/NativeStreetScene.swift",
+        "Sources/Platform/NativeStreetMeshStream.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "engine_lifecycle"
+      ],
+      "qualificationSHA256": "25632e33ab6abb599eb244019018121c82819a867241a580f73601d0772ae253"
+    },
+    {
+      "id": "job_system",
+      "area": "core",
+      "summary": "Queued decode and simulation",
+      "limitations": "One worker and two queue slots. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "55b35429de693ed87e9eeb86a1827f04c93acc9fc7116fa654799eff12138888"
+    },
+    {
+      "id": "entity_component_system",
+      "area": "simulation",
+      "summary": "Persistent sector identities",
+      "limitations": "Authored ground replay only. See qualification.exclusions.",
+      "evidence": [
+        "Tests/Unit/DataLocalityTests.swift",
+        "Samples/NativeWindow/RouteEntity.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math",
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "6747717095b9bdf4d14f3440708df3b854abf971695c3dc43ff646e61728b286"
+    },
+    {
+      "id": "core_math",
+      "area": "core",
+      "summary": "Level 3 scope only. Two 40 tick market crossings with 22 joined 1024x576 presentations, 20/21 and 21/20 sectors, passable floor, monotone travel <=0.4 m and camera <=0.6 m per sample. WorldPosition stores finite Double coordinates. See Documentation/development/capability-details.md#core_math.",
+      "limitations": "The street simulation still uses local coordinates. See Documentation/development/capability-details.md#core_math.",
+      "evidence": [
+        "Sources/Core/Simulation.swift",
+        "Sources/Core/WorldPosition.swift",
+        "Documentation/development/evidence-index.json",
+        "Documentation/development/functional-qualification-2026-12-17.md"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [],
+      "qualificationSHA256": "0f10d21201c38d6e4c3df6608a240cc04ad7f48b8b9a315611fdf35ed058a739"
+    },
+    {
+      "id": "axis_aligned_interior_geometry",
+      "area": "simulation",
+      "summary": "Axis-aligned rooms",
+      "limitations": "No general navigation, rotated interiors or display presentation. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomTraversal.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "6b4ea59fff598a58b2eefa8caacb34e5ddcbcae45ad93c68bec16fb9db68247e"
+    },
+    {
+      "id": "fixed_step_simulation_clock",
+      "area": "core",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Bounded tick catch-up",
+      "limitations": "Dropped time derived from a copy of the live clock. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/FixedStepClock.swift",
+        "Tests/Unit/FixedStepClockTests.swift",
+        "Documentation/adr/0026-configurable-fixed-step-clock.md"
+      ],
+      "dependencies": [],
+      "qualificationSHA256": "889d501ff6ff77382c550bb39465835f737297ff2ed0c70a8b4630283228eb48"
+    },
+    {
+      "id": "static_mesh_and_material_pack",
+      "area": "assets",
+      "summary": "Static v5 multi-range meshes",
+      "limitations": "No other formats, assets or drawable presentation. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Assets/StaticMeshPack.swift",
+        "Sources/Core/SceneMesh.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "a490767f465fd0dfe31bfea29eddda80d8436a8dee0a31e4d2c4e45af86803a9"
+    },
+    {
+      "id": "raw_rgba8_raster",
+      "area": "assets",
+      "summary": "RGBA8 decoding",
+      "limitations": "No color conversion, general image decoder or texture streaming claim. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Assets/RawRGBA8Raster.swift",
+        "Sources/Assets/BoundedAssetFile.swift",
+        "Tests/Security/RawRGBA8RasterTests.swift"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "a6c9e112ddfb4b1a704adc8b6390a720761150c1ab306596540a280a0e9c2696"
+    },
+    {
+      "id": "offline_static_gltf_compiler",
+      "area": "assets",
+      "summary": "Static glTF CLI",
+      "limitations": "Material checks cover pack data. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Assets/StaticMaskPack.swift",
+        "Tests/Rendering/StaticMaterialAlphaV1Tests.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ],
+      "qualificationSHA256": "0823f6ae5e18779c9b61a149d6bb915d41eafee02732b755bb0311eb6de59352"
+    },
+    {
+      "id": "pbr_materials_and_hdr",
+      "area": "rendering",
+      "summary": "Surface strip lighting",
+      "limitations": "Only qualification.supportedScope, subject to qualification.exclusions.",
+      "evidence": [
+        "Sources/Render/ToneMapPass.swift",
+        "Tests/Rendering/ToneMapPassTests.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ],
+      "qualificationSHA256": "f086323037563eb04438492acdf49494abb6f121c96a1283c7106d03d56699b7"
+    },
+    {
+      "id": "screen_space_contact_occlusion",
+      "area": "rendering",
+      "summary": "Depth contact shading",
+      "limitations": "No full-scene lighting quality or visibility guarantee beyond the tested view. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/RouteResolve.swift",
+        "Sources/Render/ScreenSpaceContactOcclusionPass.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "pbr_materials_and_hdr",
+        "render_graph_and_resource_lifetimes"
+      ],
+      "qualificationSHA256": "1a01779503399515f898f81e698998fb9fb61d817132821540289f6732f5ad84"
+    },
+    {
+      "id": "directional_shadows",
+      "area": "rendering",
+      "summary": "Vehicle shadows",
+      "limitations": "Held-out fixed coverage shares rasterizer. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/RouteLighting.swift",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json",
+        "Documentation/development/functional-qualification-2026-12-17.md"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "pbr_materials_and_hdr"
+      ],
+      "qualificationSHA256": "23322b6585bbcfbf0377638b6f82df86653bdc685bdb4248649912ed0a69084a"
+    },
+    {
+      "id": "diffuse_image_based_lighting",
+      "area": "rendering",
+      "summary": "Doorway irradiance",
+      "limitations": "CPU probe study with Metal opening response only. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/RouteLighting.swift",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "pbr_materials_and_hdr"
+      ],
+      "qualificationSHA256": "43327a0afafc290669a518c659016b5fb9b321c69fca75bcd646531b97e108fc"
+    },
+    {
+      "id": "temporal_reconstruction_and_metalfx",
+      "area": "rendering",
+      "summary": "MetalFX jitter and reset",
+      "limitations": "No disocclusion quality, skinned history, interactive frame delivery or 4K claim. See qualification.exclusions.",
+      "evidence": [
+        "Benchmarks/GPU/MetalFXPilot.swift",
+        "Sources/Render/HDRSpatialUpscalePass.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "rigid_motion_vectors"
+      ],
+      "qualificationSHA256": "1adc353a0319123ca9e02724a842585afb5683874ee95090629288f1a79c910f"
+    },
+    {
+      "id": "generic_world_streaming",
+      "area": "world",
+      "summary": "Staged sector window",
+      "limitations": "Ground only. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Core/WorldSectorWindow.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "large_world_position_math",
+        "job_system",
+        "entity_component_system",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "de8773297c8fdeeeb85df5a32afbea41bcd97e95df3a4d38d5a213a6ecc3cff2"
+    },
+    {
+      "id": "large_world_position_math",
+      "area": "world",
+      "summary": "Distant sector return",
+      "limitations": "No collision, camera motion or presentation proof. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomPersistence.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "e843d7414e15a974efefc788e8fcb29d6010c43fb925392dacf1c5baaee3ece9"
+    },
+    {
+      "id": "bounded_metal_cube_array_upload",
+      "area": "rendering",
+      "summary": "Cube slots and mips",
+      "limitations": "No streaming or atomic replacement. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomProbes.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "51ab82fd7029ed201ae386a7090a02a211c739d99320028cae6936b4174252e8"
+    },
+    {
+      "id": "queued_hdr_lighting_lookup",
+      "area": "lighting",
+      "summary": "Queued lighting lookup",
+      "limitations": "No cross-queue synchronization, specular quality or display claim. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomLookup.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "f1c84e7d58642d63d978ca23a1f351c12a299820f0bfcc04051edc2b5e6fec2c"
+    },
+    {
+      "id": "rectangular_opening_diffuse_visibility",
+      "area": "lighting",
+      "summary": "Rectangular aperture",
+      "limitations": "No general indirect lighting or interior coverage. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomOpening.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "97f010f89bfa0bb71501fafb58087d363a8235e6c288fa04d452ffeba1786f01"
+    },
+    {
+      "id": "camera_occluder_local_origin",
+      "area": "camera",
+      "summary": "Rebased camera occlusion",
+      "limitations": "Harness supplies extra rays and shifts. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/FollowCamera.swift",
+        "Tests/Unit/FollowCameraTests.swift"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "1dd1a790377e224490bacb4de67d71a2282762a2a2817372fd971690d85464a3"
+    },
+    {
+      "id": "heightfield_normal",
+      "area": "geometry",
+      "summary": "Tile seam normals",
+      "limitations": "No streaming or arbitrary seams. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/HeightfieldNormal.swift",
+        "Tests/Unit/HeightfieldNormalTests.swift",
+        "Sources/Core/HeightfieldTile.swift",
+        "Tests/Unit/HeightfieldTileTests.swift"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "030607cfc381f3fc20e12f1cbda3fd9b30a1c5cc0ae7085749c68c08138cb7ec"
+    },
+    {
+      "id": "damped_response3",
+      "area": "motion",
+      "summary": "Damped target response",
+      "limitations": "Harness probes live gaze state. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/DampedResponse3.swift",
+        "Tests/Unit/DampedResponse3Tests.swift"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math"
+      ],
+      "qualificationSHA256": "59a5c3575ab7c1c8672be8c5238c7cd67988d0e80fbe4a19b771bf3e8f658f1a"
+    },
+    {
+      "id": "skeletal_animation_runtime",
+      "area": "motion",
+      "summary": "Two-bone curb correction",
+      "limitations": "No presented animation, general skeletal runtime, skinning quality or crowd claim. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/Skeleton.swift",
+        "Sources/Core/SkinBinding.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math",
+        "entity_component_system"
+      ],
+      "qualificationSHA256": "104f58fdb7e7eebead234df000953656f26f69701dd537e6bb0ec72fc268ad1b"
+    },
+    {
+      "id": "production_physics",
+      "area": "simulation",
+      "summary": "Box-floor traversal",
+      "limitations": "No capsule, cooked terrain, capacity exhaustion, dense-contact, cross-platform or crash-resistance claim. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Sources/Physics/Swift/PhysicsWorld.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "core_math",
+        "job_system"
+      ],
+      "qualificationSHA256": "2654a9c0879a92315f258bd0e009d858ac5795dd2c04ab209a8b2a5ded7f8863"
+    },
+    {
+      "id": "platform_capability_detection",
+      "area": "platform",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Native device report",
+      "limitations": "Injected logical budget only. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomSelection.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [],
+      "qualificationSHA256": "ba3878353f77eac00243fea6b4a96fc6b383b473d79551c6309dad426db8e0d7"
+    },
+    {
+      "id": "render_graph_and_resource_lifetimes",
+      "area": "rendering",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Level 3 scope only. Direct and scheduled vehicle draws match exactly through 640, 512 and 640 pixel widths, three ordered positive presentation timestamps. The street paths retain their bounded pass plans. See Documentation/development/capability-details.md#render_graph_and_resource_lifetimes.",
+      "limitations": "The generic schedule supports one color and depth attachment and a same-format copy to a caller-owned destination. See Documentation/development/capability-details.md#render_graph_and_resource_lifetimes.",
+      "evidence": [
+        "Sources/Platform/NativeStreetPassEncoder.swift",
+        "Tests/Rendering/NativeStreetPassEncoderTests.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "b00e7f51e4d61928a533c5fd77b2052ff4bc5df86d14ea226c6676f44c300cb6"
+    },
+    {
+      "id": "generic_scene_render_snapshots",
+      "area": "rendering",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Vehicle snapshots",
+      "limitations": "Offscreen vehicle study only. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Render/BoxSceneSnapshot.swift",
+        "Sources/Render/SceneMeshResourceTable.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "core_math",
+        "entity_component_system"
+      ],
+      "qualificationSHA256": "eb0e66e6a13b1a6da1d419cf2cc93c64c5e048967064557dcfe24a95ca30d993"
+    },
+    {
+      "id": "material_registry_and_multi_material_assets",
+      "area": "assets",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Shared material replacement",
+      "limitations": "Offscreen renderer generations, mesh-local handles. See qualification.exclusions.",
+      "evidence": [
+        "Tests/Rendering/StreamedPipelineTests.swift",
+        "Documentation/development/streamed-pipeline-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "static_mesh_and_material_pack"
+      ],
+      "qualificationSHA256": "d86e8ba24430a07a494e3fcbf6147a6e512d93d7fbdf146d86931e3b0a39bd29"
+    },
+    {
+      "id": "production_asset_pipeline",
+      "area": "assets",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Static authored export",
+      "limitations": "Material checks cover pack data. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomRoute.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "offline_static_gltf_compiler",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "240edfc150b9c4d77e165e7795a60534464de44bb902a172d58b651a5b1cf1ab"
+    },
+    {
+      "id": "specular_image_lighting_and_reflections",
+      "area": "rendering",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Planar wet-road reflection",
+      "limitations": "No general specular IBL, arbitrary HDR, rough metal or ray tracing claim. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Documentation/adr/0018-prefiltered-probe-evaluation.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "pbr_materials_and_hdr",
+        "render_graph_and_resource_lifetimes"
+      ],
+      "qualificationSHA256": "0f7240d9005fe321dea067b59ce3fcbdca0cb2cfc186f68c913c479a3a41eb77"
+    },
+    {
+      "id": "gpu_visibility_and_lod",
+      "area": "rendering",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "GPU indirect culling",
+      "limitations": "No image equivalence claim for reduced detail, hidden-surface guarantees or measured speedup. See qualification.exclusions.",
+      "evidence": [
+        "Tests/Rendering/ClusterLODTests.swift",
+        "Samples/NativeWindow/RoomVisibility.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "render_graph_and_resource_lifetimes"
+      ],
+      "qualificationSHA256": "f041940a7913431cdd099db315902996dcb957a50ea606762accadebe365fb67"
+    },
+    {
+      "id": "rigid_motion_vectors",
+      "area": "rendering",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Rigid vehicle history",
+      "limitations": "No visible presentation, skinned vectors, arbitrary disocclusion or motion quality qualification. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Render/StreetRigidFixture.swift",
+        "Sources/Render/RegisteredMeshMotionDiagnostic.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "core_math"
+      ],
+      "qualificationSHA256": "d2a152a51dd09e16400298c07f7980f604541404bfe0c7d0a4acdb5bd3dbbddc"
+    },
+    {
+      "id": "visual_quality_assurance",
+      "area": "tooling",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Paired SDR replays",
+      "limitations": "Offscreen exact replay comparison only. See qualification.exclusions.",
+      "evidence": [
+        "Scripts/test-route-captures.py",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json",
+        "Documentation/development/functional-qualification-2026-12-17.md"
+      ],
+      "dependencies": [],
+      "qualificationSHA256": "bf72e06b8a58682bcbb4eb8909eadb1b7ef068a3daa0b05df4611874c52714bc"
+    },
+    {
+      "id": "ai_programmatic_game_workflow",
+      "area": "tooling",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "Repository instructions support direct coding-agent work with shell, SwiftPM and Git. See Documentation/development/capability-details.md#ai_programmatic_game_workflow.",
+      "limitations": "Only one engine-owned driving example and one integer objective are supported. See Documentation/development/capability-details.md#ai_programmatic_game_workflow.",
+      "evidence": [
+        "AGENTS.md",
+        "Documentation/architecture/ai-compatible-development.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "repository.ai_tool_workflow",
+        "external_game_consumer"
+      ],
+      "nextGate": "Inspect visible native presentation and resize on Apple Silicon, document a representative material/residency workflow, then run an independent coding-agent exercise from a fresh checkout pinned to a reviewed revision.",
+      "technicalDebt": "The generated gameplay example consumes a single static marker. The separate scene candidate has no animated lifecycle, general editor or asset residency workflow.",
+      "securityRisks": "Generated content remains untrusted. Keep scene files bounded, resolve assets under game-owned path policy, and never execute scene content.",
+      "performanceBottlenecks": "Two cached-dependency builds and edit timings are documented for the recipe. Representative clean-machine task time and diagnostic-repair baselines remain open.",
+      "hardwareValidationGaps": "A candidate-checkout 320×180 same-frame readback passed on one Apple M1 Max with one instance and one draw. Visible native presentation, resize interaction, representative authored content, and independent-agent game iteration remain unverified."
+    },
+    {
+      "id": "hardware_adaptive_quality",
+      "area": "performance",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Survey quality reduction",
+      "limitations": "Serial offscreen feedback only. See qualification.exclusions.",
+      "evidence": [
+        "Sources/Core/QualityProfileAdvisor.swift",
+        "Tests/Unit/QualityProfileAdvisorTests.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "platform_capability_detection",
+        "resource_accounting_and_residency"
+      ],
+      "qualificationSHA256": "53d24776ce8a9c64c17d1d9eb997ccc7339bf6255f035cca7bb57ffe8a11d71a"
+    },
+    {
+      "id": "environment_simulation",
+      "area": "world",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Shower and surface state",
+      "limitations": "No audio synchronization, general climate model, long-session precision or physical presentation. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/RoomWeatherReplay.swift",
+        "Tests/Rendering/WeatherConsumerTests.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [],
+      "qualificationSHA256": "e1ef03309eb64d2682ff5317eebf6c98b2ee42308371aba0fa8cfb489f5f8508"
+    },
+    {
+      "id": "snapshot_working_set",
+      "area": "platform",
+      "summary": "Target heap resize",
+      "limitations": "Offscreen vehicle study only. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/ContinuityRoute.swift",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "resource_accounting_and_residency",
+        "generic_scene_render_snapshots"
+      ],
+      "qualificationSHA256": "c57fa049680db60c59855eb74a264d0d8ad4e04ee92688187a6278c494e3b1c7"
+    },
+    {
+      "id": "heightfield_tiles",
+      "area": "geometry",
+      "summary": "Mountain tile seam",
+      "limitations": "Indexed mesh and CPU floor queries only. See qualification.exclusions.",
+      "evidence": [
+        "Tests/Rendering/ReliefVolumeTests.swift",
+        "Sources/Render/ReliefProfile.swift",
+        "Documentation/development/evidence-index.json",
+        "Documentation/development/functional-qualification-2026-12-17.md"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "heightfield_normal"
+      ],
+      "qualificationSHA256": "8876ccdf0a327f084c28d7540580ae5f85d20818f8a748239f3e3db88fcfc2de"
+    },
+    {
+      "id": "snapshot_local_lights",
+      "area": "lighting",
+      "summary": "Local light selection",
+      "limitations": "Offscreen test renderer only. See qualification.exclusions.",
+      "evidence": [
+        "Samples/NativeWindow/RouteInterior.swift",
+        "Documentation/development/snapshot-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "generic_scene_render_snapshots"
+      ],
+      "qualificationSHA256": "f535fc53cdc313e85c03e4517b0624c85ad680a6d52d161554dd159fd139a989"
+    },
+    {
+      "id": "snapshot_atmosphere",
+      "area": "atmosphere",
+      "summary": "Lowland atmosphere",
+      "limitations": "Consumer shader, outdoor exposure and homogeneous lowland haze only. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/relief-volume.md",
+        "Documentation/development/room-route.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "dependencies": [
+        "generic_scene_render_snapshots",
+        "environment_simulation"
+      ],
+      "qualificationSHA256": "571401fd5b2866b716c61925f8f7894263a5f80cb953c61a471d63a9792bc57f"
+    },
+    {
+      "id": "native_snapshot_input",
+      "area": "input",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The generic snapshot host optionally collects keyboard and extended gamepad transitions for game-owned action bindings. See Documentation/development/capability-details.md#native_snapshot_input.",
+      "limitations": "Up to four extended controllers and 256 queued events per drain. See Documentation/development/capability-details.md#native_snapshot_input.",
+      "evidence": [
+        "Sources/Core/ActionInput.swift",
+        "Sources/Platform/NativeSceneInput.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "engine_lifecycle"
+      ]
+    },
+    {
+      "id": "native_snapshot_overlay",
+      "area": "ui",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "DialoguePlayback supplies branching caption timing, interrupted cursors and validated choice references to game-owned overlays. See Documentation/development/capability-details.md#native_snapshot_overlay.",
+      "limitations": "The menu stack supports eight levels with twelve rows per page and text scaling up to 150%. See Documentation/development/capability-details.md#native_snapshot_overlay.",
+      "evidence": [
+        "Tests/Rendering/DialoguePlaybackTests.swift",
+        "Sources/Core/DialoguePlayback.swift",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "engine_lifecycle"
+      ]
+    },
+    {
+      "id": "gameplay_sdk_and_audio",
+      "area": "gameplay",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Interaction and audio",
+      "limitations": "No device playback, streaming, new spatial mixer or general SDK validation. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/runtime-probe.md",
+        "Documentation/development/local-peer-session.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "engine_lifecycle",
+        "entity_component_system"
+      ],
+      "qualificationSHA256": "13b9415968ca5622c91a023f84adcf0455078d21c96d3f9b2eff175227f4ad94"
+    },
+    {
+      "id": "skeletal_skinning_and_character_animation",
+      "area": "motion",
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "summary": "The separate rig check can pause one take and export one 640 by 360 sRGB PNG from an independent camera. See Documentation/development/capability-details.md#skeletal_skinning_and_character_animation.",
+      "limitations": "The bounded rig pack and headless Blender exporter cover one linear rig and sampled timeline. See Documentation/development/capability-details.md#skeletal_skinning_and_character_animation.",
+      "evidence": [
+        "Samples/NativeWindow/RouteRig.swift",
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "skeletal_animation_runtime",
+        "core_math",
+        "entity_component_system",
+        "production_asset_pipeline"
+      ]
+    },
+    {
+      "id": "production_interactive_4k60_m1_max",
+      "area": "performance",
+      "maturityLevel": 1,
+      "maturity": "experimental",
+      "summary": "The experimental native-resolution control renders two 32-tick sessions at 3840×2160 offscreen, checks scheduled output against direct and replay hashes, and measures serial timings, separate sampled memory peaks and thermal states. See Documentation/development/capability-details.md#production_interactive_4k60_m1_max.",
+      "limitations": "The measured panel is 3456×2234. See Documentation/development/capability-details.md#production_interactive_4k60_m1_max.",
+      "evidence": [
+        "Documentation/development/first-game-gate.md",
+        "Documentation/architecture/charter.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "dependencies": [
+        "hardware_adaptive_quality",
+        "render_graph_and_resource_lifetimes",
+        "visual_quality_assurance"
+      ]
+    },
+    {
+      "id": "qualified_technique_discovery_contract",
+      "area": "core",
+      "maturityLevel": 3,
+      "maturity": "production_validated",
+      "summary": "Evidence-based draw selection",
+      "limitations": "Offscreen session measurements only. See qualification.exclusions.",
+      "evidence": [
+        "Documentation/development/room-route.md",
+        "Samples/NativeWindow/RoomSelection.swift",
+        "Documentation/development/evidence-index.json",
+        "Documentation/development/functional-qualification-2026-12-17.md"
+      ],
+      "dependencies": [
+        "platform_capability_detection"
+      ],
+      "qualificationSHA256": "8e4d7467e6e12059dd8ae8917af8033233d59d9bc4f5ab60257587d536efc70f"
+    },
+    {
+      "id": "phase_ordered_event_dispatch",
+      "area": "core",
+      "summary": "PhaseEvents dispatches bounded inline event slots through physics, gameplay, then presentation callbacks. A pinned Monsoon test routes a Jolt sensor contact through a room objective to game audio.",
+      "limitations": "Single-owner synchronous dispatcher; only test-harness integration is verified. Dynamic payloads and closure captures are caller-bounded. No live-loop, multithreaded ordering, allocator-call instrumentation, device audio, physical presentation, or Level 3 claim.",
+      "evidence": [
+        "Sources/Core/PhaseEvents.swift",
+        "Tests/Unit/PhaseEventsTests.swift",
+        "Documentation/development/phase-ordered-events.md",
+        "Documentation/development/evidence-index.json"
+      ],
+      "maturityLevel": 2,
+      "maturity": "integrated",
+      "dependencies": [
+        "production_physics",
+        "gameplay_sdk_and_audio"
+      ]
+    }
+  ],
+  "maturityScale": [
+    {
+      "level": 0,
+      "name": "planned"
+    },
+    {
+      "level": 1,
+      "name": "experimental"
+    },
+    {
+      "level": 2,
+      "name": "integrated"
+    },
+    {
+      "level": 3,
+      "name": "production_validated"
+    },
+    {
+      "level": 4,
+      "name": "release_ready"
+    }
+  ],
+  "implementationRoadmap": [
+    {
+      "id": "core_runtime_and_resource_contracts",
+      "priority": "P0",
+      "dependencies": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency",
+        "job_system",
+        "core_math",
+        "snapshot_working_set"
+      ],
+      "nextGate": "Measure startup, in-flight work, and teardown in the native lab. Define resource lifetime contracts for generic scene and pass submission using the bounded native frame slots as a consumer reference.",
+      "technicalDebt": "One Core contract owns the street driver; multiple subsystem ordering, resource budgets, and asynchronous teardown policy remain open.",
+      "securityRisks": "Unbounded queued work or hidden ownership can retain resources or consume memory; validate configuration before allocation.",
+      "performanceBottlenecks": "No baseline currently separates setup, simulation, submission, and teardown cost for a shared lifecycle.",
+      "hardwareValidationGaps": "Repeated startup, rendered frame parity and release of host ownership have a Metal test. A physical Metal test gates a command through close and completion. Native admission tests reject tickets issued by another driver. Long-duration process footprint, native window teardown with overlapping frames and memory-pressure profiles remain open.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Sources/Platform/NativeStreetApp.swift",
+        "Sources/Core/EngineRuntime.swift",
+        "Tests/Unit/EngineRuntimeTests.swift",
+        "Documentation/development/roadmap-preservation-notes.md"
+      ]
+    },
+    {
+      "id": "render_graph_and_scene_submission",
+      "priority": "P0",
+      "dependencies": [
+        "render_graph_and_resource_lifetimes",
+        "generic_scene_render_snapshots",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Use the native gallery contract in an independent pinned consumer with representative original scene content. Verify window output, programmatic controls, resize and resource measurements. See Documentation/development/roadmap-preservation-notes.md.",
+      "technicalDebt": "StreetRenderer owns a fixed hand-authored pass sequence and large renderer-specific scene inputs.",
+      "securityRisks": "Graph-provided dimensions, formats, and pass counts must be validated before resource creation; reject cycles and overflow.",
+      "performanceBottlenecks": "Extra graph indirection or transient copies could increase CPU encode time and tile-memory traffic.",
+      "hardwareValidationGaps": "No graph-based versus current-path equal-workload capture on Metal hardware.",
+      "evidence": [
+        "Sources/Render/SceneSnapshotRenderer.swift",
+        "Sources/Render/SceneSnapshotMaterialTexturePolicy.swift",
+        "Sources/Render/MaterialMipChain.swift",
+        "Shaders/Geometry/Street.metal",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Tests/Rendering/MaterialMipChainTests.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Sources/Render/SceneSnapshotRenderTargetSet.swift",
+        "Sources/Render/SceneSnapshotRenderTargetResidencyBudget.swift",
+        "Sources/Render/RenderGraphPlan.swift",
+        "Sources/Render/RenderGraphTextureResources.swift",
+        "Benchmarks/GPU/SceneSnapshotReference.swift",
+        "Scripts/snapshot-metallib.py",
+        "Scripts/test-snapshot-metallib.py",
+        "Documentation/adr/0135-versioned-scene-snapshot-material-mip-policy.md"
+      ]
+    },
+    {
+      "id": "reusable_assets_and_materials",
+      "priority": "P0",
+      "dependencies": [
+        "production_asset_pipeline",
+        "material_registry_and_multi_material_assets",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Run the measured asset pipeline on an original representative vehicle or building and verify it in the native consumer. Compare registered mesh setup phases and measure physical residency before extending renderer-local texture sharing to streamed assets and managed ownership. See Documentation/development/roadmap-preservation-notes.md.",
+      "technicalDebt": "V8 is a bootstrap pack; the compiler omits general production formats, compressed texture delivery, LOD, animation, incremental builds, and provenance. Finite Float glTF normalTexture.scale remains material data in V6–V8 JSON and sectioned binary V3–V5; the bounded core emissiveFactor selects V7 JSON, binary V4 and compact binary V3 only when nonzero, while scalar KHR_materials_clearcoat factors select V8 JSON, binary V5 and compact binary V4. Zero-feature assets preserve their older output versions. Clearcoat maps and additional extension inputs remain unsupported. Values outside documented factor ranges and out-of-Float-range normal strengths remain unsupported. Binary V1–V5 plus JSON V1–V8 remain readable. The current container is still one mesh with no cross-file material/image sharing, compression, LOD, animation, incremental build graph, or provenance manifest. The 16 MiB format and 256 MiB standard renderer budgets are engineering bounds, not a production asset pipeline or measured residency target.",
+      "securityRisks": "Untrusted asset parsing, numeric overflow, oversized tables, path traversal, and decompression amplification remain central risks.",
+      "performanceBottlenecks": "A matched synthetic report covers compile, decode, size, renderer startup, registered mesh setup phases and offscreen draws. The same report samples process footprint and Metal allocation through startup, draw and teardown. Representative asset costs and resource attribution remain open.",
+      "hardwareValidationGaps": "An original synthetic storefront passed deterministic compilation, asset memory sampling and two offscreen views in a pinned native consumer. On arm64 macOS 27.0.1 with Apple M1 Max, an exact pinned predecessor consumer verified ABI 5 source/staged Metal pixel parity across three 64x64 BGRA8 sRGB readbacks (SHA-256 5b057ab0da42fd6227c2763eeca131e6bbc3d7431fcf618cd89a7c408ba38f87); missing library, manifest, digest-mismatch and ABI-mismatch states recovered through source fallback with emissive pixels. These are synthetic visual-path checks only. Representative original-art views, visible native presentation, and isolated material-cost comparisons remain open. Emissive light transport is unsupported. No representative cleared vehicle/building asset has a complete compile-to-visible-runtime acceptance route.",
+      "evidence": [
+        "Sources/Assets/GLTFStaticMeshCompiler.swift",
+        "Benchmarks/GPU/AssetPipelineReport.swift",
+        "Scripts/generate-storefront-fixture.py",
+        "Samples/PinnedScene/Sources/PinnedScene/PlayCapture.swift",
+        "Documentation/development/static-mesh.md",
+        "Tests/Rendering/GLTFStaticMeshCompilerTests.swift",
+        "Sources/Assets/StaticMeshBinaryPack.swift",
+        "Sources/Assets/StaticMeshPack.swift",
+        "Tests/Security/StaticMeshBinaryPackTests.swift",
+        "Benchmarks/GPU/StaticMeshFormatReference.swift",
+        "Documentation/adr/0063-bounded-binary-static-mesh-pack.md",
+        "Documentation/adr/0070-versioned-1024-pixel-static-mesh-textures.md",
+        "Tests/Rendering/MaterialMipChainTests.swift",
+        "Documentation/adr/0177-bounded-gltf-normal-strength.md",
+        "Documentation/adr/0178-versioned-runtime-normal-strength.md",
+        "Documentation/adr/0180-bounded-gltf-clearcoat-reference.md"
+      ]
+    },
+    {
+      "id": "production_render_quality",
+      "priority": "P0",
+      "dependencies": [
+        "render_graph_and_resource_lifetimes",
+        "pbr_materials_and_hdr",
+        "directional_shadows",
+        "diffuse_image_based_lighting",
+        "specular_image_lighting_and_reflections",
+        "snapshot_atmosphere",
+        "snapshot_local_lights"
+      ],
+      "nextGate": "Find a specular candidate that passes the frozen 48-case arbitrary-HDR smooth-metal oracle at a plausible per-pixel budget, then implement GPU proposal generation, compare matched full-path GPU costs in a representative combined scene, produce reference images, and inspect the native sample before considering renderer integration.",
+      "technicalDebt": "Current lighting and material paths are opt-in lab references. The frozen issue #7 oracle converges on 48 synthetic cases, but NDF-GGX and visible-normal MIS retain 15/384 and 9/384 shifted misses at 1,024 samples per proposal. The optional M1 Max Metal profile evaluates CPU-precomputed samples only; it is not a GPU proposal or runtime implementation. Authored panorama validation, specular probe residency/blending, representative automatic exposure, and calibrated production color remain open.",
+      "securityRisks": "Bound probe dimensions, mip chains, sample counts, and GPU allocation before upload or dispatch.",
+      "performanceBottlenecks": "No combined representative scene captures for shader cost, bandwidth, overdraw, temporal stability, or residency. The 320x180 M1 Max probe measures only BRDF and bilinear environment lookup over precomputed samples; its seven-run 512-sample medians were 4.25–4.28 ms and excluded proposal generation, upload, scene work, and temporal processing.",
+      "hardwareValidationGaps": "The synthetic Metal profile does not prove a moving authored environment on the native display, 4K frame headroom, or visual transitions with diffuse, local light, shadows and exposure. Authored HDR input and production-scene acceptance remain untested.",
+      "evidence": [
+        "Documentation/architecture/render-capability-audit.md",
+        "Documentation/architecture/render-roadmap.md",
+        "PERFORMANCE.md",
+        "Benchmarks/GPU/ArbitraryHDRImportanceReport.swift",
+        "Scripts/test-ibl-hdr-importance.py",
+        "Documentation/adr/0072-arbitrary-hdr-specular-mis-reference.md",
+        "Documentation/adr/0091-held-out-hdr-specular-gate.md",
+        "Scripts/test-ibl-hdr-heldout.py",
+        "Documentation/development/heldout-hdr-specular-reference.svg"
+      ]
+    },
+    {
+      "id": "hardware_adaptive_runtime",
+      "priority": "P0",
+      "dependencies": [
+        "platform_capability_detection",
+        "hardware_adaptive_quality",
+        "resource_accounting_and_residency"
+      ],
+      "nextGate": "Complete three matching warmed, visible current_device runs on a pinned workload. Bind accepted thresholds to its actual device, OS and display. Compare fixed and adaptive requests with the same visual floor, including recovery and fallback.",
+      "technicalDebt": "A bounded platform-neutral JSONL-to-CSV frame-ledger producer joins route-frame render submissions to presentation callbacks and retains source, hardware and workload digests. A package-only native replay entry point owns the session and window through timed closeout. The synthetic 60 Hz streamed sector trace binds nominal input steps and route digest before launch, and a capture-only diagnostic detects draw-clock drift. Live input alignment, paired internal/output pixel readbacks and a runtime quality selector remain open.",
+      "securityRisks": "System telemetry must avoid personal data and must not become an unvalidated configuration source.",
+      "performanceBottlenecks": "No repeatable quality-tier workload links CPU/GPU time, display cadence, thermal state, and resource pressure.",
+      "hardwareValidationGaps": "No complete physical capture has passed the evidence contract. Verify each claimed configuration independently. M1 Max 4K/60 remains a separate reference goal.",
+      "evidence": [
+        "Sources/Platform/NativeStreetApp.swift",
+        "Sources/Platform/NativeHardwareReport.swift",
+        "Sources/Platform/NativeFrameDiagnosticCaptureSession.swift",
+        "Samples/NativeWindow/SectorRouteReplayTrace.swift",
+        "Tests/Rendering/NativeFrameDiagnosticCollectorTests.swift",
+        "Tests/Rendering/NativeHardwareReportTests.swift",
+        "Scripts/report-physical-mac-captures.py",
+        "Scripts/test-report-physical-mac-captures.py",
+        "Scripts/produce-physical-mac-frame-ledger.py",
+        "Scripts/test-physical-mac-frame-ledger.py",
+        "Tests/Fixtures/PhysicalMacFrameLedger/synthetic-events.jsonl",
+        "Documentation/development/physical-mac-frame-ledger.md",
+        "Documentation/development/physical-mac-capture.schema.json",
+        "Documentation/development/physical-mac-performance-capture.md",
+        "Documentation/architecture/charter.md",
+        "Documentation/development/first-game-gate.md"
+      ]
+    },
+    {
+      "id": "game_defined_world_and_streaming",
+      "priority": "P0",
+      "dependencies": [
+        "large_world_position_math",
+        "generic_world_streaming",
+        "job_system",
+        "entity_component_system",
+        "resource_accounting_and_residency",
+        "heightfield_tiles"
+      ],
+      "nextGate": "Observe the distinct-mesh route in visible play and capture physical residency and hitches. Use representative content to validate staged uploads and multiple frame submissions.",
+      "technicalDebt": "The synchronous window uses WorldPosition. The street fixture still owns local bounds and fixed procedural road assumptions.",
+      "securityRisks": "Sector archives and assets require strict per-input bounds, checked arithmetic, path validation, and decompression budgets.",
+      "performanceBottlenecks": "A headless route matches peak logical residency across 500 m and 500 km fixtures. Physical residency and streaming hitch baselines remain open.",
+      "hardwareValidationGaps": "No visible native route traverses a stream boundary while demonstrating bounded memory and stable frame pacing.",
+      "evidence": [
+        "Sources/Core/WorldPosition.swift",
+        "Sources/Assets/StreetPack.swift",
+        "Documentation/architecture/runtime-plan.md",
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Scripts/run-clean-room-candidate.py",
+        "Tests/Rendering/SceneSnapshotRendererTests.swift",
+        "Sources/Core/RenderSceneSnapshot.swift",
+        "Sources/Render/SceneSnapshotSubmissionPlan.swift",
+        "Documentation/development/roadmap-preservation-notes.md"
+      ]
+    },
+    {
+      "id": "animation_physics_and_gameplay",
+      "priority": "P1",
+      "dependencies": [
+        "skeletal_animation_runtime",
+        "production_physics",
+        "gameplay_sdk_and_audio",
+        "entity_component_system"
+      ],
+      "nextGate": "Export an original representative actor through the bounded Blender path and verify it in visible play. Profile pose and deformation cost and establish asset compatibility before supporting multiple independent actors.",
+      "technicalDebt": "The lab player is a placeholder and movement/collision are not a production character or vehicle physics system.",
+      "securityRisks": "Untrusted rig hierarchies and weights need bounded joint counts, finite transforms, cycle detection, and checked buffer ranges.",
+      "performanceBottlenecks": "No animation/physics cost baseline across active and dormant entities.",
+      "hardwareValidationGaps": "No production rig or representative interactive character and vehicle routes have been validated.",
+      "evidence": [
+        "Documentation/architecture/runtime-plan.md",
+        "Documentation/architecture/charter.md",
+        "Documentation/development/roadmap-preservation-notes.md"
+      ]
+    },
+    {
+      "id": "ai_native_game_creation",
+      "priority": "P0",
+      "dependencies": [
+        "repository.ai_tool_workflow",
+        "external_game_consumer",
+        "ai_programmatic_game_workflow",
+        "visual_quality_assurance"
+      ],
+      "nextGate": "Exercise an independent coding agent building, testing, and packaging an original playable project using the pinned sample as a reference.",
+      "technicalDebt": "The standalone sample has a local schema, headless inspection, and a deterministic objective check. A general project template, distribution packaging, and independent-agent production trial are still open.",
+      "securityRisks": "Generated content and scripts are untrusted; avoid implicit code execution and keep workspace paths, subprocesses, and asset inputs constrained.",
+      "performanceBottlenecks": "No measured clean-room task completion time, build iteration time, or diagnostic-repair cycle baseline.",
+      "hardwareValidationGaps": "No independent coding agent has completed and inspected a game in a clean external project checkout.",
+      "evidence": [
+        "AGENTS.md",
+        "Documentation/architecture/ai-compatible-development.md",
+        "Documentation/architecture/runtime-plan.md",
+        "Examples/CleanRoomGame/Package.swift",
+        "Examples/CleanRoomGame/Sources/CleanRoomGame/main.swift",
+        "Examples/SceneDocumentConsumer/main.swift",
+        "Examples/SceneDocumentConsumer/scene-v1.json",
+        "Examples/SceneDocumentConsumer/mesh-9.json",
+        "Scripts/run-clean-room-candidate.py",
+        "Scripts/test-clean-room-consumer.py",
+        ".github/workflows/verify.yml",
+        "Documentation/development/roadmap-preservation-notes.md"
+      ]
+    },
+    {
+      "id": "automated_game_and_visual_acceptance",
+      "priority": "P1",
+      "dependencies": [
+        "visual_quality_assurance",
+        "ai_programmatic_game_workflow",
+        "external_game_consumer"
+      ],
+      "nextGate": "Expose one deterministic executable route with virtual input, structured game-state checkpoints, image capture, and source/build/hardware identity in its report.",
+      "technicalDebt": "Current tests cover units and synthetic GPU readbacks, not complete gameplay or independent visual acceptance.",
+      "securityRisks": "Test assets and game-process commands require workspace isolation and bounded runtime, inputs, and output capture.",
+      "performanceBottlenecks": "No stable route-based CPU/GPU/frame-time and memory comparison report.",
+      "hardwareValidationGaps": "Native presentation, full gameplay and image review are not joined in one reproducible test.",
+      "evidence": [
+        "TESTING.md",
+        "Documentation/development/first-game-gate.md",
+        "Documentation/architecture/render-capability-audit.md"
+      ]
+    }
+  ],
+  "families": [
+    {
+      "id": "runtime_reliability",
+      "issues": [
+        4,
+        13,
+        75,
+        77,
+        95,
+        100,
+        147
+      ],
+      "relatedCapabilities": [
+        "engine_lifecycle",
+        "resource_accounting_and_residency",
+        "job_system",
+        "entity_component_system",
+        "core_math",
+        "fixed_step_simulation_clock",
+        "phase_ordered_event_dispatch",
+        "production_physics"
+      ],
+      "nextGate": "Contain native startup and scratch failures, then verify concurrent contacts, full teardown and restart."
+    },
+    {
+      "id": "security",
+      "issues": [
+        1,
+        6,
+        33,
+        147
+      ],
+      "relatedCapabilities": [
+        "raw_rgba8_raster",
+        "bounded_checkpoint_store"
+      ],
+      "nextGate": "Fuzz supported parsers, verify package provenance and exercise cancellation, corruption and denied access."
+    },
+    {
+      "id": "asset_lifecycle",
+      "issues": [
+        6,
+        55,
+        101,
+        145,
+        151
+      ],
+      "relatedCapabilities": [
+        "production_asset_pipeline",
+        "offline_static_gltf_compiler",
+        "static_mesh_and_material_pack",
+        "raw_rgba8_raster",
+        "material_registry_and_multi_material_assets"
+      ],
+      "nextGate": "Verify reproducible static and animated cooks, dependency rebuilds, provenance and safe live replacement."
+    },
+    {
+      "id": "anatomical_humans",
+      "issues": [
+        199,
+        189
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Validate authored adult proportions, joint frames, mass and wardrobe fit against independent measurements."
+    },
+    {
+      "id": "biomechanical_deformation",
+      "issues": [
+        190,
+        14,
+        81,
+        199
+      ],
+      "relatedCapabilities": [
+        "skeletal_skinning_and_character_animation"
+      ],
+      "nextGate": "Compare corrective volume, soft tissue and garment penetration against authorized references across detail changes."
+    },
+    {
+      "id": "human_rendering",
+      "issues": [
+        79,
+        81,
+        189
+      ],
+      "relatedCapabilities": [
+        "skeletal_skinning_and_character_animation",
+        "pbr_materials_and_hdr"
+      ],
+      "nextGate": "Review skin, eyes, mouth, clothing and hair in moving gameplay under matched lighting."
+    },
+    {
+      "id": "facial_animation",
+      "issues": [
+        198,
+        79,
+        197
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Measure gaze, expression layering, jaw closure and audio sync across a speaker interruption."
+    },
+    {
+      "id": "character_movement",
+      "issues": [
+        14,
+        80,
+        170,
+        191
+      ],
+      "relatedCapabilities": [
+        "skeletal_animation_runtime",
+        "skeletal_skinning_and_character_animation",
+        "damped_response3"
+      ],
+      "nextGate": "Measure foot and hand drift, retargeted motion continuity and recovery from interrupted contact."
+    },
+    {
+      "id": "npc_intelligence",
+      "issues": [
+        82,
+        131
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Replay partial observations and attention under a bounded sensing schedule."
+    },
+    {
+      "id": "npc_memory_and_relationships",
+      "issues": [
+        200,
+        88,
+        146
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Retain partial knowledge, stable identities and relationship consequences across unload and restart."
+    },
+    {
+      "id": "behavioral_planning",
+      "issues": [
+        82,
+        200,
+        87
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Interrupt, resume and replan an activity after a target disappears without repeating its effect."
+    },
+    {
+      "id": "navigation",
+      "issues": [
+        82,
+        78,
+        145
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Verify cross-tile and interior routes against loaded collision, invalidation and bounded replanning."
+    },
+    {
+      "id": "crowd_and_traffic",
+      "issues": [
+        83,
+        76,
+        131
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Measure shared crossings, queue recovery and persistent vehicle occupancy at multiple densities."
+    },
+    {
+      "id": "persistent_living_worlds",
+      "issues": [
+        88,
+        146,
+        71,
+        78,
+        95,
+        151
+      ],
+      "relatedCapabilities": [
+        "bounded_checkpoint_store",
+        "generic_world_streaming",
+        "large_world_position_math",
+        "axis_aligned_interior_geometry",
+        "heightfield_normal",
+        "heightfield_tiles",
+        "camera_occluder_local_origin"
+      ],
+      "nextGate": "Verify transactional multi-region saves, simulation during absence and exactly-once activation."
+    },
+    {
+      "id": "real_time_audio",
+      "issues": [
+        69,
+        193,
+        194,
+        195,
+        196,
+        197
+      ],
+      "relatedCapabilities": [
+        "gameplay_sdk_and_audio"
+      ],
+      "nextGate": "Measure physical playback deadlines, spatial transitions, mix clarity and audiovisual alignment."
+    },
+    {
+      "id": "unified_rendering",
+      "issues": [
+        7,
+        9,
+        10,
+        72,
+        73,
+        74,
+        96,
+        97,
+        98,
+        99,
+        102,
+        155
+      ],
+      "relatedCapabilities": [
+        "generic_scene_render_snapshots",
+        "render_graph_and_resource_lifetimes",
+        "snapshot_working_set",
+        "pbr_materials_and_hdr",
+        "screen_space_contact_occlusion",
+        "directional_shadows",
+        "diffuse_image_based_lighting",
+        "temporal_reconstruction_and_metalfx",
+        "bounded_metal_cube_array_upload",
+        "queued_hdr_lighting_lookup",
+        "rectangular_opening_diffuse_visibility",
+        "specular_image_lighting_and_reflections",
+        "gpu_visibility_and_lod",
+        "rigid_motion_vectors",
+        "snapshot_local_lights"
+      ],
+      "nextGate": "Attribute regional pass costs before increasing work. Compare visibility, light transport, layered surfaces and skinned history in motion."
+    },
+    {
+      "id": "environment",
+      "issues": [
+        17,
+        84,
+        85,
+        86,
+        192
+      ],
+      "relatedCapabilities": [
+        "environment_simulation",
+        "snapshot_atmosphere"
+      ],
+      "nextGate": "Drive rendering, traction, water, foliage and audio from one weather state with persistence and replay."
+    },
+    {
+      "id": "adaptive_execution",
+      "issues": [
+        4,
+        5,
+        70,
+        119,
+        123,
+        127,
+        130,
+        131,
+        132
+      ],
+      "relatedCapabilities": [
+        "platform_capability_detection",
+        "hardware_adaptive_quality",
+        "qualified_technique_discovery_contract",
+        "production_interactive_4k60_m1_max"
+      ],
+      "nextGate": "Compare fixed and adaptive work with the same measured hardware, scene, presentation and quality limits."
+    },
+    {
+      "id": "ai_native_development",
+      "issues": [
+        15,
+        34,
+        87,
+        89,
+        90,
+        91,
+        148,
+        149,
+        150,
+        173
+      ],
+      "relatedCapabilities": [
+        "repository.ai_tool_workflow",
+        "external_game_consumer",
+        "ai_programmatic_game_workflow",
+        "native_snapshot_input",
+        "native_snapshot_overlay"
+      ],
+      "nextGate": "Generate, build, interact, inspect, refine and package a second genre through public interfaces only."
+    },
+    {
+      "id": "release_engineering",
+      "issues": [
+        5,
+        16,
+        28,
+        33,
+        93,
+        180,
+        184,
+        201
+      ],
+      "relatedCapabilities": [
+        "visual_quality_assurance"
+      ],
+      "nextGate": "Require independent acceptance, installation, signing, distribution review, fallback, recovery and sustained sessions per claimed profile."
+    },
+    {
+      "id": "reference_games",
+      "issues": [
+        16,
+        185,
+        186,
+        187,
+        188
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Verify the same public runtime in independent world, racing, wilderness, social and population workloads."
+    },
+    {
+      "id": "optional_extensions",
+      "issues": [
+        152,
+        153,
+        154,
+        166,
+        167,
+        168,
+        181,
+        182
+      ],
+      "relatedCapabilities": [],
+      "nextGate": "Keep network, platform, data extensions and optional GPU techniques outside mandatory single-player paths."
+    }
+  ]
+}

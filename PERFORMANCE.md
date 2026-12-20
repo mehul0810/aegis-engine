@@ -43,7 +43,7 @@ On 2026-11-30, the release run passed image and submission-count checks on an Ap
 | 16,384 | 8,192 | 0.6139 / 0.6887 | 0.2665 / 0.4370 / 0.4738 | 1.1775 / 1.3276 |
 | 65,536 | 32,768 | 2.3555 / 2.4590 | 0.4762 / 0.6720 / 0.6816 | 3.2155 / 3.6748 |
 
-This single serial run bounds the present CPU scan, sort, and upload path at the standard input limit on one Apple GPU. The fixture has two simple meshes, one visible mesh group per view, flat materials, and no display presentation. It does not establish frame cadence, authored-scene performance, sustained thermals, 4K performance, or production readiness. See the renderer capability entry in [`CAPABILITIES.json`](CAPABILITIES.json).
+This single serial run bounds the present CPU scan, sort, and upload path at the standard input limit on one Apple GPU. The fixture has two simple meshes, one visible mesh group per view, flat materials, and no display presentation. It does not establish frame cadence, authored-scene performance, sustained thermals, 4K performance, or production readiness. See the renderer capability entry in [the capability index](Documentation/development/capability-index.json).
 
 ### Generic scene LOD comparison
 
