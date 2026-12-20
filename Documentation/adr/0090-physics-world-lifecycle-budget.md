@@ -65,3 +65,31 @@ in full. After removal events drain, the remaining eight identities persist.
 A separate 12-contact test verifies that rejecting a step after scratch spill
 does not advance the tick and that rebudgeting restores delivery. Neither case
 exercises exhaustion of the final Jolt scratch arena.
+
+## First world in a process
+
+The [registration gate](../../Sources/Physics/CBridge/JoltRegistration.h)
+checks the pinned library's version ID before calling `RegisterTypes`, which
+would abort on a mismatch. It refuses a foreign factory or preinstalled
+allocator hooks before registering defaults. Creation and cloning pass
+through the same gate before reserving a slot. The factory object
+has aligned process storage so its construction does not depend on the
+library's unchecked heap allocator for the object itself. The first call
+serializes initialization. No C++ exception from registration crosses the
+bridge. Failure returns `AEGIS_PHYSICS_WORLD_CREATE_FAILED` before acquiring
+a world slot and surfaces as `PhysicsError.simulationFailed`.
+
+Registration mutates global dispatch tables. On a thrown failure, subsequent
+creates in the process continue to fail. Discard the process and correct the
+configuration before starting a fresh host. Other libraries must not mutate
+Jolt global state while the bridge is active. Factory displacement detected
+at a subsequent create rejects that create.
+
+The [isolated test](../../Scripts/test-jolt-registration.cpp) uses the pinned
+headers with substitute registration functions. Run each case in a fresh
+process after SwiftPM resolves dependencies. The real bridge uses the linked
+library in `swift test -c release --filter PhysicsWorldTests` and in the
+native snapshot route. The controls cover mismatch, foreign ownership,
+throwing setup, partial registration and repeated admission. They do not
+exercise genuine memory exhaustion. Internal Jolt allocations, fatal solver
+scratch exhaustion and invalid native frees remain outside recovery.

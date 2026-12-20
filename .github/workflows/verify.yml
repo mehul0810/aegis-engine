@@ -46,6 +46,15 @@ jobs:
       - run: python3 Scripts/test-pinned-scene-packaging.py
       - name: Run Swift tests and HDR/SDR color readbacks
         run: swift test
+      - name: Check isolated Jolt startup and refusal paths
+        run: |
+          probe="$RUNNER_TEMP/check-jolt-registration"
+          xcrun --sdk macosx clang++ -std=c++17 -DNDEBUG -I .build/checkouts/JoltPhysics \
+            Scripts/test-jolt-registration.cpp -o "$probe"
+          for scenario in mismatch foreign foreign-hooks allocator types success; do
+            echo "Checking Jolt registration $scenario"
+            "$probe" "$scenario"
+          done
       - run: python3 Scripts/run-parser-corpus.py
       - name: Build the pinned scene against its exact engine revision
         run: swift build -c release --force-resolved-versions --package-path Samples/PinnedScene

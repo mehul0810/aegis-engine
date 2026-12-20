@@ -1,5 +1,4 @@
 #include <Jolt/Jolt.h>
-#include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
@@ -22,7 +21,7 @@
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
-#include <Jolt/RegisterTypes.h>
+#include "JoltRegistration.h"
 #include "AegisPhysicsBridge.h"
 #include <algorithm>
 #include <atomic>
@@ -309,6 +308,7 @@ using AegisPhysicsWorldOwner = std::unique_ptr<AegisPhysicsWorld, AegisPhysicsWo
 
 static AegisPhysicsWorldOwner create_world(uint32_t maximum, uint32_t character_limit,
                                             AegisPhysicsVector gravity, int32_t *out_result) {
+    if (!aegis::registerJolt()) return nullptr;
     if (!reserve_world_slot()) {
         if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED;
         return nullptr;
@@ -345,26 +345,12 @@ static int32_t ground_state(CharacterBase::EGroundState state) {
     }
     return AEGIS_PHYSICS_CHARACTER_IN_AIR;
 }
-static bool register_jolt() {
-    static std::once_flag registration;
-    static bool available = false;
-    std::call_once(registration, [] {
-        // Do not replace a Jolt factory owned by a different integration.
-        if (Factory::sInstance != nullptr) return;
-        RegisterDefaultAllocator();
-        Factory::sInstance = new Factory();
-        RegisterTypes();
-        available = true;
-    });
-    return available;
-}
 static std::atomic<uint64_t> next_body{1};
 static std::atomic<uint64_t> next_character{1};
 uint32_t aegis_physics_max_active_worlds(void) { return maximum_active_worlds; }
 AegisPhysicsWorld *aegis_physics_create(uint32_t maximum, AegisPhysicsVector gravity, int32_t *out_result) {
     if (out_result) *out_result = AEGIS_PHYSICS_WORLD_CREATE_FAILED;
     if (maximum < 1 || maximum > 256 || !valid_vector(gravity, 1000)) return nullptr;
-    if (!register_jolt()) return nullptr;
     return create_world(maximum, 16, gravity, out_result).release();
 }
 int aegis_physics_fund_reserve(AegisPhysicsWorld *world) {
