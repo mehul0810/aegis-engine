@@ -71,7 +71,7 @@ extension HomeBuilder {
             for (index, z) in [Float(-13), -8.2].enumerated() {
                 let offset = Float(index % 2) * 1.75
                 let x = side * (6.65 + offset)
-                crown([x, 0.01, z], radius: 1.15, palm: false)
+                crown([x, 0.01, z], radius: 1.15)
             }
         }
         // Layered border planting, with a different silhouette from the large palms.
@@ -111,13 +111,6 @@ extension HomeBuilder {
             box(.limestone, [x, height / 2 - 1, z], [9, height + 2, 7])
             box(.charcoal, [x, height - 1.3, z + 3.52], [7, 1.4, 0.08])
             box(.cream, [x, height + 0.14, z], [9.6, 0.28, 7.8])
-        }
-        let palms: [(Float, Float, Float)] = [
-            (-7.8, -12.8, 4.2), (7.8, -10.8, 5.7), (-6.7, 9.3, 4.4), (6.95, 9.9, 4.8)
-        ]
-        for (x, z, h) in palms {
-            box(.bark, [x, h / 2, z], [0.28, h, 0.28], solid: true)
-            crown([x, h, z], radius: z > 0 ? 1.83 : 2.6, palm: true)
         }
     }
 
@@ -243,24 +236,16 @@ extension HomeBuilder {
             triangle(.ceramic, p, s, q)
             triangle(.soil, top, s, r)
         }
-        crown(top, radius: 0.56 * scale, palm: false)
+        crown(top, radius: 0.56 * scale)
     }
 
-    // The palm budget accommodates twelve arching fronds with three
-    // interior cross sections each. Small potted plants use two sections.
-    private mutating func crown(_ root: HomePoint, radius: Float, palm: Bool) {
-        for i in 0..<(palm ? 12 : 7) {
+    private mutating func crown(_ root: HomePoint, radius: Float) {
+        for i in 0..<7 {
             let angle: Float = Float(i) * 2.399963 + root.x + root.z
             let finish: HomeFinish = i % 3 == 0 ? .sage : .leaf
             let lift: Float = Float(i % 4) * 0.16
-            if palm {
-                let reach = radius*(1.07 - lift*0.52 + 0.09*cos(angle*2.3))
-                _ = blade(finish,root,angle,reach: reach,lift: radius*(1.59+lift*1.7),
-                          drop: radius*(1.96-lift),width: radius*0.116,segments: 4)
-            } else {
-                _ = blade(finish,root,angle,reach: radius*(1-lift),lift: radius*(1.38+lift*1.8),
+            _ = blade(finish,root,angle,reach: radius*(1-lift),lift: radius*(1.38+lift*1.8),
                           drop: radius*0.9,width: radius*0.17,segments: 3)
-            }
         }
     }
 }

@@ -13,6 +13,9 @@ extension HomeScene {
         // The projecting brick pier receives sunlight above the entry canopy.
         panels.append(SceneBouncePanel(center: WorldPosition(meters: [2.61,5.1,5.655])!,
             halfSizeMeters: [0.85,1.94], albedo: [0.47,0.148,0.064], directionalExposure: 1)!)
+        // Sunlit face of the upper plaster fascia, above the shaded balcony.
+        panels.append(SceneBouncePanel(center: WorldPosition(meters: [-2.31,6.66,6.76])!,
+            halfSizeMeters: [5.73,0.15], albedo: [0.79,0.74,0.64], directionalExposure: 1)!)
         return panels
     }()
 }

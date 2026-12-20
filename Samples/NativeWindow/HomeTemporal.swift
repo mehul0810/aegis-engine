@@ -9,7 +9,7 @@ extension HomeScene {
     // the current view, including pixels uncovered by object motion. A near-plane
     // crossing or an unbounded edit must discard the entire history instead.
     private func reactiveBounds(_ changed: [SceneRenderInstance], vp: simd_float4x4,
-                                width: Int, height: Int) -> [MTLRegion]? {
+                                width: Int, height: Int, perTriangle: Bool = true) -> [MTLRegion]? {
         guard changed.count <= 8 else { return nil }
         var regions = [MTLRegion]()
         for item in changed {
@@ -17,22 +17,38 @@ extension HomeScene {
             let pose = item.currentPose
             let rotation = simd_quatf(vector: pose.orientation.xyzw)
             let translation = HomePoint(pose.position.meters)
-            var low = SIMD2<Float>(repeating: 1), high = SIMD2<Float>(repeating: 0)
+            var projected = [SIMD2<Float>]()
+            projected.reserveCapacity(mesh.vertices.count)
             for vertex in mesh.vertices {
                 let point = translation + rotation.act(vertex.position * pose.scale)
                 let clip = vp * SIMD4<Float>(point, 1)
                 guard clip.w > 0, clip.z > 0 else { return nil }
                 let uv = SIMD2<Float>(clip.x, -clip.y) / clip.w * 0.5 + 0.5
                 guard uv.x.isFinite, uv.y.isFinite else { return nil }
-                low = simd_min(low, uv)
-                high = simd_max(high, uv)
+                projected.append(uv)
             }
-            // Dilate for jitter and sample support, keeping conversion bounded.
-            let x = max(0, Int(max(0,low.x) * Float(width)) - 4)
-            let y = max(0, Int(max(0,low.y) * Float(height)) - 4)
-            let right = min(width, Int(min(1,high.x) * Float(width)) + 5)
-            let bottom = min(height, Int(min(1,high.y) * Float(height)) + 5)
-            regions.append(MTLRegionMake2D(x,y,right-x,bottom-y))
+            // Bound work even for a mesh replacement. The coarse option is a
+            // control for measuring how much untouched history we preserve.
+            guard mesh.indices.count <= 12288 else { return nil }
+            let step = perTriangle ? 3 : mesh.indices.count
+            for start in stride(from: 0, to: mesh.indices.count, by: step) {
+                var low = SIMD2<Float>(repeating: 2), high = SIMD2<Float>(repeating: -1)
+                for index in mesh.indices[start..<(start+step)] {
+                    let uv = projected[Int(index)]
+                    low = simd_min(low, uv)
+                    high = simd_max(high, uv)
+                }
+                let margin = SIMD2<Float>(5/Float(width),5/Float(height))
+                if high.x < -margin.x || low.x > 1+margin.x ||
+                    high.y < -margin.y || low.y > 1+margin.y { continue }
+                // Dilate for jitter and sample support, keeping conversion bounded.
+                let x = max(0, Int(max(0,low.x) * Float(width)) - 4)
+                let y = max(0, Int(max(0,low.y) * Float(height)) - 4)
+                let right = min(width, Int(min(1,high.x) * Float(width)) + 5)
+                let bottom = min(height, Int(min(1,high.y) * Float(height)) + 5)
+                guard right > x, bottom > y else { continue }
+                regions.append(MTLRegionMake2D(x,y,right-x,bottom-y))
+            }
         }
         return regions
     }
@@ -136,18 +152,27 @@ extension HomeScene {
                 if changed && !cut {
                     let old = previous.filter { !snapshot.instances.contains($0) }
                     let new = snapshot.instances.filter { !previous.contains($0) }
-                    if let regions = reactiveBounds(old+new, vp:vp, width:w, height:h) {
-                        for r in regions {
-                            for row in r.origin.y..<(r.origin.y+r.size.height) {
-                                memset(upload.contents().advanced(by:row*w+r.origin.x),255,r.size.width)
+                    if let regions = reactiveBounds(old+new, vp:vp, width:w, height:h),
+                       let coarse = reactiveBounds(old+new, vp:vp, width:w, height:h, perTriangle:false) {
+                        func coverage(_ bounds: [MTLRegion]) -> Int {
+                            memset(upload.contents(), 0, w*h)
+                            for r in bounds {
+                                for row in r.origin.y..<(r.origin.y+r.size.height) {
+                                    memset(upload.contents().advanced(by:row*w+r.origin.x),255,r.size.width)
+                                }
                             }
+                            let pixels = upload.contents().assumingMemoryBound(to:UInt8.self)
+                            return UnsafeBufferPointer(start:pixels,count:w*h).reduce(0) { $0 + ($1 == 255 ? 1 : 0) }
                         }
-                        let bytes = UnsafeBufferPointer(start:upload.contents().assumingMemoryBound(to:UInt8.self),count:w*h)
-                        let area = bytes.reduce(0) { $0 + ($1 == 255 ? 1 : 0) }
+                        let reference = coverage(coarse)
+                        let area = coverage(regions)
+                        guard area <= reference, i != 19 || area < reference else {
+                            throw HomeCheckError.failed("reactive mask did not preserve more pool history")
+                        }
                         guard !old.isEmpty, !new.isEmpty, area > 0, area < w*h/2 else {
                             throw HomeCheckError.failed("invalid reactive coverage")
                         }
-                        print("MetalFX reactive pixels at frame \(i): \(area) / \(w*h)")
+                        print("MetalFX reactive pixels at frame \(i): \(area) / \(w*h), coarse \(reference)")
                         reset = false
                     }
                     guard !reset else { throw HomeCheckError.failed("missing local history") }

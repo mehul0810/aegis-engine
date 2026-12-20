@@ -6,11 +6,12 @@ import simd
 typealias HomePoint = SIMD3<Float>
 
 enum HomeFinish: UInt16, CaseIterable {
-    case lawn, brick, paving, plaster, limestone, concrete, oak, walnut, charcoal, brass, linen, cream, rust, teal
+    case daylight, lawn, brick, paving, plaster, limestone, concrete, oak, walnut, charcoal, brass, linen, cream, rust, teal
     case ceramic, marble, steel, light, soil, grass, leaf, sage, bark, water, tile, glass, skin, hair, denim
 
     private var color: HomePoint {
         switch self {
+        case .daylight: [1,1,1]
         case .brick: [0.47,0.148,0.064]
         case .plaster: [0.79,0.74,0.64]
         case .paving,.limestone: [0.66,0.54,0.39]
@@ -44,6 +45,22 @@ enum HomeFinish: UInt16, CaseIterable {
     // Original grain, mineral strata and fabric weave. Keep the sampler within the
     // mesh contract's normalized UV range, including the borders of each face.
     private func texture(_ contacts: [HomeSolid]) -> SceneMesh.BaseColor? {
+        if self == .daylight {
+            // A continuous azimuth seam and a constant pole for the distant sky.
+            var pixels = [UInt8]()
+            for j in 0..<256 {
+                let h = Float(j)/255
+                for i in 0..<512 {
+                    let a = Float(i)*2*Float.pi/511
+                    let wisp = sin(7*a+17*h+sin(11*a)) + 0.5*cos(21*a-48*h+2*sin(4*a))
+                    let cloud = max(0,wisp-0.35)*0.22*sin(h * .pi)
+                    let t = min(1,h*1.24)
+                    let rgb = HomePoint(243,245,247) - HomePoint(113,56,14)*t + HomePoint(96,46,12)*cloud
+                    pixels += [UInt8(rgb.x),UInt8(rgb.y),UInt8(rgb.z),255]
+                }
+            }
+            return .init(width:512,height:256,rgba:pixels)
+        }
         guard [.lawn,.brick,.paving,.oak,.walnut,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
         else { return nil }
         var bytes = [UInt8]()
@@ -63,8 +80,14 @@ enum HomeFinish: UInt16, CaseIterable {
                     let row = j/5
                     let u = i + (row%2)*19
                     let tint = Float((row*47+u/38*31)%13)*0.018
-                    value -= tint + noise*0.07
+                    let fired = sin(x*0.13 + band*0.36) * cos(y*0.63)
+                    value -= tint + noise*0.07 + 0.045*fired
+                    // Water staining at the plinth of the projecting brick pier.
+                    value *= 1 - 0.23*exp(-Float(min(j,255-j))*0.18)*(0.7+0.3*cos(x*0.27))
                     if j%5 == 0 || u%38 == 0 { value *= 0.52 }
+                case .plaster:
+                    let floatMarks = sin(x*0.047+sin(y*0.1))*cos(y*0.06+x*0.013)
+                    value -= 0.035 + 0.031*floatMarks + 0.009*cos(band*0.93)
                 case .paving:
                     // Top-face UVs cover the entire ground floor, with +Z at v=0.
                     let px = (x/255-0.5)*16.2, pz = (0.5-y/255)*10.2
@@ -109,8 +132,10 @@ enum HomeFinish: UInt16, CaseIterable {
                 let a = 0.0018 * cos(18*x + 11*v + phase)
                 let b = 0.0015 * cos(7*x - 24*v - phase)
                 let c = 0.0008 * cos(36*x - 16*v + 2*phase)
-                let dx = 18*a + 7*b + 36*c
-                let dv = 11*a - 24*b - 16*c
+                // Interference from the return wall, travelling against the main train.
+                let reflected = 0.0011 * cos(18*(6-x) + 11*v + phase)
+                let dx = 18*a + 7*b + 36*c - 18*reflected
+                let dv = 11*a - 24*b - 16*c + 11*reflected
                 bytes += [UInt8(clamping: Int((127.5-127.5*dx).rounded())),
                           UInt8(clamping: Int((127.5-127.5*dv).rounded())),255,255]
             }
@@ -148,7 +173,7 @@ enum HomeFinish: UInt16, CaseIterable {
         return SceneMesh.Material(handle: .init(rawValue: rawValue), linearColor: color,
             baseColor: albedo, metallicRoughness: .init(metallic: metal, roughness: roughness),
             metallicRoughnessMap: roughMap, normalMap: relief,
-            emissiveFactor: self == .light ? [1,0.65,0.32] : .zero,
+            emissiveFactor: self == .light ? [1,0.65,0.32] : self == .daylight ? [0.27,0.49,0.75] : .zero,
             clearcoatFactor: self == .water ? 1 : self == .walnut ? 0.24 : 0,
             clearcoatRoughnessFactor: self == .water ? 0.17 : 0.36)
     }
@@ -170,6 +195,24 @@ struct HomeBuilder {
     private(set) var blockers = [SceneSunBlocker]()
     private(set) var cameraBlocks = [HomeSolid]()
     private(set) var solids = [HomeSolid]()
+
+    mutating func daylightVault() {
+        // Distant raster backdrop only. Traced rays use their own environment.
+        func point(_ i: Int, _ j: Int) -> SceneMesh.Vertex {
+            let u = Float(i)/48, v = Float(j)/10
+            let azimuth = u*2*Float.pi, altitude = v*1.67-0.1
+            let radius: Float = j == 10 ? 0 : 74*cos(altitude)
+            return .init(position:[radius*cos(azimuth),74*sin(altitude),radius*sin(azimuth)],
+                         normal:[0,1,0],uv:[u,v])
+        }
+        for i in 0..<48 {
+            for j in 0..<10 {
+                let a = point(i,j), b = point(i+1,j), c = point(i,j+1), d = point(i+1,j+1)
+                faces[.daylight,default:[]] += [a,b,c]
+                if j < 9 { faces[.daylight,default:[]] += [b,d,c] }
+            }
+        }
+    }
 
     mutating func box(_ finish: HomeFinish, _ center: HomePoint, _ size: HomePoint, solid: Bool = false, shade: Bool = false) {
         let block = HomeSolid(low: center-size*0.5,high: center+size*0.5)

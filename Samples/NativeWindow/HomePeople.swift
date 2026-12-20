@@ -145,6 +145,12 @@ extension HomeBuilder {
 
         for side: Float in [-1, 1] {
             let eyeX = side * 0.032
+            // Taper the orbital ridge into the temple above the eye.
+            shape(.skin, 6, [
+                ([eyeX, 1.643, -0.097], 0.022, 0.011),
+                ([eyeX, 1.652, -0.097], 0.027, 0.014),
+                ([eyeX, 1.664, -0.094], 0.019, 0.010)
+            ])
             shape(.cream, 6, [
                 ([eyeX, 1.632, -0.105], 0.014, 0.006),
                 ([eyeX, 1.641, -0.105], 0.016, 0.007)

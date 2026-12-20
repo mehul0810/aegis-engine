@@ -126,9 +126,9 @@ extension HomeScene {
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                    indirect: Bool = true, plants: Bool = true) throws -> Data {
+                    indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
-                                       indirect: indirect, plants: plants) else { throw HomeCheckError.failed("snapshot") }
+                                       indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -195,11 +195,18 @@ extension HomeScene {
         let garden = try render()
         guard try render(skyLighting:false) != garden, try render(shadows:false) != garden, try render(windows:false) != garden,
               try render() == garden else { throw HomeCheckError.failed("front sky, shadow or glazing control") }
+        guard try render(distantPalmsOnly:true) != garden, try render() == garden
+        else { throw HomeCheckError.failed("palm detail or recovery") }
         guard try render(plants:false) != garden, try render(indirect:false) != garden,
               try render() == garden else { throw HomeCheckError.failed("front planter or bounce") }
         captures.append(("garden",garden))
         walk.state.weather = 2
         captures.append(("evening",try render()))
+        walk.state = HomeState()
+        walk.state.player = [-3.4,0.66,17.9]
+        walk.state.yaw = atan2(Float(3.4),12.5)
+        walk.state.pitch = 0.113
+        captures.append(("approach",try render()))
         walk.state = HomeState()
         walk.state.thirdPerson = true
         captures.append(("hero",try render()))
@@ -227,7 +234,7 @@ extension HomeScene {
               try render() == pool else { throw HomeCheckError.failed("rear planter or bounce") }
         captures.append(("pool",pool))
         try writeWeatherCaptures(captures,width:width,height:height)
-        guard let scene = snapshot(16/9,1) else { throw HomeCheckError.failed("trace view") }
+        guard let scene = snapshot(16/9,1,backdrop:false) else { throw HomeCheckError.failed("trace view") }
         let ids = Set(scene.instances.map(\.meshIdentifier))
         let tracer = try SceneTraceRenderer(device: renderer.device, meshes: meshes.filter { ids.contains($0.identifier) },
             width: width,height: height,native4K: uhd,extendedGeometry: true)
@@ -239,7 +246,7 @@ extension HomeScene {
             var last: SceneTraceRenderer.Result?
             for i in 0..<6 {
                 walk.state.player.x += 0.045
-                guard let moved = snapshot(16/9,UInt64(i+1)) else { throw HomeCheckError.failed("front view") }
+                guard let moved = snapshot(16/9,UInt64(i+1),backdrop:false) else { throw HomeCheckError.failed("front view") }
                 let result = try tracer.render(moved,viewID:id,cameraCutEpoch: 0,seed:UInt32(i),spatialFilter:true,
                     secondBounce:true,stableReflections:true,glazing:true,edgeAntialiasing:true,denoiseReflections:true)
                 if i > 0 {
@@ -265,7 +272,7 @@ extension HomeScene {
             throw HomeCheckError.failed("front-to-pool camera cut")
         }
         for i in 1..<16 {
-            guard let still = snapshot(16/9,UInt64(i+1)) else { throw HomeCheckError.failed("trace") }
+            guard let still = snapshot(16/9,UInt64(i+1),backdrop:false) else { throw HomeCheckError.failed("trace") }
             image = try sample(still,UInt32(i))
             guard image.history == .framesCompatible else { throw HomeCheckError.failed("history") }
         }

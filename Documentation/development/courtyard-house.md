@@ -55,7 +55,7 @@ set -o pipefail
 
 The movie emits 360 native raster frames to a pipe. A daylight approach starts beyond the garden wall and cuts to an evening retreat. The camera moves independently of the frozen simulation. The encoded 30 fps timeline carries no display timing evidence.
 
-The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks their padded screen rectangles in a reactive mask, retaining camera history elsewhere. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
+The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks padded bounds of each old and new projected triangle in a reactive mask. The wave replacement must cover fewer pixels than whole-mesh rectangles. Both masks use identical dilation. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
 
 ## Scope
 
@@ -87,9 +87,38 @@ cmp "$out/a/planter.mesh.json" Samples/NativeWindow/HouseFixtures/planter.mesh.j
 ```
 
 The residential check separately disables the planters and indirect light
-in front and rear views, then demands exact recovery. Three authored +Z
-rectangles approximate light reflected by the front brick pier and exposed
+in front and rear views, then demands exact recovery. Four authored +Z
+rectangles approximate light reflected by the front brick pier, upper fascia and exposed
 rear wall. Directional exposure scales incident sunlight before the diffuse
 bounce. These panels do not test visibility through intervening partitions.
 The triangle reference uses its own lighting and opts into the [wider
 tree](../adr/0221-scene-trace.md).
+
+## Palm assets and daylight
+
+Four stable instances share two original, metric Blender exports. The near
+model has 416 separate leaflets and 1,000 triangles. The 200-triangle version
+uses continuous blades. Selection uses eye distance below 14 metres for the
+near mesh. Both packs remain resident. This discrete switch can pop and
+does not measure streaming savings. The trunk collision volumes stay fixed.
+The front view forces distant geometry and requires byte-exact recovery.
+
+Use Blender 5.3 and the release compiler from the repository root.
+
+```sh
+out=$(mktemp -d)
+for take in a b; do
+  /Applications/Blender.app/Contents/MacOS/Blender --background --factory-startup --disable-autoexec \
+    --python-exit-code 1 --python Scripts/generate-house-palm.py -- "$out/$take" || exit 1
+  for mesh in palm-near palm-far; do
+    .build/release/aegis-benchmark --compile-static-gltf "$out/$take/$mesh.gltf" "$out/$take/$mesh.mesh.json" || exit 1
+    cmp "$out/$take/$mesh.mesh.json" "Samples/NativeWindow/HouseFixtures/$mesh.mesh.json" || exit 1
+  done
+done
+```
+
+The raster daylight vault is a textured backdrop. The triangle reference
+uses its own environment. The two front trunks cast box shadows. Leaflets
+do not cast individual raster shadows. The returning wave changes the
+pool normal map. It does not simulate reflected scene geometry. The face
+has a shaped brow ridge and remains diagnostic at conversation distance.

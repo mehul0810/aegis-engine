@@ -10,8 +10,11 @@ final class HomeScene {
     typealias ID = SceneRenderIdentifier
     var meshes = [SceneRenderMesh]()
     let walk: HomeWalk
-    private let shell, front, left, right: [ID]
-    private let planter: ID
+    private let vault, shell, front, left, right: [ID]
+    private let planter, palmNear, palmFar: ID
+    private static let palms: [(Float, Float, Float)] = [
+        (-7.8, -12.8, 4.2), (7.8, -10.8, 5.7), (-6.7, 9.3, 4.4), (6.95, 9.9, 4.8)
+    ]
     private static let placements: [HomePoint] = [
         [-2.54,0,5.94], [2.54,0,6.32], [-3.68,0,-5.78], [3.68,0,-5.78]
     ]
@@ -47,15 +50,34 @@ final class HomeScene {
         let pots = Self.placements.map {
             HomeSolid(low: $0 - HomePoint(0.28,0,0.28), high: $0 + HomePoint(0.28,0.54,0.28))
         }
+        let trunks = Self.palms.map { x, z, height in
+            HomeSolid(low: [x-0.14,0,z-0.14], high: [x+0.14,height,z+0.14])
+        }
         blockers = house.blockers
-        solids = house.cameraBlocks + garden.cameraBlocks + pots + panes.map {
+        solids = house.cameraBlocks + garden.cameraBlocks + trunks + pots + panes.map {
             HomeSolid(low: HomePoint($0.minimum.meters), high: HomePoint($0.maximum.meters))
         }
         // Decorative meshes clip the camera only. Keep the saved walking space compatible.
-        walk = try HomeWalk(solids: house.solids + garden.solids)
+        walk = try HomeWalk(solids: house.solids + garden.solids + trunks)
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
+        var background = HomeBuilder()
+        background.daylightVault()
+        vault = try background.append(to: &meshes)
         planter = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier: planter, mesh: asset))
+        func palm(_ name: String, triangles: Int) throws -> SceneMesh {
+            guard let url = Bundle.module.url(forResource: name, withExtension: "mesh.json",
+                                              subdirectory: "HouseFixtures") else { throw HomeCheckError.failed(name) }
+            let mesh = try StaticMeshPack.read(from: url)
+            guard mesh.materials.count == 5, mesh.submeshes.count == 5, mesh.indices.count == triangles * 3,
+                  mesh.vertices.allSatisfy({ abs($0.position.x) <= 3 && abs($0.position.z) <= 3 &&
+                      (0...6).contains($0.position.y) }) else { throw HomeCheckError.failed(name) }
+            return mesh
+        }
+        palmNear = ID(rawValue: UInt64(meshes.count+10))!
+        meshes.append(.init(identifier: palmNear, mesh: try palm("palm-near", triangles: 1000)))
+        palmFar = ID(rawValue: UInt64(meshes.count+10))!
+        meshes.append(.init(identifier: palmFar, mesh: try palm("palm-far", triangles: 200)))
         for step in 0..<8 {
             var pool = HomeBuilder()
             pool.poolSurface(phase: Float(step)*(.pi/4))
@@ -141,7 +163,7 @@ final class HomeScene {
     }
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                  indirect: Bool = true, plants: Bool = true) -> RenderSceneSnapshot? {
+                  indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
@@ -175,6 +197,7 @@ final class HomeScene {
             }
         }
         add(shell)
+        if backdrop && !rain && !night { add(vault) }
         if plants {
             for (index, center) in Self.placements.enumerated() {
                 let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(center))!,
@@ -183,6 +206,17 @@ final class HomeScene {
                 instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:planter,
                                        previousPose:pose,currentPose:pose))
             }
+        }
+        for (index, palm) in Self.palms.enumerated() {
+            let (x,z,height) = palm
+            let center = HomePoint(x,0,z)
+            let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(center))!,
+                orientation: SceneRenderOrientation(xyzw: simd_quatf(angle: Float(index)*1.87,axis:[0,1,0]).vector)!,
+                scale: [1,height/4.4,1])!
+            let id = ID(rawValue: UInt64(710+index))!
+            let near = !distantPalmsOnly && simd_distance(HomePoint(eye.position.meters),center) < 14
+            instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:near ? palmNear : palmFar,
+                                   previousPose:pose,currentPose:pose))
         }
         add(front,[s.front ? -2.08 : 0,0,0])
         add(left,[s.rear ? -1.4 : 0,0,0])
@@ -211,6 +245,11 @@ final class HomeScene {
                                          maximum: WorldPosition(meters: SIMD3<Double>(high))!) {
                 shadowsForView.append(box)
             }
+        }
+        for (x,z,height) in Self.palms where z > 0 {
+            guard let trunk = SceneSunBlocker(minimum: WorldPosition(meters:[Double(x)-0.12,0,Double(z)-0.12])!,
+                maximum: WorldPosition(meters:[Double(x)+0.12,Double(height),Double(z)+0.12])!) else { return nil }
+            shadowsForView.append(trunk)
         }
         cast(walk.partner)
         if showPlayer && !s.swimming { cast(s.player) }
