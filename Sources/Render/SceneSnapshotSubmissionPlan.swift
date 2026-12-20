@@ -6,6 +6,15 @@ public struct SceneRenderMesh: Sendable {
     public let identifier: SceneRenderIdentifier
     public let mesh: SceneMesh
 
+    // Package experiments only. No change to serialized material data.
+    package enum Surface: Sendable {
+        case standard
+        case skin(SkinDiffuseProfile)
+        /// One non-overlapping convex window shell viewed from outside.
+        case glazing(absorption: Float)
+    }
+    package var surface: Surface = .standard
+
     public init(identifier: SceneRenderIdentifier, mesh: SceneMesh) {
         self.identifier = identifier
         self.mesh = mesh

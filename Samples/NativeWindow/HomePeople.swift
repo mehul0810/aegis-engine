@@ -45,8 +45,11 @@ extension HomeBuilder {
         // Cross sections run from bottom to top. Keep the same seam around each
         // joint, with a fallback axis for arms extending straight ahead.
         typealias Section = (center: Point, width: Float, depth: Float)
+        // Signed offsets in metres along the radial and lengthwise axes.
+        typealias Fold = (Int, Float) -> SIMD2<Float>
         func shape(_ finish: HomeFinish, _ count: Int, _ sections: [Section],
-                   along axis: Point = [0, 1, 0], capTop: Bool = true, followCurve: Bool = false) {
+                   along axis: Point = [0, 1, 0], capTop: Bool = true, followCurve: Bool = false,
+                   tipRise: Float = 0, fold: Fold? = nil) {
             let up = simd_normalize(axis)
             let reference: Point = abs(up.z) < 0.95 ? [0, 0, 1] : [0, 1, 0]
             var tangentAxis = up
@@ -68,8 +71,25 @@ extension HomeBuilder {
                     tangentAxis = next
                 }
                 let back = simd_cross(right,tangentAxis)
+                func clothPoint(_ row: Int, _ angle: Float, _ fold: Fold) -> Point {
+                    let s = sections[row]
+                    let offset = fold(row, angle)
+                    let radial = right * ((s.width + offset.x) * cos(angle))
+                        + back * ((s.depth + offset.x) * sin(angle))
+                    return world(s.center + radial + tangentAxis * offset.y)
+                }
                 for i in 0..<count {
                     let angle = Float(i) * (2 * Float.pi / Float(count))
+                    if let fold {
+                        // Differentiate the deformed cloth, including the torso
+                        // twist. Keep the same UV seam as the unstressed garment.
+                        let tangent = clothPoint(index,angle+0.03,fold) - clothPoint(index,angle-0.03,fold)
+                        let slope = clothPoint(min(index+1,sections.count-1),angle,fold)
+                            - clothPoint(max(0,index-1),angle,fold)
+                        ring.append(clothPoint(index,angle,fold))
+                        normals.append(simd_normalize(simd_cross(slope,tangent)))
+                        continue
+                    }
                     let dx = right * (section.width * cos(angle))
                     let dz = back * (section.depth * sin(angle))
                     ring.append(world(section.center + dx + dz))
@@ -102,7 +122,13 @@ extension HomeBuilder {
                         smooth(finish, previous[i], ring[j], previous[j], previousNormals[i], normals[j], previousNormals[j])
                     }
                     if capTop && index == sections.count - 1 {
-                        triangle(finish, center, ring[j], ring[i])
+                        if tipRise > 0 {
+                            let tip = world(section.center + tangentAxis*tipRise)
+                            let normal = poseRotation(section.center).act(tangentAxis)
+                            smooth(finish,tip,ring[j],ring[i],normal,normals[j],normals[i])
+                        } else {
+                            triangle(finish, center, ring[j], ring[i])
+                        }
                     }
                 }
                 previous = ring
@@ -119,34 +145,54 @@ extension HomeBuilder {
             ([0, 0.923, 0.015], hip, 0.117),
             ([0, 0.985, 0.004], waist * 0.97, 0.098)
         ], capTop: false)
-        // A rolled hem, two asymmetric compression folds, the rib cage
-        // and upper shoulder are part of the same surface.
+        // A raised arm pulls its side seam upward, relaxing the folds at
+        // the waist. The opposite flank compresses as the pelvis shifts.
+        let reach: Float = swimming ? 0.78 : greeting ? 1 : 0
+        let leftPull: Float = greeting ? 0.92 + 0.08*sin(phase*2) : 0
+        let weightShift = sway / 0.043
         let chest: Float = female ? 0.138 : 0.13
-        shape(shirt, 14, [
+        shape(shirt, 18, [
             ([0, 0.949, 0.012], hip + 0.014, 0.133),
             ([0, 0.963, 0.012], hip + 0.019, 0.138),
             ([0, 1.001, 0.004], hip - 0.004, 0.117),
             ([-0.006, 1.026, 0.006], hip + 0.003, 0.125),
             ([0.004, 1.048, 0.008], waist + 0.012, 0.106),
             ([0.006, 1.062, 0.005], waist + 0.015, 0.112),
-            ([0, 1.13, 0.004], waist, 0.103),
-            ([0, 1.216, 0], shoulder * 0.90, 0.112),
+            ([0, 1.102, 0.005], waist + 0.005, 0.108),
+            ([0, 1.124, 0.004], waist, 0.103),
+            ([0, 1.186, 0], waist + 0.011, 0.109),
+            ([0, 1.236, -0.004], shoulder * 0.92, 0.115),
             ([0, 1.295, -0.012], shoulder * 0.96, chest),
             ([0, 1.347, -0.006], shoulder * 0.99, chest - 0.006),
             ([0, 1.405, 0], shoulder + 0.013, 0.108),
-            ([0, 1.45, 0.006], shoulder * 0.90, 0.086),
-            ([0, 1.481, 0], 0.079, 0.069)
-        ], capTop: false)
-        shape(female ? .clay : .linen, 12, [
-            ([0, 1.465, 0], 0.121, 0.088),
-            ([0, 1.483, 0], 0.084, 0.074),
-            ([0, 1.495, 0], 0.066, 0.062)
-        ])
-        shape(.skin, 10, [
-            ([0,1.474,0],0.064,0.055),
-            ([0,1.517,0.002],female ? 0.044 : 0.053,0.052),
-            ([0,1.596,-0.008],0.058,0.062)
-        ])
+            ([0, 1.447, 0.006], shoulder * 0.87, 0.089),
+            // Turn the same surface back under the imported neck. Separate
+            // overlapping collar and shoulder caps made a sawtooth seam.
+            ([0, 1.472, 0], 0.104, 0.083),
+            ([0, 1.48, 0], 0.087, 0.077),
+            ([0, 1.495, 0], 0.077, 0.073),
+            ([0, 1.502, 0], 0.067, 0.065),
+            ([0, 1.493, 0], 0.032, 0.032)
+        ], capTop: false) { row, a in
+            let side = cos(a), back = sin(a)
+            let tension = swimming ? reach + 0.16*side*stride : max(0,-side)*leftPull
+            let compression = (1 - tension) * (0.65 + 0.35*side*weightShift)
+            let bias = 0.012*side*weightShift + 0.009*back*stride
+            let diagonal = sin(2*a + Float(row)*0.61 + bearing*5)
+            switch row {
+            case 0...1:
+                return [0.002*diagonal,0.027*tension + bias*0.4]
+            case 2...7:
+                let crest: Float = row.isMultiple(of:2) ? -0.004 : 0.005
+                return [compression*(crest + 0.006*diagonal),0.028*tension + bias + 0.006*diagonal]
+            case 8...12:
+                let pleat = cos(3*a - Float(row-8)*0.83)
+                return [0.006*tension*pleat + 0.003*diagonal,0.017*tension + bias*0.5]
+            case 13...16:
+                return [0,back * (row < 15 ? 0.012 : 0.005)]
+            default: return .zero
+            }
+        }
 
         for side: Float in [-1, 1] {
             let swing = stride * side
@@ -204,25 +250,41 @@ extension HomeBuilder {
             }
             let cuff = root + (elbow - root) * (female ? 0.48 : 0.72)
             let sleeve = cuff - root
-            shape(shirt, 10, [
-                (root - sleeve * 0.24 - Point(side*0.032,0,0), 0.032, 0.034),
-                (root - sleeve * 0.13, 0.066, 0.07),
+            let raised: Float = swimming ? reach : side < 0 ? leftPull : 0
+            shape(shirt, 12, [
+                (root - sleeve * 0.24 - Point(side*0.032,0,0), 0.024, 0.039),
+                (root - sleeve * 0.13, 0.057, 0.068),
                 (root + sleeve * 0.11, 0.078, 0.086),
-                (root + sleeve * 0.49, 0.079, 0.082),
-                (root + sleeve * 0.77, 0.068, 0.071),
-                (root + sleeve * 0.91, 0.073, 0.076),
-                (cuff, 0.069, 0.072)
-            ], along: sleeve)
+                (root + sleeve * 0.39, 0.077, 0.081),
+                (root + sleeve * 0.57, 0.071, 0.076),
+                (root + sleeve * 0.67, 0.074, 0.079),
+                (root + sleeve * 0.79, 0.067, 0.071),
+                (root + sleeve * 0.91, 0.069, 0.072),
+                (cuff, 0.067, 0.07)
+            ], along: sleeve) { row, a in
+                guard (2...6).contains(row) else { return .zero }
+                let crease = sin(3*a + side*Float(row) + swing)
+                let tension = 0.003 + 0.004*raised + 0.002*abs(swing)
+                return [crease*tension,0.006*crease - 0.004*raised]
+            }
             let upper = elbow - cuff, lower = wrist - elbow
-            shape(.skin, 8, [
+            let open = greeting && side < 0
+            // Ease the bend around the elbow. Keep the wrist join inside
+            // the watch band on the raised arm.
+            // Measure the tight turn from the joint, independent of sleeve
+            // length. Otherwise the short sleeve folds the inner elbow over.
+            let elbowSpan = open ? (elbow - root)*0.28 : upper
+            let bend = open ? (lower - elbowSpan)*0.077 : .zero
+            shape(.skin, open ? 10 : 8, [
                 (cuff - upper*0.12,0.057,0.056),
-                (cuff + upper*0.36,0.054,0.054),
-                (elbow - upper*0.38,0.048,0.047),
-                (elbow,0.043,0.044),
-                (elbow + lower*0.23,0.048,0.051),
-                (elbow + lower*0.53,0.041,0.039),
-                (wrist - lower*0.08,0.03,0.026),
-                (wrist + lower*0.04,0.031,0.03)
+                (elbow - elbowSpan*0.73,0.054,0.054),
+                (elbow - elbowSpan*0.46,0.049,0.049),
+                (elbow + bend,0.043,0.044),
+                (elbow + lower*0.19,0.046,0.048),
+                (elbow + lower*0.37,0.047,0.046),
+                (elbow + lower*0.58,0.039,0.038),
+                (wrist - lower*0.17,0.032,0.029),
+                (wrist + lower*(open ? -0.128 : 0.04),0.03,0.026)
             ], along:upper, followCurve:true)
             if side < 0 {
                 let forearm = wrist - elbow
@@ -231,26 +293,76 @@ extension HomeBuilder {
                     (wrist - forearm * 0.11, 0.037, 0.039)
                 ], along: forearm)
             }
-            let direction = simd_normalize(wrist - elbow)
-            let open = greeting && side < 0
+            let direction = simd_normalize(lower)
             let across = simd_normalize(simd_cross(direction, open ? Point(0,0,1) : Point(side,0,0)))
-            let palm = wrist + direction * 0.078
             let lateral = simd_normalize(simd_cross(direction,across))
-            shape(.skin, 6, [(wrist,0.03,0.028),(palm,open ? 0.039 : 0.022,open ? 0.019 : 0.039)], along:direction)
-            for digit in 0..<4 {
-                let offset = Float(digit)-1.5
-                let knuckle = palm + across * (offset*0.018) - direction*0.006
-                let length: Float = [0.074,0.084,0.079,0.062][digit]
-                let curl: Float = open ? 0.004 : 0.026 + 0.004*offset
-                let middle = knuckle + direction*(length*0.51) + lateral*(0.19*curl)
-                let tip = knuckle + direction*(length*(open ? 1 : 0.83))
-                    + across*(open ? offset*0.009 : 0) + lateral*curl
-                shape(.skin, 5, [(knuckle,0.01,0.011),(middle,0.009,0.009),(tip,0.006,0.007)],
-                      along:tip-knuckle,followCurve:true)
+            let palm = wrist + direction * 0.084
+            if open {
+                // Rounded heel, thenar pad and knuckle ridge. The rolled
+                // edge turns under all four finger roots, hiding the cap.
+                shape(.skin, 10, [
+                    (wrist - lower*0.15,0.031,0.028),
+                    (wrist,0.028,0.023),
+                    (wrist + direction*0.024 + across*0.004,0.036,0.024),
+                    (palm - direction*0.022,0.041,0.018),
+                    (palm - direction*0.004,0.038,0.015),
+                    (palm + direction*0.003,0.027,0.009)
+                ], along:direction)
+            } else {
+                shape(.skin, 6, [
+                    (wrist,0.03,0.028),
+                    (wrist + direction*0.04,0.025,0.038),
+                    (palm - direction*0.011,0.02,0.039),
+                    (palm,0.014,0.03)
+                ], along:direction)
             }
-            let thumb = palm + (open ? across * 0.056 : Point(-side * 0.017, 0.01, -0.049))
-            let base = wrist + Point(0, 0, -0.018)
-            shape(.skin, 6, [(base, 0.016, 0.015), (thumb, 0.011, 0.01)], along: thumb - base)
+            for digit in 0..<4 {
+                // The little finger sits lower and fans farther outward.
+                let offset = Float(digit)-1.5
+                let baseHeight: Float = open ? [0.016,0.009,0.006,0.01][digit] : 0.008
+                let knuckle = palm + across*(offset*0.017) - direction*baseHeight
+                let length: Float = open ? [0.063,0.078,0.086,0.078][digit] : [0.074,0.084,0.079,0.062][digit]
+                let curl: Float = open ? [0.028,0.023,0.014,0.009][digit] : 0.026 + 0.004*offset
+                let spread: Float = open ? [-0.014,-0.006,0.002,0.013][digit] : 0
+                // Flexion shortens the projected length, especially on the ulnar side.
+                let run = open ? sqrt(length*length - curl*curl - spread*spread) : length*0.83
+                let reach = direction*run + across*spread
+                let tip = knuckle + reach + lateral*curl
+                let radius: Float = digit == 0 ? 0.0083 : 0.0096
+                var finger: [Section] = [
+                    (knuckle,radius,radius*1.06),
+                    (knuckle + reach*0.46 + lateral*(0.18*curl),radius*0.94,radius*0.97)
+                ]
+                if open {
+                    finger.append((knuckle + reach*0.73 + lateral*(0.52*curl),radius*0.78,radius*0.79))
+                }
+                let distal = simd_normalize(reach + lateral*(1.6*curl))
+                finger.append((tip-distal*0.008,radius*0.74,radius*0.78))
+                finger.append((tip,radius*0.55,radius*0.58))
+                shape(.skin, open ? 7 : 5, finger,along:tip-knuckle,followCurve:true,tipRise:0.0025)
+            }
+            if open {
+                let base = wrist + direction*0.022 + across*0.015 + lateral*0.004
+                let joint = wrist + direction*0.056 + across*0.047 + lateral*0.014
+                let tip = wrist + direction*0.091 + across*0.07 + lateral*0.022
+                shape(.skin, 8, [
+                    (base,0.015,0.015),
+                    (base + (joint-base)*0.44,0.019,0.018),
+                    (joint,0.013,0.013),
+                    (joint + (tip-joint)*0.57,0.011,0.011),
+                    (tip-simd_normalize(tip-joint)*0.009,0.009,0.009),
+                    (tip,0.006,0.006)
+                ], along:joint-base, followCurve:true,tipRise:0.003)
+            } else {
+                let thumb = palm + Point(-side * 0.017, 0.01, -0.049)
+                let base = wrist + Point(0, 0, -0.018)
+                shape(.skin, 6, [
+                    (base,0.016,0.015),
+                    (base + (thumb-base)*0.48,0.014,0.014),
+                    (thumb-simd_normalize(thumb-base)*0.009,0.01,0.01),
+                    (thumb,0.006,0.006)
+                ], along:thumb-base, followCurve:true,tipRise:0.003)
+            }
         }
         return HomeHeadAttachment(socket:world(neck),turn:nod,scale:scale*0.01)
     }

@@ -2,6 +2,7 @@
 import argparse
 import base64
 import json
+import math
 import struct
 from array import array
 from hashlib import sha256
@@ -11,6 +12,9 @@ import sys
 
 # See Documentation/development/courtyard-house.md for CC0 sources and tool version.
 SOURCES = {
+    "beige_wall_001_diff_1k.jpg": "72104704d0b9bd3713c5f6238971252b63eccf6e61263059c674caa8f3d0fa6d",
+    "beige_wall_001_nor_gl_1k.jpg": "cec747be50f91da0693986080b6f59ef868d53cb2ab7d577982165ece63ed75e",
+    "beige_wall_001_rough_1k.jpg": "fc8328f47f4d2d82d5311a75bcb5c8cd8979d171a0ee097ad9e44ca9c5a00d60",
     "rough_linen_diff_1k.jpg": "04897d7611d7390ddf5b2c6f7273f448dfc48341fdbd1f4f207fa30b331d7f57",
     "rough_linen_nor_gl_1k.jpg": "e2402166d1a489f7414814e69e1836ab672aa24e30bec2d41fea356f81687e53",
     "rough_linen_rough_1k.jpg": "734ad6718841a6e296aacaa6e9ee2e1686eed5f62bb8d71c915c5605e162bcb4",
@@ -100,6 +104,29 @@ def surface(root, name, size):
     return color + normals + pixels("rough")[1::3]
 
 
+def limewash(root):
+    """Tint the fine plaster scan and restore relief lost to 4x downsampling."""
+    size = 256
+    data = bytearray(surface(root, "beige_wall_001", size))
+    normals = 3 * size * size
+    for i in range(size * size):
+        # Periodic float marks in the paint over the photographed grain.
+        u, v = math.tau * (i % size) / size, math.tau * (i // size) / size
+        wash = 8 * math.sin(2*u + math.sin(4*v)) * math.cos(3*v + u)
+        wash += 4 * math.sin(7*v + math.cos(5*u + v))
+        grain = 6 * (data[3*i] - 158) - (data[2*normals+i] - 158)
+        for c, tint in enumerate((220, 209, 191)):
+            data[3*i+c] = min(255, max(0, round(tint + wash + grain)))
+
+        # Increase the tangent slopes together, then renormalize before encoding.
+        offset = normals + 3*i
+        x, y, z = data[offset:offset+3]
+        normal = (4 * (x-128), 4 * (y-127), z-127)
+        scale = 127 / math.hypot(*normal)
+        data[offset:offset+3] = bytes(round(128 + a*scale) for a in normal)
+    return bytes(data)
+
+
 def horizon(root):
     pixels = array("f", decode(root, "je_gray_park_1k.hdr", 1024, 512, "gbrpf32le", 12))
     if sys.byteorder != "little":
@@ -133,6 +160,7 @@ def main():
         return
     if args.finishes:
         products = {
+            "stucco": limewash(args.inputs),
             "upholstery": surface(args.inputs, "rough_linen", 256),
             "hardwood": surface(args.inputs, "wood_table_001", 256),
             "stone": surface(args.inputs, "marble_01", 256),

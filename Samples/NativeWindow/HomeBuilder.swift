@@ -64,7 +64,7 @@ enum HomeFinish: UInt16, CaseIterable {
     // Original grain, mineral strata and fabric weave. Keep the sampler within the
     // mesh contract's normalized UV range, including the borders of each face.
     private func texture(_ contacts: [HomeSolid], singleTexel: Bool = false) -> SceneMesh.BaseColor? {
-        guard [.coffeeTop,.suiteRug,.rug,.clay,.indigo,.drive,.asphalt,.lawn,.paving,.marble,.concrete,.plaster,.limestone,.linen,.grass,.bark,.tile].contains(self)
+        guard [.coffeeTop,.suiteRug,.rug,.clay,.indigo,.drive,.asphalt,.lawn,.paving,.marble,.concrete,.limestone,.linen,.grass,.bark,.tile].contains(self)
         else { return nil }
         var bytes = [UInt8]()
         var seed: UInt32 = 891
@@ -108,9 +108,6 @@ enum HomeFinish: UInt16, CaseIterable {
                 case .indigo,.clay:
                     let seam = abs(y-23+1.8*sin(x*0.21))
                     value = 0.92+0.065*noise-0.14*exp(-seam*0.65)-0.18*exp(-abs(y-5)*0.51)
-                case .plaster:
-                    let floatMarks = sin(x*0.047+sin(y*0.1))*cos(y*0.06+x*0.013)
-                    value -= 0.035 + 0.031*floatMarks + 0.009*cos(band*0.93)
                 case .suiteRug,.rug,.paving:
                     // Project ground contacts onto the floor or the rug's own UV rectangle.
                     let rug = self != .paving
@@ -194,6 +191,7 @@ enum HomeFinish: UInt16, CaseIterable {
     func material(sheltered: Bool, contacts: [HomeSolid], poolPhase: Float, singleTexel: Bool) throws -> SceneMesh.Material? {
         let handle = SceneMesh.MaterialHandle(rawValue: rawValue)
         switch self {
+        case .plaster: return try HomeSurface.stucco.material(handle,tint:[1,1,1],sheltered:sheltered)
         case .brick: return try HomeSurface.masonry.material(handle,tint:[1,0.83,0.68],sheltered:sheltered)
         case .walnut: return try HomeSurface.hardwood.material(handle,sheltered:sheltered)
         case .oak: return try HomeSurface.planks.material(handle,tint:[1,0.72,0.48],sheltered:sheltered)
@@ -213,7 +211,7 @@ enum HomeFinish: UInt16, CaseIterable {
         let albedo = texture(contacts, singleTexel: singleTexel)
         var roughMap = sheltered ? SceneMesh.LinearTexture(width: 1,height: 1,rgba: [255,255,255,0]) : nil
         var relief = self == .water ? poolDetail(phase: poolPhase) : nil
-        if let albedo, [.paving,.limestone,.plaster,.marble].contains(self) {
+        if let albedo, [.paving,.limestone,.marble].contains(self) {
             // Correlate small surface grooves with the finish, retaining the shelter mask.
             let w = albedo.width, h = albedo.height
             func height(_ x: Int, _ y: Int) -> Int {
@@ -303,7 +301,7 @@ struct HomeBuilder {
             let v = Self.cube.vertices[Int(index)]
             if floor && v.normal.y > 0 { continue }
             var uv = v.uv
-            if finish == .aggregate || finish == .oak || finish == .walnut || finish == .honedStone {
+            if finish == .plaster || finish == .aggregate || finish == .oak || finish == .walnut || finish == .honedStone {
                 // Crop distinct portions of a two-metre square for each slab.
                 let span = simd_min(SIMD2<Float>(repeating:1), SIMD2<Float>(v.normal.x == 0 ? size.x : size.z,
                                         v.normal.y == 0 ? size.y : size.z)*0.5)
@@ -395,8 +393,7 @@ struct HomeBuilder {
         for finish in HomeFinish.allCases {
             guard let list = faces[finish] else { continue }
             let contacts = finish == .paving || finish == .rug ? solids.filter { $0.low.y < 0.1 && $0.high.y > 0.05 } : []
-            // All 42 collar poses sample exactly the clamped corner texel.
-            // Preserve full linen maps on furniture and any future UV-mapped pose.
+            // Constant UV linen needs only its clamped corner texel.
             let corner = finish == .linen && list.allSatisfy { $0.uv == .zero }
             guard let material = try finish.material(sheltered: sheltered, contacts: contacts,
                 poolPhase: poolPhase, singleTexel: corner) else { throw HomeCheckError.failed("material \(finish)") }

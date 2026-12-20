@@ -100,6 +100,37 @@ def texture(data, size, face=False):
     return {'width': size, 'height': size, 'srgbRGBA': base64.b64encode(raw).decode()}
 
 
+def complexion(atlas, female):
+    # Only the pinned 256 px head atlas has these landmarks. The face is
+    # sideways, with the chin to the right. Keep detail fixed to the skin.
+    data = bytearray(base64.b64decode(atlas['srgbRGBA']))
+    assert atlas['width'] == atlas['height'] == 256
+    for y in range(78, 196):
+        for x in range(41, 184):
+            u, v = x + 0.5, abs(y + 0.5 - 136.5)
+            def patch(cx, cy, rx, ry):
+                return math.exp(-((u-cx)/rx)**2 - ((v-cy)/ry)**2)
+
+            grain = hashlib.sha256(bytes((x, y, int(female)))).digest()[0] / 255
+            cheek = patch(111, 24, 11, 13)
+            lid = patch(101, 19, 1.7, 8) + 0.6*patch(90, 19, 2.5, 9)
+            fold = patch(129, 9 + 0.32*(u-122), 9, 1.7)
+            lip = patch(137, 0, 6, 10)
+            variation = (grain-0.5) * 9 * patch(112, 0, 58, 41)
+            shadow = 18*lid + 11*fold + 15*patch(121, 4, 2, 5)
+            if female:
+                variation -= 20 * cheek if grain < 0.055 else 0
+            else:
+                # Short beard shadow along the jaw and above the lip.
+                beard = patch(151, 19, 19, 18) + 0.8*patch(129, 5, 4, 9)
+                shadow += max(0, beard-lip)*(15 + 23*grain)
+            offset = 4*(256*y+x)
+            for c, blush in enumerate((8, -6, -4)):
+                delta = variation - shadow + blush*(cheek + 1.4*lip)
+                data[offset+c] = max(0, min(255, round(data[offset+c] + delta)))
+    return dict(atlas, srgbRGBA=base64.b64encode(data).decode())
+
+
 def component(name, points, faces, limit):
     # Source Y-up, +Z toward the viewer. Author with Blender Z up.
     mesh = bpy.data.meshes.new(name)
@@ -186,6 +217,89 @@ def pack(objects, materials, portrait_atlas=True):
     return data
 
 
+def add_lip_contact(mesh, lip):
+    # Follow the folded lip profile (centimetres) with a matte inner rim.
+    # The recessed backing alone left the wet inner edge lit by the sky.
+    work = bmesh.new()
+    work.from_mesh(mesh)
+    prior = None
+    for step in range(-8, 9):
+        x = step * 0.285
+        half = 0.074 - 0.042*(x/2.28)**2
+        fold = lip + 0.047*math.exp(-((abs(x)-0.81)/0.55)**2) - 0.034*(x/2.28)**2
+        depth = 11.11 - 0.181*x*x
+        # Roll the contact back into both lips to hide the lit inner edge
+        # when the head turns, without widening the dark line on the face.
+        rim = [work.verts.new((x, -depth+recess, fold+h))
+               for h, recess in ((-0.21,0.27),(-half,0),(half,0),(0.21,0.15))]
+        if prior:
+            for j in range(3):
+                work.faces.new((prior[j],rim[j],rim[j+1]))
+                work.faces.new((prior[j],rim[j+1],prior[j+1]))
+        prior = rim
+    work.to_mesh(mesh)
+    work.free()
+    mesh.update()
+
+
+def greeting(objects, lip):
+    # Morph after simplification. Topology, UVs, hair and eyeballs stay fixed.
+    result = []
+    for original in objects:
+        obj = original.copy()
+        obj.data = original.data.copy()
+        obj.name = original.name.replace('portrait','greeting')
+        bpy.context.collection.objects.link(obj)
+        obj.location.z = 40
+        result.append(obj)
+        if not obj.name.endswith(('skin','eyebrows')):
+            continue
+        for vertex in obj.data.vertices:
+            # Blender axes are X across, -Y toward the viewer, Z up.
+            p = vertex.co
+            x, height = abs(p.x), p.z
+            if height < 1.2 or height > 13 or p.y >= -5:
+                continue
+            front = max(0,min(1,(-p.y-5)/3.5))
+            corner = math.exp(-((x-2.55)/1.36)**2 - ((height-lip)/1.9)**2)
+            cheek = math.exp(-((x-3.9)/1.85)**2 - ((height-7.8)/2.45)**2)
+            lower_lid = math.exp(-((x-3.1)/1.45)**2 - ((height-9.95)/0.45)**2)
+            p.x += front * 0.29 * corner * max(-1,min(1,p.x))
+            lift = 0.38 + 0.052*max(-1,min(1,p.x/2))
+            center = math.exp(-(x/1.25)**2 - ((height-lip)/1.35)**2)
+            p.z += front * (lift*corner + 0.085*center + 0.31*cheek + 0.089*lower_lid)
+            p.y += front * (0.18*corner - 0.11*cheek)
+        obj.data.update()
+    return result
+
+
+def verify_greeting(neutral, smiling):
+    # Validate the emitted meshes after area culling and vertex deduplication.
+    a, b = json.loads(neutral), json.loads(smiling)
+    v, w = a['vertices'], b['vertices']
+    indices = a['indices']
+    if (any(a[key] != b[key] for key in ('indices', 'submeshes', 'materials')) or
+            [p[6:] for p in v] != [p[6:] for p in w]):
+        raise ValueError('Greeting changed topology or surface coordinates')
+    for part in a['submeshes']:
+        if part['material'] in (1, 3):
+            start = part['indexStart']
+            if any(v[i] != w[i] for i in indices[start:start+part['indexCount']]):
+                raise ValueError('Greeting displaced eyes or hair')
+    if any(p != q for p, q in zip(v, w) if p[1] <= 0):
+        raise ValueError('Greeting displaced the neck socket')
+    motion = max(math.dist(p[:3], q[:3]) for p, q in zip(v, w))
+    if not 0.4 <= motion <= 0.8:
+        raise ValueError('Expected 4–8 mm of peak expression motion')
+    for i in range(0, len(indices), 3):
+        normals = []
+        for vertices in (v, w):
+            p, q, r = (Vector(vertices[j][:3]) for j in indices[i:i+3])
+            normals.append((q-p).cross(r-p))
+        if normals[0].dot(normals[1]) <= 0:
+            raise ValueError('Greeting flipped or collapsed a triangle')
+
+
 def portrait(root, archive, who):
     points, faces = geometry((root/'base.obj').read_text(), 'body')
     for morph, weight in [('asian', 0.7), ('caucasian', 0.3)]:
@@ -194,6 +308,7 @@ def portrait(root, archive, who):
                 index, *delta = line.split()
                 points[int(index)] += Vector(tuple(map(float, delta))) * weight
     female = who == 'female'
+    lip = 3.89 if female else 3.24
     hair = 'bob02' if female else 'short04'
     brow = 'eyebrow005'
     # The neck attachment is the origin, in centimetres. Preserve both
@@ -215,14 +330,16 @@ def portrait(root, archive, who):
     materials = []
     for index, (file, size, color, rough) in enumerate([
         (f'skins/young_asian_{who}/young_lightskinned_{who}_diffuse3.png', 256,[1,0.93,0.87],0.5),
-        ('eyes/materials/brown_eye.png',64,[1,1,1],0.18),
-        (None,0,[0.055,0.026,0.015],0.78),
+        ('eyes/materials/brown_eye.png',64,[1,1,1],0.24),
+        (None,0,[0.086,0.041,0.026],0.78),
         (f'hair/{hair}/{hair}_diffuse.png',128,[0.44,0.35,0.29],0.52)]):
         mat = dict(id=index, linearColor=color, metallicRoughness=dict(metallic=0,roughness=rough))
         if file:
             mat['baseColor'] = texture(archive.read(file),size,index==0)
+        if index == 0:
+            mat['baseColor'] = complexion(mat['baseColor'], female)
         if index == 1:
-            mat.update(clearcoatFactor=0.98, clearcoatRoughnessFactor=0.085)
+            mat.update(clearcoatFactor=0.98, clearcoatRoughnessFactor=0.14)
         materials.append(mat)
     result = {}
     for quality, limits in [('portrait',(2390,180,160,1250)),('distant',(825,110,65,415))]:
@@ -241,28 +358,27 @@ def portrait(root, archive, who):
                     angle = t * max(0,min(1,(p.y-4)/5)) * max(0,min(1,(4-p.x)/3)) * 0.59
                     c, s = math.cos(angle), math.sin(angle)
                     p.x, p.z = c*p.x-s*p.z, s*p.x+c*p.z
+                elif name == 'hair':
+                    # Add up to 2.8 mm of forward clearance at the forehead.
+                    front = max(0,min(1,(p.z-3)/4))
+                    scalp = max(0,min(1,(p.y-9)/5))
+                    p.z += 0.28*front*scalp
+                    p.x *= 1 + 0.027*scalp
+                elif name == 'eyebrows':
+                    # Relax the downward slant at the bridge.
+                    delta = 0.42*math.exp(-((abs(p.x)-1.38)/2.1)**2)
+                    p.y += delta
+                    p.z += 0.025
             obj = component(who+'-'+quality+'-'+name,positions,triangles,limit)
             if name == 'eyebrows':
-                # A recessed dark oral cavity closes the backlit lip opening.
-                # Reuse the dark matte finish and keep the backing behind the jaw.
-                work = bmesh.new()
-                work.from_mesh(obj.data)
-                prior = None
-                for x in [-2.35, -1.18, 0, 1.18, 2.35]:
-                    depth = 10.13 - 0.235*x*x
-                    a, b = [work.verts.new((x,-depth,h)) for h in (2.95,5.3)]
-                    if prior:
-                        c, d = prior
-                        work.faces.new((c,a,b))
-                        work.faces.new((c,b,d))
-                    prior = a,b
-                work.to_mesh(obj.data)
-                work.free()
-                obj.data.update()
+                add_lip_contact(obj.data,lip)
             obj.location.x = (20 if female else -20)
             obj.location.z = 0 if quality == 'portrait' else -40
             objects.append(obj)
         result[f'{who}-{quality}'] = pack(objects,materials)
+        if quality == 'portrait':
+            result[f'{who}-greeting'] = pack(greeting(objects,lip),materials)
+            verify_greeting(result[f'{who}-portrait'], result[f'{who}-greeting'])
     return result
 
 

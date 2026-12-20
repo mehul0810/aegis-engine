@@ -124,8 +124,9 @@ pool normal map. It does not simulate reflected scene geometry. The reference us
 
 ## Front border and reflected light
 
-The walking renderer batches 96-blade grass clumps across the 18
-front rosettes and a folded broadleaf shrub at ten positions near the palms.
+The walking renderer batches nine 96-blade grass clumps. Eight broadleaf
+shrubs sit inside the garden and three beyond the fence. Twisted blades,
+curved tips and flowering stems vary between clumps.
 The same planting centers drive a baked contact falloff
 on the lawn. This detail layer is decorative and omitted from the bounded
 triangle reference along with the sky vault. The rectangular brick map
@@ -210,8 +211,11 @@ position and **R** resets the walk. Walking and camera switching are disabled
 while seated. A checkpoint records the on-foot position. Restoring it starts
 outside, even if the checkpoint was made in the seat.
 
-The raster cockpit uses an open window aperture in place of the exterior
-coated window mesh. The seat change is immediate. The doors, gauges, mirrors
+The exterior view composites one outward-facing curved glazing shell
+over the cabin. The renderer uses the same two-interface Fresnel response
+as planar glazing, with neutral absorption of 0.32 and a reflected sky.
+There is no refraction or interior reflection. The seated cockpit retains
+its open aperture. The seat change is immediate. The doors, gauges, mirrors
 and steering wheel are static. This sample has no driving or animated entry.
 
 ## Form, materials and characters
@@ -221,19 +225,36 @@ shaped cushions and folded bedcovers. [Otla House](https://www.archdaily.com/102
 inspired the use of curved timber. The building and furniture geometry are original. The screen, vines, balcony trim, appliances, stair rails, curtains,
 headwall and small fittings belong to the raster detail layer. They do not
 change the walking envelope. The bounded pool reference omits this layer
-and the parked car. Raster lighting uses 18 primary lamps plus the returns described below. The trace retains 12,
+and the parked car. Raster lighting uses 18 primary lamps plus the returns
+described below. A fixed, directional pool-deck fill approximates extra
+light from the open sky in daylight and rain. The fill shares the local
+light budget, follows neither camera nor character and has no occlusion
+test. The trace retains 12,
 including an aggregate island light. The ground and rugs use baked contact
 falloff for stationary furniture. Recessed plinths support all three beds. Local lights do not cast detailed shadows.
 
-The two adult figures use sampled poses with garment coordinates fixed to
-the rings of each sleeve and torso. The torso, sleeves, hands and fingers remain procedural. A separate head
-mesh follows each pose, including the turn during the greeting. There is
-no facial animation, strand simulation or dedicated skin scattering.
+The two fictional adults use sampled poses with garment coordinates fixed to
+the rings of each sleeve and torso. The shirt deforms with shoulder lift,
+arm swing and stance. The knit collar follows the neck. These sampled folds
+have no cloth solver. The torso, sleeves, hands and fingers remain procedural.
+During the greeting the head turns and switches to a fitted expression
+with asymmetric lip lift, raised cheeks and lower lids. The offline cook
+adds skin grain, freckles or beard shadow and soft facial creases using
+the pinned atlas landmarks. This is a discrete pose
+change. It does not interpolate expressions or animate individual strands.
+
+The head's skin material uses the engine's pre-integrated diffuse profile
+for sun and local lights. A 22 mm convex radius with RGB diffusion lengths
+of 2.45, 1.05 and 0.56 mm softens the light terminator. These illustrative
+parameters are local to this sample. They do not model measured skin,
+transmission through ears or diffusion across texture boundaries. The
+regular material response still shades eyes, brows, hair and body.
 The characters and architecture remain diagnostic art.
 
-The offline finish cook uses five [CC0 materials](https://polyhaven.com/license)
+The offline finish cook uses six [CC0 materials](https://polyhaven.com/license)
 from Poly Haven. Use the 1K JPEG diffuse, OpenGL normal and roughness maps
-for [rough linen](https://polyhaven.com/a/rough_linen),
+for [beige plaster](https://polyhaven.com/a/beige_wall_001),
+[rough linen](https://polyhaven.com/a/rough_linen),
 [wood table](https://polyhaven.com/a/wood_table_001),
 [marble](https://polyhaven.com/a/marble_01),
 [red brick](https://polyhaven.com/a/red_brick_03) and
@@ -241,12 +262,16 @@ for [rough linen](https://polyhaven.com/a/rough_linen),
 Keep the original filenames in one input directory. The cook checks each
 source digest before decoding. With Python 3 and FFmpeg 9.0.2, use a new
 output directory for each run. The committed tiles contain 256 × 256 RGB
-albedo, normal and scalar roughness data. The sample tints the linen and
+albedo, normal and scalar roughness data. The plaster cook adds a warm
+limewash with periodic trowel marks, uses the scan's red and roughness
+channels for grain and boosts the downsampled tangent slopes before
+normalizing. This is an authored finish, not measured reflectance.
+The sample tints the linen and
 repeats the brick vertically and the floor at two-metre intervals.
 
 ```sh
 python3 Scripts/cook-house-surfaces.py --finishes "$inputs" "$out/finishes" || exit 1
-for name in upholstery hardwood stone masonry planks; do
+for name in upholstery hardwood stone masonry planks stucco; do
   cmp "$out/finishes/$name.surface" "Samples/NativeWindow/HouseFixtures/$name.surface" || exit 1
 done
 ```
@@ -257,12 +282,12 @@ on-foot restore, exit, reset and interior lighting recovery.
 
 The raster route adds a body shadow proxy, soft underbody and wheel contact
 in the paving and eight instanced succulents. The bounded trace omits these
-details and retains bare concrete. The windshield is an opaque coated material.
+details and retains bare concrete.
 Architectural glass and the pool's clearcoat now reflect finite, front-facing
 bounce panels under the snapshot skylight. These panels approximate selected
 walls. They cannot reproduce arbitrary moving geometry or refraction.
 The sampled figures use separate fingers and turn toward the raised hand.
-The head stays rigid during the wave. The old procedural lip movement is absent.
+The smaller trace meshes keep a neutral face.
 
 For the separate offline border cook, use Python 3 and FFmpeg 9.0.2.
 Place these inputs in one directory. Source hashes are checked before decode.
@@ -294,14 +319,14 @@ pixels and require an exact return to the original image.
 
 The playable scene attaches separate textured adult heads to the existing
 21 poses per body. A mixed pair always uses two distinct meshes. The pool
-reference uses 1,421 triangles per head. The raster models use 3,979 and
-3,780 respectively. Each has four submeshes for skin, eyes, brows and hair.
+reference uses 1,510 triangles per head. The female and male raster heads
+use 4,067 and 3,868 triangles respectively, including their greeting variants. Each has four submeshes for skin, eyes, brows and hair.
 Eyes use a clearcoat layer. Hair uses opaque surfaces. The new 4,029-triangle plant occupies one front
 and one rear planter position. Existing conservative camera bounds remain.
 These are lab assets, with no change to the public mesh format or loader.
 
 The optional offline cook requires Blender 5.3.0 and ffmpeg 9.0.2. The demo
-reads the five bundled packs directly. Stage these inputs outside the repo
+reads the seven bundled packs directly. Stage these inputs outside the repo
 for a rebuild. The [cook script](../../Scripts/cook-house-models.py) verifies
 each SHA-256 before processing. It accepts only this specific layout.
 
@@ -334,7 +359,7 @@ done
 ```
 
 The Blender file retains editable geometry and UVs. The mesh packs carry
-the engine textures and material values. The coupe uses curved coated
+the engine textures and material values. The coupe uses curved transparent
 windows, shaped lamps and profiled wheels. The lounge adds rounded seating,
 a draped throw, tableware and fixed tabletop contact shading. The upstairs
 beds use folded quilts. These contacts do not move with loose objects.
@@ -348,10 +373,17 @@ the existing local light selection. No secondary light feeds another patch.
 This bounded one-bounce approximation can leak across partitions. It does
 not replace the separate path-traced reference or add per-pixel shadows.
 
-The residential check writes `portraitF.png` and `portraitM.png`. For each
-it disables only those return lights. At least 25% of a face-centred square
+The residential check writes `portraitF.png` and `portraitM.png` plus
+`smileF.png` and `smileM.png`. It compares each greeting against the same
+arm pose and head angle with the expression disabled, then verifies recovery.
+For the parked car, removing the glass and removing the cabin independently
+must change the exterior shot. Restoring both must recover it exactly.
+
+For the two neutral portraits, the check disables the floor returns and
+the deck fill separately. At least 25% of a face-centred square
 one tenth of the image height across must change by two or more code
-values in at least one colour channel. Restoring the lights must reproduce
+values in at least one colour channel for each control, with a positive
+contribution required from the deck fill. Restoring the lights must reproduce
 the whole image byte for byte. This checks that the path contributes to
 the subject. It cannot grade realism.
 

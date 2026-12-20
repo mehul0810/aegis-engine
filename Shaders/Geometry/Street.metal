@@ -653,10 +653,8 @@ vertex SheetVertex street_glass_vertex(uint id [[vertex_id]], uint index [[insta
     return {camera.viewProjection * float4(p,1), p - camera.eye.xyz};
 }
 
-fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Camera &camera [[buffer(0)]],
-        constant float4 *sheet [[buffer(1)]], constant float4 *environment [[buffer(2)]]) {
-    float3 ray = normalize(in.relative) * float3(1,1,-1);
-    float3 incident = mix(sheet[3].rgb, sheet[2].rgb, smoothstep(-0.15f,0.22f,ray.y));
+static float3 reflected_glazing(float3 relative, float3 ray, float3 incident,
+                                constant Camera &camera, constant float4 *environment) {
     uint count = min(uint(environment[0].x), 32u);
     uint flags = uint(environment[0].y);
     if ((flags & 2048u) != 0) {
@@ -665,7 +663,7 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
         uint panels = min((flags >> 2) & 15u, 12u);
         uint start = 2 + 4*count + 2*panels;
         uint boxes = min((flags >> 6) & 31u, 16u);
-        float3 origin = camera.eye.xyz + in.relative;
+        float3 origin = camera.eye.xyz + relative;
         bool3 parallel = abs(ray) < 1e-7f;
         float3 inv = 1.f / select(ray, float3(1.f), parallel);
         float cover = 0.f;
@@ -679,8 +677,8 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
             for (uint i = 0; i < panels; ++i) {
                 float4 panel = environment[2 + 4*count + 2*i];
                 float4 radiance = environment[3 + 4*count + 2*i];
-                float3 relative = in.relative - (panel.xyz - camera.eye.xyz);
-                float weight = reflected_panel(relative, ray, float2(panel.w, radiance.w), 0.11f);
+                float3 fromPanel = relative - (panel.xyz - camera.eye.xyz);
+                float weight = reflected_panel(fromPanel, ray, float2(panel.w, radiance.w), 0.11f);
                 incident = mix(incident, radiance.rgb, weight);
             }
         }
@@ -689,14 +687,42 @@ fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Came
     for (uint i = 0; i < count; ++i) {
         constant float4 *light = environment + 2 + 4*i;
         if (light[3].y <= 0) continue;
-        float3 p = in.relative - (light[0].xyz - camera.eye.xyz);
+        float3 p = relative - (light[0].xyz - camera.eye.xyz);
         float fade = saturate(1.f - dot(p,p)/(light[0].w*light[0].w));
         bool horizontal = light[3].w > 0;
         float hit = reflected_panel(horizontal ? p.xzy : p, horizontal ? ray.xzy : ray,
                                     light[3].yz, 0.11f);
         incident += light[1].rgb * (light[1].w * fade * fade * hit);
     }
-    return pane(incident, ray.z, sheet[1].w);
+    return incident;
+}
+
+fragment float4 street_glass_fragment(SheetVertex in [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *sheet [[buffer(1)]], constant float4 *environment [[buffer(2)]]) {
+    float3 ray = normalize(in.relative) * float3(1,1,-1);
+    float3 incident = mix(sheet[3].rgb, sheet[2].rgb, smoothstep(-0.15f,0.22f,ray.y));
+    return pane(reflected_glazing(in.relative, ray, incident, camera, environment), ray.z, sheet[1].w);
+}
+
+// A single outward-facing shell, viewed from outside. Only the near interface
+// contributes. pane() already accounts for both interfaces of the thin film.
+fragment float4 street_snapshot_fragment_shell(Varying in [[stage_in]],
+        constant Camera &camera [[buffer(0)]], constant float &absorption [[buffer(1)]],
+        constant float4 *environment [[buffer(2)]]) {
+    float3 v = normalize(-in.eyeRelative);
+    float3 n = normalize(in.normal);
+    float cosine = dot(n,v);
+    if (!(cosine > 0.0f)) discard_fragment();
+    float3 ray = reflect(-v,n);
+    uint flags = uint(environment[0].y);
+    float3 incident = in.color.rgb;
+    if (flags & 2048u) {
+        uint start = 2 + 4*min(uint(environment[0].x),32u)
+                   + 2*(min((flags >> 2) & 15u,12u) + min((flags >> 6) & 31u,16u));
+        incident = mix(environment[start+1].rgb, environment[start].rgb,
+                       smoothstep(-0.15f,0.22f,ray.y));
+    }
+    return pane(reflected_glazing(in.eyeRelative, ray, incident, camera, environment), cosine, absorption);
 }
 #endif
 
@@ -1614,7 +1640,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
                         ? footprint * water_fresnel(saturate(dot(n, v))) * (1.0f + dot(p, p)) : 0.0f;
                 }
                 lit += surface_direct(n, v, toward, base, metallic, roughness, coverage,
-                                      clearcoatNormal, clearcoat, nullptr, panelFilm) * radiance;
+                                      clearcoatNormal, clearcoat, diffusion, panelFilm) * radiance;
             }
         }
     }
@@ -1786,6 +1812,20 @@ fragment float4 street_snapshot_fragment_material_textured(
     return shade_material_normal(in, camera, factors, albedo,
                                  normalize(in.normal), 1.0f, float3(0), float3(0), false, environment,
                                  emissiveFactor.xyz, clearcoatLayer);
+}
+
+fragment float4 street_snapshot_fragment_diffuse_skin(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]], constant float2 &factors [[buffer(1)]],
+        texture2d<float> baseColor [[texture(0)]], sampler materialSampler [[sampler(0)]],
+        constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]],
+        constant float4 *profile [[buffer(9)]]) {
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    float3 albedo = sample_mapped(baseColor, materialSampler, in.uv, &gradients).rgb;
+    return shade_material_normal(in, camera, factors, albedo, normalize(in.normal),
+                                 1.0f, float3(0), float3(0), false, environment,
+                                 emissiveFactor.xyz, clearcoatLayer, profile);
 }
 
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,

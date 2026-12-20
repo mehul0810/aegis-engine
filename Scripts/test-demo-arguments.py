@@ -372,7 +372,7 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertIn("Home route passed", result.stdout)
             self.assertIn("16 frames with readback", result.stdout)
             for name in ("poolTrace", "frontTrace", "hero", "garden", "parking", "evening", "living", "rain",
-                         "kitchen", "lounge", "suite", "cockpit", "passenger", "portraitF", "portraitM"):
+                         "kitchen", "lounge", "suite", "cockpit", "passenger", "portraitF", "portraitM", "smileF", "smileM"):
                 self.assertGreater((Path(directory) / (name + ".png")).stat().st_size, 1024)
 
             self.assertNotEqual((Path(directory) / "portraitF.png").read_bytes(),

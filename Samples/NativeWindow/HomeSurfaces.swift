@@ -5,11 +5,12 @@ import Foundation
 // Private, fixed-size Courtyard House resources. Only the offline cook
 // reads external formats. The renderer still receives validated SceneMesh data.
 enum HomeSurface: String, CaseIterable {
-    case hardwood, stone, planks, masonry, upholstery
+    case stucco, hardwood, stone, planks, masonry, upholstery
     case moss, meadow, aggregate, park
 
     private var digest: String {
         switch self {
+        case .stucco: "95562e1052a6e43c3a8c4c6bc0daf0ff7e7ab61cd65ca0bbca39c322402c350b"
         case .hardwood: "dce9506e6dc266aac4f0a77bcf20bd8e331a30bab0d1ca9d81f46e9cd0438392"
         case .stone: "1042df5052351f11bf445337bef916f3ea48d73c1e96921a71df0d2b07b16fa2"
         case .planks: "0bcba2eab532f0bb205a1383e37d9ce6752df8ba2632432b178f5462426a54dc"
@@ -24,7 +25,7 @@ enum HomeSurface: String, CaseIterable {
 
     private var size: Int {
         switch self {
-        case .hardwood, .stone, .planks, .masonry, .upholstery, .moss: 256*256*7
+        case .stucco, .hardwood, .stone, .planks, .masonry, .upholstery, .moss: 256*256*7
         case .meadow: 128*128*7
         case .aggregate: 512*512*7
         case .park: 1024*512*3

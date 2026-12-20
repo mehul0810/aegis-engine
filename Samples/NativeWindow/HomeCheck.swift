@@ -169,11 +169,11 @@ extension HomeScene {
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                    indirect: Bool = true, floorReturns: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
-                    grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) throws -> Data {
+                    indirect: Bool = true, floorReturns: Bool = true, deckSky: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
+                    grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true, vehicleGlass: Bool = true, cabin: Bool = true, expression: Bool = true) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
-                                       indirect: indirect, floorReturns: floorReturns, plants: plants, distantPalmsOnly: distantPalmsOnly,
-                                       grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood, parked: parked, succulents: succulents) else { throw HomeCheckError.failed("snapshot") }
+                                       indirect: indirect, floorReturns: floorReturns, deckSky: deckSky, plants: plants, distantPalmsOnly: distantPalmsOnly,
+                                       grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood, parked: parked, succulents: succulents, vehicleGlass: vehicleGlass, cabin: cabin, expression: expression) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
             let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
@@ -284,6 +284,7 @@ extension HomeScene {
         let parking = try render()
         guard walk.destination(from:[4.1,0,13.2],to:[4.1,0,13]) == nil,
               walk.destination(from:[2.5,0,11],to:[2.5,0,10.95]) != nil,
+              try render(vehicleGlass:false) != parking, try render(cabin:false) != parking,
               try render(parked:false) != parking, try render(succulents:false) != parking,
               try render() == parking else { throw HomeCheckError.failed("parking collision or recovery") }
         captures.append(("parking",parking))
@@ -326,24 +327,39 @@ extension HomeScene {
             walk.state.female = !female
             walk.state.pitch = female ? -0.13 : 0.065
             let face = try render()
+            let shaded = try render(deckSky:false)
             let direct = try render(floorReturns:false)
             // Central cheek/nose region of each fixed portrait. Hold the sky,
             // reflection panels, primary lamps and geometry constant.
             var changed = 0
+            var skyPixels = 0
             let radius = height / 20
             for y in (height/2-radius)..<(height/2+radius) {
                 for x in (width/2-radius)..<(width/2+radius) {
                     let i = 4*(y*width+x)
+                    if (0..<3).contains(where: { Int(face[i+$0])-Int(shaded[i+$0]) >= 2 }) {
+                        skyPixels += 1
+                    }
                     if (0..<3).contains(where: { abs(Int(face[i+$0])-Int(direct[i+$0])) >= 2 }) {
                         changed += 1
                     }
                 }
             }
             print("Portrait floor return: \(changed)/\(4*radius*radius) pixels")
+            print("Portrait deck sky: \(skyPixels)/\(4*radius*radius) pixels")
+            guard skyPixels >= radius*radius else { throw HomeCheckError.failed("deck sky") }
             guard changed >= radius*radius, try render() == face else {
                 throw HomeCheckError.failed("portrait bounce recovery")
             }
             captures.append((female ? "portraitF" : "portraitM",face))
+            let neutral = walk.state
+            try walk.update([.key(14,down:true),.key(14,down:false)],time:1)
+            let smile = try render()
+            guard walk.wave > 0, smile != face, try render(expression:false) != smile, try render() == smile else { throw HomeCheckError.failed("greeting") }
+            captures.append((female ? "smileF" : "smileM",smile))
+            try walk.update([.key(15,down:true),.key(15,down:false)],time:1)
+            walk.state = neutral
+            guard try render() == face else { throw HomeCheckError.failed("greeting recovery") }
         }
         walk.state = HomeState()
         let reset = try render()

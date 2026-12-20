@@ -817,6 +817,93 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testSnapshotSkinSpreadsDiffuseAtTerminatorOnlyWhenSelected() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let image = try XCTUnwrap(SceneMesh.BaseColor(width: 1, height: 1, rgba: [230,230,230,255]))
+        let mesh = makeTexturedQuad(baseColor: image, scalarFactors: true)
+        var input = SceneRenderMesh(identifier: identifier(44), mesh: mesh)
+        let light = try XCTUnwrap(SceneRenderDirectionalLight(directionTowardLight: [1,0,0],
+                                                              linearColor: [1,1,1], intensity: 6))
+        let snapshot = makeSnapshot(views: [makeView(1, directionalLight: light)],
+                                    instances: [makeInstance(2, mesh: 44, x: 0, mask: .max)])
+        func pixels(_ model: SceneRenderMesh) throws -> [UInt8] {
+            let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                     meshes: [model], budget: .standard)
+            return try render(renderer, snapshot: snapshot, view: identifier(1), layerMask: .max,
+                              device: device, size: 32).pixels
+        }
+        let control = try pixels(input)
+        let profile = try XCTUnwrap(SkinDiffuseProfile(material: .init(rawValue: 0), radius: 22,
+                                                       lengths: [2.45,1.05,0.56]))
+        input.surface = .skin(profile)
+        let spread = try pixels(input)
+        let mid = (16*32+16)*4
+        XCTAssertGreaterThan(spread[mid+2], spread[mid+1])
+        XCTAssertGreaterThan(spread[mid+1], spread[mid])
+        XCTAssertGreaterThan(spread[mid+2], control[mid+2])
+        input.surface = .skin(try XCTUnwrap(SkinDiffuseProfile(material: .init(rawValue: 7),
+                                                              radius: 22, lengths: [2,1,0.5])))
+        XCTAssertThrowsError(try pixels(input))
+        input.surface = .standard
+        XCTAssertEqual(try pixels(input), control)
+    }
+
+    func testSnapshotGlazingComposesAfterOpaqueAndRejectsAmbiguousLayers() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device") }
+        let budget = try XCTUnwrap(SceneSnapshotRendererBudget(maximumMeshes: 3, maximumInstances: 4,
+            maximumResourceBytes: 1_048_576, maximumTextures: 2, maximumDrawCalls: 4,
+            maximumRainStreaks: 0, allowsGlazing: true))
+        var shell = SceneRenderMesh(identifier: identifier(1), mesh: makeQuad(color: .zero))
+        let wall = SceneRenderMesh(identifier: identifier(2),
+                                   mesh: makeQuad(color: .zero, emissiveFactor: [0.8,0.2,0.1]))
+        func make(_ inputs: [SceneRenderMesh]) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb, meshes: inputs, budget: budget)
+        }
+        for invalid: Float in [-0.01,1.01,.nan,.infinity] {
+            shell.surface = .glazing(absorption: invalid)
+            XCTAssertThrowsError(try make([shell]))
+        }
+        shell.surface = .glazing(absorption: 0.32)
+        var duplicate = SceneRenderMesh(identifier: identifier(3), mesh: shell.mesh)
+        duplicate.surface = shell.surface
+        XCTAssertThrowsError(try make([shell,duplicate]))
+        XCTAssertThrowsError(try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                      meshes: [shell], budget: .standard))
+        let renderer = try make([shell,wall])
+        let front = makeInstance(5, mesh: 1, x: 0, mask: .max, z: -3)
+        let back = makeInstance(6, mesh: 2, x: 0, mask: .max, z: -4)
+        func pixels(_ instances: [SceneRenderInstance]) throws -> [UInt8] {
+            let snapshot = makeSnapshot(views: [makeView(9)], instances: instances)
+            return try render(renderer, snapshot: snapshot, view: identifier(9),
+                              layerMask: .max, device: device, size: 32).pixels
+        }
+        let clear = try pixels([back])
+        let tinted = try pixels([front,back])
+        let red = (16*32+16)*4+2
+        XCTAssertLessThan(tinted[red], clear[red])
+        XCTAssertGreaterThan(tinted[red], 0)
+        XCTAssertEqual(tinted, try pixels([back,front]))
+        XCTAssertEqual(clear, try pixels([back,makeInstance(7, mesh: 1, x: 0, mask: .max, z: -5)]))
+        XCTAssertThrowsError(try pixels([front,makeInstance(8, mesh: 1, x: 0, mask: .max)]))
+        XCTAssertEqual(try pixels([front,back]), tinted)
+
+        // A blue planar reflection behind the absorbing shell is attenuated.
+        // Placing it in front must preserve more of its blue contribution.
+        func blue(_ z: Double) throws -> UInt8 {
+            let sheet = try XCTUnwrap(SceneGlazing(minimum: WorldPosition(meters: [-1,-1,z])!,
+                maximum: WorldPosition(meters: [1,1,z])!, absorption: 0.2,
+                upper: [0,0,1], lower: [0,0,1]))
+            let snapshot = try XCTUnwrap(RenderSceneSnapshot(frameIdentifier: 42, interpolationAlpha: 1,
+                views: [makeView(9)], instances: [front,makeInstance(6, mesh: 2, x: 0, mask: .max, z: -6)],
+                budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 4, maximumLogicalBytes: 8192)!,
+                localLights: nil, rain: nil, glazing: sheet))
+            return try render(renderer, snapshot: snapshot, view: identifier(9),
+                              layerMask: .max, device: device, size: 32).pixels[red-2]
+        }
+        XCTAssertThrowsError(try blue(-3))
+        XCTAssertGreaterThan(try blue(-1.3), try blue(-5.2))
+    }
+
     func testAlbedoOnlyAndMappedMaterialsUseTheSameMipPolicyAndBudgetedChain() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for material mip-policy readback.")

@@ -268,3 +268,27 @@ buffers and sampler bindings. The fragment interpolates the existing UV
 output explicitly. The ABI remains 14. Rebuild the optional library with
 the updated source and verify against the current loader digest. Older
 artifacts fail identity validation and use the existing source fallback.
+
+## ABI 15 and opt-in snapshot surfaces
+
+Two additional fragment functions serve package-only mesh choices. Existing
+public initializers keep their standard response and asset files are unchanged.
+The loader and offline builder pin both symbols. Rebuild optional libraries
+with the matching manifest. ABI 14 artifacts use the usual source fallback.
+
+* A textured, nonmetallic scalar PBR submesh may use the existing 129-row
+  diffuse profile at fragment slot 9. Only direct diffuse lighting spreads.
+  The inline constant binding is 2,064 bytes. No persistent GPU map is added.
+* A single convex glazing mesh uses scalar absorption at slot 1, the same
+  scene lighting and premultiplied blend as the planar glass pass, and
+  read-only opaque depth. It must have one material, one submesh and at most
+  one visible instance. The author supplies outward normals and a shell
+  with non-overlapping front faces from exterior viewpoints. The renderer
+  rejects invalid absorption, extra shells, and a bounding sphere touching
+  any visible parallel sheet. Separated layers sort far to near along Z.
+  This conservative test can reject disjoint shapes. It does not enable
+  general intersecting transparency or change tracing.
+
+The [Courtyard House](../development/courtyard-house.md) opts in. The
+snapshot renderer tests exercise a grazing light with channel-dependent
+diffusion and a glass layer with a blue reflection in front and behind it.

@@ -11,6 +11,8 @@ private struct SnapshotVertex {
 
 private struct SnapshotMaterialPipelineKey: Hashable {
     let kind: SceneMesh.MaterialVariantV1
+    enum Response { case standard, skin, glazing }
+    let response: Response
     let tangentInput: Bool
 }
 
@@ -57,6 +59,11 @@ public final class SceneSnapshotRenderer {
         let materials: [SceneMesh.MaterialHandle: MaterialResources]
         let submeshes: [SceneMesh.Submesh]
         let hasTangents: Bool
+        let surface: SceneRenderMesh.Surface
+        var isShell: Bool {
+            if case .glazing = surface { return true }
+            return false
+        }
     }
 
     private var hysteresisView: SceneRenderIdentifier?
@@ -154,7 +161,22 @@ public final class SceneSnapshotRenderer {
         for input in meshInputs where !identifiers.insert(input.identifier).inserted {
             throw SceneSnapshotRendererError.duplicateMeshIdentifier(input.identifier.rawValue)
         }
+        var hasShell = false
         for input in meshInputs {
+            switch input.surface {
+            case .standard: break
+            case .skin(let profile):
+                guard input.mesh.materials.contains(where: {
+                    $0.handle == profile.material && $0.variantV1 == .metallicRoughnessTextured &&
+                    $0.resolvedMetallicRoughness?.metallic == 0
+                }) else { throw SceneSnapshotRendererError.invalidBudget }
+            case .glazing(let absorption):
+                guard !hasShell, budget.allowsGlazing, (0...1).contains(absorption),
+                      input.mesh.submeshes.count == 1, input.mesh.materials.count == 1,
+                      input.mesh.materials[0].variantV1 == .metallicRoughness
+                else { throw SceneSnapshotRendererError.invalidBudget }
+                hasShell = true
+            }
             meshBounds[input.identifier] = Self.conservativeBoundingRadiusMeters(input.mesh)
         }
         let resolvedLODGroups = try SceneSnapshotLODGroupConfiguration.resolve(
@@ -321,7 +343,13 @@ public final class SceneSnapshotRenderer {
                 let kind = material.variantV1
                 let mapped = kind == .mapped
                 statistics.requests += 1
-                let key = SnapshotMaterialPipelineKey(kind: kind, tangentInput: hasTangents)
+                let response: SnapshotMaterialPipelineKey.Response
+                switch meshInput.surface {
+                case .skin(let profile) where profile.material == material.handle: response = .skin
+                case .glazing: response = .glazing
+                default: response = .standard
+                }
+                let key = SnapshotMaterialPipelineKey(kind: kind, response: response, tangentInput: hasTangents)
                 if pipelines[key] == nil {
                     guard let library else { throw SceneSnapshotRendererError.resourceAllocation }
                     pipelines[key] = try Self.makePipeline(device: device, library: library,
@@ -374,7 +402,7 @@ public final class SceneSnapshotRenderer {
 
             resourcesByIdentifier[meshInput.identifier] = MeshResources(
                 vertices: vertexBuffer, indices: indexBuffer, tangents: tangentBuffer,
-                materials: materialResources, submeshes: mesh.submeshes, hasTangents: hasTangents
+                materials: materialResources, submeshes: mesh.submeshes, hasTangents: hasTangents, surface: meshInput.surface
             )
         }
 
@@ -565,12 +593,33 @@ public final class SceneSnapshotRenderer {
                      SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)])
             glassCount += sheet.openingFraction > 0 ? 2 : 1
         }
-        let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
+        var preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
                   mesh.submeshes.allSatisfy({ mesh.materials[$0.material] != nil }) else {
                 throw SceneSnapshotRendererError.unresolvedMesh(group.meshIdentifier.rawValue)
             }
             return (group, mesh)
+        }
+
+        // Keep opaque order and all base-instance offsets. A shell is one
+        // transparent layer only when its whole bound clears each XY sheet.
+        let eyeZ = plan.camera.eye.z
+        sheets.sort { abs($0[0].z-eyeZ) > abs($1[0].z-eyeZ) }
+        var beforeShell = 0
+        if let index = preparedGroups.firstIndex(where: { $0.1.isShell }) {
+            guard preparedGroups[index].0.instanceRange.count == 1, glassPipeline != nil else {
+                throw SceneSnapshotRendererError.invalidBudget
+            }
+            let shell = preparedGroups.remove(at: index)
+            let instance = plan.instances[shell.0.instanceRange.lowerBound]
+            let z = instance.origin.z
+            let scale = instance.scale
+            let radius = meshBoundingRadii[shell.0.meshIdentifier]! * Double(max(abs(scale.x),abs(scale.y),abs(scale.z)))
+            guard sheets.allSatisfy({ abs(Double($0[0].z)-Double(z)) > radius }) else {
+                throw SceneSnapshotRendererError.invalidView
+            }
+            beforeShell = sheets.prefix { abs($0[0].z-eyeZ) > abs(z-eyeZ) }.count
+            preparedGroups.append(shell)
         }
 
         var frameBuffer: (any MTLBuffer)?
@@ -616,7 +665,21 @@ public final class SceneSnapshotRenderer {
         }
         encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
+        func drawSheets(_ layers: ArraySlice<[SIMD4<Float>]>) {
+            guard !layers.isEmpty, let glassPipeline else { return }
+            encoder.setRenderPipelineState(glassPipeline.pipeline)
+            encoder.setDepthStencilState(glassPipeline.depth)
+            for glass in layers {
+                glass.withUnsafeBytes {
+                    encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
+                    encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
+                }
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6,
+                                       instanceCount: glass[0].w > 0 ? 2 : 1)
+            }
+        }
         for (group, mesh) in preparedGroups {
+            if mesh.isShell { drawSheets(sheets.prefix(beforeShell)) }
             encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
             if let tangents = mesh.tangents { encoder.setVertexBuffer(tangents, offset: 0, index: 3) }
@@ -630,7 +693,15 @@ public final class SceneSnapshotRenderer {
                 encoder.setFragmentBytes(&emissiveFactor, length: MemoryLayout<SIMD3<Float>>.stride, index: 7)
                 var clearcoat = material.clearcoat
                 encoder.setFragmentBytes(&clearcoat, length: MemoryLayout<SIMD2<Float>>.stride, index: 8)
-                if material.mapped, let factors = material.factors {
+                if case .skin(let profile) = mesh.surface, profile.material == submesh.material {
+                    profile.samples.withUnsafeBytes { bytes in
+                        encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 9)
+                    }
+                }
+                if case .glazing(var absorption) = mesh.surface, let glassPipeline {
+                    encoder.setDepthStencilState(glassPipeline.depth)
+                    encoder.setFragmentBytes(&absorption, length: MemoryLayout<Float>.stride, index: 1)
+                } else if material.mapped, let factors = material.factors {
                     var mappedFactors = SIMD4(factors.metallic, factors.roughness,
                                               material.hasNormalMap ? 1 : 0, material.normalScale)
                     encoder.setFragmentBytes(&mappedFactors, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
@@ -654,22 +725,7 @@ public final class SceneSnapshotRenderer {
                 )
             }
         }
-        if glassCount > 0, let glassPipeline {
-            encoder.setRenderPipelineState(glassPipeline.pipeline)
-            encoder.setDepthStencilState(glassPipeline.depth)
-            // XY sheets sharing a ray sort far-to-near by distance along Z.
-            let eye = plan.view.cameraPose(at: snapshot.interpolationAlpha)!.position.meters.z
-            let localZ = Float(eye-plan.view.worldOrigin.meters.z)
-            sheets.sort { abs($0[0].z-localZ) > abs($1[0].z-localZ) }
-            for glass in sheets {
-                glass.withUnsafeBytes {
-                    encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
-                    encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
-                }
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6,
-                                       instanceCount: glass[0].w > 0 ? 2 : 1)
-            }
-        }
+        drawSheets(sheets.dropFirst(beforeShell))
         precipitation?.encode(encoder)
         encoder.endEncoding()
         if tracksLOD { previousLOD = plan.lodSelections }
@@ -835,9 +891,9 @@ public final class SceneSnapshotRenderer {
             fragmentName = color == .rgba16Float
                 ? "street_snapshot_fragment_textured_hdr" : "street_snapshot_fragment_textured"
         case .metallicRoughness:
-            fragmentName = "street_snapshot_fragment_material"
+            fragmentName = key.response == .glazing ? "street_snapshot_fragment_shell" : "street_snapshot_fragment_material"
         case .metallicRoughnessTextured:
-            fragmentName = "street_snapshot_fragment_material_textured"
+            fragmentName = key.response == .skin ? "street_snapshot_fragment_diffuse_skin" : "street_snapshot_fragment_material_textured"
         case .mapped:
             fragmentName = "street_snapshot_fragment_material_mapped"
         }
@@ -850,6 +906,13 @@ public final class SceneSnapshotRenderer {
         descriptor.vertexFunction = vertex
         descriptor.fragmentFunction = fragment
         descriptor.colorAttachments[0].pixelFormat = color
+        if key.response == .glazing {
+            let target = descriptor.colorAttachments[0]!
+            target.isBlendingEnabled = true
+            target.sourceRGBBlendFactor = .one
+            target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            target.writeMask = [.red,.green,.blue]
+        }
         descriptor.depthAttachmentPixelFormat = RenderTargetCompatibility.depthFormat
         do {
             return try device.makeRenderPipelineState(descriptor: descriptor)

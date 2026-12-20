@@ -28,7 +28,7 @@ final class HomeScene {
     private var waves = [[ID]]()
     private var figures = [[ID]]()
     private var sockets = [HomeHeadAttachment]()
-    private var portraits = [(near: ID, reference: ID)]()
+    private var portraits = [(near: ID, greeting: ID, reference: ID)]()
     private static let panes: [SceneGlazing] = [
         (-7.98,-3.16,0.0),(-7.62,1.76,3.4),(3.46,7.72,0),(3.46,7.72,3.4)
     ].map { (x: (Double,Double,Double)) in
@@ -96,6 +96,8 @@ final class HomeScene {
         var windows = HomeBuilder()
         windows.parkedCoupe(glassOnly:true)
         glazingMesh = try windows.append(to:&meshes)
+        guard glazingMesh.count == 1 else { throw HomeCheckError.failed("vehicle shell") }
+        meshes[meshes.count-1].surface = .glazing(absorption:0.32)
         var interior = HomeBuilder()
         interior.cabin()
         cockpit = try interior.append(to:&meshes,sheltered:true)
@@ -162,6 +164,9 @@ final class HomeScene {
         }
         left = try panel(-1).append(to: &meshes)
         right = try panel(1).append(to: &meshes)
+        // Millimetres, using the convex-patch approximation only on skin.
+        guard let diffusion = SkinDiffuseProfile(material:.init(rawValue:0), radius:22, lengths:[2.45,1.05,0.56])
+        else { throw HomeCheckError.failed("diffusion profile") }
         func portrait(_ name: String) throws -> ID {
             guard let url = Bundle.module.url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
             else { throw HomeCheckError.failed("missing portrait") }
@@ -172,11 +177,12 @@ final class HomeScene {
             else { throw HomeCheckError.failed("portrait envelope") }
             let id = ID(rawValue:UInt64(meshes.count+10))!
             meshes.append(.init(identifier:id,mesh:mesh))
+            meshes[meshes.count-1].surface = .skin(diffusion)
             return id
         }
         for female in [false,true] {
             let name = female ? "female" : "male"
-            portraits.append((try portrait(name+"-portrait"),try portrait(name+"-distant")))
+            portraits.append((try portrait(name+"-portrait"),try portrait(name+"-greeting"),try portrait(name+"-distant")))
             for pose in 0..<21 {
                 var actor = HomeBuilder()
                 let index = (pose-1)%8
@@ -255,8 +261,8 @@ final class HomeScene {
     }
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                  indirect: Bool = true, floorReturns: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
-                  grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) -> RenderSceneSnapshot? {
+                  indirect: Bool = true, floorReturns: Bool = true, deckSky: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
+                  grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true, vehicleGlass: Bool = true, cabin: Bool = true, expression: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
         let (eye,showPlayer) = camera()
@@ -331,7 +337,8 @@ final class HomeScene {
         }
         if backdrop && parked {
             add(car,Self.parking)
-            add(walk.seatLook == nil ? glazingMesh : cockpit,Self.parking)
+            if cabin { add(cockpit,Self.parking) }
+            if walk.seatLook == nil && vehicleGlass { add(glazingMesh,Self.parking) }
         }
         if plants {
             for (index, center) in Self.placements.enumerated() {
@@ -364,7 +371,7 @@ final class HomeScene {
             add(figures[index],position,yaw)
             let attachment = sockets[index]
             let pair = portraits[index/21]
-            let id = backdrop ? pair.near : pair.reference
+            let id = backdrop ? (expression && index%21 >= 17 ? pair.greeting : pair.near) : pair.reference
             let body = simd_quatf(angle:-yaw,axis:[0,1,0])
             let orientation = body * simd_quatf(angle:attachment.turn,axis:[0,1,0])
             let center = position + body.act(attachment.socket)
@@ -409,6 +416,16 @@ final class HomeScene {
             guard let bounced = Self.floorBounce(view:view,sun:sun,zenith:skyLighting ? skyLight.zenith : .zero,
                 lamps:lights,blockers:shadows ? shadowsForView : []) else { return nil }
             lights += bounced
+        }
+        // Approximate the bright opening above the pool hedge. This lobe
+        // stays in world space as people move, independent of the porch lamps.
+        if backdrop && skyLighting && deckSky && !night {
+            guard let opening = SceneSpotCone(direction:[-0.44,-0.48,0.76],innerCosine:0.86,outerCosine:0.42),
+                  let skyReturn = SceneLocalLight(identifier:ID(rawValue:650)!,
+                    position:WorldPosition(meters:[3.9,3.65,-9.8])!,
+                    linearColor:skyLight.zenith, intensity:rain ? 8 : 27,
+                    rangeMeters:6.5,spotCone:opening) else { return nil }
+            lights.append(skyReturn)
         }
         guard let lightSet = SceneLocalLightSet(lights) else { return nil }
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],

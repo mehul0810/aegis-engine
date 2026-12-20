@@ -25,8 +25,7 @@ enum HomeBorder {
 }
 
 extension HomeBuilder {
-    // Fold paired oval leaves along a shared midrib. Alternate their
-    // bearing along each cane so repeated clumps present different profiles.
+    // Arch the older leaves down and keep the new growth near the cane upright.
     mutating func broadleaf() {
         let up = HomePoint(0,1,0)
         for stem in 0..<10 {
@@ -45,33 +44,35 @@ extension HomeBuilder {
                 let t = 0.23 + Float(k)*0.059
                 let root = base + (end-base)*t
                 let yaw = a + Float(k)*2.4
-                let along = HomePoint(cos(yaw),0,sin(yaw))
-                let across = HomePoint(-along.z,0,along.x)
-                let length = 0.29 + 0.066*sin(3*yaw)
-                let mid = root + along*(0.46*length) + up*(0.064+0.052*t)
-                let tip = root + along*length + up*(t*0.24-0.11)
+                let length = (0.28 + 0.055*sin(3*yaw)) * (1.13-0.39*t)
                 let finish: HomeFinish = k > 10 || k%6 == 1 ? .sage : .leaf
-                for sign: Float in [-1,1] {
-                    let edge = mid + across*(sign*length*0.32) - up*0.033
-                    triangle(finish,root,mid,edge)
-                    triangle(finish,mid,tip,edge)
-                }
+                let rise = length * (0.63 + 0.62*t)
+                let droop = length * (1.15 - 0.61*t)
+                _ = blade(finish,root,yaw,reach:length,lift:rise,drop:droop,
+                          width:length*(0.22+0.05*cos(a+yaw)),segments:4)
             }
         }
     }
 
-    // Layer fine arching grasses under broad rosettes. Each clump stays
-    // within a single mesh so the entire border shares two draw groups.
+    // Cluster eight blades around each of twelve grass roots. Their common
+    // lean and height distinguish individual tufts from a uniform radial fan.
     mutating func understory(tall: Bool, origin: HomePoint, radius: Float, yaw: Float) {
-        for i in 0..<96 {
-            let a = Float(i) * 2.399963
-            let r = 0.14 + 0.48 * sqrt(Float(i)/96)
-            let root = origin + radius*HomePoint(r*cos(a-yaw),0.012,r*sin(a-yaw))
-            let h = (tall ? Float(0.58) : 0.34) * (1.16-r) * (0.84+0.24*sin(7*a))
-            let reach = (0.32 + 0.12*cos(a*11)) * (tall ? 0.83 : 1)
-            let tone: HomeFinish = i%7 == 0 ? .straw : i%3 == 0 ? .reed : .fern
-            _ = blade(tone,root,a+0.87*sin(3*a)-yaw,reach:radius*reach,lift:radius*2.45*h,drop:radius*1.83*h,
-                      width:radius*(tall ? 0.021 : 0.031),segments:4)
+        for tuft in 0..<12 {
+            let a = Float(tuft)*2.399963-yaw
+            let r = 0.22 + 0.31*sqrt(Float(tuft)/12)
+            let base = origin + radius*HomePoint(r*cos(a),-0.012,r*sin(a))
+            let stature: Float = tall ? 0.49 : 0.33
+            let height = radius*stature*(1.03-r)*(1.12+0.30*sin(7*a+yaw))
+            for j in 0..<8 {
+                let direction = a + Float(j)*2.399963
+                let root = base + radius*HomePoint(0.028*cos(direction),0,0.028*sin(direction))
+                let open = Float(j)/7
+                let reach = radius*(0.11+0.27*open)
+                let h = height*(1.14-0.47*open)
+                let tone: HomeFinish = j == 7 && tuft%2 == 0 ? .straw : j < 3 ? .reed : .fern
+                _ = blade(tone,root,direction,reach:reach,lift:2.45*h,drop:(1.28+0.86*open)*h,
+                          width:radius*(tall ? 0.019 : 0.023),segments:4)
+            }
         }
     }
 
@@ -268,14 +269,23 @@ extension HomeBuilder {
         let radial = HomePoint(cos(angle),0,sin(angle))
         let across = HomePoint(-radial.z,0,radial.x)
         let up = HomePoint(0,1,0)
+        // The derivative of the centreline gives a tangent even at
+        // the apex. Rotate the entire cross section around that tangent.
+        let sweep = 0.48*reach*sin(angle*2.3)
+        let twist = 0.64*sin(angle*3.1)
         func point(_ step: Int, _ edge: Float) -> (HomePoint,HomePoint) {
             let t = Float(step)/Float(segments)
             let slope = lift - 2*drop*t
-            let spine = root + radial*(reach*t) + up*(t*(lift-drop*t))
+            let arch = root + radial*(reach*t) + up*(t*(lift-drop*t))
+            let spine = arch + across*(sweep*t*(1-t))
+            let tangent = radial*reach + up*slope + across*(sweep*(1-2*t))
             let normal = simd_normalize(up*reach - radial*slope)
-            let roll = edge*0.47 + t*sin(angle*3.1)*0.32
-            let offset = across*(edge*width*sin(.pi*t))
-            return (spine+offset, simd_normalize(normal+across*roll))
+            let side = simd_normalize(simd_cross(tangent,normal))
+            let c = cos(t*twist), s = sin(t*twist)
+            let span = side*c + normal*s
+            let face = normal*c - side*s
+            let breadth = width*sin(.pi*t)*(1.18-0.42*t)
+            return (spine + span*(edge*breadth),simd_normalize(face + span*(edge*0.35)))
         }
         typealias Vertex = (HomePoint,HomePoint)
         func leafFace(_ a: Vertex,_ b: Vertex,_ c: Vertex) {
@@ -291,16 +301,17 @@ extension HomeBuilder {
             left = l
             right = r
         }
-        return point(segments-1,0).0
+        return left.0
     }
 
     private mutating func shrub(_ root: HomePoint, radius: Float, seed: Int) {
-        for i in 0..<10 {
-            let angle = Float(i)*2.39996+Float(seed)
-            let height = radius*(0.46+Float((i+seed)%7)*0.146)
-            let reach = radius*(0.87+0.16*sin(angle))
-            _ = blade(i%4 == 0 ? .sage : .leaf, root, angle, reach: reach,
-                      lift: height*1.85, drop: height, width: radius*0.125, segments: 2)
+        // Trade ten diamond leaves for five arched leaves at the same cost.
+        for i in 0..<5 {
+            let angle = Float(i)*2.39996 + Float(seed)
+            let height = radius*(0.82 + 0.38*sin(angle*1.91))
+            let reach = radius*(0.66 + 0.27*cos(angle*3.53))
+            _ = blade(i%4 == 0 ? .sage : .leaf, root, angle, reach:reach,
+                      lift:height*2.3,drop:height*1.5,width:radius*0.161,segments:3)
         }
     }
 
@@ -315,20 +326,22 @@ extension HomeBuilder {
         for i in 0..<10 {
             triangle(.bark,root+up*0.048,rim(i+1),rim(i))
         }
-        for i in 0..<12 {
-            let angle = seed * 1.31 + Float(i) * 2.399963
-            let reach = radius * (0.67 + 0.22 * cos(2.15 * angle))
-            let height = radius * (0.61 + 0.34 * sin(3.3 * angle))
-            let tone: HomeFinish = i % 3 == 0 ? .sage : .leaf
-            let c = blade(tone, root+up*0.048, angle, reach: reach, lift: 2.68*height,
-                          drop: 1.86*height, width: radius*0.093, segments: 3)
-            if i % 6 == 0 {
+        for i in 0..<8 {
+            let angle = seed*1.31 + Float(i)*2.399963
+            let bloom = i == 0 || i == 5
+            let spread = 0.65 + 0.22*cos(2.15*angle)
+            let h = radius*(0.68+0.19*sin(3.3*angle))
+            let finish: HomeFinish = i%3 == 0 ? .sage : .leaf
+            let c = blade(finish,root+up*0.048,angle,reach:radius*(bloom ? 0.22 : spread),
+                          lift: h*(bloom ? 1.76 : 2.52),drop:h*(bloom ? 0.58 : 1.98),
+                          width:radius*(bloom ? 0.016 : 0.11),segments:4)
+            if bloom {
                 let petal: HomeFinish = seed < 3 ? .rust : .cream
                 for j in 0..<5 {
-                    let theta = angle + Float(j) * (.pi * 0.4)
+                    let theta = angle + Float(j)*(.pi*0.4)
                     let axis = HomePoint(cos(theta),0,sin(theta))
-                    let rimPoint = c + axis * 0.078 + up * 0.045
-                    let half = HomePoint(-axis.z,0,axis.x) * 0.033
+                    let rimPoint = c + axis*0.061 + up*(0.043 + 0.018*cos(theta))
+                    let half = HomePoint(-axis.z,0,axis.x)*0.035
                     triangle(petal,c,rimPoint+half,rimPoint-half)
                     triangle(petal,c,rimPoint-half,rimPoint+half)
                 }
@@ -386,12 +399,12 @@ extension HomeBuilder {
     }
 
     private mutating func crown(_ root: HomePoint, radius: Float) {
-        for i in 0..<7 {
+        for i in 0..<5 {
             let angle: Float = Float(i) * 2.399963 + root.x + root.z
             let finish: HomeFinish = i % 3 == 0 ? .sage : .leaf
             let lift: Float = Float(i % 4) * 0.16
             _ = blade(finish,root,angle,reach: radius*(1-lift),lift: radius*(1.38+lift*1.8),
-                          drop: radius*0.9,width: radius*0.17,segments: 3)
+                          drop: radius*0.9,width: radius*0.17,segments: i == 4 ? 3 : 4)
         }
     }
 }
