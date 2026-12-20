@@ -6,25 +6,29 @@ import Metal
 /// Matched linear controls before the shared display transform. No window capture.
 @MainActor
 func verifyTracedStorefront() throws {
-    let width = 480, height = 270
+    let hd = ProcessInfo.processInfo.environment["AEGIS_TRACE_HD"] == "1"
+    let width = hd ? 960 : 480, height = hd ? 540 : 270
     let meshes = try WeatherStorefront.meshes(complete: true)
     guard let device = MTLCreateSystemDefaultDevice(),
           let sky = SnapshotLabScene.weatherAtmosphere(8, waterFilm: true)
     else { throw SnapshotLabSceneError.invalidFixture }
-    let renderer = try SceneTraceRenderer(device: device, meshes: meshes, width: width, height: height)
+    let renderer = try SceneTraceRenderer(device: device, meshes: meshes, width: width, height: height,
+                                          reconstructionScale: hd ? 2 : 1)
     let id = SnapshotLabScene.viewID
     var frame: UInt64 = 0
     var epoch: UInt64 = 0
     typealias Image = SceneTraceRenderer.Result
     func render(_ seed: UInt32, diffuse: Bool = true, reflections: Bool = true,
-                approach: Double = 0, night: Bool = false, filtered: Bool = true, jitter: SIMD2<Float> = .zero) throws -> Image {
+                approach: Double = 0, night: Bool = false, filtered: Bool = true,
+                second: Bool = true, glass: Bool = true, jitter: SIMD2<Float> = .zero) throws -> Image {
         frame += 1
         guard let scene = WeatherStorefront.snapshot(viewID: id, aspect: Float(width)/Float(height),
             frame: frame, sky: sky, masked: true, night: night, approach: approach, rain: nil,
-            panels: false, glazed: false, bounce: false, meshIDs: meshes.map(\.identifier))
+            panels: false, glazed: hd && glass, bounce: false, meshIDs: meshes.map(\.identifier))
         else { throw SnapshotLabSceneError.invalidFixture }
         let image = try renderer.render(scene, viewID: id, cameraCutEpoch: epoch, seed: seed,
-                                        jitter: jitter, diffuse: diffuse, reflections: reflections, spatialFilter: filtered)
+                                        jitter: jitter, diffuse: diffuse, reflections: reflections, spatialFilter: filtered,
+                                        secondBounce: hd && second, stableReflections: hd, glazing: hd)
         guard image.pixels.allSatisfy({ p in
             p.x.isFinite && p.y.isFinite && p.z.isFinite && min(p.x,p.y,p.z) >= 0 && (1...32).contains(p.w)
         }) else { throw SnapshotLabSceneError.invalidFixture }
@@ -37,6 +41,37 @@ func verifyTracedStorefront() throws {
             total += abs(Double(x.x)-Double(y.x)) + abs(Double(x.y)-Double(y.y)) + abs(Double(x.z)-Double(y.z))
         }
         return total / Double(a.pixels.count * 3)
+    }
+    if hd {
+        let phases: [SIMD2<Float>] = [[-0.25,-0.25],[0.25,0.25],[0.25,-0.25],[-0.25,0.25]]
+        let single = try render(0, second: false, glass: false, jitter: phases[0])
+        let indirect = try render(0, glass: false, jitter: phases[0])
+        let start = try render(0, jitter: phases[0])
+        let count = renderer.outputWidth * renderer.outputHeight
+        let extra = delta(single, indirect), pane = delta(indirect, start)
+        guard start.pixels.count == 1920 * 1080, extra > 0.0001, pane > 0.0001,
+              start.pixels.allSatisfy({ $0.w == 1 }) else { throw SnapshotLabSceneError.invalidFixture }
+        var still = start
+        for i in 1..<16 {
+            still = try render(UInt32(i), jitter: phases[i % 4])
+        }
+        let reused = still.pixels.filter { $0.w >= 8 }.count
+        guard reused > count / 2 else { throw SnapshotLabSceneError.invalidFixture }
+        var walk = still
+        for i in 1...8 {
+            walk = try render(UInt32(i), approach: Double(i)/32, jitter: phases[i % 4])
+            guard walk.history == .framesCompatible, walk.pixels.contains(where: { $0.w > 1 }),
+                  walk.pixels.contains(where: { $0.w == 1 }) else { throw SnapshotLabSceneError.invalidFixture }
+        }
+        epoch += 1
+        let reset = try render(0, jitter: phases[0])
+        guard reset.pixels == start.pixels else { throw SnapshotLabSceneError.invalidFixture }
+        let captures = [("oneBounce",single), ("twoBounces",indirect), ("glazed",start),
+                        ("reconstructed",still), ("approach",walk)]
+        try writeWeatherCaptures(captures.map { ($0.0, traceDisplay($0.1)) },
+                                 width: renderer.outputWidth, height: renderer.outputHeight)
+        print("Trace 1920x1080 on \(device.name), triangles \(still.triangles), second bounce MAE \(extra), glazing MAE \(pane), histories >=8: \(reused)/\(count), cut matched.")
+        return
     }
     let direct = try render(0, diffuse: false, reflections: false)
     let diffuse = try render(0, reflections: false)

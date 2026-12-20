@@ -269,3 +269,34 @@ the original single sample exactly. Separate Metal tests cover an emitter
 behind the camera, removal and recovery, a revealed background, a mixed
 metal/diffuse texture edge, invalid jitter and skipped frames. These checks
 do not measure physical presentation or establish a production quality tier.
+
+## 1080p reconstruction and secondary visibility
+
+Run the [extended reference](../adr/0222-trace-reconstruction.md) in a fresh
+directory. It uses the same native sample offscreen.
+
+```sh
+swift build -c release -j 2
+out=$(mktemp -d)
+AEGIS_STOREFRONT=1 AEGIS_TRACE_STOREFRONT=1 AEGIS_TRACE_HD=1 \
+  AEGIS_WEATHER_EVIDENCE_DIR="$out" .build/release/aegis-demo --snapshot-weather-check
+swift test -j 2 --filter SceneTrace
+```
+
+The first three images hold the camera, seed and jitter fixed. Compare
+`oneBounce` and `twoBounces`, then `twoBounces` and `glazed`. Each change
+must exceed 0.0001 mean absolute linear RGB difference. `reconstructed`
+uses 16 frames from a repeating four-phase 960×540 sequence. More than half
+the 1920×1080 output pixels must retain at least eight frames. `approach`
+follows eight camera steps with both accepted and rejected history.
+A cut back to the start must exactly reproduce the first glazed image.
+
+Separate Metal tests isolate a green return path with an absorbing
+negative control, a moving reflected edge on a stationary mirror,
+an off-camera source reflected in a pane, a centered opening, and
+recovery from invalid animation inputs. A high-frequency checker
+compares 16×16 input reconstructed at 32×32 against native 32×32
+rendering. Its mean absolute red error after 32 frames must be below
+60% of the first phase error. This small reference tests detail recovery.
+The storefront checks measure repeatability and history use at 1080p,
+not native 1080p equivalence, physical presentation or sustained performance.

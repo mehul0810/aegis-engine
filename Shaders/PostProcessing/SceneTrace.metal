@@ -1,11 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Opt-in opaque triangle reference. All points are in the same bounded local
+// Opt-in triangle and single-sheet reference. All points are in the same bounded local
 // frame. The host validates buffer extents and indices before dispatch.
 namespace trace {
 struct Scene {
     constant float4 *u;
+    constant float4 *options;
     device const float4 *nodes;
     device const float4 *triangles;
     device const float4 *materials;
@@ -128,6 +129,36 @@ static float transportRange(thread const Scene &scene) {
     return length(scene.nodes[1].xyz - scene.nodes[0].xyz) + 1.f;
 }
 
+// Match the raster sheet's two parallel interfaces, neutral absorption
+// and centered opening. RGB carries reflected radiance; W is transmission.
+// The analytic sheet lies outside the BVH, including on environment misses.
+static float sheetReflectance(float cosine) {
+    float f = 0.04f + 0.96f * powr(1.f - saturate(abs(cosine)), 5.f);
+    return 2.f*f/(1.f+f);
+}
+
+static float4 pane(thread const Scene &scene, float3 origin, float3 dir,
+                   float nearT, float farT) {
+    const float4 clear = float4(0,0,0,1);
+    if (scene.options[0].z == 0 || abs(dir.z) < 1e-10f) return clear;
+    constant float4 *sheet = scene.options + 1;
+    float t = (sheet[0].z - origin.z) / dir.z;
+    if (t < nearT || t >= farT) return clear;
+    float2 p = origin.xy + t * dir.xy;
+    if (any(p < sheet[0].xy) || any(p > sheet[1].xy)) return clear;
+    float span = sheet[1].x - sheet[0].x;
+    if (abs(2.f*(p.x - sheet[0].x) - span) < span*sheet[0].w) return clear;
+    float film = sheetReflectance(dir.z);
+    float3 sky = mix(sheet[3].rgb, sheet[2].rgb, smoothstep(-0.15f,0.22f,dir.y));
+    return float4(scene.u[7].w > 0.f ? sky*film : float3(0), (1.f-film)*(1.f-sheet[1].w));
+}
+
+// Offset the primitive ordinal by the scene triangle cap for rays
+// crossing glass, keeping aperture and glazed histories disjoint.
+static float identity(thread const Scene &scene, Hit hit, float transmission) {
+    return scene.triangles[8*hit.triangle+1].w + (transmission < 1.f ? 16384.f : 0.f);
+}
+
 // Directional, point and spot sources. Secondary hits return diffuse and
 // emission only, avoiding recursive glossy paths and point-source fireflies.
 static float3 direct(thread const Scene &scene, Surface s, float3 view, bool glossy) {
@@ -156,6 +187,7 @@ static float3 direct(thread const Scene &scene, Surface s, float3 view, bool glo
         float nl = saturate(dot(s.normal,l));
         if (nl <= 0 || dot(s.face,l) <= 0 || !any(energy > 0.f)) continue;
         if (closest(scene,start,l,0.00001f,limit-0.0002f,true).triangle >= 0) continue;
+        energy *= pane(scene,start,l,0.00001f,i == 0 ? 1e12f : limit).w;
         float3 h = normalize(view+l);
         float3 f = fresnel(s.f0,dot(view,h));
         float3 brdf = (1.f-f)*s.albedo/M_PI_F;
@@ -178,12 +210,52 @@ static float rand01(uint seed) {
     return float(seed >> 8)*(1.f/16777216.f);
 }
 
-static float3 incident(thread const Scene &scene, Surface s, float3 dir) {
-    if (dot(s.face,dir) <= 0) return float3(0);
+static float3x3 surfaceFrame(float3 normal) {
+    float3 axis = abs(normal.z)<0.99f ? float3(0,0,1) : float3(0,1,0);
+    float3 tangent = normalize(cross(axis,normal));
+    return float3x3(tangent,cross(normal,tangent),normal);
+}
+
+static float3 cosineRay(float3x3 basis, float2 xi) {
+    float angle = 2.f*M_PI_F*xi.x;
+    return basis*float3(sqrt(xi.y)*float2(cos(angle),sin(angle)),sqrt(1.f-xi.y));
+}
+
+// Only the diffuse path can continue to a second vertex. Account for
+// transmission and emission at each segment before advancing throughput.
+static float3 incident(thread const Scene &scene, Surface s, float3 dir,
+                       uint depth, float2 nextSample) {
+    float3 radiance = 0, throughput = 1;
+    for (uint i = 0; i < min(depth,2u); ++i) {
+        if (dot(s.face,dir) <= 0) break;
+        float3 start = offsetPoint(s);
+        Hit hit = closest(scene,start,dir,0.00001f,transportRange(scene),false);
+        float4 glass = pane(scene,start,dir,0.00001f,hit.triangle < 0 ? 1e12f : hit.distance);
+        radiance += throughput*glass.rgb;
+        throughput *= glass.w;
+        if (hit.triangle < 0) {
+            radiance += throughput*scene.u[6].rgb;
+            break;
+        }
+        s = resolve(scene,hit,start,dir);
+        radiance += throughput*direct(scene,s,-dir,false);
+        if (i+1 >= depth) break;
+        throughput *= s.albedo*(1.f-fresnel(s.f0,dot(s.normal,-dir)));
+        if (!any(throughput > 0.f)) break;
+        dir = cosineRay(surfaceFrame(s.normal),nextSample);
+    }
+    return radiance;
+}
+
+// Stable history guide independent of stochastic GGX samples. A miss
+// has no position and uses a negative ID (-2 through glass, -1 otherwise).
+static float4 mirrorGuide(thread const Scene &scene, Surface s, float3 dir) {
+    if (dot(s.face,dir) <= 0) return float4(0);
     float3 start = offsetPoint(s);
     Hit hit = closest(scene,start,dir,0.00001f,transportRange(scene),false);
-    if (hit.triangle < 0) return scene.u[6].rgb;
-    return direct(scene,resolve(scene,hit,start,dir),-dir,false);
+    float transmission = pane(scene,start,dir,0.00001f,hit.triangle < 0 ? 1e12f : hit.distance).w;
+    if (hit.triangle < 0) return float4(0,0,0,transmission < 1.f ? -2.f : -1.f);
+    return float4(start + hit.distance*dir, identity(scene,hit,transmission));
 }
 
 // GGX visible-normal sampling. Stretch the view, sample the projected
@@ -209,18 +281,40 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
                         texture2d<float,access::write> irradiance [[texture(2)]],
                         texture2d<float,access::write> weight [[texture(3)]],
                         texture2d<float,access::write> reflection [[texture(4)]],
+                        texture2d<float,access::write> guide [[texture(5)]],
                         uint2 pixel [[thread_position_in_grid]]) {
     using namespace trace;
+    constant float4 *options = u + 9 + 4*min(uint(u[5].w),32u);
+    pixel.y += uint(options[0].w);
     uint2 size(color.get_width(),color.get_height());
     if (any(pixel >= size)) return;
-    Scene scene = {u,nodes,triangles,materials,texels};
+    Scene scene = {u,options,nodes,triangles,materials,texels};
     float2 ndc = ((float2(pixel)+0.5f+u[8].xy)/float2(size)*2.f-1.f);
     float3 dir = normalize(u[3].xyz + u[1].xyz*ndc.x*u[1].w - u[2].xyz*ndc.y*u[2].w);
     float projection = max(dot(dir,u[3].xyz),1e-6f);
     Hit hit = closest(scene,u[0].xyz,dir,u[0].w/projection,u[3].w/projection,false);
+    float4 glass = pane(scene,u[0].xyz,dir,u[0].w/projection,hit.distance);
+    // A primary pane can reflect a source outside the camera frustum.
+    // After reflection the ray points away from this single sheet.
+    float4 guideHit = 0;
+    if (glass.w < 1.f && u[7].w > 0.f) {
+        float t = (options[1].z - u[0].z) / dir.z;
+        float3 point = u[0].xyz + t*dir;
+        float3 reflectedDir = float3(dir.xy,-dir.z);
+        float reach = length(point-nodes[0].xyz) + transportRange(scene);
+        Hit other = closest(scene,point,reflectedDir,0.0001f,reach,false);
+        if (other.triangle >= 0) {
+            Surface image = resolve(scene,other,point,reflectedDir);
+            glass.rgb = sheetReflectance(dir.z)*direct(scene,image,-reflectedDir,false);
+            guideHit = float4(image.position,identity(scene,other,1.f));
+        } else {
+            guideHit.w = -1.f;
+        }
+    }
     if (hit.triangle < 0) {
-        color.write(float4(u[6].rgb,1),pixel);
-        surface.write(float4(0),pixel);
+        color.write(float4(glass.rgb + glass.w*u[6].rgb,1),pixel);
+        guide.write(float4(0),pixel);
+        surface.write(float4(0,0,0,glass.w < 1.f ? -1.f : 0.f),pixel);
         irradiance.write(float4(0),pixel);
         weight.write(float4(0),pixel);
         reflection.write(float4(0),pixel);
@@ -228,34 +322,44 @@ kernel void scene_trace(constant float4 *u [[buffer(0)]],
     }
     Surface s = resolve(scene,hit,u[0].xyz,dir);
     float3 view = -dir;
-    float3 result = direct(scene,s,view,true);
-    float3 axis = abs(s.normal.z)<0.99f ? float3(0,0,1) : float3(0,1,0);
-    float3 tangent = normalize(cross(axis,s.normal));
-    float3x3 basis(tangent,cross(s.normal,tangent),s.normal);
+    float3 result = glass.rgb + glass.w*direct(scene,s,view,true);
+    float3x3 basis = surfaceFrame(s.normal);
     uint seed = 4u*(pixel.y*size.x+pixel.x);
     float2 shift = u[7].y * float2(0.754877666f,0.569840296f);
     float3 incoming = 0, reflected = 0;
     float3 diffuse = s.albedo*(1.f-fresnel(s.f0,dot(s.normal,view)));
-    bool sampled = u[7].z > 0.f && any(s.albedo > 0.f);
+    uint bounces = min(uint(options[0].x),2u);
+    bool sampled = bounces > 0 && any(s.albedo > 0.f);
     if (sampled) {
         float2 xi = fract(float2(rand01(seed),rand01(seed+1))+shift);
-        float angle = 2.f*M_PI_F*xi.x;
-        float3 l = basis*float3(sqrt(xi.y)*float2(cos(angle),sin(angle)),sqrt(1.f-xi.y));
-        incoming = incident(scene,s,l);
+        float2 next = fract(float2(rand01(seed ^ 0x941b71e7u),rand01(seed ^ 0x44ef31b2u))
+                            + u[7].y*float2(0.41421356f,0.73205081f));
+        incoming = incident(scene,s,cosineRay(basis,xi),bounces,next);
     }
-    if (u[7].w > 0.f) {
+    uint samples = u[7].w > 0.f ? min(uint(options[0].y),4u) : 0u;
+    if (samples > 0) {
         float2 xi = fract(float2(rand01(seed+2),rand01(seed+3))+shift);
-        float3 h = basis*microNormal(transpose(basis)*view,s.alpha,xi);
-        float3 l = reflect(dir,h);
-        float nl = dot(s.normal,l);
-        if (nl > 0)
-            reflected = fresnel(s.f0,dot(view,h))*(2.f*nl/smith(nl,s.alpha*s.alpha))*incident(scene,s,l);
+        // Stratify the visible-normal disk in both angle and squared
+        // radius. Keep the original single-sample sequence for the baseline.
+        for (uint i = 0; i < samples; ++i) {
+            float2 uv = samples == 4 ? fract(xi + 0.5f*float2(i&1u,i>>1)) : xi;
+            float3 h = basis*microNormal(transpose(basis)*view,s.alpha,uv);
+            float3 l = reflect(dir,h);
+            float nl = dot(s.normal,l);
+            if (nl > 0)
+                reflected += fresnel(s.f0,dot(view,h))*(2.f*nl/smith(nl,s.alpha*s.alpha))
+                             *incident(scene,s,l,1,float2(0));
+        }
+        reflected *= glass.w/float(samples);
+        if (samples == 4 && glass.w == 1.f && s.alpha < 0.1f)
+            guideHit = mirrorGuide(scene,s,reflect(dir,s.normal));
     }
+    guide.write(guideHit,pixel);
     irradiance.write(float4(clamp(incoming,0.f,65504.f),sampled ? 1.f : 0.f),pixel);
-    weight.write(float4(diffuse,s.alpha),pixel);
+    weight.write(float4(glass.w*diffuse,s.alpha),pixel);
     reflection.write(float4(clamp(reflected,0.f,65504.f),s.metallic),pixel);
     color.write(float4(clamp(result,0.f,65504.f),1),pixel);
-    surface.write(float4(s.position,triangles[8*hit.triangle+1].w),pixel);
+    surface.write(float4(s.position,identity(scene,hit,glass.w)),pixel);
 }
 
 // Filter incident light before applying the receiver texture. Keep direct
