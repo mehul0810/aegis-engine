@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check phase deadlines, child cleanup, and safe starter-app destinations."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -36,6 +37,133 @@ RELOCATOR = load_script("pinned_scene_relocator", PACKAGING_SCRIPTS / "check-rel
 
 
 class PinnedScenePackagingTests(unittest.TestCase):
+    def test_changed_or_linked_control_inputs_stop_before_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sample = root / "consumer"
+            sample.mkdir()
+            lock = sample / "Package.resolved"
+            reviewed = PACKAGING_SCRIPTS.parent / lock.name
+            good = reviewed.read_bytes()
+            wrong = json.loads(good)
+            wrong["pins"][0]["state"]["revision"] = "f" * 40
+            with patch.object(PACKAGER, "__file__", str(sample / "Scripts/package-app.py")), \
+                    patch.object(PACKAGER, "run_phase", side_effect=AssertionError("build ran")):
+                output = root / "out"
+                for data in (b"{", b'{"pins":null}', json.dumps(wrong).encode(), b"a" * 1048577):
+                    lock.write_bytes(data)
+                    with self.assertRaises(PhaseError):
+                        PACKAGER.package_app(output)
+                lock.unlink()
+                lock.symlink_to(reviewed)
+                with self.assertRaises(OSError):
+                    PACKAGER.package_app(output)
+                lock.unlink()
+                lock.write_bytes(good)
+                (sample / "Package.swift").write_bytes(b"fixture")
+                (sample / "Sources").symlink_to(PACKAGING_SCRIPTS.parent / "Sources", target_is_directory=True)
+                with self.assertRaises(OSError):
+                    PACKAGER.package_app(output)
+                (sample / "Scripts").symlink_to(PACKAGING_SCRIPTS, target_is_directory=True)
+                with self.assertRaises(OSError):
+                    RELOCATOR.control_input(sample, "phase_runner.py", scripts=True)
+                self.assertFalse(output.exists())
+
+    def test_current_source_fixtures_and_lock_are_accepted(self):
+        sample = PACKAGING_SCRIPTS.parent
+        self.assertEqual(PACKAGER.control_input(sample, "Package.resolved"), (sample / "Package.resolved").read_bytes())
+        expected = PACKAGER.expected_resources(sample)
+        self.assertEqual(len(expected), 7)
+        for fixture in (sample / "Sources/PinnedScene/Fixtures").iterdir():
+            self.assertEqual(expected[f"PinnedScene_PinnedScene.bundle/Fixtures/{fixture.name}"],
+                             hashlib.sha256(fixture.read_bytes()).hexdigest())
+
+    def build_products(self, root):
+        products = root / "products"
+        products.mkdir()
+        (products / "PinnedScene").write_bytes(b"local executable")
+        for name in PACKAGER.RESOURCE_BUNDLES:
+            bundle = products / name / "Contents"
+            bundle.mkdir(parents=True)
+            (bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundlePackageType": "BNDL"}))
+            (bundle / "Resources").mkdir()
+        return products
+
+    def test_rejects_invalid_build_inputs_before_signing_then_recovers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            products = self.build_products(root)
+            directory = products / PACKAGER.RESOURCE_BUNDLES[0] / "Contents/Resources"
+            shader = directory / "a.metal"
+            shader.write_bytes(b"shader")
+            output = root / "out"
+            expected = {f"{PACKAGER.RESOURCE_BUNDLES[0]}/a.metal": hashlib.sha256(b"shader").hexdigest()}
+            for name in PACKAGER.RESOURCE_BUNDLES[1:]:
+                control = products / name / "Contents/Resources/b"
+                control.write_bytes(b"b")
+                expected[f"{name}/b"] = hashlib.sha256(b"b").hexdigest()
+
+            def refuse():
+                with patch.object(PACKAGER, "run_phase", return_value=str(products)) as phases:
+                    with self.assertRaises((PhaseError, OSError)):
+                        PACKAGER.package_app(output)
+                    self.assertFalse(output.exists())
+                    self.assertNotIn("app signing", [call.args[0] for call in phases.call_args_list])
+
+            with patch.object(PACKAGER, "expected_resources", return_value=expected):
+                shader.write_bytes(b"stale")
+                refuse()
+                shader.unlink()
+                refuse()
+                shader.write_bytes(b"shader")
+                extra = directory / "extra"
+                extra.write_bytes(b"extra")
+                refuse()
+                extra.unlink()
+                shader.rename(root / "outside")
+                shader.symlink_to(root / "outside")
+                refuse()
+                shader.unlink()
+                os.mkfifo(shader)
+                refuse()
+                shader.unlink()
+                (root / "outside").rename(shader)
+                directory.rename(root / "external")
+                directory.symlink_to(root / "external", target_is_directory=True)
+                refuse()
+                directory.unlink()
+                (root / "external").rename(directory)
+                binary = products / "PinnedScene"
+                binary.rename(root / "external-executable")
+                binary.symlink_to(root / "external-executable")
+                refuse()
+                binary.unlink()
+                (root / "external-executable").rename(binary)
+                with patch.object(PACKAGER, "run_phase", return_value=str(products)):
+                    app = PACKAGER.package_app(output)
+                self.assertEqual((app / "Contents/Resources" / shader.relative_to(products)).read_bytes(), b"shader")
+
+    def test_resource_manifest_bounds_traversal_and_rejects_special_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "a").write_bytes(b"12")
+            (root / "b").write_bytes(b"34")
+            with patch("package_inputs.MAX_BYTES", 3), self.assertRaises(PhaseError):
+                RELOCATOR.resource_manifest(root)
+            with patch("package_inputs.MAX_ENTRIES", 1), self.assertRaises(PhaseError):
+                RELOCATOR.resource_manifest(root)
+            (root / Path(*(["nested"] * 17))).mkdir(parents=True)
+            with self.assertRaises(PhaseError):
+                RELOCATOR.resource_manifest(root)
+
+    def test_verify_preserves_flat_bundle_support_and_rejects_aliases(self):
+        bundle = PACKAGER.RESOURCE_BUNDLES[0]
+        expected = {f"{bundle}/example": "digest"}
+        PACKAGER.verify_resources(expected, expected)
+        mixed = {**expected, f"{bundle}/Contents/Resources/example": "digest"}
+        with self.assertRaises(PhaseError):
+            PACKAGER.verify_resources(mixed, expected)
+
     def test_resource_manifest_tracks_bytes_and_rejects_links(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -262,11 +390,12 @@ class PinnedScenePackagingTests(unittest.TestCase):
     def test_game_metadata_is_written_before_signing_without_raising_the_os_floor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            products = root / "products"
-            products.mkdir()
-            (products / "PinnedScene").touch()
+            products = self.build_products(root)
+
+            expected = {}
             for name in PACKAGER.RESOURCE_BUNDLES:
-                (products / name).mkdir()
+                (products / name / "Contents/Resources/example").write_bytes(b"data")
+                expected[f"{name}/example"] = hashlib.sha256(b"data").hexdigest()
 
             def staged_phase(phase, command, **kwargs):
                 if phase == "release build product lookup":
@@ -279,7 +408,8 @@ class PinnedScenePackagingTests(unittest.TestCase):
                     self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
                     self.assertEqual(info["CFBundleExecutable"], "PinnedScene")
 
-            with patch.object(PACKAGER, "run_phase", side_effect=staged_phase) as run:
+            with patch.object(PACKAGER, "expected_resources", return_value=expected), \
+                    patch.object(PACKAGER, "run_phase", side_effect=staged_phase) as run:
                 app = PACKAGER.package_app(root / "package")
             self.assertEqual([call.args[0] for call in run.call_args_list], [
                 "release build", "release build product lookup", "app signing",

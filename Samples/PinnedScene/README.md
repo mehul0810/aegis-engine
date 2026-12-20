@@ -59,6 +59,18 @@ The first command requires a new output directory with an existing parent. It bu
 `Package.resolved`, copies the executable and three SwiftPM resource bundles, and verifies
 a local ad hoc signature before writing the app. See [Apple's bundle layout](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle).
 
+Before signing, the packager checks the staged resource bytes against the three
+current source fixtures and the four engine inputs in the [locked inventory](Scripts/package_inputs.py).
+When changing the engine pin, review the exact Package.resolved bytes and update
+their SHA-256 alongside the hashes of the declared scene and shader sources at
+that revision. Never refresh expected hashes from build output. The manifest,
+lock and each staged helper are individually capped at 1 MiB.
+Flat and macOS-style bundles may include toolchain-generated Info.plist files.
+Missing, extra or changed payload files stop packaging without creating the
+destination. Rebuild from clean products if a stale resource is reported.
+These checks assume a trusted checkout and toolchain. They do not sandbox SwiftPM
+or certify a third-party executable.
+
 The packaged sample reads its scene bundle from the app's Resources directory. Running the
 standalone SwiftPM executable uses its generated resource accessor. On an earlier build with
 Apple Swift 6.4 on macOS 27.0.1, a relocated bundle passed the objective readback with the
@@ -76,7 +88,7 @@ python3 Scripts/check-relocated-app.py "/tmp/pinned scene relocation"
 
 The fixture builds a disposable copy of the locked consumer with two Swift jobs, moves the signed
 app into the output directory, and deletes the temporary source and build products. It verifies
-the relocated signature and runs the existing `--inspect`, `--play-check`, and invalid-argument
+the relocated signature, rechecks resources and runs the existing `--inspect`, `--play-check`, and invalid-argument
 checks from an empty working directory with a clean environment. It leaves the app available for
 testing the same binary on another Mac.
 
@@ -84,7 +96,9 @@ After the signature, deployment target and headless checks pass, the checker wri
 `relocation.json` beside the app. It records the locked engine revision, lock and
 executable digests, resource digests by relative path, architectures, Swift toolchain,
 host OS and deployment floor. Resources must be regular files in real directories
-with at most 4,096 entries and 512 MiB in total. Run on each required OS separately.
+with at most 4,096 entries, 16 path components and 512 MiB in total. These limits
+also apply separately to staging Sources and Tests together. The executable has
+its own 512 MiB bound. Run on each required OS separately.
 The receipt covers headless execution on its recorded host only.
 
 On a Mac with Metal, pass `--require-metal` to the relocation checker to

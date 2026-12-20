@@ -7,14 +7,13 @@ import json
 import os
 import platform
 import plistlib
-import re
 from pathlib import Path
 import signal
-import shutil
 import subprocess
 import sys
 import tempfile
 
+from package_inputs import control_input, expected_resources, resource_manifest, verify_resources
 from phase_runner import (
     DEFAULT_BUILD_TIMEOUT,
     DEFAULT_RELOCATION_TIMEOUT,
@@ -79,32 +78,6 @@ def check_deployment_floor(declared, build_info):
         raise PhaseError(f"Expected macOS 14.0 in plist and Mach-O, got {declared!r} and {versions!r}")
 
 
-def resource_manifest(root):
-    """Inventory only regular bundled files, without following directory links."""
-    remaining = 512 * 1024 * 1024
-    if root.is_symlink() or not root.is_dir():
-        raise PhaseError("Expected a resource directory")
-    entries = {}
-    for count, path in enumerate(root.rglob("*"), 1):
-        if count > 4096 or path.is_symlink():
-            raise PhaseError("Unexpected resource count or link")
-        if path.is_dir():
-            continue
-        if not path.is_file():
-            raise PhaseError("Unexpected resource type")
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                remaining -= len(chunk)
-                if remaining < 0:
-                    raise PhaseError("Resource byte limit exceeded")
-                digest.update(chunk)
-        entries[path.relative_to(root).as_posix()] = digest.hexdigest()
-    if not entries:
-        raise PhaseError("No bundled resources")
-    return entries
-
-
 def verify_readback(raw):
     def unique(fields):
         result = dict(fields)
@@ -152,18 +125,15 @@ def check_relocation(
             scripts = package / "Scripts"
             scripts.mkdir(parents=True)
             for name in ("Package.swift", "Package.resolved"):
-                shutil.copy2(sample / name, package / name)
-            lock = (package / "Package.resolved").read_bytes()
-            pins = [p["state"]["revision"] for p in json.loads(lock)["pins"]
-                    if p["identity"] == "aegis-engine"]
-            if len(pins) != 1 or not re.fullmatch("[0-9a-f]{40}", pins[0]):
-                raise PhaseError("Expected one locked AEGIS revision")
+                (package / name).write_bytes(control_input(sample, name))
+            lock = control_input(package, "Package.resolved")
+            revision = json.loads(lock)["pins"][0]["state"]["revision"]
             # SwiftPM resolves every declared target even for a release build.
-            for name in ("Sources", "Tests"):
-                shutil.copytree(sample / name, package / name)
+            resource_manifest(sample, destination=package, names=("Sources", "Tests"))
+            expected = expected_resources(package)
             packager = scripts / "package-app.py"
-            shutil.copy2(sample / "Scripts" / packager.name, packager)
-            shutil.copy2(sample / "Scripts" / "phase_runner.py", scripts / "phase_runner.py")
+            for helper in (packager.name, "phase_runner.py", "package_inputs.py"):
+                (scripts / helper).write_bytes(control_input(sample, helper, scripts=True))
             original = Path(work) / "original"
             _run_packager(
                 [
@@ -179,8 +149,7 @@ def check_relocation(
                 ],
                 cwd=package,
             )
-            if (package / "Package.resolved").read_bytes() != lock:
-                raise PhaseError("Dependency lock changed during packaging")
+            control_input(package, "Package.resolved")
             (original / app.name).rename(app)
     except BaseException:
         if not app.exists():
@@ -193,6 +162,8 @@ def check_relocation(
             ("/usr/bin/codesign", "--verify", "--strict", app),
             timeout=relocation_timeout,
         )
+        resources = resource_manifest(app, components=("Contents", "Resources"))
+        verify_resources(resources, expected)
         executable = app / "Contents/MacOS/PinnedScene"
         build_info = run_phase(
             "relocated app deployment target",
@@ -219,13 +190,13 @@ def check_relocation(
         def inspect(label, command):
             return run_phase(label, command, timeout=relocation_timeout, capture_stdout=True).strip()
 
-        receipt = dict(schemaVersion=1, engineRevision=pins[0],
+        receipt = dict(schemaVersion=1, engineRevision=revision,
                        lockSHA256=hashlib.sha256(lock).hexdigest(),
                        architectures=inspect("architectures", ["/usr/bin/lipo", "-archs", executable]).split(),
                        toolchain=inspect("Swift toolchain", ["swift", "--version"]),
                        minimumOS="14.0", hostOS=platform.mac_ver()[0],
                        executableSHA256=inspect("executable digest", ["/usr/bin/shasum", "-a", "256", executable]).split()[0],
-                       resourceSHA256=resource_manifest(app / "Contents/Resources"),
+                       resourceSHA256=resources,
                        signatureVerified=True, headlessChecksPassed=True)
         if require_metal:
             receipt["offscreenMetal"] = readback

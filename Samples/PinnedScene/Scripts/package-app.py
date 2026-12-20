@@ -4,10 +4,12 @@
 import argparse
 import plistlib
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 
+from package_inputs import (
+    RESOURCE_BUNDLES, control_input, expected_resources, resource_manifest, stage_executable, verify_resources,
+)
 from phase_runner import (
     DEFAULT_BUILD_TIMEOUT,
     DEFAULT_SIGN_TIMEOUT,
@@ -15,13 +17,6 @@ from phase_runner import (
     positive_seconds,
     run_phase,
     timeout_argument,
-)
-
-
-RESOURCE_BUNDLES = (
-    "PinnedScene_PinnedScene.bundle",
-    "AegisEngine_AegisAssets.bundle",
-    "AegisEngine_AegisMetal.bundle",
 )
 
 
@@ -43,6 +38,9 @@ def package_app(
     build_timeout = positive_seconds(build_timeout)
     sign_timeout = positive_seconds(sign_timeout)
 
+    control_input(package, "Package.resolved")
+    control_input(package, "Package.swift")
+    expected = expected_resources(package)
     run_phase("release build", build, cwd=package, timeout=build_timeout)
     products_path = run_phase(
         "release build product lookup",
@@ -52,6 +50,7 @@ def package_app(
         capture_stdout=True,
     )
     products = Path(products_path.strip())
+    control_input(package, "Package.resolved")
     with tempfile.TemporaryDirectory(prefix=".pinned-scene-", dir=output.parent) as staging:
         app = Path(staging) / "PinnedScene.app"
         contents = app / "Contents"
@@ -59,9 +58,9 @@ def package_app(
         resources = contents / "Resources"
         macos.mkdir(parents=True)
         resources.mkdir()
-        shutil.copy2(products / "PinnedScene", macos / "PinnedScene")
-        for name in RESOURCE_BUNDLES:
-            shutil.copytree(products / name, resources / name, symlinks=True)
+        stage_executable(products, macos / "PinnedScene")
+        staged = resource_manifest(products, destination=resources, names=RESOURCE_BUNDLES)
+        verify_resources(staged, expected)
         with (contents / "Info.plist").open("wb") as stream:
             plistlib.dump({
                 "CFBundleDevelopmentRegion": "en",
