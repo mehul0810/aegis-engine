@@ -13,9 +13,9 @@ final class HomeScene {
     private let surroundings, vault, shell, front, left, right: [ID]
     private let broadleaf: ID
     private let understory: [ID]
-    private let car: [ID]
-    private let succulent: ID
-    private static let parking = HomePoint(4.1,0.012,10.6)
+    private let car, glazingMesh, cockpit, decor: [ID]
+    private let succulent, haworthia: ID
+    static let parking = HomePoint(4.1,0.012,10.6)
     static let vehicle = HomeSolid(low: parking - HomePoint(1.07,0,2.28),
                                    high: parking + HomePoint(1.07,1.48,2.28))
     private let planter, palmNear, palmFar: ID
@@ -27,6 +27,8 @@ final class HomeScene {
     ]
     private var waves = [[ID]]()
     private var figures = [[ID]]()
+    private var sockets = [HomeHeadAttachment]()
+    private var portraits = [(near: ID, reference: ID)]()
     private static let panes: [SceneGlazing] = [
         (-7.98,-3.16,0.0),(-7.62,1.76,3.4),(3.46,7.72,0),(3.46,7.72,3.4)
     ].map { (x: (Double,Double,Double)) in
@@ -68,11 +70,8 @@ final class HomeScene {
         // Decorative meshes clip the camera only. Keep the saved walking space compatible.
         walk = try HomeWalk(solids: house.solids + garden.solids + trunks + [vehicle])
         shell = try house.append(to: &meshes,sheltered: true) + garden.append(to: &meshes)
-        var coupe = HomeBuilder()
-        // Keep tire contact and body shading with the raster vehicle.
-        coupe.box(.drive,[0,-0.06,1.4],[3.8,0.12,10])
-        coupe.parkedCoupe()
-        car = try coupe.append(to: &meshes)
+        // The draw planner sorts by mesh ID. Register the foreground
+        // leaf clusters ahead of the car and drive for repeatable cut input.
         guard let file = Bundle.module.url(forResource:"succulent",withExtension:"mesh.json",subdirectory:"HouseFixtures")
         else { throw HomeCheckError.failed("missing succulent") }
         let plant = try StaticMeshPack.read(from:file)
@@ -81,6 +80,29 @@ final class HomeScene {
         else { throw HomeCheckError.failed("succulent envelope") }
         succulent = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier:succulent,mesh:plant))
+        guard let scanURL = Bundle.module.url(forResource:"haworthia",withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        else { throw HomeCheckError.failed("missing haworthia") }
+        let scan = try StaticMeshPack.read(from:scanURL)
+        guard scan.vertices.count == 3171, scan.indices.count == 4029*3, scan.materials.count == 1,
+              scan.vertices.allSatisfy({ abs($0.position.x)<10 && abs($0.position.z)<11 &&
+                  (-0.01...27).contains($0.position.y) }) else { throw HomeCheckError.failed("haworthia envelope") }
+        haworthia = ID(rawValue: UInt64(meshes.count+10))!
+        meshes.append(.init(identifier:haworthia,mesh:scan))
+        var coupe = HomeBuilder()
+        // Keep tire contact and body shading with the raster vehicle.
+        coupe.box(.drive,[0,-0.06,1.4],[3.8,0.12,10])
+        coupe.parkedCoupe(glassOnly:false)
+        car = try coupe.append(to: &meshes)
+        var windows = HomeBuilder()
+        windows.parkedCoupe(glassOnly:true)
+        glazingMesh = try windows.append(to:&meshes)
+        var interior = HomeBuilder()
+        interior.cabin()
+        cockpit = try interior.append(to:&meshes,sheltered:true)
+        var details = HomeBuilder()
+        details.dressInterior()
+        details.facadeDetail()
+        decor = try details.append(to:&meshes,sheltered:true)
         var street = HomeBuilder()
         street.neighborhood()
         surroundings = try street.append(to: &meshes)
@@ -92,15 +114,12 @@ final class HomeScene {
         let shrub = try bush.append(to:&meshes)
         guard shrub.count == 1 else { throw HomeCheckError.failed("broadleaf mesh budget") }
         broadleaf = shrub[0]
-        var clumps = [ID]()
-        for tall in [false,true] {
-            var patch = HomeBuilder()
-            patch.understory(tall:tall)
-            let ids = try patch.append(to:&meshes)
-            guard ids.count == 1 else { throw HomeCheckError.failed("understory mesh budget") }
-            clumps.append(ids[0])
+        // Batch fixed beds once. The moving heads need independent instances.
+        var beds = HomeBuilder()
+        for (i, bed) in HomeBorder.plants.enumerated() {
+            beds.understory(tall:!i.isMultiple(of:2),origin:bed.root,radius:bed.radius,yaw:bed.seed*1.31)
         }
-        understory = clumps
+        understory = try beds.append(to:&meshes)
         planter = ID(rawValue: UInt64(meshes.count+10))!
         meshes.append(.init(identifier: planter, mesh: asset))
         func palm(_ name: String, triangles: Int) throws -> SceneMesh {
@@ -143,24 +162,52 @@ final class HomeScene {
         }
         left = try panel(-1).append(to: &meshes)
         right = try panel(1).append(to: &meshes)
+        func portrait(_ name: String) throws -> ID {
+            guard let url = Bundle.module.url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
+            else { throw HomeCheckError.failed("missing portrait") }
+            let mesh = try StaticMeshPack.read(from:url)
+            guard mesh.materials.count == 4, mesh.submeshes.count == 4,
+                  mesh.vertices.allSatisfy({ abs($0.position.x) < 13 && abs($0.position.z) < 15 &&
+                      (-6...25).contains($0.position.y) })
+            else { throw HomeCheckError.failed("portrait envelope") }
+            let id = ID(rawValue:UInt64(meshes.count+10))!
+            meshes.append(.init(identifier:id,mesh:mesh))
+            return id
+        }
         for female in [false,true] {
+            let name = female ? "female" : "male"
+            portraits.append((try portrait(name+"-portrait"),try portrait(name+"-distant")))
             for pose in 0..<21 {
                 var actor = HomeBuilder()
                 let index = (pose-1)%8
-                actor.person(at: .zero, yaw: 0, female: female, phase: Float(index)*(.pi/4),
+                sockets.append(actor.person(female: female, phase: Float(index)*(.pi/4),
                              walking: (1...8).contains(pose), swimming: (9...16).contains(pose),
-                             greeting: pose > 16)
+                             greeting: pose > 16))
                 figures.append(try actor.append(to: &meshes))
             }
         }
     }
 
-    func verifyGreetingContact() throws {
+    func verifyFigures() throws {
+        func shirtUVs(_ pose: Int) -> [SIMD2<Float>] {
+            var uv = [SIMD2<Float>]()
+            for entry in meshes where figures[pose].contains(entry.identifier) {
+                let mesh = entry.mesh
+                for part in mesh.submeshes where part.material.rawValue == HomeFinish.clay.rawValue ||
+                    part.material.rawValue == HomeFinish.indigo.rawValue {
+                    for i in part.indexRange { uv.append(mesh.vertices[Int(mesh.indices[i])].uv) }
+                }
+            }
+            return uv
+        }
         func soles(_ pose: Int) -> [HomePoint] {
             meshes.filter { figures[pose].contains($0.identifier) }
                 .flatMap { $0.mesh.vertices }.map(\.position).filter { $0.y < 0.02 }
         }
         for base in [0,21] {
+            let garment = shirtUVs(base)
+            guard garment.contains([1,1]), (1...20).allSatisfy({ shirtUVs(base+$0) == garment })
+            else { throw HomeCheckError.failed("garment coordinates changed between poses") }
             let idle = soles(base)
             guard !idle.isEmpty, (17...20).allSatisfy({ soles(base+$0) == idle })
             else { throw HomeCheckError.failed("greeting shifted feet") }
@@ -183,6 +230,13 @@ final class HomeScene {
 
     private func camera() -> (SceneCameraPose,Bool) {
         let s = walk.state
+        if let look = walk.seatLook {
+            let turn = simd_quatf(angle: -Float.pi-look.x,axis:[0,1,0])
+            let pitch = simd_quatf(angle: look.y,axis:[1,0,0])
+            let eye = Self.parking + HomePoint(-0.37,1.09,-0.21)
+            return (.init(position:WorldPosition(meters:SIMD3<Double>(eye))!,
+                          orientation:SceneRenderOrientation(xyzw:(turn*pitch).vector)!),false)
+        }
         let rot = simd_quatf(angle: -s.yaw, axis: [0,1,0]) * simd_quatf(angle: s.pitch, axis: [1,0,0])
         let eye = s.player + HomePoint(0,s.swimming ? 0.27 : 1.59,0)
         var position = eye
@@ -201,7 +255,7 @@ final class HomeScene {
     }
 
     func snapshot(_ aspect: Float, _ frame: UInt64, shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                  indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
+                  indirect: Bool = true, floorReturns: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false, backdrop: Bool = true,
                   grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) -> RenderSceneSnapshot? {
         let viewID = SnapshotLabScene.viewID
         let s = walk.state
@@ -220,17 +274,17 @@ final class HomeScene {
                          upper:reflectedSky ? upper : .zero, lower:reflectedSky ? lower : .zero)!
         }
         guard let skyLight = SceneAtmosphere.Skylight(
-                zenith: night ? [0.059,0.081,0.14] : rain ? [0.33,0.39,0.46] : [0.345,0.435,0.545],
-                ground: night ? [0.012,0.011,0.018] : rain ? [0.08,0.085,0.09] : [0.17,0.119,0.075]),
-              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 1.03, aspectRatio: aspect,
+                zenith: night ? [0.059,0.081,0.14] : rain ? [0.33,0.39,0.46] : [0.241,0.312,0.425],
+                ground: night ? [0.012,0.011,0.018] : rain ? [0.08,0.085,0.09] : [0.096,0.071,0.049]),
+              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: walk.seatLook == nil ? 1.03 : 1.19, aspectRatio: aspect,
                 nearPlaneMeters: 0.07, farPlaneMeters: 120),
               let sun = SceneRenderDirectionalLight(directionTowardLight: [-0.63,0.58,0.51],
-                linearColor: night ? [0.48,0.65,1] : [1,0.89,0.73], intensity: night ? 0.18 : rain ? 0.86 : 2.54),
+                linearColor: night ? [0.48,0.65,1] : [1,0.89,0.73], intensity: night ? 0.18 : rain ? 0.86 : 3.35),
               let view = SceneRenderView(identifier: viewID, previousCameraPose: eye, currentCameraPose: eye,
                 projection: projection, worldOrigin: WorldPosition(meters: .zero)!, maximumAxisOffsetMeters: 128,
                 directionalLight: sun),
               let sky = SceneAtmosphere(linearHazeColor: night ? [0.018,0.031,0.08] :
-                rain ? [0.31,0.36,0.42] : [0.48,0.69,0.91], extinctionPerMeter: rain ? 0.025 : 0.002,
+                rain ? [0.31,0.36,0.42] : [0.48,0.69,0.91], extinctionPerMeter: rain ? 0.025 : 0.00076,
                 wetness: rain ? 1 : 0, reflectsWetSurfaces: rain, usesHazeBackground: true, usesWetnessMask: true,
                 skylight: skyLighting ? skyLight : nil),
               let glazing = SceneGlazing(minimum: WorldPosition(meters: [-2.8,0,-5])!,
@@ -248,7 +302,7 @@ final class HomeScene {
             }
         }
         add(shell)
-        if backdrop && parked { add(car,Self.parking) }
+        if backdrop { add(decor) }
         if backdrop && neighborhood { add(surroundings) }
         if backdrop && !rain && !night { add(vault) }
         if backdrop && grasses {
@@ -270,19 +324,23 @@ final class HomeScene {
             for (i, root) in HomeBorder.succulents.enumerated() where succulents {
                 plant(succulent,790+i,root,(2.1+0.31*Float(i%3))/16,Float(i)*2.37)
             }
-            for (i, bed) in HomeBorder.plants.enumerated() {
-                plant(understory[i%2],730+i,bed.root,bed.radius,bed.seed*1.31)
-            }
+            add(understory)
             for (i, bush) in HomeBorder.bushes.enumerated() {
                 plant(broadleaf,750+i,bush.root,bush.radius,Float(i)*2.4)
             }
         }
+        if backdrop && parked {
+            add(car,Self.parking)
+            add(walk.seatLook == nil ? glazingMesh : cockpit,Self.parking)
+        }
         if plants {
             for (index, center) in Self.placements.enumerated() {
+                let scanned = backdrop && (index == 0 || index == 3)
                 let pose = SceneRenderPose(position: WorldPosition(meters: SIMD3<Double>(center))!,
-                    orientation: SceneRenderOrientation(xyzw: simd_quatf(angle: Float(index)*1.87,axis:[0,1,0]).vector)!)!
+                    orientation: SceneRenderOrientation(xyzw: simd_quatf(angle: Float(index)*1.87,axis:[0,1,0]).vector)!,
+                    scale:HomePoint(repeating:scanned ? 0.033 : 1))!
                 let id = ID(rawValue: UInt64(700+index))!
-                instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:planter,
+                instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:scanned ? haworthia : planter,
                                        previousPose:pose,currentPose:pose))
             }
         }
@@ -302,23 +360,25 @@ final class HomeScene {
         add(right,[s.rear ? 1.4 : 0,0,0])
         let tick = walk.ticks
         add(waves[(tick/8)%8])
+        func figure(_ index: Int, _ position: HomePoint, _ yaw: Float) {
+            add(figures[index],position,yaw)
+            let attachment = sockets[index]
+            let pair = portraits[index/21]
+            let id = backdrop ? pair.near : pair.reference
+            let body = simd_quatf(angle:-yaw,axis:[0,1,0])
+            let orientation = body * simd_quatf(angle:attachment.turn,axis:[0,1,0])
+            let center = position + body.act(attachment.socket)
+            let pose = SceneRenderPose(position:WorldPosition(meters:SIMD3<Double>(center))!,
+                orientation:SceneRenderOrientation(xyzw:orientation.vector)!, scale:HomePoint(repeating:attachment.scale))!
+            instances.append(.init(identifier:id,entityIdentifier:id,meshIdentifier:id,previousPose:pose,currentPose:pose))
+        }
         if showPlayer {
             let pose = s.swimming ? 9+(tick/6)%8 : walk.moving ? 1+Int(walk.distance*5)%8 : 0
-            add(figures[(s.female ? 21 : 0)+pose],s.player,s.yaw)
+            figure((s.female ? 21 : 0)+pose,s.player,s.yaw)
         }
         let pose = walk.wave>0 ? 17+(tick/6)%4 : walk.strolling ? 1+(tick/9)%8 : 0
-        add(figures[(s.female ? 0 : 21)+pose],walk.partner,walk.partnerYaw)
-        let points: [SIMD3<Double>] = [[-4.4,2.15,-1.8],[2.8,2.6,-1.4],[0,2.55,3],[0,5.9,0],[0,2.75,-5.6],[-1.35,1.52,5.29],[1.35,1.52,5.29],[-4.2,5.8,4.1],[5.8,5.9,4.3],[-5.3,2.2,4.0],[1.48,0.59,7.8],[-1.48,0.59,7.8]]
-        let lights = points.enumerated().map { index,p in
-            let panel: SceneLightPanel?
-            switch index {
-            case 5,6: panel = .init(plane:.xy,halfSizeMeters:[0.039,0.295])
-            case 10,11: panel = .init(plane:.xy,halfSizeMeters:[0.065,0.05])
-            default: panel = nil
-            }
-            return SceneLocalLight(identifier: ID(rawValue: UInt64(600+index))!, position: WorldPosition(meters:p)!,
-                linearColor: [1,0.63,0.34], intensity: night ? (index > 9 ? 3 : 8) : (index >= 5 ? 1.4 : index < 3 ? 11 : 6.5), rangeMeters: 6, reflectionPanel:panel)!
-        }
+        figure((s.female ? 0 : 21)+pose,walk.partner,walk.partnerYaw)
+        var lights = s.lamps ? Self.interiorLights(night:night, detailed:backdrop) : []
         let field = SceneRainVolume(minimum: WorldPosition(meters: [-10,0,-15])!,
             maximum: WorldPosition(meters: [10,8,-7.1])!, phase: Float(tick%30)/30,
             intensity: 0.92, streaks: 2048, driftMeters: [0.72,-0.14])
@@ -336,7 +396,7 @@ final class HomeScene {
                 maximum: WorldPosition(meters:[Double(x)+0.12,Double(height),Double(z)+0.12])!) else { return nil }
             shadowsForView.append(trunk)
         }
-        if backdrop && parked {
+        if backdrop && parked && walk.seatLook == nil {
             let center = SIMD3<Double>(Self.parking)
             guard let body = SceneSunBlocker(minimum: WorldPosition(meters:center - [0.83,-0.13,2.06])!,
                                              maximum: WorldPosition(meters:center + [0.83,0.86,2.06])!)
@@ -345,8 +405,14 @@ final class HomeScene {
         }
         cast(walk.partner)
         if showPlayer && !s.swimming { cast(s.player) }
+        if backdrop && indirect && floorReturns {
+            guard let bounced = Self.floorBounce(view:view,sun:sun,zenith:skyLighting ? skyLight.zenith : .zero,
+                lamps:lights,blockers:shadows ? shadowsForView : []) else { return nil }
+            lights += bounced
+        }
+        guard let lightSet = SceneLocalLightSet(lights) else { return nil }
         return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
-            instances: instances,budget: budget, localLights: s.lamps ? SceneLocalLightSet(lights) : nil,
+            instances: instances,budget: budget, localLights: lights.isEmpty ? nil : lightSet,
             atmospheres: [viewID:sky],rain: rain && eye.position.meters.z < -5 ? field : nil,glazing: glazing,bouncePanels: indirect ? Self.houseBouncePanels : [],
             sunBlockers: shadows ? shadowsForView : [],rasterPanes: windows ? panes : [])
     }

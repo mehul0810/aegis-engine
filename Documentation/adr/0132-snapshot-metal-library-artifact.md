@@ -255,3 +255,16 @@ surface color and can miss detailed geometry. The separate triangle tracer
 does not consume the raster skylight. Tests cover invalid endpoints, the
 maximum panel and blocker counts, a known linear-light value, a ceiling and
 recovery of the original fallback.
+
+### ABI 14 texture gradients
+
+The snapshot fragment for textured metallic-roughness materials with only
+a base colour map now evaluates the UV footprint on the current primitive,
+using the same interpolation helper as the skinned path. The previous
+implicit gradients produced different HDR bytes around thin overlapping
+leaves on a repeated [Courtyard House entrance cut](../development/courtyard-house.md).
+The change keeps the same functions, vertex outputs, textures, constant
+buffers and sampler bindings. The fragment interpolates the existing UV
+output explicitly. The ABI remains 14. Rebuild the optional library with
+the updated source and verify against the current loader digest. Older
+artifacts fail identity validation and use the existing source fallback.

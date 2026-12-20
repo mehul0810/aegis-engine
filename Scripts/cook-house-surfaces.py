@@ -11,6 +11,21 @@ import sys
 
 # See Documentation/development/courtyard-house.md for CC0 sources and tool version.
 SOURCES = {
+    "rough_linen_diff_1k.jpg": "04897d7611d7390ddf5b2c6f7273f448dfc48341fdbd1f4f207fa30b331d7f57",
+    "rough_linen_nor_gl_1k.jpg": "e2402166d1a489f7414814e69e1836ab672aa24e30bec2d41fea356f81687e53",
+    "rough_linen_rough_1k.jpg": "734ad6718841a6e296aacaa6e9ee2e1686eed5f62bb8d71c915c5605e162bcb4",
+    "wood_table_001_diff_1k.jpg": "460dd08d240f4a1f02982415048c3c5c200f385db212da18dc7e2df68bf4d0be",
+    "wood_table_001_nor_gl_1k.jpg": "9bf7ddf5721e225c20290f1772ae37f9bdfd49658f6d458259eb794e2149d3cf",
+    "wood_table_001_rough_1k.jpg": "a2ca9ae89dfe7b8e2e5e92f0aa43467845417de8a50205b5852ef0d57c7624f9",
+    "marble_01_diff_1k.jpg": "b10dabea976d68baa976a0d4e8dac58789df8d26a1b50697f320106f1b00a229",
+    "marble_01_nor_gl_1k.jpg": "77c2a9b549a6a408659f8197be91945aeb0abc33e697f1dd2ce24ee8dc7c2bc0",
+    "marble_01_rough_1k.jpg": "a3e9f373d22aebc449af73f6a18c9817e2146f17e567a083609ba8fbb62a72f5",
+    "red_brick_03_diff_1k.jpg": "9c58254c099b2d211478f50a427fcdde622af24249ff2e94da41fb836f8c857f",
+    "red_brick_03_nor_gl_1k.jpg": "9bfd45e24720d851017c1e1678b70219c72239b2ac6b25e11d57d458bdab8503",
+    "red_brick_03_rough_1k.jpg": "cd865623c1422926848024e877103e9dfe857b2ca8221fce49264b74c9ff48b1",
+    "brown_planks_03_diff_1k.jpg": "8dfae22286fa9bb0ed62ce7326e8bc14c284e567d38fd64b5a453838080ecf19",
+    "brown_planks_03_nor_gl_1k.jpg": "868c153165ecaa7dd7259cb58214f06f6f86c80ac71fc92a827dff07708be077",
+    "brown_planks_03_rough_1k.jpg": "0395027c927a48b62c5d0615a055a369e5718c01b11189f53aaac5ff5879c05a",
     "leaf.jpg": "b58531b626a09af4e74e5c9763f5133cf92bed1ade2801936ebc901b54b4f245",
     "plant.gltf": "4db4005db3e8fea6fc7b99cddbd0904fd3f5f5ddceccbabe05b7fa04ede9bcd8",
     "cheiridopsis_succulent.bin": "9f6dcd10acd9799d0cfe17edbaf3350f10028f2ecde152aafde86bd95513d347",
@@ -104,7 +119,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--border", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--border", action="store_true")
+    group.add_argument("--finishes", action="store_true")
     args = parser.parse_args()
     if args.border:
         plant = succulent(args.inputs)
@@ -114,9 +131,18 @@ def main():
         (args.output / "moss.surface").write_bytes(ground)
         print("succulent", sha256(plant).hexdigest(), "moss", sha256(ground).hexdigest())
         return
-    products = {"meadow": surface(args.inputs, "leafy_grass", 128),
-                "aggregate": surface(args.inputs, "concrete_floor_01", 512),
-                "park": horizon(args.inputs)}
+    if args.finishes:
+        products = {
+            "upholstery": surface(args.inputs, "rough_linen", 256),
+            "hardwood": surface(args.inputs, "wood_table_001", 256),
+            "stone": surface(args.inputs, "marble_01", 256),
+            "masonry": surface(args.inputs, "red_brick_03", 256),
+            "planks": surface(args.inputs, "brown_planks_03", 256),
+        }
+    else:
+        products = {"meadow": surface(args.inputs, "leafy_grass", 128),
+                    "aggregate": surface(args.inputs, "concrete_floor_01", 512),
+                    "park": horizon(args.inputs)}
     args.output.mkdir()
     for name, data in products.items():
         (args.output / (name + ".surface")).write_bytes(data)

@@ -37,6 +37,12 @@ final class HomeWalk {
     }
     private let solids: [HomeSolid]
     var state = HomeState()
+    // A seated inspection never replaces the last safe on-foot checkpoint.
+    private(set) var seatLook: SIMD2<Float>?
+    private var atDriverDoor: Bool {
+        let p = state.player - HomeScene.parking
+        return state.player.y == 0 && (-2.05 ... -1.3).contains(p.x) && abs(p.z) < 0.74
+    }
     private(set) var ticks = 0
     private(set) var distance: Float = 0
     private(set) var moving = false
@@ -70,6 +76,8 @@ final class HomeWalk {
     var interaction: String? {
         let p = state.player
         guard p.y == 0 else { return nil }
+        if seatLook != nil { return "Exit parked car" }
+        if atDriverDoor { return "Sit in parked car" }
         if canSpeak {
             if !state.greeted { return "Greet" }
             return accompanying ? "End the walk" : "Walk with me on deck"
@@ -90,7 +98,12 @@ final class HomeWalk {
             switch action {
             case .interact:
                 guard interaction != nil else { break }
-                if canSpeak {
+                if seatLook != nil {
+                    seatLook = nil
+                } else if atDriverDoor {
+                    seatLook = [0,-0.48]
+                    moving = false
+                } else if canSpeak {
                     if state.greeted {
                         accompanying.toggle()
                         wave = 36
@@ -103,7 +116,7 @@ final class HomeWalk {
                 }
             case .lights: state.lamps.toggle()
             case .weather: state.weather = (state.weather+1)%3
-            case .camera: state.thirdPerson.toggle()
+            case .camera: if seatLook == nil { state.thirdPerson.toggle() }
             case .swap: state.female.toggle()
             case .record:
                 if let directory = recording {
@@ -123,6 +136,7 @@ final class HomeWalk {
                     }
                 }
             case .reset:
+                seatLook = nil
                 state = HomeState()
                 ticks = 0; wave = 0; distance = 0; moving = false
                 partner = [2.2,0,-6.6]; partnerYaw = 0; strolling = false; accompanying = false
@@ -134,6 +148,13 @@ final class HomeWalk {
         previous = time
         func held(_ action: Action) -> Float { controls.values[action] ?? 0 }
         for _ in 0..<clock.advance(elapsedSeconds: elapsed).fixedSteps {
+            if var look = seatLook {
+                look.x = min(1.52,max(-1.52,look.x + (held(.turnRight)-held(.turnLeft))*0.032))
+                look.y = min(0.42,max(-1.04,look.y + (held(.up)-held(.down))*0.023))
+                seatLook = look
+                step(.zero)
+                continue
+            }
             state.yaw = (state.yaw + (held(.turnRight)-held(.turnLeft))*0.032).remainder(dividingBy: 2 * .pi)
             state.pitch = min(1.1,max(-1.25,state.pitch + (held(.up)-held(.down))*0.023))
             let forward = HomePoint(sin(state.yaw),0,-cos(state.yaw))
@@ -267,6 +288,7 @@ final class HomeWalk {
     func restore(from store: CheckpointStore) throws {
         guard let data = try store.load() else { throw CheckpointStore.Failure.invalid }
         let record = try decode(data)
+        seatLook = nil
         state = record.home
         partner = record.companion
         partnerYaw = record.yaw

@@ -1,21 +1,24 @@
 import Foundation
 import simd
 
+struct HomeHeadAttachment {
+    let socket: HomePoint
+    let turn, scale: Float
+}
+
 extension HomeBuilder {
     /// Original articulated figures for testing scale and motion at gameplay distance.
     /// The pool pose treads water, so its anchor is the waterline instead of the soles.
     mutating func person(
-        at anchor: SIMD3<Float>, yaw: Float, female: Bool, phase: Float,
+        female: Bool, phase: Float,
         walking: Bool, swimming: Bool, greeting: Bool
-    ) {
+    ) -> HomeHeadAttachment {
         typealias Point = SIMD3<Float>
-        let scale: Float = female ? 0.94 : 1
+        let scale: Float = female ? 0.925 : 1
         // The head turns slightly toward the raised hand and settles with
         // the wrist. Rotate positions and normals about the same neck axis.
         let nod: Float = greeting ? 0.12 + 0.05*cos(phase*2) : 0
-        let neck = Point(0,1.54,0)
-        let turn = simd_quatf(angle:nod,axis:[0,1,0])
-        let rotation = simd_quatf(angle:-yaw,axis:[0,1,0])
+        let neck = Point(0,1.53,0)
         let stride = walking || swimming ? sin(phase) : 0
         // The pelvis dips at double support. Compensate at the stance foot below.
         let lift: Float = swimming ? -1.44 + 0.022 * cos(phase) : -0.024 * stride * stride
@@ -24,19 +27,30 @@ extension HomeBuilder {
         let resting = !walking && !swimming
         let support: Float = female ? 1 : -1
         let sway: Float = resting ? support * 0.043 : (walking ? -0.027 * cos(phase) : 0)
+        // Counterbalance the supporting hip with a small upper-body lean.
+        // The relaxed torso follows the shoulders while the gaze stays forward.
+        let bearing: Float = resting ? support * 0.098 : stride * 0.057
+        let twist = simd_quatf(angle:bearing,axis:[0,1,0])
+        func poseRotation(_ point: Point) -> simd_quatf {
+            let t = min(1,max(0,(point.y-0.99)/0.31))
+            return simd_slerp(simd_quatf(angle:0,axis:[0,1,0]),twist,t)
+        }
         func world(_ point: Point) -> Point {
-            let local = point.y > neck.y && abs(point.x) < 0.14 ? neck + turn.act(point-neck) : point
-            return anchor + rotation.act(local + Point(sway,lift,0)) * scale
+            let local = poseRotation(point).act(point)
+            let lean = min(1,max(0,(point.y-1.02)/0.45))
+            let offset = Point(sway * (1 - lean * 0.62),lift + sway * point.x * lean * 1.32,0)
+            return (local + offset) * scale
         }
 
         // Cross sections run from bottom to top. Keep the same seam around each
         // joint, with a fallback axis for arms extending straight ahead.
         typealias Section = (center: Point, width: Float, depth: Float)
-        func shape(_ finish: HomeFinish, _ count: Int, _ sections: [Section], along axis: Point = [0, 1, 0]) {
+        func shape(_ finish: HomeFinish, _ count: Int, _ sections: [Section],
+                   along axis: Point = [0, 1, 0], capTop: Bool = true, followCurve: Bool = false) {
             let up = simd_normalize(axis)
             let reference: Point = abs(up.z) < 0.95 ? [0, 0, 1] : [0, 1, 0]
-            let right = simd_normalize(simd_cross(up, reference))
-            let back = simd_cross(right, up)
+            var tangentAxis = up
+            var right = simd_normalize(simd_cross(up, reference))
             var previous = [Point]()
             var previousNormals = [Point]()
             for (index, section) in sections.enumerated() {
@@ -46,6 +60,14 @@ extension HomeBuilder {
                 normals.reserveCapacity(count)
                 let lower = sections[max(index - 1, 0)]
                 let upper = sections[min(index + 1, sections.count - 1)]
+                if followCurve {
+                    // Transport one frame along the arm, avoiding separate
+                    // cylinders and coincident caps on either side of the elbow.
+                    let next = simd_normalize(upper.center-lower.center)
+                    right = simd_quatf(from:tangentAxis,to:next).act(right)
+                    tangentAxis = next
+                }
+                let back = simd_cross(right,tangentAxis)
                 for i in 0..<count {
                     let angle = Float(i) * (2 * Float.pi / Float(count))
                     let dx = right * (section.width * cos(angle))
@@ -59,19 +81,27 @@ extension HomeBuilder {
                     slope += right * ((upper.width - lower.width) * cos(angle))
                     slope += back * ((upper.depth - lower.depth) * sin(angle))
                     let n = simd_normalize(simd_cross(slope, tangent))
-                    let head = section.center.y > neck.y && abs(section.center.x) < 0.14
-                    normals.append(rotation.act(head ? turn.act(n) : n))
+                    normals.append(poseRotation(section.center).act(n))
                 }
                 let center = world(section.center)
                 for i in 0..<count {
                     let j = (i + 1) % count
                     if index == 0 {
                         triangle(finish, center, ring[i], ring[j])
+                    } else if finish == .clay || finish == .indigo {
+                        // Parametrize the unposed garment, including both sides
+                        // of the wrap seam. Swimming translates the entire body.
+                        let u = Float(i)/Float(count), v = Float(index-1)/Float(sections.count-1)
+                        let x = Float(i+1)/Float(count), y = Float(index)/Float(sections.count-1)
+                        texturedTriangle(finish,previous[i],ring[i],ring[j],previousNormals[i],normals[i],normals[j],
+                                         [u,v],[u,y],[x,y])
+                        texturedTriangle(finish,previous[i],ring[j],previous[j],previousNormals[i],normals[j],previousNormals[j],
+                                         [u,v],[x,y],[x,v])
                     } else {
                         smooth(finish, previous[i], ring[i], ring[j], previousNormals[i], normals[i], normals[j])
                         smooth(finish, previous[i], ring[j], previous[j], previousNormals[i], normals[j], previousNormals[j])
                     }
-                    if index == sections.count - 1 {
+                    if capTop && index == sections.count - 1 {
                         triangle(finish, center, ring[j], ring[i])
                     }
                 }
@@ -79,105 +109,46 @@ extension HomeBuilder {
                 previousNormals = normals
             }
         }
-        func limb(_ finish: HomeFinish, _ a: Point, _ b: Point, _ start: Float, _ middle: Float, _ end: Float) {
-            let delta = b - a
-            shape(finish, 8, [
-                (a - delta * 0.045, start, start),
-                (a + delta * 0.38, middle, middle * 1.06),
-                (b + delta * 0.05, end, end)
-            ], along: delta)
-        }
-
-        let shirt: HomeFinish = female ? .rust : .teal
-        let shoulder: Float = female ? 0.173 : 0.202
+        let shirt: HomeFinish = female ? .clay : .indigo
+        let shoulder: Float = female ? 0.168 : 0.202
         let waist: Float = female ? 0.135 : 0.163
-        let hip: Float = female ? 0.183 : 0.171
+        let hip: Float = female ? 0.179 : 0.167
         shape(.denim, 10, [
-            ([0, 0.855, 0.01], hip * 0.51, 0.052),
-            ([0, 0.895, 0.014], hip * 0.96, 0.106),
-            ([0, 0.935, 0.014], hip, 0.122),
-            ([0, 1.04, 0], waist, 0.106)
+            ([0, 0.839, 0.017], hip * 0.51, 0.046),
+            ([0, 0.881, 0.02], hip * 0.96, 0.108),
+            ([0, 0.923, 0.015], hip, 0.117),
+            ([0, 0.985, 0.004], waist * 0.97, 0.098)
+        ], capTop: false)
+        // A rolled hem, two asymmetric compression folds, the rib cage
+        // and upper shoulder are part of the same surface.
+        let chest: Float = female ? 0.138 : 0.13
+        shape(shirt, 14, [
+            ([0, 0.949, 0.012], hip + 0.014, 0.133),
+            ([0, 0.963, 0.012], hip + 0.019, 0.138),
+            ([0, 1.001, 0.004], hip - 0.004, 0.117),
+            ([-0.006, 1.026, 0.006], hip + 0.003, 0.125),
+            ([0.004, 1.048, 0.008], waist + 0.012, 0.106),
+            ([0.006, 1.062, 0.005], waist + 0.015, 0.112),
+            ([0, 1.13, 0.004], waist, 0.103),
+            ([0, 1.216, 0], shoulder * 0.90, 0.112),
+            ([0, 1.295, -0.012], shoulder * 0.96, chest),
+            ([0, 1.347, -0.006], shoulder * 0.99, chest - 0.006),
+            ([0, 1.405, 0], shoulder + 0.013, 0.108),
+            ([0, 1.45, 0.006], shoulder * 0.90, 0.086),
+            ([0, 1.481, 0], 0.079, 0.069)
+        ], capTop: false)
+        shape(female ? .clay : .linen, 12, [
+            ([0, 1.465, 0], 0.121, 0.088),
+            ([0, 1.483, 0], 0.084, 0.074),
+            ([0, 1.495, 0], 0.066, 0.062)
         ])
-        shape(shirt, 12, [
-            ([0, 0.96, 0.005], hip + 0.006, 0.132),
-            ([0, 0.984, 0.005], hip + 0.01, 0.135),
-            ([0, 1.025, 0.003], hip - 0.01, 0.112),
-            ([0, 1.058, 0.008], hip - 0.012, 0.12),
-            ([0, 1.105, 0], waist, 0.107),
-            ([0, 1.29, -0.013], shoulder * 0.93, 0.133),
-            ([0, 1.405, 0], shoulder + 0.019, 0.103),
-            ([0, 1.46, 0.006], shoulder * 0.87, 0.081),
-            ([0, 1.487, 0], 0.076, 0.071)
-        ])
-        shape(.linen, 12, [
-            ([0, 1.478, 0], 0.092, 0.075),
-            ([0, 1.495, 0], 0.073, 0.067)
-        ])
-        limb(.skin, [0, 1.465, 0], [0, 1.59, -0.01], 0.061, 0.053, 0.057)
-        shape(.skin, 12, [
-            ([0, 1.535, -0.059], 0.036, 0.041),
-            ([0, 1.57, -0.031], 0.066, 0.082),
-            ([0, 1.615, -0.022], 0.083, 0.098),
-            ([0, 1.642, -0.023], 0.082, 0.091),
-            ([0, 1.66, -0.023], 0.083, 0.098),
-            ([0, 1.714, -0.017], 0.082, 0.094),
-            ([0, 1.759, -0.013], 0.054, 0.065)
-        ])
-        shape(.hair, 12, [
-            ([0, 1.574, 0.04], 0.066, 0.046),
-            ([0, 1.658, 0.018], 0.093, 0.078),
-            ([0.006, 1.689, -0.003], 0.092, 0.091),
-            ([0, 1.718, -0.02], 0.096, 0.104),
-            ([-0.009, 1.756, -0.024], 0.083, 0.093),
-            ([-0.012, 1.774, -0.022], 0.062, 0.073),
-            ([0, 1.781, -0.01], 0.033, 0.039)
-        ])
-        if female {
-            shape(.hair, 8, [
-                ([0, 1.635, 0.096], 0.032, 0.033),
-                ([0, 1.69, 0.106], 0.062, 0.059),
-                ([0, 1.745, 0.099], 0.031, 0.032)
-            ])
-        }
-        shape(.skin, 6, [
-            ([0, 1.604, -0.116], 0.016, 0.019),
-            ([0, 1.653, -0.113], 0.008, 0.008)
-        ])
-        shape(.rust, 6, [
-            ([0, 1.579, -0.111], 0.018, 0.005),
-            ([0, 1.583, -0.111], 0.021, 0.006)
+        shape(.skin, 10, [
+            ([0,1.474,0],0.064,0.055),
+            ([0,1.517,0.002],female ? 0.044 : 0.053,0.052),
+            ([0,1.596,-0.008],0.058,0.062)
         ])
 
         for side: Float in [-1, 1] {
-            let eyeX = side * 0.032
-            // Taper the orbital ridge into the temple above the eye.
-            shape(.skin, 6, [
-                ([eyeX, 1.643, -0.097], 0.022, 0.011),
-                ([eyeX, 1.652, -0.097], 0.027, 0.014),
-                ([eyeX, 1.664, -0.094], 0.019, 0.010)
-            ])
-            shape(.cream, 6, [
-                ([eyeX, 1.632, -0.105], 0.014, 0.006),
-                ([eyeX, 1.641, -0.105], 0.016, 0.007)
-            ])
-            shape(.hair, 6, [
-                ([eyeX, 1.632, -0.11], 0.005, 0.004),
-                ([eyeX, 1.642, -0.11], 0.006, 0.004)
-            ])
-            shape(.hair, 6, [
-                ([eyeX, 1.654, -0.108], 0.021, 0.009),
-                ([eyeX, 1.66, -0.108], 0.018, 0.009)
-            ])
-            shape(.hair, 6, [
-                ([side * 0.078, 1.629, -0.04], 0.009, 0.014),
-                ([side * 0.077, 1.676, -0.044], 0.016, 0.028),
-                ([side * 0.064, 1.723, -0.042], 0.028, 0.044)
-            ])
-            shape(.skin, 6, [
-                ([side * 0.08, 1.608, -0.016], 0.008, 0.008),
-                ([side * 0.083, 1.644, -0.016], 0.012, 0.015)
-            ])
-
             let swing = stride * side
             let rise: Float = walking || swimming ? max(0, side * cos(phase)) : 0
             let relaxed = resting && side != support
@@ -186,19 +157,39 @@ extension HomeBuilder {
                              relaxed ? -0.112 : -0.036 - 0.15 * swing - 0.073 * rise)
             let ankle = Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
                               relaxed ? -0.098 : -0.292 * swing)
-            limb(.denim, [side * 0.094, 0.954, 0.015 - 0.038 * swing], knee, 0.086, 0.085, 0.063)
-            limb(.denim, knee, ankle, 0.061, 0.069, 0.046)
+            // One continuous trouser leg. Keep a bent-knee silhouette with
+            // the crease in front and the calf fullness behind the shin.
+            let thigh = Point(side * 0.087,0.924,0.009-0.026*swing)
+            let shin = knee - ankle
+            let quad = thigh - knee
+            let cut: Float = female ? 0.91 : 1
+            shape(.denim, 10, [
+                (ankle + shin*0.025,0.052*cut,0.061),
+                (ankle + shin*0.095,0.055*cut,0.066),
+                (ankle + shin*0.16,0.048*cut,0.051),
+                (ankle + shin*0.57 + [0,0,0.012],0.064*cut,0.071),
+                (ankle + shin*0.82,0.059*cut,0.066),
+                (knee - shin*0.069,0.059*cut,0.072),
+                (knee,0.065*cut,0.074),
+                (knee + quad*0.082,0.062*cut,0.068),
+                (knee + quad*0.42 - [0,0,0.012],0.075*cut,0.087),
+                (knee + quad*0.82,0.087,0.111),
+                (thigh,0.084,0.10)
+            ], capTop: false)
+            let toe = side * (relaxed ? Float(0.029) : 0.008)
             shape(.charcoal, 8, [
-                (ankle + [0, -0.094, -0.066], 0.061, 0.142),
-                (ankle + [0, -0.074, -0.066], 0.065, 0.147)
+                (ankle + [toe, -0.094, -0.062], 0.058, 0.136),
+                (ankle + [toe, -0.074, -0.064], 0.061, 0.144)
             ])
-            shape(.cream, 8, [
-                (ankle + [0, -0.076, -0.066], 0.061, 0.142),
-                (ankle + [0, -0.042, -0.064], 0.063, 0.144),
-                (ankle + [0, 0.013, -0.008], 0.052, 0.075)
+            shape(female ? .cream : .charcoal, 8, [
+                (ankle + [toe, -0.076, -0.064], 0.061, 0.142),
+                (ankle + [toe, -0.048, -0.069], 0.062, 0.137),
+                (ankle + [toe*0.7, -0.029, -0.051], 0.057, 0.112),
+                (ankle + [toe*0.25, -0.009, -0.022], 0.052, 0.09),
+                (ankle + [0, 0.03, -0.009], 0.053, 0.073)
             ])
 
-            let root = Point(side * shoulder, 1.4 - side * sway * 0.28, 0.046 * swing)
+            let root = Point(side * (shoulder-0.025), 1.394, 0.018 * swing)
             var elbow = Point(side * 0.236, 1.102, 0.032 + 0.126 * swing)
             var wrist = Point(side * 0.224, 0.863, -0.075 + 0.226 * swing)
             if greeting && side < 0 {
@@ -208,20 +199,31 @@ extension HomeBuilder {
                 elbow = [side * 0.435, 1.306, -0.106]
                 wrist = [side * 0.55, 1.387, -0.32 + 0.064 * swing]
             } else if relaxed {
-                elbow = [side * 0.246, 1.12, 0.045]
-                wrist = [side * 0.205, 0.916, -0.137]
+                elbow = [side * 0.265, 1.122, 0.049]
+                wrist = [side * 0.22, 0.921, -0.131]
             }
-            let cuff = root + (elbow - root) * 0.61
+            let cuff = root + (elbow - root) * (female ? 0.48 : 0.72)
             let sleeve = cuff - root
-            shape(shirt, 8, [
-                (root - sleeve * 0.29, 0.022, 0.026),
-                (root - sleeve * 0.16, 0.062, 0.066),
+            shape(shirt, 10, [
+                (root - sleeve * 0.24 - Point(side*0.032,0,0), 0.032, 0.034),
+                (root - sleeve * 0.13, 0.066, 0.07),
                 (root + sleeve * 0.11, 0.078, 0.086),
-                (root + sleeve * 0.64, 0.081, 0.085),
+                (root + sleeve * 0.49, 0.079, 0.082),
+                (root + sleeve * 0.77, 0.068, 0.071),
+                (root + sleeve * 0.91, 0.073, 0.076),
                 (cuff, 0.069, 0.072)
             ], along: sleeve)
-            limb(.skin, cuff, elbow, 0.057, 0.054, 0.044)
-            limb(.skin, elbow, wrist, 0.045, 0.048, 0.03)
+            let upper = elbow - cuff, lower = wrist - elbow
+            shape(.skin, 8, [
+                (cuff - upper*0.12,0.057,0.056),
+                (cuff + upper*0.36,0.054,0.054),
+                (elbow - upper*0.38,0.048,0.047),
+                (elbow,0.043,0.044),
+                (elbow + lower*0.23,0.048,0.051),
+                (elbow + lower*0.53,0.041,0.039),
+                (wrist - lower*0.08,0.03,0.026),
+                (wrist + lower*0.04,0.031,0.03)
+            ], along:upper, followCurve:true)
             if side < 0 {
                 let forearm = wrist - elbow
                 shape(.charcoal, 8, [
@@ -239,13 +241,17 @@ extension HomeBuilder {
                 let offset = Float(digit)-1.5
                 let knuckle = palm + across * (offset*0.018) - direction*0.006
                 let length: Float = [0.074,0.084,0.079,0.062][digit]
-                let tip = knuckle + direction*length + across*(open ? offset*0.009 : 0)
-                    + lateral*(open ? 0.003 : 0.018)
-                shape(.skin, 5, [(knuckle,0.009,0.01),(tip,0.006,0.007)], along:tip-knuckle)
+                let curl: Float = open ? 0.004 : 0.026 + 0.004*offset
+                let middle = knuckle + direction*(length*0.51) + lateral*(0.19*curl)
+                let tip = knuckle + direction*(length*(open ? 1 : 0.83))
+                    + across*(open ? offset*0.009 : 0) + lateral*curl
+                shape(.skin, 5, [(knuckle,0.01,0.011),(middle,0.009,0.009),(tip,0.006,0.007)],
+                      along:tip-knuckle,followCurve:true)
             }
             let thumb = palm + (open ? across * 0.056 : Point(-side * 0.017, 0.01, -0.049))
             let base = wrist + Point(0, 0, -0.018)
             shape(.skin, 6, [(base, 0.016, 0.015), (thumb, 0.011, 0.01)], along: thumb - base)
         }
+        return HomeHeadAttachment(socket:world(neck),turn:nod,scale:scale*0.01)
     }
 }

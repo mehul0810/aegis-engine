@@ -1656,16 +1656,6 @@ fragment float4 street_snapshot_fragment_material(
                                  float3(0), float3(0), false, environment, emissiveFactor.xyz, clearcoatLayer);
 }
 
-fragment float4 street_snapshot_fragment_material_textured(
-        Varying in [[stage_in]], constant Camera &camera [[buffer(0)]],
-        constant float4 *environment [[buffer(2)]],
-        constant float2 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
-        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
-    return shade_material_normal(in, camera, factors, baseColor.sample(materialSampler, in.uv).rgb,
-                                 normalize(in.normal), 1.0f, float3(0), float3(0), false, environment,
-                                 emissiveFactor.xyz, clearcoatLayer);
-}
-
 // Fixed, bounded palette for instanced street surfaces; alpha carries an internal
 // group tag and does not affect opaque output. Untagged or disabled groups keep
 // their original shader, including the HDR-specific emissive treatment.
@@ -1781,6 +1771,21 @@ struct SkinSurface {
 static float4 sample_mapped(texture2d<float> map, sampler s, float2 uv, thread const float4 *gradients) {
     if (gradients) return map.sample(s, uv, gradient2d(gradients->xy, gradients->zw));
     return map.sample(s, uv);
+}
+
+fragment float4 street_snapshot_fragment_material_textured(
+        SkinSurface surface [[stage_in]], constant Camera &camera [[buffer(0)]],
+        constant float4 *environment [[buffer(2)]],
+        constant float2 &factors [[buffer(1)]], texture2d<float> baseColor [[texture(0)]],
+        sampler materialSampler [[sampler(0)]], constant float4 &emissiveFactor [[buffer(7)]], constant float2 &clearcoatLayer [[buffer(8)]]) {
+    // Thin overlapping surfaces can have different helper pixels on a
+    // repeated camera cut. Measure the UV footprint on this triangle.
+    Varying in = surface.center();
+    float4 gradients = surface.gradients();
+    float3 albedo = sample_mapped(baseColor, materialSampler, in.uv, &gradients).rgb;
+    return shade_material_normal(in, camera, factors, albedo,
+                                 normalize(in.normal), 1.0f, float3(0), float3(0), false, environment,
+                                 emissiveFactor.xyz, clearcoatLayer);
 }
 
 static float4 shade_mapped_probe(Varying in, constant Camera &camera, constant float4 &factors,

@@ -3,10 +3,10 @@ import simd
 
 enum HomeBorder {
     static let bushes: [(root: HomePoint, radius: Float)] = [
-        ([-6.6,0,7.25],1.34), ([-5.94,0,8.62],0.89), ([-7.41,0,8.75],1.52),
+        ([-6.6,0,7.25],1.34), ([-7.41,0,8.75],1.52),
         ([-5.4,0,9.34],0.68), ([-4.51,0,10.8],0.84),
         ([7.48,0,7.84],1.62), ([8.48,0,9.34],1.15), ([7.47,0,10.33],0.95),
-        ([6.9,0,11.45],0.76), ([7.8,0,11.31],0.55)
+        ([6.9,0,11.45],0.76)
     ]
     static let succulents: [HomePoint] = [
         [1.69,0,8.59], [1.86,0,9.38], [1.58,0,10.12], [1.77,0,11.04],
@@ -62,16 +62,16 @@ extension HomeBuilder {
 
     // Layer fine arching grasses under broad rosettes. Each clump stays
     // within a single mesh so the entire border shares two draw groups.
-    mutating func understory(tall: Bool) {
+    mutating func understory(tall: Bool, origin: HomePoint, radius: Float, yaw: Float) {
         for i in 0..<96 {
             let a = Float(i) * 2.399963
             let r = 0.14 + 0.48 * sqrt(Float(i)/96)
-            let root = HomePoint(r*cos(a),0.012,r*sin(a))
+            let root = origin + radius*HomePoint(r*cos(a-yaw),0.012,r*sin(a-yaw))
             let h = (tall ? Float(0.58) : 0.34) * (1.16-r) * (0.84+0.24*sin(7*a))
             let reach = (0.32 + 0.12*cos(a*11)) * (tall ? 0.83 : 1)
             let tone: HomeFinish = i%7 == 0 ? .straw : i%3 == 0 ? .reed : .fern
-            _ = blade(tone,root,a+0.87*sin(3*a),reach:reach,lift:2.45*h,drop:1.83*h,
-                      width:tall ? 0.021 : 0.031,segments:4)
+            _ = blade(tone,root,a+0.87*sin(3*a)-yaw,reach:radius*reach,lift:radius*2.45*h,drop:radius*1.83*h,
+                      width:radius*(tall ? 0.021 : 0.031),segments:4)
         }
     }
 

@@ -1,5 +1,6 @@
 import AegisCore
 import AegisMetal
+import CryptoKit
 import Foundation
 import Metal
 import simd
@@ -102,6 +103,7 @@ extension HomeScene {
         var captures = [(String,Data)]()
         let start = ContinuousClock.now
         var previous = [SceneRenderInstance]()
+        var firstInput: SHA256.Digest?
         for i in 0...21 {
             let cut = i == 0 || i == 16 || i == 17 || i == 21
             switch i {
@@ -141,6 +143,23 @@ extension HomeScene {
             try frame.waitUntilCompleted()
             guard frame.status == .completed, let command = queue.makeCommandBuffer()
             else { throw HomeCheckError.failed("temporal input") }
+            if cut {
+                // Reuse the serial output staging buffer before the scaler runs.
+                guard let read = queue.makeCommandBuffer(), let blit = read.makeBlitCommandEncoder()
+                else { throw RenderError.resources }
+                for (texture,offset,stride) in [(color,0,8),(depth,w*h*8,4)] {
+                    blit.copy(from:texture,sourceSlice:0,sourceLevel:0,sourceOrigin:MTLOrigin(),
+                              sourceSize:MTLSize(width:w,height:h,depth:1),to:buffer,destinationOffset:offset,
+                              destinationBytesPerRow:w*stride,destinationBytesPerImage:w*h*stride)
+                }
+                blit.endEncoding()
+                read.commit()
+                read.waitUntilCompleted()
+                guard read.status == .completed else { throw RenderError.resources }
+                let digest = SHA256.hash(data:Data(bytesNoCopy:buffer.contents(),count:w*h*12,deallocator:.none))
+                if i == 0 || i == 17 { firstInput = digest }
+                else if firstInput != digest { throw HomeCheckError.failed("HDR or depth input mismatch at cut \(i)") }
+            }
             var reset = cut || changed
             if let mask, let upload {
                 if i == 0 {
@@ -226,11 +245,19 @@ extension HomeScene {
                 captures.append(("metalFX\(i)",bytes))
             }
         }
-        guard captures[0].1 != captures[1].1, captures[0].1 == captures[2].1
-        else { throw HomeCheckError.failed("MetalFX movement or cut mismatch") }
-        guard captures[3].1 != captures[4].1, captures[3].1 == captures[5].1
-        else { throw HomeCheckError.failed("MetalFX pool movement or reset mismatch") }
-        print("MetalFX 2560x1440 to 3840x2160, pan, deck strafe, pose and wave \(mask == nil ? "resets" : "reactive masks"), history reuse and replay, 22 serial frames including six readbacks and conversion: \(start.duration(to:.now))")
+        for startIndex in [0,3] {
+            let (name,first) = captures[startIndex]
+            guard first != captures[startIndex+1].1 else {
+                throw HomeCheckError.failed("MetalFX no movement after \(name)")
+            }
+            let replay = captures[startIndex+2].1
+            guard first == replay else {
+                let offset = first.indices.first { $0 >= replay.count || first[$0] != replay[$0] } ?? first.count
+                let changed = zip(first,replay).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }
+                throw HomeCheckError.failed("MetalFX reset (\(changed) bytes changed) after \(name), first differing byte \(offset)")
+            }
+        }
+        print("MetalFX 2560x1440 to 3840x2160, pan, deck strafe, pose and wave \(mask == nil ? "resets" : "reactive masks"), history reuse and replay, 22 serial frames including six output readbacks, four input checks and conversion: \(start.duration(to:.now))")
         try writeWeatherCaptures(captures,width:width,height:height)
     }
 }

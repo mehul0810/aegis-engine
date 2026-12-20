@@ -371,8 +371,12 @@ class DemoArgumentsTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
             self.assertIn("Home route passed", result.stdout)
             self.assertIn("16 frames with readback", result.stdout)
-            for name in ("poolTrace", "frontTrace", "hero", "garden", "parking", "evening", "living", "rain"):
+            for name in ("poolTrace", "frontTrace", "hero", "garden", "parking", "evening", "living", "rain",
+                         "kitchen", "lounge", "suite", "cockpit", "passenger", "portraitF", "portraitM"):
                 self.assertGreater((Path(directory) / (name + ".png")).stat().st_size, 1024)
+
+            self.assertNotEqual((Path(directory) / "portraitF.png").read_bytes(),
+                                (Path(directory) / "portraitM.png").read_bytes())
 
     def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,

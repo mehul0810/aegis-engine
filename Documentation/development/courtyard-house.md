@@ -15,7 +15,7 @@ Walk from the living room to the patio, open the sliding doors, greet your partn
 | --- | --- |
 | W A S D, Space | Move, hold Space to run. Crossing the pool edge switches to swimming. |
 | Arrows | Look horizontally and vertically |
-| E | Use the nearby entry or patio door, or greet the partner |
+| E | Use the nearby entry or patio door, greet the partner, or sit in and exit the parked coupe |
 | C, G | Toggle camera or swap the two adult roles |
 | T, L | Cycle clear, rain and night or toggle local lights. Emissive fittings stay visible. |
 | R | Reset the walk and objective |
@@ -55,13 +55,13 @@ set -o pipefail
 
 The movie emits 360 native raster frames to a pipe. A daylight approach starts beyond the garden wall and cuts to an evening retreat. The camera moves independently of the frozen simulation. The encoded 30 fps timeline carries no display timing evidence.
 
-The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks padded bounds of each old and new projected triangle in a reactive mask. The wave replacement must cover fewer pixels than whole-mesh rectangles. Both masks use identical dilation. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
+The separate camera test uses HDR color and stored depth at 2560 × 1440, eight subpixel shifts and the existing MetalFX temporal pass for 3840 × 2160 output. It measures the sign and range of the central motion vector and requires reset motion to be near zero. A front camera cut must reproduce the initial SDR readback. In addition to the six output readbacks, the four cut frames reuse the output staging buffer to compare SHA-256 digests of the source HDR color and depth. Both the entrance and pool must reproduce their respective inputs exactly. Five more frames cover a deck strafe, partner rotation, a wave mesh change, stationary reuse and reset. On a supported macOS 14.4 or later scaler, the check projects the changed instances at their old and new poses into the current camera. It marks padded bounds of each old and new projected triangle in a reactive mask. The wave replacement must cover fewer pixels than whole-mesh rectangles. Both masks use identical dilation. It checks the mask format and bounded coverage. Unsupported reactive scalers use a full reset on change. The diagnostic uses serial CPU uploads and camera reprojection. Mask admission does not establish ghosting quality or skinned velocity. The initial pool readback must repeat exactly after reset. This check leaves the interactive renderer unchanged. A failed or unsupported scaler check does not switch the playable renderer. See [Apple’s MetalFX presentation](https://developer.apple.com/videos/play/wwdc2022/10103/) for the input conventions.
 
 ## Scope
 
 The stair and pool transitions use authored support surfaces. The partner can follow on the deck, yield, take shelter and move poolside. The figures use sampled procedural poses. The water cycles through eight surface meshes with normals derived from the wave field. Rain streaks cover the pool area when the camera is outside the rear glazing. Ground-floor paving includes baked contact shading. The house and figures cast approximate directional shadows from selected boxes. They cannot represent detailed limb contact or general dynamic global illumination.
 
-The [raster skylight](../adr/0132-snapshot-metal-library-artifact.md) changes with weather. The sample derives roughness and tangent-space relief from seven procedural finishes. The pool and walnut have a clearcoat layer. Reflected sky uses the blocker approximation, without general scene reflections or water transmission. The leaf surfaces have curved shading normals. The pool combines five periodic wave components with a 192 × 192 tangent normal map for each of eight phases. The coating follows the geometric normal while the sky occlusion proxy follows the detail normal. Their highlights can diverge. The partner captures are fixed inspection cameras. A regression compares the actual sole vertices of each standing figure with all four greeting poses.
+The [raster skylight](../adr/0132-snapshot-metal-library-artifact.md) changes with weather. The sample derives roughness and tangent-space relief from four procedural finishes. The pool and walnut have a clearcoat layer. Reflected sky uses the blocker approximation, without general scene reflections or water transmission. The leaf surfaces have curved shading normals. The pool combines five periodic wave components with a 192 × 192 tangent normal map for each of eight phases. The coating follows the geometric normal while the sky occlusion proxy follows the detail normal. Their highlights can diverge. The partner captures are fixed inspection cameras. A regression compares the actual sole vertices of each standing figure with all four greeting poses. It also compares indexed shirt UVs against the idle pose across both 21-pose sets.
 
 The house, coupe and streetscape use original geometry. References for the layered landscaping, timber screens and deep overhangs include [Rushi Shah Architects and Tattva Landscapes](https://www.archdaily.com/1012606/the-courtyard-house-rushi-shah-architects-plus-tattva-landscapes) and [tHE gRID Architects](https://www.architecturaldigest.in/content/never-hot-bungalow-ahmedabad-perfect-summer-sanctuary/). The additional plant, surface and sky sources are listed below.
 
@@ -69,7 +69,7 @@ Production human and landscape assets, full moving-surface history, whole-proper
 
 ## Cooked planting and lighting
 
-The house uses one original fluted planter mesh four times. The model is
+The reference uses one original fluted planter mesh four times. The walking renderer replaces two of these with the potted Haworthia described below. The model is
 decorative, with camera bounds only to preserve the walkable area of existing
 checkpoints. The saved Blender file is editable. Rebuild from the repository
 root using Blender 5.3 and a new directory for each cook.
@@ -120,18 +120,17 @@ done
 The raster daylight vault is a textured backdrop. The triangle reference
 uses its own environment. The two front trunks cast box shadows. Leaflets
 do not cast individual raster shadows. The returning wave changes the
-pool normal map. It does not simulate reflected scene geometry. The face
-has a shaped brow ridge and remains diagnostic at conversation distance.
+pool normal map. It does not simulate reflected scene geometry. The reference uses a reduced head mesh for each character.
 
 ## Front border and reflected light
 
-The walking renderer instances two 96-blade grass meshes across the 18
+The walking renderer batches 96-blade grass clumps across the 18
 front rosettes and a folded broadleaf shrub at ten positions near the palms.
 The same planting centers drive a baked contact falloff
 on the lawn. This detail layer is decorative and omitted from the bounded
 triangle reference along with the sky vault. The rectangular brick map
-uses 256 × 1024 texels for the tall pier. Its running bond, normal and
-roughness variation are procedural. Material values remain artistic estimates.
+uses 256 × 1024 texels for the tall pier. It repeats a 256 × 256 CC0 brick
+tile four times vertically. Material values remain artistic estimates.
 
 With a snapshot skylight, the Metal surface shader fades box shadows inside
 their projected edges. Glass rays use those boxes to attenuate the incident
@@ -205,6 +204,57 @@ envelope move laterally to the clear strip at x = 2.5 m. All other saved
 fields and normal validation still apply. A new checkpoint cannot be
 created inside the car.
 
+Stand alongside the driver's door on the path side of the car and press
+**E** to sit. Arrow keys look around. **E** returns to the same standing
+position and **R** resets the walk. Walking and camera switching are disabled
+while seated. A checkpoint records the on-foot position. Restoring it starts
+outside, even if the checkpoint was made in the seat.
+
+The raster cockpit uses an open window aperture in place of the exterior
+coated window mesh. The seat change is immediate. The doors, gauges, mirrors
+and steering wheel are static. This sample has no driving or animated entry.
+
+## Form, materials and characters
+
+The house uses layered timber screens, a shaded entrance, a woven rug,
+shaped cushions and folded bedcovers. [Otla House](https://www.archdaily.com/1020095/otla-house-we-design-studio)
+inspired the use of curved timber. The building and furniture geometry are original. The screen, vines, balcony trim, appliances, stair rails, curtains,
+headwall and small fittings belong to the raster detail layer. They do not
+change the walking envelope. The bounded pool reference omits this layer
+and the parked car. Raster lighting uses 18 primary lamps plus the returns described below. The trace retains 12,
+including an aggregate island light. The ground and rugs use baked contact
+falloff for stationary furniture. Recessed plinths support all three beds. Local lights do not cast detailed shadows.
+
+The two adult figures use sampled poses with garment coordinates fixed to
+the rings of each sleeve and torso. The torso, sleeves, hands and fingers remain procedural. A separate head
+mesh follows each pose, including the turn during the greeting. There is
+no facial animation, strand simulation or dedicated skin scattering.
+The characters and architecture remain diagnostic art.
+
+The offline finish cook uses five [CC0 materials](https://polyhaven.com/license)
+from Poly Haven. Use the 1K JPEG diffuse, OpenGL normal and roughness maps
+for [rough linen](https://polyhaven.com/a/rough_linen),
+[wood table](https://polyhaven.com/a/wood_table_001),
+[marble](https://polyhaven.com/a/marble_01),
+[red brick](https://polyhaven.com/a/red_brick_03) and
+[brown planks](https://polyhaven.com/a/brown_planks_03).
+Keep the original filenames in one input directory. The cook checks each
+source digest before decoding. With Python 3 and FFmpeg 9.0.2, use a new
+output directory for each run. The committed tiles contain 256 × 256 RGB
+albedo, normal and scalar roughness data. The sample tints the linen and
+repeats the brick vertically and the floor at two-metre intervals.
+
+```sh
+python3 Scripts/cook-house-surfaces.py --finishes "$inputs" "$out/finishes" || exit 1
+for name in upholstery hardwood stone masonry planks; do
+  cmp "$out/finishes/$name.surface" "Samples/NativeWindow/HouseFixtures/$name.surface" || exit 1
+done
+```
+
+The residential check records kitchen, lounge, suite, cockpit and passenger
+views and checks the entry range, seated movement lock, look limits,
+on-foot restore, exit, reset and interior lighting recovery.
+
 The raster route adds a body shadow proxy, soft underbody and wheel contact
 in the paving and eight instanced succulents. The bounded trace omits these
 details and retains bare concrete. The windshield is an opaque coated material.
@@ -212,7 +262,7 @@ Architectural glass and the pool's clearcoat now reflect finite, front-facing
 bounce panels under the snapshot skylight. These panels approximate selected
 walls. They cannot reproduce arbitrary moving geometry or refraction.
 The sampled figures use separate fingers and turn toward the raised hand.
-They remain procedural and lack production skin, hair and facial animation.
+The head stays rigid during the wave. The old procedural lip movement is absent.
 
 For the separate offline border cook, use Python 3 and FFmpeg 9.0.2.
 Place these inputs in one directory. Source hashes are checked before decode.
@@ -239,3 +289,76 @@ done
 The residential checks write parking.png alongside the existing views.
 They toggle the car and succulent instances independently, verify changed
 pixels and require an exact return to the original image.
+
+## Courtyard heads and potted plant
+
+The playable scene attaches separate textured adult heads to the existing
+21 poses per body. A mixed pair always uses two distinct meshes. The pool
+reference uses 1,421 triangles per head. The raster models use 3,979 and
+3,780 respectively. Each has four submeshes for skin, eyes, brows and hair.
+Eyes use a clearcoat layer. Hair uses opaque surfaces. The new 4,029-triangle plant occupies one front
+and one rear planter position. Existing conservative camera bounds remain.
+These are lab assets, with no change to the public mesh format or loader.
+
+The optional offline cook requires Blender 5.3.0 and ffmpeg 9.0.2. The demo
+reads the five bundled packs directly. Stage these inputs outside the repo
+for a rebuild. The [cook script](../../Scripts/cook-house-models.py) verifies
+each SHA-256 before processing. It accepts only this specific layout.
+
+* From [MakeHuman data at a8bc2d5](https://github.com/makehumancommunity/makehuman/tree/a8bc2d54ff0ac92e78ff71431b1023eda42bf482/makehuman/data)
+  place `3dobjs/base.obj` in the input root. Copy the two files
+  `eyes/low-poly/low-poly.{obj,mhclo}` as `eyes.obj` and `eyes.mhclo`.
+  Keep the four `targets/macrodetails/{asian,caucasian}-{female,male}-young.target`
+  filenames at the root. The [asset license](https://github.com/makehumancommunity/makehuman/blob/master/LICENSE.md)
+  is distinct from the application code license.
+* Save the [CC0 system pack](https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html)
+  archive `makehuman_system_assets_cc0.zip` as `system.zip`. Only the two
+  adult face maps, brown eye map, eyebrow005, short04 and bob02 are used.
+* In `potted_plant_04/` put [Poly Haven's Haworthia](https://polyhaven.com/a/potted_plant_04)
+  ([CC0](https://polyhaven.com/license)) 1K glTF, its `potted_plant_04.bin`
+  and the 1K diffuse JPEG as `leaf.jpg`. Keep the glTF name
+  `potted_plant_04_1k.gltf`. The cook converts its top-left UV convention
+  once on input to match Blender.
+
+```sh
+# Run from the repo with HOUSE_INPUT pointing to the staged directory.
+out=$(mktemp -d)
+for take in a b; do
+  blender -b --factory-startup -noaudio -t 2 --disable-autoexec --python-exit-code 1 \
+    --python Scripts/cook-house-models.py -- "$HOUSE_INPUT" "$out/$take" || exit 1
+done
+for file in "$out/a/"*.mesh.json; do
+  cmp "$file" "$out/b/${file##*/}" || exit 1
+  cmp "$file" "Samples/NativeWindow/HouseFixtures/${file##*/}" || exit 1
+done
+```
+
+The Blender file retains editable geometry and UVs. The mesh packs carry
+the engine textures and material values. The coupe uses curved coated
+windows, shaped lamps and profiled wheels. The lounge adds rounded seating,
+a draped throw, tableware and fixed tabletop contact shading. The upstairs
+beds use folded quilts. These contacts do not move with loose objects.
+
+## Raster light return check
+
+Eight floor, deck and worktop samples receive direct light from the current
+lamp set. Outdoor samples also receive sky and sun. Box tests reject
+occluded lamp and sun paths. Each lit patch emits one upward cone through
+the existing local light selection. No secondary light feeds another patch.
+This bounded one-bounce approximation can leak across partitions. It does
+not replace the separate path-traced reference or add per-pixel shadows.
+
+The residential check writes `portraitF.png` and `portraitM.png`. For each
+it disables only those return lights. At least 25% of a face-centred square
+one tenth of the image height across must change by two or more code
+values in at least one colour channel. Restoring the lights must reproduce
+the whole image byte for byte. This checks that the path contributes to
+the subject. It cannot grade realism.
+
+In the snapshot renderer, the textured metallic-roughness fragment without
+normal or factor maps now uses the same explicit UV gradients as the skinned
+material path. Interpolating on the current triangle keeps the mip footprint
+local to narrow leaves. The entrance reset in `--residential-temporal-check`
+exercises this case with the scanned plant in front of the timber screen.
+A mismatch in HDR colour or depth before scaling fails the run even if the
+two final SDR images look the same.

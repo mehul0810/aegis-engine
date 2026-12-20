@@ -115,6 +115,27 @@ extension HomeScene {
         try press(1,273)
         try check(walk.state.player.y == 0 && walk.state.player.z > 3,"descent")
         try press(15)
+        walk.state.player = [2.5,0,9.2]
+        try press(14)
+        try check(walk.seatLook == nil,"entry outside door")
+        walk.state.player = [2.5,0,10.6]
+        let standing = walk.state
+        try press(14)
+        try check(walk.seatLook != nil,"driver door")
+        let parkedSave = directory.appendingPathComponent("parked")
+        try HomeWalk.publish(walk.payload(),in:parkedSave)
+        let parkedStore = try CheckpointStore(directory:parkedSave)
+        try walk.restore(from:parkedStore)
+        try check(walk.seatLook == nil && walk.state == standing,"restore on foot")
+        try press(14)
+        try press(13,30)
+        try press(123,60)
+        try check(walk.state == standing && walk.seatLook?.x == -1.52,"seated controls")
+        try press(14)
+        try check(walk.seatLook == nil && walk.state == standing,"exit car")
+        try press(14)
+        try press(15)
+        try check(walk.seatLook == nil && walk.state == HomeState(),"reset from car")
         try press(8); try press(5); try press(17); try press(37)
         try check(walk.state.thirdPerson && walk.state.female && walk.state.weather == 1 && !walk.state.lamps,"switches")
         let p = walk.state
@@ -134,7 +155,7 @@ extension HomeScene {
                 guard !surface.accepts(damaged), !surface.accepts(damaged.dropLast()),
                       surface.accepts(try surface.load()) else { throw HomeCheckError.failed("surface recovery") }
             }
-            try verifyGreetingContact()
+            try verifyFigures()
             try HomeScene().walk.verifyCompanion()
             try await exercise()
         }
@@ -148,10 +169,10 @@ extension HomeScene {
         let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
         let id = SnapshotLabScene.viewID
         func render(shadows: Bool = true, windows: Bool = true, skyLighting: Bool = true,
-                    indirect: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
+                    indirect: Bool = true, floorReturns: Bool = true, plants: Bool = true, distantPalmsOnly: Bool = false,
                     grasses: Bool = true, reflectedSky: Bool = true, neighborhood: Bool = true, parked: Bool = true, succulents: Bool = true) throws -> Data {
             guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows,skyLighting: skyLighting,
-                                       indirect: indirect, plants: plants, distantPalmsOnly: distantPalmsOnly,
+                                       indirect: indirect, floorReturns: floorReturns, plants: plants, distantPalmsOnly: distantPalmsOnly,
                                        grasses: grasses, reflectedSky: reflectedSky, neighborhood: neighborhood, parked: parked, succulents: succulents) else { throw HomeCheckError.failed("snapshot") }
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
@@ -190,6 +211,26 @@ extension HomeScene {
         walk.state = HomeState()
         let initial = try render()
         var captures = [("living",initial)]
+        walk.state.player = [-1.03,0,0.24]
+        walk.state.yaw = -0.94
+        walk.state.pitch = -0.21
+        let kitchen = try render()
+        captures.append(("kitchen",kitchen))
+        walk.state.lamps = false
+        guard try render() != kitchen else { throw HomeCheckError.failed("kitchen lights") }
+        walk.state.lamps = true
+        guard try render() == kitchen else { throw HomeCheckError.failed("kitchen recovery") }
+        walk.state.player = [0.35,0,-3.96]
+        walk.state.yaw = 2.46
+        walk.state.pitch = -0.21
+        captures.append(("lounge",try render()))
+        walk.state.player = [-2.13,3.4,-3.76]
+        walk.state.yaw = -2.46
+        let suite = try render()
+        captures.append(("suite",suite))
+        walk.state.lamps = false
+        guard try render() != suite else { throw HomeCheckError.failed("reading lights") }
+        walk.state = HomeState()
         walk.state.rear = true
         let open = try render()
         guard open != initial else { throw HomeCheckError.failed("door unchanged") }
@@ -246,6 +287,22 @@ extension HomeScene {
               try render(parked:false) != parking, try render(succulents:false) != parking,
               try render() == parking else { throw HomeCheckError.failed("parking collision or recovery") }
         captures.append(("parking",parking))
+        walk.state.player = [2.5,0,10.6]
+        let outside = try render()
+        let toggle: [ActionInputEvent] = [.key(14,down:true),.key(14,down:false)]
+        try walk.update([.focus(true)] + toggle,time:0)
+        let seated = try render()
+        guard walk.seatLook != nil, seated != outside else { throw HomeCheckError.failed("seat camera") }
+        captures.append(("cockpit",seated))
+        try walk.update([.key(123,down:true)],time:0)
+        for i in 1...31 { try walk.update([],time:Double(i)/60) }
+        try walk.update([.key(123,down:false)],time:31.0/60)
+        let passenger = try render()
+        guard passenger != seated else { throw HomeCheckError.failed("passenger look") }
+        captures.append(("passenger",passenger))
+        try walk.update(toggle,time:31.0/60)
+        guard walk.seatLook == nil, walk.state.player == [2.5,0,10.6] else { throw HomeCheckError.failed("seat exit") }
+        try walk.update([.key(15,down:true),.key(15,down:false)],time:0.6)
         walk.state.player = [0,0,13.8]
         walk.state.yaw = .pi
         walk.state.pitch = 0.04
@@ -264,13 +321,41 @@ extension HomeScene {
         captures.append(("partner",try render()))
         walk.state.female = true
         captures.append(("partnerSwap",try render()))
+        walk.state.player = [2.2,0,-7.3]
+        for female in [false,true] {
+            walk.state.female = !female
+            walk.state.pitch = female ? -0.13 : 0.065
+            let face = try render()
+            let direct = try render(floorReturns:false)
+            // Central cheek/nose region of each fixed portrait. Hold the sky,
+            // reflection panels, primary lamps and geometry constant.
+            var changed = 0
+            let radius = height / 20
+            for y in (height/2-radius)..<(height/2+radius) {
+                for x in (width/2-radius)..<(width/2+radius) {
+                    let i = 4*(y*width+x)
+                    if (0..<3).contains(where: { abs(Int(face[i+$0])-Int(direct[i+$0])) >= 2 }) {
+                        changed += 1
+                    }
+                }
+            }
+            print("Portrait floor return: \(changed)/\(4*radius*radius) pixels")
+            guard changed >= radius*radius, try render() == face else {
+                throw HomeCheckError.failed("portrait bounce recovery")
+            }
+            captures.append((female ? "portraitF" : "portraitM",face))
+        }
         walk.state = HomeState()
-        guard try render() == initial else { throw HomeCheckError.failed("reset image") }
+        let reset = try render()
+        if let byte = initial.indices.first(where: { initial[$0] != reset[$0] }) {
+            throw HomeCheckError.failed("reset image at \(byte/4%width),\(byte/4/width)")
+        }
         let start = ContinuousClock.now
         for i in 0..<12 {
             walk.state.yaw = Float(i)*0.012
             _ = try render()
         }
+        print("House logical renderer resources: \(renderer.logicalResourceByteCount) bytes")
         print("\(renderer.device.name) \(width)x\(height) raster, 12 pan frames with synchronous readback \(start.duration(to:.now)), \(meshes.count) meshes.")
         walk.state = HomeState()
         walk.state.player = [0,0,-14.36]
