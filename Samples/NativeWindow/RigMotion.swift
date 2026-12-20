@@ -54,6 +54,42 @@ struct RigMotion {
     static let edge: Float = 0.90
     static let rise: Float = 0.10
     static let palmOffset = V(0,-0.09,0.018)
+
+    /// Authored weights for the two diagnostic proportions only. The paired
+    /// limb centers follow this rig's rest lengths, including retargeting.
+    func diagnosticBody() throws -> SkeletalBody {
+        var masses = [SkeletalBody.Segment]()
+        var landmarks = [SkeletalBody.Landmark]()
+        for bone in Bone.allCases {
+            let id = UInt32(bone.rawValue)
+            func mass(_ kg: Double, _ center: V) {
+                masses.append(.init(jointID: id, kilograms: kg, localCenter: center))
+            }
+            func midpoint(_ child: Bone) -> V { rig.joints[child.rawValue].restLocal.translation * 0.5 }
+            switch bone {
+            case .base: continue
+            case .hips: mass(10, midpoint(.chest))
+            case .chest: mass(24, midpoint(.head))
+            case .head: mass(6, [0, 0.08, 0])
+            case .leftHip, .rightHip: mass(7, midpoint(bone == .leftHip ? .leftKnee : .rightKnee))
+            case .leftKnee, .rightKnee: mass(3, midpoint(bone == .leftKnee ? .leftAnkle : .rightAnkle))
+            case .leftAnkle, .rightAnkle:
+                mass(1, [0, -0.04, 0.042])
+                landmarks.append(.init(id: id, jointID: id, localPoint: [0, -0.08, 0], localAxis: Self.y))
+            case .leftShoulder, .rightShoulder:
+                mass(2, midpoint(bone == .leftShoulder ? .leftElbow : .rightElbow))
+            case .leftElbow, .rightElbow:
+                mass(1.5, midpoint(bone == .leftElbow ? .leftHand : .rightHand))
+            case .leftHand, .rightHand:
+                mass(0.5, Self.palmOffset * 0.5)
+                landmarks.append(.init(id: id, jointID: id, localPoint: Self.palmOffset, localAxis: [0, 0, 1]))
+            }
+        }
+        guard let binding = SkeletalBody(version: 1, skeletonID: rig.id, skeleton: rig, source: .authored,
+                                        kilograms: 70, segments: masses, landmarks: landmarks)
+        else { throw RenderError.badCommand("Invalid diagnostic body") }
+        return binding
+    }
     var hands: [Bone] { course == .stairs ? [.rightHand, .leftHand] : [.rightHand] }
 
     func handTarget(_ hand: Bone) -> V {

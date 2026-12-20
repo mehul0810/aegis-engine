@@ -48,6 +48,8 @@ struct RigMeasurements: Encodable {
     var lighting: String?, exposureStops: Float?, wetness: Float?
     var materialCount = 0, submeshCount = 0, diffusionBytes = 0
     var legSegment: Float = 0, boneLengthError: Float = 0
+    var massStep = 0.0, massHeight = 0.0, supportOffset = 0.0, bindingP99MS = 0.0
+    var landmarkError: Float = 0
     var footTiltError: Float = 0
     var strideError = 0.0
     private var extended: Bool { course != "legacy" }
@@ -92,6 +94,7 @@ struct RigMeasurements: Encodable {
             && cameraStep <= 0.025 && cameraDelta <= 0.004
             && boneLengthError <= 0.0001 && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
+            && massStep <= 0.09 && landmarkError <= 0.00001 && bindingP99MS <= 0.25
             && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
     }
@@ -100,10 +103,11 @@ struct RigMeasurements: Encodable {
         simd_distance(ankle * SIMD4(sole, 1), anchor)
     }
 
-    mutating func measure(_ motion: RigMotion, previous: RigMotion, eyeStep: V, priorStep: V,
+    mutating func measure(_ motion: RigMotion, body: SkeletalBody.Sample,
+                          previous: RigMotion, eyeStep: V, priorStep: V,
                           anchors: inout [Int: simd_float4x4]) throws {
-        guard let current = motion.rig.globalMatrices(for: motion.pose),
-              let prior = motion.rig.globalMatrices(for: previous.pose),
+        let current = body.globals
+        guard let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
         // Check the final skinned pose's facing, independently of clip time
         // and the look controller. The base must stay planted until tick 246.
@@ -205,6 +209,8 @@ struct RigMeasurements: Encodable {
             for hand in motion.hands {
                 let m = current[hand.rawValue]
                 let p = m * SIMD4(RigMotion.palmOffset, 1)
+                guard let palm = body.landmarks[UInt32(hand.rawValue)] else { throw RenderError.resources }
+                landmarkError = max(landmarkError, simd_distance(p, SIMD4(palm.point, 1)))
                 let distance = simd_distance(p, SIMD4(motion.handTarget(hand), 1))
                 if holding {
                     handError = max(handError, distance)
@@ -214,6 +220,7 @@ struct RigMeasurements: Encodable {
                 if motion.tick == motion.end { releasedDistance = min(releasedDistance, distance) }
             }
         }
+        var nearest = Double.infinity
         for foot in motion.feet {
             let i = foot.ankle.rawValue
             // Independent take-off schedule. Latch the measured ankle on first
@@ -231,6 +238,12 @@ struct RigMeasurements: Encodable {
                 let up = current[i].columns.1
                 let normal = course == "ramp" ? simd_normalize(V(0,1,-0.08)) : RigMotion.y
                 footTiltError = max(footTiltError, simd_distance(up, SIMD4(normal, 0)))
+                guard let sole = body.landmarks[UInt32(i)] else { throw RenderError.resources }
+                let expected = foot.target + foot.orientation.act([0, -0.08, 0])
+                landmarkError = max(landmarkError, simd_distance(sole.point, expected))
+                footTiltError = max(footTiltError, simd_distance(sole.axis, normal))
+                let offset = body.centerOfMass - SIMD3<Double>(sole.point)
+                nearest = min(nearest, simd_length(SIMD2(offset.x, offset.z)))
             }
             // All vertices of the lowest boot ring and the ankle projection.
             for k in 0...16 {
@@ -260,6 +273,7 @@ struct RigMeasurements: Encodable {
                 } else if motion.tick < 94 { clearance = max(clearance, p.y - ground) }
             }
         }
+        if nearest.isFinite { supportOffset = max(supportOffset, nearest) }
         frames += 1
     }
 
@@ -529,6 +543,9 @@ extension RigLab {
         guard lab.displayed.tick == 35, session.pose?.locals != lab.initial.pose.locals, try draw(1).0 != start
         else { throw RenderError.badCommand("Interrupted transition did not move") }
         try verifyReset("Interrupted", slot: 2)
+        let massBinding = try lab.initial.diagnosticBody()
+        var lastCenter: SIMD3<Double>?
+        var bindingTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()
         var previous = lab.initial, eye = session.snapshot.eye
         var step = SIMD3<Float>.zero
@@ -556,12 +573,22 @@ extension RigLab {
             guard current.sampleTime == Float(i) / Float(stride),
                   session.pose?.locals == current.pose.locals else { throw RenderError.badCommand("Replay clock mismatch") }
             let displacement = session.snapshot.eye - eye
-            try result.measure(current, previous: previous, eyeStep: displacement, priorStep: step, anchors: &anchors)
+            let startBinding = DispatchTime.now().uptimeNanoseconds
+            guard let sample = massBinding.sample(current.pose) else { throw RenderError.resources }
+            bindingTimes.append(Double(DispatchTime.now().uptimeNanoseconds - startBinding) / 1e6)
+            if let lastCenter {
+                result.massStep = max(result.massStep, simd_distance(sample.centerOfMass, lastCenter))
+            } else {
+                result.massHeight = sample.centerOfMass.y
+            }
+            lastCenter = sample.centerOfMass
+            try result.measure(current, body: sample, previous: previous, eyeStep: displacement,
+                               priorStep: step, anchors: &anchors)
             step = displacement
             previous = current
             eye = session.snapshot.eye
             if i.isMultiple(of: stride) {
-                guard let globals = current.rig.globalMatrices(for: current.pose) else { throw RenderError.resources }
+                let globals = sample.globals
                 withUnsafeBytes(of: globals[0]) { rootHash.update(bufferPointer: $0) }
                 globals.withUnsafeBytes { hash.update(bufferPointer: $0) }
                 globals.prefix(RigMotion.Bone.allCases.count).withUnsafeBytes { body.update(bufferPointer: $0) }
@@ -735,6 +762,7 @@ extension RigLab {
             values.sorted()[Int(ceil(Double(values.count) * p)) - 1]
         }
         result.cpuP95 = percentile(cpu, 0.95)
+        result.bindingP99MS = percentile(bindingTimes, 0.99)
         result.cpuP99 = percentile(cpu, 0.99)
         result.gpuP95 = percentile(gpu, 0.95)
         result.gpuP99 = percentile(gpu, 0.99)

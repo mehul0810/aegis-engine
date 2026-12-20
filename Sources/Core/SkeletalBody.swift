@@ -1,0 +1,123 @@
+import simd
+
+/// Optional rigid segment data for a particular ordered skeleton. Coordinates
+/// use its right-handed joint frames in metres. The caller owns the mapping
+/// from landmark IDs to anatomical or other application-specific meanings.
+public struct SkeletalBody: Sendable {
+    public enum Source: Equatable, Sendable {
+        case authored
+        /// Opaque ID in the caller's reference catalog. This label cannot
+        /// establish rights, measurement accuracy or suitability on its own.
+        case measured(referenceID: UInt64)
+    }
+
+    public struct Segment: Sendable {
+        public let jointID: UInt32
+        public let kilograms: Double
+        public let localCenter: SIMD3<Float>
+
+        public init(jointID: UInt32, kilograms: Double, localCenter: SIMD3<Float>) {
+            self.jointID = jointID
+            self.kilograms = kilograms
+            self.localCenter = localCenter
+        }
+    }
+
+    public struct Landmark: Sendable {
+        public let id: UInt32
+        public let jointID: UInt32
+        public let localPoint: SIMD3<Float>
+        public let localAxis: SIMD3<Float>
+
+        public init(id: UInt32, jointID: UInt32, localPoint: SIMD3<Float>, localAxis: SIMD3<Float>) {
+            self.id = id
+            self.jointID = jointID
+            self.localPoint = localPoint
+            self.localAxis = localAxis
+        }
+    }
+
+    public struct Frame: Sendable {
+        public let point: SIMD3<Float>
+        public let axis: SIMD3<Float>
+    }
+
+    public struct Sample: Sendable {
+        public let globals: [simd_float4x4]
+        public let centerOfMass: SIMD3<Double>
+        public let landmarks: [UInt32: Frame]
+    }
+
+    public let skeleton: Skeleton
+    public let source: Source
+    public let kilograms: Double
+    private let masses: [(index: Int, segment: Segment)]
+    private let markers: [(index: Int, marker: Landmark)]
+
+    /// Version 1 accepts up to 256 rigid joints, one mass per contributing
+    /// joint and up to 256 unique markers. Helper joints may be massless.
+    public init?(version: Int, skeletonID: UInt64, skeleton: Skeleton, source: Source,
+                 kilograms: Double, segments: [Segment], landmarks: [Landmark]) {
+        guard version == 1, skeletonID == skeleton.id, skeleton.joints.count <= 256,
+              (1...skeleton.joints.count).contains(segments.count), (1...256).contains(landmarks.count),
+              kilograms.isNormal, kilograms > 0,
+              skeleton.joints.allSatisfy({ $0.restLocal.scale == SIMD3(repeating: 1) }) else { return nil }
+        let indices = Dictionary(uniqueKeysWithValues: skeleton.joints.enumerated().map { ($1.id, $0) })
+        var masses = [(Int, Segment)]()
+        var total = 0.0
+        // Stable summation order even for input from an unordered authoring map.
+        for segment in segments.sorted(by: { $0.jointID < $1.jointID }) {
+            guard let index = indices[segment.jointID], index != masses.last?.0,
+                  segment.kilograms.isNormal, segment.kilograms > 0,
+                  Self.finite(segment.localCenter) else { return nil }
+            total += segment.kilograms
+            masses.append((index, segment))
+        }
+        guard total.isFinite, abs(total - kilograms) <= kilograms * 1e-6 else { return nil }
+        var markers = [(Int, Landmark)]()
+        var ids = Set<UInt32>()
+        for marker in landmarks {
+            guard let index = indices[marker.jointID], ids.insert(marker.id).inserted,
+                  Self.finite(marker.localPoint), abs(simd_length_squared(marker.localAxis) - 1) <= 1e-5
+            else { return nil }
+            markers.append((index, marker))
+        }
+        self.skeleton = skeleton
+        self.source = source
+        self.kilograms = total
+        self.masses = masses
+        self.markers = markers
+        guard sample(skeleton.restPose) != nil else { return nil }
+    }
+
+    /// Evaluate once and reuse the same globals for motion and contact checks.
+    /// Rebind to changed proportions instead of inferring mass from scale.
+    public func sample(_ pose: Skeleton.Pose) -> Sample? {
+        guard pose.skeletonID == skeleton.id, pose.locals.count == skeleton.joints.count,
+              pose.locals.allSatisfy({ $0.scale == SIMD3(repeating: 1) }),
+              let globals = skeleton.globalMatrices(for: pose) else { return nil }
+        var center = SIMD3<Double>.zero
+        for (index, segment) in masses {
+            let p = Self.transform(globals[index], segment.localCenter, 1)
+            guard Self.finite(p) else { return nil }
+            center += SIMD3<Double>(p) * (segment.kilograms / kilograms)
+        }
+        var frames = [UInt32: Frame](minimumCapacity: markers.count)
+        for (index, marker) in markers {
+            let point = Self.transform(globals[index], marker.localPoint, 1)
+            let axis = Self.transform(globals[index], marker.localAxis, 0)
+            guard Self.finite(point), abs(simd_length_squared(axis) - 1) <= 0.001 else { return nil }
+            frames[marker.id] = Frame(point: point, axis: simd_normalize(axis))
+        }
+        return Sample(globals: globals, centerOfMass: center, landmarks: frames)
+    }
+
+    private static func finite(_ v: SIMD3<Float>) -> Bool {
+        v.x.isFinite && v.y.isFinite && v.z.isFinite
+    }
+
+    private static func transform(_ matrix: simd_float4x4, _ v: SIMD3<Float>, _ w: Float) -> SIMD3<Float> {
+        let p = matrix * SIMD4(v, w)
+        return [p.x, p.y, p.z]
+    }
+}

@@ -902,7 +902,16 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertLessEqual(tall["boneLengthError"], 0.0001)
         self.assertLessEqual(tall["stanceDrift"], 0.002)
         self.assertLessEqual(tall["handError"], 0.003)
-        self.assertEqual(tall["poseSHA256"], play("--long-legs", "--slow", "--fixed")["poseSHA256"])
+        slow = play("--long-legs", "--slow", "--fixed")
+        self.assertEqual(tall["poseSHA256"], slow["poseSHA256"])
+        self.assertGreater(tall["massHeight"], base["massHeight"])
+        self.assertEqual(tall["massHeight"], slow["massHeight"])
+        for take in (base, tall, fitted, slow):
+            self.assertLessEqual(take["landmarkError"], 0.00001)
+            self.assertLessEqual(take["bindingP99MS"], 0.25)
+            self.assertGreater(take["supportOffset"], 0)
+            self.assertGreater(take["massStep"], 0)
+            self.assertLessEqual(take["massStep"], 0.09)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_contact_reaction_is_once_per_playback(self):

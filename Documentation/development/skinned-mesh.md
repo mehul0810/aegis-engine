@@ -647,3 +647,39 @@ setup 9.603 ms and transfer 0.0441 ms. Each was below its respective
 See [playback checks](playback-and-weather.md) for the separate diagnostic facial shape controls.
 
 See [diagnostic vowel playback](vowel-rig.md) for the offscreen facial timing, articulation and interruption tests.
+
+## Diagnostic body measurements
+
+Create a [version 1 binding](../adr/0227-skeletal-body-binding.md) from the
+exact skeleton, positive masses in kilograms and centres in joint-local
+metres. Include one to 256 unique landmark IDs with local points and unit
+axes. Use at most one contributing segment per joint and at most 256 joints
+for this optional profile. The declared total and segment sum must agree
+within one part per million. Unit axes must have squared length within
+0.00001 of one. Reject a failed replacement before publishing it.
+
+`sample(_:)` returns the pose globals, centre of mass, and landmark points
+and axes in skeleton space. Positions include translation. Axes do not.
+Keep the profile and skeleton together. The application must give a new ID
+to a changed ordered rig and verify any measurement catalog and rights.
+
+Run `swift test --filter SkeletalBodyTests` for the analytic two-segment
+case and refusal controls. The release replay uses the original diagnostic
+figure, 15 segments totalling 70 kg and four palm and sole landmarks.
+
+```sh
+python3 Scripts/test-demo-arguments.py .build/release/aegis-demo --with-metal \
+  DemoArgumentsTest.test_rig_retarget_preserves_root_and_contacts
+```
+
+Check the stairs at both leg lengths and repeat the longer take at half
+speed. `massHeight` is the initial vertical centre coordinate. `massStep`
+is the maximum movement between adjacent samples, limited to 0.09 m.
+`supportOffset` is the maximum horizontal distance to the nearest planted
+sole projection over supported samples. It measures neither the support
+polygon nor dynamic stability. `landmarkError` compares the planted sole
+with the contact target and the palm with its existing transformed offset,
+with a 0.00001 m limit. `bindingP99MS` includes evaluating globals, centre
+and markers, limited to 0.25 ms in the lab. Report this separately from the
+session update and GPU timings. All previous contact and deformation gates
+still apply. This is offscreen diagnostic evidence only.
