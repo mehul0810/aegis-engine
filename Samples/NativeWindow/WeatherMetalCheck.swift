@@ -8,6 +8,9 @@ import Metal
 func verifyWeatherMetal() throws {
     let width = 960, height = 540, stride = width * 4
     let storefront = WeatherStorefront.enabled
+    if storefront && ProcessInfo.processInfo.environment["AEGIS_TRACE_STOREFRONT"] == "1" {
+        return try verifyTracedStorefront()
+    }
     let meshes = try storefront ? WeatherStorefront.meshes() : SnapshotLabScene.makeMeshes(weather: true)
     let limits = try SnapshotLabScene.makeWeatherWorkingSet(storefront: storefront)
     let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes,
@@ -161,6 +164,13 @@ func verifyWeatherMetal() throws {
               try render(0, false, skyEnabled: true) == withSky
         else { throw SnapshotLabSceneError.invalidFixture }
     }
+    try writeWeatherCaptures(captures, width: width, height: height)
+    print("Weather Metal check passed.")
+}
+
+@MainActor
+func writeWeatherCaptures(_ captures: [(String, Data)], width: Int, height: Int) throws {
+    let stride = width * 4
     if let directory = ProcessInfo.processInfo.environment["AEGIS_WEATHER_EVIDENCE_DIR"] {
         for (name, pixels) in captures {
             guard let provider = CGDataProvider(data: pixels as CFData),
@@ -175,7 +185,6 @@ func verifyWeatherMetal() throws {
                           options: .withoutOverwriting)
         }
     }
-    print("Weather Metal check passed.")
 }
 
 /// The shared buffer stays on the same actor from encoding through completed readback.

@@ -232,3 +232,40 @@ A deliberate jump to the threshold must exceed 8. Reverse travel and a
 return after the jump must reproduce the same pixels. This detects gross
 discontinuities and state leaks. It does not measure local shimmer,
 reprojection, display timing or stability in a moving game.
+
+## Opaque scene lighting and temporal reference
+
+Use an empty output directory for the opt-in [triangle reference](../adr/0221-scene-trace.md).
+This uses the native weather check offscreen. The regular storefront still
+uses the raster path.
+
+```sh
+swift build -c release -j 2
+out=$(mktemp -d)
+AEGIS_STOREFRONT=1 AEGIS_TRACE_STOREFRONT=1 AEGIS_WEATHER_EVIDENCE_DIR="$out" \
+  .build/release/aegis-demo --snapshot-weather-check
+swift test -j 2 --filter SceneTrace
+```
+
+The 480×270 fixture retains hidden faces, removes baked shelf contact
+occlusion and uses the existing point and spot sources without reflection
+or bounce panels. All nine SDR exports share the same display transform.
+Compare direct against diffuse-only and reflection-only additions, then
+compare raw, spatially filtered and temporally accumulated light. The
+remaining frames sample motion, night relighting and the shelf close-up.
+
+Both isolated contributions must change mean absolute linear RGB by
+more than 0.001. The 5×5 spatial pass filters incident diffuse light on
+the same triangle before applying textured albedo. It avoids smoothing
+metallic and smooth reflections. The filtered sample must reduce error
+against the filtered accumulation by over 20% versus raw. This measures
+agreement with that estimator, not error against ground truth.
+
+The check verifies a two-sample mean, more than half the pixels reaching
+32 samples and over 90% lower adjacent-frame change at rest. A 12-step
+jittered approach exercises reprojection. Eye translation limits retained
+history to four samples. A cut and return from night must both reproduce
+the original single sample exactly. Separate Metal tests cover an emitter
+behind the camera, removal and recovery, a revealed background, a mixed
+metal/diffuse texture edge, invalid jitter and skipped frames. These checks
+do not measure physical presentation or establish a production quality tier.

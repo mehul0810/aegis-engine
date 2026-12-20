@@ -15,14 +15,13 @@ enum WeatherStorefront {
     private static let fittings = SceneRenderIdentifier(rawValue: 22)!
     private static let ground = SceneRenderIdentifier(rawValue: 21)!
 
-    static func meshes() throws -> [SceneRenderMesh] {
-        guard let cube = SnapshotLabScene.makeBox(), let facade = facade(cube),
+    static func meshes(complete: Bool = false) throws -> [SceneRenderMesh] {
+        guard let cube = SnapshotLabScene.makeBox(), let facade = facade(cube, complete: complete),
               let pavement = pavement() else { throw SnapshotLabSceneError.invalidFixture }
-        return [.init(identifier: building, mesh: facade.shell), .init(identifier: fittings, mesh: facade.trim),
-                .init(identifier: ground, mesh: pavement)]
+        return facade + [.init(identifier: ground, mesh: pavement)]
     }
 
-    private static func facade(_ cube: SceneMesh) -> (shell: SceneMesh, trim: SceneMesh)? {
+    private static func facade(_ cube: SceneMesh, complete: Bool) -> [SceneRenderMesh]? {
         typealias V = SIMD3<Float>
         enum Finish: Int, CaseIterable {
             case plaster, enamel, frame, oak, walnut, brass, pearl, lamp, stone, clay, shelf, backing
@@ -118,7 +117,7 @@ enum WeatherStorefront {
                     parcels.append(parcel)
                     block(parcelIndex.isMultiple(of: 3) ? .clay : .pearl, center, size)
                 }
-                guard shelfContacts.append(center: shelfCenter, parcels: parcels) else { return nil }
+                guard complete || shelfContacts.append(center: shelfCenter, parcels: parcels) else { return nil }
             }
             if x == 0 {
                 // Recessed cabinet fronts and inset brass pulls below the pickup shelves.
@@ -316,7 +315,7 @@ enum WeatherStorefront {
                     for first in stride(from: 0, to: 24, by: 4) {
                         let normal = cube.vertices[first].normal
                         let face = center + normal * size * 0.5
-                        guard simd_dot(streetEye - face, normal) > 0 ||
+                        guard complete || simd_dot(streetEye - face, normal) > 0 ||
                               simd_dot(insideEye - face, normal) > 0 else { continue }
                         let rounded = normal.z == 1 && radius > 0
                         guard vertices.count + (rounded ? 20 : 4) <= SceneMesh.vertexLimit else { return nil }
@@ -394,7 +393,10 @@ enum WeatherStorefront {
                     guard let map = SceneMesh.BaseColor(width: 256, height: 576, rgba: backing) else { return nil }
                     albedo = map
                 case .shelf:
-                    guard let atlas = shelfContacts.texture() else { return nil }
+                    // In the traced scene the parcels already occlude the shelf.
+                    guard let atlas = complete
+                        ? SceneMesh.BaseColor(width: 1, height: 1, rgba: [215,215,215,255])
+                        : shelfContacts.texture() else { return nil }
                     albedo = atlas
                 case .oak, .walnut: albedo = woodMap
                 case .enamel, .plaster: albedo = wallMap
@@ -422,10 +424,20 @@ enum WeatherStorefront {
             }
             return SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: ranges)
         }
+        // Secondary rays can see faces hidden from both camera endpoints.
+        if complete {
+            var meshes = [SceneRenderMesh]()
+            for finish in Finish.allCases {
+                guard let mesh = assemble([finish]),
+                      let id = SceneRenderIdentifier(rawValue: UInt64(30 + finish.rawValue)) else { return nil }
+                meshes.append(.init(identifier: id, mesh: mesh))
+            }
+            return meshes
+        }
         let trim: [Finish] = [.frame, .brass, .lamp]
         guard let shell = assemble(Finish.allCases.filter { !trim.contains($0) }),
               let fittings = assemble(trim) else { return nil }
-        return (shell, fittings)
+        return [.init(identifier: building, mesh: shell), .init(identifier: Self.fittings, mesh: fittings)]
     }
 
     // Nine fixed receiver strips and one unoccluded strip for vertical faces.
@@ -565,7 +577,8 @@ enum WeatherStorefront {
 
     static func snapshot(viewID: SceneRenderIdentifier, aspect: Float, frame: UInt64,
                          sky: SceneAtmosphere, masked: Bool, night: Bool, approach: Double,
-                         rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool) -> RenderSceneSnapshot? {
+                         rain: SceneRainVolume?, panels: Bool, glazed: Bool, bounce: Bool,
+                         meshIDs: [SceneRenderIdentifier]? = nil) -> RenderSceneSnapshot? {
         guard (0...1).contains(approach) else { return nil }
         let z = Double(streetEye.z) + Double(insideEye.z - streetEye.z) * approach
         let camera = SceneCameraPose(position: WorldPosition(meters: [0,Double(streetEye.y),z])!,
@@ -581,10 +594,10 @@ enum WeatherStorefront {
                 extinctionPerMeter: sky.extinctionPerMeter * 0.23, wetness: sky.wetness,
                 reflectsWetSurfaces: sky.reflectsWetSurfaces, usesHazeBackground: true,
                 usesWetnessMask: masked),
-              let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 3,
+              let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: meshIDs?.count ?? 3,
                 maximumLogicalBytes: 65536),
               let pose = SceneRenderPose(position: origin, orientation: .identity) else { return nil }
-        let instances = [building, fittings, ground].map {
+        let instances = (meshIDs ?? [building, fittings, ground]).map {
             SceneRenderInstance(identifier: $0, entityIdentifier: $0, meshIdentifier: $0,
                                 previousPose: pose, currentPose: pose)
         }

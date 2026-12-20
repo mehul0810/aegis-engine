@@ -220,7 +220,7 @@ enum SnapshotLabScene {
         return transition.sample(elapsedMilliseconds: UInt64((local * 1000).rounded(.down)))
     }
 
-    private static func weatherAtmosphere(_ elapsed: Double, waterFilm: Bool) -> SceneAtmosphere? {
+    static func weatherAtmosphere(_ elapsed: Double, waterFilm: Bool) -> SceneAtmosphere? {
         let state = weatherState(elapsed)
         guard let sky = weatherProfile.sample(state: state, outdoorExposure: 1, daylight: 1) else { return nil }
         return SceneAtmosphere(linearHazeColor: sky.linearHazeColor, extinctionPerMeter: sky.extinctionPerMeter,
