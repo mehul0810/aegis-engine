@@ -363,6 +363,17 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertNotIn("requestedFPS", report)
         self.assertNotIn("measuredFPS", report)
 
+    @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
+    def test_residential_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, AEGIS_WEATHER_EVIDENCE_DIR=directory)
+            result = subprocess.run([str(DEMO), "--residential-check"], check=True, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertIn("Home route passed", result.stdout)
+            self.assertIn("16 frames with readback", result.stdout)
+            for name in ("poolTrace", "frontTrace", "hero", "garden", "evening", "living", "rain"):
+                self.assertGreater((Path(directory) / (name + ".png")).stat().st_size, 1024)
+
     def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,
                                 capture_output=True, text=True, timeout=20)
@@ -1162,6 +1173,9 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-lab", "--locomotion", "--frames"],
                  ["--rig-lab", "--locomotion", "--slow", "--slow"],
                  ["--rig-clip-check", "--locomotion", "--unknown"],
+                 ["--residential-front-frames", "extra"], ["--residential-temporal-check", "--4k"],
+                 ["--residential-lab", "--record"], ["--residential-lab", "--restore", ""],
+                 ["--residential-check", "--4k", "--4k"], ["--residential-lab", "--4k"],
                  ["--unexpected"]]
         for arguments in cases:
             with self.subTest(arguments=arguments):

@@ -2,8 +2,8 @@ import AegisCore
 import Metal
 import simd
 
-/// Fragment slot 2, snapshot ABI 12. Two header vectors, four per emitter and two per panel,
-/// at most 2,464 bytes copied once per view. No references survive encoding.
+/// Fragment slot 2, snapshot ABI 13. Two header vectors, four per emitter and two per panel,
+/// two per sun blocker, at most 2,976 bytes copied once per view. No references survive encoding.
 struct SceneSnapshotEnvironment {
     private static let empty: [SIMD4<Float>] = [.zero, .zero]
     private let vectors: [SIMD4<Float>]
@@ -13,7 +13,7 @@ struct SceneSnapshotEnvironment {
          frustum: SceneSnapshotCameraFrustum?) throws {
         let atmosphere = snapshot.atmospheres[view.identifier]
         let lights = snapshot.lightsByView[view.identifier] ?? []
-        if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty {
+        if lights.isEmpty && atmosphere == nil && snapshot.bouncePanels.isEmpty && snapshot.sunBlockers.isEmpty {
             vectors = Self.empty
             return
         }
@@ -68,6 +68,16 @@ struct SceneSnapshotEnvironment {
             packed.append(SIMD4(outgoing, panel.halfSizeMeters.y))
             // Low two bits retain the atmosphere mode. The upper bits count panels.
             packed[0].y += 4
+        }
+        // Bits 2...5 contain the panel count. Bits 6...10 contain the blocker count.
+        for box in snapshot.sunBlockers where box.visibilityMask & visible != 0 {
+            guard let low = box.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                  let high = box.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
+                  (0..<3).allSatisfy({ low[$0] < high[$0] && max(abs(low[$0]),abs(high[$0])) <= 65536 })
+            else { throw SceneSnapshotRendererError.invalidView }
+            packed.append(SIMD4(low,0))
+            packed.append(SIMD4(high,0))
+            packed[0].y += 64
         }
         vectors = packed
     }

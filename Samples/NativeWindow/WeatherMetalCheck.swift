@@ -189,7 +189,7 @@ func writeWeatherCaptures(_ captures: [(String, Data)], width: Int, height: Int)
 
 /// The shared buffer stays on the same actor from encoding through completed readback.
 @MainActor
-private final class WeatherReadback {
+final class WeatherReadback {
     private let buffer: any MTLBuffer
     private let width, height, stride: Int
     private var frameID: UInt64 = 0

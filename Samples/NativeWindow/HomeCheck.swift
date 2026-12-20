@@ -1,0 +1,265 @@
+import AegisAssets
+import AegisCore
+import AegisMetal
+import AegisPlatform
+import Foundation
+import Metal
+
+enum HomeCheckError: Error {
+    case failed(String)
+}
+
+extension HomeScene {
+    private func exercise() async throws {
+        var time = 0.0
+        try walk.update([.focus(true)],time: time)
+        func press(_ key: UInt16, _ frames: Int = 1) throws {
+            try walk.update([.key(key,down:true)],time: time)
+            for _ in 0..<frames {
+                time += 1.0/60
+                try walk.update([],time: time)
+            }
+            try walk.update([.key(key,down:false)],time: time)
+        }
+        func check(_ ok: Bool, _ label: String) throws {
+            if !ok { throw HomeCheckError.failed("\(label) at \(walk.state.player), partner \(walk.partner)") }
+        }
+        try press(13,195)
+        try check(walk.state.player.z > -5 && walk.interaction == "Open patio","closed patio")
+        try press(14)
+        try press(13,64)
+        try press(2,34)
+        try press(14)
+        try check(walk.wave > 0 && walk.state.greeted,"greet")
+        try press(0,34)
+        try press(13,94)
+        try check(walk.state.swimming && walk.state.swam,"swim")
+        try press(1,241)
+        try check(walk.state.returned,"return")
+        let saved = walk.state, companion = walk.partner, tick = walk.ticks
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let data = try walk.payload()
+        walk.enableRecording(directory)
+        try walk.update([.key(35,down:true),.key(35,down:false)],time:time)
+        await walk.pendingSave?.value
+        try check(walk.saveMessage == "Saved","save key")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            try HomeWalk.publish(data,in:directory)
+            throw HomeCheckError.failed("overwrote checkpoint")
+        } catch CheckpointStore.Failure.unavailable {}
+        try press(15)
+        try check(walk.state == HomeState(),"reset")
+        let store = try CheckpointStore(directory: directory)
+        try walk.restore(from: store)
+        try check(walk.state == saved && walk.partner == companion && walk.ticks == tick,"restore")
+        let fresh = try HomeScene().walk
+        try fresh.restore(from: store)
+        try check(fresh.state == saved && fresh.partner == companion,"fresh session")
+        try press(15)
+        try press(1,120)
+        try press(14)
+        try press(1,100)
+        try check(walk.state.player.z > 6,"front garden")
+        try press(15)
+        try press(1,75)
+        try press(0,86)
+        try check(walk.state.player.x < -2.4,"guest room")
+        try press(2,86)
+        try press(13,27)
+        try press(2,85)
+        try check(walk.state.player.x > 2.4,"powder room")
+        try press(15)
+        try press(1,113)
+        try press(2,227)
+        try press(13,273)
+        try check(walk.state.player.y == 3.4 && walk.state.player.z < -3.7,"first landing")
+        try press(0,49)
+        try press(1,273)
+        try press(0,178)
+        try press(13,201)
+        for key: UInt16 in [0,2] {
+            try press(key,86)
+            try press(1,130)
+            try check(abs(walk.state.player.x) > 2.4 && walk.state.player.z > 1.7,"bedroom en suite")
+            try press(13,130)
+            try press(key == 0 ? 2 : 0,86)
+        }
+        try press(13,133)
+        try check(walk.state.player.z < -5.8,"balcony")
+        try press(1,334)
+        try press(2,178)
+        try press(2,49)
+        try press(13,273)
+        try check(walk.state.player.y == 6.8,"terrace")
+        try press(1,273)
+        try press(0,49)
+        try press(13,273)
+        try press(2,49)
+        try press(1,273)
+        try check(walk.state.player.y == 0 && walk.state.player.z > 3,"descent")
+        try press(15)
+        try press(8); try press(5); try press(17); try press(37)
+        try check(walk.state.thirdPerson && walk.state.female && walk.state.weather == 1 && !walk.state.lamps,"switches")
+        let p = walk.state
+        try walk.update([.key(13,down:true),.focus(false)],time: time)
+        try walk.update([.focus(true)],time: time+10)
+        try walk.update([],time: time+10.1)
+        try check(walk.state == p,"focus")
+        try walk.update([.key(15,down:true),.key(15,down:false)],time: time+10.2)
+        print("Home route passed: doors, greeting, swim, return, checkpoint, garden, both flights up/down, controls, focus.")
+    }
+
+    func verify(uhd: Bool, frontMovie: Bool = false) async throws {
+        if !frontMovie {
+            try HomeScene().walk.verifyCompanion()
+            try await exercise()
+        }
+        let width = uhd ? 3840 : 960, height = uhd ? 2160 : 540
+        let limits = try limits()
+        let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes,
+            budget: limits.rendererBudget, sharedBudget: limits.sharedBudget)
+        let targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: width,height: height,allocationBudgetBytes: limits.maximumTargetAllocationBytes,
+            residencyBudget: limits.targetBudget)
+        let readback = try WeatherReadback(device: renderer.device,width: width,height: height)
+        let id = SnapshotLabScene.viewID
+        func render(shadows: Bool = true, windows: Bool = true) throws -> Data {
+            guard let scene = snapshot(16/9,readback.nextFrameID(),shadows: shadows,windows: windows) else { throw HomeCheckError.failed("snapshot") }
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            let pass = targets.makeRenderPassDescriptor(atmosphere: scene.atmospheres[id],
+                                                        fallback: MTLClearColorMake(0,0,0,1))
+            _ = try renderer.encode(snapshot: scene, viewIdentifier: id, renderTargets: targets,pass: pass,frame: frame)
+            return try readback.finish(frame,texture: targets.colorTexture)
+        }
+        if frontMovie {
+            // No desktop capture. Emit only game pixels, one bounded camera pass.
+            var info = stat()
+            guard fstat(STDOUT_FILENO,&info) == 0, info.st_mode & S_IFMT == S_IFIFO else {
+                throw HomeCheckError.failed("pipe stdout to a raw BGRA video encoder")
+            }
+            for i in 0..<360 {
+                let dusk = i >= 240
+                walk.state.weather = dusk ? 2 : 0
+                let t = dusk ? Float(i-240)/119 : Float(i)/239
+                let u = t*t*(3-2*t)
+                let x = dusk ? 2.65*(1-u) : -3.4+4.4*u
+                let z = dusk ? 13.75+3.1*u : 17.9-3.75*u
+                walk.state.player = [x,0.66*(1-u),z]
+                walk.state.yaw = atan2(-x,z-5.4)
+                walk.state.pitch = 0.113+0.044*sin(.pi*t)
+                try FileHandle.standardOutput.write(contentsOf: render())
+            }
+            return
+        }
+        walk.state.thirdPerson = true
+        walk.state.player = [-5,0,4]
+        guard let camera = snapshot(16/9,1)?.views.first?.currentCameraPose, camera.position.meters.z < 5
+        else { throw HomeCheckError.failed("camera crossed guest window") }
+        walk.state = HomeState()
+        walk.state.weather = 1
+        guard let inside = snapshot(16/9,1), inside.rain == nil else { throw HomeCheckError.failed("rain over glass") }
+        walk.state = HomeState()
+        let initial = try render()
+        var captures = [("living",initial)]
+        walk.state.rear = true
+        let open = try render()
+        guard open != initial else { throw HomeCheckError.failed("door unchanged") }
+        captures.append(("open",open))
+        walk.state.player = [0,0,-6.4]
+        walk.state.pitch = -0.36
+        let deck = try render()
+        captures.append(("deck",deck))
+        try walk.update([.focus(true)],time:0)
+        for i in 1...9 { try walk.update([],time:Double(i)/60) }
+        guard try render() != deck else { throw HomeCheckError.failed("stationary pool") }
+        try walk.update([.key(15,down:true),.key(15,down:false)],time:0.2)
+        walk.state.player = [0,0,-6.4]
+        walk.state.pitch = -0.36
+        walk.state.rear = true
+        walk.state.weather = 1
+        guard snapshot(16/9,1)?.rain != nil else { throw HomeCheckError.failed("rain") }
+        captures.append(("rain",try render()))
+        walk.state.weather = 2
+        let night = try render()
+        walk.state.lamps = false
+        guard try render() != night else { throw HomeCheckError.failed("lights") }
+        captures.append(("night",night))
+        walk.state = HomeState()
+        walk.state.player = [0,0,13.8]
+        walk.state.pitch = 0.23
+        let garden = try render()
+        guard try render(shadows:false) != garden, try render(windows:false) != garden,
+              try render() == garden else { throw HomeCheckError.failed("front shadow or glazing control") }
+        captures.append(("garden",garden))
+        walk.state.weather = 2
+        captures.append(("evening",try render()))
+        walk.state = HomeState()
+        walk.state.thirdPerson = true
+        captures.append(("hero",try render()))
+        walk.state = HomeState()
+        guard try render() == initial else { throw HomeCheckError.failed("reset image") }
+        let start = ContinuousClock.now
+        for i in 0..<12 {
+            walk.state.yaw = Float(i)*0.012
+            _ = try render()
+        }
+        print("\(renderer.device.name) \(width)x\(height) raster, 12 pan frames with synchronous readback \(start.duration(to:.now)), \(meshes.count) meshes.")
+        walk.state = HomeState()
+        walk.state.player = [0,0,-14.36]
+        walk.state.yaw = .pi
+        walk.state.pitch = 0.12
+        captures.append(("pool",try render()))
+        try writeWeatherCaptures(captures,width:width,height:height)
+        guard let scene = snapshot(16/9,1) else { throw HomeCheckError.failed("trace view") }
+        let ids = Set(scene.instances.map(\.meshIdentifier))
+        let tracer = try SceneTraceRenderer(device: renderer.device, meshes: meshes.filter { ids.contains($0.identifier) },
+            width: width,height: height,native4K: uhd)
+        if !uhd {
+            // Reproject a moving view through the same bounded trace path.
+            walk.state.player = [0,0,13.8]
+            walk.state.yaw = 0
+            walk.state.pitch = 0.23
+            var last: SceneTraceRenderer.Result?
+            for i in 0..<6 {
+                walk.state.player.x += 0.045
+                guard let moved = snapshot(16/9,UInt64(i+1)) else { throw HomeCheckError.failed("front view") }
+                let result = try tracer.render(moved,viewID:id,cameraCutEpoch: 0,seed:UInt32(i),spatialFilter:true,
+                    secondBounce:true,stableReflections:true,glazing:true,edgeAntialiasing:true,denoiseReflections:true)
+                if i > 0 {
+                    guard result.history == .framesCompatible, result.pixels.contains(where: { $0.w > 1 }),
+                          result.pixels.contains(where: { $0.w == 1 })
+                    else { throw HomeCheckError.failed("moving view lost history or failed to reject") }
+                }
+                last = result
+            }
+            guard let last else { throw HomeCheckError.failed("empty front trace") }
+            try writeWeatherCaptures([("frontTrace",traceDisplay(last))],width:width,height:height)
+            walk.state.player = [0,0,-14.36]
+            walk.state.yaw = .pi
+            walk.state.pitch = 0.12
+        }
+        let then = ContinuousClock.now
+        func sample(_ scene: RenderSceneSnapshot,_ seed: UInt32) throws -> SceneTraceRenderer.Result {
+            try tracer.render(scene,viewID:id,cameraCutEpoch:1,seed:seed,spatialFilter:true,
+            secondBounce:true,stableReflections:true,glazing:true,edgeAntialiasing:true,denoiseReflections:true)
+        }
+        var image = try sample(scene,0)
+        if !uhd && image.history != .currentFrameOnly(.cameraCut) {
+            throw HomeCheckError.failed("front-to-pool camera cut")
+        }
+        for i in 1..<16 {
+            guard let still = snapshot(16/9,UInt64(i+1)) else { throw HomeCheckError.failed("trace") }
+            image = try sample(still,UInt32(i))
+            guard image.history == .framesCompatible else { throw HomeCheckError.failed("history") }
+        }
+        guard image.pixels.filter({ $0.w >= 12 }).count > width*height/2
+        else { throw HomeCheckError.failed("insufficient samples") }
+        print("Native trace, \(image.triangles) triangles, 16 frames with readback \(then.duration(to:.now)).")
+        guard image.pixels.count == width*height,
+              image.pixels.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite && min($0.x,$0.y,$0.z)>=0 })
+        else { throw HomeCheckError.failed("trace pixels") }
+        try writeWeatherCaptures([("poolTrace",traceDisplay(image))],width:width,height:height)
+    }
+}

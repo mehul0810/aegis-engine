@@ -365,6 +365,22 @@ public struct SceneBouncePanel: Equatable, Sendable {
     }
 }
 
+/// Opt-in direct sunlight blocker for the snapshot PBR raster path.
+/// The author supplies conservative opaque boxes, never inferred from transparent meshes.
+public struct SceneSunBlocker: Equatable, Sendable {
+    public static let maximumCount = 16
+    public let minimum, maximum: WorldPosition
+    public let visibilityMask: UInt64
+
+    public init?(minimum: WorldPosition, maximum: WorldPosition, visibilityMask: UInt64 = .max) {
+        let extent = maximum.meters - minimum.meters
+        guard (0..<3).allSatisfy({ (0.01...1024).contains(extent[$0]) }) else { return nil }
+        self.minimum = minimum
+        self.maximum = maximum
+        self.visibilityMask = visibilityMask
+    }
+}
+
 /// Immutable renderer-neutral input for one frame, shared across multiple game-selected views.
 /// Opaque mesh IDs resolve in the consuming game's asset registry; this value owns no assets or GPU resources.
 public struct RenderSceneSnapshot: Equatable, Sendable {
@@ -378,6 +394,9 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
     public let atmospheres: [SceneRenderIdentifier: SceneAtmosphere]
     public let rain: SceneRainVolume?
     public let glazing: SceneGlazing?
+    /// Additional parallel sheets for raster compositing. The trace path only supports glazing.
+    public let rasterPanes: [SceneGlazing]
+    public let sunBlockers: [SceneSunBlocker]
     public let bouncePanels: [SceneBouncePanel]
     /// Logical element payload only; array capacity, temporary validation scratch, referenced assets,
     /// and driver/GPU memory are excluded. Snapshot budgets cap instance count before scratch allocation.
@@ -431,6 +450,23 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
                  atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
                  maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
                  rain: SceneRainVolume?, glazing: SceneGlazing?, bouncePanels: [SceneBouncePanel]) {
+        self.init(frameIdentifier: frameIdentifier, interpolationAlpha: interpolationAlpha, views: views,
+                  instances: instances, budget: budget, localLights: localLights, atmospheres: atmospheres,
+                  maximumLightsPerView: maximumLightsPerView, rain: rain, glazing: glazing,
+                  bouncePanels: bouncePanels, sunBlockers: [])
+    }
+
+    public init?(frameIdentifier: UInt64, interpolationAlpha: Float,
+                 views: [SceneRenderView], instances: [SceneRenderInstance],
+                 budget: SceneRenderSnapshotBudget, localLights: SceneLocalLightSet?,
+                 atmospheres: [SceneRenderIdentifier: SceneAtmosphere] = [:],
+                 maximumLightsPerView: Int = SceneLocalLightSet.maximumLightsPerView,
+                 rain: SceneRainVolume?, glazing: SceneGlazing?, bouncePanels: [SceneBouncePanel],
+                 sunBlockers: [SceneSunBlocker], rasterPanes: [SceneGlazing] = []) {
+        guard sunBlockers.count <= SceneSunBlocker.maximumCount else { return nil }
+        guard rasterPanes.count <= 7 else { return nil }
+        self.rasterPanes = rasterPanes
+        self.sunBlockers = sunBlockers
         guard bouncePanels.count <= SceneBouncePanel.maximumCount else { return nil }
         // All accepted reflected rays travel toward -Z. Stable far-to-near
         // order lets a feathered edge reveal the surface behind it.
@@ -459,6 +495,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         // At most 16 atmospheres and 16 × 32 selected lights. Count each retained copy.
         let keyBytes = MemoryLayout<SceneRenderIdentifier>.stride
         var payload = totalBytes + atmospheres.count * (keyBytes + MemoryLayout<SceneAtmosphere>.stride)
+        payload += sunBlockers.count * MemoryLayout<SceneSunBlocker>.stride
         payload += bouncePanels.count * MemoryLayout<SceneBouncePanel>.stride
         for panel in bouncePanels {
             let half = SIMD3<Double>(Double(panel.halfSizeMeters.x), Double(panel.halfSizeMeters.y), 0)
@@ -479,7 +516,7 @@ public struct RenderSceneSnapshot: Equatable, Sendable {
         }
         self.rain = rain
         self.glazing = glazing
-        if let glazing {
+        for glazing in rasterPanes + [glazing].compactMap({ $0 }) {
             payload += MemoryLayout<SceneGlazing>.stride
             for view in views where glazing.visibilityMask & view.visibilityMask != 0 {
                 guard let lo = glazing.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),

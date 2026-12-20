@@ -3,6 +3,31 @@ import simd
 @testable import AegisCore
 
 final class RenderSceneSnapshotTests: XCTestCase {
+    func testSunBlockersAreOptInAndBudgeted() throws {
+        let low = try world(), high = try world(2,3,4)
+        let box = try XCTUnwrap(SceneSunBlocker(minimum: low, maximum: high))
+        XCTAssertNil(SceneSunBlocker(minimum: high, maximum: low))
+        XCTAssertNil(SceneSunBlocker(minimum: low, maximum: try world(0,1,1)))
+        XCTAssertNil(SceneSunBlocker(minimum: low, maximum: try world(1,1,1025)))
+        let camera = try view(1,origin: low)
+        let glass = try XCTUnwrap(SceneGlazing(minimum: low,maximum: try world(1,2,0),absorption: 0.1,
+                                               upper: .zero,lower: .zero))
+        func make(_ count: Int, panes: Int = 0, bytes: Int = 65536) -> RenderSceneSnapshot? {
+            RenderSceneSnapshot(frameIdentifier: 1, interpolationAlpha: 1, views: [camera], instances: [],
+                budget: SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 1, maximumLogicalBytes: bytes)!,
+                localLights: nil, rain: nil, glazing: nil, bouncePanels: [],
+                sunBlockers: Array(repeating: box,count: count), rasterPanes: Array(repeating: glass,count: panes))
+        }
+        let initial = try XCTUnwrap(make(0)), full = try XCTUnwrap(make(16))
+        XCTAssertEqual(full.logicalElementByteCount-initial.logicalElementByteCount,16*MemoryLayout<SceneSunBlocker>.stride)
+        XCTAssertNil(make(16,bytes: full.logicalElementByteCount-1))
+        XCTAssertNil(make(17))
+        let windows = try XCTUnwrap(make(16,panes: 7))
+        XCTAssertEqual(windows.logicalElementByteCount-full.logicalElementByteCount,7*MemoryLayout<SceneGlazing>.stride)
+        XCTAssertNil(make(16,panes: 8))
+        XCTAssertNil(make(16,panes: 7,bytes: windows.logicalElementByteCount-1))
+    }
+
     private func identifier(_ value: UInt64) throws -> SceneRenderIdentifier {
         try XCTUnwrap(SceneRenderIdentifier(rawValue: value))
     }

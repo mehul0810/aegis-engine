@@ -461,13 +461,32 @@ public final class SceneSnapshotRenderer {
                           cameraIndex: cameraIndex, graphTargets: nil)
     }
 
+    /// Serial HDR camera-only reconstruction. Return the unshifted matrix used
+    /// by the depth reprojection pass. Jitter is in input pixels, positive Y down.
+    package func encodeTemporalInput(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                     pass: MTLRenderPassDescriptor, frame: SceneSnapshotFrame,
+                                     jitter: SIMD2<Float>) throws -> simd_float4x4 {
+        _ = try frame.commandBuffer(for: self)
+        guard !frame.usesScheduledGraphTextures(in: pass),
+              colorPixelFormat == .rgba16Float, pass.depthAttachment.storeAction == .store,
+              pass.colorAttachments[0].storeAction == .store,
+              abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5,
+              let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }),
+              let camera = SceneSnapshotCameraMath.uniform(for: view, alpha: snapshot.interpolationAlpha)
+        else { throw SceneSnapshotRendererError.invalidRenderTarget }
+        _ = try encode(snapshot: snapshot,viewIdentifier: viewIdentifier,layerMask: .max,pass: pass,
+                       frame: frame,maximumProjectedErrorPixels: nil,cameraFrustumCullingEnabled: false,
+                       graphTargets: nil, jitter: jitter)
+        return camera.viewProjection
+    }
+
     private func encode(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
                         layerMask: UInt64, pass: MTLRenderPassDescriptor,
                         frame: SceneSnapshotFrame,
                         maximumProjectedErrorPixels: Float?,
                         cameraFrustumCullingEnabled: Bool,
                         cameraIndex: SceneSnapshotCameraIndex? = nil,
-                        graphTargets: SceneSnapshotRenderTargetSet?) throws -> SceneSnapshotRenderStatistics {
+                        graphTargets: SceneSnapshotRenderTargetSet?, jitter: SIMD2<Float> = .zero) throws -> SceneSnapshotRenderStatistics {
         let command = try frame.beginEncoding(for: self)
         defer { frame.endEncoding() }
         guard snapshot.instances.count <= budget.maximumInstances else {
@@ -528,10 +547,11 @@ public final class SceneSnapshotRenderer {
                 minimumPhase: SIMD4(low, rain.phase), extentIntensity: SIMD4(high - low, rain.intensity),
                 viewport: [Float(color.width), Float(color.height)], driftMeters: rain.driftMeters)
         }
-        var glass: [SIMD4<Float>] = []
+        var sheets: [[SIMD4<Float>]] = []
         var glassCount = 0
         var draws = plan.drawCalls + (precipitation == nil ? 0 : 1)
-        if let sheet = snapshot.glazing, sheet.visibilityMask & layerMask & plan.view.visibilityMask != 0 {
+        let panes = snapshot.rasterPanes + [snapshot.glazing].compactMap { $0 }
+        for sheet in panes where sheet.visibilityMask & layerMask & plan.view.visibilityMask != 0 {
             guard glassPipeline != nil else { throw SceneSnapshotRendererError.invalidBudget }
             draws += 1
             guard draws <= budget.maximumDrawCalls else {
@@ -541,9 +561,9 @@ public final class SceneSnapshotRenderer {
             guard let low = sheet.minimum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                   let high = sheet.maximum.relative(to: view.worldOrigin, maximumAxisOffsetMeters: view.maximumAxisOffsetMeters)
             else { throw SceneSnapshotRendererError.invalidView }
-            glass = [SIMD4(low, sheet.openingFraction), SIMD4(high, sheet.absorption),
-                     SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)]
-            glassCount = sheet.openingFraction > 0 ? 2 : 1
+            sheets.append([SIMD4(low, sheet.openingFraction), SIMD4(high, sheet.absorption),
+                     SIMD4(sheet.upper, 0), SIMD4(sheet.lower, 0)])
+            glassCount += sheet.openingFraction > 0 ? 2 : 1
         }
         let preparedGroups = try plan.groups.map { group -> (SceneSnapshotMeshGroup, MeshResources) in
             guard let mesh = meshes[group.meshIdentifier],
@@ -588,6 +608,12 @@ public final class SceneSnapshotRenderer {
         }
         plan.environment.bind(to: encoder)
         var camera = plan.camera
+        if jitter != .zero {
+            var shift = matrix_identity_float4x4
+            shift.columns.3.x = 2*jitter.x/Float(color.width)
+            shift.columns.3.y = -2*jitter.y/Float(color.height)
+            camera.viewProjection = shift * camera.viewProjection
+        }
         encoder.setVertexBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 2)
         encoder.setFragmentBytes(&camera, length: MemoryLayout<SceneSnapshotCameraUniform>.stride, index: 0)
         for (group, mesh) in preparedGroups {
@@ -631,11 +657,18 @@ public final class SceneSnapshotRenderer {
         if glassCount > 0, let glassPipeline {
             encoder.setRenderPipelineState(glassPipeline.pipeline)
             encoder.setDepthStencilState(glassPipeline.depth)
-            glass.withUnsafeBytes {
-                encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
-                encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
+            // XY sheets sharing a ray sort far-to-near by distance along Z.
+            let eye = plan.view.cameraPose(at: snapshot.interpolationAlpha)!.position.meters.z
+            let localZ = Float(eye-plan.view.worldOrigin.meters.z)
+            sheets.sort { abs($0[0].z-localZ) > abs($1[0].z-localZ) }
+            for glass in sheets {
+                glass.withUnsafeBytes {
+                    encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 0)
+                    encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1)
+                }
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6,
+                                       instanceCount: glass[0].w > 0 ? 2 : 1)
             }
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: glassCount)
         }
         precipitation?.encode(encoder)
         encoder.endEncoding()

@@ -211,3 +211,28 @@ at each fragment. Overlapping coplanar panels use submission order.
 The CPU samples at most 12 × 32 selected light contributions per view,
 including off-camera lights illuminating panels. The shader examines at
 most 12 panels per fragment. No history buffers or extra draws are needed.
+
+## ABI 13 and bounded sunlight blockers
+
+The optional PBR snapshot path accepts up to 16 authored opaque boxes. The
+renderer transforms their corners into view-local metres and filters by
+layer. It rejects collapsed or unrepresentable bounds. The fragment shader
+intersects a ray toward the directional light with each active box and
+attenuates the direct sunlight term. This approximation leaves local lights
+and indirect illumination alone. Empty submissions preserve the original
+lighting path.
+
+The header's second scalar uses bits 0–1 for atmosphere, 2–5 for panel
+count and 6–10 for blocker count. Two float4 rows per blocker follow the
+panel rows. At most 186 rows (2,976 bytes) are bound in slot 2. The renderer
+also accepts seven additional raster-only parallel glass panes. They use the
+existing sheet pipeline, ordered far to near for each camera, with one
+budgeted draw per visible sheet. The trace reference still uses one sheet
+and tests actual triangles for visibility.
+
+The shader source and compiled library pins advance together. Two independent
+builds under the same Metal toolchain produced byte-identical libraries. Old
+packaged shaders require a rebuild and a new manifest. Source compilation
+remains the default. The snapshot, ABI and [house](../development/courtyard-house.md)
+checks cover admission, binding and opt-in lighting. No release artifact is
+published by the sample.

@@ -1427,7 +1427,7 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
     float skyWeight = 1;
     if (environment) {
         uint offset = 2 + 4 * min(uint(environment[0].x), 32u);
-        uint panels = min(uint(environment[0].y) >> 2, 12u);
+        uint panels = min((uint(environment[0].y) >> 2) & 15u, 12u);
         float3 bounce = float3(0);
         for (uint i = 0; i < panels; ++i) {
             float4 geometry = environment[offset + 2*i];
@@ -1444,6 +1444,28 @@ static float4 shade_material_normal(Varying in, constant Camera &camera, float2 
             }
         }
         lit += base * (1.f - metallic) * bounce;
+        // Bounded slab intersections in view-local metres. Use a parallel-axis
+        // test instead of dividing by zero for an axis-aligned sun.
+        uint boxes = min(uint(environment[0].y) >> 6, 16u);
+        if (boxes > 0 && dot(n, sun) > 0) {
+            float3 p = in.world + n * 0.004f;
+            bool3 parallel = abs(sun) < 1e-7f;
+            float3 inv = 1.0f / select(sun, float3(1.0f), parallel);
+            offset += 2 * panels;
+            for (uint i = 0; i < boxes; ++i) {
+                float3 lo = environment[offset + 2*i].xyz - p;
+                float3 hi = environment[offset + 2*i + 1].xyz - p;
+                if (any(parallel & ((lo > 0) | (hi < 0)))) continue;
+                float3 t0 = select(min(lo*inv, hi*inv), float3(-1e30f), parallel);
+                float3 t1 = select(max(lo*inv, hi*inv), float3(1e30f), parallel);
+                float enter = max(t0.x, max(t0.y, t0.z));
+                float leave = min(t1.x, min(t1.y, t1.z));
+                // Exclude the receiver's own proxy. Fade grazing intersections.
+                if (enter > 0.0f && leave > enter) {
+                    sunVisibility = min(sunVisibility, 1.0f - smoothstep(0.f, 0.008f + enter*0.006f, leave-enter));
+                }
+            }
+        }
     }
     if (coverage > 0.0f) {
         float nv = saturate(dot(n, v));
