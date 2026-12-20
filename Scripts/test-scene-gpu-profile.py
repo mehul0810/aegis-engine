@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three paired offscreen runs. Report Metal command duration and CPU submit only."""
+"""Three paired offscreen runs with optional scheduled opaque stage counters."""
 import argparse
 from decimal import Decimal
 import hashlib
@@ -24,11 +24,25 @@ ORDER = ["lightCulling:off:32", "lightCulling:on:32", "scene:dry:0", "scene:poin
          "scene:point:8", "scene:point:32", "scene:spot:1", "scene:storm:8"]
 
 
-def parse(raw):
+STAGE_TRIPLE = f"{NUMBER},{NUMBER},{NUMBER}"
+STAGE = re.compile(rf"scene\.opaque lights=(0|32) warmup=5 samples=30 pixel=({HASH}) "
+                   rf"vertexMS={STAGE_TRIPLE} fragmentMS={STAGE_TRIPLE} commandMS={STAGE_TRIPLE}")
+
+
+def percentiles(values, label):
+    a, b, c = map(float, values)
+    if not 0 < a <= b <= c <= 30000:
+        raise ValueError(f"invalid timing percentiles for {label}")
+    return [a, b, c]
+
+
+def parse(raw, stages=False):
     if len(raw) > LIMIT:
         raise ValueError("benchmark output exceeds 64 KiB")
     lines = raw.decode().splitlines()
-    if len(lines) != 5 + len(ORDER):
+    if stages and lines[-2:-1] == ["scene.opaque stages=unsupported"]:
+        raise ValueError("unsupported Metal stage timestamps on this device")
+    if len(lines) != 5 + len(ORDER) + (2 if stages else 0):
         raise ValueError("missing or duplicate benchmark sections")
     header = re.fullmatch(r"Scene environment synthetic offscreen reference device=(.{1,128}) "
                           r"extent=320x180 targets=([1-9]\d{0,9}) renderer=([1-9]\d{0,9})", lines[0])
@@ -52,20 +66,26 @@ def parse(raw):
         match = TIMING.fullmatch(line)
         if not match or ":".join(match.groups()[:3]) != key:
             raise ValueError(f"expected {key} with five warmups and 30 samples")
-        values = [float(n) for n in match.groups()[3:]]
-        for a, b, c in (values[:3], values[3:]):
-            if not 0 < a <= b <= c <= 30000:
-                raise ValueError(f"invalid timing percentiles for {key}")
-        rows[key] = {"cpuSubmitMS": values[:3], "gpuCommandMS": values[3:]}
+        values = match.groups()[3:]
+        rows[key] = {"cpuSubmitMS": percentiles(values[:3], key), "gpuCommandMS": percentiles(values[3:], key)}
+    if stages:
+        for line, (count, pixel) in zip(lines[-3:-1], [("0", controls[1]), ("32", controls[7])]):
+            match = STAGE.fullmatch(line)
+            if not match or match[1] != count or match[2] != pixel:
+                raise ValueError("opaque workload or pixel control mismatch")
+            values = match.groups()[2:]
+            key = "scene.opaque:" + count
+            rows[key] = {name: percentiles(values[i:i+3], key)
+                         for name, i in (("vertexMS", 0), ("fragmentMS", 3), ("instrumentedCommandMS", 6))}
     identity = {"device": device, "targetBytes": int(targets), "rendererLogicalBytes": int(renderer),
                 "pixelControls": lines[1:4]}
     return identity, {"logSHA256": hashlib.sha256(raw).hexdigest(), "timings": rows}
 
 
-def summarize(raw_runs):
+def summarize(raw_runs, stages=False):
     if len(raw_runs) != 3:
         raise ValueError("require exactly three repetitions")
-    parsed = [parse(raw) for raw in raw_runs]
+    parsed = [parse(raw, stages) for raw in raw_runs]
     identity = parsed[0][0]
     if any(info != identity for info, _ in parsed):
         raise ValueError("device, resource footprint or readback hashes changed between runs")
@@ -77,11 +97,17 @@ def summarize(raw_runs):
     paired = [Decimal(str(run["timings"]["scene:point:32"]["gpuCommandMS"][1]))
               - Decimal(str(run["timings"]["scene:dry:0"]["gpuCommandMS"][1])) for run in runs]
     delta = statistics.median(paired)
-    return {"workload": "scene-environment-320x180-v1", "identity": identity, "runs": runs,
+    report = {"workload": "scene-environment-320x180-v1", "identity": identity, "runs": runs,
             "percentiles": [50, 95, 99], "warmups": 5, "samples": 30, "gpu": medians,
             "control": {"baseline": "scene:dry:0", "addedLoad": "scene:point:32",
                         "pairedDeltasMS": list(map(float, paired)),
                         "bandMS": float(BAND), "gpuDeltaMS": float(delta), "detected": delta > BAND}}
+    if stages:
+        report["opaquePairedP95DeltaMS"] = {
+            name: statistics.median(run["timings"]["scene.opaque:32"][name][1]
+                                    - run["timings"]["scene.opaque:0"][name][1] for run in runs)
+            for name in ("vertexMS", "fragmentMS", "instrumentedCommandMS")}
+    return report
 
 
 def digest(path):
@@ -92,9 +118,12 @@ def digest(path):
     return result.hexdigest()
 
 
-def capture(binary):
+def capture(binary, stages=False):
     with tempfile.TemporaryFile() as output:
-        subprocess.run([str(binary), "--scene-environment-check"], stdout=output, timeout=30, check=True)
+        command = [str(binary), "--scene-environment-check"]
+        if stages:
+            command.append("--stage-timings")
+        subprocess.run(command, stdout=output, timeout=30, check=True)
         output.seek(0)
         return output.read(LIMIT + 1)
 
@@ -103,6 +132,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("benchmark", type=Path)
     parser.add_argument("--engine-revision", required=True)
+    parser.add_argument("--stage-timings", action="store_true",
+                        help="Require matching opaque pass counters in addition to the normal series.")
     args = parser.parse_args()
     binary = args.benchmark.resolve()
 
@@ -114,7 +145,7 @@ def main():
     try:
         check_revision()
         before = digest(binary)
-        report = summarize([capture(binary) for _ in range(3)])
+        report = summarize([capture(binary, args.stage_timings) for _ in range(3)], args.stage_timings)
         if before != digest(binary):
             raise ValueError("benchmark binary changed during capture")
         check_revision()

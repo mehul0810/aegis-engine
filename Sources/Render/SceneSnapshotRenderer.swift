@@ -809,6 +809,38 @@ public final class SceneSnapshotRenderer {
                             cameraFrustumCullingEnabled: cameraFrustumCullingEnabled, cameraIndex: nil)
     }
 
+    /// Serial offscreen diagnostics for the scheduled opaque pass. The frame
+    /// retains command ownership. Use a fresh profiler or one whose previous
+    /// command has been read. On abandonment discard the unsubmitted capture.
+    /// A rejected attachment leaves the profiler's previous capture intact.
+    @discardableResult
+    public func encodeScheduled(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,
+                                layerMask: UInt64 = .max, renderTargets: SceneSnapshotRenderTargetSet,
+                                frame: SceneSnapshotFrame, profiler: SerialRenderPassProfiler,
+                                maximumProjectedErrorPixels: Float? = nil,
+                                cameraFrustumCullingEnabled: Bool = false,
+                                cameraIndex: SceneSnapshotCameraIndex? = nil)
+        throws -> SceneSnapshotRenderStatistics {
+        let command = try frame.commandBuffer(for: self)
+        let pass = renderTargets.makeRenderPassDescriptor()
+        guard profiler.attachFirstPass(to: pass, command: command) else {
+            throw SerialRenderPassProfiler.Failure.invalidCommand
+        }
+        do {
+            return try encodeScheduled(snapshot: snapshot, viewIdentifier: viewIdentifier,
+                                       layerMask: layerMask, renderTargets: renderTargets,
+                                       pass: pass, frame: frame,
+                                       maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+                                       cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
+                                       cameraIndex: cameraIndex)
+        } catch {
+            // The attachment belongs to this command. Its pass may never
+            // write samples, so none of this command's counters can be trusted.
+            try profiler.discardUnsubmittedCommand()
+            throw error
+        }
+    }
+
     /// Scheduled graph equivalent of the opt-in indexed camera pass.
     @discardableResult
     public func encodeScheduled(snapshot: RenderSceneSnapshot, viewIdentifier: SceneRenderIdentifier,

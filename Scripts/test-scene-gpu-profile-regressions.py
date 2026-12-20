@@ -25,6 +25,33 @@ def fixture(loaded="0.40", dry="0.05"):
 
 
 class ProfileTests(unittest.TestCase):
+    def test_opaque_requires_both_pixel_matches_and_complete_stage_windows(self):
+        def counters(loaded):
+            lines = fixture().splitlines()
+            for count, pixel, fragment in [(0, "1", 0.1), (32, "6", loaded)]:
+                lines.insert(-1, (f"scene.opaque lights={count} warmup=5 samples=30 pixel={pixel*64} "
+                                  f"vertexMS=0.01,0.02,0.03 fragmentMS=0.05,{fragment},1.0 "
+                                  f"commandMS=0.05,0.25,1.1").encode())
+            return b"\n".join(lines)
+        runs = [counters(0.3), counters(0.32), counters(0.9)]
+        report = summarize(runs, stages=True)
+        self.assertAlmostEqual(report["opaquePairedP95DeltaMS"]["fragmentMS"], 0.22)
+        self.assertEqual(report["opaquePairedP95DeltaMS"]["vertexMS"], 0)
+        self.assertEqual(report["control"], summarize([fixture()] * 3)["control"])
+        with self.assertRaises(ValueError):
+            summarize(runs)
+        with self.assertRaises(ValueError):
+            summarize([*runs[:2], fixture()], stages=True)
+        for old, new in [(b"pixel=6", b"pixel=3"), (b"opaque lights=32", b"opaque lights=0"),
+                         (b"vertexMS=0.01", b"vertexMS=0"), (b"0.05,0.3,", b"0.05,0.01,"),
+                         (b"commandMS=0.05", b"commandMS=nan")]:
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                summarize([runs[0].replace(old, new), *runs[1:]], stages=True)
+        lines = fixture().splitlines()
+        lines.insert(-1, b"scene.opaque stages=unsupported")
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            summarize([b"\n".join(lines)] * 3, stages=True)
+
     def test_single_outlier_does_not_decide_detection(self):
         report = summarize([fixture("0.10"), fixture(), fixture("0.35")])
         self.assertTrue(report["control"]["detected"])

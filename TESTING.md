@@ -132,6 +132,24 @@ a median above 0.10 ms. Exit 1 preserves an inconclusive control and exit
 2 indicates invalid evidence. The control deliberately changes the output.
 Use the separate matched log comparison for same-workload regressions.
 
+To measure the scheduled opaque pass on devices with stage counters, add
+`--stage-timings` to the paired GPU profile command. The benchmark retains
+the original uninstrumented series. It then checks exact pixels against
+each corresponding dry and 32-light image and records five warmups plus
+30 samples per case with counters. Each run reports vertex, fragment and
+instrumented command p50, p95 and p99 in milliseconds. Read
+`opaquePairedP95DeltaMS` as the median of three loaded-minus-dry differences
+for each metric. Compare with the original command control to see the
+effect of sampling. Windows can overlap. Never add the stage times.
+
+An unsupported device prints `scene.opaque stages=unsupported` in the raw
+benchmark. Requesting counters in the paired report requires all samples
+and returns 2 for unsupported or incomplete evidence. Rerun without
+`--stage-timings` to collect only the command control. See
+[ADR 0076](Documentation/adr/0076-serial-metal-render-pass-timestamps.md).
+The synthetic, serial offscreen route cannot identify the cost of a
+different consumer scene or establish physical frame delivery.
+
 For indexed submission construct one immutable `MaterialTextureBindings`
 per generation with 16 compatible textures. Keep it and the textures alive
 until completion. If `bindIndexed` returns false use direct binding. For the

@@ -39,6 +39,12 @@ public final class SerialRenderPassProfiler {
         capacity = maximumPasses
     }
 
+    /// The scheduled scene overload owns one whole capture. Its error path
+    /// must never discard a sample that was attached by an earlier call.
+    func attachFirstPass(to pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer) -> Bool {
+        self.command == nil && attach(to: pass, command: command)
+    }
+
     /// Append a pass in encode order. Returns false without changing the descriptor if
     /// the previous command has not been read, the pass limit was reached, or slot zero is occupied.
     public func attach(to pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer) -> Bool {

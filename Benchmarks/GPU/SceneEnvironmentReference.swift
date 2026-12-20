@@ -11,7 +11,7 @@ private enum SceneEnvironmentReferenceError: Error {
 
 /// Windowless synthetic controls and timings. The CPU time ends at submission;
 /// GPU time covers the command buffer. Neither measures presentation cadence.
-func runSceneEnvironmentReference() throws {
+func runSceneEnvironmentReference(measureStages: Bool = false) throws {
     let width = 320, height = 180, rowBytes = 320 * 4
     let limit = 16 * 1024 * 1024
     guard let device = MTLCreateSystemDefaultDevice() else { throw SceneEnvironmentReferenceError.device }
@@ -80,13 +80,20 @@ func runSceneEnvironmentReference() throws {
                       atmospheres: haze.map { [id(1): $0] } ?? [:]) else { throw SceneEnvironmentReferenceError.fixture }
             return value
         }
-        func render(_ snapshot: RenderSceneSnapshot, capture: Bool, cull: Bool = false) throws -> (Double, Double, [UInt8]?, Int) {
+        func render(_ snapshot: RenderSceneSnapshot, capture: Bool, cull: Bool = false,
+                    profiler: SerialRenderPassProfiler? = nil) throws -> (Double, Double, [UInt8]?, Int) {
             let start = ProcessInfo.processInfo.systemUptime
             let frame = try renderer.beginFrame()
             defer { frame.abandon() }
-            let statistics = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: id(1), renderTargets: targets,
-                                              pass: targets.makeRenderPassDescriptor(), frame: frame,
-                                              cameraFrustumCullingEnabled: cull)
+            let statistics: SceneSnapshotRenderStatistics
+            if let profiler {
+                statistics = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: id(1),
+                    renderTargets: targets, frame: frame, profiler: profiler, cameraFrustumCullingEnabled: cull)
+            } else {
+                statistics = try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: id(1),
+                    renderTargets: targets, pass: targets.makeRenderPassDescriptor(), frame: frame,
+                    cameraFrustumCullingEnabled: cull)
+            }
             if capture {
                 try frame.withBlitCommandEncoder { blit in
                     blit.copy(from: targets.colorTexture, sourceSlice: 0, sourceLevel: 0,
@@ -259,6 +266,41 @@ func runSceneEnvironmentReference() throws {
                 throw SceneEnvironmentReferenceError.timing
             }
             print("scene=\(scenario) lights=\(count) warmup=5 samples=30 cpu_ms_p50=\(c.medianMilliseconds) p95=\(c.p95Milliseconds) p99=\(c.p99Milliseconds) gpu_ms_p50=\(g.medianMilliseconds) p95=\(g.p95Milliseconds) p99=\(g.p99Milliseconds)")
+        }
+        guard measureStages else { return }
+        // Collect counters only after the uninstrumented series. Readbacks
+        // verify exact output separately and never enter timed distributions.
+        let profiler: SerialRenderPassProfiler
+        do { profiler = try SerialRenderPassProfiler(device: device, maximumPasses: 1) }
+        catch SerialRenderPassProfiler.Failure.unsupported {
+            print("scene.opaque stages=unsupported")
+            return
+        }
+        for (count, expected) in [(0, dry), (32, point32)] {
+            let value = try snapshot(count: count)
+            let check = try render(value, capture: true, profiler: profiler)
+            guard try profiler.readCompletedCommand().count == 1, check.2 == expected, check.3 == count
+            else { throw SceneEnvironmentReferenceError.image("stage counters changed the opaque pass") }
+            var vertex = [Double](), fragment = [Double](), command = [Double]()
+            for index in 0..<35 {
+                let measured = try render(value, capture: false, profiler: profiler)
+                let times = try profiler.readCompletedCommand()
+                guard times.count == 1, measured.3 == count, let v = times[0].vertexMilliseconds,
+                      let f = times[0].fragmentMilliseconds, v > 0, f > 0
+                else { throw SceneEnvironmentReferenceError.timing }
+                if index >= 5 {
+                    vertex.append(v)
+                    fragment.append(f)
+                    command.append(measured.1)
+                }
+            }
+            func distribution(_ samples: [Double]) throws -> String {
+                guard let s = FrameStatistics(milliseconds: samples) else { throw SceneEnvironmentReferenceError.timing }
+                return "\(s.medianMilliseconds),\(s.p95Milliseconds),\(s.p99Milliseconds)"
+            }
+            print("scene.opaque lights=\(count) warmup=5 samples=30 pixel=\(digest(expected)) "
+                  + "vertexMS=\(try distribution(vertex)) fragmentMS=\(try distribution(fragment)) "
+                  + "commandMS=\(try distribution(command))")
         }
     }
     try runFixture()

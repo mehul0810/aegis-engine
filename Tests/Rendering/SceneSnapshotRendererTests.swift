@@ -2263,6 +2263,46 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                                  readback: frame.readback, hit: hit, route: route)
     }
 
+    func testScheduledOpaqueStageCaptureRefusalAndReuse() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let profiler: SerialRenderPassProfiler
+        // Spare capacity must not let a second attempt discard the first capture.
+        do { profiler = try SerialRenderPassProfiler(device: device, maximumPasses: 2) }
+        catch SerialRenderPassProfiler.Failure.unsupported { throw XCTSkip("Stage timestamps unavailable") }
+        let mesh = identifier(89)
+        let renderer = try SceneSnapshotRenderer(device: device, color: .bgra8Unorm_srgb,
+            meshes: [SceneRenderMesh(identifier: mesh, mesh: makeQuad(color: [0.9, 0.05, 0.04]))])
+        let snapshot = makeSnapshot(views: [makeView(1)],
+                                    instances: [makeInstance(90, mesh: mesh.rawValue, x: 0, mask: .max)])
+        let targets = try SceneSnapshotRenderTargetSet(device: device, colorPixelFormat: .bgra8Unorm_srgb,
+            width: 32, height: 32, allocationBudgetBytes: 1_048_576)
+        func encode(_ frame: SceneSnapshotFrame, view: UInt64 = 1) throws {
+            try renderer.encodeScheduled(snapshot: snapshot, viewIdentifier: identifier(view),
+                                         renderTargets: targets, frame: frame, profiler: profiler)
+        }
+        let rejected = try renderer.beginFrame()
+        XCTAssertThrowsError(try encode(rejected, view: 2))
+        XCTAssertThrowsError(try profiler.readCompletedCommand())
+        try encode(rejected)
+        try profiler.discardUnsubmittedCommand()
+        rejected.abandon()
+        for _ in 0..<2 {
+            let frame = try renderer.beginFrame()
+            defer { frame.abandon() }
+            try encode(frame)
+            XCTAssertThrowsError(try encode(frame))
+            XCTAssertThrowsError(try profiler.readCompletedCommand())
+            try frame.submit()
+            try frame.waitUntilCompleted()
+            let timings = try profiler.readCompletedCommand()
+            XCTAssertEqual(timings.count, 1)
+            XCTAssertGreaterThan(try XCTUnwrap(timings.first?.vertexMilliseconds), 0)
+            XCTAssertGreaterThan(try XCTUnwrap(timings.first?.fragmentMilliseconds), 0)
+            XCTAssertThrowsError(try encode(frame))
+            XCTAssertThrowsError(try profiler.readCompletedCommand())
+        }
+    }
+
     func testScheduledGraphRouteEnforcesOrderOwnershipAndRetry() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for scheduled graph encoding validation.")
