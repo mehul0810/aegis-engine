@@ -33,7 +33,8 @@ let package = Package(
         // Explicit source and resource paths prevent other subsystems entering this module.
         .target(name: "AegisMetal", dependencies: ["AegisCore"], path: ".",
                 exclude: ["Benchmarks", "Documentation", "Examples", "Samples", "Scripts", "Tools", "Tests", "Sources/Core", "Sources/Assets",
-                          "Sources/Platform", "Sources/Physics", "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
+                          "Sources/Platform", "Sources/Physics", "Sources/Metal4Support", "VERSION",
+                          "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CMakeLists.txt",
                           "CAPABILITIES.json", "CONTRIBUTING.md", "GEMINI.md", "PERFORMANCE.md", "README.md",
                           "ROADMAP.md", "SECURITY.md", "TESTING.md"],
                 sources: ["Sources/Render"], resources: [.copy("Shaders/Geometry"), .copy("Shaders/PostProcessing")]),
@@ -46,7 +47,7 @@ let package = Package(
         .executableTarget(name: "AegisSceneCLI", dependencies: ["AegisCore", "AegisAssets"],
                           path: "Tools/SceneDocumentCLI"),
         .testTarget(name: "AegisCoreTests", dependencies: ["AegisCore", "AegisAssets"],
-                    path: "Tests", exclude: ["Rendering", "Fixtures"], sources: ["Unit", "Security"]),
+                    path: "Tests", exclude: ["Physics", "Rendering", "Fixtures"], sources: ["Unit", "Security"]),
         .testTarget(name: "AegisRenderTests", dependencies: ["AegisCore", "AegisAssets", "AegisMetal", "AegisPlatform",
                                                             "AegisPhysics"],
                     path: "Tests/Rendering")
