@@ -322,6 +322,53 @@ final class PhysicsWorldTests: XCTestCase {
         XCTAssertEqual(state.transform.position.y, 0, accuracy: 0.05)
     }
 
+    func testSaturatedCharacterRosterReusesSlotsWithoutStaleColliders() throws {
+        let world = try PhysicsWorld(maxBodies: 1, gravity: .zero)
+        func spawn(_ slot: Int) throws -> PhysicsCharacter {
+            try world.createCapsuleCharacter(feet: [Float(slot) * 3, 0, 0], radius: 0.35,
+                                             cylinderHalfHeight: 0.55)
+        }
+        var roster = try (0..<PhysicsWorld.maximumCharacters).map(spawn)
+        for round in 0..<(roster.count * 4) {
+            let slot = round % roster.count
+            let stale = roster[slot]
+            let before = try world.characterState(of: stale)
+            XCTAssertThrowsError(try spawn(slot)) {
+                XCTAssertEqual($0 as? PhysicsError, .capacityReached)
+            }
+            XCTAssertEqual(try world.characterState(of: stale), before)
+            try world.removeCharacter(stale)
+            roster[slot] = try spawn(slot)
+            XCTAssertThrowsError(try world.removeCharacter(stale)) {
+                XCTAssertEqual($0 as? PhysicsError, .invalidCharacter)
+            }
+            try world.moveCharacter(roster[slot], horizontalVelocity: [1, 0, 0],
+                                    headingRadians: 0, seconds: 1 / 60)
+            try world.step(seconds: 1 / 60)
+            for (index, handle) in roster.enumerated() {
+                let point = try world.characterState(of: handle).transform.position
+                XCTAssertEqual(point.x, Float(index) * 3 + (round >= index ? 1 / 60 : 0), accuracy: 0.0001)
+                XCTAssertEqual(point.z, 0, accuracy: 0.0001)
+            }
+        }
+        let walker = roster[0], blocker = roster[1]
+        try world.moveCharacter(blocker, horizontalVelocity: .zero, headingRadians: 0, seconds: 1 / 60)
+        let blockedX = try world.characterState(of: blocker).transform.position.x
+        func advance(_ ticks: Int) throws -> Float {
+            for _ in 0..<ticks {
+                try world.moveCharacter(walker, horizontalVelocity: [3, 0, 0], headingRadians: 0, seconds: 1 / 60)
+                try world.step(seconds: 1 / 60)
+            }
+            return try world.characterState(of: walker).transform.position.x
+        }
+        XCTAssertEqual(try advance(72), blockedX - 0.7, accuracy: 0.08)
+        try world.removeCharacter(blocker)
+        XCTAssertGreaterThan(try advance(30), blockedX + 0.5)
+        for handle in roster where handle != blocker { try world.removeCharacter(handle) }
+        let copy = try world.clone().world
+        _ = try copy.createCapsuleCharacter(feet: .zero, radius: 0.35, cylinderHalfHeight: 0.55)
+    }
+
     func testCharacterBoundsOwnershipRemovalAndCloneContract() throws {
         let world = try PhysicsWorld(maxBodies: 2)
         XCTAssertThrowsError(try world.createBox(position: .zero, halfExtent: [0.5, 0.5, 0.5],

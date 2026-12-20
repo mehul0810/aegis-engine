@@ -267,7 +267,12 @@ struct AegisPhysicsWorld {
     std::unordered_map<uint64_t, Record> bodies;
     std::unordered_map<uint64_t, JointRecord> joints;
     std::unordered_map<uint64_t, uint32_t> chainMembership;
-    std::unordered_map<uint64_t, CharacterRecord> characters;
+    // At most 16 owners. A reserved hash table would still allocate a node per insert.
+    std::vector<std::pair<uint64_t, CharacterRecord>> characters;
+    auto findCharacter(uint64_t token) {
+        return std::find_if(characters.begin(), characters.end(),
+            [token](const auto &entry) { return entry.first == token; });
+    }
     CharacterVsCharacterCollisionSimple characterCollisions;
     uint32_t maximum;
     uint32_t maximumCharacters;
@@ -280,6 +285,9 @@ struct AegisPhysicsWorld {
         system.SetGravity(Vec3(g.x, g.y, g.z));
         bodies.reserve(limit);
         characters.reserve(characterLimit);
+        auto &colliders = characterCollisions.mCharacters;
+        colliders.reserve(characterLimit);
+        if (characterLimit && !colliders.data()) throw std::bad_alloc();
     }
     ~AegisPhysicsWorld() {
         system.SetContactListener(nullptr);
@@ -707,29 +715,35 @@ uint64_t aegis_physics_add_capsule_character(AegisPhysicsWorld *world, AegisPhys
            !next_character.compare_exchange_weak(token, token + 1, std::memory_order_relaxed)) {}
     if (token == UINT64_MAX) return 0;
 
-    CapsuleShapeSettings capsule(cylinder_half_height, radius);
-    auto shapeResult = capsule.Create();
-    if (shapeResult.HasError()) return 0;
-    CharacterVirtualSettings settings;
-    settings.mShape = shapeResult.Get();
-    settings.mShapeOffset = Vec3(0, cylinder_half_height + radius, 0);
-    settings.mMaxSlopeAngle = DegreesToRadians(max_slope_degrees);
-    settings.mMaxCollisionIterations = 5;
-    settings.mMaxConstraintIterations = 12;
-    settings.mMaxNumHits = 128;
-    Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
-        RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
-    if (!character) return 0;
-    character->SetCharacterVsCharacterCollision(&world->characterCollisions);
-    world->characterCollisions.Add(character.GetPtr());
-    world->characters.emplace(token, CharacterRecord{character, step_height, std::max(0.08f, step_height)});
+    try {
+        CapsuleShapeSettings capsule(cylinder_half_height, radius);
+        auto shapeResult = capsule.Create();
+        if (shapeResult.HasError()) return 0;
+        CharacterVirtualSettings settings;
+        settings.mShape = shapeResult.Get();
+        settings.mShapeOffset = Vec3(0, cylinder_half_height + radius, 0);
+        settings.mMaxSlopeAngle = DegreesToRadians(max_slope_degrees);
+        settings.mMaxCollisionIterations = 5;
+        settings.mMaxConstraintIterations = 12;
+        settings.mMaxNumHits = 128;
+        Ref<CharacterVirtual> character = new CharacterVirtual(&settings,
+            RVec3(feet.x, feet.y, feet.z), Quat::sIdentity(), token, &world->system);
+        if (!character) return 0;
+        character->SetCharacterVsCharacterCollision(&world->characterCollisions);
+        // Both lists have capacity from world creation. Publish the non-owning
+        // collision pointer only after the world's strong reference is installed.
+        world->characters.emplace_back(token, CharacterRecord{character, step_height, std::max(0.08f, step_height)});
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    world->characterCollisions.Add(world->characters.back().second.native.GetPtr());
     return token;
 }
 
 int aegis_physics_character_floor_snap(AegisPhysicsWorld *world, uint64_t value, float distance) {
     if (!world || !std::isfinite(distance) || distance < 0 || distance > 0.8f) return 0;
     std::lock_guard guard(world->mutex);
-    auto it = world->characters.find(value);
+    auto it = world->findCharacter(value);
     if (world->failed || it == world->characters.end()) return 0;
     it->second.floorSnap = distance;
     return 1;
@@ -744,7 +758,7 @@ int aegis_physics_move_character(AegisPhysicsWorld *world, uint64_t value,
         || jump_speed < 0.0f || jump_speed > 20.0f || !std::isfinite(seconds)
         || seconds <= 0.0f || seconds > 0.05f) return 0;
     std::lock_guard guard(world->mutex);
-    auto it = world->characters.find(value);
+    auto it = world->findCharacter(value);
     if (world->failed || it == world->characters.end()) return 0;
     CharacterVirtual &character = *it->second.native;
     const Vec3 currentVelocity = character.GetLinearVelocity();
@@ -786,7 +800,7 @@ int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t value,
                                   AegisPhysicsCharacterState *out) {
     if (!world || !out) return 0;
     std::lock_guard guard(world->mutex);
-    auto it = world->characters.find(value);
+    auto it = world->findCharacter(value);
     if (world->failed || it == world->characters.end()) return 0;
     const CharacterVirtual &character = *it->second.native;
     const RVec3 p = character.GetPosition();
@@ -810,7 +824,7 @@ int aegis_physics_character_state(AegisPhysicsWorld *world, uint64_t value,
 int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t value) {
     if (!world) return 0;
     std::lock_guard guard(world->mutex);
-    auto it = world->characters.find(value);
+    auto it = world->findCharacter(value);
     if (world->failed || it == world->characters.end()) return 0;
     world->characterCollisions.Remove(it->second.native.GetPtr());
     world->characters.erase(it);

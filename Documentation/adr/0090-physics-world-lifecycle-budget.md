@@ -93,3 +93,38 @@ native snapshot route. The controls cover mismatch, foreign ownership,
 throwing setup, partial registration and repeated admission. They do not
 exercise genuine memory exhaustion. Internal Jolt allocations, fatal solver
 scratch exhaustion and invalid native frees remain outside recovery.
+
+## Capsule character admission
+
+The bridge reserves both the owning records and Jolt's non-owning collision
+list during world construction. At the current limit of 16 controllers per
+world, a linear token lookup avoids allocating a hash node during admission.
+The Swift handle table also reserves its capacity up front. Neither limit
+defines how many people a game may simulate outside this active world.
+
+Under the world mutex the bridge installs a strong reference before publishing
+the collision pointer. It removes the pointer before releasing that reference.
+A thrown C++ allocation failure during capsule construction returns the
+existing capacity error without publishing a handle. A failed attempt may
+consume a native token. Tokens are never recycled.
+
+The [roster regression](../../Tests/Physics/PhysicsWorldTests.swift) exercises
+64 replacements, stale handles, movement and cloning after removal. Logical
+capacity refusal does not simulate heap exhaustion. Jolt allocations that
+abort or return unusable storage internally remain outside this guarantee.
+
+Run the [allocation control](../../Scripts/test-jolt-character-admission.cpp)
+in its own process. It temporarily substitutes throwing allocation hooks for
+the character-sized request in a serial world, restores the hooks, fills all
+16 slots, checks native overflow refusal, moves the survivor and reuses its
+slot. Never install these hooks in a host. The command uses Swift 6.4's
+macOS release object layout and the same pinned headers and NDEBUG setting.
+
+```sh
+swift build -c release -j 2 &&
+probe_dir=$(mktemp -d) &&
+xcrun --sdk macosx clang++ -std=c++17 -DNDEBUG -I .build/checkouts/JoltPhysics \
+  -I Sources/Physics/CBridge/include Scripts/test-jolt-character-admission.cpp \
+  .build/release/AegisPhysicsBridge.o .build/release/JoltPhysics.o -o "$probe_dir/check" &&
+  "$probe_dir/check"
+```

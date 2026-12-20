@@ -87,7 +87,7 @@ public final class PhysicsWorld: @unchecked Sendable {
     // Native tokens are process-wide, monotonically allocated and never reused.
     // A clone receives fresh tokens even when its Jolt body slots match the source.
     private var records: [UInt64: Record] = [:]
-    private var characterRecords: [UInt64: CharacterRecord] = [:]
+    private var characterRecords = Dictionary<UInt64, CharacterRecord>(minimumCapacity: PhysicsWorld.maximumCharacters)
     private var failed = false
 
     private let reservation: PhysicsScratchBudget.Reservation?
