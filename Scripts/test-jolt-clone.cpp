@@ -1,9 +1,81 @@
 // Isolated process only. Compile the bridge here to reach token exhaustion
 // without introducing a production hook or issuing billions of handles.
+#include <sys/mman.h>
+// Redirect only this test translation unit's calls. No process hooks.
+static bool denyMapping = false, denyAccess = false;
+#define mmap(...) (denyMapping ? MAP_FAILED : ::mmap(__VA_ARGS__))
+#define mprotect(...) (denyAccess ? -1 : ::mprotect(__VA_ARGS__))
 #include "../Sources/Physics/CBridge/AegisPhysicsBridge.cpp"
+#undef mprotect
+#undef mmap
 #include <cstdio>
 
+static bool scratchAdmission() {
+    int32_t result = 0;
+    for (bool failMapping : {true, false}) {
+        denyMapping = failMapping;
+        denyAccess = !failMapping;
+        AegisPhysicsWorldOwner refused(aegis_physics_create(4, {}, &result));
+        if (refused || result != AEGIS_PHYSICS_WORLD_CREATE_CAPACITY_REACHED
+            || active_worlds.load()) return false;
+    }
+    denyAccess = false;
+    AegisPhysicsWorldOwner world(aegis_physics_create(4, {}, &result));
+    if (!world) return false;
+    denyAccess = true;
+    const int granted = aegis_physics_fund_reserve(world.get());
+    denyAccess = false;
+    if (granted || active_worlds.load() != 1 || aegis_physics_step(world.get(), 1.0f / 60)
+        || !aegis_physics_fund_reserve(world.get())) return false;
+    world.reset();
+    return active_worlds.load() == 0;
+}
+
+// Exercise the exact allocator used by the solver without invoking Jolt's
+// unrecoverable out-of-space path. A refused probe must leave the stack intact.
+static bool scratchBoundary() {
+    constexpr uint mib = 1024 * 1024;
+    AegisPhysicsWorldOwner world(aegis_physics_create(4, {}, nullptr));
+    if (!world) return false;
+    auto &stack = world->temporary;
+    AegisPhysicsWorldOwner others[7];
+    for (auto &other : others) {
+        other.reset(aegis_physics_create(4, {}, nullptr));
+        if (!other) return false;
+    }
+    if (active_worlds.load() != 8 || stack.fundReserve() || stack.tryAllocate(16 * mib + 1)
+        || stack.peak || aegis_physics_step(world.get(), 1.0f / 60)) return false;
+    for (auto &other : others) other.reset();
+    if (!stack.fundReserve()
+        || stack.fundReserve() || active_worlds.load() != 2) return false;
+    auto *a = static_cast<uint8_t *>(stack.Allocate(12 * mib));
+    auto *b = static_cast<uint8_t *>(stack.Allocate(8 * mib));
+    if (uintptr_t(a) % JPH_RVECTOR_ALIGNMENT || b != a + 12 * mib) return false;
+    b[4 * mib - 1] = 23;
+    b[4 * mib] = 42;
+    if (stack.tryAllocate(12 * mib + 1) || stack.peak != 20 * mib) return false;
+    void *c = stack.tryAllocate(10 * mib);
+    void *d = stack.tryAllocate(2 * mib);
+    if (c != a + 20 * mib || d != a + 30 * mib || stack.tryAllocate(1)
+        || stack.peak != 32 * mib || stack.reservePeak != 20 * mib
+        || b[4 * mib - 1] != 23 || b[4 * mib] != 42) return false;
+    stack.Free(d, 2 * mib);
+    stack.Free(c, 10 * mib);
+    stack.Free(b, 8 * mib);
+    stack.Free(a, 12 * mib);
+    if (stack.tryAllocate(32 * mib) != a || stack.tryAllocate(1)) return false;
+    a[32 * mib - 1] = 7;
+    stack.Free(a, 32 * mib);
+    if (aegis_physics_step(world.get(), 1.0f / 60)) return false;
+    world.reset();
+    return active_worlds.load() == 0;
+}
+
 int main() {
+    if (!scratchAdmission()) return 12;
+    std::puts("Injected scratch mapping and access refusal recovered all slots");
+    if (!scratchBoundary()) return 11;
+    std::puts("Contiguous scratch boundary, refusal, reuse and slot release passed");
     int32_t result = 0;
     AegisPhysicsWorldOwner world(aegis_physics_create(4, {}, &result));
     if (!world) return 1;

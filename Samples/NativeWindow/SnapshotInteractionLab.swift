@@ -227,6 +227,7 @@ final class SnapshotInteractionLab {
             guard session.simulation.tickCount == 0 else { throw Failure.replayMismatch }
             try tap(49, .west)
             guard session.simulation.ready, session.simulation.tickCount == 1,
+                  session.simulation.peakOverflowBytes > 0,
                   session.simulation.needsScratchRecovery else { throw Failure.replayMismatch }
             try tap(38, .north)
             let reference = try InteractionSimulation()

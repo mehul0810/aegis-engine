@@ -39,6 +39,7 @@ final class InteractionSimulation {
     var ready: Bool { stationaryTicks >= 12 }
 
     var needsScratchRecovery: Bool { world.needsScratchRecovery }
+    var peakOverflowBytes: Int { world.peakOverflowBytes }
 
     init(initialScratchLimit: Int = PhysicsWorld.scratchAllocatorCapacityBytesPerWorld) throws {
         guard let mind = NPCDecision(memoryCapacity: 4, memoryTicks: 70, sightRadius: 8, cosHalfFOV: 0),
@@ -47,6 +48,9 @@ final class InteractionSimulation {
             throw Failure.invalidFixture
         }
         let world = try PhysicsWorld(maxBodies: 4)
+        if initialScratchLimit < PhysicsWorld.scratchAllocatorCapacityBytesPerWorld {
+            try world.reserveScratchOverflow()
+        }
         try world.setScratchWorkingLimit(bytes: initialScratchLimit)
         let surface = PhysicsSurface(friction: 1, restitution: 0.15)
         _ = try world.createBox(position: [0, Self.floorHeight - 0.5, -3],

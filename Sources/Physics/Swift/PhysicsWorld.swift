@@ -137,7 +137,7 @@ public final class PhysicsWorld: @unchecked Sendable {
         self.gravity = gravity
     }
 
-    /// Lifetime high-water mark of simultaneous Jolt scratch use across both arenas, including alignment.
+    /// Lifetime high-water mark of simultaneous Jolt scratch use including alignment and any funded extension.
     /// Excludes body, shape, job, heap and Swift allocations. Clones start their own counter.
     public var peakScratchBytes: Int {
         lock.lock()
@@ -588,9 +588,9 @@ public final class PhysicsWorld: @unchecked Sendable {
         return PhysicsContactBatch(events: events, discardedCount: Int(discarded))
     }
 
-    /// Pre-fund a second 16 MiB stack before stepping. Charges one additional
+    /// Extend the contiguous scratch stack from 16 to 32 MiB. Charges one additional
     /// process slot and the same shared budget as the primary arena until teardown.
-    /// A block cannot span arenas. Exhausting both stacks remains fatal in Jolt.
+    /// Exhausting the funded stack in flight remains fatal in Jolt.
     public func reserveScratchOverflow() throws {
         lock.lock()
         defer { lock.unlock() }
@@ -602,6 +602,8 @@ public final class PhysicsWorld: @unchecked Sendable {
         hasSpillArena = true
     }
 
+    /// Peak aligned bytes in whole live blocks starting with the block crossing
+    /// the primary watermark. Can reach 32 MiB when funded and is zero otherwise.
     public var peakOverflowBytes: Int {
         lock.lock()
         defer { lock.unlock() }

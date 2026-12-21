@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
 #include <cstring>
@@ -77,68 +78,72 @@ struct CharacterRecord { Ref<CharacterVirtual> native; float stepHeight; float f
 // Updates and controller calls are serialized by the world. Jolt orders
 // temporary allocations and releases even when jobs change threads.
 class WorldScratch final : public TempAllocator {
-    // Reserve the arena in the same checked, throwing allocation as its world.
-    // A failed reservation is caught by create_world before Jolt starts an update.
-    alignas(JPH_RVECTOR_ALIGNMENT) uint8_t arena[AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES];
-    struct Reserve {
-        alignas(JPH_RVECTOR_ALIGNMENT) uint8_t bytes[AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES];
-    };
-    std::unique_ptr<Reserve> reserve;
+    static constexpr size_t capacity = AEGIS_PHYSICS_TEMP_ALLOCATOR_CAPACITY_BYTES;
+    uint8_t *arena;
+    bool funded = false;
     size_t used = 0, spilled = 0;
-    size_t primaryLimit = sizeof(arena);
+    size_t primaryLimit = capacity;
 
     static size_t aligned(uint bytes) {
         return AlignUp(size_t(bytes), size_t(JPH_RVECTOR_ALIGNMENT));
     }
 public:
     size_t peak = 0, reservePeak = 0;
-    ~WorldScratch() override {
-        if (reserve) {
-            reserve.reset();
-            release_world_slot();
+    WorldScratch() {
+        // Reserve adjacent addresses before any jobs run. Only admitted slots
+        // may be written. A later extension never moves the primary stack.
+        void *base = mmap(nullptr, 2 * capacity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (base == MAP_FAILED) throw std::bad_alloc();
+        if (mprotect(base, capacity, PROT_READ | PROT_WRITE) != 0) {
+            munmap(base, 2 * capacity);
+            throw std::bad_alloc();
         }
+        arena = static_cast<uint8_t *>(base);
+    }
+    WorldScratch(const WorldScratch &) = delete;
+    WorldScratch &operator=(const WorldScratch &) = delete;
+    ~WorldScratch() override {
+        munmap(arena, 2 * capacity);
+        if (funded) release_world_slot();
     }
     bool fundReserve() {
-        if (reserve || !reserve_world_slot()) return false;
-        try {
-            reserve.reset(new Reserve);
-            return true;
-        } catch (...) {
+        if (funded || !reserve_world_slot()) return false;
+        if (mprotect(arena + capacity, capacity, PROT_READ | PROT_WRITE) != 0) {
             release_world_slot();
             return false;
         }
+        funded = true;
+        return true;
     }
-    void setLimit(size_t bytes) { primaryLimit = std::min(bytes, sizeof(arena)); }
-    void *Allocate(uint bytes) override {
+    void setLimit(size_t bytes) { primaryLimit = std::min(bytes, capacity); }
+    void *tryAllocate(uint bytes) {
         if (!bytes) return nullptr;
         const size_t length = aligned(bytes);
-        // Jolt cannot unwind an in-flight job or accept a failed allocation.
-        // Preserve its hard capacity and LIFO guards rather than corrupting state.
-        // Keep nested allocations on the same stack until the spill unwinds.
-        // No allocation or reservation on worker threads.
-        if (reserve && (spilled || length > primaryLimit - used)) {
-            if (length > sizeof(arena) - spilled) std::terminate();
-            void *block = reserve->bytes + spilled;
-            spilled += length;
-            reservePeak = std::max(reservePeak, spilled);
-            peak = std::max(peak, used + spilled);
-            return block;
-        }
-        if (length > sizeof(arena) - used) std::terminate();
+        if (length > (funded ? 2 * capacity : capacity) - used) return nullptr;
         void *block = arena + used;
         used += length;
+        // Keep whole-block spill telemetry even when a block spans the seam.
+        if (funded && (spilled || used > primaryLimit)) {
+            spilled += length;
+            reservePeak = std::max(reservePeak, spilled);
+        }
         peak = std::max(peak, used);
+        return block;
+    }
+    void *Allocate(uint bytes) override {
+        void *block = tryAllocate(bytes);
+        // Jolt cannot unwind or accept a failed nonzero allocation in flight.
+        if (bytes && !block) std::terminate();
         return block;
     }
     void Free(void *block, uint bytes) override {
         if (!block && !bytes) return;
         const size_t length = aligned(bytes);
-        if (spilled) {
-            if (length > spilled || block != reserve->bytes + (spilled - length)) std::terminate();
-            spilled -= length;
-            return;
-        }
         if (length > used || block != arena + (used - length)) std::terminate();
+        if (spilled) {
+            if (length > spilled) std::terminate();
+            spilled -= length;
+        }
         used -= length;
     }
 };

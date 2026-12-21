@@ -4,6 +4,8 @@
 
 Experimental. Extends [ADR 0169](0169-physics-admission-scheduling-and-streaming.md).
 No maturity change or game certification follows from the lab tests.
+The split-stack layout and per-block limit below are superseded by
+[ADR 0231](0231-contiguous-physics-scratch.md).
 
 ## Context
 
