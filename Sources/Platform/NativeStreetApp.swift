@@ -546,10 +546,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // Shared by the real native launch and offscreen host integration checks.
     func makeRenderer(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws -> StreetRenderer {
+        if let actors = presentation?.actorMeshes, explicitScene != nil || actors.streetActors == nil {
+            throw RenderError.badCommand("Bind both street actors and use the simulation scene")
+        }
         let meshTable = explicitScene.map { scene in
             scene.meshStreaming == nil && scene.manualMeshPreview == nil
                 ? scene.meshTable : scene.meshTable.enablingOffscreenReplacement()
-        }
+        } ?? presentation?.actorMeshes
         return try StreetRenderer(device: device, color: colorPath.sceneFormat, layout: layout, decoration: decoration,
                            pointLight: pointLight, cameraOccluders: cameraOccluders,
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
@@ -791,11 +794,19 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 /// Optional game-owned feedback. The host publishes snapshots and reset events, not quest rules.
 @MainActor
 public struct NativeStreetPresentation {
+    let actorMeshes: SceneMeshResourceTable?
     let update: @MainActor (SceneSnapshot) -> String
     let reset: @MainActor () -> Void
 
     public init(update: @escaping @MainActor (SceneSnapshot) -> String,
                 reset: @escaping @MainActor () -> Void) {
+        self.init(actorMeshes: nil, update: update, reset: reset)
+    }
+
+    /// Supply a table returned by bindingStreetActors(vehicle:pedestrian:).
+    public init(actorMeshes: SceneMeshResourceTable?, update: @escaping @MainActor (SceneSnapshot) -> String,
+                reset: @escaping @MainActor () -> Void) {
+        self.actorMeshes = actorMeshes
         self.update = update
         self.reset = reset
     }

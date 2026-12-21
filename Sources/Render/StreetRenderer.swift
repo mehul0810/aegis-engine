@@ -160,6 +160,7 @@ public final class StreetRenderer {
     /// Commands encoded in the last successful main color pass on the owning executor.
     package private(set) var lastColorSubmission = ColorSubmission()
     private var meshResourceOrder: [SceneMeshResourceTable.Handle]
+    private let streetActors: (vehicle: SceneMeshResourceTable.Handle, pedestrian: SceneMeshResourceTable.Handle)?
     public let meshTextureUploads: SceneMeshTextureUploadStatistics
     public let meshUploadTiming: SceneMeshUploadTiming?
     public let meshPipelines: SceneMeshPipelineStatistics
@@ -214,6 +215,13 @@ public final class StreetRenderer {
                 enableMotionDiagnostics: Bool = false,
                 normalDistributionFiltering: Bool = false,
                 meshTable: SceneMeshResourceTable? = nil, skin: StreetMeshSkin? = nil) throws {
+        streetActors = meshTable?.streetActors
+        if streetActors != nil && !StreetGeometryBudget.supports(layout) {
+            throw RenderError.badCommand("Street actors require a supported local street layout")
+        }
+        if streetActors != nil && (enableMotionDiagnostics || skin != nil || meshTable?.allowsOffscreenReplacement == true) {
+            throw RenderError.badCommand("Street actors require fixed rigid resources without box motion diagnostics")
+        }
         if let skin, meshTable?.entries.first(where: { $0.handle == skin.handle })?.mesh != skin.binding.mesh {
             throw RenderError.badCommand("Skin binding does not match the registered mesh")
         }
@@ -1086,8 +1094,29 @@ public final class StreetRenderer {
             }
             eye = resolved
             target = cameraView.target
-            moving = Self.actors(scene)
-            meshPlacements = nil
+            if let streetActors {
+                typealias Placement = BoxSceneSnapshot.MeshPlacement
+                func place(_ pose: Pose, _ handle: SceneMeshResourceTable.Handle) -> Placement? {
+                    // Street.metal rotates local -Z to Pose.forward at positive heading.
+                    Placement(translation: [pose.position.x, 0, pose.position.y],
+                              headingRadians: pose.heading, resource: handle)
+                }
+                guard let car = place(scene.car, streetActors.vehicle) else { return false }
+                var placements = [car]
+                if decoration != nil {
+                    guard let identity = Placement(translation: .zero) else { return false }
+                    placements.append(identity)
+                }
+                if !scene.driving {
+                    guard let player = place(scene.player, streetActors.pedestrian) else { return false }
+                    placements.append(player)
+                }
+                moving = []
+                meshPlacements = placements
+            } else {
+                moving = Self.actors(scene)
+                meshPlacements = nil
+            }
         case let .boxes(snapshot):
             guard snapshot.meshPlacements?.allSatisfy({ placement in
                 if let handle = placement.resource { return meshResources[handle] != nil }

@@ -148,6 +148,25 @@ Interactive steering uses the same layout and street simulation as the
 scripted trip. The live session has no disk writes. The checkpoint commands
 above accept the defined fixed-input route only.
 
+### Supplying rigid actors from a game
+
+On engine revisions providing `SceneMeshResourceTable.bindingStreetActors`,
+register the vehicle and pedestrian in one table. Bind both handles on that
+table and pass the returned value to `StreetRenderer(meshTable:)` for direct
+inspection and `NativeStreetPresentation(actorMeshes:update:reset:)` for play.
+Check the optional result before launching. An absent table keeps the original
+lab boxes. An unbound table passed as native actors fails startup.
+
+Author in metres with a ground-centred pivot, +Y up and −Z forward. The
+simulation supplies position and heading and hides the pedestrian when
+driving. Decoration stays at the world origin. Both colour and directional
+shadow passes use the same placements. Use the bounded street layout (local
+coordinates within ±1024 m, footprint dimensions 1–256 m, at most 64 buildings
+and eight interiors). These limits apply to this sample renderer only.
+Keep the registration fixed. Explicit scene streaming, skinned poses and
+the box-specific motion diagnostic are separate paths. Geometry replacement
+does not change collision, steering, camera or checkpoint state.
+
 To inspect the same four stages without opening a window, use a fresh
 output directory and the executable from the regional package.
 

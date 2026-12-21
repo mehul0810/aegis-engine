@@ -1,6 +1,6 @@
 import AegisCore
 
-/// Immutable mesh registration for an explicit street scene. Handles are scoped to
+/// Immutable mesh registration for a street scene. Handles are scoped to
 /// this input table, and each renderer uploads its own copy at initialization.
 public struct SceneMeshResourceTable: Sendable {
     public struct Handle: RawRepresentable, Hashable, Sendable {
@@ -28,6 +28,19 @@ public struct SceneMeshResourceTable: Sendable {
     public let shareMaterialPipelines: Bool
     public let measureUploadTiming: Bool
     package private(set) var allowsOffscreenReplacement = false
+    package private(set) var streetActors: (vehicle: Handle, pedestrian: Handle)?
+
+    /// Opt in to rigid actor replacement on StreetSimulation frames. Both meshes
+    /// use metres, ground-centred origins and -Z forward. Explicit snapshots
+    /// continue to select their own placements.
+    public func bindingStreetActors(vehicle: Handle, pedestrian: Handle) -> Self? {
+        guard !allowsOffscreenReplacement,
+              entries.contains(where: { $0.handle == vehicle }),
+              entries.contains(where: { $0.handle == pedestrian }) else { return nil }
+        var copy = self
+        copy.streetActors = (vehicle, pedestrian)
+        return copy
+    }
     private(set) var uploadBudget: ResourceResidencyBudget?
 
     /// Charge temporary registered mesh upload work, including later per-handle
