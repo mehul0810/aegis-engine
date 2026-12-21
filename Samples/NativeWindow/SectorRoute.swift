@@ -1139,7 +1139,7 @@ extension SectorRoute {
         let sectorIDs: [Int]
     }
 
-    private static func decodeSave(_ data: Data) throws -> Save {
+    private nonisolated static func decodeSave(_ data: Data) throws -> Save {
         struct Version: Decodable { let version: Int }
         struct Legacy: Decodable { let distance: Double; let complete: Bool }
         let decoder = JSONDecoder()
@@ -1167,17 +1167,19 @@ extension SectorRoute {
              sectorIDs: (0...2).filter { window.payload(for: $0) != nil })
     }
 
-    static func checkpointCommand(_ operation: String, directory: URL) throws -> Data {
+    static func checkpointCommand(_ operation: String, directory: URL) async throws -> Data {
         struct Receipt: Encodable {
             let state: Save
             let operationMS: Double
             let pid: Int32
+            var submitMS: Double?
         }
         let store = try CheckpointStore(directory: directory)
         let route = try SectorRoute()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let start: Double
+        var submitMS: Double?
         switch operation {
         case "restore", "migrate":
             start = CACurrentMediaTime()
@@ -1191,6 +1193,28 @@ extension SectorRoute {
             if operation == "migrate" {
                 try store.save(encoder.encode(value), validate: { _ = try decodeSave($0) })
             }
+        case "autosave":
+            let session = NativeStreetSceneSession(scene: try route.scene())
+            guard let configuration = EngineJobSystemConfiguration(maximumConcurrentJobs: 1,
+                maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: CheckpointWriter.minimumReservation)
+            else { throw RenderError.resources }
+            let jobs = EngineJobSystem(configuration: configuration)
+            let writer = try CheckpointWriter(store: store, jobs: jobs,
+                estimatedMemoryBytes: CheckpointWriter.minimumReservation, validate: { _ = try decodeSave($0) })
+            for _ in 0..<80 { session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1)) }
+            start = CACurrentMediaTime()
+            let ticket = try writer.submit(encoder.encode(route.saveState))
+            submitMS = (CACurrentMediaTime() - start) * 1000
+            for _ in 80..<170 { session.advance(.init(elapsedSeconds: 1.0 / 60, horizontal: 1)) }
+            session.advance(.init(elapsedSeconds: 0, action: true))
+            do { try await ticket.value() }
+            catch {
+                await jobs.shutdown()
+                throw error
+            }
+            await jobs.shutdown()
+            guard route.sector == 2, route.complete, jobs.metrics.succeededCount == 1,
+                  jobs.metrics.reservedMemoryBytes == 0 else { throw RenderError.resources }
         case "middle", "goal", "interrupt":
             let session = NativeStreetSceneSession(scene: try route.scene())
             let goal = operation != "middle"
@@ -1205,6 +1229,7 @@ extension SectorRoute {
         default: throw RenderError.badCommand("Unknown checkpoint action")
         }
         return try encoder.encode(Receipt(state: route.saveState,
-                                          operationMS: (CACurrentMediaTime() - start) * 1000, pid: getpid()))
+                                          operationMS: (CACurrentMediaTime() - start) * 1000,
+                                          pid: getpid(), submitMS: submitMS))
     }
 }

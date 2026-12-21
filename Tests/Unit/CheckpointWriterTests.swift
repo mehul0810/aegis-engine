@@ -1,0 +1,94 @@
+import AegisAssets
+import AegisCore
+import Foundation
+import XCTest
+
+final class CheckpointWriterTests: XCTestCase, @unchecked Sendable {
+    private let bytes = CheckpointWriter.minimumReservation
+
+    private func scheduler() throws -> EngineJobSystem {
+        EngineJobSystem(configuration: try XCTUnwrap(EngineJobSystemConfiguration(
+            maximumConcurrentJobs: 1, maximumQueuedJobs: 1, maximumOutstandingMemoryBytes: bytes + 1)))
+    }
+
+    private func fixture(_ body: (CheckpointStore, EngineJobSystem) async throws -> Void) async throws {
+        let jobs = try scheduler()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        do { try await body(CheckpointStore(directory: root), jobs) }
+        catch {
+            await jobs.shutdown()
+            throw error
+        }
+        await jobs.shutdown()
+        XCTAssertEqual(jobs.metrics.reservedMemoryBytes, 0)
+    }
+
+    func testBusyCancelledQueuedSaveAndDetachedSlice() async throws {
+        try await fixture { store, jobs in
+            let (stream, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            let blocker = try jobs.submit(estimatedMemoryBytes: 1) { for await _ in stream {} }
+            let writer = try CheckpointWriter(store: store, jobs: jobs, estimatedMemoryBytes: bytes) { _ in }
+            let first = try writer.submit(Data([1]))
+            XCTAssertNil(first.outcome)
+            XCTAssertThrowsError(try writer.submit(Data([2]))) {
+                guard case CheckpointWriter.Failure.busy = $0 else { return XCTFail("Expected busy") }
+            }
+            first.cancel()
+            do { try await first.value(); XCTFail("Queued save ran") } catch is CancellationError {}
+            XCTAssertNil(try store.load())
+            var backing = Data(count: bytes)
+            backing[bytes - 1] = 9
+            let retry = try writer.submit(backing.suffix(CheckpointStore.maximumPayload))
+            backing[bytes - 1] = 0
+            release.finish()
+            try await blocker.value()
+            try await retry.value()
+            try XCTUnwrap(retry.outcome).get()
+            let saved = try XCTUnwrap(store.load())
+            XCTAssertEqual(saved.count, CheckpointStore.maximumPayload)
+            XCTAssertEqual(saved.last, 9)
+        }
+    }
+
+    func testCancellationBeforeRenameRollbackAndRetry() async throws {
+        try await fixture { store, jobs in
+            try store.save(Data([1]), validate: { _ in })
+            let writer = try CheckpointWriter(store: store, jobs: jobs, estimatedMemoryBytes: bytes) { payload in
+                if payload == Data([2]) { withUnsafeCurrentTask { $0?.cancel() } }
+                if payload == Data([3]) { throw CheckpointStore.Failure.invalid }
+            }
+            XCTAssertThrowsError(try writer.submit(Data()))
+            XCTAssertThrowsError(try writer.submit(Data(count: CheckpointStore.maximumPayload + 1)))
+            let cancelled = try writer.submit(Data([2]))
+            do { try await cancelled.value(); XCTFail("Published") } catch is CancellationError {}
+            let invalid = try writer.submit(Data([3]))
+            do { try await invalid.value(); XCTFail("Published") } catch CheckpointStore.Failure.invalid {}
+            XCTAssertEqual(try store.load(), Data([1]))
+            let retry = try writer.submit(Data([4]))
+            try await retry.value()
+            XCTAssertEqual(try store.load(), Data([4]))
+            await jobs.shutdown()
+            XCTAssertThrowsError(try writer.submit(Data([5]))) {
+                XCTAssertEqual($0 as? EngineJobSystemError, .alreadyShutDown)
+            }
+        }
+    }
+
+    func testCancellationAtOperationReturnPreservesOnlyPublicationSuccess() async throws {
+        let jobs = try scheduler()
+        let committed = try jobs.submitPublication(estimatedMemoryBytes: 1) {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        try await committed.value()
+        let ordinary = try jobs.submit(estimatedMemoryBytes: 1) {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        do { _ = try await ordinary.value(); XCTFail("Lost cancellation") } catch is CancellationError {}
+        await jobs.shutdown()
+        XCTAssertEqual(jobs.metrics.succeededCount, 1)
+        XCTAssertEqual(jobs.metrics.cancelledCount, 1)
+    }
+}

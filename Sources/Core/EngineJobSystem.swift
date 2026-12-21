@@ -143,6 +143,9 @@ public struct EngineJobHandle<Output: Sendable>: Sendable {
         try await result.value()
     }
 
+    /// Nonblocking snapshot. Nil until the job terminates, even if a waiter cancelled.
+    public var outcome: Result<Output, any Error>? { result.outcome }
+
     /// Requests cancellation. Running work must cooperate; queued work is removed immediately.
     public func cancel() {
         cancelOperation(identifier)
@@ -162,6 +165,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         let estimatedMemoryBytes: Int
         let enqueuedAt: ContinuousClock.Instant
         let qos: EngineJobQoS
+        let publishes: Bool
         let operation: @Sendable () async throws -> any Sendable
         let resolve: @Sendable (Result<any Sendable, any Error>) -> Void
         let onCompletion: @Sendable (Result<any Sendable, any Error>) async -> Void
@@ -248,10 +252,19 @@ public final class EngineJobSystem: @unchecked Sendable {
                    onCompletion: { _ in }, didRetire: { _ in })
     }
 
+    /// A publisher checks cancellation immediately before its irreversible step.
+    /// Once it succeeds, a racing cancellation must not turn success into failure.
+    package func submitPublication(estimatedMemoryBytes: Int,
+        operation: @escaping @Sendable () throws -> Void) throws -> EngineJobHandle<Void> {
+        try submit(qos: .utility, dependencies: [], estimatedMemoryBytes: estimatedMemoryBytes,
+                   publishes: true, operation: { try operation() })
+    }
+
     func submit<Output: Sendable>(
         qos: EngineJobQoS = .utility,
         dependencies: [EngineJobDependency] = [],
         estimatedMemoryBytes: Int,
+        publishes: Bool = false,
         operation: @escaping @Sendable () async throws -> Output,
         onCompletion: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in },
         didRetire: @escaping @Sendable (Result<Output, any Error>) async -> Void = { _ in }
@@ -298,7 +311,7 @@ public final class EngineJobSystem: @unchecked Sendable {
         nextIdentifier += 1
         let job = Job(identifier: identifier, dependencies: dependencies,
                       estimatedMemoryBytes: estimatedMemoryBytes,
-                      enqueuedAt: clock.now, qos: qos,
+                      enqueuedAt: clock.now, qos: qos, publishes: publishes,
                       operation: { try await operation() },
                       resolve: { outcome in
             switch outcome {
@@ -527,7 +540,7 @@ public final class EngineJobSystem: @unchecked Sendable {
                 do {
                     try Task.checkCancellation()
                     let value = try await job.operation()
-                    try Task.checkCancellation()
+                    if !job.publishes { try Task.checkCancellation() }
                     outcome = .success(value)
                 } catch {
                     outcome = .failure(error)

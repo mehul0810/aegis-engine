@@ -11,7 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / ".build/release/aegis-demo"
-BUDGET = dict(operationMS=50, processMS=3000, peakRSSBytes=268435456, slotBytes=4096)
+BUDGET = dict(operationMS=50, submitMS=5, processMS=3000, peakRSSBytes=268435456, slotBytes=4096)
 
 # Lower only the disposable writer's soft limit. Keep diagnostics on pipes
 # and ignore SIGXFSZ in that process so Darwin reports EFBIG to FileHandle.
@@ -51,11 +51,14 @@ def check(slot):
                     "missing or unsafe storage diagnostic")
         rss = int(re.search(rb"(\d+)\s+maximum resident set size", child.stderr)[1])
         state = json.loads(child.stdout) if not code else {}
-        measured = dict(operationMS=state.get("operationMS", 0), processMS=elapsed,
+        measured = dict(processMS=elapsed,
                         peakRSSBytes=rss, slotBytes=sum(p.stat().st_size for p in slot.iterdir()))
+        if not code:
+            measured["operationMS"] = state["operationMS"]
+        if action == "autosave" and not code:
+            measured["submitMS"] = state["submitMS"]
+            require(measured["submitMS"] <= measured["operationMS"], "invalid submission time")
         require(all(0 <= value <= BUDGET[key] for key, value in measured.items()), str(measured))
-        if code:
-            del measured["operationMS"]
         runs.append(dict(action="limited-" + action if limited else action, exit=code,
                          measurements=measured, result=state))
         return state.get("state")
@@ -85,6 +88,9 @@ def check(slot):
     require({p.name: p.read_bytes() for p in slot.iterdir()} == committed, "failed write changed storage")
     require(run("restore") == migrated and run("goal") == goal and run("restore") == goal,
             "file limit recovery")
+    run("autosave", 1, limited=True)
+    require(run("restore") == goal, "failed autosave changed the goal")
+    require(run("autosave") == goal and run("restore") == middle, "autosave snapshot drift")
     pids = [r["result"]["pid"] for r in runs if not r["exit"]]
     require(len(set(pids)) == len(pids), "process reuse")
     return runs

@@ -4,7 +4,7 @@ import Foundation
 
 /// Two checksummed generations in an existing, private directory owned exclusively
 /// by one caller. Serialize access and run off the frame loop. No concurrent writers.
-public struct CheckpointStore {
+public struct CheckpointStore: Sendable {
     public enum Failure: Error { case invalid, unavailable, exhausted }
     /// Storage limits during publication, separate from generation exhaustion.
     public enum WriteLimit: Error, Equatable { case outOfSpace, fileTooLarge }

@@ -154,7 +154,7 @@ do {
     if routeArguments.first == "--sector-checkpoint" {
         guard routeArguments.count == 3 else { throw RenderError.badCommand("Expected action and a private slot directory") }
         do {
-            let result = try SectorRoute.checkpointCommand(routeArguments[1], directory: URL(fileURLWithPath: routeArguments[2]))
+            let result = try await SectorRoute.checkpointCommand(routeArguments[1], directory: URL(fileURLWithPath: routeArguments[2]))
             print(String(decoding: result, as: UTF8.self))
             exit(EXIT_SUCCESS)
         } catch let limit as CheckpointStore.WriteLimit {
