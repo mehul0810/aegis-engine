@@ -3,8 +3,8 @@ import simd
 extension SkeletalBody {
     /// Radians about a unit axis in the joint's local rest frame. The
     /// origin is the rest translation, expressed in parent coordinates.
-    public struct JointLimit: Sendable {
-        public struct Coupling: Sendable {
+    public struct JointLimit: Equatable, Sendable {
+        public struct Coupling: Equatable, Sendable {
             public let parentRatio: Float
             public let toleranceRadians: Float
 

@@ -23,7 +23,7 @@ public struct SkeletalBody: Sendable {
         }
     }
 
-    public struct Landmark: Sendable {
+    public struct Landmark: Equatable, Sendable {
         public let id: UInt32
         public let jointID: UInt32
         public let localPoint: SIMD3<Float>
@@ -78,6 +78,38 @@ public struct SkeletalBody: Sendable {
     package var segments: [Segment] { masses.map { $0.segment } }
     package var landmarks: [Landmark] { markers.map { $0.marker } }
     package var jointLimits: [JointLimit] { limits.map { $0.limit } }
+
+    public enum ProfileMismatch: Equatable, Sendable {
+        case invalidTolerance, skeleton, source, segmentSet, landmarks, jointLimits
+        case mass(jointID: UInt32)
+        case center(jointID: UInt32)
+    }
+
+    /// Compare a candidate with a caller-approved profile before installation.
+    /// Only segment centres may vary, by the given Euclidean distance in metres.
+    /// Matching a reference ID does not authenticate the caller's catalog.
+    public func mismatch(from reference: SkeletalBody,
+                         centerToleranceMetres tolerance: Double = 0) -> ProfileMismatch? {
+        guard tolerance.isFinite, tolerance >= 0 else { return .invalidTolerance }
+        guard skeleton.id == reference.skeleton.id,
+              skeleton.joints == reference.skeleton.joints else { return .skeleton }
+        guard source == reference.source else { return .source }
+        // Both bindings already order masses by joint ID and limits by joint index.
+        guard masses.elementsEqual(reference.masses, by: { $0.index == $1.index })
+        else { return .segmentSet }
+        for (candidate, expected) in zip(masses, reference.masses) {
+            let a = candidate.segment, b = expected.segment
+            guard a.kilograms == b.kilograms else { return .mass(jointID: a.jointID) }
+            guard simd_distance(SIMD3<Double>(a.localCenter), SIMD3<Double>(b.localCenter)) <= tolerance
+            else { return .center(jointID: a.jointID) }
+        }
+        guard limits.elementsEqual(reference.limits, by: { $0.limit == $1.limit })
+        else { return .jointLimits }
+        guard markers.count == reference.markers.count else { return .landmarks }
+        let expected = Dictionary(uniqueKeysWithValues: reference.markers.map { ($0.marker.id, $0.marker) })
+        guard markers.allSatisfy({ expected[$0.marker.id] == $0.marker }) else { return .landmarks }
+        return nil
+    }
 
     /// Version 1 accepts up to 256 rigid joints, one mass per contributing
     /// joint and up to 256 unique markers. Helper joints may be massless.

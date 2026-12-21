@@ -18,6 +18,51 @@ final class SkeletalBodyTests: XCTestCase {
 
     typealias Limit = SkeletalBody.JointLimit
 
+    func testReferenceProfileAdmissionIsOrderIndependentAndPreservesWorkingBody() throws {
+        let skeleton = try rig()
+        let second = SkeletalBody.Landmark(id: 91, jointID: 40, localPoint: .zero, localAxis: [0,1,0])
+        let parent = try XCTUnwrap(Limit(jointID: 40, localAxis: [0,1,0], twistRadians: [-1,1],
+                                         maximumSwingRadians: 1))
+        func child(_ ratio: Float) throws -> Limit {
+            let link = try XCTUnwrap(Limit.Coupling(parentRatio: ratio, toleranceRadians: 0.1))
+            return try XCTUnwrap(Limit(jointID: 20, localAxis: [1,0,0], twistRadians: [-1,1],
+                                       maximumSwingRadians: 1, coupling: link))
+        }
+        let coupled = try child(0.5)
+        func bind(_ masses: [SkeletalBody.Segment], markers: [SkeletalBody.Landmark]? = nil,
+                  limits: [Limit]? = nil, source: SkeletalBody.Source = .authored) throws -> SkeletalBody {
+            try XCTUnwrap(SkeletalBody(version: 1, skeletonID: skeleton.id, skeleton: skeleton, source: source,
+                kilograms: 4, segments: masses, landmarks: markers ?? [point, second],
+                jointLimits: limits ?? [parent, coupled]))
+        }
+        let approved = try bind([base, tip])
+        let reordered = try bind([tip, base], markers: [second, point], limits: [coupled, parent])
+        XCTAssertNil(reordered.mismatch(from: approved))
+        let partial = try bind([.init(jointID: 40, kilograms: 4, localCenter: .zero)])
+        XCTAssertEqual(partial.mismatch(from: approved), .segmentSet)
+        let redistributed = try bind([.init(jointID: 40, kilograms: 2, localCenter: .zero),
+                                      .init(jointID: 20, kilograms: 2, localCenter: [1,0,0])])
+        XCTAssertEqual(redistributed.mismatch(from: approved), .mass(jointID: 20))
+        let moved = try bind([tip, .init(jointID: 40, kilograms: 3, localCenter: [0.125,0,0])])
+        XCTAssertEqual(moved.mismatch(from: approved), .center(jointID: 40))
+        XCTAssertNil(moved.mismatch(from: approved, centerToleranceMetres: 0.125))
+        XCTAssertEqual(moved.mismatch(from: approved, centerToleranceMetres: Double(0.125).nextDown),
+                       .center(jointID: 40))
+        for x: Double in [-1, .nan, .infinity] {
+            XCTAssertEqual(approved.mismatch(from: approved, centerToleranceMetres: x), .invalidTolerance)
+        }
+        let missing = try bind([base, tip], markers: [point])
+        XCTAssertEqual(missing.mismatch(from: approved), .landmarks)
+        let changed = try bind([base, tip], limits: [parent, child(0.75)])
+        XCTAssertEqual(changed.mismatch(from: approved), .jointLimits)
+        let measured = try bind([base, tip], source: .measured(referenceID: 1))
+        let other = try bind([base, tip], source: .measured(referenceID: 2))
+        XCTAssertEqual(measured.mismatch(from: approved), .source)
+        XCTAssertEqual(measured.mismatch(from: other), .source)
+        XCTAssertNil(reordered.mismatch(from: approved))
+        XCTAssertNotNil(approved.sample(skeleton.restPose))
+    }
+
     private func constrained(_ skeleton: Skeleton, _ limits: [Limit]) -> SkeletalBody? {
         .init(version: 1, skeletonID: skeleton.id, skeleton: skeleton, source: .authored,
               kilograms: 4, segments: [base, tip], landmarks: [point], jointLimits: limits)

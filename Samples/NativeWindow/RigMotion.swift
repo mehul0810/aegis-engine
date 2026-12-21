@@ -287,9 +287,9 @@ struct RigMotion {
         let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary, grip: grip)
         // V1 supplies a source take. A V2 take must already be cooked for
         // the destination. Never transfer a source body's mass or landmarks.
-        if let packedBody {
-            guard packedBody.skeleton.id == destination.id, packedBody.skeleton.joints == destination.joints
-            else { throw RenderError.badCommand("Incompatible walk body") }
+        let expected = try Self.diagnosticBody(destination, grip: grip)
+        if let mismatch = packedBody?.mismatch(from: expected, centerToleranceMetres: 0.010001) {
+            throw RenderError.badCommand("Incompatible walk body (\(mismatch))")
         }
         let cookedWalk = packedBody != nil && longLegs
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
@@ -320,24 +320,8 @@ struct RigMotion {
                                                 maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
         rig = destination
-        let expected = try Self.diagnosticBody(destination, grip: grip)
         usesPackedBody = packedBody != nil
-        if let packedBody {
-            // The walk's keys alone cannot certify the controller's root
-            // displacement, look turns, procedural contacts or blends.
-            let markers = packedBody.landmarks
-            guard packedBody.jointLimits.isEmpty, markers.count == expected.landmarks.count,
-                  packedBody.segments.allSatisfy({ simd_length($0.localCenter) <= 1 }),
-                  expected.landmarks.allSatisfy({ required in
-                      markers.contains { marker in
-                          marker.id == required.id && marker.jointID == required.jointID &&
-                          marker.localPoint == required.localPoint && marker.localAxis == required.localAxis
-                      }
-                  }) else { throw RenderError.badCommand("Incompatible walk body") }
-            body = packedBody
-        } else {
-            body = expected
-        }
+        body = packedBody ?? expected
         player = playback
         pose = playback.pose
         uncorrected = playback.pose

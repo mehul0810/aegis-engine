@@ -611,10 +611,13 @@ temporary directory and release executable as above.
 
 Inspection reports `bodyKilograms` and the replay reports
 `packedBodyKilograms` when the imported profile is active. This fixed
-controller requires the four original sole and palm markers, segment
-centres within one metre of their joints, and the selected proportions.
-It refuses extra joint limits before playback because the walk keys
-alone cannot establish that later controller poses comply.
+controller requires the selected authored profile, its four sole and palm
+markers and the original mass on each contributing joint. It allows a
+segment centre adjustment of 10 mm from the authored centre, plus 1 µm
+for floating-point rounding. It refuses extra joint limits before playback
+because the walk keys alone cannot establish that later controller poses
+comply. A structurally valid pack can pass inspection and still fail this
+controller's admission check.
 
 Cook the second diagnostic proportion with its own mesh, rest layout,
 segment centres and transferred walk. Select the same target at playback.
@@ -877,6 +880,18 @@ within one part per million. Unit axes must have squared length within
 and axes in skeleton space. Positions include translation. Axes do not.
 Keep the profile and skeleton together. The application must give a new ID
 to a changed ordered rig and verify any measurement catalog and rights.
+
+Before installing a candidate, call
+`candidate.mismatch(from: approved, centerToleranceMetres: tolerance)`
+against a trusted profile for that particular rig. Keep the working body
+on any mismatch. The check requires the same skeleton ID and ordered rest
+layout, source including reference ID, contributing joints, masses, joint
+limits including coupling, and landmark IDs, attachments, points and axes.
+Segment, limit and marker row order is immaterial. Only the Euclidean
+distance between corresponding joint-local centres has a tolerance, zero
+by default. Supply a finite nonnegative value in metres. The comparison
+uses the existing 256-row bounds and belongs at load time. A matching
+catalog ID cannot prove the source, rights or measurement accuracy.
 
 ### Coupled joint limits
 

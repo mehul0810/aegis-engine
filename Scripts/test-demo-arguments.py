@@ -860,6 +860,43 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(original["poseSHA256"], shifted["poseSHA256"])
                 self.assertGreater(shifted["massHeight"] - original["massHeight"], 0.001)
 
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_walk_pack_requires_approved_body_before_playback(self):
+        base = [str(DEMO), "--rig-clip-check", "--locomotion"]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "candidate.rig.json"
+            for flags in ([], ["--long-legs"]):
+                data = subprocess.run([*base, "--export-walk", "--body", *flags], check=True,
+                                      capture_output=True, timeout=15).stdout
+                replay = [*base, "--walk-pack", str(path), "--course", "stairs", "--volume", *flags]
+                for reason in ("segmentSet", "mass", "center", "source"):
+                    with self.subTest(reason=reason, flags=flags):
+                        pack = json.loads(data)
+                        body = pack["body"]
+                        rows = body["segments"]
+                        if reason == "segmentSet":
+                            rows[0]["kilograms"] += rows.pop()["kilograms"]
+                        elif reason == "mass":
+                            rows[0]["kilograms"] += 2
+                            rows[1]["kilograms"] -= 2
+                        elif reason == "center":
+                            # Each axis alone is below 10 mm, the vector is longer.
+                            rows[0]["localCenter"][0] += 0.008
+                            rows[0]["localCenter"][2] += 0.008
+                        else:
+                            body.update(source="measured", referenceID=1024)
+                        path.write_text(json.dumps(pack))
+                        subprocess.run([str(DEMO), "--rig-pack-check", str(path)],
+                                       capture_output=True, check=True, timeout=15)
+                        failed = subprocess.run(replay, capture_output=True, timeout=30)
+                        self.assertGreater(failed.returncode, 0)
+                        self.assertIn(f"Incompatible walk body ({reason}".encode(), failed.stderr)
+                path.write_bytes(data)
+                valid = json.loads(subprocess.run(replay, check=True, capture_output=True, timeout=90).stdout)
+                self.assertEqual(valid["packedBodyKilograms"], 70)
+                self.assertEqual(valid["heldTicks"], 46)
+                self.assertEqual(valid["recoveredContacts"], 2)
+
     def test_walk_pack_export_and_import(self):
         base = [str(DEMO), "--rig-clip-check", "--locomotion"]
         with tempfile.TemporaryDirectory() as folder:
