@@ -50,6 +50,38 @@ regions and blocked edges. Portals still need walkable perimeter cells.
 Change both grid revision and sector generation when connectivity changes.
 With the original `portals:` initializer the game verifies the crossing.
 
+### Stairs and raised landings
+
+For a stair flight, pass one row-major `NPCNavigationGrid.Tread?` per
+cell to the geometry initializer. Each tread supplies local floor and
+ceiling Y in metres. Use nil for a hole. A nonfinite or inverted interval
+rejects the grid. A valid interval with too little room blocks that cell.
+The existing 4,096-cell limit applies. Keep one support per XZ cell and
+use separate sectors for overlapping storeys.
+
+```swift
+let flight = NPCNavigationGrid(revision: 2, width: 3, height: 1,
+    origin: [0.5, 0.5], spacing: 1, clearance: 0.25, obstacles: [], blockers: [],
+    treads: [0, 0.1875, 0.375].map { .init(floor: $0, ceiling: 3) },
+    actorHeight: 1.7, maximumStep: 0.25)
+let landing = flight?.footPosition(at: [2, 0])
+```
+
+Treads meet halfway between adjacent centres. The outside edge is half
+the nominal spacing beyond its centre. The actor's full width must be
+strictly smaller than the nominal and actual centre spacing. Include
+controller margins in the clearance and actor height. Choose a symmetric
+step limit within both the controller's ascent and descent capabilities.
+The absolute rise must fit this limit. The lower ceiling minus the higher
+floor must fit the actor, including during descent. Walls and blocked cells
+still apply. Changing any of these inputs requires a new revision.
+
+`footPosition(at:)` returns a local target only for an open cell with
+explicit support. Confirm physical arrival before advancing the route.
+Controllers still handle contacts, available traction and moving bodies.
+This model assumes level treads with vertical risers. It does not test
+sloped surfaces, overhead objects outside the supplied intervals or jumps.
+
 ### Checked crossings between adjacent floors at the same height
 
 Use `SectorWalkability(grid:boundaryPortals:)` on both sides for one
@@ -60,7 +92,11 @@ binds its west end with `[westSeam: (cell: [0, 0], side: .lowX)]`.
 Both seams name the other sector and use the same seam ID.
 
 The grid origin is relative to the sector origin. The floor is the local
-minimum Y. The centre must be half a step inside the specified face and
+minimum Y unless an explicit tread supplies the landing height. Both
+landing grids must then specify matching actor heights and step limits.
+Each manifest must have sufficient vertical room above the landing.
+Keep rises inside the tile and cross on a level landing.
+The centre must be half a step inside the specified face and
 the footprint must fit across its width. The centre must lie strictly
 inside the face along its width even with zero clearance. Both sides must
 agree on spacing, clearance and the exact sum of origin and local face point.
@@ -79,7 +115,7 @@ The [room route](room-route.md) uses these walls for both navigation and
 Jolt collision. This grid does not infer floors from triangles, validate
 slopes or handle multiple storeys in a tile.
 
-Use `swift test --filter 'BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
+Use `swift test --filter 'StairNavigationTests|BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
 
 ## Routes through unloaded sectors

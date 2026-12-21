@@ -82,6 +82,16 @@ display quality, throughput or default renderer change follows from this check.
    reservation change. Compare every accepted decision report and both capsule
    states to uninterrupted playback. The sample owns cell scale, routing
    policy and stimuli. This check has no NPC rendering or crowd-scale claim.
+
+   **Stair flight (#82).** Add four one-metre collision treads with
+   0.1875 m rises to the cooked floor in a separate physics world. An NPC
+   must hear the goal but find no route with a 0.125 m step allowance.
+   On a new grid with a 0.25 m allowance, reuse the remembered goal and
+   follow the [tread targets](sector-planning.md#stairs-and-raised-landings)
+   up and back at 60 Hz. Each of eight arrivals must be grounded within
+   1 cm horizontally and 3.5 cm vertically within 90 ticks. Compare every
+   capsule state across two fresh worlds. The treads are collision fixtures
+   only. This checks controller movement without animation or visual proof.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the
    interior readback. Disabled means zero contribution. GI is outside scope.

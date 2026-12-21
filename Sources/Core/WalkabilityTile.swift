@@ -202,7 +202,9 @@ public struct SectorWalkability: Sendable {
             if !clear { continue }
             let centre = layout.origin + SIMD2<Float>(portal.cell) * layout.spacing
             boundaries[seam] = Boundary(centre: SIMD2<Double>(centre), side: portal.side,
-                                        spacing: Double(layout.spacing), clearance: Double(layout.clearance))
+                                        spacing: Double(layout.spacing), clearance: Double(layout.clearance),
+                                        landing: grid.footPosition(at: portal.cell)?.y,
+                                        profile: layout.steps?.profile)
             open[seam] = portal.cell
         }
         tile = grid.tile
@@ -214,13 +216,16 @@ public struct SectorWalkability: Sendable {
         let centre: SIMD2<Double>
         let side: Side
         let spacing, clearance: Double
+        let landing: Float?
+        let profile: NPCNavigationGrid.StepProfile?
 
         func crossing(in manifest: WorldSectorManifest) -> Crossing? {
             let low = manifest.localBounds.minimum, high = manifest.localBounds.maximum
             let axis = side == .highX || side == .lowX ? 0 : 2
             let tangent = 2 - axis
             let positive = side == .highX || side == .highZ
-            var point = SIMD3(centre.x, low.y, centre.y)
+            var point = SIMD3(centre.x, landing.map(Double.init) ?? low.y, centre.y)
+            if let profile, high.y - point.y < Double(profile.actorHeight) { return nil }
             let face = positive ? high[axis] : low[axis]
             guard manifest.localBounds.contains(point),
                   face - point[axis] == (positive ? spacing : -spacing) / 2,
@@ -237,7 +242,7 @@ public struct SectorWalkability: Sendable {
             let residual = (origin - (world - added)) + (point - added)
             for i in 0..<3 where !world[i].isFinite || !residual[i].isFinite { return nil }
             return Crossing(world: world, residual: residual, axis: axis,
-                            positive: positive, spacing: spacing, clearance: clearance)
+                            positive: positive, spacing: spacing, clearance: clearance, profile: profile)
         }
     }
 
@@ -246,6 +251,7 @@ public struct SectorWalkability: Sendable {
         let axis: Int
         let positive: Bool
         let spacing, clearance: Double
+        let profile: NPCNavigationGrid.StepProfile?
     }
 
     fileprivate struct Link: Sendable {
@@ -257,7 +263,7 @@ public struct SectorWalkability: Sendable {
             case (nil, nil): return true
             case let (a?, b?):
                 return a.axis == b.axis && a.positive != b.positive &&
-                    a.spacing == b.spacing && a.clearance == b.clearance &&
+                    a.spacing == b.spacing && a.clearance == b.clearance && a.profile == b.profile &&
                     a.world == b.world && a.residual == b.residual
             default: return false
             }
