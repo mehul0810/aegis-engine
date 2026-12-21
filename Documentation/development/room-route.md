@@ -67,7 +67,9 @@ display quality, throughput or default renderer change follows from this check.
    Native exhaustion and fatal paths remain untested.
 
    **NPC movement (#82).** On the same floor, feed [staged decisions](living-world.md#sharing-navigation-work)
-   to the two controllers at 60 Hz. Use at most two searches and 30 cell
+   to the two controllers at 60 Hz. Build the [navigation grid](sector-planning.md#building-local-connectivity-from-walls)
+   from the same five wall bounds as Jolt, with 0.3 m clearance at each
+   centre and throughout each one-metre step. Use at most two searches and 30 cell
    expansions per tick. Require a heard target and a route through the
    crossing. The peer hears a separate cue for an unreachable cell and
    acts on memory when that cell is reserved for it. Require a new route

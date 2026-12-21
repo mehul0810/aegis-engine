@@ -25,7 +25,36 @@ ambiguous destination is unavailable. Recheck all returned generation IDs
 before following a cached path. Publish changed blockers with a new
 generation. Portals are game-authored and can join nonadjacent volumes.
 
-Use `swift test --filter 'WalkabilityTileTests|SectorPredictionTests'`
+## Building local connectivity from walls
+
+On a continuous level floor, construct `NPCNavigationGrid` with an XZ origin
+at cell (0, 0), positive spacing and the actor's nonnegative half-width.
+Use the same local units for all inputs. Cell centres use Float arithmetic
+(`origin + Float(index) * spacing` on each axis). Nonfinite or collapsed
+centres reject the grid. The caller supplies floor coverage, solid vertical
+walls and any additional blocked cells.
+
+```swift
+let grid = NPCNavigationGrid(revision: 1, width: 5, height: 6,
+    origin: [-2, 0], spacing: 1, clearance: 0.3,
+    obstacles: room.walls, blockers: [])
+let navigation = grid.flatMap { SectorWalkability(grid: $0, portals: portals) }
+```
+
+The constructor checks at most 4,096 cells against up to 256 axis-aligned
+rectangles and accepts up to 256 unique in-grid blockers. Build once per
+revision outside the decision loop. A square footprint touching a wall
+blocks a centre or a full cardinal step, even between two clear centres.
+This is conservative for a disc. The sector shares the grid's connected
+regions and blocked edges. Portals still need walkable perimeter cells.
+The game verifies clearance across the seam itself and changes both grid
+revision and sector generation when connectivity changes.
+
+The [room route](room-route.md) uses these walls for both navigation and
+Jolt collision. This grid does not infer floors from triangles, validate
+slopes or handle multiple storeys in a tile.
+
+Use `swift test --filter 'NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
 
 ## Routes through unloaded sectors

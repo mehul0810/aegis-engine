@@ -3,11 +3,17 @@
 public struct NPCNavigationGrid: Sendable {
     public typealias Cell = SIMD2<Int>
     public let revision: UInt64
-    fileprivate let tile: WalkabilityTile
-    fileprivate let regions: [Cell: Int]
+    let tile: WalkabilityTile
+    let regions: [Cell: Int]
 
     public init?(revision: UInt64, width: Int, height: Int, walkable: [Bool], blockers: [Cell]) {
-        guard width > 0, height > 0, height <= 4096, width <= 4096 / height,
+        self.init(revision: revision, width: width, height: height, walkable: walkable,
+                  blockers: blockers, closedEdges: [])
+    }
+
+    private init?(revision: UInt64, width: Int, height: Int, walkable: [Bool], blockers: [Cell],
+                  closedEdges: [UInt8]) {
+        guard width > 0, height > 0, width <= WalkabilityTile.maximumCellCount / height,
               walkable.count == width * height, blockers.count <= 256 else { return nil }
         var available = walkable
         var unique = Set<Cell>()
@@ -17,12 +23,56 @@ public struct NPCNavigationGrid: Sendable {
             }
             available[cell.y * width + cell.x] = false
         }
-        guard let tile = WalkabilityTile(version: 1, width: width, height: height, walkable: available) else {
+        guard let tile = WalkabilityTile(version: 1, width: width, height: height, walkable: available,
+                                       closedEdges: closedEdges) else {
             return nil
         }
         self.revision = revision
         self.tile = tile
         regions = tile.connectedRegions()
+    }
+
+    /// Build on a continuous, level floor. Origin is the first cell centre
+    /// in local XZ coordinates. Obstacles are solid across the actor's height.
+    /// Touching the swept square footprint blocks movement.
+    public init?(revision: UInt64, width: Int, height: Int, origin: SIMD2<Float>, spacing: Float,
+                 clearance: Float, obstacles: [Bounds], blockers: [Cell]) {
+        guard width > 0, height > 0, width <= WalkabilityTile.maximumCellCount / height,
+              obstacles.count <= 256, blockers.count <= 256, clearance.isFinite, clearance >= 0,
+              spacing.isFinite, spacing > 0 else { return nil }
+        func centres(_ base: Float, _ count: Int) -> [Float]? {
+            var result = [Float]()
+            for i in 0..<count {
+                let value = base + Float(i) * spacing
+                guard value.isFinite, result.last.map({ value > $0 }) ?? true else { return nil }
+                result.append(value)
+            }
+            return result
+        }
+        guard let xs = centres(origin.x, width), let zs = centres(origin.y, height) else { return nil }
+        let margin = Double(clearance)
+        var open = Array(repeating: true, count: width * height)
+        var edges = Array(repeating: UInt8(0), count: open.count)
+        for obstacle in obstacles {
+            let x0 = Double(obstacle.lower.x) - margin, x1 = Double(obstacle.upper.x) + margin
+            let z0 = Double(obstacle.lower.y) - margin, z1 = Double(obstacle.upper.y) + margin
+            for z in zs.indices {
+                let insideZ = Double(zs[z]) >= z0 && Double(zs[z]) <= z1
+                let acrossZ = z + 1 < height && Double(zs[z]) <= z1 && Double(zs[z + 1]) >= z0
+                if !insideZ && !acrossZ { continue }
+                for x in xs.indices {
+                    let i = z * width + x
+                    let insideX = Double(xs[x]) >= x0 && Double(xs[x]) <= x1
+                    if insideX && insideZ { open[i] = false }
+                    if insideX && acrossZ { edges[i] |= 2 }
+                    if insideZ && x + 1 < width && Double(xs[x]) <= x1 && Double(xs[x + 1]) >= x0 {
+                        edges[i] |= 1
+                    }
+                }
+            }
+        }
+        self.init(revision: revision, width: width, height: height, walkable: open,
+                  blockers: blockers, closedEdges: edges)
     }
 
 }

@@ -2,6 +2,57 @@ import AegisCore
 import XCTest
 
 final class NPCDecisionTests: XCTestCase {
+    func testSweptFootprintDetoursSymmetricallyAndInvalidatesCachedRoute() throws {
+        typealias Cell = NPCDecision.Cell
+        for rotated in [false, true] {
+            func cell(_ x: Int, _ z: Int) -> Cell { rotated ? [z, x] : [x, z] }
+            let wall = rotated ? Bounds([0.25, 0.5], [0.5, 0.5]) : Bounds([0.5, 0.25], [0.5, 0.5])
+            func grid(_ revision: UInt64, _ radius: Float, blockers: [Cell] = []) throws -> NPCNavigationGrid {
+                try XCTUnwrap(NPCNavigationGrid(revision: revision, width: 2, height: 2, origin: .zero,
+                    spacing: 1, clearance: radius, obstacles: [wall], blockers: blockers))
+            }
+            let clear = try grid(1, Float(0.25).nextDown)
+            let touching = try grid(2, 0.25)
+            let closed = try grid(3, 0.25, blockers: [cell(1, 1)])
+            let detour = [cell(0, 0), cell(0, 1), cell(1, 1), cell(1, 0)]
+            for path in [detour, Array(detour.reversed())] {
+                var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 8, sightRadius: 3, cosHalfFOV: 0))
+                let cue = NPCDecision.Stimulus(id: 1, cell: path[3], visible: false, hearingRadius: 2, strength: 1)
+                func step(_ tick: UInt64, _ map: NPCNavigationGrid, _ budget: UInt) throws -> NPCDecision.Route {
+                    try mind.advance(tick: tick, observer: path[0], facing: [1, 0], stimuli: tick == 1 ? [cue] : [],
+                        grid: map, routeExpansionBudget: budget, hasLineOfSight: { _, _ in false },
+                        utility: { _, _ in 1 }).route
+                }
+                XCTAssertEqual(try step(1, clear, 1), .path([path[0], path[3]]))
+                XCTAssertEqual(try step(2, touching, 1), .deferred)
+                XCTAssertEqual(try step(3, touching, 2), .path(path))
+                XCTAssertEqual(try step(4, closed, 4), .unreachable)
+                XCTAssertEqual(try step(5, clear, 1), .path([path[0], path[3]]))
+            }
+        }
+    }
+
+    func testGeometryAdmissionAndBlockedPortals() throws {
+        let point = Bounds(.zero, .zero)
+        func grid(_ width: Int = 2, x: Float = 0, spacing: Float = 1, clearance: Float = 0,
+                  count: Int = 1) -> NPCNavigationGrid? {
+            NPCNavigationGrid(revision: 1, width: width, height: 1, origin: [x, 0], spacing: spacing,
+                clearance: clearance, obstacles: Array(repeating: point, count: count), blockers: [])
+        }
+        XCTAssertNil(grid(.max))
+        XCTAssertNil(grid(x: .nan))
+        XCTAssertNil(grid(x: 1e20))
+        XCTAssertNil(grid(3, spacing: .greatestFiniteMagnitude))
+        XCTAssertNil(grid(spacing: 0))
+        XCTAssertNil(grid(clearance: -1))
+        XCTAssertNil(grid(clearance: .infinity))
+        XCTAssertNil(grid(count: 257))
+        let admitted = try XCTUnwrap(grid(4096, count: 256))
+        let seam = WorldSectorSeam(id: 1, neighborSectorID: 2)
+        XCTAssertNil(SectorWalkability(grid: admitted, portals: [seam: .zero]))
+        XCTAssertNotNil(SectorWalkability(grid: admitted, portals: [seam: [4095, 0]]))
+    }
+
     func testDormantKnowledgeExpiresAndNeverRestoresCachedRoutes() throws {
         var mind = try XCTUnwrap(NPCDecision(memoryCapacity: 2, memoryTicks: 5, sightRadius: 3, cosHalfFOV: 0))
         XCTAssertNil(mind.knowledge(in: 9))

@@ -27,13 +27,12 @@ extension RoomRoute {
             let p = state.transform.position
             return [p.x, p.z]
         }
-        let walkable = (0..<30).map { i in
-            let p = point([i % 5, i / 5])
-            return !room.walls.contains { $0.contains(p, margin: 0.3) }
+        func grid(_ revision: UInt64, blockers: [Cell]) -> NPCNavigationGrid? {
+            NPCNavigationGrid(revision: revision, width: 5, height: 6, origin: point(.zero),
+                              spacing: 1, clearance: 0.3, obstacles: room.walls, blockers: blockers)
         }
         let goal: Cell = [2, 0], crossing: Cell = [2, 1]
-        guard let open = NPCNavigationGrid(revision: 1, width: 5, height: 6, walkable: walkable, blockers: []),
-              let occupied = NPCNavigationGrid(revision: 2, width: 5, height: 6, walkable: walkable, blockers: [crossing]),
+        guard let open = grid(1, blockers: []), let occupied = grid(2, blockers: [crossing]),
               let mind = NPCDecision(memoryCapacity: 2, memoryTicks: 240, sightRadius: 8, cosHalfFOV: -1)
         else { throw RenderError.resources }
         let walker = try world.createCapsuleCharacter(feet: [2, 0, 5], radius: 0.3, cylinderHalfHeight: 0.5)

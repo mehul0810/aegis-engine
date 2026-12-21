@@ -7,14 +7,18 @@ package struct WalkabilityTile: Sendable {
     private let width: Int
     private let height: Int
     private let walkable: [Bool]
+    // Each undirected edge lives at its lower endpoint. Legacy flag tiles
+    // have no extra restrictions and allocate no edge storage.
+    private let closedEdges: [UInt8]
 
-    package init?(version: Int, width: Int, height: Int, walkable: [Bool]) {
+    package init?(version: Int, width: Int, height: Int, walkable: [Bool], closedEdges: [UInt8] = []) {
         guard version == 1, width > 0, height > 0,
               width <= Self.maximumCellCount / height,
-              walkable.count == width * height else { return nil }
+              walkable.count == width * height, closedEdges.isEmpty || closedEdges.count == walkable.count else { return nil }
         self.width = width
         self.height = height
         self.walkable = walkable
+        self.closedEdges = closedEdges
     }
 
     package enum QueryResult: Equatable {
@@ -30,6 +34,19 @@ package struct WalkabilityTile: Sendable {
 
     private func isWalkable(_ cell: Cell) -> Bool {
         walkable[cell.y * width + cell.x]
+    }
+
+    func usablePortal(_ cell: Cell) -> Bool {
+        contains(cell) && isWalkable(cell) &&
+            (cell.x == 0 || cell.x == width - 1 || cell.y == 0 || cell.y == height - 1)
+    }
+
+    private func permits(_ from: Cell, _ to: Cell) -> Bool {
+        guard contains(to), isWalkable(to) else { return false }
+        if closedEdges.isEmpty { return true }
+        let lower = min(from.y, to.y) * width + min(from.x, to.x)
+        let axis: UInt8 = from.x == to.x ? 2 : 1
+        return closedEdges[lower] & axis == 0
     }
 
     /// Compute once per loaded grid. The same neighbors as route() determine
@@ -51,7 +68,7 @@ package struct WalkabilityTile: Sendable {
                     index += 1
                     for delta in Self.steps {
                         let cell = current &+ delta
-                        guard contains(cell), isWalkable(cell), regions[cell] == nil else { continue }
+                        guard permits(current, cell), regions[cell] == nil else { continue }
                         regions[cell] = region
                         queue.append(cell)
                     }
@@ -91,7 +108,7 @@ package struct WalkabilityTile: Sendable {
                 expanded += 1
                 for delta in WalkabilityTile.steps {
                     let next = current &+ delta
-                    guard tile.contains(next), tile.isWalkable(next), parent[next] == nil else { continue }
+                    guard tile.permits(current, next), parent[next] == nil else { continue }
                     parent[next] = current
                     if next == goal {
                         var result = [goal]
@@ -113,36 +130,8 @@ package struct WalkabilityTile: Sendable {
     /// Endpoint checks and a zero-length route require no expansions. Queue and
     /// predecessor storage grow only as cells are discovered, once per cell.
     package func route(from start: Cell, to goal: Cell, maximumExpansions: UInt) -> QueryResult {
-        guard contains(start), contains(goal) else { return .outsideTile }
-        guard isWalkable(start), isWalkable(goal) else { return .unreachable }
-        if start == goal { return .path([start]) }
-
-        var queue = [start]
-        var parent = [start: start]
-        var head = 0
-        while head < queue.count {
-            guard UInt(head) < maximumExpansions else { return .outOfBudget }
-            let cell = queue[head]
-            head += 1
-            for step in Self.steps {
-                // Queued cells passed the tile bounds check; adding one is representable.
-                let next = cell &+ step
-                guard contains(next), isWalkable(next), parent[next] == nil else { continue }
-                parent[next] = cell
-                if next == goal {
-                    var path = [goal]
-                    var cursor = goal
-                    while cursor != start {
-                        // Every discovered non-start cell has one recorded predecessor.
-                        cursor = parent[cursor]!
-                        path.append(cursor)
-                    }
-                    return .path(path.reversed())
-                }
-                queue.append(next)
-            }
-        }
-        return .unreachable
+        var search = Search(start: start, goal: goal)
+        return search.advance(in: self, budget: maximumExpansions)
     }
 }
 
@@ -160,14 +149,20 @@ public struct SectorWalkability: Sendable {
         guard portals.count <= WorldSectorManifest.maximumSeamsPerSector,
               let tile = WalkabilityTile(version: version, width: width, height: height, walkable: walkable)
         else { return nil }
-        for cell in portals.values {
-            guard (0..<width).contains(cell.x), (0..<height).contains(cell.y),
-                  cell.x == 0 || cell.x == width - 1 || cell.y == 0 || cell.y == height - 1,
-                  walkable[cell.y * width + cell.x] else { return nil }
-        }
+        guard portals.values.allSatisfy(tile.usablePortal) else { return nil }
         self.tile = tile
         self.portals = portals
         regions = tile.connectedRegions()
+    }
+
+    /// Share the exact local connectivity used by an NPC. Publish a new
+    /// sector generation when the grid or its portal bindings change.
+    public init?(grid: NPCNavigationGrid, portals: [WorldSectorSeam: Cell]) {
+        guard portals.count <= WorldSectorManifest.maximumSeamsPerSector,
+              portals.values.allSatisfy(grid.tile.usablePortal) else { return nil }
+        tile = grid.tile
+        regions = grid.regions
+        self.portals = portals
     }
 
     public struct Sector: Equatable, Sendable {

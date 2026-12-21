@@ -235,6 +235,11 @@ extension WalkabilityTileTests {
 
 extension WalkabilityTileTests {
     func testDisconnectedDistrictCanExitAndReturnByAnotherPortal() throws {
+        try checkBypass(geometry: false)
+        try checkBypass(geometry: true)
+    }
+
+    private func checkBypass(geometry: Bool) throws {
         typealias Grid = SectorWalkability
         typealias Generation = WorldSectorGeneration<Int, Int, Grid>
         typealias Window = WorldSectorWindow<UInt64, Generation>
@@ -248,8 +253,17 @@ extension WalkabilityTileTests {
             let seams = [1,2].map { WorldSectorSeam(id: UInt64($0), neighborSectorID: 3 - request.id) }
             let manifest = try WorldSectorManifest(sectorID: request.id, generationID: 1, origin: request.origin,
                                                     localBounds: bounds, residentBytes: 256, seams: seams)
-            let grid = try XCTUnwrap(Grid(version: 1, width: 3, height: 1,
-                walkable: [true, request.id == 2, true], portals: [seams[0]: .zero, seams[1]: [2,0]]))
+            let portals: [WorldSectorSeam: Grid.Cell] = [seams[0]: .zero, seams[1]: [2,0]]
+            let grid: Grid
+            if geometry {
+                let wall = Bounds([0.45, -0.1], [0.55, 0.1])
+                let local = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 3, height: 1,
+                    origin: .zero, spacing: 1, clearance: 0.1, obstacles: request.id == 1 ? [wall] : [], blockers: []))
+                grid = try XCTUnwrap(Grid(grid: local, portals: portals))
+            } else {
+                grid = try XCTUnwrap(Grid(version: 1, width: 3, height: 1,
+                    walkable: [true, request.id == 2, true], portals: portals))
+            }
             return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 0),
                 collision: .init(manifest: manifest, payload: 0), walkability: .init(manifest: manifest, payload: grid))
         }
