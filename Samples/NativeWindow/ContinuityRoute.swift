@@ -231,8 +231,9 @@ final class ContinuityRoute {
         let entity = try RouteEntity(start: Self.base.offset(by: [1, -0.375, -5.75])!)
         for tick in 1...32 {
             guard try runtime.advance(clock: &clock, elapsedSeconds: 1.0 / 60).fixedSteps == 1 else { throw RenderError.resources }
+            try await assets.updatePrefetch(runtime, tick: tick, next: 1 - Int(active.manifest.sectorID))
+            guard active.render.payload === assets.required else { throw RouteResidency.Failure.leak }
             if tick == 8 {
-                try await assets.checkPressure(runtime)
                 let prior = assets.ledger.snapshot.currentEstimatedByteCount
                 let replacement = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                     width: width, height: height, residencyBudget: targets.residencyBudget)
@@ -375,6 +376,7 @@ final class ContinuityRoute {
             }
             previous = raw
         }
+        try assets.verifyPressure()
         try presentation?.verifySnapshotRoute()
         try history.verify()
         try motion.verify()
@@ -423,7 +425,8 @@ extension ContinuityRoute {
     private enum StartupFault: Error { case injected }
 
     static func sessions(visible: Bool, preview: Bool = false, checkpoint: RouteCheckpoint.Mode? = nil, export: Bool = false,
-                         room: URL? = nil, soak: RouteSoak? = nil, fourK: Route4KCheck? = nil) async throws {
+                         room: URL? = nil, soak: RouteSoak? = nil, fourK: Route4KCheck? = nil,
+                         observeSystemPressure: Bool = false) async throws {
         let visual = checkpoint == nil && room == nil ? try RouteVisualCheck(export: export) : nil
         var mismatches = Set<String>()
         let owner = RuntimeSession<ContinuityRoute>()
@@ -469,7 +472,7 @@ extension ContinuityRoute {
             var retained: EngineResourceHandle<SceneSnapshotRenderTargetSet>?
             do {
                 let residency = RouteResidency()
-                try await residency.load(runtime: runtime)
+                try await residency.load(runtime: runtime, observeSystem: visible || observeSystemPressure)
                 let route = try owner.start {
                     guard let collision = lane.withLock({ $0 }), let assets = meshes.withLock({ $0 })
                     else { throw RenderError.resources }
@@ -549,11 +552,8 @@ extension ContinuityRoute {
 extension ContinuityRoute {
     /// Replace the immutable mesh table as a generation, never mutate buffers in use.
     func switchSector(_ index: Int, origin: WorldPosition, snapshot: RenderSceneSnapshot, corrupt: Bool) async throws {
-        let job = try runtime.submitJob(estimatedMemoryBytes: 4 << 20) { [ledger = assets.ledger] in
-            if corrupt { _ = try StaticMeshPack.decode(Data("{".utf8)) }
-            return try RouteResidency.decode(index, ledger: ledger)
-        }
-        let next = try Self.sector(await job.value(), index: index, generation: active.manifest.generationID + 1)
+        let candidate = try await assets.candidate(index, corrupt: corrupt, runtime: runtime)
+        let next = try Self.sector(candidate, index: index, generation: active.manifest.generationID + 1)
         let lane = try Self.lane(origin, center: next.collision.payload)
         let asset = next.render.payload
         let priorScene = try await draw(snapshot, display: false)
@@ -600,8 +600,7 @@ extension ContinuityRoute {
         frameOrigin = origin
         (collision, floor) = lane
         renderer = replacement
-        assets.prefetch = assets.required
-        assets.required = asset
+        assets.commit(asset)
         event.signaledValue = 1
         try old.waitUntilCompleted()
         guard old.status == .completed, Data(bytes: copy.contents(), count: bytes) == before,

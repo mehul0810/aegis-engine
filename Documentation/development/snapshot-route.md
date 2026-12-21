@@ -41,10 +41,39 @@ diagnostic samples. Crash containment and long-duration stability remain open.
 
 The required bundled lane, optional prefetch, generic renderer, overlapping
 target generations and readback staging/retirement share a 64 MiB estimate
-limit. At tick eight the route drops the optional 4096-byte reservation,
-checks required identity and recovers the prefetch. Both debug sessions
-peaked at 15,672,144 estimated bytes and ended with zero leases. This is
-scripted shedding. No OS pressure delivery or physical memory claim is made.
+limit. The sample keeps one optional pack for the opposite sector. It uses
+`StaticMeshPack.readOptionalResident` with a fresh, single-owner decision
+from `ResourcePressurePolicy`. Check the full 4 MiB decode peak on the worker
+before file access. A stale, future, insufficient or deferred grant returns
+`nil`. The ledger still decides actual admission and charges 4,096 bytes
+after a valid decode. The grant is advice, not a reservation. Partition a
+shared decision before dispatching concurrent loads.
+
+Run `aegis-demo --snapshot-route-check --offscreen --system-pressure` to
+exercise native pressure monitoring without presenting a window. It does
+not induce pressure. Each session reports 33 sample observations including
+startup. Unknown means no system event has arrived. Elevated counts samples
+with an active system signal, including repeated readings of a sticky level.
+These counts cannot establish how many events occurred.
+
+The native window samples `NativeResourcePressureMonitor` with the shared
+ledger and macOS pressure events. A quiet system can leave pressure unknown
+and speculative work deferred. The low, warning and critical ledger marks
+are 40, 48 and 56 MiB. Recovery requires two fresh low samples and 50 ms
+since escalation. A grant expires after 50 ms. Required crossings can load
+directly even if prefetch is deferred. A corrupt reimport must still fail
+validation without replacing the active generation or losing a cached pack.
+
+Offscreen verification uses the same ledger with scripted system levels
+and a 60 Hz clock. A warning at tick 4 evicts only the optional pack.
+Missing telemetry at tick 5 blocks recovery. Normal samples at ticks 6
+and 7 restore the pack for the outbound crossing. A malformed optional
+refresh at tick 9 leaves the active sector usable. Retry at tick 11.
+Critical pressure at
+ticks 23–25 forces the return crossing to decode on demand. Require two
+trims, one cache hit, one required decode and zero outstanding leases per
+session. This does not establish real macOS pressure delivery or physical
+memory reclamation.
 
 Frame retirement, runtime shutdown and the last Metal reference release
 can happen at different times. After stopping admission and dropping owned
@@ -60,9 +89,12 @@ The snapshot cannot prevent later admission or certify physical GPU release.
 
 ## Bounded jobs
 
-The session uses one worker and two pending slots. A held worker makes the
-required and optional asset requests contend. A fourth submission must fail
-with queueFull. Cancel the queued prefetch, then decode it on retry. Each of
+The session uses one worker and two pending slots. A held worker queues a
+required read and a cancellation probe with the same job budget as a prefetch.
+A fourth submission must fail with queueFull. Cancel the probe before it runs.
+Only an optional grant can start a speculative read. Missing, corrupt or
+oversized optional assets delay retry by two ticks. The required loader
+still reports the underlying error if the crossing needs that pack. Each of
 32 fixed ticks submits one velocity integration and checks its absolute result
 against the analytic path. Teardown requires zero queued or running jobs and
 zero reserved job bytes. This does not measure throughput.

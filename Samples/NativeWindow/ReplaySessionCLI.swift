@@ -144,7 +144,7 @@ enum ReplaySessionCLI {
         do {
             let residency = RouteResidency()
             ledger = residency.ledger
-            try await residency.load(runtime: runtime)
+            try await residency.load(runtime: runtime, observeSystem: preview)
             let route = try ContinuityRoute(visible: preview, preview: true, runtime: runtime,
                 lane: ContinuityRoute.lane(ContinuityRoute.base), meshes: SnapshotLabScene.makeMeshes(), assets: residency)
             defer {

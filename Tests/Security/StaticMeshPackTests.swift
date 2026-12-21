@@ -66,6 +66,48 @@ final class StaticMeshPackTests: XCTestCase {
         XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
     }
 
+    func testOptionalDecodeChecksPeakAndFreshnessBeforeReadingAndStillEnforcesLedger() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let peak = 4 << 20
+        let budget = ResourceResidencyBudget(limits: try XCTUnwrap(.init(
+            maximumDecodePeakEstimatedBytes: peak, maximumStagingEstimatedBytes: 0,
+            maximumResidentEstimatedBytes: 4096, maximumInFlightRetirementEstimatedBytes: 0,
+            maximumTotalEstimatedBytes: peak, maximumTotalLogicalBytes: 4096, maximumLiveLeaseCount: 2)))
+        var policy = ResourcePressurePolicy(configuration: try XCTUnwrap(.init(
+            budgetLimits: budget.limits, engineEstimateThresholds: XCTUnwrap(.init(
+                lowWaterBytes: 100, warningBytes: 200, criticalBytes: 300)),
+            maximumOptionalAdmissionEstimatedBytes: UInt64(peak), maximumResidencyReductionEstimatedBytes: 4096,
+            minimumRecoverySamples: 2, recoveryCooldownNanoseconds: 1)))
+        let grant = policy.evaluate(.init(residency: budget.snapshot, systemPressure: .normal,
+                                          monotonicTimeNanoseconds: 10))
+        func load(_ decision: ResourcePressurePolicy.Decision, _ now: UInt64) throws -> StaticMeshPack.ResidentMesh? {
+            try StaticMeshPack.readOptionalResident(from: file, budget: budget, estimatedDecodePeakBytes: peak,
+                estimatedResidentBytes: 4096, pressure: decision, atMonotonicTimeNanoseconds: now,
+                maximumSampleAgeNanoseconds: 5)
+        }
+        // No file yet. Stale, future, insufficient and critical grants must not touch it.
+        XCTAssertNil(try load(grant, 9))
+        XCTAssertNil(try load(grant, 16))
+        XCTAssertNil(try load(grant.limitingOptionalAdmission(to: UInt64(peak - 1)), 10))
+        let critical = policy.evaluate(.init(residency: budget.snapshot, systemPressure: .critical,
+                                             monotonicTimeNanoseconds: 11))
+        XCTAssertNil(try load(critical, 11))
+        XCTAssertEqual(budget.snapshot.peakLiveLeaseCount, 0)
+        let held = try budget.admit(XCTUnwrap(.init(logicalByteCount: 0, estimatedByteCount: 1)), to: .resident)
+        XCTAssertThrowsError(try load(grant, 15)) {
+            XCTAssertEqual($0 as? ResourceResidencyBudgetError,
+                           .totalEstimatedBudgetExceeded(requiredEstimatedByteCount: peak + 1, limit: peak))
+        }
+        XCTAssertTrue(budget.release(held))
+        try Data("bad".utf8).write(to: file)
+        XCTAssertThrowsError(try load(grant, 15)) { XCTAssertEqual($0 as? StaticMeshPackError, .malformed) }
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+        try bytes().write(to: file)
+        XCTAssertEqual(try load(grant, 15)?.mesh.vertices.count, 3)
+        XCTAssertEqual(budget.snapshot.liveLeaseCount, 0)
+    }
+
     func testResidentMeshUsesOneLeaseAndDenialPreservesThePriorOwner() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

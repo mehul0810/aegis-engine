@@ -51,6 +51,24 @@ public enum StaticMeshPack {
         }
     }
 
+    /// Apply one owner's optional grant on the loader, before opening the file.
+    /// Use the sample's monotonic clock domain. Supply a separate grant per
+    /// concurrent load. Nil means deferred. Actual ledger and read errors throw.
+    public static func readOptionalResident(from url: URL, budget: ResourceResidencyBudget,
+                                            estimatedDecodePeakBytes: Int, estimatedResidentBytes: Int,
+                                            pressure: ResourcePressurePolicy.Decision,
+                                            atMonotonicTimeNanoseconds now: UInt64,
+                                            maximumSampleAgeNanoseconds: UInt64) throws -> ResidentMesh? {
+        guard estimatedResidentBytes > 0, estimatedResidentBytes <= estimatedDecodePeakBytes else {
+            throw StaticMeshPackDecodeBudgetError.invalidEstimate
+        }
+        guard pressure.isFresh(at: now, maximumAgeNanoseconds: maximumSampleAgeNanoseconds),
+              case let .allow(limit) = pressure.optionalAdmission,
+              UInt64(estimatedDecodePeakBytes) <= limit else { return nil }
+        return try readResident(from: url, budget: budget, estimatedDecodePeakBytes: estimatedDecodePeakBytes,
+                                estimatedResidentBytes: estimatedResidentBytes)
+    }
+
     /// Transfer one decode reservation directly to CPU residency, without a release gap.
     /// Supply a peak that covers the decoded output and a resident estimate covering
     /// at least the mesh's logical payload. These are estimates, not allocation limits.
