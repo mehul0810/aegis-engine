@@ -138,11 +138,16 @@ enum LivingWorldCheck {
 
     private static func simulate(reverse: Bool) throws -> ([ReplayStateCheckpoint], WorldStatePage, NPCDecision) {
         let cells = try path()
-        guard var mind = NPCDecision(memoryCapacity: 2, memoryTicks: 10, sightRadius: 6, cosHalfFOV: 0)
+        guard let initial = NPCDecision(memoryCapacity: 2, memoryTicks: 10, sightRadius: 6, cosHalfFOV: 0),
+              let grid = NPCNavigationGrid(revision: 1, width: 6, height: 1,
+                                           walkable: Array(repeating: true, count: 6), blockers: [])
         else { throw Failure.setup }
         var roster = try PopulationRoster(capacity: 2, maximumPerCell: 2, maximumChanges: 2)
         let people: [PopulationRoster.Member] = [.init(id: 1, cell: 1), .init(id: 2, cell: 2)]
         try roster.apply(tick: 0, spawning: reverse ? people.reversed() : people)
+        var actors = Dictionary(uniqueKeysWithValues: people.map { ($0.id, initial) })
+        var batch = NPCDecisionBatch()
+        var vehicleCleared = false
         let routine = try PopulationRoutine(period: 24, entries: [.init(start: 0, action: 1),
                                                                  .init(start: 6, action: 2)])
         guard let dry = EnvironmentWeather(windXCentimetersPerSecond: 0, windZCentimetersPerSecond: 0,
@@ -182,11 +187,36 @@ enum LivingWorldCheck {
             let calls: [NPCDecision.Stimulus] = [
                 .init(id: 4, cell: [3, 0], visible: false, hearingRadius: 4, strength: 0.75),
                 .init(id: 5, cell: [1, 0], visible: true, hearingRadius: 0, strength: 1)]
-            let perception = try mind.advance(tick: tick, observer: [progress, 0], facing: [1, 0],
-                stimuli: tick == 1 ? (reverse ? Array(calls.reversed()) : calls) : [],
-                grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in false },
-                utility: { memory, _ in memory.strength })
-            guard perception.attention?.id == 4, perception.attention?.observedAt == 1 else { throw Failure.state }
+            if tick == 3 {
+                guard vehicleCleared else { throw Failure.route }
+                try roster.apply(tick: tick, despawning: [2])
+                actors.removeValue(forKey: 2)
+            }
+            let report = try batch.advance(tick: tick, actors: &actors,
+                maximumSearches: 1, maximumExpansions: 1, input: { actor in
+                    guard roster.cell(of: actor) != nil else { throw Failure.state }
+                    if actor == 2 {
+                        let exit = NPCDecision.Stimulus(id: 6, cell: [3, 0], visible: true,
+                                                        hearingRadius: 0, strength: 1)
+                        return .init(observer: [2, 0], facing: [1, 0],
+                                     stimuli: tick == 1 ? [exit] : [], grid: grid)
+                    }
+                    // Suspend the walker's investigation during the shelter trip.
+                    return .init(observer: [progress, 0], facing: [1, 0],
+                                 stimuli: tick == 1 ? (reverse ? Array(calls.reversed()) : calls) : [],
+                                 grid: tick <= 2 ? grid : nil)
+                }, hasLineOfSight: { actor, _, _ in actor == 2 },
+                utility: { _, memory, _ in memory.strength })
+            guard let perception = report.decisions[1], perception.attention?.id == 4,
+                  perception.attention?.observedAt == 1,
+                  report.searches == (tick <= 2 ? 1 : 0), report.expansions == (tick <= 2 ? 1 : 0),
+                  perception.route == (tick <= 2 ? .deferred : .unavailable)
+            else { throw Failure.state }
+            if tick == 1 {
+                guard report.decisions[2]?.route == .deferred else { throw Failure.route }
+            } else if tick == 2 {
+                vehicleCleared = report.decisions[2]?.route == .path([[2, 0], [3, 0]])
+            } else if report.decisions[2] != nil { throw Failure.state }
             let sample = weather.sample(elapsedMilliseconds: tick * 1000).weather
             guard street.advance(weather: sample, exposure: 1, seconds: 1),
                   floor.advance(weather: sample, exposure: 0, seconds: 1),
@@ -206,7 +236,6 @@ enum LivingWorldCheck {
                     maxSpeed: 1, horizon: 1, neighbors: [.init(id: 2, position: [1, 0], velocity: .zero, radius: 0.6)])
                 guard case let .velocity(v) = avoidance, v != [1, 0] else { throw Failure.conflict }
             }
-            if tick == 3 { try roster.apply(tick: tick, despawning: [2]) }
             guard track.advance(seconds: 1) else { throw Failure.state }
             if action == 3 && (held.first?.agent == 1 || progress >= 4) {
                 progress += 1
@@ -239,6 +268,7 @@ enum LivingWorldCheck {
         try page.set(entity: 3, cell: 3, value: 1)
         try page.enqueue(id: 1, tick: 10, entity: 3, value: 0)
         try page.enqueue(id: 2, tick: 10, entity: 1, value: 4)
+        guard let mind = actors[1], actors.count == 1 else { throw Failure.state }
         return (observations, page, mind)
     }
 

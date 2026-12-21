@@ -41,6 +41,14 @@
       "scope": "Development-only CLI and AppKit launcher for bounded synthetic checks and exact replay comparisons."
     },
     {
+      "topic": "Shared NPC navigation benchmark",
+      "status": "Implemented",
+      "entry": "Benchmarks/Simulation/NPCSearch.swift",
+      "tests": "Tests/Unit/NPCDecisionBatchTests.swift",
+      "docs": "Documentation/development/living-world.md",
+      "scope": "Compares bounded group scheduling with direct decisions on the same 64-actor CPU workload."
+    },
+    {
       "topic": "Core job backlog benchmark",
       "status": "Implemented",
       "entry": "Benchmarks/CPU/job-backlog.py",
@@ -288,11 +296,6 @@
       "entry": "Scripts/report-physical-mac-captures.py",
       "roadmap": "ROADMAP.md#pending-production-work",
       "notes": "Memory capture reporting and selected residency samples exist outside this placeholder; representative production residency remains unverified."
-    },
-    "Benchmarks/Simulation": {
-      "status": "Implemented elsewhere",
-      "entry": "Benchmarks/GPU/main.swift",
-      "notes": "The benchmark executable runs selected simulation routes alongside render workloads; no separate simulation benchmark target exists."
     },
     "Benchmarks/Streaming": {
       "status": "Implemented elsewhere",

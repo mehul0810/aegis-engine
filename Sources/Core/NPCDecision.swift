@@ -161,6 +161,17 @@ public struct NPCDecision: Sendable {
         stimuli: [Stimulus], grid: NPCNavigationGrid?, routeExpansionBudget: UInt,
         hasLineOfSight: (Cell, Cell) -> Bool,
         utility: (Memory, UInt64) -> Double) throws -> Result {
+        try measuredAdvance(tick: tick, observer: observer, facing: facing, stimuli: stimuli,
+            grid: grid, routeExpansionBudget: routeExpansionBudget, hasLineOfSight: hasLineOfSight,
+            utility: utility).result
+    }
+
+    // nil means no search was issued. A trivial or invalid route can cost
+    // zero expansions while still consuming one search slot.
+    mutating func measuredAdvance(tick: UInt64, observer: Cell, facing: SIMD2<Double>,
+        stimuli: [Stimulus], grid: NPCNavigationGrid?, routeExpansionBudget: UInt,
+        hasLineOfSight: (Cell, Cell) -> Bool,
+        utility: (Memory, UInt64) -> Double) throws -> (result: Result, expansions: UInt?) {
         let forwardLength = (facing.x * facing.x + facing.y * facing.y).squareRoot()
         guard Self.valid(observer), facing.x.isFinite, facing.y.isFinite,
               forwardLength.isFinite, forwardLength > 0.000001, stimuli.count <= 64,
@@ -217,6 +228,7 @@ public struct NPCDecision: Sendable {
         var nextGoal = routeGoal
         var nextRevision = routeRevision
         var nextSearch = search
+        var expansions: UInt?
         let route: Route
         if let goal = choice?.cell, let grid {
             if nextGoal != goal || nextRevision != grid.revision {
@@ -231,7 +243,10 @@ public struct NPCDecision: Sendable {
                 if nextSearch?.start != observer || nextSearch?.goal != goal {
                     nextSearch = WalkabilityTile.Search(start: observer, goal: goal)
                 }
-                switch nextSearch!.advance(in: grid.tile, budget: routeExpansionBudget) {
+                let before = nextSearch!.expansions
+                let outcome = nextSearch!.advance(in: grid.tile, budget: routeExpansionBudget)
+                expansions = nextSearch!.expansions - before
+                switch outcome {
                 case .path(let found): nextPath = found; nextSearch = nil; route = .path(found)
                 case .outOfBudget: route = .deferred
                 case .outsideTile, .unreachable: nextSearch = nil; route = .unreachable
@@ -249,7 +264,7 @@ public struct NPCDecision: Sendable {
         routeGoal = nextGoal
         routeRevision = nextRevision
         search = nextSearch
-        return Result(attention: choice, route: route, sightChecks: sightChecks)
+        return (Result(attention: choice, route: route, sightChecks: sightChecks), expansions)
     }
 
     private static func valid(_ cell: Cell) -> Bool {

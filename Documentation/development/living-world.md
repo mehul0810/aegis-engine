@@ -82,3 +82,64 @@ nothing about reachability. Retrying with unchanged inputs and limits makes
 no progress. The caller budgets searches across actors, validates effects
 and replans from current observations. This does not persist task cursors,
 model relationships or qualify population-scale scheduling.
+
+### Sharing navigation work
+
+[NPCDecisionBatch](../../Sources/Core/NPCDecisionBatch.swift) advances a
+game-selected group of up to 64 active minds. Use a compact dictionary
+with capacity at most 256. Rebuild a sparse group outside the tick before
+retrying. This bounds iteration and rollback storage. Give one serial owner the batch
+and the ID-to-mind dictionary. Keep both for the next tick. Remove a mind
+when its actor leaves and never recycle an old mind for a new identity. Stage
+roster changes with the group if both must commit together. The batch holds
+only a tick and a service cursor. The cursor is transient and is not included
+in a world page. Restoring knowledge starts fresh navigation searches.
+
+Use the game's relevance selection before submission. Each submitted mind
+still senses up to 64 stimuli and scores at most 32 memories, including
+while deferred. Supply bounded, side-effect-free input, visibility and
+utility callbacks. Cap each group at 64 searches and 4,096 total grid
+expansions per tick or choose smaller limits. Divide those budgets across
+groups if they share a frame limit. Iterate returned decisions by sorted ID
+when applying ordered effects. The report counts actual searches and
+expansions. A cached route spends neither. A search at its destination still
+costs a search slot. Zero in either budget permits sensing and cache reuse
+but no new search. Rejection rolls back the group and allows same-tick retry.
+
+Search starts after the last served stable ID and wraps. With stable
+membership and both budgets positive, a continuously requesting actor gets
+service within one rotation. This bounds waiting for service, not arrival
+time. Changing the grid revision or start can discard a frontier. The
+64-actor regression requires everyone to finish a three-expansion route in
+192 ticks at one expansion per tick.
+
+The crossing admits one search and one expansion per tick. The walker
+starts first. The driver's remembered exit must become reachable on tick 2
+before clearance on tick 3. Shelter suspends navigation without erasing the
+call. The driver leaves the group. No scheduler state is needed at the
+tick 8 checkpoint because the walker is alone and has no active search.
+
+### Matched search probe
+
+After the release build above, run from the repository root on macOS.
+This probe needs the SwiftPM layout with the AegisCore module and
+`libAegisCore.a` in the release binary directory.
+
+```sh
+work="$(mktemp -d)" &&
+bin="$(swift build -c release --show-bin-path)" &&
+swiftc -O -swift-version 6 -I "$bin" -L "$bin" -lAegisCore \
+  Benchmarks/Simulation/NPCSearch.swift -o "$work/npc-search" &&
+/usr/bin/time -l "$work/npc-search"
+```
+
+One warmup pair precedes ten alternating pairs. Columns are pair, mode,
+p50, p95, p99 and maximum nanoseconds per 64-actor tick. Both modes must
+observe every tick and finish the same 15-edge paths on ticks 193 through
+256. Each tick permits one search of up to four expansions. Direct calls
+use a precomputed service order. Shared calls must discover the same order
+and report the actual work. Timings cover decisions and table publication,
+excluding the result comparison. For this local diagnostic manually check each
+trial p95 below 10 ms and the whole probe below 64 MiB peak RSS. These
+limits catch gross regressions. They do not establish frame headroom,
+scene-scale pathfinding capacity or a production hardware profile.

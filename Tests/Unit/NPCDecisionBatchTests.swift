@@ -1,0 +1,96 @@
+import AegisCore
+import XCTest
+
+final class NPCDecisionBatchTests: XCTestCase {
+    typealias Actors = [UInt64: NPCDecision]
+
+    private func group(_ count: Int) throws -> Actors {
+        let actor = try XCTUnwrap(NPCDecision(memoryCapacity: 1, memoryTicks: 512,
+                                               sightRadius: 6, cosHalfFOV: 0))
+        return Dictionary(uniqueKeysWithValues: (0..<count).map { (UInt64($0), actor) })
+    }
+
+    private func run(_ batch: inout NPCDecisionBatch, _ actors: inout Actors, _ tick: UInt64,
+                     searches: Int = 1, expansions: UInt = 1, invalid: UInt64? = nil,
+                     revision: UInt64 = 1, goal: (UInt64) -> Int = { _ in 3 }) throws -> NPCDecisionBatch.Report {
+        let grid = try XCTUnwrap(NPCNavigationGrid(revision: revision, width: 4, height: 1,
+                                                    walkable: [true, true, true, true], blockers: []))
+        return try batch.advance(tick: tick, actors: &actors, maximumSearches: searches,
+            maximumExpansions: expansions, input: { id in
+                let target = NPCDecision.Stimulus(id: 42, cell: [goal(id), 0], visible: true,
+                                                   hearingRadius: 0, strength: 1)
+                return .init(observer: .zero, facing: [1, 0], stimuli: [target], grid: grid)
+            }, hasLineOfSight: { _, _, _ in true }, utility: { id, _, _ in id == invalid ? .nan : 1 })
+    }
+
+    func testSaturationRotatesAndPreservesEveryFrontier() throws {
+        var actors = try group(64)
+        var batch = NPCDecisionBatch()
+        let path: NPCDecision.Route = .path([[0, 0], [1, 0], [2, 0], [3, 0]])
+        for tick: UInt64 in 1...192 {
+            let report = try run(&batch, &actors, tick)
+            XCTAssertEqual(report.searches, 1)
+            XCTAssertEqual(report.expansions, 1)
+            XCTAssertEqual(report.decisions.count, 64)
+            for (id, decision) in report.decisions {
+                XCTAssertEqual(decision.route, tick > 128 + id ? path : .deferred)
+                XCTAssertEqual(decision.attention?.observedAt, tick)
+            }
+        }
+        let cached = try run(&batch, &actors, 193)
+        XCTAssertEqual(cached.searches, 0)
+        XCTAssertEqual(cached.expansions, 0)
+    }
+
+    func testAtomicRejectionRestoresActorMemoryFrontierAndCursor() throws {
+        var actors = try group(3)
+        var batch = NPCDecisionBatch()
+        _ = try run(&batch, &actors, 1, expansions: 2)
+        let before = actors.mapValues { $0.knowledge(in: 1) }
+        XCTAssertThrowsError(try run(&batch, &actors, 2, searches: 3, expansions: 6, invalid: 0))
+        XCTAssertEqual(actors.mapValues { $0.knowledge(in: 1) }, before)
+        let retry = try run(&batch, &actors, 2, expansions: 2)
+        XCTAssertEqual(retry.expansions, 2)
+        XCTAssertEqual(retry.decisions[1]?.route, .deferred)
+        actors.removeValue(forKey: 1)
+        let afterRemoval = try run(&batch, &actors, 3, searches: 2, expansions: 4)
+        XCTAssertEqual(afterRemoval.searches, 2)
+        XCTAssertEqual(afterRemoval.expansions, 4)
+        XCTAssertNil(afterRemoval.decisions[1])
+        XCTAssertThrowsError(try run(&batch, &actors, 3))
+    }
+
+    func testZeroCostSearchConsumesSlotAndRevisionInvalidatesCachedPaths() throws {
+        var actors = try group(3)
+        var batch = NPCDecisionBatch()
+        let first = try run(&batch, &actors, 1, expansions: 4, goal: { Int($0) })
+        XCTAssertEqual(first.searches, 1)
+        XCTAssertEqual(first.expansions, 0)
+        XCTAssertEqual(first.decisions[1]?.route, .deferred)
+        let next = try run(&batch, &actors, 2, searches: 2, expansions: 3, goal: { Int($0) })
+        XCTAssertEqual(next.expansions, 3)
+        XCTAssertEqual(next.searches, 2)
+        XCTAssertEqual(next.decisions[2]?.route, .path([[0, 0], [1, 0], [2, 0]]))
+        let paused = try run(&batch, &actors, 3, expansions: 0, revision: 2, goal: { Int($0) })
+        XCTAssertTrue(paused.decisions.values.allSatisfy { $0.route == .deferred })
+        XCTAssertEqual(paused.searches, 0)
+    }
+
+    func testLimitsRejectBeforeSensingAndAllowSameTickRetry() throws {
+        var batch = NPCDecisionBatch()
+        var sparse = Actors(minimumCapacity: 4096)
+        sparse[0] = try group(1)[0]
+        XCTAssertThrowsError(try run(&batch, &sparse, 1))
+        XCTAssertNil(sparse[0]?.knowledge(in: 1))
+        var actors = try group(65)
+        XCTAssertThrowsError(try run(&batch, &actors, 1))
+        actors.removeValue(forKey: 64)
+        XCTAssertThrowsError(try run(&batch, &actors, 1, searches: 65))
+        XCTAssertThrowsError(try run(&batch, &actors, 1, expansions: .max))
+        let valid = try run(&batch, &actors, 1, searches: 64, expansions: 4096)
+        XCTAssertEqual(valid.searches, 64)
+        XCTAssertEqual(valid.expansions, 192)
+        actors.removeAll()
+        XCTAssertTrue(try run(&batch, &actors, 2).decisions.isEmpty)
+    }
+}
