@@ -113,14 +113,18 @@ public struct IntersectionControl: Sendable {
         return data
     }
 
+    private func checkpointSize(occupied: Int, waiting: Int) throws -> Int {
+        guard occupied <= min(capacity, 64), waiting <= capacity - occupied else { throw Failure.invalidRequest }
+        return 64 + 24 * (movements.count + occupied + waiting)
+    }
+
     /// Restore into an unused controller. Independently reconcile the occupied
     /// and waiting rosters from game state before resuming motion. Returned
     /// permits replace old clearance tokens and are not new admissions.
     public mutating func restoreCheckpoint(_ data: Data, junctionID: UInt64, tick: UInt64,
         occupied: [Request], waiting: [Request]) throws -> [Permit] {
         guard lastTick == nil else { throw Failure.invalidTick }
-        guard occupied.count <= min(capacity, 64), waiting.count <= capacity - occupied.count,
-              data.count == 64 + 24 * (movements.count + occupied.count + waiting.count) else {
+        guard data.count == (try checkpointSize(occupied: occupied.count, waiting: waiting.count)) else {
             throw Failure.invalidRequest
         }
         let expected = header(junctionID: junctionID, tick: tick, occupied: occupied.count, waiting: waiting.count)
@@ -271,8 +275,12 @@ public struct IntersectionControl: Sendable {
         active += admitted
         queue = waiting
         lastTick = tick
-        return Result(admitted: admitted, active: active, waiting: waiting.map(\.agent),
-                      overdue: waiting.filter { tick - $0.since >= maximumWaitTicks }.map(\.agent))
+        return report(tick: tick, admitted: admitted)
+    }
+
+    private func report(tick: UInt64, admitted: [Permit]) -> Result {
+        Result(admitted: admitted, active: active, waiting: queue.map(\.agent),
+               overdue: queue.filter { tick - $0.since >= maximumWaitTicks }.map(\.agent))
     }
 }
 
@@ -324,6 +332,64 @@ extension IntersectionControl {
             self.departure = departure
             self.downstream = try fresh(downstream)
             self.receiving = receiving
+        }
+
+        /// Independently reconstructed membership from the same world generation.
+        public struct Roster: Sendable {
+            let occupied: [Request]
+            let waiting: [Request]
+
+            public init(occupied: [Request] = [], waiting: [Request] = []) {
+                self.occupied = occupied
+                self.waiting = waiting
+            }
+        }
+
+        private func header(linkID: UInt64) -> Data {
+            var data = Data("AEGLNK01".utf8)
+            IntersectionControl.append(linkID, departure, receiving, to: &data)
+            return data
+        }
+
+        /// The link ID identifies the ordered pair and its storage geometry.
+        public func checkpoint(linkID: UInt64, tick: UInt64) throws -> Data {
+            var data = header(linkID: linkID)
+            data.append(try upstream.checkpoint(junctionID: 0, tick: tick))
+            data.append(try downstream.checkpoint(junctionID: 1, tick: tick))
+            return data
+        }
+
+        /// Restore both gates together. No admissions or transfers are replayed.
+        public mutating func restoreCheckpoint(_ data: Data, linkID: UInt64, tick: UInt64,
+            upstream first: Roster, downstream last: Roster) throws -> Report {
+            guard upstream.lastTick == nil, downstream.lastTick == nil else { throw Failure.invalidTick }
+            let a = try upstream.checkpointSize(occupied: first.occupied.count, waiting: first.waiting.count)
+            let b = try downstream.checkpointSize(occupied: last.occupied.count, waiting: last.waiting.count)
+            let expected = header(linkID: linkID)
+            guard data.count == expected.count + a + b, data.starts(with: expected)
+            else { throw Failure.invalidConfiguration }
+
+            var source = upstream
+            var destination = downstream
+            _ = try source.restoreCheckpoint(data.dropFirst(expected.count).prefix(a), junctionID: 0,
+                tick: tick, occupied: first.occupied, waiting: first.waiting)
+            _ = try destination.restoreCheckpoint(data.suffix(b), junctionID: 1,
+                tick: tick, occupied: last.occupied, waiting: last.waiting)
+
+            let receivers = last.occupied + last.waiting
+            let all = first.occupied + first.waiting + receivers
+            let incoming = receivers.filter { $0.movement == receiving }
+            let holders = first.occupied.filter { $0.movement == departure } + incoming
+            // Even a tick-zero departure needs a later tick to reach the private lane.
+            guard !destination.queue.contains(where: { $0.movement.id == receiving && $0.since == 0 }),
+                  !destination.active.contains(where: { $0.movement == receiving && $0.tick == 0 }),
+                  Set(all.map(\.agent)).count == all.count, holders.count <= 1,
+                  receivers.count - incoming.count < destination.capacity else { throw Failure.invalidRequest }
+            upstream = source
+            downstream = destination
+            return Report(upstream: source.report(tick: tick, admitted: []),
+                          downstream: destination.report(tick: tick, admitted: []),
+                          reservedBy: holders.first?.agent, transferred: nil)
         }
 
         /// A vehicle owns the link from departure admission through downstream

@@ -280,6 +280,20 @@ enum LivingWorldCheck {
             first = report.upstream.active
             last = report.downstream.active
             if let id = report.transferred { transfers.append(id) }
+            if reverse && tick == 3 {
+                let bytes = try link.checkpoint(linkID: 1, tick: tick)
+                var fresh = try Gate.Link(upstream: gate(), departure: 1, downstream: gate(), receiving: 1)
+                let resumed = try fresh.restoreCheckpoint(bytes, linkID: 1, tick: tick,
+                    upstream: .init(occupied: [.init(agent: 3, movement: 2)], waiting: [cars[1]]),
+                    downstream: .init(waiting: [cars[0]]))
+                guard resumed.reservedBy == 1, resumed.transferred == nil,
+                      resumed.upstream.admitted.isEmpty, resumed.downstream.admitted.isEmpty,
+                      resumed.upstream.overdue == [2], resumed.downstream.overdue.isEmpty,
+                      try fresh.checkpoint(linkID: 1, tick: tick) == bytes else { throw Failure.conflict }
+                link = fresh
+                first = resumed.upstream.active
+                last = resumed.downstream.active
+            }
             let expected: UInt64? = tick <= 6 ? 1 : ((8...9).contains(tick) ? 2 : nil)
             guard report.reservedBy == expected,
                   report.upstream.waiting == (tick < 8 ? [2] : []),

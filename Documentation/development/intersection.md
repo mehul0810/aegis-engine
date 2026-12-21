@@ -140,8 +140,8 @@ If either batch fails, both controllers stay at their previous tick.
 Correct the input and retry. A stalled vehicle keeps its reservation.
 Use overdue IDs to investigate and restore safe progress, never to revoke
 a permit. Each tick scans the two bounded rosters. This API covers a
-one-way pair without branching or cycles. It does not checkpoint a linked
-pair, verify storage geometry, or resolve physical gridlock.
+one-way pair without branching or cycles. It does not verify storage
+geometry or resolve physical gridlock.
 
 The [district check](living-world.md) runs two carts through a 2 m connector
 with a conflicting pedestrian and a blocked receiving junction. Both
@@ -157,3 +157,53 @@ finished identities every tick. No duplicate or lost agents are allowed.
 Require p95 under 10 ms for samples and admission together, excluding the
 oracle, and peak process RSS below 64 MiB. These scripted poses test queue
 recovery without measuring vehicle dynamics or presentation.
+
+### Restart with a reserved connector
+
+Use `link.checkpoint(linkID:tick:)` at a committed tick. Save the complete
+record alongside physical poses, routes, agent identities and signals in
+the same integrity-checked world generation. Assign a new link ID whenever
+the ordered junction pair, connector geometry or movement semantics change.
+
+Construct a fresh link and call
+`restoreCheckpoint(_:linkID:tick:upstream:downstream:)`. Supply a
+`Link.Roster` for each gate from independent world state. Include every
+agent in exactly one list. An approaching vehicle with a departure permit
+is occupied upstream. After transfer it waits or holds a permit downstream.
+A vehicle queued for departure does not own the connector. The receiving
+lane is private and can never have an arrival or admission at tick zero.
+
+Both gates must agree on the tick. Each must match its roster, configuration
+and capacity. The pair rejects duplicate identities, simultaneous holders
+and loss of the dedicated receiving slot. A failure leaves the fresh pair
+unused for retry. A success returns replacement active permits and current
+queue ages through the overdue lists. Discard previous clearance samples.
+No admission or transfer event fires on restore. Resume on a later tick.
+
+The v1 record begins with ASCII `AEGLNK01` and three big-endian UInt64
+values for link ID, departure movement and receiving movement. Two
+[junction records](#record-v1) follow in order, using local role IDs 0 and
+1. Their lengths come from the bounded movement tables and expected rosters.
+Maximum size is 15,520 bytes. The record alone cannot detect every change
+to a plausible timestamp or verify a body's position. Use the enclosing
+checkpoint store for integrity. See [ADR 0249](../adr/0249-linked-restart.md).
+
+The reversed district run restores at tick 3 with a pedestrian holding
+the first gate and a car waiting at the second. For separate processes
+use the [release probe](#release-probe) and new directories.
+
+```sh
+(
+  for walkers in 30 50; do
+    /usr/bin/time -l "$work/npc-search" --record-linked "$walkers" "$work/link-$walkers" &&
+    /usr/bin/time -l "$work/npc-search" --restore-linked "$walkers" "$work/link-$walkers" || exit 1
+  done
+)
+```
+
+Record at tick 7 with walker 6 occupying the first junction and the first
+car waiting since tick 2. Reconstruct membership from the fixture schedule.
+Require byte-identical re-encoding, no duplicate transfer, the first car
+overdue on tick 8, and the same drain ticks and resource ceilings as the
+uninterrupted pair. Loading and validating the record including re-encoding
+must take at most 50 ms. The fixture checks logical ownership only.

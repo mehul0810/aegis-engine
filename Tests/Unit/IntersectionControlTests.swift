@@ -19,6 +19,91 @@ final class IntersectionControlTests: XCTestCase {
         return try .init(permit: permit, exit: plane, center: [2, 0], forward: [1, 0], halfLength: 1, halfWidth: 0.5)
     }
 
+    func testLinkRestoresReservationAtEveryStageWithoutReplayingEvents() throws {
+        func pair() throws -> Control.Link {
+            try .init(upstream: junction(), departure: 1, downstream: junction(), receiving: 2)
+        }
+        let cars = [Request(agent: 8, movement: 1), Request(agent: 9, movement: 1)]
+        let receiving = Request(agent: 8, movement: 2)
+        var link = try pair()
+        let go = Control.Link.Input(green: [1])
+        let stop = Control.Link.Input(green: [])
+        let start = try link.advance(tick: 1, upstream: .init(green: [1], arrivals: cars), downstream: stop)
+        let original = try XCTUnwrap(start.upstream.active.first)
+        func restart(_ tick: UInt64, _ first: Control.Link.Roster, _ last: Control.Link.Roster) throws -> Control.Link.Report {
+            let data = try link.checkpoint(linkID: 71, tick: tick)
+            var fresh = try pair()
+            if tick == 4 || tick == 5 {
+                let impossible = data.dropLast(8) + Data(repeating: 0, count: 8)
+                XCTAssertThrowsError(try fresh.restoreCheckpoint(impossible, linkID: 71, tick: tick,
+                                                                upstream: first, downstream: last))
+            }
+            let restored = try fresh.restoreCheckpoint((Data([0]) + data).dropFirst(), linkID: 71, tick: tick,
+                                                       upstream: first, downstream: last)
+            XCTAssertEqual(try fresh.checkpoint(linkID: 71, tick: tick), data)
+            XCTAssertTrue(restored.upstream.admitted.isEmpty && restored.downstream.admitted.isEmpty)
+            XCTAssertNil(restored.transferred)
+            XCTAssertEqual(restored.reservedBy, 8)
+            XCTAssertThrowsError(try fresh.restoreCheckpoint(data, linkID: 71, tick: tick, upstream: first, downstream: last))
+            link = fresh
+            return restored
+        }
+        let approaching = try restart(1, .init(occupied: [cars[0]], waiting: [cars[1]]), .init())
+        let renewed = try XCTUnwrap(approaching.upstream.active.first)
+        XCTAssertNotEqual(original, renewed)
+        XCTAssertThrowsError(try link.advance(tick: 2, upstream: .init(green: [1], checking: [clear(original)]), downstream: stop))
+        let moved = try link.advance(tick: 2, upstream: .init(green: [1], checking: [clear(renewed)]), downstream: stop)
+        XCTAssertEqual(moved.transferred, 8)
+        _ = try link.advance(tick: 4, upstream: go, downstream: stop)
+        let waiting = Control.Link.Roster(waiting: [cars[1]])
+        let queued = try restart(4, waiting, .init(waiting: [receiving]))
+        XCTAssertEqual(queued.upstream.overdue, [9])
+        XCTAssertEqual(queued.downstream.overdue, [8])
+        let moving = try link.advance(tick: 5, upstream: go, downstream: .init(green: [2]))
+        let occupied = try restart(5, waiting, .init(occupied: [receiving]))
+        let old = try XCTUnwrap(moving.downstream.active.first)
+        let current = try XCTUnwrap(occupied.downstream.active.first)
+        XCTAssertEqual(current.tick, 5)
+        XCTAssertThrowsError(try link.advance(tick: 6, upstream: go, downstream: .init(green: [], checking: [clear(old)])))
+        let done = try link.advance(tick: 6, upstream: go, downstream: .init(green: [], checking: [clear(current)]))
+        XCTAssertNil(done.reservedBy)
+        XCTAssertEqual(try link.advance(tick: 7, upstream: go, downstream: stop).reservedBy, 9)
+    }
+
+    func testLinkRejectsMixedRecordsBeforePublishingEitherGate() throws {
+        var empty = try Control.Link(upstream: junction(), departure: 1, downstream: junction(capacity: 2), receiving: 2)
+        let source = Request(agent: 1, movement: 1)
+        let receiver = Request(agent: 2, movement: 2)
+        var valid = empty
+        _ = try valid.advance(tick: 5, upstream: .init(green: [1], arrivals: [source]), downstream: .init(green: []))
+        let bytes = try valid.checkpoint(linkID: 72, tick: 5)
+        let first = Control.Link.Roster(occupied: [source])
+        func restore(_ data: Data, _ last: [Request] = []) throws -> Control.Link.Report {
+            try empty.restoreCheckpoint(data, linkID: 72, tick: 5, upstream: first, downstream: .init(waiting: last))
+        }
+        for length in 0..<bytes.count { XCTAssertThrowsError(try restore(bytes.prefix(length))) }
+        XCTAssertThrowsError(try restore(bytes + Data([0])))
+        XCTAssertThrowsError(try restore(valid.checkpoint(linkID: 73, tick: 5)))
+        XCTAssertThrowsError(try restore(bytes, [receiver, receiver, receiver]))
+        // Each replacement gate is independently valid. The combination must fail.
+        func mixed(_ queue: [Request], tick: UInt64 = 5) throws -> Data {
+            var target = try junction(capacity: 2)
+            _ = try target.advance(tick: tick, green: [], arrivals: queue)
+            var original = try junction(capacity: 2)
+            _ = try original.advance(tick: 5, green: [])
+            let size = try original.checkpoint(junctionID: 1, tick: 5).count
+            return try bytes.dropLast(size) + target.checkpoint(junctionID: 1, tick: tick)
+        }
+        XCTAssertThrowsError(try restore(mixed([], tick: 4)))
+        let duplicate = [Request(agent: 1, movement: 3)]
+        let full = [Request(agent: 3, movement: 3), Request(agent: 4, movement: 3)]
+        for bad in [duplicate, [receiver], full] {
+            let wrong = try mixed(bad)
+            XCTAssertThrowsError(try restore(wrong, bad)) { XCTAssertEqual($0 as? Control.Failure, .invalidRequest) }
+        }
+        XCTAssertEqual(try restore(bytes).reservedBy, 1)
+    }
+
     func testLinkRejectsInvalidTopologyAndIsolatesReusedTemplates() throws {
         var source = try junction()
         let target = try junction()

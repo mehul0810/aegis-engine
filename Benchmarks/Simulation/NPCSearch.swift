@@ -235,7 +235,7 @@ func rotationTrial(reverse: Bool) throws -> (times: [UInt64], ready: [SIMD2<UInt
     return (samples.sorted(), ready)
 }
 
-func linkedTrial(pedestrians: UInt64, reverse: Bool) throws {
+func linkedTrial(pedestrians: UInt64, reverse: Bool, record: URL? = nil, restore: URL? = nil) throws {
     typealias Gate = IntersectionControl
     let invalid = Gate.Failure.invalidRequest
     let count = pedestrians + pedestrians / 2
@@ -263,7 +263,34 @@ func linkedTrial(pedestrians: UInt64, reverse: Bool) throws {
     var car = pedestrians + 1
     let end = count + 8
     let batch = reverse ? Array(arrivals.reversed()) : arrivals
-    for tick: UInt64 in 1...end {
+    // At tick 7 walkers 1...5 have left, 6 occupies the first gate and
+    // the first car has waited at the second gate since tick 2.
+    func resume(_ data: Data) throws -> (Gate.Link, [Gate.Permit]) {
+        var fresh = try Gate.Link(upstream: gate(), departure: 2, downstream: gate(), receiving: 2)
+        let queue = arrivals.filter { $0.agent > 6 && $0.agent != pedestrians + 1 }
+        let result = try fresh.restoreCheckpoint(data, linkID: 23, tick: 7,
+            upstream: .init(occupied: [.init(agent: 6, movement: 1)], waiting: queue),
+            downstream: .init(waiting: [.init(agent: pedestrians + 1, movement: 2)]))
+        let order = queue.filter { $0.movement == 2 } + queue.filter { $0.movement == 1 }
+        guard result.reservedBy == pedestrians + 1, result.transferred == nil,
+              result.upstream.active.first?.tick == 7, result.upstream.waiting == order.map(\.agent),
+              result.upstream.overdue == result.upstream.waiting, result.downstream.overdue.isEmpty,
+              result.upstream.admitted.isEmpty, result.downstream.admitted.isEmpty,
+              try fresh.checkpoint(linkID: 23, tick: 7) == data else { throw invalid }
+        return (fresh, result.upstream.active)
+    }
+    if let restore {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard let data = try CheckpointStore(directory: restore).load() else { throw invalid }
+        (link, first) = try resume(data)
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        print("restore_ns", elapsed)
+        guard elapsed <= 50_000_000 else { throw invalid }
+        finished = Set(1...5)
+        walker = 7
+        car = pedestrians + 2
+    }
+    for tick: UInt64 in (restore == nil ? 1 : 8)...end {
         let start = DispatchTime.now().uptimeNanoseconds
         let result = try link.advance(tick: tick,
             upstream: .init(green: [1, 2], arrivals: tick == 1 ? batch : [], checking: samples(first, exit: 4)),
@@ -291,10 +318,35 @@ func linkedTrial(pedestrians: UInt64, reverse: Bool) throws {
         let live = first.map(\.agent) + last.map(\.agent) + result.upstream.waiting + result.downstream.waiting
         guard Set(live).count == live.count, finished.isDisjoint(with: live),
               live.count + finished.count == Int(count) else { throw invalid }
+        if tick == 7, let record {
+            let bytes = try link.checkpoint(linkID: 23, tick: tick)
+            guard mkdir(record.path, 0o700) == 0 else { throw invalid }
+            try CheckpointStore(directory: record).save(bytes, validate: { _ = try resume($0) })
+        }
     }
     let p95 = times.sorted()[(times.count * 95 - 1) / 100]
     guard finished == Set(1...count), p95 < 10_000_000 else { throw invalid }
     print(reverse ? "reverse" : "forward", "agents", count, "drained_tick", end, "tick_p95_ns", p95)
+}
+
+if let mode = CommandLine.arguments.dropFirst().first, ["--record-linked", "--restore-linked"].contains(mode) {
+    guard CommandLine.arguments.count == 4, let count = UInt64(CommandLine.arguments[2]),
+          count == 30 || count == 50, !CommandLine.arguments[3].isEmpty else {
+        print("Expected 30 or 50 walkers and a checkpoint directory")
+        exit(1)
+    }
+    do {
+        let directory = URL(fileURLWithPath: CommandLine.arguments[3])
+        if mode == "--record-linked" {
+            try linkedTrial(pedestrians: count, reverse: true, record: directory)
+        } else {
+            try linkedTrial(pedestrians: count, reverse: false, restore: directory)
+        }
+        exit(0)
+    } catch {
+        print("Linked crossing checkpoint rejected")
+        exit(1)
+    }
 }
 
 if CommandLine.arguments.dropFirst().elementsEqual(["--linked-crossing"]) {
