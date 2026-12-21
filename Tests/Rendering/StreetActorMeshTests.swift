@@ -86,3 +86,115 @@ final class StreetActorMeshTests: XCTestCase {
         }
     }
 }
+
+extension StreetActorMeshTests {
+    func testPedestrianDeformationMatchesRigidReferenceThroughNativeSchedule() async throws {
+        try await MainActor.run {
+            guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+            let table = try Self.table()
+            let asset = try Self.marker([0, 1, 0])
+            let handle = SceneMeshResourceTable.Handle(rawValue: 7)
+            let rest = try XCTUnwrap(Skeleton.Transform())
+            let joint = Skeleton.Joint(id: 1, parentIndex: nil, restLocal: rest)
+            let rig = try XCTUnwrap(Skeleton(id: 1, joints: [joint], maximumJoints: 1))
+            let other = try XCTUnwrap(Skeleton(id: 2, joints: [joint], maximumJoints: 1))
+            let row = try XCTUnwrap(SkinBinding.Influences(jointIndices: .zero, weights: [1,0,0,0]))
+            let binding = try XCTUnwrap(SkinBinding(skeleton: rig, mesh: asset,
+                                                   influences: Array(repeating: row, count: asset.vertices.count)))
+            let count = NativeStreetPresentation.skinFrameCount
+            let shadow = try XCTUnwrap(StreetDirectionalShadow(center: [0,0,7], radius: 8))
+            var samples = 0
+            var pose = rig.restPose
+            @MainActor func presentation(_ slots: Int) -> NativeStreetPresentation {
+                let skin = StreetMeshSkin(handle: handle, binding: binding, framesInFlight: slots, budgetBytes: 4096)
+                return NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin,
+                    pose: { _ in samples += 1; return pose }, update: { _ in "" }, reset: { pose = rig.restPose })
+            }
+            @MainActor func host(_ feedback: NativeStreetPresentation) -> Application {
+                Application(layout: .testStreet, title: "", presentation: feedback, decoration: nil,
+                            pointLight: nil, directionalShadow: shadow)
+            }
+            XCTAssertThrowsError(try host(presentation(count - 1)).makeRenderer(device: device))
+            let feedback = presentation(count)
+            let renderer = try host(feedback).makeRenderer(device: device)
+            let alias = try XCTUnwrap(table.bindingStreetActors(vehicle: handle, pedestrian: handle))
+            XCTAssertThrowsError(try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                                    meshTable: alias, skin: feedback.pedestrianSkin))
+            let encoder = try NativeStreetPassEncoder(path: .directSDR, device: device, queue: renderer.queue)
+            let plan = try XCTUnwrap(OffscreenFramePlan(width: 256, height: 256, maximumBufferBytes: device.maxBufferLength,
+                                                      budgetBytes: 2 * 1024 * 1024))
+            var scene = StreetSimulation(layout: .testStreet).snapshot
+            @MainActor func draw(_ input: NativeStreetFrameInput, slot: Int = 0,
+                                 expected: NativeStreetPassEncoder.Outcome = .scene) throws -> Data {
+                let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+                let frame = try XCTUnwrap(NativeStreetFrameAttachments(pass: targets.makeScenePass(),
+                                                                       drawableTexture: targets.output, device: device))
+                let command = try XCTUnwrap(renderer.queue.makeCommandBuffer())
+                let result = encoder.encode(renderer: renderer, input: input, frame: frame, slot: slot,
+                                            command: command, elapsed: nil)
+                XCTAssertEqual(result, expected)
+                guard result == .scene else {
+                    renderer.abandonUnsubmittedSkin(command)
+                    return Data()
+                }
+                try targets.encodeReadback(command)
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(command.status, .completed)
+                return Data(bytes: targets.readback.contents(), count: targets.readback.length)
+            }
+            let rigid = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                           directionalShadow: shadow, meshTable: table)
+            let start = try draw(feedback.frame(scene))
+            XCTAssertEqual(start, try readStreetPixels(rigid, device: device, scene: scene))
+            _ = try draw(.gameplay(scene), expected: .rejected)
+            _ = try draw(.gameplay(scene, pose: other.restPose), expected: .rejected)
+            _ = try draw(feedback.frame(scene), slot: count, expected: .rejected)
+            var distant = scene
+            distant.player.position.x = 3000
+            _ = try draw(feedback.frame(distant), expected: .workOnly)
+            XCTAssertEqual(start, try draw(feedback.frame(scene)))
+            pose = try XCTUnwrap(rig.pose(localTransforms: [XCTUnwrap(Skeleton.Transform(translation: [-2,0,0]))]))
+            let shifted = try draw(feedback.frame(scene))
+            XCTAssertNotEqual(start, shifted)
+            let translated = try XCTUnwrap(SceneMesh(vertices: asset.vertices.map {
+                .init(position: $0.position - [2,0,0], normal: $0.normal)
+            }, indices: asset.indices, linearColor: [0,1,0]))
+            let oracle = try XCTUnwrap(SceneMeshResourceTable(table.entries.map {
+                .init(handle: $0.handle, mesh: $0.handle == handle ? translated : $0.mesh)
+            })?.bindingStreetActors(vehicle: .init(rawValue: 12), pedestrian: handle))
+            let reference = try StreetRenderer(device: device, color: .bgra8Unorm_srgb,
+                                               directionalShadow: shadow, meshTable: oracle)
+            XCTAssertEqual(shifted, try readStreetPixels(reference, device: device, scene: scene))
+            let beforeBoarding = samples
+            scene.driving = true
+            XCTAssertEqual(try draw(feedback.frame(scene)), try readStreetPixels(rigid, device: device, scene: scene))
+            XCTAssertEqual(samples, beforeBoarding)
+            scene.driving = false
+            XCTAssertEqual(shifted, try draw(feedback.frame(scene), slot: count - 1))
+            feedback.reset()
+            renderer.resetCamera()
+            XCTAssertEqual(start, try draw(feedback.frame(scene)))
+
+            let proxy = try XCTUnwrap(CameraVisibilityProxy(lower: [-0.3,0,-0.2], upper: [0.3,1.8,0.2]))
+            let options = StreetCameraContinuityOptions(proxy: proxy, anticipation: 6.5, speed: 6,
+                                                        diagnosticsEnabled: true)
+            let traced = try StreetRenderer(device: device, color: .bgra8Unorm_srgb, cameraContinuity: options,
+                                            meshTable: table, skin: feedback.pedestrianSkin)
+            let targets = try StreetOffscreenBindings.allocate(plan: plan, device: device)
+            func trace(_ pose: Skeleton.Pose) throws {
+                let command = try XCTUnwrap(traced.queue.makeCommandBuffer())
+                let result = try traced.encodeSkinned(scene: scene, pose: pose, slot: 0, aspect: 1,
+                                                      pass: targets.makeScenePass(), command: command, elapsed: 0)
+                command.commit()
+                command.waitUntilCompleted()
+                XCTAssertEqual(result, .sceneEncoded)
+            }
+            try trace(rig.restPose)
+            try trace(rig.restPose)
+            XCTAssertNotNil(traced.cameraDiagnostic)
+            XCTAssertThrowsError(try trace(other.restPose))
+            XCTAssertNil(traced.cameraDiagnostic)
+        }
+    }
+}

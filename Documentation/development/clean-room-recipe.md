@@ -170,9 +170,28 @@ driving. Decoration stays at the world origin. Both colour and directional
 shadow passes use the same placements. Use the bounded street layout (local
 coordinates within ±1024 m, footprint dimensions 1–256 m, at most 64 buildings
 and eight interiors). These limits apply to this sample renderer only.
-Keep the registration fixed. Explicit scene streaming, skinned poses and
-the box-specific motion diagnostic are separate paths. Geometry replacement
+Keep the registration fixed. Explicit scene streaming and the box-specific
+motion diagnostic are separate paths. Geometry replacement
 does not change collision, steering, camera or checkpoint state.
+
+Engine revisions with the pedestrian pose overload also support one
+game-owned skin. Bind a dedicated pedestrian handle and matching mesh in
+`StreetMeshSkin`. Use `NativeStreetPresentation.skinFrameCount` slots and
+budget for the immutable inputs plus one palette and output per slot.
+Supply the skin and a pose callback to `NativeStreetPresentation`. Use
+`onStep` to advance game animation from each accepted simulation snapshot,
+including catch-up steps. Direct users can observe the same steps with
+`StreetSimulation.advance(elapsed:controls:onStep:)`. The host
+samples after the feedback update on foot, skips sampling while driving
+and calls the game's reset callback on restart. Invalid poses reject the
+frame. No previous pose or rigid substitute is drawn.
+
+For direct drawing pass the same table and skin to the renderer. On foot
+call `encodeSkinned(scene:pose:slot:aspect:pass:command:elapsed:)` on its
+queue. Submit even a deformation-only result to retire work, present only
+a scene result, and reuse the slot after completion. While driving use
+the ordinary scene encoder. The same deformed vertices feed directional
+shadows and colour. This path does not produce skinned motion history.
 
 ### Inspect the four stages
 

@@ -219,8 +219,13 @@ public final class StreetRenderer {
         if streetActors != nil && !StreetGeometryBudget.supports(layout) {
             throw RenderError.badCommand("Street actors require a supported local street layout")
         }
-        if streetActors != nil && (enableMotionDiagnostics || skin != nil || meshTable?.allowsOffscreenReplacement == true) {
-            throw RenderError.badCommand("Street actors require fixed rigid resources without box motion diagnostics")
+        if let actors = streetActors {
+            guard !enableMotionDiagnostics, meshTable?.allowsOffscreenReplacement != true else {
+                throw RenderError.badCommand("Street actors require fixed resources without box motion diagnostics")
+            }
+            if let skin, skin.handle != actors.pedestrian || skin.handle == actors.vehicle {
+                throw RenderError.badCommand("Street skin requires a dedicated pedestrian mesh")
+            }
         }
         if let skin, meshTable?.entries.first(where: { $0.handle == skin.handle })?.mesh != skin.binding.mesh {
             throw RenderError.badCommand("Skin binding does not match the registered mesh")
@@ -960,6 +965,24 @@ public final class StreetRenderer {
                        command: command, raster: nil)
     }
 
+    /// Encode one on-foot gameplay frame with a game-supplied local pose.
+    /// Submit the command even for deformationOnly to retire its slot, but
+    /// present only sceneEncoded. While driving use encode(scene:...) instead.
+    public func encodeSkinned(scene: SceneSnapshot, pose: Skeleton.Pose, slot: Int, aspect: Float,
+                              pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer,
+                              elapsed: Float? = nil) throws -> StreetSkinSubmissionResult {
+        cameraDiagnostic = nil
+        guard streetActors != nil, let skinnedMesh, !scene.driving, aspect.isFinite, aspect > 0,
+              Self.hasCompatibleRenderTargets(pass, colorFormat: colorPixelFormat) else {
+            throw RenderError.badCommand("Invalid pedestrian skin submission")
+        }
+        let output = try skinnedMesh.pass.encode(pose: pose, slot: slot, command: command)
+        let encoded = encodeImpl(input: .street(scene), aspect: aspect, pass: pass, command: command,
+                                 elapsed: elapsed, motionDiagnostic: nil, referenceRasterTransform: nil,
+                                 skinOutput: output)
+        return encoded ? .sceneEncoded : .deformationOnly
+    }
+
     /// Serial reference for measuring jitter on the same deformation and camera.
     package func encodeSkinRasterReference(snapshot: BoxSceneSnapshot, pose: Skeleton.Pose, slot: Int,
                                             pass: MTLRenderPassDescriptor, command: any MTLCommandBuffer,
@@ -1083,6 +1106,7 @@ public final class StreetRenderer {
         let meshPlacements: [BoxSceneSnapshot.MeshPlacement]?
         switch input {
         case let .street(scene):
+            if streetActors != nil && skinnedMesh != nil && !scene.driving && skinOutput == nil { return false }
             let cameraView = next.resolve(scene: scene, aspect: aspect, elapsed: elapsed)
             cameraStatus = cameraView.status
             cameraDiagnostic = next.lastDiagnostic

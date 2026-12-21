@@ -4,6 +4,23 @@ import simd
 @testable import AegisCore
 
 final class EngineRuntimeTests: XCTestCase {
+    func testStreetStepObserverOnlySeesAcceptedMovement() {
+        var simulation = StreetSimulation(layout: .testStreet)
+        var control = simulation
+        let input = Controls(throttle: 1, steer: 0.2)
+        let dt = StreetSimulation.fixedStep
+        var observed: [SceneSnapshot] = []
+        for elapsed in [0, dt/2, dt/2, dt*2, 1] {
+            simulation.advance(elapsed: elapsed, controls: input) { observed.append($0) }
+        }
+        let expected = (0..<9).map { _ in
+            control.advance(elapsed: dt, controls: input)
+            return control.snapshot
+        }
+        XCTAssertEqual(observed, expected)
+        XCTAssertEqual(simulation.snapshot, control.snapshot)
+    }
+
     private final class MarkerResource {}
 
     // Access stays on the test's lifecycle caller, including synchronous subsystem hooks.

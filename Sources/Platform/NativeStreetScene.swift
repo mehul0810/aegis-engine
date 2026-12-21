@@ -358,7 +358,7 @@ public final class NativeStreetSceneSession {
 }
 
 package enum NativeStreetFrameInput {
-    case gameplay(SceneSnapshot)
+    case gameplay(SceneSnapshot, pose: Skeleton.Pose? = nil)
     case explicit(BoxSceneSnapshot, routeFrameID: UInt64? = nil)
     case skinned(BoxSceneSnapshot, Skeleton.Pose, routeFrameID: UInt64? = nil)
 
@@ -370,6 +370,7 @@ package enum NativeStreetFrameInput {
     }
 
     var usesSkin: Bool {
+        if case .gameplay(_, .some) = self { return true }
         if case .skinned = self { return true }
         return false
     }

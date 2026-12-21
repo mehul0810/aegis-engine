@@ -149,7 +149,14 @@ package final class NativeStreetPassEncoder {
             switch pass {
             case .scene:
                 switch input {
-                case let .gameplay(scene):
+                case let .gameplay(scene, .some(pose)):
+                    guard let result = try? renderer.encodeSkinned(scene: scene, pose: pose, slot: slot,
+                                                                   aspect: frame.aspect, pass: scenePass,
+                                                                   command: command, elapsed: elapsed)
+                    else { return .rejected }
+                    if result == .deformationOnly { return .workOnly }
+                    acquiredSkin = true
+                case let .gameplay(scene, nil):
                     guard renderer.encode(scene: scene, aspect: frame.aspect, pass: scenePass, command: command,
                                           elapsed: elapsed) else { return .rejected }
                 case let .explicit(snapshot, _):

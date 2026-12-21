@@ -203,7 +203,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             submissionClock.reset()
             lastDriving = nil
         }
-        simulation.advance(elapsed: dt, controls: input)
+        simulation.advance(elapsed: dt, controls: input) { presentation?.onStep?($0) }
         // Clear one-shot buttons even if two independent presses arrive on adjacent render frames.
         simulation.advance(elapsed: 0, controls: Controls())
         self.simulation = simulation
@@ -220,7 +220,7 @@ private final class Driver: NSObject, MTKViewDelegate {
             view.window?.title = "\(title)   |   \(stage)   |   WASD / arrows · E enter/exit"
             displayedStage = stage
         }
-        return .gameplay(scene)
+        return presentation?.frame(scene) ?? .gameplay(scene)
     }
 
     func draw(in view: MTKView) {
@@ -549,6 +549,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let actors = presentation?.actorMeshes, explicitScene != nil || actors.streetActors == nil {
             throw RenderError.badCommand("Bind both street actors and use the simulation scene")
         }
+        if let skin = presentation?.pedestrianSkin, skin.framesInFlight != NativeFrameSubmissions.capacity {
+            throw RenderError.badCommand("Pedestrian skin must cover the native frame slots")
+        }
         let meshTable = explicitScene.map { scene in
             scene.meshStreaming == nil && scene.manualMeshPreview == nil
                 ? scene.meshTable : scene.meshTable.enablingOffscreenReplacement()
@@ -558,7 +561,8 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
                            cameraContinuity: cameraContinuity, instancedMaterials: instancedMaterials,
                            frontageMaterial: frontageMaterial, directionalShadow: directionalShadow,
                            environment: environment, diffuseProbe: diffuseProbe,
-                           staticFrustumCulling: staticFrustumCulling, meshTable: meshTable, skin: explicitScene?.skin)
+                           staticFrustumCulling: staticFrustumCulling, meshTable: meshTable,
+                           skin: explicitScene?.skin ?? presentation?.pedestrianSkin)
     }
 
     /// The native window and headless tests use the same startup and resource ownership.
@@ -795,6 +799,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
 @MainActor
 public struct NativeStreetPresentation {
     let actorMeshes: SceneMeshResourceTable?
+    public static var skinFrameCount: Int { NativeFrameSubmissions.capacity }
+    let pedestrianSkin: StreetMeshSkin?
+    let onStep: (@MainActor (SceneSnapshot) -> Void)?
+    private let pose: (@MainActor (SceneSnapshot) -> Skeleton.Pose)?
     let update: @MainActor (SceneSnapshot) -> String
     let reset: @MainActor () -> Void
 
@@ -807,8 +815,30 @@ public struct NativeStreetPresentation {
     public init(actorMeshes: SceneMeshResourceTable?, update: @escaping @MainActor (SceneSnapshot) -> String,
                 reset: @escaping @MainActor () -> Void) {
         self.actorMeshes = actorMeshes
+        pedestrianSkin = nil
+        onStep = nil
+        pose = nil
         self.update = update
         self.reset = reset
+    }
+
+    /// Sample after update on foot only. Use skinFrameCount for the skin's
+    /// framesInFlight and reset any game-owned animation state in reset.
+    public init(actorMeshes: SceneMeshResourceTable, pedestrianSkin: StreetMeshSkin,
+                onStep: (@MainActor (SceneSnapshot) -> Void)? = nil,
+                pose: @escaping @MainActor (SceneSnapshot) -> Skeleton.Pose,
+                update: @escaping @MainActor (SceneSnapshot) -> String,
+                reset: @escaping @MainActor () -> Void) {
+        self.actorMeshes = actorMeshes
+        self.pedestrianSkin = pedestrianSkin
+        self.onStep = onStep
+        self.pose = pose
+        self.update = update
+        self.reset = reset
+    }
+
+    @MainActor func frame(_ scene: SceneSnapshot) -> NativeStreetFrameInput {
+        .gameplay(scene, pose: scene.driving ? nil : pose?(scene))
     }
 }
 

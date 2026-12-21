@@ -134,6 +134,12 @@ public struct StreetSimulation: Sendable {
 
     /// Fixed simulation rate; excessive elapsed time is dropped rather than replaying an unbounded backlog.
     public mutating func advance(elapsed: Double, controls: Controls) {
+        advance(elapsed: elapsed, controls: controls, onStep: { _ in })
+    }
+
+    /// Observe each accepted step after movement, including intermediate
+    /// catch-up steps. Dropped time and render-only updates emit nothing.
+    public mutating func advance(elapsed: Double, controls: Controls, onStep: (SceneSnapshot) -> Void) {
         guard let clockAdvance = try? runtime.advance(clock: &clock, elapsedSeconds: elapsed) else { return }
         guard clockAdvance.status == .advanced else { return }
         pendingInteract = pendingInteract || (controls.interact && !interactWasDown)
@@ -141,6 +147,7 @@ public struct StreetSimulation: Sendable {
         for _ in 0..<clockAdvance.fixedSteps {
             step(controls: controls, interact: pendingInteract)
             pendingInteract = false
+            onStep(snapshot)
         }
     }
 
