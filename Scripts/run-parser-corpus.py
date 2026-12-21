@@ -20,6 +20,7 @@ SUMMARY_PATTERN = re.compile(
 )
 
 SUITES = (
+    {"format": "World state group", "parserEdition": "v1", "testSuite": "WorldStateGroupTests"},
     {"format": "World state page", "parserEdition": "v1-v4", "testSuite": "WorldStatePageTests"},
     {
         "format": "SceneDocument JSON",

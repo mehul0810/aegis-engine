@@ -8,10 +8,13 @@ enum LivingWorldCheck {
     private typealias Grid = SectorWalkability
     private typealias Generation = WorldSectorGeneration<Int, Int, Grid>
     private typealias Window = WorldSectorWindow<UInt64, Generation>
-    private enum Failure: Error { case setup, route, conflict, state, storage }
+    private enum Failure: Error { case setup, route, conflict, state, storage, operation }
     private static let base = WorldPosition(meters: [1e12, 0, -1e12])!
 
-    private static func path(continuing page: WorldStatePage? = nil) throws -> [UInt64] {
+    private typealias Crossing = (UInt64, UInt64, UInt64) throws -> Void
+
+    private static func path(continuing page: WorldStatePage? = nil,
+                             onEntry: Crossing = { _, _, _ in }) throws -> [UInt64] {
         guard let bounds = WorldSectorLocalBounds(minimum: .zero, maximum: [2, 1, 1]),
               var window = Window(maximumSectors: 3, maximumSectorBytes: 512, maximumResidentBytes: 1536),
               let destination = base.offset(by: [5.5, 0, 0]) else { throw Failure.setup }
@@ -64,7 +67,7 @@ enum LivingWorldCheck {
                 loads.append(request.id)
                 return try load(request)
             }
-            try roundTrip(page, in: &window, summaries: summaries) { current, plan in
+            try roundTrip(page, in: &window, summaries: summaries, onEntry: onEntry) { current, plan in
                 do {
                     // A stale loader returns the adjacent sector. The walker must wait.
                     try current.reconcile(shifted, validate: Generation.matches) { _ in try load(requests[2]) }
@@ -90,7 +93,7 @@ enum LivingWorldCheck {
 
     /// Sector 3 is the shared conflict zone. The walker leaves it before the lane opens.
     private static func roundTrip(_ page: WorldStatePage, in window: inout Window, summaries: [Grid.Summary],
-                                  shift: (inout Window, Grid.Corridor) throws -> Void) throws {
+                                  onEntry: Crossing, shift: (inout Window, Grid.Corridor) throws -> Void) throws {
         guard let walker = page.deltas[1], walker == .init(cell: 2, value: 3),
               let drive = PlanarVehicleMotion.Configuration(forwardSpeedLimit: 1, reverseSpeedLimit: 1,
                 forwardAcceleration: 2, reverseAcceleration: 2, brakingAcceleration: 2,
@@ -150,6 +153,9 @@ enum LivingWorldCheck {
             let pedestrian = position.sector.id
             guard driving || x == 2.5, window.payload(for: lane) != nil,
                   lane != 3 || pedestrian != 3 else { throw Failure.conflict }
+            if pedestrian == 4, let prior = roster.cell(of: 1), prior != pedestrian {
+                try onEntry(tick, prior, pedestrian)
+            }
             let moves: [PopulationRoster.Member] = [.init(id: 1, cell: pedestrian), .init(id: 2, cell: lane)]
             try roster.apply(tick: tick, moving: moves.filter { roster.cell(of: $0.id) != $0.cell })
         }
@@ -163,6 +169,9 @@ enum LivingWorldCheck {
             for next in try steps(returning, index: index, from: position).dropFirst() {
                 tick += 1
                 let cell = next.sector.id
+                if position.sector.id == 4 && cell != 4 {
+                    try onEntry(tick, position.sector.id, cell)
+                }
                 if roster.cell(of: 1) != cell { try roster.apply(tick: tick, moving: [.init(id: 1, cell: cell)]) }
                 position = next
                 back.append(cell)
@@ -415,8 +424,74 @@ enum LivingWorldCheck {
         return result.attention?.id
     }
 
+    /// The source owns sectors 1–3. Sector 4 belongs to a second save region
+    /// using the same observation coordinates and portable event values.
+    private static func handoff(_ page: WorldStatePage, tick: UInt64, from: UInt64, to: UInt64,
+                                arguments: [String]) throws -> (WorldStateGroup, String) {
+        guard from == 3, to == 4, let target = try nextContact(page), target == 4 else { throw Failure.route }
+        var west = page
+        try west.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
+        try west.set(entity: 1, cell: from, value: 5)
+        let task = try west.beginActivity(for: 1, id: 2, goal: Response.resolved, target: target)
+        let travelling = try west.advanceActivity(task)
+        try west.enqueue(id: 5, tick: tick + 1, entity: 1, value: 7)
+        var east = WorldStatePage(region: 2, tick: tick)
+        try east.set(entity: 7, cell: to, value: 0)
+        try east.enqueue(id: 1, tick: tick + 1, entity: 7, value: 1)
+        let before = try WorldStateGroup([west, east])
+        var after = before
+        let remap = try after.transfer(entity: 1, from: west.region, to: east.region,
+                                       cell: to, observationSpace: page.region)
+        guard remap == [5: 2] else { throw Failure.state }
+        var report = "1 region transfer"
+        if arguments.first == "--record-transfer" || arguments.first == "--restore-transfer" {
+            let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            let recording = arguments[0] == "--record-transfer"
+            if recording && mkdir(directory.path, 0o700) != 0 { throw Failure.storage }
+            let store = try CheckpointStore(directory: directory)
+            if recording {
+                try before.save(to: store, replacing: nil)
+                try after.save(to: store, replacing: before)
+            }
+            guard var saved = try WorldStateGroup.load(from: store) else { throw Failure.storage }
+            if saved == before && !recording {
+                try saved.transfer(entity: 1, from: west.region, to: east.region,
+                                   cell: to, observationSpace: page.region)
+                report += " after fallback"
+            }
+            guard saved == after else { throw Failure.storage }
+            after = saved
+        }
+        guard let origin = after.pages[west.region], var arrival = after.pages[east.region],
+              origin.deltas[1] == nil, origin.actorStates[1] == nil, origin.knowledge[1] == nil,
+              origin.pending.isEmpty, arrival.deltas[1] == .init(cell: to, value: 5),
+              arrival.knowledge[1] == west.knowledge[1],
+              arrival.actorStates[1]?.relationships[target] == 1,
+              let resumed = arrival.actorStates[1]?.activity, resumed.region == east.region,
+              resumed.step == travelling.step, resumed.id == travelling.id, resumed.target == target
+        else { throw Failure.state }
+        // Catch up one event at a time. The pre-existing resident goes first.
+        guard try !arrival.advance(to: tick + 1, maximumEvents: 1, apply: { _, value in value + 1 }),
+              arrival.deltas[7]?.value == 1, arrival.deltas[1]?.value == 5,
+              try arrival.advance(to: tick + 1, maximumEvents: 1, apply: { event, _ in event.value }),
+              arrival.deltas[1]?.value == 7, arrival.pending.isEmpty else { throw Failure.state }
+        try arrival.finishActivity(resumed, relationship: 2)
+        guard arrival.actorStates[1]?.relationships[target] == 2 else { throw Failure.state }
+        return (try WorldStateGroup([origin, arrival]), report)
+    }
+
     static func run(_ arguments: [String]) throws {
-        guard arguments.isEmpty || (arguments.count == 2 && ["--record", "--record-resolved", "--restore"].contains(arguments[0])
+        do { try execute(arguments) }
+        catch let error as DemoArgumentsError { throw error }
+        catch let error as Failure { throw error }
+        catch is CocoaError { throw Failure.storage }
+        catch is CheckpointStore.Failure { throw Failure.storage }
+        catch { throw Failure.operation }
+    }
+
+    private static func execute(_ arguments: [String]) throws {
+        let modes = ["--record", "--record-resolved", "--restore", "--record-transfer", "--restore-transfer"]
+        guard arguments.isEmpty || (arguments.count == 2 && modes.contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
         let (trace, original, live) = try simulate(reverse: false)
         let (other, replay, reversedMind) = try simulate(reverse: true)
@@ -544,7 +619,31 @@ enum LivingWorldCheck {
             guard try nextContact(unknown) == 6 else { throw Failure.state }
             social = ", next contact 4 (control 6)"
         }
-        _ = try path(continuing: page)
+        var visiting: WorldStateGroup?
+        var returned = false
+        _ = try path(continuing: page) { tick, from, to in
+            guard !page.actorStates.isEmpty else { return }
+            if from == 3 && to == 4 {
+                guard visiting == nil else { throw Failure.state }
+                let (group, report) = try handoff(page, tick: tick, from: from, to: to, arguments: arguments)
+                visiting = group
+                social += ", " + report
+            } else {
+                guard from == 4, to == 3, !returned, var west = visiting?.pages[1],
+                      var east = visiting?.pages[2] else { throw Failure.state }
+                try west.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
+                try east.advance(to: tick, maximumEvents: 1) { _, _ in throw Failure.state }
+                var group = try WorldStateGroup([west, east])
+                try group.transfer(entity: 1, from: 2, to: 1, cell: to, observationSpace: page.region)
+                guard group.pages[2]?.deltas[1] == nil, group.pages[1]?.deltas[1] == .init(cell: to, value: 7),
+                      group.pages[1]?.actorStates[1]?.relationships[4] == 2,
+                      group.pages[1]?.actorStates[1]?.activity == nil,
+                      group.pages[1]?.knowledge[1] == page.knowledge[1] else { throw Failure.state }
+                returned = true
+                social += ", 1 return"
+            }
+        }
+        guard returned == !page.actorStates.isEmpty else { throw Failure.state }
         let count = page.lastIssuedID
         let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement, departed call dismissed"
         print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, 1 unloaded destination, \(report)\(social).")

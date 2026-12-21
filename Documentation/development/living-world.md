@@ -169,3 +169,24 @@ hears two fresh calls. Prior cooperation gives contact 4 priority. Clearing
 only that relationship on a copy must select contact 6. The numeric rule
 belongs to this sample. Earlier V3 saves retain their original response
 without introducing a relationship. V2 has no call. Restore is read-only.
+
+### Two-region crossing
+
+Use the release demo and fresh disposable parent from the first example.
+
+```sh
+"$demo" --living-world-check --record-transfer "$work/crossing" &&
+"$demo" --living-world-check --restore-transfer "$work/crossing"
+```
+
+The group covers sectors 1–3 in one region and sector 4 in another.
+At the actual outbound crossing, recording writes the pre-transfer and
+post-transfer generations. Restore checks the loaded group against the
+deterministic route. If the newest generation is truncated, restore must
+replay the handoff from the previous generation in memory and report
+`after fallback`. Restore never writes a repair. A complete generation
+retains one walker, its task, prior cooperation, observation timestamps and
+a remapped future event. The existing resident event executes first. The
+walker finishes its task, returns to its original owner and retains the
+updated relationship. The return is checked in memory. This fixture
+does not measure physical disk exhaustion or cross-directory recovery.

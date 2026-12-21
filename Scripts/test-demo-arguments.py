@@ -139,13 +139,18 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertIn("5 spatial cues", result.stdout)
                     self.assertIn("4 dormant events", result.stdout)
                     self.assertIn("1 unloaded destination", result.stdout)
+                    self.assertIn("1 return", result.stdout)
                     self.assertIn("next contact 4 (control 6)", result.stdout)
                     self.assertIn("1 remembered call, 1 acknowledgement, departed call dismissed", result.stdout)
                     self.assertIn("1 recovered load, 3 vehicle yield ticks", result.stdout)
                 else:
                     self.assertNotIn("passed", result.stdout)
                     self.assertNotIn(str(page), result.stderr)
+                    self.assertNotIn(page.name, result.stderr)
+                return result.stdout
 
+            check("--restore", 1)
+            check("--restore-transfer", 1)
             check("--record", 0)
             files = list(page.iterdir())
             self.assertEqual(len(files), 1)
@@ -167,6 +172,19 @@ class DemoArgumentsTest(unittest.TestCase):
             check("--record-resolved", 1)
             check("--restore", 0)
             self.assertEqual(completed.read_bytes(), resolved)
+
+            page = Path(folder) / "transfer"
+            check("--record-transfer", 0)
+            check("--record-transfer", 1)
+            self.assertIn("1 region transfer, 1 return", check("--restore-transfer", 0))
+            newest = page / "checkpoint-0"
+            published = newest.read_bytes()
+            newest.write_bytes(published[:-1])
+            self.assertIn("after fallback", check("--restore-transfer", 0))
+            self.assertEqual(newest.read_bytes(), published[:-1])
+            newest.write_bytes(published)
+            self.assertNotIn("fallback", check("--restore-transfer", 0))
+            check("--restore", 1)
 
     def replay_process(self, code, *args):
         result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)

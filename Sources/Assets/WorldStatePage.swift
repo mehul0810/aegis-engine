@@ -1,8 +1,8 @@
 import AegisCore
 import Foundation
 
-/// A bounded, caller-owned group of changed entities. Each page has an exclusive
-/// checkpoint directory. The consumer owns ID allocation and the meaning of each scalar.
+/// A bounded, caller-owned group of changed entities. Use an exclusive
+/// checkpoint directory per standalone page or WorldStateGroup. The consumer owns ID allocation and the meaning of each scalar.
 public struct WorldStatePage: Equatable, Sendable {
     public enum Failure: Error, Equatable { case capacity, invalid, wrongRegion }
 
@@ -185,7 +185,7 @@ public struct WorldStatePage: Equatable, Sendable {
 
     private static let v4 = Data("AEGWLD04".utf8)
 
-    private func encoded() -> Data {
+    func encoded() -> Data {
         var bytes = actorStates.isEmpty ? (knowledge.isEmpty ? Self.v2 : Self.v3) : Self.v4
         func write(_ word: UInt64) {
             withUnsafeBytes(of: word.bigEndian) { bytes.append(contentsOf: $0) }
@@ -239,7 +239,7 @@ public struct WorldStatePage: Equatable, Sendable {
         return bytes
     }
 
-    private static func decode(_ bytes: Data, region: UInt64) throws -> Self {
+    static func decode(_ bytes: Data, region: UInt64) throws -> Self {
         let legacy = bytes.starts(with: v1)
         let hasActors = bytes.starts(with: v4)
         let hasKnowledge = hasActors || bytes.starts(with: v3)
@@ -319,5 +319,54 @@ public struct WorldStatePage: Equatable, Sendable {
         }
         guard offset == bytes.endIndex else { throw Failure.invalid }
         return page
+    }
+}
+
+extension WorldStatePage {
+    /// Called only on staged copies. Future events join the destination's
+    /// queue after existing events at the same tick. Page IDs never migrate.
+    mutating func move(_ entity: UInt64, to destination: inout Self, cell: UInt64,
+                       space: UInt64) throws -> [UInt64: UInt64] {
+        guard region != destination.region, tick == destination.tick,
+              pending.first?.tick != tick, destination.pending.first?.tick != tick,
+              let delta = deltas[entity], destination.deltas[entity] == nil else { throw Failure.invalid }
+        try destination.set(entity: entity, cell: cell, value: delta.value)
+        if let retained = knowledge[entity] {
+            guard retained.space == space else { throw Failure.invalid }
+            guard destination.knowledge.count < Self.maximumObservers else { throw Failure.capacity }
+            destination.knowledge[entity] = retained
+        }
+        if var state = actorStates[entity] {
+            guard destination.actorStates.count < Self.maximumActorStates else { throw Failure.capacity }
+            if let task = state.activity {
+                state.activity = Activity(region: destination.region, actor: entity, id: task.id,
+                                          goal: task.goal, target: task.target, step: task.step)
+            }
+            destination.actorStates[entity] = state
+        }
+        let moving = pending.filter { $0.entity == entity }
+        guard moving.count <= Self.maximumPending - destination.pending.count,
+              UInt64(moving.count) <= UInt64.max - destination.lastIssuedID else { throw Failure.capacity }
+        var ids: [UInt64: UInt64] = [:]
+        if !moving.isEmpty {
+            var merged: [Event] = []
+            var index = 0
+            for event in moving {
+                while index < destination.pending.count && destination.pending[index].tick <= event.tick {
+                    merged.append(destination.pending[index])
+                    index += 1
+                }
+                destination.lastIssuedID += 1
+                ids[event.id] = destination.lastIssuedID
+                merged.append(Event(id: destination.lastIssuedID, tick: event.tick, entity: entity, value: event.value))
+            }
+            merged.append(contentsOf: destination.pending[index...])
+            destination.pending = merged
+            pending.removeAll { $0.entity == entity }
+        }
+        deltas[entity] = nil
+        knowledge[entity] = nil
+        actorStates[entity] = nil
+        return ids
     }
 }

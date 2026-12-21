@@ -131,3 +131,52 @@ task. Use `forgetRelationship` only for game-approved eviction. Completed
 actors retain their slots to reject replay. Partition additional identities
 into separate pages. Maximum payload is 65,440 bytes. Readers predating V4
 cannot consume this opt-in format. See [ADR 0228](../adr/0228-actor-progress.md).
+
+## Regional transfers
+
+Choose [WorldStateGroup](../../Sources/Assets/WorldStateGroup.swift) when
+several regions need one durable owner for a moving entity. Register 2–16
+distinct region pages with group-wide unique entity IDs. Use a new private
+directory for the whole group. Never keep publishing its members through
+standalone stores. Quiesce the previous owner during migration, verify the
+new save before switching and keep the prior save for rollback.
+
+```swift
+let initial = try WorldStateGroup([west, east])
+try initial.save(to: store, replacing: nil)  // only on first publication
+guard let current = try WorldStateGroup.load(from: store) else {
+    throw GameError.incompatibleState
+}
+var next = current
+let newIDs = try next.transfer(entity: actor, from: west.region, to: east.region,
+                               cell: arrivalCell, observationSpace: commonSpace)
+try next.save(to: store, replacing: current)
+```
+
+On load verify expected region IDs and game semantics before use. The game
+owns stable IDs, cell validity and event meanings. To run dormant updates,
+copy affected pages, advance them and construct a new group containing all
+regions. Use a single serialized owner. A save compares the last published
+payload with the expected prior snapshot and rejects changed membership,
+decreasing page ticks or decreasing event ID counters. This check cannot
+coordinate concurrent writers or distinguish byte-identical histories.
+Do not reenter the store from cancellation hooks.
+
+Transfer requires distinct regions at the same completed tick. Existing
+knowledge retains its timestamp and must use the declared shared space.
+Transfer only portable events. Destination events at the same tick run
+first, then transferred events in prior delivery order with new IDs. The
+old page's ID counter never decreases. Update references with the returned
+mapping. Cancel callbacks from the old owner on every crossing, including
+round trips where a token could become identical again. Refresh task tokens
+from the destination. Publish staged state and ID changes only after the
+whole save succeeds. On failure keep the previous group and retry from it.
+
+Group V1 begins with `AEGGRP01`, then a big-endian UInt64 count. Each
+entry in ascending region order has a UInt64 region ID, UInt64 byte length
+and the canonical V2–V4 page. Migrate standalone V1 through the page
+reader before constructing a group. The 65,536-byte payload cap includes 16
+header bytes and 16 bytes per member plus its page. Checkpoint framing
+adds 40 bytes per generation. Capacity refusal preserves the previous
+publication. Checksum failure can recover an entire earlier generation.
+An intact but invalid schema fails closed. See [ADR 0229](../adr/0229-region-group-publication.md).
