@@ -7,6 +7,7 @@ struct CoupeDriver {
     static let hub = Point(-0.37, 0.778, 0.238)
     static let axis = Point(0, -0.28, 0.96)
     static let radius: Float = 0.167
+    static let tubeRadius: Float = 0.018
     static let origin = Point(-0.37, -0.409, -0.21)
     static let facing = simd_quatf(angle: .pi, axis: [0, 1, 0])
     static let stops = -6...6
@@ -15,7 +16,9 @@ struct CoupeDriver {
 
     /// Express the contact frame in the figure's forward (-Z) coordinates.
     struct Arm {
-        let shoulder, elbow, wrist, rim, radial, tangent: Point
+        let shoulder, elbow, wrist: Point
+        let palm: Palm
+        let digits: [Digit]
         static let normal = CoupeDriver.facing.inverse.act(CoupeDriver.axis)
 
         init?(side: Float, radial: Point, rim: Point) {
@@ -28,9 +31,17 @@ struct CoupeDriver {
             self.shoulder = shoulder
             self.elbow = reach.joint
             self.wrist = reach.tip
-            self.rim = rim
-            self.radial = radial
-            tangent = simd_cross(Self.normal, radial)
+            palm = Palm(center: rim - Self.normal * 0.036 + radial * 0.009,
+                        tangent: simd_cross(Self.normal, radial), radial: radial)
+            guard let surface = RingContactSurface(radius: CoupeDriver.radius, tubeRadius: CoupeDriver.tubeRadius,
+                axis: Self.normal, radialReference: radial) else { return nil }
+            let center = CoupeDriver.facing.inverse.act(CoupeDriver.hub - CoupeDriver.origin)
+            var fingers = [Digit]()
+            for index in 0..<5 {
+                guard let digit = Digit(surface: surface, center: center, side: side, index: index) else { return nil }
+                fingers.append(digit)
+            }
+            digits = fingers
         }
     }
 
@@ -50,6 +61,11 @@ struct CoupeDriver {
     }
 
     static func verify() throws {
+        guard let neutral = CoupeDriver(stop: 0) else { throw InteractionSimulation.Failure.invalidFixture }
+        guard (try? neutral.checkDigits(neutral: neutral, offset: [0.005, 0, 0])) == nil else {
+            throw InteractionSimulation.Failure.verificationFailed
+        }
+        var gap: Float = 0, drift: Float = 0
         var previous: CoupeDriver?
         var worst: Float = 0
         for stop in stops {
@@ -57,7 +73,7 @@ struct CoupeDriver {
             for (index, arm) in pose.arms.enumerated() {
                 // Reconstruct a point on the rim from the solved wrist, without
                 // using the target position to compute the measured contact.
-                let pad = arm.wrist + Arm.normal * 0.095 - arm.radial * 0.01
+                let pad = arm.wrist + Arm.normal * 0.095 - arm.palm.radial * 0.01
                 let local = pose.rotation.inverse.act(origin + facing.act(pad) - hub)
                 let error = simd_distance(local, [index == 0 ? radius : -radius, 0, 0])
                 guard error <= 0.001, abs(simd_distance(arm.shoulder, arm.elbow) - 0.30) <= 0.001,
@@ -72,10 +88,14 @@ struct CoupeDriver {
                     }
                 }
             }
+            let result = try pose.checkDigits(neutral: neutral)
+            gap = max(gap, result.gap)
+            drift = max(drift, result.drift)
             previous = pose
         }
         guard Arm(side: 1, radial: [1, 0, 0], rim: [0, 0, -4]) == nil,
               CoupeDriver(stop: 7) == nil else { throw InteractionSimulation.Failure.verificationFailed }
+        print("Coupe digits", stops.count * 10, "max_contact_error_m", gap, "max_drift_m", drift)
         print("Coupe grip stops", stops.count, "max_anchor_error_m", worst)
     }
 }

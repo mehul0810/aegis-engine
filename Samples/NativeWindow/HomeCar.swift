@@ -317,29 +317,33 @@ extension HomeBuilder {
             triangle(.rust,origin+P(0.004,-0.004,0),origin-P(0.039,0.039,0),origin+P(-0.004,0.004,0))
         }
 
-        if includeSteeringWheel { steeringWheel(hub: CoupeDriver.hub) }
+        if includeSteeringWheel { steeringWheel(parked: true) }
         else { box(.charcoal,CoupeDriver.hub+[0,-0.031,0.107],[0.079,0.075,0.192]) }
     }
 
     // Keep the fixed column in the parked model's original draw order.
-    mutating func steeringWheel(hub: HomePoint) {
+    mutating func steeringWheel(parked: Bool) {
+        let hub = parked ? CoupeDriver.hub : .zero
         typealias P = HomePoint
         let axis = CoupeDriver.axis
         let up = simd_cross(axis, P(1,0,0))
+        // Finer moving rim for the passenger camera. Preserve the parked mesh.
+        let segments = parked ? 32 : 64
+        let sides = parked ? 5 : 12
         func rim(_ i: Int, _ j: Int) -> (P,P) {
-            let a = Float(i)*(Float.pi/16), b = Float(j)*(2 * Float.pi/5)
+            let a = Float(i)*(2 * Float.pi/Float(segments)), b = Float(j)*(2 * Float.pi/Float(sides))
             let radial = P(cos(a),0,0) + up*sin(a)
             let n = radial*cos(b) + axis*sin(b)
-            return (hub + radial*CoupeDriver.radius + n*0.018,n)
+            return (hub + radial*CoupeDriver.radius + n*CoupeDriver.tubeRadius,n)
         }
-        for i in 0..<32 {
-            for j in 0..<5 {
+        for i in 0..<segments {
+            for j in 0..<sides {
                 let a = rim(i,j), b = rim(i+1,j), c = rim(i+1,j+1), d = rim(i,j+1)
                 smooth(.tire,a.0,b.0,c.0,a.1,b.1,c.1)
                 smooth(.tire,a.0,c.0,d.0,a.1,c.1,d.1)
             }
         }
-        if hub != .zero { box(.charcoal,hub+[0,-0.031,0.107],[0.079,0.075,0.192]) }
+        if parked { box(.charcoal,hub+[0,-0.031,0.107],[0.079,0.075,0.192]) }
         box(.steel,hub,[0.324,0.035,0.02])
         box(.steel,hub-up*0.099,[0.029,0.141,0.057])
         box(.charcoal,hub,[0.128,0.098,0.067])

@@ -496,6 +496,12 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        digits = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe digits ")]
+        self.assertEqual(len(digits), 1)
+        self.assertEqual(int(digits[0][2]), 130)
+        for value in [digits[0][4], digits[0][6]]:
+            self.assertGreaterEqual(float(value), 0)
+            self.assertLessEqual(float(value), 0.001)
         grips = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe grip stops ")]
         self.assertEqual(len(grips), 1)
         self.assertEqual(int(grips[0][3]), 13)

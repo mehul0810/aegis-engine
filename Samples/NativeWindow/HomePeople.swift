@@ -48,12 +48,12 @@ extension HomeBuilder {
         // Signed offsets in metres along the radial and lengthwise axes.
         typealias Fold = (Int, Float) -> SIMD2<Float>
         func shape(_ finish: HomeFinish, _ count: Int, _ sections: [Section],
-                   along axis: Point = [0, 1, 0], capTop: Bool = true, followCurve: Bool = false,
+                   along axis: Point = [0, 1, 0], widthAxis: Point? = nil, capTop: Bool = true, followCurve: Bool = false,
                    tipRise: Float = 0, fold: Fold? = nil) {
             let up = simd_normalize(axis)
             let reference: Point = abs(up.z) < 0.95 ? [0, 0, 1] : [0, 1, 0]
             var tangentAxis = up
-            var right = simd_normalize(simd_cross(up, reference))
+            var right = widthAxis ?? simd_normalize(simd_cross(up, reference))
             var previous = [Point]()
             var previousNormals = [Point]()
             for (index, section) in sections.enumerated() {
@@ -298,25 +298,20 @@ extension HomeBuilder {
                 ], along: forearm)
             }
             if let arm {
-                // Curve the four fingers around the 18 mm rim section.
-                let r = arm.radial, n = CoupeDriver.Arm.normal, t = arm.tangent
-                let palm = arm.rim - n * 0.036 + r * 0.012
-                shape(.skin, 10, [(wrist - lower*0.07,0.027,0.024),
-                    (wrist,0.03,0.024), (palm,0.039,0.021),
-                    (palm + n*0.014 + r*0.008,0.036,0.016)], along: palm-wrist)
-                for finger in 0..<4 {
-                    let base = arm.rim + t * ((Float(finger)-1.5)*0.018)
-                    var rings = [Section]()
-                    for j in 0...6 {
-                        let angle = Float(j) * 0.67 - 1.22
-                        let center = base + (r*cos(angle) + n*sin(angle))*0.027
-                        rings.append((center,0.008,0.008))
+                // Seated pose has identity torso twist and unit scale.
+                typealias Palm = CoupeDriver.Palm
+                let palm = arm.palm.center, n = CoupeDriver.Arm.normal
+                shape(.skin, Palm.sides, [(wrist - lower*0.07,0.027,0.024),
+                    (wrist,0.03,0.024), (palm,Palm.width,Palm.depth),
+                    (arm.palm.end,Palm.width,Palm.depth)], along: n, widthAxis: arm.palm.tangent)
+                for digit in arm.digits {
+                    digit.triangles { a,b,c in
+                        smooth(.skin, a.point, b.point, c.point, a.normal, b.normal, c.normal)
                     }
-                    shape(.skin, 6, rings, along:r, followCurve:true, tipRise:0.004)
                 }
-                let thumb = arm.rim - r*0.028 + t*side*0.026
-                shape(.skin, 7, [(palm,0.016,0.015),(thumb-n*0.023,0.013,0.013),
-                      (thumb,0.009,0.01)], along:thumb-palm, followCurve:true, tipRise:0.004)
+                let thumb = arm.digits[4].base.point
+                shape(.skin, 8, [(palm,0.017,0.016), ((palm+thumb)*0.5 - n*0.008,0.014,0.013),
+                      (thumb,0.010,0.010)], along:thumb-palm)
                 continue
             }
             let direction = simd_normalize(lower)

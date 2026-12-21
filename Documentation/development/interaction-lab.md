@@ -74,6 +74,26 @@ Check all 26 wrist-derived rim anchors and the 0.30 m upper arms and
 steps to 40 mm. Reject an unreachable grip and out-of-range lock. Compare
 live axle steering with the selected lock within 0.001 radians.
 
+The public [RingContactSurface](../../Sources/Core/RingContactSurface.swift)
+describes a round rail in local metres. Supply a ring axis and a radial
+reference to choose the start of the grip. For a ring in the XY plane,
+positive travel from +X about +Z moves toward +Y. An angle of zero on the
+tube faces outward and π faces inward. Rotate and translate the local
+contact into the rig space. Invalid radii, ambiguous axes and out-of-range
+travel return `nil`.
+
+The coupe places four fingers around the outside and the thumb inside.
+At 13 steering stops the `Coupe digits` check transforms all ten digits
+back into wheel coordinates. For each digit, sample the same skin triangles
+used for drawing at vertices, edge midpoints and centroids. The minimum
+signed distance to the analytic 18 mm tube must lie within ±1 mm. Require
+at most 1 mm of vertex drift from neutral, fingers reaching the far side,
+opposed thumbs above the spokes and rejection of a 5 mm displaced grip.
+Each of the four finger bases must lie inside the palm’s final two rings
+with a 1 mm margin at both ends. A displaced base must fail.
+This samples the digit surfaces only. It cannot exclude intersections
+between samples, with the faceted spokes, with other digits or at the palm.
+
 `--snapshot-interaction-metal-check` renders ticks 30, 190 and 688 at
 640×360 with at most 32 instances. For each fixed camera and lighting
 setup, require over 1,000 changed pixels when removing the coupe and

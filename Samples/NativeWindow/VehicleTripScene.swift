@@ -48,7 +48,7 @@ struct VehicleTripScene {
         guard glass.count == 1 else { throw SnapshotLabSceneError.invalidFixture }
         meshes[meshes.count - 1].surface = .glazing(absorption: 0.32)
         var rim = HomeBuilder()
-        rim.steeringWheel(hub: .zero)
+        rim.steeringWheel(parked: false)
         steeringWheel = try rim.append(to: &meshes)
         for stop in CoupeDriver.stops {
             guard let driver = CoupeDriver(stop: stop) else { throw SnapshotLabSceneError.invalidFixture }

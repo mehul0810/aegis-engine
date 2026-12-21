@@ -73,6 +73,23 @@ and clamps targets outside the chain's reach. A parallel bend direction falls
 back to the original joint. The caller supplies terrain contacts
 and applies the resulting joint positions to its own deformation path.
 
+For contact with a circular rail, use
+[`RingContactSurface`](../../Sources/Core/RingContactSurface.swift).
+A rail of radius 0.2 m with an 18 mm tube can supply a pad target as follows.
+
+```swift
+if let rail = RingContactSurface(radius: 0.2, tubeRadius: 0.018,
+                                 axis: [0, 0, 1], radialReference: [1, 0, 0]),
+   let pad = rail.contact(arcMeters: 0.02, sectionRadians: .pi / 2) {
+    let padCenter = pad.position + pad.normal * 0.008
+    // Transform this center from rail coordinates to the rig before reaching.
+}
+```
+
+The [driving example](interaction-lab.md#replay-and-inspect) measures
+contact after rotating the rail. See [ADR 0254](../adr/0254-ring-contact-surface.md)
+for the geometric limits.
+
 [`MonotoneCubic.sample`](../../Sources/Core/MonotoneCubic.swift) is a separate
 position-key helper for uniformly spaced samples. Supply the neighboring keys
 and a segment progress in 0...1. It preserves the segment endpoints and bounds,
