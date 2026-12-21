@@ -1,3 +1,4 @@
+import AegisPhysicsBridge
 import Foundation
 import simd
 
@@ -70,6 +71,58 @@ public struct VehicleController: Sendable {
                                input: WheelDrivetrain.Input,
                                frictionAtContact: (PhysicsRayHit) throws -> Float,
                                lateralResistance: Float) throws -> Int {
+        let next = try prepare(in: world, chassis: chassis, seconds: seconds, input: input,
+                               frictionAtContact: frictionAtContact, lateralResistance: lateralResistance)
+        try world.applyPointImpulses(next.contacts, to: chassis)
+        wheels = next.wheels
+        return next.contacts.count
+    }
+
+    public static let maximumBatchCount = Int(AEGIS_PHYSICS_MAX_VEHICLE_BATCH)
+
+    public struct Entry: Sendable {
+        public let id: UInt64
+        public let chassis: PhysicsBody
+        public fileprivate(set) var controller: VehicleController
+        public var input: WheelDrivetrain.Input
+
+        public init(id: UInt64, chassis: PhysicsBody, controller: VehicleController, input: WheelDrivetrain.Input) {
+            self.id = id
+            self.chassis = chassis
+            self.controller = controller
+            self.input = input
+        }
+    }
+
+    /// Prepare all wheel contacts in stable ID order and commit the impulses together.
+    /// Serialize the entire call and subsequent world step. The grip callback must
+    /// read an immutable surface snapshot and must not mutate the world.
+    @discardableResult
+    public static func apply(_ entries: inout [Entry], in world: PhysicsWorld, seconds: Float,
+                             frictionAtContact: (UInt64, PhysicsRayHit) throws -> Float,
+                             lateralResistance: Float) throws -> Int {
+        guard !entries.isEmpty, entries.count <= maximumBatchCount,
+              Set(entries.map(\.id)).count == entries.count,
+              Set(entries.map(\.chassis)).count == entries.count else { throw PhysicsError.invalidInput }
+        var staged = entries
+        var groups = [PhysicsWorld.ImpulseGroup]()
+        groups.reserveCapacity(entries.count)
+        for index in entries.indices.sorted(by: { entries[$0].id < entries[$1].id }) {
+            let entry = entries[index]
+            let next = try entry.controller.prepare(in: world, chassis: entry.chassis, seconds: seconds,
+                input: entry.input, frictionAtContact: { try frictionAtContact(entry.id, $0) },
+                lateralResistance: lateralResistance)
+            staged[index].controller.wheels = next.wheels
+            groups.append((entry.chassis, next.contacts))
+        }
+        try world.applyImpulseGroups(groups)
+        entries = staged
+        return groups.reduce(0) { $0 + $1.contacts.count }
+    }
+
+    private func prepare(in world: PhysicsWorld, chassis: PhysicsBody, seconds: Float,
+                         input: WheelDrivetrain.Input, frictionAtContact: (PhysicsRayHit) throws -> Float,
+                         lateralResistance: Float) throws -> (wheels: [Wheel], contacts: [PhysicsWorld.PointImpulse]) {
         guard seconds.isFinite, (0.001...0.05).contains(seconds),
               lateralResistance.isFinite, (0...1_000_000).contains(lateralResistance) else {
             throw PhysicsError.invalidInput
@@ -79,7 +132,8 @@ public struct VehicleController: Sendable {
                                   iz: pose.rotation.z, r: pose.rotation.w)
         let down = rotation.act([0, -1, 0])
         let heading = rotation.act([0, 0, 1])
-        var pending: [(SIMD3<Float>, SIMD3<Float>)] = []
+        var pending = [PhysicsWorld.PointImpulse]()
+        pending.reserveCapacity(4)
         var nextWheels = wheels
         for index in wheels.indices {
             let wheel = wheels[index]
@@ -123,9 +177,7 @@ public struct VehicleController: Sendable {
             nextWheels[index].recordPose(length: length, steering: steer, seconds: seconds)
             pending.append((hit.position, total.world * seconds))
         }
-        try world.applyPointImpulses(pending.map { (point: $0.0, impulse: $0.1) }, to: chassis)
-        wheels = nextWheels
-        return pending.count
+        return (nextWheels, pending)
     }
 }
 

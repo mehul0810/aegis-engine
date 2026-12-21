@@ -90,6 +90,45 @@ wheel spin. It needs no additional ray or world access. See
 This case does not serialize a physics world, render a vehicle, or test a
 physical controller, turns, grades or steering on changing surfaces.
 
+### Coordinated vehicle batches
+
+The windowless `--snapshot-interaction-check` also runs the dry route with
+one and three cars in the same Jolt world. An upstream queue advances in
+5 m slots, with 0.25 throttle on approach and braking before the assigned
+slot. Only the permit holder can enter. The downstream gate stays blocked
+for 240 ticks. Remove each vehicle after its rear clears the second exit.
+
+Use `VehicleController.apply(_:in:seconds:frictionAtContact:lateralResistance:)`
+to submit 1...32 distinct active chassis with distinct game IDs. This is a
+per-call budget of four rays per car and at most 128 supporting contacts.
+The caller owns membership, stable IDs, the surface snapshot and the
+subsequent single world step. Serialize the entire operation. The grip
+callback runs in ascending ID then wheel order and must have no side effects.
+Read updated controllers from the original entry order after success.
+Each batch rejects duplicate IDs and bodies, invalid contact results and
+out-of-bounds cumulative impulses before publishing changes. Correct the
+input and retry before stepping. See [ADR 0252](../adr/0252-vehicle-batches.md).
+
+The reference applies the same inputs serially. The batch reverses submission
+order. Require identical chassis and wheel poses, live and waiting IDs,
+ownership, drive decisions and transfer events at every step. Each vehicle
+must transfer and leave once in arrival order within 960 ticks. Require
+four contacts per car per step, under 0.1 m lateral drift, at least 4 m
+center separation along Z (1 m between conservative bounds), and at least
+ten ticks with **all** cars moving forward faster than 0.5 m/s. The
+`moving` column counts those simultaneous ticks. The check also rejects a
+waiting vehicle reaching the first exit plane or a vehicle reaching the
+second before it opens.
+
+Require p95 below 10 ms for wheel evaluation, impulse submission and the
+shared physics step. The timed interval excludes signals, trace construction
+and comparison. `peak_scratch_bytes` reports the solver arena high-water
+mark per world. Measure whole-process RSS separately, for example with
+`/usr/bin/time -l .build/release/aegis-demo --snapshot-interaction-check`.
+The queue positions are fixture rules for a straight approach. This does
+not qualify a general following model, 32-car traffic density, presentation
+or a rendering budget.
+
 ### Fresh-process vehicle restart
 
 The same dry crossing supports a separate fixed-tick restart check.

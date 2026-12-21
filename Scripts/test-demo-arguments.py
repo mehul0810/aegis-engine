@@ -496,6 +496,18 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        for count in (1, 3):
+            rows = [line.split() for line in result.stdout.splitlines() if line.startswith(f"Convoy {count} ")]
+            self.assertEqual([row[2] for row in rows], ["serial", "batch"])
+            serial, batch = [dict(zip(row[3::2], map(int, row[4::2]))) for row in rows]
+            for key in ("drain", "contacts", "moving"):
+                self.assertEqual(serial[key], batch[key])
+            self.assertLessEqual(batch["drain"], 960)
+            self.assertGreaterEqual(batch["moving"], 10)
+            self.assertGreaterEqual(batch["contacts"], 4 * count * batch["moving"])
+            for row in (serial, batch):
+                self.assertLess(row["p95_ns"], 10_000_000)
+                self.assertGreater(row["peak_scratch_bytes"], 0)
 
     @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
     def test_snapshot_interaction_frame_changes(self):

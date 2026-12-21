@@ -16,6 +16,10 @@ extension InteractionSimulation {
 
     /// Wheel presentation can lose its grant. Chassis contact and lane ownership cannot.
     static func verifyVehicleCrossing(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration) throws {
+        for count in [1, 3] {
+            let serial = try convoy(count: count, batched: false)
+            guard try convoy(count: count, batched: true) == serial else { throw Failure.verificationFailed }
+        }
         let reference = try driveCrossing(policy: policy, configuration: configuration, reduce: false)
         let reduced = try driveCrossing(policy: policy, configuration: configuration, reduce: true)
         for (index, frame) in reduced.enumerated() {
@@ -64,21 +68,146 @@ extension InteractionSimulation {
         (30..<120).contains(index) || (240..<320).contains(index)
     }
 
+    private static func crossingVehicle() throws -> VehicleController {
+        guard let spring = WheelSuspension(restLength: 0.5, springRate: 25_000, damping: 4_000,
+                                          maximumLoad: 9_000, friction: 1),
+              let drive = WheelDrivetrain(radius: 0.35, inertia: 2, driveTorque: 400, brakeTorque: 1_200,
+                                          slipStiffness: 1_000, maximumSteerRadians: 0.4) else { throw Failure.invalidFixture }
+        let mounts: [SIMD3<Float>] = [[-0.7, 0, -0.9], [0.7, 0, -0.9], [-0.7, 0, 0.9], [0.7, 0, 0.9]]
+        let wheels = mounts.compactMap {
+            VehicleController.Wheel(mount: $0, suspension: spring, drivetrain: drive, steers: $0.z > 0, driven: true)
+        }
+        guard let vehicle = VehicleController(wheels: wheels) else { throw Failure.invalidFixture }
+        return vehicle
+    }
+
+    private struct ConvoyFrame: Equatable {
+        let owner: UInt64?
+        let transfer: UInt64?
+        let driving: [UInt64]
+        let waiting: [UInt64]
+        let live: [UInt64]
+        let poses: [PhysicsTransform]
+    }
+
+    /// Same bodies and initial ordering in Jolt. Reverse only the submitted batch.
+    private static func convoy(count: Int, batched: Bool) throws -> [ConvoyFrame] {
+        typealias Gate = IntersectionControl
+        let world = try PhysicsWorld(maxBodies: count + 1)
+        _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [10, 0.5, 50], motion: .stationary)
+        let template = try crossingVehicle()
+        var cars = try (0..<count).map { index in
+            let body = try world.createBox(position: [0, 0.8, -5 * Float(index)], halfExtent: [0.8, 0.2, 1.2],
+                                           motion: .dynamic, mass: 1_000)
+            return VehicleController.Entry(id: UInt64(42 + index), chassis: body, controller: template, input: .disconnected)
+        }
+        let order = cars.map(\.id)
+        if batched { cars.reverse() }
+        func gate() throws -> Gate {
+            try Gate(movements: [.init(id: 1, kind: .lane, zones: 1)], capacity: count, maximumWaitTicks: 60)
+        }
+        var link = try Gate.Link(upstream: gate(), departure: 1, downstream: gate(), receiving: 1)
+        var first = [Gate.Permit]()
+        var last = [Gate.Permit]()
+        var departures = [UInt64]()
+        var frames = [ConvoyFrame]()
+        var elapsed = [UInt64]()
+        var contacts = 0
+        var simultaneous = 0
+        for tick: UInt64 in 1...960 {
+            func sample(_ permit: Gate.Permit, at z: Double) throws -> Gate.ExitSample {
+                guard let car = cars.first(where: { $0.id == permit.agent }),
+                      let plane = Gate.ExitPlane(movement: 1, point: [0, z], outward: [0, 1])
+                else { throw Failure.unexpectedEntity }
+                let p = try world.transform(of: car.chassis).position
+                return try .init(permit: permit, exit: plane, center: [Double(p.x), Double(p.z)],
+                                 forward: [0, 1], halfLength: 1.5, halfWidth: 1.5)
+            }
+            let arrivals = tick == 1 ? cars.map { Gate.Request(agent: $0.id, movement: 1) } : []
+            let result = try link.advance(tick: tick,
+                upstream: .init(green: [1], arrivals: arrivals, checking: first.map { try sample($0, at: 3) }),
+                downstream: .init(green: [1], obstructedZones: tick <= 240 ? 1 : 0,
+                                  checking: last.map { try sample($0, at: 14) }))
+            if let prior = last.first, result.downstream.active.isEmpty {
+                guard let index = cars.firstIndex(where: { $0.id == prior.agent }),
+                      try world.transform(of: cars[index].chassis).position.z > 15.5 else { throw Failure.verificationFailed }
+                try world.remove(cars[index].chassis)
+                departures.append(cars.remove(at: index).id)
+            }
+            first = result.upstream.active
+            last = result.downstream.active
+            let driving = (first + last).map(\.agent)
+            let waiting = result.upstream.waiting + result.downstream.waiting
+            let live = cars.map(\.id).sorted()
+            guard (driving + waiting).sorted() == live, driving.count <= 1 else { throw Failure.verificationFailed }
+            for i in cars.indices {
+                let id = cars[i].id
+                if let rank = result.upstream.waiting.firstIndex(of: id) {
+                    // Approach assigned queue positions without entering the junction.
+                    let target = -1.5 - 5 * Float(rank)
+                    let z = try world.transform(of: cars[i].chassis).position.z
+                    cars[i].input = z < target - 1.4 ? .init(throttle: 0.25) : .disconnected
+                } else {
+                    cars[i].input = driving.contains(id) ? .init(throttle: 1) : .disconnected
+                }
+            }
+            if !cars.isEmpty {
+                let start = DispatchTime.now().uptimeNanoseconds
+                var hits = 0
+                if batched {
+                    hits = try VehicleController.apply(&cars, in: world, seconds: 1.0 / 60,
+                        frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+                } else {
+                    for i in cars.indices {
+                        let car = cars[i]
+                        var controller = car.controller
+                        hits += try controller.apply(in: world, chassis: car.chassis, seconds: 1.0 / 60,
+                            input: car.input, friction: 1, lateralResistance: 2_000)
+                        cars[i] = .init(id: car.id, chassis: car.chassis, controller: controller, input: car.input)
+                    }
+                }
+                try world.step(seconds: 1.0 / 60)
+                elapsed.append(DispatchTime.now().uptimeNanoseconds - start)
+                guard hits == cars.count * 4 else { throw Failure.verificationFailed }
+                contacts += hits
+            }
+            var poses = [PhysicsTransform]()
+            var ahead: Float?
+            var moving = 0
+            for car in cars.sorted(by: { $0.id < $1.id }) {
+                let pose = try world.transform(of: car.chassis)
+                if let ahead, ahead - pose.position.z < 4 { throw Failure.verificationFailed }
+                guard abs(pose.position.x) < 0.1, tick > 240 || pose.position.z + 1.5 < 14
+                else { throw Failure.verificationFailed }
+                if result.upstream.waiting.contains(car.id), pose.position.z + 1.5 >= 3 {
+                    throw Failure.verificationFailed
+                }
+                if try world.velocity(at: pose.position, of: car.chassis).z > 0.5 { moving += 1 }
+                ahead = pose.position.z
+                poses.append(pose)
+                poses.append(contentsOf: car.controller.wheels.map(\.localPose))
+            }
+            if moving == count { simultaneous += 1 }
+            frames.append(.init(owner: result.reservedBy, transfer: result.transferred, driving: driving,
+                                waiting: waiting, live: live, poses: poses))
+            if cars.isEmpty { break }
+        }
+        guard simultaneous >= 10, departures == order, frames.compactMap(\.transfer) == order, !elapsed.isEmpty,
+              frames.last?.owner == nil else { throw Failure.verificationFailed }
+        let p95 = elapsed.sorted()[(elapsed.count * 95 - 1) / 100]
+        print("Convoy", count, batched ? "batch" : "serial", "drain", frames.count, "contacts", contacts, "moving", simultaneous,
+              "p95_ns", p95, "peak_scratch_bytes", world.peakScratchBytes)
+        guard p95 < 10_000_000 else { throw Failure.verificationFailed }
+        return frames
+    }
+
     private static func driveCrossing(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration,
                                       reduce: Bool, slot: VehicleSlot? = nil) throws -> [CrossingFrame] {
         let world = try PhysicsWorld(maxBodies: 2)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [10, 0.5, 50], motion: .stationary)
         let extent: SIMD3<Float> = [0.8, 0.2, 1.2]
-        guard let spring = WheelSuspension(restLength: 0.5, springRate: 25_000, damping: 4_000,
-                                          maximumLoad: 9_000, friction: 1),
-              let drive = WheelDrivetrain(radius: 0.35, inertia: 2, driveTorque: 400, brakeTorque: 1_200,
-                                          slipStiffness: 1_000, maximumSteerRadians: 0.4),
-              let origin = WorldPosition(meters: .zero) else { throw Failure.invalidFixture }
-        let mounts: [SIMD3<Float>] = [[-0.7, 0, -0.9], [0.7, 0, -0.9], [-0.7, 0, 0.9], [0.7, 0, 0.9]]
-        let wheels = mounts.compactMap {
-            VehicleController.Wheel(mount: $0, suspension: spring, drivetrain: drive, steers: $0.z > 0, driven: true)
-        }
-        guard var vehicle = VehicleController(wheels: wheels) else { throw Failure.invalidFixture }
+        guard let origin = WorldPosition(meters: .zero) else { throw Failure.invalidFixture }
+        var vehicle = try crossingVehicle()
         typealias Gate = IntersectionControl
         func gate() throws -> Gate {
             try Gate(movements: [.init(id: 1, kind: .lane, zones: 1)], capacity: 1, maximumWaitTicks: 60)

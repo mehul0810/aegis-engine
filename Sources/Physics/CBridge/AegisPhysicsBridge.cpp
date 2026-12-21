@@ -757,16 +757,10 @@ int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t value,
     interface.AddImpulse(id, kick, position);
     return 1;
 }
-int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t value,
+static bool valid_impulse_group(AegisPhysicsWorld *world, const Record &record,
     const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count) {
-    if (!world || !impulses || !points || count == 0 || count > 4) return 0;
-    for (uint32_t i = 0; i < count; ++i)
-        if (!valid_vector(impulses[i], 100000) || !valid_vector(points[i], 100000)) return 0;
-    std::lock_guard guard(world->mutex);
-    auto it = world->bodies.find(value);
-    if (it == world->bodies.end() || it->second.motion != 1 || world->failed) return 0;
     auto &interface = world->system.GetBodyInterface();
-    auto id = it->second.native;
+    auto id = record.native;
     auto linear = interface.GetLinearVelocity(id);
     auto angular = interface.GetAngularVelocity(id);
     const auto center = interface.GetCenterOfMassPosition(id);
@@ -775,9 +769,9 @@ int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t value,
     for (uint32_t i = 0; i < count; ++i) {
         const auto &impulse = impulses[i];
         const auto &point = points[i];
-        x += double(impulse.x) / it->second.mass;
-        y += double(impulse.y) / it->second.mass;
-        z += double(impulse.z) / it->second.mass;
+        x += double(impulse.x) / record.mass;
+        y += double(impulse.y) / record.mass;
+        z += double(impulse.z) / record.mass;
         Vec3 kick(impulse.x, impulse.y, impulse.z);
         Vec3 lever(RVec3(point.x, point.y, point.z) - center);
         angular += inverse.Multiply3x3(lever.Cross(kick));
@@ -787,10 +781,49 @@ int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t value,
             || !std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az)
             || ax*ax + ay*ay + az*az > 250000.0) return 0;
     }
+    return true;
+}
+
+int aegis_physics_impulse_groups(AegisPhysicsWorld *world, const AegisPhysicsImpulseGroup *groups,
+    uint32_t group_count, const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count) {
+    if (!world || !groups || !group_count || group_count > AEGIS_PHYSICS_MAX_VEHICLE_BATCH ||
+        count > group_count * 4 || (count && (!impulses || !points))) return 0;
     for (uint32_t i = 0; i < count; ++i)
-        interface.AddImpulse(id, Vec3(impulses[i].x, impulses[i].y, impulses[i].z),
-                             RVec3(points[i].x, points[i].y, points[i].z));
+        if (!valid_vector(impulses[i], 100000) || !valid_vector(points[i], 100000)) return 0;
+    std::lock_guard guard(world->mutex);
+    if (world->failed) return 0;
+    BodyID ids[AEGIS_PHYSICS_MAX_VEHICLE_BATCH];
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < group_count; ++i) {
+        const auto &group = groups[i];
+        if (group.count > 4 || group.count > count - offset) return 0;
+        auto it = world->bodies.find(group.body);
+        if (it == world->bodies.end() || it->second.motion != 1) return 0;
+        ids[i] = it->second.native;
+        for (uint32_t j = 0; j < i; ++j) if (ids[j] == ids[i]) return 0;
+        if (group.count && !valid_impulse_group(world, it->second, impulses + offset, points + offset,
+                                                 group.count)) return 0;
+        offset += group.count;
+    }
+    if (offset != count) return 0;
+
+    // Each body occurs once. No impulses are published until all groups pass.
+    auto &interface = world->system.GetBodyInterface();
+    offset = 0;
+    for (uint32_t i = 0; i < group_count; ++i) {
+        for (uint32_t j = 0; j < groups[i].count; ++j, ++offset) {
+            const auto &kick = impulses[offset];
+            const auto &point = points[offset];
+            interface.AddImpulse(ids[i], Vec3(kick.x, kick.y, kick.z), RVec3(point.x, point.y, point.z));
+        }
+    }
     return 1;
+}
+
+int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t value,
+    const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count) {
+    const AegisPhysicsImpulseGroup group{value, count};
+    return count && aegis_physics_impulse_groups(world, &group, 1, impulses, points, count);
 }
 int aegis_physics_transform(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsTransform *out) {
     if (!world || !out) return 0;

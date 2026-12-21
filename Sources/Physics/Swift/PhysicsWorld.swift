@@ -685,21 +685,44 @@ public final class PhysicsWorld: @unchecked Sendable {
         }
     }
 
+    typealias PointImpulse = (point: SIMD3<Float>, impulse: SIMD3<Float>)
+    typealias ImpulseGroup = (body: PhysicsBody, contacts: [PointImpulse])
+
     package func applyPointImpulses(_ batch: [(point: SIMD3<Float>, impulse: SIMD3<Float>)],
                                     to body: PhysicsBody) throws {
+        try applyImpulseGroups([(body, batch)])
+    }
+
+    func applyImpulseGroups(_ batches: [ImpulseGroup]) throws {
+        guard !batches.isEmpty, batches.count <= Int(AEGIS_PHYSICS_MAX_VEHICLE_BATCH) else {
+            throw PhysicsError.invalidInput
+        }
         lock.lock()
         defer { lock.unlock() }
-        guard batch.count <= 4, batch.allSatisfy({ Self.valid($0.point, limit: 100_000)
-            && Self.valid($0.impulse, limit: 100_000) }) else { throw PhysicsError.invalidInput }
-        let record = try find(body)
-        guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
-        guard !batch.isEmpty else { return }
-        let impulses = batch.map { Self.vector($0.impulse) }
-        let points = batch.map { Self.vector($0.point) }
-        let ok = impulses.withUnsafeBufferPointer { impulseBuffer in
-            points.withUnsafeBufferPointer { pointBuffer in
-                aegis_physics_impulses_at(native, record.native, impulseBuffer.baseAddress,
-                                           pointBuffer.baseAddress, UInt32(batch.count))
+        var groups = [AegisPhysicsImpulseGroup]()
+        var impulses = [AegisPhysicsVector]()
+        var points = [AegisPhysicsVector]()
+        groups.reserveCapacity(batches.count)
+        impulses.reserveCapacity(batches.count * 4)
+        points.reserveCapacity(batches.count * 4)
+        for (body, batch) in batches {
+            guard batch.count <= 4 else { throw PhysicsError.invalidInput }
+            let record = try find(body)
+            guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+            groups.append(.init(body: record.native, count: UInt32(batch.count)))
+            for (point, impulse) in batch {
+                guard Self.valid(point, limit: 100_000), Self.valid(impulse, limit: 100_000)
+                else { throw PhysicsError.invalidInput }
+                impulses.append(Self.vector(impulse))
+                points.append(Self.vector(point))
+            }
+        }
+        let ok = groups.withUnsafeBufferPointer { groupBuffer in
+            impulses.withUnsafeBufferPointer { impulseBuffer in
+                points.withUnsafeBufferPointer { pointBuffer in
+                    aegis_physics_impulse_groups(native, groupBuffer.baseAddress, UInt32(groups.count),
+                        impulseBuffer.baseAddress, pointBuffer.baseAddress, UInt32(impulses.count))
+                }
             }
         }
         guard ok != 0 else { throw PhysicsError.simulationFailed }

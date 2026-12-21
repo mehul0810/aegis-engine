@@ -129,6 +129,11 @@ int aegis_physics_remove_character(AegisPhysicsWorld *world, uint64_t character)
 int aegis_physics_remove(AegisPhysicsWorld *world, uint64_t body);
 int aegis_physics_impulse(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse);
 int aegis_physics_impulse_at(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector impulse, AegisPhysicsVector point);
+#define AEGIS_PHYSICS_MAX_VEHICLE_BATCH 32
+typedef struct { uint64_t body; uint32_t count; } AegisPhysicsImpulseGroup;
+/* Groups select consecutive slices of the parallel impulse and point arrays. */
+int aegis_physics_impulse_groups(AegisPhysicsWorld *world, const AegisPhysicsImpulseGroup *groups,
+    uint32_t group_count, const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count);
 int aegis_physics_impulses_at(AegisPhysicsWorld *world, uint64_t body,
     const AegisPhysicsVector *impulses, const AegisPhysicsVector *points, uint32_t count);
 int aegis_physics_point_velocity(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector point, AegisPhysicsVector *out);

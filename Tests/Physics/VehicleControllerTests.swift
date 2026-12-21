@@ -3,8 +3,8 @@ import XCTest
 import simd
 
 final class VehicleControllerTests: XCTestCase {
-    private func fixture() throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
-        let world = try PhysicsWorld(maxBodies: 2)
+    private func fixture(capacity: Int = 2) throws -> (PhysicsWorld, PhysicsBody, VehicleController) {
+        let world = try PhysicsWorld(maxBodies: capacity)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [100, 0.5, 100], motion: .stationary)
         let chassis = try world.createBox(position: [0, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],
                                           motion: .dynamic, mass: 1_000)
@@ -61,6 +61,82 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(dry.yaw, 0, accuracy: 0.0001)
         XCTAssertGreaterThan(leftDry.yaw, 0.001)
         XCTAssertEqual(leftDry.yaw, -rightDry.yaw, accuracy: 0.0001)
+    }
+
+    func testVehicleBatchRejectsLastContactAndPreservesCallerOrderOnRetry() throws {
+        let (world, first, template) = try fixture(capacity: 3)
+        let second = try world.createBox(position: [4, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],
+                                         motion: .dynamic, mass: 1_000)
+        func entry(_ id: UInt64, _ body: PhysicsBody) -> VehicleController.Entry {
+            .init(id: id, chassis: body, controller: template, input: .init(throttle: 1))
+        }
+        let one = entry(1, first), two = entry(2, second)
+        var calls = [UInt64]()
+        func apply(_ cars: inout [VehicleController.Entry], reject: Bool = false) throws -> Int {
+            try VehicleController.apply(&cars, in: world, seconds: 1.0 / 60, frictionAtContact: { id, _ in
+                calls.append(id)
+                return reject && calls.count == 8 ? .nan : 1
+            }, lateralResistance: 2_000)
+        }
+        for var bad in [[], [one, entry(1, second)], [one, entry(2, first)],
+                        Array(repeating: one, count: VehicleController.maximumBatchCount + 1)] {
+            XCTAssertThrowsError(try apply(&bad))
+        }
+        XCTAssertTrue(calls.isEmpty)
+        var cars = [two, one]
+        let before = try cars.map { try world.bodyMotion(of: $0.chassis) }
+        XCTAssertThrowsError(try apply(&cars, reject: true))
+        XCTAssertEqual(calls, [1, 1, 1, 1, 2, 2, 2, 2])
+        XCTAssertEqual(try cars.map { try world.bodyMotion(of: $0.chassis) }, before)
+        for car in cars { XCTAssertEqual(car.controller.wheels.map(\.localPose), template.wheels.map(\.localPose)) }
+        XCTAssertEqual(try apply(&cars), 8)
+        XCTAssertEqual(cars.map(\.id), [2, 1])
+        for car in cars {
+            XCTAssertGreaterThan(try world.bodyMotion(of: car.chassis).linearVelocity.y, 0)
+            XCTAssertTrue(car.controller.wheels.allSatisfy { $0.drivetrain.angularVelocity > 0 })
+        }
+    }
+
+    func testFullBatchWithAirborneAndSupportedChassis() throws {
+        let limit = VehicleController.maximumBatchCount
+        let (world, first, template) = try fixture(capacity: limit + 1)
+        var entries = [VehicleController.Entry]()
+        for index in 0..<limit {
+            let center = SIMD3<Float>(Float(index % 8) * 4, index.isMultiple(of: 2) ? 0.8 : 5, Float(index / 8) * 4)
+            let body = index == 0 ? first : try world.createBox(position: center, halfExtent: [0.8, 0.2, 1.2],
+                                                               motion: .dynamic, mass: 1_000)
+            entries.append(.init(id: UInt64(index), chassis: body, controller: template, input: .init(throttle: 1)))
+        }
+        let contacts = try VehicleController.apply(&entries, in: world, seconds: 1.0 / 60,
+            frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+        XCTAssertEqual(contacts, 4 * ((limit + 1) / 2))
+        for entry in entries {
+            let motion = try world.bodyMotion(of: entry.chassis)
+            XCTAssertEqual(motion.linearVelocity.y > 0, entry.id.isMultiple(of: 2))
+            XCTAssertTrue(entry.controller.wheels.allSatisfy { $0.drivetrain.angularVelocity > 0 })
+        }
+    }
+
+    func testNativeRejectionOfLastChassisLeavesFirstUntouched() throws {
+        let (world, first, template) = try fixture(capacity: 3)
+        // The wheel inputs are valid but would drive this light chassis beyond the native motion limits.
+        let light = try world.createBox(position: [4, 0.8, 0], halfExtent: [0.8, 0.2, 1.2],
+                                        motion: .dynamic, mass: 0.05)
+        var cars = [first, light].enumerated().map {
+            VehicleController.Entry(id: UInt64($0.offset), chassis: $0.element, controller: template, input: .init(throttle: 1))
+        }
+        let before = try cars.map { try world.bodyMotion(of: $0.chassis) }
+        func commit() throws -> Int {
+            try VehicleController.apply(&cars, in: world, seconds: 1.0 / 60,
+                                        frictionAtContact: { _, _ in 1 }, lateralResistance: 2_000)
+        }
+        XCTAssertThrowsError(try commit()) { XCTAssertEqual($0 as? PhysicsError, .simulationFailed) }
+        XCTAssertEqual(try cars.map { try world.bodyMotion(of: $0.chassis) }, before)
+        for car in cars { XCTAssertEqual(car.controller.wheels.map(\.localPose), template.wheels.map(\.localPose)) }
+        try world.remove(light)
+        cars.removeLast()
+        XCTAssertEqual(try commit(), 4)
+        try world.step(seconds: 1.0 / 60)
     }
 
     func testMovingChassisRoundTripPreservesVelocityAndWheelPhase() throws {
