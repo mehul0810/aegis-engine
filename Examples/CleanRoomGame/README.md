@@ -15,5 +15,5 @@ python3 Scripts/run-clean-room-candidate.py
 The first two commands verify and run the exact remote pin recorded in the package lockfile. The final command copies the route source and a separate scene-and-asset probe into a temporary package and builds them against the current checkout. It catches candidate API breakage, runs the deterministic enter-vehicle route, loads `scene-v1.json`, resolves its game-owned mesh ID through `AegisAssets`, adapts the mesh to AegisMetal's renderer input, and checks same-frame GPU readback when Metal is available. Both executables emit bounded JSON reports, with failures reported on standard error. The triangle readback is an API integration check and does not measure graphics quality; pass `--require-metal` for a local run that must render.
 
 To generate a new package and change the goal through a validated scene
-marker, follow the [headless driving recipe](../../Documentation/development/clean-room-recipe.md).
+marker or save and resume a regional delivery, follow the [headless driving recipe](../../Documentation/development/clean-room-recipe.md).
 The generator keeps this package's original remote pin intact.

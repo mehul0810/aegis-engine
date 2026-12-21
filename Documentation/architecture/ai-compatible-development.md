@@ -45,7 +45,9 @@ The [driving recipe](../development/clean-room-recipe.md) creates a headless
 SwiftPM package from one bounded objective. An agent can run the scene CLI,
 generate the project, launch the drive and verify a changed destination.
 The authoring tool, template, controls and dependencies are trusted inputs.
-The brief selects only a marker position.
+Version 1 selects a marker position. Version 2 also selects a regional
+handoff position and supports inspection, checkpointing and fresh-process
+resume on the same fixed-input drive. Neither version accepts source code.
 
 The original clean-room fixture exercises an older exact pin. The separate
 candidate-checkout smoke loads a static scene and one bundled mesh through a

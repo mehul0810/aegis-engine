@@ -24,16 +24,17 @@ def require(value, message):
         raise SystemExit(message)
 
 
-def check_template_lock(root):
+def check_template_lock(root, regional=False):
     checked = runpy.run_path(str(CREATE))["checked_pins"]
-    copy = root / "Template"
+    template = BRIEF.parent / "Regional" if regional else BRIEF.parent
+    copy = root / ("RegionalTemplate" if regional else "Template")
     copy.mkdir()
-    manifest = (BRIEF.parent / "Package.swift.in").read_bytes()
-    lock = (BRIEF.parent / "Package.resolved.in").read_bytes()
+    manifest = (template / "Package.swift.in").read_bytes()
+    lock = (template / "Package.resolved.in").read_bytes()
     (copy / "Package.swift").write_bytes(manifest)
     path = copy / "Package.resolved"
     path.write_bytes(lock)
-    pins = checked(copy)
+    pins = checked(copy, regional=regional)
     for change in (
         lock.replace(b"untoldengine", b"wrongowner"),
         lock.replace(b'"state" : {', b'"state" : {"branch":"main",', 1),
@@ -43,16 +44,133 @@ def check_template_lock(root):
         require(change != lock, "Tamper control no longer targets a lock field")
         path.write_bytes(change)
         try:
-            checked(copy)
+            checked(copy, regional=regional)
         except ValueError:
             continue
         raise SystemExit("Unreviewed template lock accepted")
     path.write_bytes(lock)
-    require(checked(copy) == pins, "Corrected template refused")
+    require(checked(copy, regional=regional) == pins, "Corrected template refused")
+
+
+def build_package(project, cli, pins):
+    lock = (project / "Package.resolved").read_bytes()
+    scene = project / SCENE
+    subprocess.run([cli, "validate", scene, "--assets", project / "assets.json", "--format", "json"],
+                   timeout=5, stdout=subprocess.DEVNULL, check=True)
+    start = time.monotonic()
+    subprocess.run(["swift", "build", "-c", "release", "-j", "2", "--force-resolved-versions",
+                    "--product", "CleanRoomGame"], cwd=project, timeout=300, check=True)
+    build = time.monotonic() - start
+    require((project / "Package.resolved").read_bytes() == lock,
+            "SwiftPM changed the lockfile")
+    for dependency, revision in pins.items():
+        checkout = project / ".build/checkouts" / ("JoltPhysics" if dependency == "joltphysics" else dependency)
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, timeout=5)
+        require(actual.decode().strip() == revision, "Resolved dependency mismatch")
+    return build
+
+
+def regional_route(root, cli, generate):
+    brief = (BRIEF.parent / "Regional/drive.json").read_text()
+    for bad in (0, -6, False, -2.5, None, "-4"):
+        generate("Invalid", json.dumps(dict(json.loads(brief), handoffZMeters=bad)), "recipe.")
+    generate("Invalid", '{"schemaVersion":2,"goalZMeters":-20}', "recipe.")
+    generate("Invalid", '{"schemaVersion":1,"goalZMeters":-20,"handoffZMeters":-2}',
+             "recipe.expected_schemaVersion_1_and_goalZMeters")
+    generate("Invalid", '{"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-2,"handoffZMeters":-3}',
+             "recipe.duplicate_key")
+    project = root / "Courier"
+    report = generate("Courier", brief)
+    require(report == generate("CourierCopy", brief), "Regional source provenance changed")
+    pins = report["pins"]
+    require(pins == {"aegis-engine": "ce1a30e61b783c4d0db25a83306b248376a21587",
+                     "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
+            "Unexpected regional pin")
+    for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt"):
+        path = project / leaf
+        data = path.read_bytes()
+        path.write_bytes(data + b" ")
+        generate("Courier", brief, "verification.changed_file", verify=True)
+        path.write_bytes(data)
+    require(generate("Courier", brief, verify=True) == dict(report, status="verified"),
+            "Regional verification mismatch")
+    seconds = build_package(project, cli, pins)
+    binary = project / ".build/release/CleanRoomGame"
+
+    def launch(*args, error=None):
+        child = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=5)
+        if error:
+            require(child.returncode == 1 and not child.stdout and
+                    json.loads(child.stderr) == {"status": "failed", "code": error},
+                    f"Unexpected diagnostic for {args}")
+            return
+        require(child.returncode == 0 and not child.stderr, f"Failed regional invocation: {args}")
+        return json.loads(child.stdout)
+
+    ready = launch("--inspect")
+    require(ready["status"] == "ready" and ready["steps"] == 0, "Inspection advanced the route")
+    full = launch()
+    require(full["status"] == "completed" and full["deliveries"] == 1 and full["owner"] == 2
+            and full["goalZMeters"] == -20 and abs(full["vehicleZMeters"] + 20) < 3
+            and 46 < full["crossingStep"] < full["steps"] <= 417 and not full["fallback"],
+            "Regional route did not deliver")
+    launch("--save", "../Escape", error="usage")
+    launch("--resume", "Absent", error="checkpoint")
+    saved = launch("--save", "Trip")
+    require(saved["status"] == "saved" and saved["steps"] == full["crossingStep"]
+            and saved["deliveries"] == 0 and saved["vehicleZMeters"] <= -4,
+            "Save did not stop at handoff")
+    trip = root / "Trip"
+    files = {p: p.read_bytes() for p in trip.iterdir()}
+    require(len(files) == 2, "Expected two generations")
+    launch("--save", "Trip", error="checkpoint")
+    (root / "TripLink").symlink_to(trip, target_is_directory=True)
+    launch("--resume", "TripLink", error="checkpoint")
+    require(launch("--resume", "Trip") == full, "Resume diverged from uninterrupted play")
+    require(files == {p: p.read_bytes() for p in trip.iterdir()}, "Restore modified a checkpoint")
+    latest = trip / "checkpoint-0"
+    latest.write_bytes(files[latest][:-1])
+    require(launch("--resume", "Trip") == dict(full, fallback=True), "Fallback diverged")
+    require(latest.read_bytes() == files[latest][:-1], "Fallback silently wrote a repair")
+    (trip / "checkpoint-1").write_bytes(b"?")
+    launch("--resume", "Trip", error="checkpoint")
+    for path, data in files.items():
+        path.write_bytes(data)
+
+    [marker] = binary.parent.glob("RegionalDrive_CleanRoomGame.bundle/**/handoff.txt")
+    scene = marker.with_name("scene.json")
+    original = scene.read_bytes()
+    marker.unlink()
+    marker.symlink_to(project / "Sources/CleanRoomGame/handoff.txt")
+    launch(error="resources")
+    marker.unlink()
+    marker.write_bytes(b"-6")
+    launch(error="resources")
+    marker.write_bytes(b"-4\n")
+    launch(error="resources")
+    crossings = []
+    for distance in range(1, 6):
+        marker.write_bytes(f"-{distance}".encode())
+        changed = launch()
+        crossings.append(changed["crossingStep"])
+        require(changed["steps"] == full["steps"], "Boundary changed movement")
+    require(all(a < b for a, b in zip(crossings, crossings[1:])), "Handoff marker ignored")
+    launch("--resume", "Trip", error="mismatch")
+    scene.write_bytes((root / "Goal9" / SCENE).read_bytes())
+    near = launch()
+    require(near["crossingStep"] < near["steps"] < full["steps"] and near["goalZMeters"] == -9
+            and abs(near["vehicleZMeters"] + 9) < 3, "Nearest goal failed")
+    marker.write_bytes(b"-4")
+    launch("--resume", "Trip", error="mismatch")
+    scene.write_bytes(original)
+    require(launch("--resume", "Trip") == full, "Recovery failed")
+    print(json.dumps({"pins": pins, "buildSeconds": seconds, "handoffSteps": crossings,
+                      "scope": report["scope"], "status": "passed", "result": full}))
 
 
 def run(root, cli):
     check_template_lock(root)
+    check_template_lock(root, regional=True)
 
     def generate(name, spec, failure=None, tool=cli, verify=False):
         command = [sys.executable, CREATE, name, "--scene-cli", tool, "--recipe", spec]
@@ -162,20 +280,9 @@ def run(root, cli):
             signal.alarm(0)
         raise SystemExit(f"Read unsafe template {path.name}")
 
-    scene = project / SCENE
-    subprocess.run([cli, "validate", scene, "--assets", project / "assets.json", "--format", "json"],
-                   timeout=5, stdout=subprocess.DEVNULL, check=True)
-    start = time.monotonic()
-    subprocess.run(["swift", "build", "-c", "release", "-j", "2", "--force-resolved-versions",
-                    "--product", "CleanRoomGame"], cwd=project, timeout=300, check=True)
-    build = time.monotonic() - start
     require((project / "Package.resolved").read_bytes() == files[Path("Package.resolved")],
-            "SwiftPM changed the lockfile")
-    for dependency, revision in pins.items():
-        checkout = project / ".build/checkouts" / ("JoltPhysics" if dependency == "joltphysics" else dependency)
-        actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, timeout=5)
-        require(actual.decode().strip() == revision, "Resolved dependency mismatch")
-
+            "Pre-build lock changed")
+    build = build_package(project, cli, pins)
     binary = project / ".build/release/CleanRoomGame"
 
     def launch(goal=None):
@@ -224,6 +331,9 @@ def run(root, cli):
                       "peakChildRSSBytes": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
                       "arrivalSteps": [original["arrivalStep"], closer["arrivalStep"]],
                       "scope": "engine_owned_headless_drive", "status": "passed"}))
+
+
+    regional_route(root, cli, generate)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ ORIGIN = 1_000_000_000_000
 # The reviewed lock also binds Package.swift through SwiftPM's originHash.
 # Refresh only with a reviewed recipe update and a real resolved build.
 RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
+REGIONAL_LOCK_SHA256 = "23ab9b76a195f1a1a66f405ec4678c45e0f617072f493f78da8161979fa6e96e"
 
 
 def recipe(raw):
@@ -35,9 +36,15 @@ def recipe(raw):
     if len(os.fsencode(raw)) > 512:
         raise ValueError("recipe.over_512_bytes")
     spec = json.loads(raw, object_pairs_hook=unique)
-    if (not isinstance(spec, dict) or spec.keys() != {"schemaVersion", "goalZMeters"}
-            or type(spec["schemaVersion"]) is not int or spec["schemaVersion"] != 1):
+    version = spec.get("schemaVersion") if isinstance(spec, dict) else None
+    keys = {"schemaVersion", "goalZMeters"}
+    if type(version) is int and version == 2:
+        if spec.keys() != keys | {"handoffZMeters"}:
+            raise ValueError("recipe.expected_schemaVersion_2_goalZMeters_and_handoffZMeters")
+    elif type(version) is not int or version != 1 or spec.keys() != keys:
         raise ValueError("recipe.expected_schemaVersion_1_and_goalZMeters")
+    if version == 2 and (type(spec["handoffZMeters"]) is not int or not -5 <= spec["handoffZMeters"] <= -1):
+        raise ValueError("recipe.handoffZMeters_must_be_integer_minus5_to_minus1")
     if type(spec["goalZMeters"]) is not int or not -22 <= spec["goalZMeters"] <= -9:
         raise ValueError("recipe.goalZMeters_must_be_integer_minus22_to_minus9")
     return spec
@@ -60,10 +67,10 @@ def read_file(path, maximum=16384, *, directory=None):
     return data
 
 
-def checked_pins(root):
+def checked_pins(root, *, regional=False):
     manifest = read_file(root / "Package.swift")
     raw = read_file(root / "Package.resolved")
-    if hashlib.sha256(raw).hexdigest() != RECIPE_LOCK_SHA256:
+    if hashlib.sha256(raw).hexdigest() != (REGIONAL_LOCK_SHA256 if regional else RECIPE_LOCK_SHA256):
         raise ValueError("template.unreviewed_lock")
     lock = json.loads(raw)
     try:
@@ -154,14 +161,20 @@ def create(name, spec, cli, *, verify=False):
         if json.loads(edited) != expected:
             raise ValueError("scene.unexpected_edit")
         (sources / "scene.json").write_bytes(edited)
-        (sources / "Game.swift").write_bytes(read_file(CONSUMER / SOURCES / "main.swift"))
+        regional = spec["schemaVersion"] == 2
+        template = TEMPLATE / "Regional" if regional else TEMPLATE
+        game = template / "RegionalDrive.swift" if regional else CONSUMER / SOURCES / "main.swift"
+        (sources / "Game.swift").write_bytes(read_file(game))
+        if regional:
+            # Only this bounded integer crosses the configuration boundary.
+            (sources / "handoff.txt").write_bytes(str(spec["handoffZMeters"]).encode("ascii"))
         (sources / "RouteGoal.swift").write_bytes(read_file(TEMPLATE / "RouteGoal.swift"))
         for leaf in ("Package.swift", "Package.resolved"):
-            (root / leaf).write_bytes(read_file(TEMPLATE / (leaf + ".in")))
-        pins = checked_pins(root)
+            (root / leaf).write_bytes(read_file(template / (leaf + ".in")))
+        pins = checked_pins(root, regional=regional)
         hashes = {str(file.relative_to(root)): hashlib.sha256(read_file(file)).hexdigest()
                   for file in root.rglob("*") if file.is_file()}
-        receipt = {"schemaVersion": 1, "scope": "engine_owned_headless_drive",
+        receipt = {"schemaVersion": 1, "scope": "engine_owned_regional_drive" if regional else "engine_owned_headless_drive",
                    "pins": pins, "filesSHA256": hashes}
         (root / "provenance.json").write_bytes(json_bytes(receipt))
         if verify:
@@ -174,7 +187,8 @@ def create(name, spec, cli, *, verify=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", help="New project name in this directory, e.g. Drive")
-    parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20}')
+    parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
+                        'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
     parser.add_argument("--verify", action="store_true",
                         help="Compare an unbuilt project with fresh generation. Do not publish or execute it.")

@@ -1,0 +1,21 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "RegionalDrive",
+    platforms: [.macOS(.v14)],
+    dependencies: [
+        .package(url: "https://github.com/mehul0810/aegis-engine.git",
+                 revision: "ce1a30e61b783c4d0db25a83306b248376a21587")
+    ],
+    targets: [
+        .executableTarget(
+            name: "CleanRoomGame",
+            dependencies: [
+                .product(name: "AegisCore", package: "aegis-engine"),
+                .product(name: "AegisAssets", package: "aegis-engine")
+            ],
+            resources: [.copy("scene.json"), .copy("mesh-9.json"), .copy("handoff.txt")]
+        )
+    ]
+)
