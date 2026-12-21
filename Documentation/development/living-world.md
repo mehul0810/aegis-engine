@@ -63,3 +63,22 @@ a planar vehicle waits three ticks, then proceeds once the junction is
 clear. The pedestrian returns to sector 2 and only sector 1 reloads on
 the reverse shift. These are direct assertions after the original 24
 checkpoints. They exercise neither Jolt wheel contacts nor rendered traffic.
+
+### Replanning from observations
+
+Use [NPCActionPlanner](../../Sources/Core/NPCActionPlanner.swift) with a
+game-defined goal and a bit for each positive fact. A missing bit is unknown.
+The sample plans approach and inspection from the remembered call. After
+arrival, direct inspection supplies either presence or absence. The same
+resolution goal then selects a reply or dismissal. In the departure case
+the sample clears its sole stale observation and a repeated attempt stays
+inert. The saved page contains neither a predicted outcome nor a search queue.
+
+The sample admits four actions and eight states per search. The public
+limits are 32 unit-cost actions and 256 states including the start, at most
+8,192 action checks per call. Stable action IDs break equal-length ties.
+An empty plan means success. Exhaustion returns no partial plan and says
+nothing about reachability. Retrying with unchanged inputs and limits makes
+no progress. The caller budgets searches across actors, validates effects
+and replans from current observations. This does not persist task cursors,
+model relationships or qualify population-scale scheduling.

@@ -242,6 +242,20 @@ enum LivingWorldCheck {
         return (observations, page, mind)
     }
 
+    // The caller can be investigated on hearsay. Only direct contact
+    // permits a reply. Never feed predicted contact into the next decision.
+    private enum Response {
+        static let heard: UInt64 = 1, arrived: UInt64 = 2, present: UInt64 = 4
+        static let checked: UInt64 = 8, absent: UInt64 = 16, resolved: UInt64 = 32
+        static let approach: UInt64 = 1, inspect: UInt64 = 2, reply: UInt64 = 3, dismiss: UInt64 = 4
+        static let planner = NPCActionPlanner(actions: [
+            .init(id: reply, requires: checked | present, adds: resolved),
+            .init(id: dismiss, requires: checked | absent, adds: resolved, removes: heard),
+            .init(id: inspect, requires: heard | arrived, adds: checked),
+            .init(id: approach, requires: heard, adds: arrived)
+        ], maximumStates: 8)!
+    }
+
     /// Replan from the actual shelter location. The contact directory and
     /// meaning of an acknowledgement belong to this sample.
     private static func rendezvous(_ mind: inout NPCDecision, page: inout WorldStatePage) throws {
@@ -262,6 +276,8 @@ enum LivingWorldCheck {
         guard let target = choice.attention, target.id == 4, target.sense == .hearing,
               case let .path(steps) = choice.route, steps == [[5, 0], [4, 0], [3, 0]],
               page.pending.last?.value == Int64(steps[1].x) else { throw Failure.route }
+        guard case let .plan(actions) = Response.planner.plan(known: Response.heard, goal: Response.checked),
+              actions.first == Response.approach else { throw Failure.state }
         try page.enqueue(id: 3, tick: 11, entity: 1, value: Int64(steps[2].x))
     }
 
@@ -269,8 +285,26 @@ enum LivingWorldCheck {
     private static func acknowledge(_ page: inout WorldStatePage) throws {
         guard page.tick == 11, page.pending.isEmpty, let walker = page.deltas[1],
               let request = page.knowledge[1]?.observations.first,
-              let contact = page.deltas[request.id], contact.value == 0, contact.cell == walker.cell,
               walker.value == Int64(request.cell.x) else { return }
+        var facts = Response.heard | Response.arrived
+        guard Response.planner.plan(known: facts, goal: Response.checked) == .plan([Response.inspect])
+        else { throw Failure.state }
+        facts |= Response.checked
+        guard let contact = page.deltas[request.id], contact.value == 0 else { return }
+        if contact.cell == walker.cell {
+            facts |= Response.present
+        } else {
+            facts |= Response.absent
+        }
+        switch Response.planner.plan(known: facts, goal: Response.resolved) {
+        case .plan([Response.reply]): break
+        case .plan([Response.dismiss]):
+            // This fixture has a single remembered call. Drop only its actor's record.
+            guard page.knowledge[1]?.observations.count == 1 else { throw Failure.state }
+            try page.setKnowledge(nil, for: 1)
+            return
+        default: throw Failure.state
+        }
         try page.enqueue(id: 4, tick: 12, entity: request.id, value: 1)
     }
 
@@ -331,10 +365,23 @@ enum LivingWorldCheck {
               try page.advanceEntities(to: 11, maximumEvents: 1, apply: resume), page == continuous
         else { throw Failure.state }
         if let known = page.knowledge[1] {
+            // Missing directory data is not an observation of departure.
+            var incomplete = WorldStatePage(region: page.region, tick: page.tick)
+            guard let walker = page.deltas[1],
+                  let aged = NPCDecision(resuming: known, in: page.region, through: page.tick,
+                                         sightRadius: 6, cosHalfFOV: 0)?.knowledge(in: page.region),
+                  aged.observations.count == 1 else { throw Failure.state }
+            try incomplete.set(entity: 1, cell: walker.cell, value: walker.value)
+            try incomplete.setKnowledge(aged, for: 1)
+            let before = incomplete
+            try acknowledge(&incomplete)
+            guard incomplete == before else { throw Failure.state }
+
             var departed = page
             try departed.set(entity: 4, cell: 3, value: 0)
             try acknowledge(&departed)
-            guard departed.pending.isEmpty else { throw Failure.state }
+            try acknowledge(&departed)
+            guard departed.pending.isEmpty, departed.knowledge[1] == nil else { throw Failure.state }
             try acknowledge(&continuous)
             try acknowledge(&page)
             try acknowledge(&page)
@@ -350,7 +397,7 @@ enum LivingWorldCheck {
               page == continuous, page.deltas[3]?.value == 0, page.deltas[1] == .init(cell: 2, value: 3) else { throw Failure.state }
         _ = try path(continuing: page)
         let count = page.lastIssuedID
-        let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement"
+        let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement, departed call dismissed"
         print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, \(report).")
     }
 }
