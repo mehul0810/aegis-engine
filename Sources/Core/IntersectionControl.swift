@@ -72,6 +72,98 @@ public struct IntersectionControl: Sendable {
         self.maximumWaitTicks = maximumWaitTicks
     }
 
+    private static func precedes(_ lhs: Entry, _ rhs: Entry) -> Bool {
+        if lhs.since != rhs.since { return lhs.since < rhs.since }
+        if lhs.movement.priority != rhs.movement.priority { return lhs.movement.priority > rhs.movement.priority }
+        return lhs.agent < rhs.agent
+    }
+
+    // Compare the complete authored table, including unused movements. Changing
+    // the meaning of any zone requires a new game-owned junction identity.
+    private func header(junctionID: UInt64, tick: UInt64, occupied: Int, waiting: Int) -> Data {
+        var data = Data("AEGJCT01".utf8)
+        for word in [junctionID, tick, UInt64(capacity), maximumWaitTicks,
+                     UInt64(movements.count), UInt64(occupied), UInt64(waiting)] {
+            withUnsafeBytes(of: word.bigEndian) { data.append(contentsOf: $0) }
+        }
+        for movement in movements.values.sorted(by: { $0.id < $1.id }) {
+            let policy = UInt64(movement.priority) | (movement.kind == .crossing ? 256 : 0)
+            Self.append(movement.id, movement.zones, policy, to: &data)
+        }
+        return data
+    }
+
+    private static func append(_ a: UInt64, _ b: UInt64, _ c: UInt64, to data: inout Data) {
+        for word in [a, b, c] {
+            withUnsafeBytes(of: word.bigEndian) { data.append(contentsOf: $0) }
+        }
+    }
+
+    /// Save after a committed tick alongside the game's physical state and
+    /// approach roster. A permit's transient owner never crosses a restart.
+    public func checkpoint(junctionID: UInt64, tick: UInt64) throws -> Data {
+        guard lastTick == tick else { throw Failure.invalidTick }
+        var data = header(junctionID: junctionID, tick: tick, occupied: active.count, waiting: queue.count)
+        for permit in active {
+            Self.append(permit.agent, permit.movement, permit.tick, to: &data)
+        }
+        for entry in queue {
+            Self.append(entry.agent, entry.movement.id, entry.since, to: &data)
+        }
+        return data
+    }
+
+    /// Restore into an unused controller. Independently reconcile the occupied
+    /// and waiting rosters from game state before resuming motion. Returned
+    /// permits replace old clearance tokens and are not new admissions.
+    public mutating func restoreCheckpoint(_ data: Data, junctionID: UInt64, tick: UInt64,
+        occupied: [Request], waiting: [Request]) throws -> [Permit] {
+        guard lastTick == nil else { throw Failure.invalidTick }
+        guard occupied.count <= min(capacity, 64), waiting.count <= capacity - occupied.count,
+              data.count == 64 + 24 * (movements.count + occupied.count + waiting.count) else {
+            throw Failure.invalidRequest
+        }
+        let expected = header(junctionID: junctionID, tick: tick, occupied: occupied.count, waiting: waiting.count)
+        guard data.starts(with: expected) else { throw Failure.invalidConfiguration }
+        var roster = [UInt64: UInt64]()
+        for request in occupied + waiting {
+            guard movements[request.movement] != nil,
+                  roster.updateValue(request.movement, forKey: request.agent) == nil
+            else { throw Failure.invalidRequest }
+        }
+        let occupants = Set(occupied.map(\.agent))
+        var offset = data.startIndex + expected.count
+        func read() -> UInt64 {
+            defer { offset += 8 }
+            return data[offset..<(offset + 8)].reduce(0) { ($0 << 8) | UInt64($1) }
+        }
+        var restored = try Self(movements: Array(movements.values), capacity: capacity,
+                                maximumWaitTicks: maximumWaitTicks)
+        var zones: UInt64 = 0
+        for index in 0..<(occupied.count + waiting.count) {
+            let agent = read()
+            let id = read()
+            let since = read()
+            let inside = index < occupied.count
+            guard since <= tick, occupants.contains(agent) == inside,
+                  roster.removeValue(forKey: agent) == id, let movement = movements[id]
+            else { throw Failure.invalidRequest }
+            if inside {
+                guard zones & movement.zones == 0, since >= (restored.active.last?.tick ?? 0)
+                else { throw Failure.invalidRequest }
+                zones |= movement.zones
+                restored.active.append(Permit(agent: agent, movement: id, tick: since, owner: restored.owner))
+            } else {
+                let entry = Entry(agent: agent, movement: movement, since: since)
+                if let prior = restored.queue.last, !Self.precedes(prior, entry) { throw Failure.invalidRequest }
+                restored.queue.append(entry)
+            }
+        }
+        restored.lastTick = tick
+        self = restored
+        return active
+    }
+
     /// The caller owns signals and exit availability. Red lights and obstructions
     /// stop admissions. They never revoke a permit. A rejected batch consumes no tick.
     public mutating func advance(tick: UInt64, green: [UInt64], obstructedZones: UInt64 = 0,
@@ -95,10 +187,7 @@ public struct IntersectionControl: Sendable {
             else { throw Failure.invalidRequest }
             incoming.append(Entry(agent: request.agent, movement: movement, since: tick))
         }
-        incoming.sort {
-            if $0.movement.priority != $1.movement.priority { return $0.movement.priority > $1.movement.priority }
-            return $0.agent < $1.agent
-        }
+        incoming.sort(by: Self.precedes)
 
         let removed = Set(cancelled)
         let released = Set(cleared.map(\.agent))

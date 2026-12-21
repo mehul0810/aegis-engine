@@ -20,6 +20,7 @@ SUMMARY_PATTERN = re.compile(
 )
 
 SUITES = (
+    {"format": "Junction checkpoint", "parserEdition": "v1", "testSuite": "IntersectionControlTests"},
     {"format": "NPC decision checkpoint", "parserEdition": "v1", "testSuite": "NPCDecisionCheckpointTests"},
     {"format": "World state group", "parserEdition": "v1", "testSuite": "WorldStateGroupTests"},
     {"format": "World state page", "parserEdition": "v1-v4", "testSuite": "WorldStatePageTests"},

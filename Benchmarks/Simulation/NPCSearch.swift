@@ -235,6 +235,88 @@ func rotationTrial(reverse: Bool) throws -> (times: [UInt64], ready: [SIMD2<UInt
     return (samples.sorted(), ready)
 }
 
+// Single shared zone. Independently predict the lane and pedestrian FIFO
+// schedules, including three extra occupied ticks after the second car enters.
+func crossingTrial(recording: Bool, directory: URL, pedestrians: UInt64) throws {
+    typealias Gate = IntersectionControl
+    let invalid = Gate.Failure.invalidRequest
+    let population = pedestrians + pedestrians / 2
+    let arrivals = (1...population).map { Gate.Request(agent: $0, movement: $0 <= pedestrians ? 1 : 2) }
+    func junction() throws -> Gate {
+        try Gate(movements: [.init(id: 1, kind: .crossing, zones: 1), .init(id: 2, kind: .lane, zones: 1)],
+                 capacity: Int(population), maximumWaitTicks: 6)
+    }
+    var gate = try junction()
+    var active = [Gate.Permit]()
+    var nextPerson: UInt64 = 1
+    var nextCar = pedestrians + 1
+    var samples = [UInt64]()
+    let occupant = Gate.Request(agent: pedestrians + 2, movement: 2)
+    let queue = arrivals.filter { $0.movement == 1 ? $0.agent >= 4 : $0.agent > occupant.agent }
+    func validate(_ data: Data) throws -> (Gate, [Gate.Permit]) {
+        var candidate = try junction()
+        let permits = try candidate.restoreCheckpoint(data, junctionID: 9, tick: 7,
+            occupied: [occupant], waiting: queue)
+        guard permits.first?.tick == 6 else { throw invalid }
+        return (candidate, permits)
+    }
+    if !recording {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard let bytes = try CheckpointStore(directory: directory).load() else { throw invalid }
+        (gate, active) = try validate(bytes)
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start
+        print("restore_ns", elapsed)
+        guard elapsed <= 50_000_000 else { throw invalid }
+        nextPerson = 4
+        nextCar = pedestrians + 3
+    }
+    let end = population + 5
+    for tick: UInt64 in (recording ? 1 : 8)...end {
+        let stalled = (7...9).contains(tick)
+        let lane = tick.isMultiple(of: 3)
+        let start = DispatchTime.now().uptimeNanoseconds
+        let report = try gate.advance(tick: tick, green: [lane ? 2 : 1],
+            obstructedZones: tick == 1 ? 1 : 0, arrivals: tick == 1 ? arrivals.reversed() : [],
+            cleared: stalled ? [] : active)
+        samples.append(DispatchTime.now().uptimeNanoseconds - start)
+        active = report.active
+        if stalled {
+            guard report.admitted.isEmpty, active.count == 1, active[0].agent == occupant.agent,
+                  active[0].tick == 6 else { throw invalid }
+        } else if tick == 1 || tick == end {
+            guard active.isEmpty, report.admitted.isEmpty else { throw invalid }
+        } else {
+            let expected = lane ? nextCar : nextPerson
+            guard active.count == 1, active == report.admitted, active[0].agent == expected,
+                  active[0].tick == tick else { throw invalid }
+            if lane { nextCar += 1 } else { nextPerson += 1 }
+        }
+        let waiting = arrivals.filter { $0.movement == 1 ? $0.agent >= nextPerson : $0.agent >= nextCar }.map(\.agent)
+        guard report.waiting == waiting, report.overdue == (tick >= 7 ? waiting : []) else { throw invalid }
+        if tick == 7 {
+            let bytes = try gate.checkpoint(junctionID: 9, tick: tick)
+            guard mkdir(directory.path, 0o700) == 0 else { throw invalid }
+            try CheckpointStore(directory: directory).save(bytes, validate: { _ = try validate($0) })
+        }
+    }
+    let p95 = samples.sorted()[(samples.count * 95 - 1) / 100]
+    guard nextPerson == pedestrians + 1, nextCar == population + 1, p95 < 10_000_000 else { throw invalid }
+    print("agents", population, "drained_tick", end, "tick_p95_ns", p95)
+}
+
+if CommandLine.arguments.count == 4,
+   ["--record-crossing", "--restore-crossing"].contains(CommandLine.arguments[1]),
+   let count = UInt64(CommandLine.arguments[2]), count == 30 || count == 50 {
+    do {
+        try crossingTrial(recording: CommandLine.arguments[1] == "--record-crossing",
+                          directory: URL(fileURLWithPath: CommandLine.arguments[3]), pedestrians: count)
+        exit(0)
+    } catch {
+        print("Crossing checkpoint rejected")
+        exit(1)
+    }
+}
+
 if CommandLine.arguments.dropFirst().elementsEqual(["--rotate"]) {
     var reference: [SIMD2<UInt64>]?
     for reverse in [false, true] {

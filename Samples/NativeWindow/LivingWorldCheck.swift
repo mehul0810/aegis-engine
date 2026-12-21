@@ -236,9 +236,12 @@ enum LivingWorldCheck {
                                              rainPermille: 1000, wetnessPermille: 1000),
               let weather = EnvironmentTransition(startMillisecondOfDay: 0, durationMilliseconds: 4000,
                                                    from: dry, to: storm) else { throw Failure.setup }
-        var junction = try IntersectionControl(movements: [.init(id: 1, kind: .crossing, zones: 1),
-                                                          .init(id: 2, kind: .lane, zones: 1)],
-                                               capacity: 2, maximumWaitTicks: 3)
+        func makeJunction() throws -> IntersectionControl {
+            try IntersectionControl(movements: [.init(id: 1, kind: .crossing, zones: 1),
+                                                .init(id: 2, kind: .lane, zones: 1)],
+                                    capacity: 2, maximumWaitTicks: 3)
+        }
+        var junction = try makeJunction()
         var held = [IntersectionControl.Permit]()
         var progress = 0
         var track = SurfaceTrack(seed: 1)
@@ -319,6 +322,18 @@ enum LivingWorldCheck {
             guard held.count <= 1 else { throw Failure.conflict }
             if tick == 2 {
                 guard result.waiting == [1], held.first?.agent == 2 else { throw Failure.conflict }
+                if reverse {
+                    let bytes = try junction.checkpoint(junctionID: 1, tick: tick)
+                    var resumed = try makeJunction()
+                    let replacement = try resumed.restoreCheckpoint(bytes, junctionID: 1, tick: tick,
+                        occupied: [.init(agent: 2, movement: 2)], waiting: requests)
+                    do {
+                        _ = try resumed.advance(tick: tick + 1, green: [1, 2], cleared: held)
+                        throw Failure.conflict
+                    } catch IntersectionControl.Failure.invalidRelease {}
+                    held = replacement
+                    junction = resumed
+                }
                 let avoidance = try NPCLocalAvoidance.choose(position: .zero, preferred: [1, 0], radius: 0.3,
                     maxSpeed: 1, horizon: 1, neighbors: [.init(id: 2, position: [1, 0], velocity: .zero, radius: 0.6)])
                 guard case let .velocity(v) = avoidance, v != [1, 0] else { throw Failure.conflict }

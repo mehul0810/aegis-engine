@@ -14,6 +14,86 @@ final class IntersectionControlTests: XCTestCase {
         ], capacity: capacity, maximumWaitTicks: 2)
     }
 
+    func testRestartPreservesOlderWaiterAndReplacesOnlyClearanceAuthority() throws {
+        var control = try junction()
+        let cars = [Request(agent: 8, movement: 1), Request(agent: 9, movement: 4)]
+        let crossing = Request(agent: 7, movement: 3)
+        let later = Request(agent: 1, movement: 2)
+        let first = try control.advance(tick: 1, green: [1, 4], arrivals: cars)
+        _ = try control.advance(tick: 2, green: [3], arrivals: [crossing])
+        _ = try control.advance(tick: 3, green: [2, 3], arrivals: [later])
+        let bytes = try control.checkpoint(junctionID: 55, tick: 3)
+        XCTAssertThrowsError(try control.checkpoint(junctionID: 55, tick: 2))
+        var copy = try junction()
+        let permits = try copy.restoreCheckpoint((Data([1]) + bytes).dropFirst(), junctionID: 55, tick: 3,
+            occupied: cars.reversed(), waiting: [later, crossing])
+        XCTAssertEqual(permits.map(\.agent), [8, 9])
+        XCTAssertEqual(permits.map(\.tick), [1, 1])
+        XCTAssertEqual(try copy.checkpoint(junctionID: 55, tick: 3), bytes)
+        XCTAssertThrowsError(try copy.restoreCheckpoint(bytes, junctionID: 55, tick: 3,
+            occupied: cars, waiting: [later, crossing]))
+        XCTAssertThrowsError(try copy.advance(tick: 3, green: []))
+        XCTAssertThrowsError(try copy.advance(tick: 4, green: [2, 3], cleared: first.active))
+        let held = try copy.advance(tick: 4, green: [2, 3])
+        XCTAssertEqual(held.waiting, [7, 1])
+        XCTAssertEqual(held.overdue, [7])
+        XCTAssertTrue(held.admitted.isEmpty)
+        let next = try copy.advance(tick: 5, green: [2, 3], cleared: permits)
+        XCTAssertEqual(next.admitted.map(\.agent), [7])
+        XCTAssertEqual(next.overdue, [1])
+    }
+
+    func testRejectsCorruptOrMismatchedJunctionAndAllowsRetry() throws {
+        var control = try junction()
+        let car = Request(agent: 8, movement: 1)
+        let queue = [Request(agent: 2, movement: 3), Request(agent: 3, movement: 3)]
+        _ = try control.advance(tick: 4, green: [1], arrivals: queue + [car])
+        let bytes = try control.checkpoint(junctionID: 7, tick: 4)
+        var copy = try junction()
+        func restore(_ data: Data) throws -> [Control.Permit] {
+            try copy.restoreCheckpoint(data, junctionID: 7, tick: 4, occupied: [car], waiting: queue)
+        }
+        for length in 0..<bytes.count {
+            XCTAssertThrowsError(try restore(bytes.prefix(length)))
+        }
+        XCTAssertThrowsError(try restore(bytes + Data([0])))
+        // Header, tick, counts, unused movement and first permit timestamp.
+        for offset in [0, 15, 23, 31, 39, 47, 55, 63, 151, 183] {
+            var invalid = bytes
+            invalid[offset] ^= 128
+            XCTAssertThrowsError(try restore(invalid))
+        }
+        var wrongOrder = bytes
+        wrongOrder.swapAt(191, 215)
+        XCTAssertThrowsError(try restore(wrongOrder))
+        XCTAssertThrowsError(try copy.restoreCheckpoint(bytes, junctionID: 7, tick: 4,
+            occupied: [queue[0]], waiting: [car, queue[1]]))
+        XCTAssertThrowsError(try copy.restoreCheckpoint(bytes, junctionID: 7, tick: 4,
+            occupied: [car], waiting: [queue[0], queue[0]]))
+        // Reclassifying a queued pedestrian as inside would overlap the car.
+        var overlap = bytes
+        overlap[55] = 2
+        overlap[63] = 1
+        XCTAssertThrowsError(try copy.restoreCheckpoint(overlap, junctionID: 7, tick: 4,
+            occupied: [car, queue[0]], waiting: [queue[1]]))
+        XCTAssertEqual(try restore(bytes).map(\.agent), [8])
+    }
+
+    func testFullJunctionCheckpointIsBoundedAndCanonical() throws {
+        let movements = (0..<64).map { Control.Movement(id: UInt64($0), kind: .lane, zones: 1 << $0) }
+        var full = try Control(movements: movements, capacity: 256, maximumWaitTicks: 3)
+        let requests = (0..<256).map { Request(agent: UInt64($0), movement: UInt64($0 % 64)) }
+        _ = try full.advance(tick: 0, green: movements.map(\.id), arrivals: requests.reversed())
+        let data = try full.checkpoint(junctionID: .max, tick: 0)
+        XCTAssertEqual(data.count, 7744)
+        var copy = try Control(movements: movements.reversed(), capacity: 256, maximumWaitTicks: 3)
+        let active = try copy.restoreCheckpoint(data, junctionID: .max, tick: 0,
+            occupied: Array(requests.prefix(64)), waiting: Array(requests.dropFirst(64)))
+        XCTAssertEqual(active.count, 64)
+        XCTAssertEqual(try copy.checkpoint(junctionID: .max, tick: 0), data)
+        XCTAssertEqual(try copy.advance(tick: 1, green: movements.map(\.id), cleared: active).admitted.count, 64)
+    }
+
     func testOlderCrossingReservesBothZonesWhileVehicleClears() throws {
         var control = try junction()
         let first = try control.advance(tick: 0, green: [1, 3], arrivals: [

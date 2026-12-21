@@ -32,3 +32,65 @@ drain within 76 ticks including one obstruction, with no duplicate agents or
 simultaneous conflicting permits and identical traces in reverse input order.
 This synthetic check does not validate vehicle trajectories, crowd density,
 network connectivity, physical clearances or production performance.
+
+## Restart with occupied zones
+
+At a committed tick, save `control.checkpoint(junctionID:tick:)` alongside
+the same generation of body state, routes, signals and approach membership.
+Change the game-owned junction ID when a change to geometry or policy
+changes the meaning of a movement. The record includes the full authored
+movement table, capacity and overdue threshold. Use an integrity-checked
+container such as the existing [checkpoint store](sector-checkpoint.md).
+The subrecord has no checksum or authentication of its own.
+
+Create an unused controller with the same configuration. Independently
+reconstruct the agents holding zones and the agents queued for entry.
+Pass both sets as agent/movement pairs to
+`restoreCheckpoint(_:junctionID:tick:occupied:waiting:)`. They must match
+exactly. Include agents still holding approach permits even if their
+centers have yet to enter a zone. Confirm actual occupancy using the
+game's collision and movement state. Check the completed tick and the
+game's saved routes before publishing the restored world.
+
+Keep the returned permits for clearance. They replace the previous tokens.
+Do not repeat arrival effects, grant a second permit or respawn a body.
+On failure keep motion paused and recover the matching world generation.
+The receiver remains unchanged. Never clear a permit merely to resolve a
+mismatch. Queue ages and permit ticks survive, but overdue time does not
+prove clearance. See [ADR 0246](../adr/0246-junction-restart.md).
+
+### Record v1
+
+All numbers are unsigned big-endian 64-bit words. The 64-byte header
+starts with ASCII `AEGJCT01`, then junction ID, tick, capacity, wait limit,
+movement count, active count and waiting count. Each remaining row is
+24 bytes. Movement rows in ascending ID order contain ID, zone mask and
+policy (priority in bits 0–7 and crossing in bit 8). Active rows contain
+agent ID, movement ID and admission tick in permit order. Waiting rows
+contain agent ID, movement ID and arrival tick in service order. The
+maximum size is 7,744 bytes. No transient owner ID is persisted.
+
+### Release probe
+
+Build the [shared NPC probe](living-world.md#matched-search-probe) first.
+Use new directories under its disposable work directory.
+
+```sh
+(
+  for walkers in 30 50; do
+    /usr/bin/time -l "$work/npc-search" --record-crossing "$walkers" "$work/junction-$walkers" &&
+    /usr/bin/time -l "$work/npc-search" --restore-crossing "$walkers" "$work/junction-$walkers" || exit 1
+  done
+)
+```
+
+One shared zone is blocked on tick 1. Every third tick enables the lane.
+The second car holds its permit from tick 6 through tick 9. Record at tick
+7, then require both uninterrupted and restarted runs to match the expected
+occupant, waiting order and overdue IDs at every subsequent tick. The
+fixture derives its two rosters from the scripted schedule. With 30 walkers
+and 15 vehicles the junction must empty at tick 50. With 50 walkers and
+25 vehicles it must empty at tick 80. Require p95 below 10 ms for admission,
+restore including storage within 50 ms, and peak RSS below 64 MiB. Timing
+excludes comparison. This headless probe measures one logical junction.
+It does not serialize physical trajectories or measure rendering.

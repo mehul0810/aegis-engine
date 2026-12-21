@@ -13,8 +13,11 @@ work="$(mktemp -d)"
 
 The synthetic route loads three predicted and required sectors in one
 synchronous window. A rain interruption sends an actor across a junction
-to shelter. A vehicle holds the crossing until tick 3. A local avoidance
-query checks that the direct velocity is unsafe while the vehicle occupies
+to shelter. A vehicle holds the crossing until tick 3. The reversed run checkpoints the junction on tick 2 with the
+vehicle inside and walker waiting. It restores into a fresh controller
+and rejects the previous permit before continuing on tick 3. This is an
+in-memory restart. The [crossing probe](intersection.md#release-probe)
+uses separate processes. A local avoidance query checks that the direct velocity is unsafe while the vehicle occupies
 the crossing. The permit controls movement. Two contacts transfer moisture
 to the dry floor. The regular routine resumes after arrival.
 
