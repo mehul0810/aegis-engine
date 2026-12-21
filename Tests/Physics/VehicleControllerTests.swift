@@ -139,6 +139,39 @@ final class VehicleControllerTests: XCTestCase {
         try world.step(seconds: 1.0 / 60)
     }
 
+    func testContactSamplesUsePreImpulseSlipAndCommitTogether() throws {
+        let (world, chassis, template) = try fixture()
+        var car = template
+        XCTAssertTrue(car.wheels.allSatisfy { $0.contact == nil })
+        try world.applyImpulse([1_000, 0, 2_000], to: chassis)
+        try car.apply(in: world, chassis: chassis, seconds: 1.0 / 60,
+                      input: .init(throttle: 1), friction: 2, lateralResistance: 2_000)
+        for wheel in car.wheels {
+            let hit = try XCTUnwrap(wheel.contact)
+            XCTAssertEqual(hit.position.y, 0, accuracy: 0.0001)
+            XCTAssertEqual(hit.normal.y, 1, accuracy: 0.0001)
+            XCTAssertEqual(hit.normalLoad, 1_250, accuracy: 0.1)
+            XCTAssertEqual(hit.friction, 1)
+            XCTAssertEqual(hit.longitudinalSlip, -2, accuracy: 0.0001)
+            XCTAssertEqual(hit.lateralSlip, 1, accuracy: 0.0001)
+            XCTAssertEqual(wheel.suspensionLength, 0.45, accuracy: 0.0001)
+        }
+        let samples = car.wheels.map(\.contact)
+        var count = 0
+        XCTAssertThrowsError(try car.apply(in: world, chassis: chassis, seconds: 1.0 / 60,
+            input: .disconnected, frictionAtContact: { _ in
+                count += 1
+                return count == 4 ? .nan : 0.25
+            }, lateralResistance: 2_000))
+        XCTAssertEqual(count, 4)
+        XCTAssertEqual(car.wheels.map(\.contact), samples)
+        let empty = try PhysicsWorld(maxBodies: 1)
+        let floating = try empty.createBox(position: [0, 10, 0], halfExtent: [1, 1, 1], motion: .dynamic)
+        try car.apply(in: empty, chassis: floating, seconds: 1.0 / 60,
+                      input: .disconnected, friction: 1, lateralResistance: 2_000)
+        XCTAssertTrue(car.wheels.allSatisfy { $0.contact == nil && $0.suspensionLength == 0.5 })
+    }
+
     func testMovingChassisRoundTripPreservesVelocityAndWheelPhase() throws {
         let (world, body, template) = try fixture()
         var vehicle = template
@@ -152,6 +185,9 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertGreaterThan(simd_length(state.linearVelocity), 1)
         let bytes = vehicle.checkpoint(motion: state, vehicleID: 8, configurationID: 2, tick: 40)
         XCTAssertEqual(bytes.count, 420)
+        XCTAssertTrue(vehicle.wheels.allSatisfy { $0.contact != nil })
+        let reset = try vehicle.restoring(bytes, vehicleID: 8, configurationID: 2, tick: 40)
+        XCTAssertTrue(reset.controller.wheels.allSatisfy { $0.contact == nil })
         let saved = try template.restoring((Data([0]) + bytes).dropFirst(), vehicleID: 8, configurationID: 2, tick: 40)
         XCTAssertEqual(saved.motion, state)
         XCTAssertEqual(saved.controller.wheels.map(\.localPose), vehicle.wheels.map(\.localPose))

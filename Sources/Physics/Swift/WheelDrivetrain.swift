@@ -49,6 +49,8 @@ public struct WheelDrivetrain: Sendable {
 
     public struct Output: Sendable {
         public let forward: SIMD3<Float>
+        /// Signed tread speed minus relative ground speed before integration (m/s).
+        public let longitudinalSlip: Float
         public let longitudinalForce: Float
         public let angularVelocity: Float
         public let lateralForce: Float
@@ -89,7 +91,8 @@ public struct WheelDrivetrain: Sendable {
         let next = max(-2_000, min(2_000, accelerated > 0 ? max(0, accelerated - reduction) : min(0, accelerated + reduction)))
         guard next.isFinite else { return nil }
         angularVelocity = next
-        return Output(forward: direction, longitudinalForce: force, angularVelocity: next, lateralForce: lateral)
+        return Output(forward: direction, longitudinalSlip: slip,
+                      longitudinalForce: force, angularVelocity: next, lateralForce: lateral)
     }
 }
 

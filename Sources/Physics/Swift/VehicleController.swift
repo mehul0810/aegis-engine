@@ -5,12 +5,26 @@ import simd
 /// Four raycast wheels in chassis-local metres. The caller serializes the
 /// complete vehicle tick and advances the physics world after applying forces.
 public struct VehicleController: Sendable {
+    /// Sampled before applying impulses. A supporting ray may carry zero load.
+    public struct Contact: Equatable, Sendable {
+        public let position: SIMD3<Float>
+        public let normal: SIMD3<Float>
+        public let normalLoad: Float  // N
+        public let friction: Float
+        public let longitudinalSlip: Float  // tread minus ground speed, m/s
+        public let lateralSlip: Float  // relative speed toward the wheel's right, m/s
+    }
+
     public struct Wheel: Sendable {
         public let mount: SIMD3<Float>
         public let suspension: WheelSuspension
         public var drivetrain: WheelDrivetrain
         public let steers: Bool
         public let driven: Bool
+
+        /// Last successful apply only. Nil before sampling, in air and after restore.
+        public fileprivate(set) var contact: Contact?
+        public var suspensionLength: Float { travel }
 
         fileprivate var travel: Float
         fileprivate var steering: Float = 0
@@ -145,6 +159,7 @@ public struct VehicleController: Sendable {
                 brake: input.brake, steering: wheel.steers ? input.steering : 0)
             let steer = controls.steering * wheel.drivetrain.maximumSteerRadians
             guard let hit = contact, hit.distance > 0, -simd_dot(down, hit.normal) >= 0.5 else {
+                nextWheels[index].contact = nil
                 guard nextWheels[index].drivetrain.step(seconds: seconds, input: controls,
                     normal: -down, forward: heading, relativeVelocity: .zero,
                     normalLoad: 0, friction: 0) != nil else { throw PhysicsError.invalidInput }
@@ -165,15 +180,19 @@ public struct VehicleController: Sendable {
                 normal: hit.normal, forward: tangent, longitudinalForce: 0, lateralForce: 0)
             guard let normalForce = wheel.suspension.force(contact: base) else { throw PhysicsError.invalidInput }
             let steered = tangent * cos(steer) + simd_cross(hit.normal, tangent) * sin(steer)
-            let lateral = -simd_dot(relative, simd_cross(hit.normal, steered)) * lateralResistance
+            let lateralSlip = simd_dot(relative, simd_cross(hit.normal, steered))
+            let grip = min(friction, wheel.suspension.friction)
             guard let drive = nextWheels[index].drivetrain.step(seconds: seconds, input: controls,
                 normal: hit.normal, forward: tangent, relativeVelocity: relative,
-                normalLoad: normalForce.normalLoad, friction: min(friction, wheel.suspension.friction),
-                lateralRequest: lateral) else { throw PhysicsError.invalidInput }
+                normalLoad: normalForce.normalLoad, friction: grip,
+                lateralRequest: -lateralSlip * lateralResistance) else { throw PhysicsError.invalidInput }
             let force = WheelSuspension.Contact(length: length, compressionVelocity: compression,
                 normal: hit.normal, forward: drive.forward, longitudinalForce: drive.longitudinalForce,
                 lateralForce: drive.lateralForce)
             guard let total = wheel.suspension.force(contact: force) else { throw PhysicsError.invalidInput }
+            nextWheels[index].contact = Contact(position: hit.position, normal: hit.normal,
+                normalLoad: total.normalLoad, friction: grip, longitudinalSlip: drive.longitudinalSlip,
+                lateralSlip: lateralSlip)
             nextWheels[index].recordPose(length: length, steering: steer, seconds: seconds)
             pending.append((hit.position, total.world * seconds))
         }
@@ -243,6 +262,7 @@ extension VehicleController {
             guard (0...wheels[i].suspension.restLength).contains(travel),
                   abs(steering) <= limit, abs(spin) <= Double.pi else { throw PhysicsError.invalidInput }
             try restored.wheels[i].drivetrain.restoreSpeed(speed)
+            restored.wheels[i].contact = nil
             restored.wheels[i].travel = travel
             restored.wheels[i].steering = steering
             restored.wheels[i].spin = spin

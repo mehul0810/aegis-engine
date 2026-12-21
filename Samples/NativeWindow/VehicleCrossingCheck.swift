@@ -16,6 +16,7 @@ extension InteractionSimulation {
 
     /// Wheel presentation can lose its grant. Chassis contact and lane ownership cannot.
     static func verifyVehicleCrossing(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration) throws {
+        try verifyHandling()
         for count in [1, 3] {
             let serial = try convoy(count: count, batched: false)
             guard try convoy(count: count, batched: true) == serial else { throw Failure.verificationFailed }
@@ -68,7 +69,7 @@ extension InteractionSimulation {
         (30..<120).contains(index) || (240..<320).contains(index)
     }
 
-    private static func crossingVehicle() throws -> VehicleController {
+    static func crossingVehicle() throws -> VehicleController {
         guard let spring = WheelSuspension(restLength: 0.5, springRate: 25_000, damping: 4_000,
                                           maximumLoad: 9_000, friction: 1),
               let drive = WheelDrivetrain(radius: 0.35, inertia: 2, driveTorque: 400, brakeTorque: 1_200,

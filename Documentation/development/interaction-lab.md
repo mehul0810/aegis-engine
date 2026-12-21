@@ -129,6 +129,36 @@ The queue positions are fixture rules for a straight approach. This does
 not qualify a general following model, 32-car traffic density, presentation
 or a rendering budget.
 
+### Curb, grade and loss of input
+
+Read `VehicleController.Wheel.contact` immediately after successful single
+or batch application. It reports the world-space ray hit (metres and unit
+normal), load in newtons, effective friction coefficient and slip in m/s
+before impulses. Positive longitudinal slip means tread speed exceeds
+relative forward speed. Positive lateral slip means motion to the right in
+the steered contact plane. Read `suspensionLength` in metres. No extra
+queries are needed. Rejected updates preserve the previous samples.
+Airborne wheels clear contact. Restoring the 420-byte record preserves
+suspension length and clears transient hits until the next successful update.
+
+The headless `--snapshot-interaction-check` drives the same 1,000 kg car
+at 60 Hz for 600 ticks over a 6 cm step and 5% grade. Throttle is 0.55
+for 220 ticks on dry ground. Require Z above 11 m at 5 to 11 m/s. Steer
+at 0.55 for 42 ticks on dry (1) or low-grip (0.25) ground, then disconnect
+input for full braking. Require the forward vector's X component above
+0.04 after steering. Accumulate 3D chassis travel from brake onset until
+the end. Require less than 20 m, over 0.25 m extra travel on low grip
+and speed below 0.15 m/s throughout the final 30 ticks.
+
+Require at least two supporting rays each tick, chassis up Y above 0.94,
+suspension length 0.15 to 0.5 m and absolute longitudinal and lateral slip
+below 12 and 5 m/s respectively. Repeat both runs with identical motion,
+contacts and lengths. Require identical dry approaches. Apply the same
+10 ms p95 interval as above, under 4 MiB peak solver scratch and under
+128 MiB externally measured process peak RSS for the release check.
+The wet case models reduced grip only. Raycast wheels sample the top of
+the step and cannot establish sidewall impact or real tyre accuracy.
+
 ### Fresh-process vehicle restart
 
 The same dry crossing supports a separate fixed-tick restart check.

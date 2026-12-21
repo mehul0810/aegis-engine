@@ -496,6 +496,16 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        handling = [line.split() for line in result.stdout.splitlines() if line.startswith("Handling ")]
+        self.assertEqual([float(row[1]) for row in handling], [1, 0.25, 1, 0.25])
+        traces = [dict(zip(row[2::2], map(float, row[3::2]))) for row in handling]
+        for trace in traces:
+            self.assertLess(trace.pop("p95_ns"), 10_000_000)
+            self.assertLess(trace.pop("peak_scratch_bytes"), 4 * 1024 * 1024)
+            self.assertGreaterEqual(trace["contacts"], 1200)
+            self.assertLess(trace["stop_m"], 20)
+        self.assertEqual(traces[:2], traces[2:])
+        self.assertGreater(traces[1]["stop_m"], traces[0]["stop_m"] + 0.25)
         for count in (1, 3):
             rows = [line.split() for line in result.stdout.splitlines() if line.startswith(f"Convoy {count} ")]
             self.assertEqual([row[2] for row in rows], ["serial", "batch"])
