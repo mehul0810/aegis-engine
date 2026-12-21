@@ -34,15 +34,20 @@ enum LivingWorldCheck {
             Window.Request(id: $0.sectorID, origin: $0.origin, residentBytes: $0.residentBytes,
                            generationID: $0.generationID)
         }
-        func load(_ request: Window.Request) throws -> Generation {
-            let manifest = manifests[Int(request.id) - 1]
-            let portals = Dictionary(uniqueKeysWithValues: manifest.seams.map {
-                ($0, Grid.Cell($0.neighborSectorID < request.id ? 0 : 1, 0))
+        func generation(_ manifest: WorldSectorManifest, walls: [Bounds]) throws -> Generation {
+            let portals = Dictionary(uniqueKeysWithValues: manifest.seams.map { seam in
+                let west = seam.neighborSectorID < manifest.sectorID
+                return (seam, (cell: Grid.Cell(west ? 0 : 1, 0), side: west ? Grid.Side.lowX : .highX))
             })
-            guard let grid = Grid(version: 1, width: 2, height: 1, walkable: [true, true], portals: portals)
-            else { throw Failure.setup }
+            guard let local = NPCNavigationGrid(revision: manifest.generationID, width: 2, height: 1,
+                origin: [0.5, 0.5], spacing: 1, clearance: 0.25, obstacles: walls, blockers: []),
+                  let grid = Grid(grid: local, boundaryPortals: portals) else { throw Failure.setup }
             return try Generation(manifest: manifest, render: .init(manifest: manifest, payload: 0),
                 collision: .init(manifest: manifest, payload: 0), walkability: .init(manifest: manifest, payload: grid))
+        }
+        func load(_ request: Window.Request) throws -> Generation {
+            let manifest = manifests[Int(request.id) - 1]
+            return try generation(manifest, walls: [])
         }
         // Simulate cooking one summary at a time before the active window exists.
         let summaries = try manifests.dropFirst().map { manifest -> Grid.Summary in
@@ -51,6 +56,18 @@ enum LivingWorldCheck {
             guard let summary = Grid.Summary(try load(request), endpoints: [[1, 0]]) else { throw Failure.setup }
             return summary
         }
+        // A thin barrier on sector 2's west face leaves both centres clear.
+        let middle = manifests[1]
+        let closed = try WorldSectorManifest(sectorID: 2, generationID: 2, origin: middle.origin,
+            localBounds: bounds, residentBytes: middle.residentBytes, seams: middle.seams)
+        let blocked = Window.Request(id: 2, origin: middle.origin, residentBytes: middle.residentBytes, generationID: 2)
+        try window.reconcile([requests[0], blocked], validate: Generation.matches) { request in
+            if request.id == 2 { return try generation(closed, walls: [Bounds([0, 0], [0.125, 1])]) }
+            return try load(request)
+        }
+        guard Grid.discover(in: window, from: .init(id: 1, generationID: 1), cell: [1, 0],
+            to: .init(id: 2, generationID: 2), cell: .zero, maximumRegions: 2, maximumExpansions: 1) == .unreachable
+        else { throw Failure.route }
         try window.reconcile(requests, validate: Generation.matches, load: load)
         let route = Grid.discover(in: window, from: .init(id: 1, generationID: 1), cell: .zero,
                                   to: .init(id: 3, generationID: 1), cell: [1, 0],

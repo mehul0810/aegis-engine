@@ -47,14 +47,39 @@ revision outside the decision loop. A square footprint touching a wall
 blocks a centre or a full cardinal step, even between two clear centres.
 This is conservative for a disc. The sector shares the grid's connected
 regions and blocked edges. Portals still need walkable perimeter cells.
-The game verifies clearance across the seam itself and changes both grid
-revision and sector generation when connectivity changes.
+Change both grid revision and sector generation when connectivity changes.
+With the original `portals:` initializer the game verifies the crossing.
+
+### Checked crossings between adjacent floors at the same height
+
+Use `SectorWalkability(grid:boundaryPortals:)` on both sides for one
+cardinal step between geometry-derived grids. For example, a two-cell
+strip starting at (0.5, 0.5) with one-metre spacing can bind its east
+end with `[eastSeam: (cell: [1, 0], side: .highX)]`. The next strip
+binds its west end with `[westSeam: (cell: [0, 0], side: .lowX)]`.
+Both seams name the other sector and use the same seam ID.
+
+The grid origin is relative to the sector origin. The floor is the local
+minimum Y. The centre must be half a step inside the specified face and
+the footprint must fit across its width. The centre must lie strictly
+inside the face along its width even with zero clearance. Both sides must
+agree on spacing, clearance and the exact sum of origin and local face point.
+Supply all solid rectangles intersecting the swept footprint across the
+step, including any from outside these two sectors. Each side sweeps a
+full step against its own rectangles. A wall on either side removes that
+crossing from search without closing other doors. The game still owns
+floor coverage, moving-body admission and vertical clearance.
+
+A flag grid, non-walkable endpoint or wrong tile edge rejects construction.
+Manifest misalignment, blocked links and mixed checked/authored pairs are
+excluded during planning. An explicitly requested invalid crossing returns
+`.invalidCorridor` from `route`. Use authored portals for nonadjacent links.
 
 The [room route](room-route.md) uses these walls for both navigation and
 Jolt collision. This grid does not infer floors from triangles, validate
 slopes or handle multiple storeys in a tile.
 
-Use `swift test --filter 'NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
+Use `swift test --filter 'BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
 
 ## Routes through unloaded sectors
@@ -65,7 +90,8 @@ or loading. Supply up to 64 distinct walkable endpoint cells per summary.
 Only an origin or destination needs its endpoint listed. Intermediate
 sectors need their reciprocal portal connectivity. The summary retains
 a sector ID, generation ID and connected-component numbers for up to 64
-portals and 64 endpoints. It holds no tile or other generation payload.
+portals and 64 endpoints. Checked links also store their face, world point,
+rounding residual, spacing and clearance. No tile or wall list is retained.
 
 Pass up to 256 unique summaries to `SectorWalkability.plan`. Select a
 bounded district for each request. The shared search uses the same region

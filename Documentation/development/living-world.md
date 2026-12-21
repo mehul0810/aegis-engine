@@ -57,6 +57,11 @@ deliver strikes 3 through 7 exactly once. This is a synthetic impulse
 check. It does not open an audio device or assess sound quality.
 
 The fixture extracts compact portal summaries before admitting sectors.
+Before the crossing, a thin wall on the west face of sector 2 must block
+discovery from sector 1 even with both cell centres clear. The open
+generation must restore the five-expansion route across three sectors.
+Both directions use [checked crossings](sector-planning.md#checked-crossings-between-adjacent-floors-at-the-same-height).
+
 After the saved events resume, the walker plans from 2 to unloaded sector
 4 using three summaries. The first leg enters sector 3 with only sectors
 1–3 resident. The window shifts to 2–4. A mismatched payload must leave

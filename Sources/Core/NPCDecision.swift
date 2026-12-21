@@ -3,6 +3,11 @@
 public struct NPCNavigationGrid: Sendable {
     public typealias Cell = SIMD2<Int>
     public let revision: UInt64
+    struct Layout: Sendable {
+        let origin: SIMD2<Float>
+        let spacing, clearance: Float
+    }
+    let layout: Layout?
     let tile: WalkabilityTile
     let regions: [Cell: Int]
 
@@ -12,7 +17,7 @@ public struct NPCNavigationGrid: Sendable {
     }
 
     private init?(revision: UInt64, width: Int, height: Int, walkable: [Bool], blockers: [Cell],
-                  closedEdges: [UInt8]) {
+                  closedEdges: [UInt8], layout: Layout? = nil) {
         guard width > 0, height > 0, width <= WalkabilityTile.maximumCellCount / height,
               walkable.count == width * height, blockers.count <= 256 else { return nil }
         var available = walkable
@@ -27,6 +32,7 @@ public struct NPCNavigationGrid: Sendable {
                                        closedEdges: closedEdges) else {
             return nil
         }
+        self.layout = layout
         self.revision = revision
         self.tile = tile
         regions = tile.connectedRegions()
@@ -58,21 +64,30 @@ public struct NPCNavigationGrid: Sendable {
             let z0 = Double(obstacle.lower.y) - margin, z1 = Double(obstacle.upper.y) + margin
             for z in zs.indices {
                 let insideZ = Double(zs[z]) >= z0 && Double(zs[z]) <= z1
-                let acrossZ = z + 1 < height && Double(zs[z]) <= z1 && Double(zs[z + 1]) >= z0
-                if !insideZ && !acrossZ { continue }
+                // Continue the sweep one full step past each perimeter. Both
+                // sides of a boundary test their own walls over the whole step.
+                let nextZ = z + 1 < height ? Double(zs[z + 1]) : Double(zs[z]) + Double(spacing)
+                let acrossZ = Double(zs[z]) <= z1 && nextZ >= z0
+                let lowZ = z == 0 && Double(zs[z]) >= z0 && Double(zs[z]) - Double(spacing) <= z1
+                if !insideZ && !acrossZ && !lowZ { continue }
                 for x in xs.indices {
                     let i = z * width + x
                     let insideX = Double(xs[x]) >= x0 && Double(xs[x]) <= x1
                     if insideX && insideZ { open[i] = false }
-                    if insideX && acrossZ { edges[i] |= 2 }
-                    if insideZ && x + 1 < width && Double(xs[x]) <= x1 && Double(xs[x + 1]) >= x0 {
-                        edges[i] |= 1
+                    if insideX && acrossZ { edges[i] |= SectorWalkability.Side.highZ.mask }
+                    if insideX && lowZ { edges[i] |= SectorWalkability.Side.lowZ.mask }
+                    guard insideZ else { continue }
+                    let nextX = x + 1 < width ? Double(xs[x + 1]) : Double(xs[x]) + Double(spacing)
+                    if Double(xs[x]) <= x1 && nextX >= x0 { edges[i] |= SectorWalkability.Side.highX.mask }
+                    if x == 0 && Double(xs[x]) >= x0 && Double(xs[x]) - Double(spacing) <= x1 {
+                        edges[i] |= SectorWalkability.Side.lowX.mask
                     }
                 }
             }
         }
         self.init(revision: revision, width: width, height: height, walkable: open,
-                  blockers: blockers, closedEdges: edges)
+                  blockers: blockers, closedEdges: edges,
+                  layout: Layout(origin: origin, spacing: spacing, clearance: clearance))
     }
 
 }

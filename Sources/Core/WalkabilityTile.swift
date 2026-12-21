@@ -41,11 +41,22 @@ package struct WalkabilityTile: Sendable {
             (cell.x == 0 || cell.x == width - 1 || cell.y == 0 || cell.y == height - 1)
     }
 
+    func boundaryOpen(_ cell: Cell, side: SectorWalkability.Side) -> Bool? {
+        guard usablePortal(cell), !closedEdges.isEmpty else { return nil }
+        switch side {
+        case .lowX: guard cell.x == 0 else { return nil }
+        case .highX: guard cell.x == width - 1 else { return nil }
+        case .lowZ: guard cell.y == 0 else { return nil }
+        case .highZ: guard cell.y == height - 1 else { return nil }
+        }
+        return closedEdges[cell.y * width + cell.x] & side.mask == 0
+    }
+
     private func permits(_ from: Cell, _ to: Cell) -> Bool {
         guard contains(to), isWalkable(to) else { return false }
         if closedEdges.isEmpty { return true }
         let lower = min(from.y, to.y) * width + min(from.x, to.x)
-        let axis: UInt8 = from.x == to.x ? 2 : 1
+        let axis = (from.x == to.x ? SectorWalkability.Side.highZ : .highX).mask
         return closedEdges[lower] & axis == 0
     }
 
@@ -142,6 +153,7 @@ public struct SectorWalkability: Sendable {
     public typealias Cell = SIMD2<Int>
     private let tile: WalkabilityTile
     private let portals: [WorldSectorSeam: Cell]
+    private var boundaries: [WorldSectorSeam: Boundary] = [:]
     private let regions: [Cell: Int]
 
     public init?(version: Int, width: Int, height: Int, walkable: [Bool],
@@ -163,6 +175,100 @@ public struct SectorWalkability: Sendable {
         tile = grid.tile
         regions = grid.regions
         self.portals = portals
+    }
+
+    public enum Side: Sendable {
+        case highX, highZ, lowX, lowZ
+
+        var mask: UInt8 {
+            switch self {
+            case .highX: return 1
+            case .highZ: return 2
+            case .lowX: return 4
+            case .lowZ: return 8
+            }
+        }
+    }
+
+    /// Bind wall-derived perimeter cells to adjacent level sectors. A wall
+    /// blocking the outward step omits that link, leaving other exits usable.
+    public init?(grid: NPCNavigationGrid, boundaryPortals: [WorldSectorSeam: (cell: Cell, side: Side)]) {
+        guard let layout = grid.layout, boundaryPortals.count <= WorldSectorManifest.maximumSeamsPerSector else {
+            return nil
+        }
+        var open: [WorldSectorSeam: Cell] = [:]
+        for (seam, portal) in boundaryPortals {
+            guard let clear = grid.tile.boundaryOpen(portal.cell, side: portal.side) else { return nil }
+            if !clear { continue }
+            let centre = layout.origin + SIMD2<Float>(portal.cell) * layout.spacing
+            boundaries[seam] = Boundary(centre: SIMD2<Double>(centre), side: portal.side,
+                                        spacing: Double(layout.spacing), clearance: Double(layout.clearance))
+            open[seam] = portal.cell
+        }
+        tile = grid.tile
+        regions = grid.regions
+        portals = open
+    }
+
+    private struct Boundary: Sendable {
+        let centre: SIMD2<Double>
+        let side: Side
+        let spacing, clearance: Double
+
+        func crossing(in manifest: WorldSectorManifest) -> Crossing? {
+            let low = manifest.localBounds.minimum, high = manifest.localBounds.maximum
+            let axis = side == .highX || side == .lowX ? 0 : 2
+            let tangent = 2 - axis
+            let positive = side == .highX || side == .highZ
+            var point = SIMD3(centre.x, low.y, centre.y)
+            let face = positive ? high[axis] : low[axis]
+            guard manifest.localBounds.contains(point),
+                  face - point[axis] == (positive ? spacing : -spacing) / 2,
+                  point[tangent] > low[tangent], point[tangent] < high[tangent],
+                  point[tangent] - low[tangent] >= clearance,
+                  high[tangent] - point[tangent] >= clearance else { return nil }
+            point[axis] = face
+            // TwoSum retains the exact residual of each world coordinate.
+            // Comparing rounded sums or origin differences alone can hide
+            // a floor-height mismatch when one sector has a remote origin.
+            let origin = manifest.origin.meters
+            let world = origin + point
+            let added = world - origin
+            let residual = (origin - (world - added)) + (point - added)
+            for i in 0..<3 where !world[i].isFinite || !residual[i].isFinite { return nil }
+            return Crossing(world: world, residual: residual, axis: axis,
+                            positive: positive, spacing: spacing, clearance: clearance)
+        }
+    }
+
+    fileprivate struct Crossing: Sendable {
+        let world, residual: SIMD3<Double>
+        let axis: Int
+        let positive: Bool
+        let spacing, clearance: Double
+    }
+
+    fileprivate struct Link: Sendable {
+        let region: Int
+        let crossing: Crossing?
+
+        func connects(to other: Link) -> Bool {
+            switch (crossing, other.crossing) {
+            case (nil, nil): return true
+            case let (a?, b?):
+                return a.axis == b.axis && a.positive != b.positive &&
+                    a.spacing == b.spacing && a.clearance == b.clearance &&
+                    a.world == b.world && a.residual == b.residual
+            default: return false
+            }
+        }
+    }
+
+    private func link(_ seam: WorldSectorSeam, in manifest: WorldSectorManifest) -> Link? {
+        guard manifest.hasSeam(seam), let cell = portals[seam], let region = regions[cell] else { return nil }
+        guard let boundary = boundaries[seam] else { return Link(region: region, crossing: nil) }
+        guard let crossing = boundary.crossing(in: manifest) else { return nil }
+        return Link(region: region, crossing: crossing)
     }
 
     public struct Sector: Equatable, Sendable {
@@ -207,6 +313,7 @@ public struct SectorWalkability: Sendable {
         guard sectors.count <= 65 else { return .outOfBudget }
         guard !sectors.isEmpty, seamIDs.count == sectors.count - 1 else { return .invalidCorridor }
         var segments = [Segment]()
+        var previous: Link?
         var entry = start
         var used: UInt = 0
         for (index, sector) in sectors.enumerated() {
@@ -214,8 +321,8 @@ public struct SectorWalkability: Sendable {
             let grid = active.walkability.payload
             if index > 0 {
                 let seam = WorldSectorSeam(id: seamIDs[index - 1], neighborSectorID: sectors[index - 1].id)
-                guard active.manifest.hasSeam(seam),
-                      let arrival = grid.portals[seam] else { return .invalidCorridor }
+                guard let previous, let incoming = grid.link(seam, in: active.manifest),
+                      previous.connects(to: incoming), let arrival = grid.portals[seam] else { return .invalidCorridor }
                 entry = arrival
                 guard used < maximumExpansions else { return .outOfBudget }
                 used += 1
@@ -223,8 +330,9 @@ public struct SectorWalkability: Sendable {
             var exit = goal
             if index < seamIDs.count {
                 let seam = WorldSectorSeam(id: seamIDs[index], neighborSectorID: sectors[index + 1].id)
-                guard active.manifest.hasSeam(seam),
+                guard let outgoing = grid.link(seam, in: active.manifest),
                       let departure = grid.portals[seam] else { return .invalidCorridor }
+                previous = outgoing
                 exit = departure
             }
             var search = WalkabilityTile.Search(start: entry, goal: exit)
@@ -246,7 +354,7 @@ extension SectorWalkability {
     /// selected endpoint cells, never the tile or its render/collision payload.
     public struct Summary: Sendable {
         public let sector: Sector
-        fileprivate let links: [WorldSectorSeam: Int]
+        fileprivate let links: [WorldSectorSeam: Link]
         fileprivate let endpoints: [Cell: Int]
 
         public init?<Render, Collision>(_ generation: WorldSectorGeneration<Render, Collision, SectorWalkability>,
@@ -258,9 +366,9 @@ extension SectorWalkability {
                 guard let region = grid.regions[cell], selected[cell] == nil else { return nil }
                 selected[cell] = region
             }
-            var links: [WorldSectorSeam: Int] = [:]
+            var links: [WorldSectorSeam: Link] = [:]
             for seam in generation.manifest.seams {
-                if let cell = grid.portals[seam] { links[seam] = grid.regions[cell] }
+                links[seam] = grid.link(seam, in: generation.manifest)
             }
             sector = Sector(id: generation.manifest.sectorID, generationID: generation.manifest.generationID)
             self.links = links
@@ -390,7 +498,7 @@ extension SectorWalkability {
         else { return .unavailable }
         return search(from: source, start: start, initial: initial, to: destination, goal: goal,
                       target: target, maximumRegions: maximumRegions, lookup: { index[$0] },
-                      identity: { $0.sector }, seams: { Array($0.links.keys) }, component: { $0.links[$1] })
+                      identity: { $0.sector }, seams: { Array($0.links.keys) }, link: { $0.links[$1] })
     }
 
     private struct Region: Hashable {
@@ -421,10 +529,8 @@ extension SectorWalkability {
         let result = search(from: source, start: start, initial: initial, to: destination, goal: goal,
                             target: target, maximumRegions: maximumRegions, lookup: resident,
                             identity: { Sector(id: $0.manifest.sectorID, generationID: $0.manifest.generationID) },
-                            seams: { $0.manifest.seams }, component: { active, seam in
-            let grid = active.walkability.payload
-            guard active.manifest.hasSeam(seam), let cell = grid.portals[seam] else { return nil }
-            return grid.regions[cell]
+                            seams: { $0.manifest.seams }, link: { active, seam in
+            active.walkability.payload.link(seam, in: active.manifest)
         })
         switch result {
         case .unavailable: return .unavailable
@@ -439,7 +545,7 @@ extension SectorWalkability {
     private static func search<Node>(
         from source: Sector, start: Cell, initial: Int, to destination: Sector, goal: Cell,
         target: Int, maximumRegions: Int, lookup: (UInt64) -> Node?, identity: (Node) -> Sector,
-        seams: (Node) -> [WorldSectorSeam], component: (Node, WorldSectorSeam) -> Int?
+        seams: (Node) -> [WorldSectorSeam], link: (Node, WorldSectorSeam) -> Link?
     ) -> Plan {
         let root = Region(sector: source.id, component: initial)
         let end = Region(sector: destination.id, component: target)
@@ -467,14 +573,14 @@ extension SectorWalkability {
             guard let active = lookup(node.sector) else { return .unavailable }
             let ordered = seams(active).sorted { ($0.neighborSectorID, $0.id) < ($1.neighborSectorID, $1.id) }
             for seam in ordered {
-                guard component(active, seam) == node.component else { continue }
+                guard let departure = link(active, seam), departure.region == node.component else { continue }
                 guard let neighbor = lookup(seam.neighborSectorID) else {
                     incomplete = true
                     continue
                 }
                 let reverse = WorldSectorSeam(id: seam.id, neighborSectorID: node.sector)
-                guard let component = component(neighbor, reverse) else { continue }
-                let next = Region(sector: seam.neighborSectorID, component: component)
+                guard let arrival = link(neighbor, reverse), departure.connects(to: arrival) else { continue }
+                let next = Region(sector: seam.neighborSectorID, component: arrival.region)
                 if next == root || parent[next] != nil { continue }
                 guard queue.count < maximumRegions else { return .outOfBudget }
                 parent[next] = (node, seam.id)
