@@ -57,13 +57,13 @@ enum RigFigure {
             if y < 0.9 { return y * (hipHeight / 0.9) }
             return y + (hipHeight - 0.9)
         }
-        let sides = 16
-        let columns = sides + 1
         // A reciprocal square root can round a cardinal component above 1.
         // Divide by length to keep the mesh's strict unit-vector bounds.
         func unit(_ v: V) -> V { v / simd_length(v) }
         // Each non-unit ring blends into its parent bone.
-        func section(_ x: Float, _ material: UInt16, _ rings: [Ring]) throws {
+        func section(_ x: Float, _ material: UInt16, _ rings: [Ring], sides: Int = 16, firstX: Float? = nil) throws {
+            guard (3...16).contains(sides) else { throw RenderError.resources }
+            let columns = sides + 1
             let start = indices.count
             let base = vertices.count
             guard rings.count > 1, rings.count <= (SceneMesh.vertexLimit - base) / columns,
@@ -76,7 +76,10 @@ enum RigFigure {
                 for j in 0...sides {
                     let theta = Float(j % sides) * 2 * .pi / Float(sides)
                     let c = cos(theta), s = sin(theta)
-                    func point(_ r: Ring) -> V { [x + r.rx*c, height(r.y), r.z + r.rz*s] }
+                    func point(_ r: Ring) -> V {
+                        let center = r.y == rings[0].y ? (firstX ?? x) : x
+                        return [center + r.rx*c, height(r.y), r.z + r.rz*s]
+                    }
                     let tangent = unit(V(-ring.rx*s, 0, ring.rz*c))
                     let up = point(rings[min(i+1, rings.count-1)]) - point(rings[max(i-1,0)])
                     let normal = unit(simd_cross(up, tangent))
@@ -134,15 +137,33 @@ enum RigFigure {
                 .init(-0.027,0.06,0.116,ankle,0.042), .init(0.016,0.056,0.071,ankle),
                 .init(0.06,0.055,0.065,ankle)
             ])
+            let gripping = right && grip != nil
+            // Nest the sleeve opening inside the ribbing, with both rims
+            // carried by the same forearm throughout the reach.
+            let sleeve = gripping ? Ring(0.865,0.036,0.037,elbow,0.033)
+                                  : Ring(0.865,0.046,0.045,elbow,0.03)
+            let sleeveStart = vertices.count
+            let sleeveSides = gripping ? 14 : 16
+            let sleeveIndex = indices.count
             try section(side*0.246, 0, [
-                .init(0.865,0.046,0.045,elbow,0.03), .init(1.025,0.058,0.059,elbow),
+                sleeve, .init(1.025,0.058,0.059,elbow),
                 .init(1.075,0.055,0.055,elbow,0,0.94), .init(1.122,0.056,0.059,elbow,0,0.5),
                 .init(1.166,0.058,0.059,elbow,0,0.08), .init(1.33,0.074,0.08,arm),
                 .init(1.399,0.076,0.081,arm), .init(1.454,0.056,0.055,arm,0,0.58),
                 .init(1.47,0.015,0.012,arm,0,0.3)
-            ])
-            if right && grip != nil {
-                try section(0.259, 1, [.init(0.846,0.028,0.030,elbow,0.035),.init(0.895,0.051,0.052,elbow,0.03)])
+            ], sides: sleeveSides, firstX: gripping ? 0.259 : nil)
+            if gripping {
+                let cuffIndex = indices.count
+                let cuffSides = 10
+                try section(0.259, 1, [
+                    .init(0.848,0.023,0.026,elbow,0.035), .init(0.854,0.041,0.042,elbow,0.034),
+                    .init(0.890,0.046,0.047,elbow,0.028),
+                    .init(0.897,0.032,0.033,elbow,0.026)
+                ], sides: cuffSides)
+                try RigStudy.checkRim(sleeveStart..<(sleeveStart+sleeveSides+1),
+                    inside: cuffIndex..<indices.count, vertices: vertices, indices: indices)
+                try RigStudy.checkRim((vertices.count-cuffSides-1)..<vertices.count,
+                    inside: sleeveIndex..<cuffIndex, vertices: vertices, indices: indices)
             } else {
                 try section(side*0.252, 1, [.init(0.839,0.043,0.044,elbow,0.035),.init(0.895,0.05,0.05,elbow,0.03)])
             }

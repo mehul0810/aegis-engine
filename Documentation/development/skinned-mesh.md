@@ -163,6 +163,14 @@ The fixture varies finger lengths, radii and spacing by ±5% and retains
 a rigid opposed thumb. Photo mode orbits the bar in this configuration.
 The normal camera still follows the route.
 
+At mesh construction, the grip study checks three hidden edges. The
+thumb root must sit inside the palm, the sleeve end inside the cuff
+and the upper cuff edge inside the sleeve. Each rim vertex must lie
+at least 1 mm behind the surrounding strip's face planes. Each pair
+shares one rigid bone. This check does not cover the moving wrist
+between hand and cuff. Compare photos at ticks 370, 394 and 430,
+with yaw 0 and 35 degrees, to inspect the open hand, hold and release.
+
 Fit the palm with [landmark contacts](#one-or-two-simultaneous-contacts).
 For each digit, construct a [Skeleton.DigitContact](../../Sources/Core/DigitContact.swift)
 using the distal joint index and a pad point in that joint's frame.
@@ -277,7 +285,8 @@ model. It uses the existing skin pass, a shared opaque metallic–roughness
 renderer and the same controller. The head profile places the crown at
 1.75 m in the shorter bind pose and the eye centres 63 mm apart. The model
 has four fingers and an opposed thumb on each rigid hand. Palm landmarks
-remain the reach contract. Individual fingers have no grip solver.
+remain the reach contract. The [optional grip study](#rotating-handle-and-finger-contact)
+articulates the four right fingers on the level course.
 
 The study paints complexion, roughness and tangent-space microdetail,
 with separate iris, sclera, lid edge, mouth and enamel surfaces. Clearcoat

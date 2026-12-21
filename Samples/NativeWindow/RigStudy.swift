@@ -164,13 +164,40 @@ struct RigStudy {
         }
     }
 
+    // The grip fixture joins open profiles on a single rigid bone. For a
+    // horizontal rim inside a convex band, test every vertex against the
+    // outward planes of the surrounding strip once, before uploading it.
+    static func checkRim(_ rim: Range<Int>, inside strip: Range<Int>,
+                         vertices: [SceneMesh.Vertex], indices: [UInt16]) throws {
+        guard !rim.isEmpty, !strip.isEmpty else { throw RenderError.resources }
+        let y = vertices[rim.lowerBound].position.y
+        var faces = 0
+        for i in stride(from: strip.lowerBound, to: strip.upperBound, by: 3) {
+            let a = vertices[Int(indices[i])].position
+            let b = vertices[Int(indices[i+1])].position
+            let c = vertices[Int(indices[i+2])].position
+            guard min(a.y,b.y,c.y) <= y, y <= max(a.y,b.y,c.y) else { continue }
+            faces += 1
+            let normal = simd_normalize(simd_cross(b-a,c-a))
+            for j in rim {
+                let p = vertices[j].position
+                guard p.y == y, simd_dot(normal,p-a) <= -0.001 else {
+                    throw RenderError.badCommand("Exposed grip seam")
+                }
+            }
+        }
+        guard faces >= 6 else { throw RenderError.badCommand("Missing grip seam support") }
+    }
+
     private mutating func grippingHand(_ grip: RigGrip) throws {
         let wrist = V(0.259,0.847,0.035)
+        let start = indices.count
         try patch(.skin, .rightHand, 12, 3, closed: true) { u,v in
             let a = 2 * Float.pi * u
             let width = (0.042 + 0.006*sin(.pi*v) - 0.012*v) * grip.scale
             return wrist + V((0.020 + 0.01*v*v)*sin(a), -0.088 + 0.116*v, 0.018*(1-v) + width*cos(a))
         }
+        let palm = start..<indices.count
         for i in 0..<4 {
             let first = influences.count
             let tip = wrist + grip.base(i) - V(0,grip.upper(i)+grip.lower(i)+0.006,0)
@@ -191,11 +218,21 @@ struct RigStudy {
             }
             influences[cap] = influences[first]
         }
-        // The opposed thumb is rigid in this study.
-        try patch(.skin, .rightHand, 6, 3, closed: true, tip: wrist + V(-0.049,-0.064,0.047)) { u,v in
+        // The rigid thumb broadens into the palm. Bury its open root
+        // inside the same rigid surface on both hand sizes.
+        let scale = grip.scale
+        let tip = wrist + V(-0.047,-0.072,0.047*scale)
+        let sides = 6
+        try patch(.skin, .rightHand, sides, 5, closed: true, tip: tip) { u,v in
             let a = 2 * Float.pi * u
-            return wrist + V(0.011*sin(a) - 0.046*(1-v), -0.056 + 0.035*v, 0.047 + 0.011*cos(a))
+            let root = RigMotion.ease((v-0.42)/0.58)
+            let radius = (0.006 + 0.004*min(1,5*v) + 0.006*root)*scale
+            let x = -0.046*(1-v) - 0.006*sin(.pi*v)
+            let z = scale*(0.047 + 0.004*sin(.pi*v) - 0.028*root)
+            return wrist + V(x + radius*sin(a), -0.068 + 0.065*v, z + radius*cos(a))
         }
+        let end = vertices.count - 1 // exclude the tip
+        try Self.checkRim((end-sides-1)..<end, inside: palm, vertices: vertices, indices: indices)
     }
 
     mutating func hands(_ grip: RigGrip?) throws {
