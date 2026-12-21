@@ -672,9 +672,52 @@ exports. Run the native Metal test against the retained file with
 
     swift test --filter NativeStreetSceneTests.testNativeSkinReducerAndDirectSDRAndHDRPasses
 
-The validated workflow uses Blender 5.3 and one original two-bone panel.
+The validated workflow uses Blender 5.3, an original two-bone panel and
+two diagnostic sleeve layers at two resolutions.
 It does not establish general Blender shader compatibility, direct glTF
 rig import, or production character quality.
+
+### Paired garment surfaces
+
+For a garment built from an outward-wound body patch, set minimum normal
+clearance and maximum paired distance in millimetres before export. This
+example uses the retained test project's higher-detail inner sleeve.
+
+    blender --background --factory-startup --disable-autoexec sleeves.blend \
+      --python-exit-code 1 --python Scripts/export-blender-rig.py -- \
+      --mesh Inner16 --fit-body Arm16 --armature Rig --skeleton-id 77 \
+      --first-frame 1 --last-frame 4 --min-clearance-mm 1 --max-gap-mm 15 \
+      --output checked.rig.json
+
+Use one armature-space unit per metre. Both objects must satisfy the
+linear export subset, share the same armature and have identical ordered
+triangle indices with corresponding vertices. Every vertex must be used.
+The exporter checks relative transforms and bindings at each frame and
+applies the normalized export weights to the rest vertices using the
+sampled joint matrices. The body patch is only a reference. The output
+remains a V1 garment pack. Failures precede publication.
+
+At bind and each whole frame the check rejects collapsed or oppositely
+oriented triangles. At each paired corner it projects the displacement
+onto the body face normal and also measures its full length. The smallest
+projection and largest length bound corresponding barycentric points on
+each triangle pair. The log gives both extrema and the sample count.
+The additional work limit is 262,144 for (vertices + triangles) times
+(frames + 1). No per-frame surface history is retained.
+
+Run the retained exports through the native offscreen SDR and HDR-to-SDR
+passes with the following command. Three in-flight skin slots require
+11,584 logical bytes for 40 vertices or 22,784 for 80 vertices. The test
+checks rejection one byte below each budget, motion and reset.
+
+    AEGIS_TEST_SLEEVE_DIR=/absolute/path/to/retained-directory \
+      swift test --filter NativeStreetSceneTests.testPairedSleevesThroughNativeSkinPasses
+
+This checks the sampled linear skin model. It cannot establish seam
+closure, coverage outside the paired patch, clearance from unrelated
+triangles, collision between garments, or fit between samples. Verify
+author-provided winding, scale and correspondence separately. The sleeve
+test is a procedural bend fixture without measured human anatomy.
 
 ## OpenUSD offline compilation
 

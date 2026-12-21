@@ -131,13 +131,39 @@ final class NativeStreetSceneTests: XCTestCase {
     }
 
     func testNativeSkinReducerAndDirectSDRAndHDRPasses() async throws {
+        let path = ProcessInfo.processInfo.environment["AEGIS_TEST_IMPORTED_RIG_PACK"]
+        try await Self.checkSkin(path: path, budget: 4096)
+    }
+
+    func testPairedSleevesThroughNativeSkinPasses() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["AEGIS_TEST_SLEEVE_DIR"] else {
+            throw XCTSkip("Opt-in Blender sleeve exports")
+        }
+        for (sides, bytes) in [(8, 11584), (16, 22784)] {
+            for layer in ["Inner", "Outer"] {
+                let path = URL(fileURLWithPath: directory).appendingPathComponent("\(layer)\(sides).json").path
+                try await Self.checkSkin(path: path, budget: bytes, sleeveVertices: sides * 5)
+            }
+        }
+    }
+
+    private static func checkSkin(path: String?, budget: Int, sleeveVertices: Int? = nil) async throws {
         try await MainActor.run {
             let (staticTable, snapshot) = try Self.config()
             let asset: SkinnedMeshPack.Asset
-            if let path = ProcessInfo.processInfo.environment["AEGIS_TEST_IMPORTED_RIG_PACK"] {
+            if let path {
                 asset = try SkinnedMeshPack.read(from: URL(fileURLWithPath: path))
             } else {
                 asset = try SkinnedMeshPack.bundledLab()
+            }
+            if let sleeveVertices {
+                XCTAssertEqual(asset.binding.mesh.vertices.count, sleeveVertices)
+                guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+                let queue = try XCTUnwrap(device.makeCommandQueue())
+                XCTAssertThrowsError(try SkinDeformationPass(skin: asset.binding, queue: queue,
+                    framesInFlight: 3, budgetBytes: budget - 1)) { error in
+                    XCTAssertEqual(error as? SkinDeformationPass.Rejection, .invalidBudget)
+                }
             }
             let handle = staticTable.entries[0].handle
             let table = try XCTUnwrap(SceneMeshResourceTable([
@@ -148,7 +174,7 @@ final class NativeStreetSceneTests: XCTestCase {
             let pose = try XCTUnwrap(asset.clip.sample(at: asset.clip.durationSeconds * 0.875))
             let huge = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude, 0, 0]))
             let overflow = try XCTUnwrap(skeleton.pose(localTransforms: [huge, huge]))
-            let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: 4096)
+            let skin = StreetMeshSkin(handle: handle, binding: asset.binding, framesInFlight: 3, budgetBytes: budget)
             let initial = NativeStreetScene.SkinnedFrame(snapshot: snapshot, pose: skeleton.restPose)
             let config = try XCTUnwrap(NativeStreetScene(meshTable: table, initialFrame: initial, skin: skin) { frame, input in
                 if input.reset { return initial }

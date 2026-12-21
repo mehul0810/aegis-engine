@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 # Right-handed Blender Z-up to AEGIS Y-up. The bind and animated bases change identically.
 AXES = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
@@ -18,7 +18,7 @@ AXES_INVERSE = AXES.inverted()
 
 
 def near_matrix(lhs, rhs):
-    return max(abs(lhs[row][col] - rhs[row][col]) for row in range(4) for col in range(4)) <= 1e-5
+    return all(abs(lhs[row][col] - rhs[row][col]) <= 1e-5 for row in range(4) for col in range(4))
 
 
 def local_row(matrix):
@@ -49,7 +49,7 @@ def ordered_bones(armature):
     return result
 
 
-def mesh_and_influences(obj, bone_indices):
+def check_geometry(obj):
     mesh = obj.data
     if not 3 <= len(mesh.vertices) <= 4096 or len(mesh.polygons) > 4096:
         raise ValueError("Expected bounded static geometry")
@@ -57,6 +57,11 @@ def mesh_and_influences(obj, bone_indices):
         raise ValueError("Expected one opaque material and no shape keys")
     if any(len(face.vertices) != 3 for face in mesh.polygons):
         raise ValueError("Triangulate the source mesh before exporting")
+
+
+def mesh_and_influences(obj, bone_indices):
+    mesh = obj.data
+    check_geometry(obj)
     mesh.calc_loop_triangles()
     indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
     if not 3 <= len(indices) <= 12288:
@@ -78,6 +83,8 @@ def mesh_and_influences(obj, bone_indices):
             raise ValueError("Each vertex can reference at most four groups")
         entries = []
         for group in vertex.groups:
+            if not math.isfinite(group.weight) or not 0 <= group.weight <= 1:
+                raise ValueError("Invalid skin weight")
             if group.weight == 0:
                 continue
             name = obj.vertex_groups[group.group].name
@@ -101,12 +108,9 @@ def mesh_and_influences(obj, bone_indices):
     return base64.b64encode(encoded).decode("ascii"), influences
 
 
-def export_rig(args):
-    scene = bpy.context.scene
-    mesh = scene.objects.get(args.mesh)
-    armature = scene.objects.get(args.armature)
-    if mesh is None or mesh.type != "MESH" or armature is None or armature.type != "ARMATURE":
-        raise ValueError("The named mesh and armature must belong to the current scene")
+def check_binding(mesh, armature):
+    if mesh is None or mesh.type != "MESH":
+        raise ValueError("Expected a mesh in the current scene")
     if len(mesh.modifiers) != 1:
         raise ValueError("Expected exactly one linear armature modifier")
     modifier = mesh.modifiers[0]
@@ -114,9 +118,70 @@ def export_rig(args):
             or modifier.vertex_group or not modifier.use_vertex_groups or modifier.use_bone_envelopes
             or modifier.use_deform_preserve_volume or modifier.use_multi_modifier):
         raise ValueError("Unsupported armature modifier configuration")
-    if not near_matrix(armature.matrix_world.inverted() @ mesh.matrix_world, Matrix.Identity(4)):
+    try:
+        relative = armature.matrix_world.inverted() @ mesh.matrix_world
+    except ValueError as error:
+        raise ValueError("Singular armature transform") from error
+    if not near_matrix(relative, Matrix.Identity(4)):
         raise ValueError("Apply or align the mesh transform to the armature before export")
 
+
+class GarmentFit:
+    """Paired linear surfaces in armature space, with outward body winding."""
+
+    def __init__(self, garment, body, armature, count, low, high):
+        check_binding(body, armature)
+        check_geometry(body)
+        check_geometry(garment)
+        a, b = garment.data, body.data
+        if (len(a.vertices) != len(b.vertices) or len(a.polygons) != len(b.polygons)
+                or any(tuple(x.vertices) != tuple(y.vertices) for x, y in zip(a.polygons, b.polygons))):
+            raise ValueError("Fit requires matching indexed triangles")
+        if (count + 1) * (len(a.vertices) + len(a.polygons)) > 262144:
+            raise ValueError("Fit exceeds the posed surface budget")
+        self.triangles = [tuple(face.vertices) for face in b.polygons]
+        if len({i for face in self.triangles for i in face}) != len(b.vertices):
+            raise ValueError("Fit requires every vertex to belong to a triangle")
+        self.low, self.high = low, high
+        self.minimum, self.maximum = math.inf, 0
+        self.samples = 0
+
+    def sample(self, body, garment, palette, label):
+        def deform(surface):
+            points, influences = surface
+            if palette is None:
+                return points
+            return [sum(((palette[j] @ p) * w for j, w in zip(row["joints"], row["weights"]) if w),
+                        Vector((0, 0, 0))) for p, row in zip(points, influences)]
+
+        skin, cloth = deform(body), deform(garment)
+        for index, (i, j, k) in enumerate(self.triangles):
+            normal = (skin[j] - skin[i]).cross(skin[k] - skin[i])
+            outer = (cloth[j] - cloth[i]).cross(cloth[k] - cloth[i])
+            if not (1e-10 < normal.length < math.inf and 1e-10 < outer.length < math.inf
+                    and 0 < normal.dot(outer) < math.inf):
+                raise ValueError(f"Collapsed or reversed fit triangle {index} at {label}")
+            normal.normalize()
+            # Paired displacements are affine inside a triangle. The minimum
+            # normal component and maximum length occur at its corners.
+            for vertex in (i, j, k):
+                offset = cloth[vertex] - skin[vertex]
+                clearance, gap = 1000 * offset.dot(normal), 1000 * offset.length
+                if not (clearance >= self.low and gap <= self.high):
+                    raise ValueError(f"Fit outside limits at {label}, triangle {index}, vertex {vertex}: "
+                                     f"clearance {clearance:.6g} mm, gap {gap:.6g} mm")
+                self.minimum = min(self.minimum, clearance)
+                self.maximum = max(self.maximum, gap)
+        self.samples += 1
+
+
+def export_rig(args):
+    scene = bpy.context.scene
+    mesh = scene.objects.get(args.mesh)
+    armature = scene.objects.get(args.armature)
+    if armature is None or armature.type != "ARMATURE":
+        raise ValueError("Expected an armature in the current scene")
+    check_binding(mesh, armature)
     bones = ordered_bones(armature)
     order = {bone.name: index for index, bone in enumerate(bones)}
     count = args.last_frame - args.first_frame + 1
@@ -137,7 +202,18 @@ def export_rig(args):
             result.append(local_row(AXES @ local @ AXES_INVERSE))
         return result
 
-    mesh_bytes, influences = mesh_and_influences(mesh, {bone.name: order[bone.name] for bone in bones if bone.use_deform})
+    deform = {bone.name: order[bone.name] for bone in bones if bone.use_deform}
+    fit = None
+    if args.fit_body is not None:
+        body = scene.objects.get(args.fit_body)
+        fit = GarmentFit(mesh, body, armature, count, args.min_clearance_mm, args.max_gap_mm)
+        _, weights = mesh_and_influences(body, deform)
+        skin = ([v.co.copy() for v in body.data.vertices], weights)
+        inverse = [bone.matrix_local.inverted() for bone in bones]
+    mesh_bytes, influences = mesh_and_influences(mesh, deform)
+    if fit:
+        cloth = ([v.co.copy() for v in mesh.data.vertices], influences)
+        fit.sample(skin, cloth, None, "bind")
     rest = rows({bone.name: bone.matrix_local.copy() for bone in bones})
     tracks = [{"joint": index, "keys": []} for index in range(len(bones))]
     original_frame = scene.frame_current
@@ -145,8 +221,19 @@ def export_rig(args):
     try:
         for frame in range(args.first_frame, args.last_frame + 1):
             scene.frame_set(frame)
-            evaluated = armature.evaluated_get(bpy.context.evaluated_depsgraph_get())
-            sampled = rows({bone.name: evaluated.pose.bones[bone.name].matrix.copy() for bone in bones})
+            graph = bpy.context.evaluated_depsgraph_get()
+            evaluated = armature.evaluated_get(graph)
+            if fit:
+                for obj in (body, mesh):
+                    try:
+                        check_binding(obj.evaluated_get(graph), evaluated)
+                    except ValueError as error:
+                        raise ValueError(f"Invalid binding on {obj.name!r} at frame {frame}: {error}") from error
+            matrices = {bone.name: evaluated.pose.bones[bone.name].matrix.copy() for bone in bones}
+            sampled = rows(matrices)
+            if fit:
+                palette = [matrices[bone.name] @ inv for bone, inv in zip(bones, inverse)]
+                fit.sample(skin, cloth, palette, f"frame {frame}")
             for track, local in zip(tracks, sampled):
                 track["keys"].append({"time": (frame - args.first_frame) / fps, "local": local})
     finally:
@@ -161,7 +248,7 @@ def export_rig(args):
     tokens = sum(output.count(character) for character in (b"{", b"[", b",", b":")) + output.count(b'"') // 2
     if len(output) > 2 * 1024 * 1024 or tokens > 100_000:
         raise ValueError("Rig pack exceeds the lab file or JSON structure budget")
-    return output
+    return output, fit
 
 
 def main():
@@ -172,10 +259,23 @@ def main():
     parser.add_argument("--first-frame", type=int, required=True)
     parser.add_argument("--last-frame", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fit-body")
+    parser.add_argument("--min-clearance-mm", type=float)
+    parser.add_argument("--max-gap-mm", type=float)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     if not 0 <= args.skeleton_id < 2**64:
         parser.error("--skeleton-id must fit UInt64")
-    output = export_rig(args)
+    low, high = args.min_clearance_mm, args.max_gap_mm
+    if any(value is not None for value in (args.fit_body, low, high)):
+        if not (args.fit_body and args.fit_body != args.mesh and low is not None and high is not None
+                and 0 <= low <= high and math.isfinite(high)):
+            parser.error("Provide a distinct --fit-body and finite 0 <= --min-clearance-mm <= --max-gap-mm")
+    try:
+        output, fit = export_rig(args)
+    except ValueError as error:
+        if args.fit_body:
+            raise ValueError(f"Garment {args.mesh!r} against {args.fit_body!r}: {error}") from error
+        raise
     with tempfile.NamedTemporaryFile(dir=args.output.parent, prefix=".aegis-rig-", delete=False) as staged:
         staging = Path(staged.name)
         try:
@@ -184,6 +284,8 @@ def main():
             os.link(staging, args.output)
         finally:
             staging.unlink()
+    if fit:
+        print(f"Fit samples={fit.samples} minClearanceMM={fit.minimum:.8g} maxGapMM={fit.maximum:.8g}")
     print(f"Exported {len(output)} bytes to {args.output}")
 
 
