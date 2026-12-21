@@ -57,7 +57,19 @@ the destination and finishes at the goal. Consecutive legs include their
 shared endpoint. Charge the returned expansions to the caller's budget.
 Advance the index only after reaching the end of the leg.
 
-Keep the window stable while following a leg. Stop on unload, retain the
+Keep the window stable while using a raw leg. For cell-by-cell movement,
+create one `SectorWalkability.Corridor.Traversal` per actor. Call
+`advance(in:from:cell:maximumExpansions:confirming:)` with the observed
+sector and cell. Keep the window stable for that call. It checks both
+resident generations before offering even a cached step. Return true only
+when the actor reaches that cell. False waits at the same waypoint. Throwing
+preserves confirmed progress but cannot roll back external changes. Budget
+the full grant on a throw or failed search. Charge the returned cost on
+`.waiting` and `.moved`. A cached step costs zero search expansions.
+After the last move, `isAtGoal` becomes true and another valid call returns
+`.arrived` without invoking the callback.
+
+Stop on unload, retain the
 actual actor state and retry after admission. Refresh summaries and replan
 on generation change, deviation or a changed blocker. Never reuse a
 generation ID for different cells or seams. Simulation and collision

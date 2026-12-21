@@ -153,6 +153,25 @@ extension WalkabilityTileTests {
             }
             XCTAssertEqual(firstLeg(), .unavailable)
             try admit(Array(requests.prefix(2)))
+            var progress = Grid.Corridor.Traversal(itinerary)
+            func blocked(_ expected: Grid.Corridor.Traversal.Step, budget: UInt = 0) {
+                let step = progress.advance(in: window, from: sectors[0], cell: progress.cell,
+                                            maximumExpansions: budget) { _, _ in
+                    XCTFail("offered a blocked cell")
+                    return false
+                }
+                XCTAssertEqual(step, expected)
+                XCTAssertEqual(progress.index, 0)
+            }
+            blocked(.outOfBudget, budget: 1)
+            XCTAssertEqual(progress.advance(in: window, from: sectors[0], cell: .zero,
+                                            maximumExpansions: 2) { _, _ in false }, .waiting(expansions: 2))
+            XCTAssertEqual(progress.cell, .zero)
+            XCTAssertEqual(progress.advance(in: window, from: sectors[0], cell: .zero,
+                                            maximumExpansions: 0) { _, _ in true }, .moved(expansions: 0))
+            XCTAssertEqual(progress.cell, [1, 0])
+            XCTAssertEqual(progress.advance(in: window, from: sectors[0], cell: .zero,
+                                            maximumExpansions: 0) { _, _ in XCTFail(); return true }, .invalidCorridor)
             XCTAssertEqual(discover(), .unavailable)
             XCTAssertEqual(itinerary.leg(in: window, at: -1, from: sectors[0], cell: .zero,
                                          maximumExpansions: 2), .invalidCorridor)
@@ -164,6 +183,7 @@ extension WalkabilityTileTests {
             XCTAssertEqual(itinerary.leg(in: window, at: 1, from: sectors[1], cell: .zero,
                                          maximumExpansions: 2), .unavailable)
             try admit(Array(requests.suffix(2)))
+            blocked(.unavailable)
             XCTAssertEqual(firstLeg(), .unavailable)
             XCTAssertEqual(itinerary.leg(in: window, at: 1, from: sectors[1], cell: [1, 0],
                                          maximumExpansions: 2), .invalidCorridor)
@@ -177,14 +197,17 @@ extension WalkabilityTileTests {
             // Generic windows allow unchecked loads. Neither the payload nor
             // the resident key alone is sufficient to establish identity.
             try window.reconcile([requests[0], replacement, requests[2]]) { _ in try load(requests[1]) }
+            blocked(.unavailable)
             XCTAssertEqual(query(5), .unavailable)
             XCTAssertEqual(firstLeg(), .unavailable)
             try admit([requests[0], requests[2]])
             try admit(requests + [replacement])
+            blocked(.unavailable)
             XCTAssertEqual(discover(), .unavailable)
             XCTAssertEqual(query(5), .unavailable)
             XCTAssertEqual(firstLeg(), .unavailable)
             try admit([requests[0], replacement, requests[2]])
+            blocked(.unavailable)
             XCTAssertEqual(query(5), .unavailable)
             XCTAssertEqual(firstLeg(), .unavailable)
             var updated = sectors
@@ -195,6 +218,17 @@ extension WalkabilityTileTests {
                            .path(updated.map { .init(sector: $0, cells: [[0, 0], [1, 0]]) }, expansions: 5))
             XCTAssertEqual(Grid.route(in: window, through: Array(repeating: sectors[0], count: 66),
                                       seamIDs: [], from: .zero, to: .zero, maximumExpansions: .max), .outOfBudget)
+            try admit(requests)
+            enum Refusal: Error { case occupied }
+            XCTAssertThrowsError(try progress.advance(in: window, from: sectors[0], cell: [1, 0],
+                                                      maximumExpansions: 0) { _, _ in throw Refusal.occupied })
+            XCTAssertEqual(progress.index, 0)
+            XCTAssertEqual(progress.cell, [1, 0])
+            XCTAssertEqual(progress.advance(in: window, from: sectors[0], cell: [1, 0],
+                                            maximumExpansions: 0) { sector, cell in
+                sector == sectors[1] && cell == .zero
+            }, .moved(expansions: 0))
+            XCTAssertEqual(progress.index, 1)
         }
     }
 }
@@ -229,6 +263,19 @@ extension WalkabilityTileTests {
             to: a, cell: [2, 0], maximumRegions: 3) else { return XCTFail("missing bypass") }
         XCTAssertEqual(path.sectors, [a, b, a])
         XCTAssertEqual(path.seamIDs, [1, 2])
+        var progress = Grid.Corridor.Traversal(path)
+        for (index, cost) in [UInt(1), 3, 0, 0].enumerated() {
+            let step = progress.advance(in: window, from: progress.sector, cell: progress.cell,
+                                        maximumExpansions: cost) { sector, cell in
+                XCTAssertEqual(sector, index == 3 ? a : b)
+                XCTAssertEqual(cell, [min(index, 2), 0])
+                return true
+            }
+            XCTAssertEqual(step, .moved(expansions: cost))
+        }
+        XCTAssertTrue(progress.isAtGoal)
+        XCTAssertEqual(progress.advance(in: window, from: a, cell: [2, 0],
+                                        maximumExpansions: 0) { _, _ in XCTFail(); return true }, .arrived)
         XCTAssertEqual(Grid.plan(in: summaries, from: a, cell: .zero, to: b, cell: .zero,
                                  maximumRegions: 3), .unavailable)
         XCTAssertEqual(Grid.discover(in: window, from: a, cell: .zero, to: a, cell: [2,0],

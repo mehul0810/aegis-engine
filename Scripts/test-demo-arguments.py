@@ -139,6 +139,7 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertIn("5 spatial cues", result.stdout)
                     self.assertIn("4 dormant events", result.stdout)
                     self.assertIn("1 unloaded destination", result.stdout)
+                    self.assertIn("1 mid-leg eviction recovered", result.stdout)
                     self.assertIn("1 return", result.stdout)
                     self.assertIn("next contact 4 (control 6)", result.stdout)
                     self.assertIn("1 remembered call, 1 acknowledgement, departed call dismissed", result.stdout)

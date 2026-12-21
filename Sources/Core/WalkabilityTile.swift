@@ -178,6 +178,15 @@ public struct SectorWalkability: Sendable {
             self.id = id
             self.generationID = generationID
         }
+
+        fileprivate func resident<Render, Collision>(
+            in window: WorldSectorWindow<UInt64, WorldSectorGeneration<Render, Collision, SectorWalkability>>
+        ) -> WorldSectorGeneration<Render, Collision, SectorWalkability>? {
+            guard let active = window.payload(for: id),
+                  active.manifest.sectorID == id, active.manifest.generationID == generationID,
+                  window.payload(for: id, generationID: generationID) != nil else { return nil }
+            return active
+        }
     }
 
     public struct Segment: Equatable, Sendable {
@@ -206,10 +215,7 @@ public struct SectorWalkability: Sendable {
         var entry = start
         var used: UInt = 0
         for (index, sector) in sectors.enumerated() {
-            guard let active = window.payload(for: sector.id),
-                  window.payload(for: sector.id, generationID: sector.generationID) != nil,
-                  active.manifest.sectorID == sector.id,
-                  active.manifest.generationID == sector.generationID else { return .unavailable }
+            guard let active = sector.resident(in: window) else { return .unavailable }
             let grid = active.walkability.payload
             if index > 0 {
                 let seam = WorldSectorSeam(id: seamIDs[index - 1], neighborSectorID: sectors[index - 1].id)
@@ -280,6 +286,71 @@ extension SectorWalkability {
         public let start: Cell
         public let goal: Cell
 
+        /// One actor's confirmed progress. Keep the window stable during each
+        /// call. Changed content must have a new generation. Replan on deviation.
+        public struct Traversal: Sendable {
+            public enum Step: Equatable, Sendable {
+                case moved(expansions: UInt), waiting(expansions: UInt)
+                case arrived, unavailable, invalidCorridor, unreachable, outOfBudget
+            }
+
+            public let corridor: Corridor
+            public private(set) var index = 0
+            public private(set) var cell: Cell
+            public var sector: Sector { corridor.sectors[index] }
+            public var isAtGoal: Bool { index == corridor.seamIDs.count && cell == corridor.goal }
+            private var remaining: ArraySlice<Cell> = []
+            private var arrival: Cell?
+
+            public init(_ corridor: Corridor) {
+                self.corridor = corridor
+                cell = corridor.start
+            }
+
+            /// Offer one cell from a live leg. Confirm only actual arrival.
+            /// Returning false retains the same waypoint. A throw cannot undo
+            /// external effects. Cached steps spend no new search expansions.
+            public mutating func advance<Render, Collision>(
+                in window: WorldSectorWindow<UInt64, WorldSectorGeneration<Render, Collision, SectorWalkability>>,
+                from current: Sector, cell actual: Cell, maximumExpansions: UInt,
+                confirming confirm: (Sector, Cell) throws -> Bool
+            ) rethrows -> Step {
+                guard current == sector, actual == cell else { return .invalidCorridor }
+                guard sector.resident(in: window) != nil else { return .unavailable }
+                if isAtGoal { return .arrived }
+                let next = index + 1
+                if next < corridor.sectors.count, corridor.sectors[next].resident(in: window) == nil {
+                    return .unavailable
+                }
+                var cost: UInt = 0
+                if remaining.isEmpty && arrival == nil {
+                    switch corridor.leg(in: window, at: index, from: current, cell: actual,
+                                        maximumExpansions: maximumExpansions) {
+                    case .path(let segments, let expansions):
+                        remaining = segments[0].cells.dropFirst()
+                        if segments.count == 2 { arrival = segments[1].cells.first }
+                        cost = expansions
+                    case .unavailable: return .unavailable
+                    case .invalidCorridor: return .invalidCorridor
+                    case .unreachable: return .unreachable
+                    case .outOfBudget: return .outOfBudget
+                    }
+                }
+                let crossing = remaining.isEmpty
+                guard let target = remaining.first ?? arrival else { return .invalidCorridor }
+                let destination = crossing ? corridor.sectors[next] : sector
+                guard try confirm(destination, target) else { return .waiting(expansions: cost) }
+                if crossing {
+                    index = next
+                    arrival = nil
+                } else {
+                    remaining = remaining.dropFirst()
+                }
+                cell = target
+                return .moved(expansions: cost)
+            }
+        }
+
         /// One leg per sector. Cross to the next arrival cell, or finish
         /// within the destination. Advance index only after actual arrival.
         public func leg<Render, Collision>(
@@ -288,9 +359,7 @@ extension SectorWalkability {
         ) -> Result {
             guard sectors.indices.contains(index), sectors[index] == sector else { return .invalidCorridor }
             func portal(_ current: Sector, _ neighbor: Sector, _ seam: UInt64) -> Cell? {
-                guard let active = window.payload(for: current.id),
-                      active.manifest.sectorID == current.id, active.manifest.generationID == current.generationID,
-                      window.payload(for: current.id, generationID: current.generationID) != nil else { return nil }
+                guard let active = current.resident(in: window) else { return nil }
                 let link = WorldSectorSeam(id: seam, neighborSectorID: neighbor.id)
                 guard active.manifest.hasSeam(link) else { return nil }
                 return active.walkability.payload.portals[link]

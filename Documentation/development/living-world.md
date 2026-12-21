@@ -61,8 +61,11 @@ After the saved events resume, the walker plans from 2 to unloaded sector
 4 using three summaries. The first leg enters sector 3 with only sectors
 1–3 resident. The window shifts to 2–4. A mismatched payload must leave
 sectors 2 and 3 available and the next leg unavailable. Retry must load
-only 4. The same itinerary then completes with at most two expansions per
-leg. A planar vehicle waits three ticks and proceeds once the junction is
+only 4. After one step inside sector 3, the check evicts 4 again. The
+cached crossing must refuse movement without calling the transfer handler.
+Reloading the same generation lets the walker cross with zero new search
+expansions. Each leg uses at most two expansions. A planar vehicle waits
+three ticks and proceeds once the junction is
 clear. The pedestrian returns to sector 2 and only sector 1 reloads on
 the reverse shift. These are direct assertions after the original 24
 checkpoints. They exercise neither Jolt wheel contacts nor rendered traffic.
