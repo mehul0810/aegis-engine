@@ -859,6 +859,35 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertEqual(actual["heldTicks"], 46)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_rotating_grip_and_release(self):
+        for size in ("small", "large"):
+            command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--grip", size]
+            hashes = set()
+            for slow in (False, True):
+                args = [*command, "--study"] + (["--fixed", "--slow"] if slow else [])
+                proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                report = json.loads(proc.stdout)
+                hashes.add(report["poseSHA256"])
+                grip = report["gripCheck"]
+                self.assertEqual(grip["size"], size)
+                self.assertEqual(grip["heldSamples"], 43 if slow else 22)
+                self.assertAlmostEqual(grip["turnRadians"], math.pi / 9, places=6)
+                for key in ("maximumPadError", "maximumPalmError", "maximumPenetration"):
+                    self.assertLessEqual(grip[key], 0.001)
+                self.assertLessEqual(grip["maximumTipStretch"], 0.0001)
+                self.assertLessEqual(grip["maximumWristAngle"], 0.6)
+                self.assertLessEqual(grip["solveP99MS"], 0.25)
+                self.assertGreaterEqual(grip["gameplayPixels"], 3)
+                self.assertGreaterEqual(grip["closePixels"], 500)
+                self.assertTrue(grip["released"])
+                self.assertGreater(report["releasedDistance"], 0.1)
+            self.assertEqual(len(hashes), 1)
+            shot = subprocess.run([*command, "--photo", "394", "0", "0", "1", "--study"],
+                                  capture_output=True, timeout=30, check=True)
+            self.assertTrue(shot.stdout.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_course_contacts_and_fixed_camera(self):
         for course in ("level", "ramp", "stairs"):
             with self.subTest(course=course):
@@ -1153,6 +1182,10 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "unknown", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small"],
+                 ["--rig-clip-check", "--locomotion", "--course", "stairs", "--grip", "large", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small", "--study", "--performance"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "unknown", "--study"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "interior", "--study", "--warm"],
                  ["--rig-clip-check", "--locomotion", "--secondary"],

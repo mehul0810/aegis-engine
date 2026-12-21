@@ -139,8 +139,61 @@ the last target 3 m upwards on a copy of the hold input. The fit must fail
 as a whole. Retrying the original targets must reproduce every joint and
 the rendered frame exactly. `recoveredContacts` counts the restored markers
 (one for the handle or rail, two for the box). The demo uses simplified rigid
-hands and scripted support geometry. The checks do not cover fingers,
+hands and scripted support geometry by default. The default checks exclude fingers,
 grasp forces, body collisions, arbitrary terrain or freely navigated steps.
+
+### Rotating handle and finger contact
+
+Build the release demo and run the optional level-course grip on a Metal Mac.
+The same configuration works with `--rig-lab` for interactive playback.
+
+```sh
+demo=.build/release/aegis-demo
+"$demo" --rig-clip-check --locomotion --course level --grip small --study
+"$demo" --rig-clip-check --locomotion --course level --grip large --study --slow --fixed
+"$demo" --rig-clip-check --locomotion --course level --grip large --photo 394 0 0 1 --study > hand.png
+python3 Scripts/test-demo-arguments.py "$demo" --with-metal -k test_rig_rotating_grip
+```
+
+Place `--grip small` or `--grip large` immediately after `--course level`.
+It requires `--study` and reserves the last eight joint slots for four
+two-link fingers. It excludes facial performance, secondary motion, long
+legs, social, reaction, portrait, history and dual-quaternion modes.
+The fixture varies finger lengths, radii and spacing by ±5% and retains
+a rigid opposed thumb. Photo mode orbits the bar in this configuration.
+The normal camera still follows the route.
+
+Fit the palm with [landmark contacts](#one-or-two-simultaneous-contacts).
+For each digit, construct a [Skeleton.DigitContact](../../Sources/Core/DigitContact.swift)
+using the distal joint index and a pad point in that joint's frame.
+Convert the object's contact anchor and preferred bend direction into
+the fitted palm frame. Pass one to five contacts sharing that palm to
+`Skeleton.fittingDigits(_:palm:contacts:toleranceMetres:)`. It uses one
+analytic two-link solve per digit on rigs up to 256 joints. Both links
+must retain their rest translations and unit scales. The palm and its
+ancestors must have unit scale. The two angle limits bound departures
+from the proximal and distal rest rotations in radians. A duplicated
+chain, excessive angle or unreachable pad outside tolerance rejects the
+whole proposal. The caller owns blending, target lifetime and release.
+
+The fixture closes from tick 370 to 382, turns the handle 20 degrees
+through tick 403 and restores open fingers at tick 415. The replay checks
+GPU-deformed pad and palm vertices against the rendered bar in its local
+frame. The following limits are diagnostic regression criteria.
+
+| Measurement | Limit |
+| --- | --- |
+| Pad and palm error during the turn | 1 mm each over 22 samples (43 at half speed) |
+| Hand vertex penetration into the bar, ticks 335–455 | 1 mm |
+| Change in tip-to-pad distance | 0.1 mm |
+| Proximal, distal and wrist rotation | 0.6, 1.65 and 0.6 radians respectively |
+| Digit fit and blend CPU p99 during active curl | 0.25 ms |
+| Pixels changing above three RGB code values when only fingers open at tick 394 | At least 500 close and 3 in the route camera |
+
+The unchanged 24-joint and 2 MiB logical skin limits apply. These checks
+sample vertices and poses. They cannot rule out triangle intersections
+between samples, certify anatomical limits or establish grasp forces,
+cup handling, unloaded targets or physical display performance.
 
 For controller-driven gait, call
 `SkeletalClipPlayer.advance(seconds:distanceMetres:metresPerCycle:)`

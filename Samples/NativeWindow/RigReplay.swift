@@ -82,6 +82,7 @@ struct RigMeasurements: Encodable {
     var handError: Float = 0, handAngle: Float = 0, releasedDistance: Float = 0
     var heldTicks = 0, highContacts = 0, lowContacts = 0
     var recoveredContacts = 0
+    var gripCheck: RigGripCheck?
 
     var passed: Bool {
         (!(curb || extended) || (heldTicks >= 30 && handError <= 0.003 && handAngle <= 0.001 &&
@@ -97,6 +98,7 @@ struct RigMeasurements: Encodable {
             && boneLengthError <= 0.0001 && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
             && massStep <= 0.09 && landmarkError <= 0.00001 && bindingP99MS <= 0.25
+            && (gripCheck?.passed ?? true)
             && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
     }
@@ -210,7 +212,7 @@ struct RigMeasurements: Encodable {
             if motion.tick == motion.end { releasedDistance = .greatestFiniteMagnitude }
             for hand in motion.hands {
                 let m = current[hand.rawValue]
-                let p = m * SIMD4(RigMotion.palmOffset, 1)
+                let p = m * SIMD4(motion.grip?.palm ?? RigMotion.palmOffset, 1)
                 guard let palm = body.landmarks[UInt32(hand.rawValue)] else { throw RenderError.resources }
                 landmarkError = max(landmarkError, simd_distance(p, SIMD4(palm.point, 1)))
                 let distance = simd_distance(p, SIMD4(motion.handTarget(hand), 1))
@@ -290,7 +292,7 @@ struct RigMeasurements: Encodable {
         let chest = globals[RigMotion.Bone.chest.rawValue].inverse
         for (i, rest) in skin.mesh.vertices.enumerated() {
             let row = skin.influences[i]
-            if let part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x)) {
+            if gripCheck == nil, let part = RigSecondary.Joint(rawValue: Int(row.jointIndices.x)) {
                 if part == .fringe {
                     let gap = (head * vertices[i].point).y - 0.120
                     fringeClearance = min(fringeClearance ?? gap, gap)
@@ -380,14 +382,15 @@ extension RigLab {
               lab.displayed.tick == photo.tick, let pose = session.pose else { throw RenderError.resources }
         var paused = true
         defer { if paused { session.advance(toggle) } }
-        let offset = original.eye - original.target
+        let target = lab.initial.grip?.center(Float(photo.tick), ground: lab.initial.ground(1.8)) ?? original.target
+        let offset = lab.initial.grip == nil ? original.eye - original.target : SIMD3<Float>(0.21,0.14,0.14)
         let right = simd_normalize(simd_cross(RigMotion.y, offset))
         let tilt = simd_quatf(angle: -photo.pitch * .pi / 180, axis: right)
         let orbit = simd_quatf(angle: photo.yaw * .pi / 180, axis: RigMotion.y)
-        let eye = photo.yaw == 0 && photo.pitch == 0 && photo.scale == 1
-            ? original.eye : original.target + orbit.act(tilt.act(offset)) * photo.scale
+        let eye = lab.initial.grip == nil && photo.yaw == 0 && photo.pitch == 0 && photo.scale == 1
+            ? original.eye : target + orbit.act(tilt.act(offset)) * photo.scale
         let (plan, resolve, renderer, frame) = try prepare(lab)
-        guard let view = BoxSceneSnapshot(eye: eye, target: original.target, boxes: original.boxes,
+        guard let view = BoxSceneSnapshot(eye: eye, target: target, boxes: original.boxes,
                                          meshPlacements: original.meshPlacements),
               let command = renderer.queue.makeCommandBuffer(),
               try renderer.encodeSkinned(snapshot: view, pose: pose, slot: 0, aspect: 640.0 / 360,
@@ -449,6 +452,7 @@ extension RigLab {
         result.warm = lab.warm
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes
+        result.gripCheck = lab.initial.grip.map { RigGripCheck(size: $0.rawValue) }
         result.vertices = binding.mesh.vertices.count
         result.indices = binding.mesh.indices.count
         result.joints = binding.skeleton.joints.count
@@ -477,6 +481,17 @@ extension RigLab {
             let ms = (cmd.gpuEndTime - cmd.gpuStartTime) * 1000
             guard cmd.status == .completed, ms > 0, ms.isFinite else { throw RenderError.resources }
             return (Data(bytes: frame.readback.contents(), count: plan.readbackBytes), ms)
+        }
+
+        func changedPixels(_ a: Data, _ b: Data) -> Int {
+            var count = 0
+            for p in Swift.stride(from: 0, to: a.count, by: 4) {
+                for k in 0..<3 where abs(Int(a[p+k]) - Int(b[p+k])) > 3 {
+                    count += 1
+                    break
+                }
+            }
+            return count
         }
 
         @MainActor func shiftedDraw(_ shift: SIMD2<Float>) throws -> Data {
@@ -547,7 +562,7 @@ extension RigLab {
         try verifyReset("Interrupted", slot: 2)
         let massBinding = lab.initial.body
         var lastCenter: SIMD3<Double>?
-        var bindingTimes = [Double]()
+        var bindingTimes = [Double](), digitTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()
         var previous = lab.initial, eye = session.snapshot.eye
         var step = SIMD3<Float>.zero
@@ -572,6 +587,7 @@ extension RigLab {
                 if id != nil { result.taggedPoseSteps += 1 }
             }
             let current = lab.displayed
+            if current.digitSolveMS > 0 { digitTimes.append(current.digitSolveMS) }
             guard current.sampleTime == Float(i) / Float(stride),
                   session.pose?.locals == current.pose.locals else { throw RenderError.badCommand("Replay clock mismatch") }
             let displacement = session.snapshot.eye - eye
@@ -602,13 +618,17 @@ extension RigLab {
             }
             var points = [SIMD4<Float>]()
             let shift = history && i.isMultiple(of: stride) ? RigHistory.shift(current.tick) : nil
-            if i.isMultiple(of: 24 * stride) {
+            let checkingGrip = current.grip != nil && (335...455).contains(current.sampleTime)
+            if checkingGrip || i.isMultiple(of: 24 * stride) {
                 guard let cmd = renderer.queue.makeCommandBuffer() else { throw RenderError.resources }
                 let output = try probe.encode(pose: current.pose, slot: 0, command: cmd)
                 cmd.commit()
                 cmd.waitUntilCompleted()
                 guard cmd.status == .completed else { throw RenderError.resources }
                 try result.compare(output, skin: binding, pose: current.pose)
+                if checkingGrip {
+                    try result.gripCheck?.measure(output, binding: binding, motion: current, scene: session.snapshot)
+                }
                 if shift != nil {
                     let v = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
                     points = binding.mesh.vertices.indices.map { v[$0].point }
@@ -616,6 +636,21 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
+            if let grip = current.grip, i == 394 * stride {
+                // Keep the wrist, object and cameras fixed. Open just the four digits.
+                var locals = current.pose.locals
+                for j in RigGrip.start..<locals.count { locals[j] = current.rig.joints[j].restLocal }
+                let target = grip.center(current.sampleTime, ground: current.ground(1.8))
+                guard let open = current.rig.pose(localTransforms: locals),
+                      let close = BoxSceneSnapshot(eye: target + [0.21,0.14,0.14], target: target,
+                          boxes: session.snapshot.boxes, meshPlacements: session.snapshot.meshPlacements)
+                else { throw RenderError.resources }
+                let control = try draw(0, override: open).0
+                let detail = try draw(1, view: close).0
+                let openDetail = try draw(2, override: open, view: close).0
+                result.gripCheck?.gameplayPixels = changedPixels(pixels, control)
+                result.gripCheck?.closePixels = changedPixels(detail, openDetail)
+            }
             if (current.curb || current.extended) && i == 384 * stride {
                 // Reconstruct the input to the hold without disturbing leg IK.
                 var locals = current.pose.locals
@@ -678,14 +713,7 @@ extension RigLab {
                 locals[RigExpression.gaze.rawValue] = hidden
                 guard let control = current.rig.pose(localTransforms: locals) else { throw RenderError.resources }
                 let other = try draw(i % 3, override: control).0
-                var visible = 0
-                for p in Swift.stride(from: 0, to: pixels.count, by: 4) {
-                    for k in 0..<3 where abs(Int(pixels[p+k]) - Int(other[p+k])) > 3 {
-                        visible += 1
-                        break
-                    }
-                }
-                result.visibleIrisPixels.append(visible)
+                result.visibleIrisPixels.append(changedPixels(pixels, other))
             }
             if lab.neighbor != nil && current.sampleTime == 110 {
                 let a = try background(), b = try background(omitNeighbor: true)
@@ -790,6 +818,7 @@ extension RigLab {
         func percentile(_ values: [Double], _ p: Double) -> Double {
             values.sorted()[Int(ceil(Double(values.count) * p)) - 1]
         }
+        if !digitTimes.isEmpty { result.gripCheck?.solveP99MS = percentile(digitTimes, 0.99) }
         result.cpuP95 = percentile(cpu, 0.95)
         result.bindingP99MS = percentile(bindingTimes, 0.99)
         result.cpuP99 = percentile(cpu, 0.99)

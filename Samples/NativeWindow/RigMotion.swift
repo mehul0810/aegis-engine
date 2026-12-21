@@ -37,6 +37,7 @@ struct RigMotion {
     enum Motion: Int, CaseIterable { case idle, walk, stop, turn, start, sidestep }
     static let x: V = [1, 0, 0], y: V = [0, 1, 0], z: V = [0, 0, 1]
     enum Course: String { case legacy, level, ramp, stairs }
+    let grip: RigGrip?
     let course: Course
     var extended: Bool { course != .legacy }
     var end: Int { extended ? 576 : 480 }
@@ -58,7 +59,7 @@ struct RigMotion {
 
     /// Authored weights for the two diagnostic proportions only. The paired
     /// limb centers follow this rig's rest lengths, including retargeting.
-    private static func diagnosticBody(_ rig: Skeleton) throws -> SkeletalBody {
+    private static func diagnosticBody(_ rig: Skeleton, grip: RigGrip?) throws -> SkeletalBody {
         var masses = [SkeletalBody.Segment]()
         var landmarks = [SkeletalBody.Landmark]()
         for bone in Bone.allCases {
@@ -83,7 +84,7 @@ struct RigMotion {
                 mass(1.5, midpoint(bone == .leftElbow ? .leftHand : .rightHand))
             case .leftHand, .rightHand:
                 mass(0.5, Self.palmOffset * 0.5)
-                landmarks.append(.init(id: id, jointID: id, localPoint: Self.palmOffset, localAxis: [0, 0, 1]))
+                landmarks.append(.init(id: id, jointID: id, localPoint: bone == .rightHand ? (grip?.palm ?? Self.palmOffset) : Self.palmOffset, localAxis: [0, 0, 1]))
             }
         }
         guard let binding = SkeletalBody(version: 1, skeletonID: rig.id, skeleton: rig, source: .authored,
@@ -95,6 +96,9 @@ struct RigMotion {
 
     func handTarget(_ hand: Bone) -> V {
         let level = ground(1.8)
+        if let grip {
+            return grip.center(sampleTime, ground: level) + grip.orientation(sampleTime).act([RigGrip.half,0,0])
+        }
         switch course {
         case .legacy: return [0.50, 1.36, 1.48]
         case .level: return [0.50, 1.26 + level, 1.48]
@@ -104,6 +108,7 @@ struct RigMotion {
     }
 
     func palmOrientation(_ hand: Bone) -> simd_quatf {
+        if let grip { return grip.orientation(sampleTime) }
         let base = simd_quatf(angle: heading, axis: Self.y) * simd_quatf(angle: -.pi / 2, axis: Self.x)
         let roll: Float
         switch course {
@@ -143,6 +148,7 @@ struct RigMotion {
     }
     private(set) var pose: Skeleton.Pose
     private(set) var feet: [Foot] = []
+    private(set) var digitSolveMS: Double = 0
     private(set) var uncorrected: Skeleton.Pose
 
     static func clip(_ motion: Motion, rig: Skeleton) throws -> SkeletalClip {
@@ -208,7 +214,7 @@ struct RigMotion {
         return clip
     }
 
-    static func skeleton(longLegs: Bool = false, performance: Bool = false, secondary: Bool = false) throws -> Skeleton {
+    static func skeleton(longLegs: Bool = false, performance: Bool = false, secondary: Bool = false, grip: RigGrip? = nil) throws -> Skeleton {
         var joints = try Bone.allCases.map { bone -> Skeleton.Joint in
             var offset = bone.bind.1
             if longLegs {
@@ -234,19 +240,21 @@ struct RigMotion {
                 joints.append(.init(id: UInt32(joint.rawValue), parentIndex: joint.parent.rawValue, restLocal: rest))
             }
         }
+        try grip?.append(to: &joints)
         let id: UInt64 = (longLegs ? 14081 : 14080) + (secondary ? 4 : (performance ? 2 : 0))
-        guard let skeleton = Skeleton(id: id, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
+        guard let skeleton = Skeleton(id: grip.map { $0 == .small ? 14100 : 14101 } ?? id, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
         return skeleton
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, walk: SkeletalClip? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
+        self.grip = grip
         self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
         self.neighbor = try social ? RigNeighbor() : nil
         self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
-        let skeleton = try Self.skeleton(performance: performance, secondary: secondary)
+        let skeleton = try Self.skeleton(performance: performance, secondary: secondary, grip: grip)
         let originals = try Motion.allCases.prefix(course == .legacy ? 4 : 6).map { motion in
             if motion == .walk, let walk {
                 // Landmarks and timing belong to this take. A matching ID and
@@ -264,7 +272,7 @@ struct RigMotion {
             }
             return try Self.clip(motion, rig: skeleton)
         }
-        let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary)
+        let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary, grip: grip)
         let transferStart = DispatchTime.now().uptimeNanoseconds
         let clips = try originals.map { original in
             guard longLegs else { return original }
@@ -277,7 +285,7 @@ struct RigMotion {
                                                 maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
         rig = destination
-        body = try Self.diagnosticBody(destination)
+        body = try Self.diagnosticBody(destination, grip: grip)
         player = playback
         pose = playback.pose
         uncorrected = playback.pose
@@ -473,6 +481,12 @@ struct RigMotion {
                   let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
             else { throw RenderError.badCommand("Hand fit failed") }
             fitted = blend
+        }
+        digitSolveMS = 0
+        if let grip, grip.closure(sampleTime) > 0 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            fitted = try grip.close(fitted, rig: rig, tick: sampleTime)
+            digitSolveMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         }
         pose = fitted
     }

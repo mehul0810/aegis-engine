@@ -43,7 +43,7 @@ enum RigFigure {
         return fabric
     }
 
-    static func binding(_ rig: Skeleton, study: Bool = false, wetness: Float = 0) throws -> SkinBinding {
+    static func binding(_ rig: Skeleton, study: Bool = false, grip: RigGrip? = nil, wetness: Float = 0) throws -> SkinBinding {
         var vertices: [SceneMesh.Vertex] = []
         var indices: [UInt16] = []
         var groups: [SceneMesh.Submesh] = []
@@ -141,7 +141,11 @@ enum RigFigure {
                 .init(1.399,0.076,0.081,arm), .init(1.454,0.056,0.055,arm,0,0.58),
                 .init(1.47,0.015,0.012,arm,0,0.3)
             ])
-            try section(side*0.252, 1, [.init(0.839,0.043,0.044,elbow,0.035),.init(0.895,0.05,0.05,elbow,0.03)])
+            if right && grip != nil {
+                try section(0.259, 1, [.init(0.846,0.028,0.030,elbow,0.035),.init(0.895,0.051,0.052,elbow,0.03)])
+            } else {
+                try section(side*0.252, 1, [.init(0.839,0.043,0.044,elbow,0.035),.init(0.895,0.05,0.05,elbow,0.03)])
+            }
             if !study {
                 try section(side*0.259, 2, [.init(0.703,0.016,0.023,hand,0.054),
                     .init(0.739,0.032,0.047,hand,0.048), .init(0.8,0.034,0.052,hand,0.04),
@@ -151,9 +155,9 @@ enum RigFigure {
         if study {
             var detail = RigStudy(vertices: vertices, indices: indices, groups: groups,
                                   influences: influences, lift: hipHeight - 0.9,
-                                  performance: rig.joints.count > RigMotion.Bone.allCases.count,
-                                  secondary: rig.joints.count > RigSecondary.Joint.fringe.rawValue)
-            try detail.hands()
+                                  performance: grip == nil && rig.joints.count > RigMotion.Bone.allCases.count,
+                                  secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue)
+            try detail.hands(grip)
             try detail.head()
             if detail.secondary { try detail.jacketFlap() }
             vertices = detail.vertices
@@ -168,7 +172,7 @@ enum RigFigure {
             else { throw RenderError.resources }
             return m
         }
-        if study { materials += try RigStudy.materials(secondary: rig.joints.count > RigSecondary.Joint.fringe.rawValue) }
+        if study { materials += try RigStudy.materials(secondary: grip == nil && rig.joints.count > RigSecondary.Joint.fringe.rawValue) }
         guard let mesh = SceneMesh(vertices: vertices, indices: indices, materials: materials, submeshes: groups)
         else { throw RenderError.badCommand("Invalid diagnostic mesh") }
         guard let binding = SkinBinding(skeleton: rig, mesh: mesh, influences: influences)

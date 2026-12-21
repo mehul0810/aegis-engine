@@ -39,14 +39,14 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool,
-         lighting: RigLighting?, social: Bool, diffusion: Bool, imported: SkinnedMeshPack.Asset? = nil) throws {
+         lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
-                                   fixed: fixed, social: social, walk: imported?.clip)
+                                   fixed: fixed, social: social, grip: grip, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
@@ -55,7 +55,7 @@ final class RigPlayback {
                   imported.binding.influences == author.influences else { throw RenderError.badCommand("Incompatible diagnostic binding") }
             binding = try longLegs ? RigFigure.binding(motion.rig) : imported.binding
         } else {
-            binding = try RigFigure.binding(motion.rig, study: study, wetness: lighting?.wetness ?? 0)
+            binding = try RigFigure.binding(motion.rig, study: study, grip: grip, wetness: lighting?.wetness ?? 0)
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
         let startEye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34,1.62]
@@ -154,6 +154,16 @@ final class RigPlayback {
             case .legacy:
                 guard add(grip, [0.055,0.11,0.055], [0.12,0.78,0.68]) else { return nil }
             case .level:
+                if let hand = motion.grip {
+                    let center = hand.center(motion.sampleTime, ground: motion.ground(1.8))
+                    guard let bar = BoxSceneSnapshot.Box(center: center, size: [0.03,0.29,0.03],
+                        linearColor: metal, headingRadians: -hand.turn(motion.sampleTime)),
+                          add([0.56,center.y-0.49,1.48], [0.04,0.74,0.04], metal),
+                          add((center + SIMD3(0.56,center.y,1.48))*0.5 - [0,0.13,0], [0.08,0.03,0.055], metal)
+                    else { return nil }
+                    boxes.append(bar)
+                    break
+                }
                 let h = grip.y - motion.ground(grip.z) + 0.2
                 guard add(grip, [0.035,0.29,0.035], metal),
                       add([grip.x + 0.13, grip.y + 0.2 - h/2, grip.z], [0.045,h,0.12], metal)

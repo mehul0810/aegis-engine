@@ -1,0 +1,138 @@
+import AegisCore
+import AegisMetal
+import simd
+
+/// Original level-course fixture. The vertical bar turns about an offset
+/// spindle. Its near face touches the palm and its far face meets four pads.
+enum RigGrip: String {
+    case small, large
+    typealias V = SIMD3<Float>
+    var scale: Float { self == .small ? 0.95 : 1.05 }
+    var radius: Float { 0.0085 * scale }
+    var palm: V { [-0.020,-0.088,0.018] }
+    static let half: Float = 0.015
+    static let start = RigMotion.Bone.allCases.count
+    static let axis = V(0,1,0)
+    func base(_ i: Int) -> V { [0,-0.08,0.018 + (Float(i)-1.5)*0.020*scale] }
+    func upper(_ i: Int) -> Float { [0.039,0.040,0.039,0.038][i] * scale }
+    func lower(_ i: Int) -> Float { [0.032,0.035,0.033,0.030][i] * scale }
+    func goal(_ i: Int) -> V { [-lower(i)-0.008,-0.103,base(i).z] }
+
+    func append(to joints: inout [Skeleton.Joint]) throws {
+        guard joints.count == Self.start else { throw RenderError.resources }
+        for i in 0..<4 {
+            let j = joints.count
+            guard let a = Skeleton.Transform(translation: base(i)),
+                  let b = Skeleton.Transform(translation: [0,-upper(i),0]) else { throw RenderError.resources }
+            joints.append(.init(id: UInt32(j), parentIndex: RigMotion.Bone.rightHand.rawValue, restLocal: a))
+            joints.append(.init(id: UInt32(j+1), parentIndex: j, restLocal: b))
+        }
+    }
+
+    func turn(_ t: Float) -> Float { RigMotion.ease((t-382)/21) * (.pi/9) }
+    func center(_ t: Float, ground: Float) -> V {
+        V(0.56,1.26+ground,1.48) + simd_quatf(angle: turn(t), axis: Self.axis).act([-0.06,0,0])
+    }
+    func orientation(_ t: Float) -> simd_quatf {
+        simd_quatf(angle: .pi/2 + turn(t), axis: Self.axis) * simd_quatf(angle: -.pi/2, axis: [1,0,0])
+    }
+    func closure(_ t: Float) -> Float {
+        RigMotion.ease((t-370)/12) * RigMotion.ease((415-t)/12)
+    }
+
+    func close(_ pose: Skeleton.Pose, rig: Skeleton, tick: Float) throws -> Skeleton.Pose {
+        let weight = closure(tick)
+        if weight == 0 { return pose }
+        let targets = try (0..<4).map { i in
+            guard let target = Skeleton.DigitContact(distal: Self.start+2*i+1, pad: [-radius,-lower(i),0],
+                goal: goal(i), bendDirection: [1,0,0], maximumAngles: [0.6,1.65])
+            else { throw RenderError.resources }
+            return target
+        }
+        guard let held = rig.fittingDigits(pose, palm: RigMotion.Bone.rightHand.rawValue,
+                                           contacts: targets, toleranceMetres: 0.001),
+              let result = rig.blendedPose(from: pose, to: held, weight: weight)
+        else { throw RenderError.badCommand("Digit contact failed") }
+        return result
+    }
+}
+
+/// Compare the Metal skin output against the rendered bar, including the
+/// sign convention of the box shader, independently of the hand solver.
+struct RigGripCheck: Encodable {
+    let size: String
+    var heldSamples = 0
+    var maximumPadError: Float = 0
+    var maximumPalmError: Float = 0
+    var maximumPenetration: Float = 0
+    var turnRadians: Float = 0
+    var maximumTipStretch: Float = 0
+    var solveP99MS: Double = 0
+    var maximumWristAngle: Float = 0
+    var closePixels = 0, gameplayPixels = 0
+    var released = false
+
+    var passed: Bool {
+        heldSamples >= 22 && maximumPadError <= 0.001 && maximumPalmError <= 0.001 &&
+        maximumPenetration <= 0.001 && maximumTipStretch <= 0.0001 &&
+        maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && turnRadians >= 0.349 && released
+    }
+
+    mutating func measure(_ output: SkinDeformationPass.Output, binding: SkinBinding,
+                          motion: RigMotion, scene: BoxSceneSnapshot) throws {
+        guard let grip = motion.grip,
+              let bar = scene.boxes.first(where: { $0.size == SIMD3<Float>(0.03,0.29,0.03) })
+        else { throw RenderError.badCommand("Missing grip bar") }
+        let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
+        let inverse = simd_quatf(angle: bar.headingRadians, axis: RigGrip.axis)
+        let wrist = simd_quatf(vector: motion.pose.locals[RigMotion.Bone.rightHand.rawValue].rotationXYZW)
+        maximumWristAngle = max(maximumWristAngle, 2*atan2(simd_length(wrist.imag), abs(wrist.real)))
+        let holding = (382...403).contains(motion.sampleTime)
+        var pads = [Int: SIMD3<Float>]()
+        var tips = [Int: SIMD3<Float>]()
+        var palm = false
+        for i in binding.influences.indices {
+            let row = binding.influences[i]
+            let index = Int(row.jointIndices.x)
+            let digit = index >= RigGrip.start
+            guard digit || index == RigMotion.Bone.rightHand.rawValue else { continue }
+            let p = vertices[i].point
+            let local = inverse.act(SIMD3(p.x,p.y,p.z) - bar.center)
+            let depth = simd_reduce_min(bar.size * 0.5 - simd_abs(local))
+            guard depth.isFinite else { throw RenderError.resources }
+            maximumPenetration = max(maximumPenetration, depth)
+            // u=3/4,v=0 on each closed ring is the authored pad vertex.
+            let vertex = binding.mesh.vertices[i]
+            let pad = vertex.uv == SIMD2<Float>(0.75,0)
+            if digit {
+                let n = (index - RigGrip.start)/2
+                guard (0..<4).contains(n) else { throw RenderError.resources }
+                if vertex.normal == SIMD3<Float>(0,-1,0) { tips[n] = local }
+                if pad {
+                    guard pads.updateValue(local, forKey: n) == nil else { throw RenderError.resources }
+                    if holding {
+                        let target = SIMD3<Float>(bar.size.x/2, grip.base(n).z-0.018, grip.lower(n)+0.008-0.035)
+                        maximumPadError = max(maximumPadError, simd_distance(local, target))
+                    }
+                }
+            } else if pad && holding {
+                palm = true
+                maximumPalmError = max(maximumPalmError, simd_distance(local, [0,0,-bar.size.z/2]))
+            }
+        }
+        for n in 0..<4 {
+            guard let a = pads[n], let b = tips[n] else { throw RenderError.badCommand("Missing grip pads") }
+            let distance = simd_length(SIMD2<Float>(grip.radius,0.006))
+            maximumTipStretch = max(maximumTipStretch, abs(simd_distance(a,b)-distance))
+        }
+        if holding {
+            guard palm else { throw RenderError.resources }
+            heldSamples += 1
+            turnRadians = max(turnRadians, abs(bar.headingRadians))
+        }
+        if motion.sampleTime == 415 {
+            released = motion.pose.locals.dropFirst(RigGrip.start).elementsEqual(
+                motion.rig.restPose.locals.dropFirst(RigGrip.start))
+        }
+    }
+}

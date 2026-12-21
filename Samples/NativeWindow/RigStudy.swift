@@ -95,7 +95,7 @@ struct RigStudy {
     /// Increasing U and V define the outward direction. Duplicate UV seams
     /// retain the same shading normal on closed profiles.
     private mutating func patch(_ surface: Surface, _ bone: Bone, _ w: Int, _ h: Int,
-                                closed: Bool = false, control: RigExpression? = nil,
+                                closed: Bool = false, tip: V? = nil, control: RigExpression? = nil,
                                 panel: RigSecondary.Joint? = nil,
                                 weight: (Float, Float) -> Float = { _,_ in 1 }, point: (Float, Float) -> V) throws {
         let start = indices.count, offset = vertices.count
@@ -113,7 +113,8 @@ struct RigStudy {
                 let b = point(closed ? t+du : min(1,t+du), v)
                 let tangent = unit(b - a)
                 let up = point(t, min(1,v+dv)) - point(t, max(0,v-dv))
-                let normal = unit(simd_cross(tangent, up))
+                var normal = unit(simd_cross(tangent, up))
+                if j == 0, tip != nil { normal = unit(normal + V(0,-0.65,0)) }
                 vertices.append(.init(position: point(t,v) + V(0,lift,0), normal: normal,
                                       uv: [u,v], tangent: SIMD4(tangent,1)))
                 var joint = bone.rawValue, parent = bone.rawValue
@@ -136,6 +137,18 @@ struct RigStudy {
                 }
             }
         }
+        if let tip {
+            guard closed, vertices.count < SceneMesh.vertexLimit, 3*w <= SceneMesh.indexLimit-indices.count
+            else { throw RenderError.resources }
+            let end = UInt16(vertices.count)
+            vertices.append(.init(position: tip + V(0,lift,0), normal: [0,-1,0],
+                                  uv: [0.5,0], tangent: [1,0,0,1]))
+            influences.append(influences[offset])
+            for i in 0..<w {
+                let a = UInt16(offset+i)
+                indices += [end,a+1,a]
+            }
+        }
         guard let group = SceneMesh.Submesh(indexRange: start..<indices.count,
                                              material: .init(rawValue: surface.rawValue)) else { throw RenderError.resources }
         groups.append(group)
@@ -151,8 +164,43 @@ struct RigStudy {
         }
     }
 
-    mutating func hands() throws {
+    private mutating func grippingHand(_ grip: RigGrip) throws {
+        let wrist = V(0.259,0.847,0.035)
+        try patch(.skin, .rightHand, 12, 3, closed: true) { u,v in
+            let a = 2 * Float.pi * u
+            let width = (0.042 + 0.006*sin(.pi*v) - 0.012*v) * grip.scale
+            return wrist + V((0.020 + 0.01*v*v)*sin(a), -0.088 + 0.116*v, 0.018*(1-v) + width*cos(a))
+        }
+        for i in 0..<4 {
+            let first = influences.count
+            let tip = wrist + grip.base(i) - V(0,grip.upper(i)+grip.lower(i)+0.006,0)
+            try patch(.skin, .rightHand, 8, 4, closed: true, tip: tip) { u,v in
+                let a = 2 * Float.pi * u
+                let along = v < 0.5 ? grip.upper(i) + grip.lower(i)*(1-2*v) : grip.upper(i)*(2-2*v)
+                return wrist + grip.base(i) + V(grip.radius*sin(a), -along, grip.radius*cos(a))
+            }
+            let joint = UInt16(RigGrip.start + i*2)
+            // The closing vertex follows the first ring, not the last (base).
+            let cap = influences.count - 1
+            for j in first..<cap {
+                let row = (j-first)/9
+                let distal: Float = row < 2 ? 1 : (row == 2 ? 0.5 : 0)
+                guard let skin = SkinBinding.Influences(jointIndices: [joint+1,joint,0,0],
+                    weights: [distal,1-distal,0,0]) else { throw RenderError.resources }
+                influences[j] = skin
+            }
+            influences[cap] = influences[first]
+        }
+        // The opposed thumb is rigid in this study.
+        try patch(.skin, .rightHand, 6, 3, closed: true, tip: wrist + V(-0.049,-0.064,0.047)) { u,v in
+            let a = 2 * Float.pi * u
+            return wrist + V(0.011*sin(a) - 0.046*(1-v), -0.056 + 0.035*v, 0.047 + 0.011*cos(a))
+        }
+    }
+
+    mutating func hands(_ grip: RigGrip?) throws {
         for side: Float in [-1,1] {
+            if side > 0, let grip { try grippingHand(grip); continue }
             let hand: Bone = side < 0 ? .leftHand : .rightHand
             let x = side * 0.259
             try patch(.skin, hand, 10, 3, closed: true) { u, v in
