@@ -39,14 +39,14 @@ final class RigPlayback {
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
          volume: Bool, longLegs: Bool, reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool,
-         lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, imported: SkinnedMeshPack.Asset? = nil) throws {
+         lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
         self.fixed = fixed
         self.study = study
         self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
-                                   fixed: fixed, social: social, grip: grip, walk: imported?.clip)
+                                   fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.
@@ -58,6 +58,10 @@ final class RigPlayback {
             binding = try RigFigure.binding(motion.rig, study: study, grip: grip, wetness: lighting?.wetness ?? 0)
         }
         var entries = [SceneMeshResourceTable.Entry(handle: Self.handle, mesh: binding.mesh)]
+        if cup {
+            entries.append(.init(handle: RigCup.fine, mesh: try RigCup.mesh(sides: 48)))
+            entries.append(.init(handle: RigCup.coarse, mesh: try RigCup.mesh(sides: 16)))
+        }
         let startEye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34,1.62]
         neighbor = try social ? RigNeighbor.Poses(eye: startEye) : nil
         if let neighbor { entries += neighbor.entries }
@@ -104,7 +108,7 @@ final class RigPlayback {
         return frame(sample)
     }
 
-    private func frame(_ motion: RigMotion) -> Frame? {
+    func frame(_ motion: RigMotion) -> Frame? {
         let z = motion.travel
         guard let actor = BoxSceneSnapshot.MeshPlacement(translation: .zero, resource: Self.handle,
                                                           actorID: .init(rawValue: 1)),
@@ -154,6 +158,10 @@ final class RigPlayback {
             case .legacy:
                 guard add(grip, [0.055,0.11,0.055], [0.12,0.78,0.68]) else { return nil }
             case .level:
+                if let cup = motion.cup {
+                    guard cup.place(motion, boxes: &boxes, placements: &placements) else { return nil }
+                    break
+                }
                 if let hand = motion.grip {
                     let center = hand.center(motion.sampleTime, ground: motion.ground(1.8))
                     guard let bar = BoxSceneSnapshot.Box(center: center, size: [0.03,0.29,0.03],
@@ -192,6 +200,11 @@ final class RigPlayback {
         }
         var eye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34 + motion.elevation,z + 1.62]
         var target: SIMD3<Float> = fixed ? [0,1,0.9] : [0,0.92 + motion.elevation,z]
+        if fixed && motion.cup != nil {
+            // Keep the fingers in view past the near side of the cup.
+            eye = [1.85,1.55,3.9]
+            target = [0.15,1.05,1.25]
+        }
         if portrait {
             let hip = motion.rig.joints[RigMotion.Bone.hips.rawValue].restLocal.translation.y
             target = [0, hip + 0.75 + motion.elevation,z]

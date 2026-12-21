@@ -860,11 +860,19 @@ class DemoArgumentsTest(unittest.TestCase):
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_rotating_grip_and_release(self):
+        self.check_grip(cup=False)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_cup_pickup_and_interruption(self):
+        self.check_grip(cup=True)
+
+    def check_grip(self, cup):
         for size in ("small", "large"):
             command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--grip", size]
+            flags = ["--study", "--cup"] if cup else ["--study"]
             hashes = set()
             for slow in (False, True):
-                args = [*command, "--study"] + (["--fixed", "--slow"] if slow else [])
+                args = [*command, *flags] + (["--fixed", "--slow"] if slow else [])
                 proc = subprocess.run(args, capture_output=True, text=True, timeout=90)
                 self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
                 report = json.loads(proc.stdout)
@@ -872,7 +880,21 @@ class DemoArgumentsTest(unittest.TestCase):
                 grip = report["gripCheck"]
                 self.assertEqual(grip["size"], size)
                 self.assertEqual(grip["heldSamples"], 43 if slow else 22)
-                self.assertAlmostEqual(grip["turnRadians"], math.pi / 9, places=6)
+                if cup:
+                    carried = grip["cup"]
+                    self.assertEqual(carried["attachedTicks"], 21)
+                    self.assertEqual(carried["detailChanges"], 2)
+                    self.assertEqual(carried["recoveryCases"], 3)
+                    self.assertLessEqual(carried["recoveryStep"], 0.09)
+                    self.assertLessEqual(carried["recoveryRotation"], 0.3)
+                    self.assertLessEqual(carried["maximumSlip"], 0.001)
+                    self.assertLessEqual(carried["maximumStep"], 0.02)
+                    self.assertAlmostEqual(carried["maximumLift"], 0.09, delta=0.001)
+                    self.assertTrue(carried["seated"])
+                    self.assertGreaterEqual(carried["visiblePixels"], 50)
+                else:
+                    self.assertNotIn("cup", grip)
+                    self.assertAlmostEqual(grip["turnRadians"], math.pi / 9, places=6)
                 for key in ("maximumPadError", "maximumPalmError", "maximumPenetration"):
                     self.assertLessEqual(grip[key], 0.001)
                 self.assertLessEqual(grip["maximumTipStretch"], 0.0001)
@@ -883,7 +905,7 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertTrue(grip["released"])
                 self.assertGreater(report["releasedDistance"], 0.1)
             self.assertEqual(len(hashes), 1)
-            shot = subprocess.run([*command, "--photo", "394", "0", "0", "1", "--study"],
+            shot = subprocess.run([*command, "--photo", "394", "0", "0", "1", *flags],
                                   capture_output=True, timeout=30, check=True)
             self.assertTrue(shot.stdout.startswith(b"\x89PNG\r\n\x1a\n"))
 
@@ -1182,6 +1204,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--cup", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small", "--cup", "--cup", "--study"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "unknown", "--study"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--grip", "large", "--study"],

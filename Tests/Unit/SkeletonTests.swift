@@ -3,6 +3,42 @@ import simd
 import XCTest
 
 final class SkeletonTests: XCTestCase {
+    func testInterruptedArmFadesWithoutReplacingLiveSiblings() throws {
+        let rest = try XCTUnwrap(Skeleton.Transform())
+        let parents: [Int?] = [nil,0,0,1,2,3,nil]
+        let joints = parents.enumerated().map { Skeleton.Joint(id: UInt32($0), parentIndex: $1, restLocal: rest) }
+        let rig = try XCTUnwrap(Skeleton(id: 7, joints: joints, maximumJoints: 7))
+        let live = try XCTUnwrap(Skeleton.Transform(translation: [1,0,0]))
+        let held = try XCTUnwrap(Skeleton.Transform(translation: [3,0,0]))
+        let gait = try XCTUnwrap(rig.pose(localTransforms: Array(repeating: live, count: 7)))
+        let reach = try XCTUnwrap(rig.pose(localTransforms: Array(repeating: held, count: 7)))
+        for w: Float in [1,0.5,0] {
+            let pose = try XCTUnwrap(rig.blendedPose(from: gait, to: reach, subtreeRoot: 1, weight: w))
+            for index in [1,3,5] { XCTAssertEqual(pose.locals[index].translation.x, 1+2*w) }
+            for index in [0,2,4,6] { XCTAssertEqual(pose.locals[index], live) }
+        }
+        for bad in [-1,7] {
+            XCTAssertNil(rig.blendedPose(from: gait, to: reach, subtreeRoot: bad, weight: 0.5))
+        }
+        XCTAssertNil(rig.blendedPose(from: gait, to: reach, subtreeRoot: 0, weight: .nan))
+        let other = try XCTUnwrap(Skeleton(id: 8, joints: joints, maximumJoints: 7))
+        XCTAssertNil(rig.blendedPose(from: gait, to: other.restPose, subtreeRoot: 1, weight: 0))
+    }
+
+    func testSubtreeRejectsOverflowEvenWithTwoValidInputs() throws {
+        let zero = try XCTUnwrap(Skeleton.Transform())
+        let far = try XCTUnwrap(Skeleton.Transform(translation: [.greatestFiniteMagnitude,0,0]))
+        let rig = try XCTUnwrap(Skeleton(id: 3, joints: [
+            .init(id: 5, parentIndex: nil, restLocal: zero), .init(id: 6, parentIndex: 0, restLocal: zero)
+        ], maximumJoints: 2))
+        let a = try XCTUnwrap(rig.pose(localTransforms: [far,zero]))
+        let b = try XCTUnwrap(rig.pose(localTransforms: [zero,far]))
+        XCTAssertNotNil(rig.globalMatrices(for: a))
+        XCTAssertNotNil(rig.globalMatrices(for: b))
+        XCTAssertNil(rig.blendedPose(from: a, to: b, subtreeRoot: 1, weight: 1))
+        XCTAssertEqual(rig.blendedPose(from: a, to: b, subtreeRoot: 1, weight: 0)?.locals, a.locals)
+    }
+
     func testRestAndAnimatedPoseRespectParentAndInverseBind() throws {
         let root = try XCTUnwrap(Skeleton.Transform())
         let child = try XCTUnwrap(Skeleton.Transform(translation: [1, 0, 0]))

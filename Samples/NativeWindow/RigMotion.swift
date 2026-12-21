@@ -38,6 +38,7 @@ struct RigMotion {
     static let x: V = [1, 0, 0], y: V = [0, 1, 0], z: V = [0, 0, 1]
     enum Course: String { case legacy, level, ramp, stairs }
     let grip: RigGrip?
+    private(set) var cup: RigCup?
     let course: Course
     var extended: Bool { course != .legacy }
     var end: Int { extended ? 576 : 480 }
@@ -94,10 +95,14 @@ struct RigMotion {
     }
     var hands: [Bone] { course == .stairs ? [.rightHand, .leftHand] : [.rightHand] }
 
+    var gripCenter: V {
+        cup?.target(sampleTime) ?? grip?.center(sampleTime, ground: ground(1.8)) ?? .zero
+    }
+
     func handTarget(_ hand: Bone) -> V {
         let level = ground(1.8)
-        if let grip {
-            return grip.center(sampleTime, ground: level) + grip.orientation(sampleTime).act([RigGrip.half,0,0])
+        if grip != nil {
+            return gripCenter + palmOrientation(hand).act([RigGrip.half,0,0])
         }
         switch course {
         case .legacy: return [0.50, 1.36, 1.48]
@@ -108,7 +113,7 @@ struct RigMotion {
     }
 
     func palmOrientation(_ hand: Bone) -> simd_quatf {
-        if let grip { return grip.orientation(sampleTime) }
+        if let grip { return grip.orientation(cup == nil ? sampleTime : 0) }
         let base = simd_quatf(angle: heading, axis: Self.y) * simd_quatf(angle: -.pi / 2, axis: Self.x)
         let roll: Float
         switch course {
@@ -247,10 +252,14 @@ struct RigMotion {
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil, walk: SkeletalClip? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil, cup: Bool = false, walk: SkeletalClip? = nil) throws {
         self.curb = curb
         self.course = course
         self.grip = grip
+        if cup {
+            guard grip != nil, course == .level else { throw RenderError.resources }
+            self.cup = try RigCup(ground: curb ? Self.rise : 0)
+        }
         self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
         self.neighbor = try social ? RigNeighbor() : nil
         self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
@@ -392,7 +401,10 @@ struct RigMotion {
                                   fadeSeconds: 0.18) { throw RenderError.resources }
         let before = travel, priorHeading = heading, priorTick = tick
         if fraction == 1 { tick += 1 } else { self.fraction = Float(fraction) }
-        if fraction == 1 { try reaction?.accept(tick) }
+        if fraction == 1 {
+            try reaction?.accept(tick)
+            try cup?.accept(tick)
+        }
         let dt = Self.delta * fraction
         if var other = neighbor {
             try other.step(tick: priorTick + 1, from: before, to: travel, fraction: fraction)
@@ -409,6 +421,14 @@ struct RigMotion {
             else { throw RenderError.resources }
         } else if !player.advance(seconds: dt) { throw RenderError.resources }
         try evaluate()
+    }
+
+    mutating func interruptCup(_ reason: RigCup.Interruption) {
+        if reason == .displaced {
+            cup?.displace()
+        } else {
+            cup?.interrupt(reason, at: tick, pose: pose)
+        }
     }
 
     func handContacts() throws -> [SkeletalBody.Contact] {
@@ -473,16 +493,30 @@ struct RigMotion {
             else { throw RenderError.badCommand("Leg fit failed") }
             fitted = adjusted
         }
-        if curb || extended, sampleTime > 335, sampleTime < 455 {
+        digitSolveMS = 0
+        if cup?.release == nil, curb || extended, sampleTime > 335, sampleTime < 455 {
             let weight = Self.ease((sampleTime - 335) / 35) * Self.ease((455 - sampleTime) / 40)
             let contacts = try handContacts()
-            guard let holding = body.fitting(fitted, contacts: contacts, positionToleranceMetres: 0.003,
-                                             angleToleranceRadians: 0.001),
-                  let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
-            else { throw RenderError.badCommand("Hand fit failed") }
-            fitted = blend
+            if let holding = body.fitting(fitted, contacts: contacts, positionToleranceMetres: 0.003,
+                                          angleToleranceRadians: 0.001) {
+                guard let blend = rig.blendedPose(from: fitted, to: holding, weight: weight)
+                else { throw RenderError.badCommand("Hand blend failed") }
+                fitted = blend
+            } else if cup?.displaced == true {
+                // The proposal failed. Drop ownership before publishing the frame.
+                cup?.interrupt(.displaced, at: tick - 1, pose: pose)
+            } else {
+                throw RenderError.badCommand("Hand fit failed")
+            }
         }
-        digitSolveMS = 0
+        if let release = cup?.release {
+            let weight = 1 - Self.ease((sampleTime-Float(release.start))/24)
+            guard let recovered = rig.blendedPose(from: fitted, to: release.pose,
+                                                   subtreeRoot: Bone.rightShoulder.rawValue, weight: weight)
+            else { throw RenderError.resources }
+            pose = recovered
+            return
+        }
         if let grip, grip.closure(sampleTime) > 0 {
             let start = DispatchTime.now().uptimeNanoseconds
             fitted = try grip.close(fitted, rig: rig, tick: sampleTime)

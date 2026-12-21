@@ -382,8 +382,9 @@ extension RigLab {
               lab.displayed.tick == photo.tick, let pose = session.pose else { throw RenderError.resources }
         var paused = true
         defer { if paused { session.advance(toggle) } }
-        let target = lab.initial.grip?.center(Float(photo.tick), ground: lab.initial.ground(1.8)) ?? original.target
-        let offset = lab.initial.grip == nil ? original.eye - original.target : SIMD3<Float>(0.21,0.14,0.14)
+        let target = lab.initial.grip == nil ? original.target : lab.displayed.gripCenter
+        let closeOffset = lab.initial.cup == nil ? SIMD3<Float>(0.21,0.14,0.14) : SIMD3<Float>(-0.06,0.15,0.35)
+        let offset = lab.initial.grip == nil ? original.eye - original.target : closeOffset
         let right = simd_normalize(simd_cross(RigMotion.y, offset))
         let tilt = simd_quatf(angle: -photo.pitch * .pi / 180, axis: right)
         let orbit = simd_quatf(angle: photo.yaw * .pi / 180, axis: RigMotion.y)
@@ -452,7 +453,9 @@ extension RigLab {
         result.warm = lab.warm
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes
-        result.gripCheck = lab.initial.grip.map { RigGripCheck(size: $0.rawValue) }
+        result.gripCheck = lab.initial.grip.map {
+            RigGripCheck(size: $0.rawValue, cup: lab.initial.cup == nil ? nil : RigCupCheck())
+        }
         result.vertices = binding.mesh.vertices.count
         result.indices = binding.mesh.indices.count
         result.joints = binding.skeleton.joints.count
@@ -602,6 +605,17 @@ extension RigLab {
             lastCenter = sample.centerOfMass
             try result.measure(current, body: sample, previous: previous, eyeStep: displacement,
                                priorStep: step, anchors: &anchors)
+            if current.cup != nil {
+                try result.gripCheck?.cup?.measure(current, session.snapshot, previous: previous)
+                if i == 354 * stride || i == 392 * stride {
+                    let cases: [RigCup.Interruption] = current.tick == 354 ? [.cancelled] : [.displaced, .unloaded]
+                    for reason in cases {
+                        guard let recovered = try result.gripCheck?.cup?.interrupt(current, reason: reason, lab: lab)
+                        else { throw RenderError.resources }
+                        _ = try draw((i+1)%3, override: recovered.pose, view: recovered.snapshot)
+                    }
+                }
+            }
             step = displacement
             previous = current
             eye = session.snapshot.eye
@@ -636,18 +650,26 @@ extension RigLab {
             }
             let (pixels, ms) = try draw(i % 3)
             gpu.append(ms)
-            if let grip = current.grip, i == 394 * stride {
+            if current.grip != nil, i == 394 * stride {
                 // Keep the wrist, object and cameras fixed. Open just the four digits.
                 var locals = current.pose.locals
                 for j in RigGrip.start..<locals.count { locals[j] = current.rig.joints[j].restLocal }
-                let target = grip.center(current.sampleTime, ground: current.ground(1.8))
+                let target = current.gripCenter
+                let closeOffset = current.cup == nil ? SIMD3<Float>(0.21,0.14,0.14) : SIMD3<Float>(-0.06,0.15,0.35)
                 guard let open = current.rig.pose(localTransforms: locals),
-                      let close = BoxSceneSnapshot(eye: target + [0.21,0.14,0.14], target: target,
+                      let close = BoxSceneSnapshot(eye: target + closeOffset, target: target,
                           boxes: session.snapshot.boxes, meshPlacements: session.snapshot.meshPlacements)
                 else { throw RenderError.resources }
                 let control = try draw(0, override: open).0
                 let detail = try draw(1, view: close).0
                 let openDetail = try draw(2, override: open, view: close).0
+                if current.cup != nil {
+                    guard let hidden = BoxSceneSnapshot(eye: close.eye, target: close.target, boxes: close.boxes,
+                        meshPlacements: close.meshPlacements?.filter { $0.actorID != RigCup.actor })
+                    else { throw RenderError.resources }
+                    let empty = try draw(0, view: hidden).0
+                    result.gripCheck?.cup?.visiblePixels = changedPixels(detail, empty)
+                }
                 result.gripCheck?.gameplayPixels = changedPixels(pixels, control)
                 result.gripCheck?.closePixels = changedPixels(detail, openDetail)
             }

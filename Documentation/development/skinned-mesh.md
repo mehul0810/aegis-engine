@@ -192,8 +192,37 @@ frame. The following limits are diagnostic regression criteria.
 
 The unchanged 24-joint and 2 MiB logical skin limits apply. These checks
 sample vertices and poses. They cannot rule out triangle intersections
-between samples, certify anatomical limits or establish grasp forces,
-cup handling, unloaded targets or physical display performance.
+between samples, certify anatomical limits or establish grasp forces or
+physical display performance. The default rotating bar stays loaded.
+
+### Cup pickup and interrupted reaches
+
+On the level course, add `--cup` to the grip study in either the lab or replay.
+Place flags after any valued options. The fixed cup view looks past the shell
+so opening the fingers remains visible at route distance.
+
+```sh
+demo=.build/release/aegis-demo
+"$demo" --rig-clip-check --locomotion --course level --grip small --study --cup
+"$demo" --rig-clip-check --locomotion --course level --grip large --photo 394 0 0 1 --study --cup > cup.png
+python3 -B Scripts/test-demo-arguments.py "$demo" --with-metal -k test_rig_cup
+```
+
+Only accepted animation events attach the cup at tick 382 and release it at
+403. While attached the handle follows the posed wrist. Require 21 attached
+ticks, a 90 ± 1 mm lift, at most 1 mm slip and 20 mm travel per sample,
+then a return within 1 mm of the stand. Check one actor across both shell
+changes (48 to 16 sides at 389 and back at 398). At 394 omitting the cup
+must change at least 50 close-view pixels. The grip limits above still apply.
+
+Fork the replay for cancellation before contact, a target moved 3 m out of
+reach and removal during the lift. Each fork checks 48 whole ticks for stale
+events and ownership and renders the final snapshot. Limit joint changes to
+0.3 radians and 90 mm per tick. The arm must match the ongoing gait after
+24 ticks. `Skeleton.blendedPose(from:to:subtreeRoot:weight:)` blends the
+interrupted pose over live animation with weight fading from one to zero
+only below and including the shoulder. These are kinematic fixture checks.
+Removal simulates a missing target without exercising resource eviction.
 
 For controller-driven gait, call
 `SkeletalClipPlayer.advance(seconds:distanceMetres:metresPerCycle:)`

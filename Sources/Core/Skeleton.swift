@@ -112,22 +112,46 @@ public struct Skeleton: Sendable {
     /// Crossfades joint-local transforms between two poses on this ordered rig.
     /// Supply a finite weight in 0...1. The endpoints return the exact input poses.
     public func blendedPose(from source: Pose, to destination: Pose, weight: Float) -> Pose? {
+        blend(source, destination, weight: weight, subtree: nil)
+    }
+
+    /// Overlay only the given joint and its descendants in local space.
+    /// Unselected joints retain the source pose, even at full weight. To
+    /// release an interrupted reach, fade a frozen arm over the live gait.
+    public func blendedPose(from source: Pose, to destination: Pose, subtreeRoot: Int, weight: Float) -> Pose? {
+        guard joints.indices.contains(subtreeRoot), (0...1).contains(weight),
+              globalMatrices(for: source) != nil, globalMatrices(for: destination) != nil else { return nil }
+        return blend(source, destination, weight: weight, subtree: subtreeRoot)
+    }
+
+    private func blend(_ source: Pose, _ destination: Pose, weight: Float, subtree: Int?) -> Pose? {
         guard (0...1).contains(weight), accepts(source), accepts(destination) else { return nil }
         if weight == 0 { return source }
-        if weight == 1 { return destination }
+        if weight == 1 && subtree == nil { return destination }
 
         var locals = [Transform]()
         locals.reserveCapacity(joints.count)
+        var included = [Bool]()
+        if subtree != nil { included.reserveCapacity(joints.count) }
         for index in joints.indices {
             let a = source.locals[index]
             let b = destination.locals[index]
-            if a == b {
+            if let subtree {
+                // Parent indices precede children but siblings can be interleaved.
+                let selected = index == subtree || (joints[index].parentIndex.map { included[$0] } ?? false)
+                included.append(selected)
+                if !selected { locals.append(a); continue }
+            }
+            if weight == 1 {
+                locals.append(b)
+            } else if a == b {
                 locals.append(a)
             } else {
                 guard let local = a.interpolated(to: b, weight: weight) else { return nil }
                 locals.append(local)
             }
         }
+        if subtree != nil, Self.globals(joints: joints, locals: locals) == nil { return nil }
         return Pose(skeletonID: id, locals: locals)
     }
 

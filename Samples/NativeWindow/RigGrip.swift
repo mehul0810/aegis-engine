@@ -61,6 +61,7 @@ enum RigGrip: String {
 /// sign convention of the box shader, independently of the hand solver.
 struct RigGripCheck: Encodable {
     let size: String
+    var cup: RigCupCheck?
     var heldSamples = 0
     var maximumPadError: Float = 0
     var maximumPalmError: Float = 0
@@ -75,13 +76,15 @@ struct RigGripCheck: Encodable {
     var passed: Bool {
         heldSamples >= 22 && maximumPadError <= 0.001 && maximumPalmError <= 0.001 &&
         maximumPenetration <= 0.001 && maximumTipStretch <= 0.0001 &&
-        maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && turnRadians >= 0.349 && released
+        maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && (cup?.passed ?? (turnRadians >= 0.349)) && released
     }
 
     mutating func measure(_ output: SkinDeformationPass.Output, binding: SkinBinding,
                           motion: RigMotion, scene: BoxSceneSnapshot) throws {
         guard let grip = motion.grip,
-              let bar = scene.boxes.first(where: { $0.size == SIMD3<Float>(0.03,0.29,0.03) })
+              let bar = scene.boxes.first(where: {
+                  motion.cup == nil ? $0.size == SIMD3<Float>(0.03,0.29,0.03) : $0.actorID == RigCup.handle
+              })
         else { throw RenderError.badCommand("Missing grip bar") }
         let vertices = output.vertices.contents().assumingMemoryBound(to: SkinDeformationPass.Vertex.self)
         let inverse = simd_quatf(angle: bar.headingRadians, axis: RigGrip.axis)
@@ -101,6 +104,15 @@ struct RigGripCheck: Encodable {
             let depth = simd_reduce_min(bar.size * 0.5 - simd_abs(local))
             guard depth.isFinite else { throw RenderError.resources }
             maximumPenetration = max(maximumPenetration, depth)
+            if motion.cup != nil {
+                // A conservative cylinder bounds both detail levels including
+                // the lip. The two handle connectors sit above and below the grip.
+                let radial = simd_length(SIMD2(local.x - RigCup.offset.x,local.z))
+                let wall = min(0.046-radial, min(local.y+0.080,0.075-local.y))
+                let link = simd_reduce_min(SIMD3<Float>(0.0525,0.007,0.013) -
+                    simd_abs(SIMD3(local.x-0.052,abs(local.y)-0.059,local.z)))
+                maximumPenetration = max(maximumPenetration, wall, link)
+            }
             // u=3/4,v=0 on each closed ring is the authored pad vertex.
             let vertex = binding.mesh.vertices[i]
             let pad = vertex.uv == SIMD2<Float>(0.75,0)
