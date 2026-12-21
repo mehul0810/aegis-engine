@@ -496,6 +496,17 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        release = [line.split() for line in result.stdout.splitlines() if line.startswith("Wheel release ")]
+        self.assertEqual(len(release), 1)
+        self.assertEqual(int(release[0][2]), 30)
+        self.assertLessEqual(float(release[0][4]), 0.025)
+        self.assertGreaterEqual(float(release[0][6]), -0.001)
+        self.assertGreaterEqual(float(release[0][8]), 0.030)
+        recovery = [line.split() for line in result.stdout.splitlines() if line.startswith("Regrip ")]
+        self.assertEqual([row[1] for row in recovery], ["keyboard", "controller"])
+        for row in recovery:
+            self.assertEqual(int(row[3]), 1128)
+            self.assertLess(int(row[5]), 10_000_000)
         digits = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe digits ")]
         self.assertEqual(len(digits), 1)
         self.assertEqual(int(digits[0][2]), 130)
@@ -550,6 +561,12 @@ class DemoArgumentsTest(unittest.TestCase):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-metal-check"], check=True,
                                 capture_output=True, text=True, timeout=30)
         self.assertIn("Snapshot interaction Metal check passed.", result.stdout)
+        grips = [line.split() for line in result.stdout.splitlines() if line.startswith("Grip frame ")]
+        self.assertEqual([row[2] for row in grips], ["held", "opening", "released", "recovered"])
+        self.assertEqual(int(grips[0][4]), 0)
+        self.assertGreater(int(grips[1][4]), 100)
+        self.assertGreater(int(grips[2][4]), 500)
+        self.assertEqual(int(grips[3][4]), 0)
         drivers = [line.split() for line in result.stdout.splitlines() if line.startswith("Driver pixels ")]
         self.assertEqual(len(drivers), 1)
         metrics = dict(zip(drivers[0][1::2], map(int, drivers[0][2::2])))
@@ -573,6 +590,7 @@ class DemoArgumentsTest(unittest.TestCase):
         for flag, folder, names in [
             ("--capture", "aegis-drive-captures", ["tick-30", "tick-190", "tick-688"]),
             ("--capture-cabin", "aegis-cabin-captures", ["turn", "neutral", "empty"]),
+            ("--capture-grip", "aegis-grip-captures", ["held", "opening", "released", "recovered"]),
         ]:
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
                 def capture():
@@ -583,7 +601,9 @@ class DemoArgumentsTest(unittest.TestCase):
                 output = Path(directory) / folder
                 frames = {p.name: p.read_bytes() for p in output.iterdir()}
                 self.assertEqual(set(frames), {name + ".bgra" for name in names})
-                self.assertEqual(len(set(frames.values())), 3)
+                if flag == "--capture-grip":
+                    self.assertEqual(frames["held.bgra"], frames["recovered.bgra"])
+                self.assertEqual(len({frames[name + ".bgra"] for name in names[:3]}), 3)
                 self.assertTrue(all(len(data) == 640 * 360 * 4 for data in frames.values()))
                 sentinel = output / (names[0] + ".bgra")
                 sentinel.write_bytes(b"preserve")

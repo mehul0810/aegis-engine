@@ -6,7 +6,7 @@ import simd
 /// All action names, bindings and menu rules belong to this sample.
 @MainActor
 final class SnapshotInteractionLab {
-    private enum Action: Hashable { case pause, confirm, up, down, pageUp, pageDown, launch, camera }
+    private enum Action: Hashable { case pause, confirm, up, down, pageUp, pageDown, launch, camera, openHands }
     private enum Failure: Error { case replayMismatch }
     private typealias Actions = ActionInput<Action>
     private static let keys: [(code: UInt16, name: String)] = [(49, "Space"), (38, "J"), (14, "E")]
@@ -51,7 +51,9 @@ final class SnapshotInteractionLab {
             .init(.key(123), to: .pageUp), .init(.key(124), to: .pageDown),
             .init(.key(keys[key].code), to: .launch)
         ]
+        bindings.append(.init(.key(5), to: .openHands))
         let pad: [(NativeControllerButton, Action)] = [
+            (.rightShoulder, .openHands),
             (.leftShoulder, .camera), (.menu, .pause), (.east, .pause), (.south, .confirm), (.dpadUp, .up), (.dpadDown, .down),
             (.dpadLeft, .pageUp), (.dpadRight, .pageDown), (buttons[button].code, .launch)
         ]
@@ -83,10 +85,10 @@ final class SnapshotInteractionLab {
                 heading = "Cell \(simulation.cell)  ·  " + (simulation.ready ? "Ready" : "In motion")
                 hint = "\(keyName) or \(buttonName) to launch  ·  Esc or Menu to pause"
             case .drive(let trip):
-                heading = trip.state.driving ? "Driving · \(Int(trip.state.speed * 3.6)) km/h" : "On foot"
+                heading = trip.state.release > 0 ? "Parked · Release G or RB to grip" : trip.state.driving ? "Driving · \(Int(trip.state.speed * 3.6)) km/h" : "On foot"
                 let binding = "\(keyName) or \(buttonName)"
-                hint = needsNeutral ? "Release arrows or D-pad to resume movement" :
-                    (trip.state.driving ? "↑ ↓ drive · ← → steer · C or LB view · \(binding) to exit · Esc pauses" :
+                hint = needsNeutral ? "Release movement and grip controls to resume" :
+                    (trip.state.driving ? "Arrows drive · G/RB open at rest · C/LB view · \(binding) to exit · Esc pauses" :
                         "Arrows or D-pad to walk · \(binding) near the coupe to enter · Esc pauses")
             }
             items = []
@@ -164,6 +166,7 @@ final class SnapshotInteractionLab {
                 case .up, .down: if menu.depth > 0 { menu.move(forward: action == .down) }
                 case .pageUp, .pageDown: if menu.depth > 0 { overlay.scroll(forward: action == .pageDown) }
                 case .confirm: activate()
+                case .openHands: break // sampled as a held value on fixed ticks
                 case .camera:
                     if menu.depth == 0, case .drive(let trip) = route, trip.state.driving { cabin.toggle() }
                 case .launch:
@@ -180,7 +183,13 @@ final class SnapshotInteractionLab {
         previousTime = elapsed
         let x = (snapshot.values[.pageUp] ?? 0) - (snapshot.values[.pageDown] ?? 0)
         let z = (snapshot.values[.up] ?? 0) - (snapshot.values[.down] ?? 0)
-        if [.pageUp, .pageDown, .up, .down].allSatisfy({ snapshot.values[$0] == nil }) { needsNeutral = false }
+        let gripHeld = snapshot.values[.openHands] != nil
+        if [.pageUp, .pageDown, .up, .down].allSatisfy({ snapshot.values[$0] == nil }) {
+            switch route {
+            case .drive where gripHeld: break
+            default: needsNeutral = false
+            }
+        }
         for _ in 0..<clock.advance(elapsedSeconds: delta).fixedSteps {
             switch route {
             case .box(let simulation):
@@ -191,7 +200,8 @@ final class SnapshotInteractionLab {
                     captionEnd = simulation.tickCount + 120
                 }
             case .drive(let trip):
-                try trip.step(horizontal: needsNeutral ? 0 : x, vertical: needsNeutral ? 0 : z, interact: launchPending)
+                try trip.step(horizontal: needsNeutral ? 0 : x, vertical: needsNeutral ? 0 : z, interact: launchPending,
+                              openHands: !needsNeutral && gripHeld)
                 if !trip.state.driving { cabin = false }
                 if launchPending {
                     caption = trip.message
@@ -242,6 +252,8 @@ final class SnapshotInteractionLab {
     static func verify() throws {
         try CoupeDriver.verify()
         guard try driveReplay(controller: false) == driveReplay(controller: true) else { throw Failure.replayMismatch }
+        guard try driveReplay(controller: false, releaseStudy: true) == driveReplay(controller: true, releaseStudy: true)
+        else { throw Failure.replayMismatch }
         for pad in [false, true] {
             let simulation = try InteractionSimulation(initialScratchLimit: 1)
             let session = try SnapshotInteractionLab(route: .box(simulation))
@@ -316,7 +328,7 @@ final class SnapshotInteractionLab {
 
 extension SnapshotInteractionLab {
     /// Same action mapping, pause handling and fixed clock as the native host.
-    static func driveReplay(controller: Bool) throws -> [VehicleTrip.State] {
+    static func driveReplay(controller: Bool, releaseStudy: Bool = false) throws -> [VehicleTrip.State] {
         let trip = try VehicleTrip()
         let session = try SnapshotInteractionLab(route: .drive(trip))
         var trace = [VehicleTrip.State]()
@@ -352,6 +364,51 @@ extension SnapshotInteractionLab {
         guard let feet = trip.state.feet, abs(feet.x + 1.8) < 0.02 else { throw Failure.replayMismatch }
         try advance(3, [event(123, .dpadLeft, false), press])
         guard trip.state.driving else { throw Failure.replayMismatch }
+        if releaseStudy {
+            let hold = event(5, .rightShoulder, true), close = event(5, .rightShoulder, false)
+            let count = CoupeDriver.releaseTicks
+            let start = trace.count - 1
+            try advance(count, [release, hold, event(8, .leftShoulder, true), event(8, .leftShoulder, false)])
+            guard session.cabin, trip.state.release == count else { throw Failure.replayMismatch }
+            try advance(count, [close])
+            let cycle = Array(trace[start...])
+            guard cycle.map(\.release) == Array(0...count) + Array((0..<count).reversed()) else {
+                throw Failure.replayMismatch
+            }
+            // Interrupt every partial opening. Reversal must move one step
+            // immediately, with neither a reset nor a new controller.
+            for stop in 1..<count {
+                try advance(stop, [hold])
+                guard trip.state.release == stop else { throw Failure.replayMismatch }
+                try advance(stop, [close])
+                guard trip.state.release == 0 else { throw Failure.replayMismatch }
+            }
+            try advance(12, [hold])
+            let paused = trip.state
+            try session.update([controller ? .disconnected(0) : .focus(false)], elapsed: now)
+            now += 5
+            try session.update([controller ? .connected(0) : .focus(true)], elapsed: now)
+            guard session.menu.depth == 1, trip.state == paused, paused.release == 12 else { throw Failure.replayMismatch }
+            try session.update([event(36,.south,true), event(36,.south,false)], elapsed: now)
+            now += 0.001
+            try advance(12)
+            guard trip.state.release == 0 else { throw Failure.replayMismatch }
+            try advance(count, [hold])
+            let go = event(126,.dpadUp,true), steer = event(123,.dpadLeft,true)
+            try advance(count, [go, steer])
+            guard trip.state.release == 0, trace[start...].allSatisfy({ $0.driving && $0.speed < 0.05 && $0.steering == 0 }),
+                  zip(trace,trace.dropFirst()).allSatisfy({ abs($0.release - $1.release) <= 1 }) else {
+                throw Failure.replayMismatch
+            }
+            try advance(40)
+            try advance(10, [event(126,.dpadUp,false), event(123,.dpadLeft,false)])
+            let p95 = elapsed.sorted()[(elapsed.count * 95 - 1) / 100]
+            guard trace[trace.count - 11].steering == 6, trip.state.forwardSpeed > 1,
+                  trip.state.steering == 0, trace.suffix(50).allSatisfy({ $0.driving && $0.release == 0 }),
+                  p95 < 10_000_000 else { throw Failure.replayMismatch }
+            print("Regrip", controller ? "controller" : "keyboard", "ticks", trace.count, "p95_ns", p95)
+            return trace
+        }
         try advance(115, [release, event(126, .dpadUp, true)])
         try advance(12, [event(123, .dpadLeft, true), event(8, .leftShoulder, true), event(8, .leftShoulder, false)])
         guard session.cabin, trip.state.steering == 6 else { throw Failure.replayMismatch }

@@ -41,7 +41,11 @@ It does not read residential saves.
 3. Hold Up to drive forward. Steer with Left and Right. Down brakes through
    a direction change before reversing. Release Up and Down to brake.
 4. While driving, toggle the passenger view with C or the left shoulder button.
-5. When stopped, tap the same interaction button to exit. A moving or
+5. When parked with the steering centered, hold G or the right shoulder
+   button to open both hands and draw them away. Let go to regrip.
+   Steering or accelerating also requests a regrip. Keep the direction
+   held to move once contact returns.
+6. When stopped, tap the same interaction button to exit. A moving or
    obstructed car retains its driver. Walk away or approach again.
 
 Use the same pause and settings menu as the box lab. **Vehicle controls**
@@ -50,7 +54,7 @@ The sample selects one controller per tick from the world's
 [driver record](../adr/0253-vehicle-seats.md). Entry and exit immediately switch between
 the walker and the same figure seated behind glass. Exit restores the
 exterior camera. The passenger camera omits the glass. The sample builds
-13 seated poses once using two-bone arm reaches. Each tick moves at most
+13 steering poses and 30 release poses once using two-bone arm reaches. Each tick moves at most
 one stop toward the requested lock. The steering wheel turns up to 0.60
 radians and the front wheels steer up to 0.26 radians. These discrete
 poses, eight walking poses, simplified colliders and moving shadow proxies
@@ -94,6 +98,20 @@ with a 1 mm margin at both ends. A displaced base must fail.
 This samples the digit surfaces only. It cannot exclude intersections
 between samples, with the faceted spokes, with other digits or at the palm.
 
+The separate parked replay uses 1,128 fixed ticks for each input mapping.
+The first 18 release steps unwind the digits along the tube tangent.
+The next 12 move the hands 105 mm toward the driver. After 45 mm of
+withdrawal the fingers curl slightly, with the little finger curling
+the most. Reversing follows the
+same poses in reverse order. Check every partial opening, a five-second
+focus loss or controller disconnect and a drive request while fully open.
+Require the same seated controller, four contacts, speed below 0.05 m/s
+and neutral steering until the hands return. Reject sampled digit
+penetration over 1 mm, finger-vertex steps over 25 mm, wrist steps over
+15 mm, elbow steps over 25 mm and final clearance below 30 mm. Keep the
+same headless timing and process limits. These fixed-tick poses do not
+establish subframe interpolation, grasp force or general hand collision.
+
 `--snapshot-interaction-metal-check` renders ticks 30, 190 and 688 at
 640×360 with at most 32 instances. For each fixed camera and lighting
 setup, require over 1,000 changed pixels when removing the coupe and
@@ -110,6 +128,12 @@ disposable working directory to create `aegis-drive-captures/tick-N.bgra`
 (tightly packed BGRA8 sRGB, 640×360). Alternatively use
 `--capture-cabin` for `turn.bgra`, `neutral.bgra` and `empty.bgra` in
 `aegis-cabin-captures` at tick 190. An existing directory is refused.
+Use `--capture-grip` separately for `held.bgra`, `opening.bgra`,
+`released.bgra` and `recovered.bgra` in `aegis-grip-captures`. Compare
+each passenger frame against the same chassis and camera with a fixed
+grip. Require byte-identical held and recovered views and matching controls,
+over 100 pixels changed after unwinding and over 500 after withdrawal.
+Repeat each frame and compare culled and complete submissions exactly.
 These comparisons establish mesh visibility on the sampled frames only.
 
 ## Reproduce the windowless checks

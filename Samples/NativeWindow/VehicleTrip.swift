@@ -9,6 +9,7 @@ final class VehicleTrip {
         let hubs: [PhysicsTransform]
         let contacts: Int
         let steering: Int
+        let release: Int
         let feet: SIMD3<Float>?
         let facing: Float
         let gait: Int
@@ -58,11 +59,11 @@ final class VehicleTrip {
         self.world = world
         self.chassis = chassis
         self.controller = controller
-        state = try State(car: world.bodyMotion(of: chassis), hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: 0,
+        state = try State(car: world.bodyMotion(of: chassis), hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: 0, release: 0,
                           feet: start, facing: -.pi / 2, gait: 0, focus: start, yaw: 0)
     }
 
-    func step(horizontal: Float, vertical: Float, interact: Bool) throws {
+    func step(horizontal: Float, vertical: Float, interact: Bool, openHands: Bool) throws {
         if interact {
             if state.driving {
                 let exit = try world.exitVehicle(chassis, character: driver,
@@ -76,11 +77,18 @@ final class VehicleTrip {
         }
         let seated = try world.driver(of: chassis) == driver
         let changed = seated != state.driving
-        let desiredLock = seated && !changed ? Int(horizontal * 6) : 0
+        // Only take hands off a centered wheel at rest. A drive request
+        // reverses the current motion and leaves the brakes on until contact.
+        let opening = openHands && !changed && state.speed < 0.05 && state.steering == 0
+            && vertical == 0 && horizontal == 0
+        let targetRelease = opening ? CoupeDriver.releaseTicks : 0
+        let release = seated ? state.release + (targetRelease - state.release).signum() : 0
+        let ready = seated && !changed && state.release == 0 && release == 0
+        let desiredLock = ready ? Int(horizontal * 6) : 0
         let lock = state.steering + (desiredLock - state.steering).signum()
         let steering = Float(lock) * (0.65 / 6)
         let drive: WheelDrivetrain.Input
-        if seated && !changed && vertical != 0 {
+        if ready && vertical != 0 {
             let limit: Float = vertical > 0 ? 8 : 3
             let directed = state.forwardSpeed * vertical
             let throttle = min(0.75, max(0, limit - directed)) * vertical
@@ -120,7 +128,7 @@ final class VehicleTrip {
         }
         var target = feet ?? car.transform.position
         target.y = 0
-        state = State(car: car, hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: lock, feet: feet, facing: facing, gait: gait,
+        state = State(car: car, hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: lock, release: release, feet: feet, facing: facing, gait: gait,
                       focus: state.focus + (target - state.focus) * 0.12, yaw: yaw)
         ticks += 1
     }

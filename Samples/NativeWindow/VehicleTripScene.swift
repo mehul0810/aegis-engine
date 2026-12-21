@@ -50,8 +50,10 @@ struct VehicleTripScene {
         var rim = HomeBuilder()
         rim.steeringWheel(parked: false)
         steeringWheel = try rim.append(to: &meshes)
-        for stop in CoupeDriver.stops {
-            guard let driver = CoupeDriver(stop: stop) else { throw SnapshotLabSceneError.invalidFixture }
+        for index in 0..<(CoupeDriver.stops.count + CoupeDriver.releaseTicks) {
+            let release = max(0, index - CoupeDriver.stops.count + 1)
+            let stop = release == 0 ? index + CoupeDriver.stops.lowerBound : 0
+            guard let driver = CoupeDriver(stop: stop, release: release) else { throw SnapshotLabSceneError.invalidFixture }
             var figure = HomeBuilder()
             let head = figure.person(female: false, phase: 0, walking: false, swimming: false,
                                      greeting: false, driver: driver)
@@ -112,7 +114,9 @@ struct VehicleTripScene {
         guard add(road, 100, .zero, identity), add(sky, 150, [eye.x, 0, eye.z], identity) else { return nil }
         if showCar {
             let q = chassisRotation
-            let driver = seated[(neutral ? 0 : state.steering) - CoupeDriver.stops.lowerBound]
+            let poseIndex = state.release > 0 ? CoupeDriver.stops.count + state.release - 1
+                : state.steering - CoupeDriver.stops.lowerBound
+            let driver = seated[neutral ? -CoupeDriver.stops.lowerBound : poseIndex]
             let rim = fixRim ? seated[state.steering - CoupeDriver.stops.lowerBound].rotation : driver.rotation
             guard add(body, 200, origin, q), cabin || !showGlass || add(glass, 220, origin, q),
                   add(steeringWheel, 230, origin + q.act(CoupeDriver.hub), q * rim) else { return nil }

@@ -48,4 +48,25 @@ public struct RingContactSurface: Equatable, Sendable {
         guard position.indices.allSatisfy({ position[$0].isFinite }) else { return nil }
         return Contact(position: position, normal: normal, tangent: simd_cross(axis, out))
     }
+
+    /// Follow the tube up to a moving release boundary, then extend along
+    /// its section tangent. The returned position is the pad center. Angles
+    /// are signed from the same seam as contact(), without wrapping across it.
+    /// The caller chooses the boundary and any subsequent hand translation.
+    /// Reject a center reaching or crossing the axis, where the arc tangent
+    /// would disappear or reverse.
+    public func unwrappedPad(arcMeters: Float, sectionRadians: Float, radius padRadius: Float,
+                             releaseAt boundary: Float) -> Contact? {
+        let sweep = sectionRadians - boundary
+        guard padRadius >= 0, padRadius < radius - tubeRadius,
+              abs(sectionRadians) <= .pi, abs(sweep) <= .pi,
+              let frame = contact(arcMeters: arcMeters, sectionRadians: boundary) else { return nil }
+        let extensionMetres = sweep * (tubeRadius + padRadius)
+        let direction = simd_cross(frame.normal, frame.tangent)
+        let center = frame.position + frame.normal * padRadius + direction * extensionMetres
+        let outward = simd_cross(frame.tangent, axis)
+        guard center.indices.allSatisfy({ center[$0].isFinite }),
+              simd_dot(center, outward) > 0 else { return nil }
+        return Contact(position: center, normal: frame.normal, tangent: frame.tangent)
+    }
 }

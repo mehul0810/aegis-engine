@@ -51,4 +51,38 @@ final class RingContactSurfaceTests: XCTestCase {
         }
         XCTAssertNotNil(ring.contact(arcMeters: -.pi, sectionRadians: .pi))
     }
+
+    func testUnwrapRejectsCrossingTheAxisAndRecovers() throws {
+        let ring = try XCTUnwrap(RingContactSurface(radius: 0.03, tubeRadius: 0.015,
+            axis: [0,0,1], radialReference: [1,0,0]))
+        for sign: Float in [-1, 1] {
+            XCTAssertNil(ring.unwrappedPad(arcMeters: 0, sectionRadians: sign * .pi,
+                radius: 0.012, releaseAt: sign * .pi / 2))
+            let pad = try XCTUnwrap(ring.unwrappedPad(arcMeters: 0, sectionRadians: sign * 2,
+                radius: 0.012, releaseAt: sign * .pi / 2))
+            XCTAssertGreaterThan(pad.position.x, 0)
+            XCTAssertEqual(pad.tangent, [0,1,0])
+        }
+    }
+
+    func testUnwrapPreservesCenterlineTravelAndRejectsAmbiguousWrap() throws {
+        let rail = try XCTUnwrap(RingContactSurface(radius: 0.2, tubeRadius: 0.02,
+            axis: [0,0,1], radialReference: [1,0,0]))
+        func pad(_ angle: Float, _ boundary: Float, _ radius: Float = 0.01) -> RingContactSurface.Contact? {
+            rail.unwrappedPad(arcMeters: 0, sectionRadians: angle, radius: radius, releaseAt: boundary)
+        }
+        for sign: Float in [-1, 1] {
+            let straight = try XCTUnwrap(pad(sign, 0))
+            XCTAssertLessThan(simd_distance(straight.position, [0.23, 0, sign*0.03]), 1e-6)
+            let half = try XCTUnwrap(pad(sign, sign*0.5))
+            let joint = try XCTUnwrap(pad(sign*0.5, sign*0.5))
+            XCTAssertEqual(simd_distance(half.position, joint.position), 0.015, accuracy: 1e-6)
+            XCTAssertEqual(simd_dot(half.position-joint.position, joint.normal), 0, accuracy: 1e-6)
+        }
+        for invalid: Float in [-1, .infinity, .nan, 0.2] { XCTAssertNil(pad(0, 0, invalid)) }
+        XCTAssertNil(pad(.pi, -.pi))
+        XCTAssertNil(pad(.nan, 0))
+        XCTAssertNil(pad(0, .infinity))
+        XCTAssertNotNil(pad(0, 0))
+    }
 }

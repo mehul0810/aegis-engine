@@ -86,6 +86,15 @@ if let rail = RingContactSurface(radius: 0.2, tubeRadius: 0.018,
 }
 ```
 
+Use `rail.unwrappedPad(arcMeters:sectionRadians:radius:releaseAt:)` to
+release a pad. Start with the boundary equal to its section angle.
+After the release boundary passes that pad, its center follows a straight
+tangent for the remaining arc length at the pad center radius. Keep both
+angles in [−π, π] and their difference within half a turn. If the pad
+center reaches or crosses the axis, the query returns `nil`. This local
+construction does not test other objects or the far side of the rail.
+The hand owns the timing, withdrawal and conditions for reversing.
+
 The [driving example](interaction-lab.md#replay-and-inspect) measures
 contact after rotating the rail. See [ADR 0254](../adr/0254-ring-contact-surface.md)
 for the geometric limits.
