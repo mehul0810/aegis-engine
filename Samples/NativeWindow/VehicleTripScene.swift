@@ -7,7 +7,8 @@ import simd
 struct VehicleTripScene {
     typealias ID = SceneRenderIdentifier
     private(set) var meshes = [SceneRenderMesh]()
-    private let road, body, sky: [ID]
+    private let road, body, sky, glass, steeringWheel: [ID]
+    private var seated = [(parts: [ID], head: HomeHeadAttachment, rotation: simd_quatf)]()
     private var wheels = [[ID]]()
     private var figures = [(parts: [ID], head: HomeHeadAttachment)]()
     private let portrait: ID
@@ -39,8 +40,23 @@ struct VehicleTripScene {
         road = try lot.append(to: &meshes)
         var shell = HomeBuilder()
         shell.parkedCoupe(glassOnly: false, includeWheels: false)
-        shell.parkedCoupe(glassOnly: true)
+        shell.cabin(includeSteeringWheel: false)
         body = try shell.append(to: &meshes)
+        var windows = HomeBuilder()
+        windows.parkedCoupe(glassOnly: true)
+        glass = try windows.append(to: &meshes)
+        guard glass.count == 1 else { throw SnapshotLabSceneError.invalidFixture }
+        meshes[meshes.count - 1].surface = .glazing(absorption: 0.32)
+        var rim = HomeBuilder()
+        rim.steeringWheel(hub: .zero)
+        steeringWheel = try rim.append(to: &meshes)
+        for stop in CoupeDriver.stops {
+            guard let driver = CoupeDriver(stop: stop) else { throw SnapshotLabSceneError.invalidFixture }
+            var figure = HomeBuilder()
+            let head = figure.person(female: false, phase: 0, walking: false, swimming: false,
+                                     greeting: false, driver: driver)
+            seated.append((try figure.append(to: &meshes), head, driver.rotation))
+        }
         for side: Float in [-1, 1] {
             var wheel = HomeBuilder()
             wheel.coupeWheel(side: side, z: 0, pivot: [side * 0.8, 0.35, 0])
@@ -56,15 +72,22 @@ struct VehicleTripScene {
     }
 
     func snapshot(_ state: VehicleTrip.State, aspect: Float, frame: UInt64,
-                  showCar: Bool = true, showWalker: Bool = true) -> RenderSceneSnapshot? {
+                  cabin: Bool = false, showCar: Bool = true, showWalker: Bool = true,
+                  showDriver: Bool = true, neutral: Bool = false,
+                  fixRim: Bool = false, showGlass: Bool = true) -> RenderSceneSnapshot? {
         let up = SIMD3<Float>(0, 1, 0)
         let turn = simd_quatf(angle: state.yaw, axis: up)
-        let eye = state.focus + turn.act([2.4, 3.3, -6.8])
-        let look = turn * simd_quatf(angle: Float.pi - 0.34, axis: up)
-            * simd_quatf(angle: -0.34, axis: [1, 0, 0])
+        let car = state.car.transform
+        let chassisRotation = simd_quatf(vector: car.rotation)
+        let origin = car.position - chassisRotation.act(up * 0.75)
+        let eye = cabin ? origin + chassisRotation.act([0.54, 1.14, -0.24])
+                        : state.focus + turn.act([-4.0, 2.0, -4.75])
+        let look = cabin ? chassisRotation * simd_quatf(angle: 1.84, axis: up)
+            * simd_quatf(angle: -0.23, axis: [1, 0, 0]) : turn * simd_quatf(angle: Float.pi + 0.70, axis: up)
+            * simd_quatf(angle: -0.18, axis: [1, 0, 0])
         guard let position = WorldPosition(meters: SIMD3<Double>(eye)),
               let orientation = SceneRenderOrientation(xyzw: look.vector),
-              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 0.93, aspectRatio: aspect,
+              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: cabin ? 1.05 : 0.93, aspectRatio: aspect,
                                                           nearPlaneMeters: 0.1, farPlaneMeters: 100) else { return nil }
         let camera = SceneCameraPose(position: position, orientation: orientation)
         guard let view = SceneRenderView(identifier: SnapshotLabScene.viewID,
@@ -88,9 +111,18 @@ struct VehicleTripScene {
         let identity = simd_quatf(angle: 0, axis: up)
         guard add(road, 100, .zero, identity), add(sky, 150, [eye.x, 0, eye.z], identity) else { return nil }
         if showCar {
-            let car = state.car.transform
-            let q = simd_quatf(vector: car.rotation)
-            guard add(body, 200, car.position - q.act(up * 0.75), q) else { return nil }
+            let q = chassisRotation
+            let driver = seated[(neutral ? 0 : state.steering) - CoupeDriver.stops.lowerBound]
+            let rim = fixRim ? seated[state.steering - CoupeDriver.stops.lowerBound].rotation : driver.rotation
+            guard add(body, 200, origin, q), cabin || !showGlass || add(glass, 220, origin, q),
+                  add(steeringWheel, 230, origin + q.act(CoupeDriver.hub), q * rim) else { return nil }
+            if state.driving && showDriver {
+                let facing = q * CoupeDriver.facing
+                let base = origin + q.act(CoupeDriver.origin)
+                guard add(driver.parts, 400, base, facing),
+                      add([portrait], 500, base + facing.act(driver.head.socket), facing,
+                          scale: driver.head.scale) else { return nil }
+            }
             for (i, hub) in state.hubs.enumerated() {
                 guard add(wheels[i % 2], UInt64(300 + i * 10), car.position + q.act(hub.position),
                           q * simd_quatf(vector: hub.rotation)) else { return nil }

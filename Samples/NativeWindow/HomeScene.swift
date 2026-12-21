@@ -224,7 +224,7 @@ final class HomeScene {
         }
     }
 
-    func limits() throws -> NativeSceneSnapshotWorkingSet {
+    static func limits() throws -> NativeSceneSnapshotWorkingSet {
         let mib = 1_048_576
         guard let renderer = SceneSnapshotRendererBudget(maximumMeshes: 128, maximumInstances: 64,
             maximumResourceBytes: 64*mib, maximumTextures: 2048, maximumDrawCalls: 256,
@@ -452,7 +452,7 @@ final class HomeScene {
         if let directory, arguments.first == "--record" { scene.walk.enableRecording(directory) }
         let input = NativeSceneInput(), overlay = NativeSceneOverlay()
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(meshes: scene.meshes,
-            viewIdentifier: SnapshotLabScene.viewID, title: "AEGIS · Courtyard House", workingSet: try scene.limits(),
+            viewIdentifier: SnapshotLabScene.viewID, title: "AEGIS · Courtyard House", workingSet: try Self.limits(),
             input: input, overlay: overlay, snapshotProvider: { aspect,frame,time in
                 let walk = scene.walk
                 do { try walk.update(input.drain(), time: time) }

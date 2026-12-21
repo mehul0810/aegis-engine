@@ -8,6 +8,7 @@ final class VehicleTrip {
         let car: PhysicsWorld.BodyMotion
         let hubs: [PhysicsTransform]
         let contacts: Int
+        let steering: Int
         let feet: SIMD3<Float>?
         let facing: Float
         let gait: Int
@@ -57,7 +58,7 @@ final class VehicleTrip {
         self.world = world
         self.chassis = chassis
         self.controller = controller
-        state = try State(car: world.bodyMotion(of: chassis), hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller),
+        state = try State(car: world.bodyMotion(of: chassis), hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: 0,
                           feet: start, facing: -.pi / 2, gait: 0, focus: start, yaw: 0)
     }
 
@@ -75,14 +76,18 @@ final class VehicleTrip {
         }
         let seated = try world.driver(of: chassis) == driver
         let changed = seated != state.driving
+        let desiredLock = seated && !changed ? Int(horizontal * 6) : 0
+        let lock = state.steering + (desiredLock - state.steering).signum()
+        let steering = Float(lock) * (0.65 / 6)
         let drive: WheelDrivetrain.Input
         if seated && !changed && vertical != 0 {
             let limit: Float = vertical > 0 ? 8 : 3
             let directed = state.forwardSpeed * vertical
             let throttle = min(0.75, max(0, limit - directed)) * vertical
-            drive = directed < -0.05 ? .disconnected : .init(throttle: throttle, steering: horizontal * 0.65)
+            drive = directed < -0.05 ? .init(brake: 1, steering: steering)
+                                     : .init(throttle: throttle, steering: steering)
         } else {
-            drive = .disconnected
+            drive = .init(brake: 1, steering: steering)
         }
         try controller.apply(in: world, chassis: chassis, seconds: Self.dt, input: drive,
                              friction: 1, lateralResistance: 2_000)
@@ -115,7 +120,7 @@ final class VehicleTrip {
         }
         var target = feet ?? car.transform.position
         target.y = 0
-        state = State(car: car, hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), feet: feet, facing: facing, gait: gait,
+        state = State(car: car, hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: lock, feet: feet, facing: facing, gait: gait,
                       focus: state.focus + (target - state.focus) * 0.12, yaw: yaw)
         ticks += 1
     }

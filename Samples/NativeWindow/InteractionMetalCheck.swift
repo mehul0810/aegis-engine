@@ -6,15 +6,18 @@ import Foundation
 /// Same-frame readbacks of the lab at rest and across a cell boundary. Keep the
 /// sphere and camera fixed so only the simulated box can change the pixels.
 @MainActor
-func verifyInteractionMetal(capture: Bool) throws {
+func verifyInteractionMetal(capture: Bool, captureCabin: Bool) throws {
     let width = 640, height = 360, rowBytes = width * 4
     let id = SnapshotLabScene.viewID
     let simulation = try InteractionSimulation()
     let tripScene = try VehicleTripScene()
+    let limits = try HomeScene.limits()
     let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb,
-                                             meshes: SnapshotLabScene.makeMeshes() + tripScene.meshes)
+                                             meshes: SnapshotLabScene.makeMeshes() + tripScene.meshes,
+                                             budget: limits.rendererBudget, sharedBudget: limits.sharedBudget)
     let targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
-                                                   width: width, height: height)
+                                                   width: width, height: height, allocationBudgetBytes: limits.maximumTargetAllocationBytes,
+                                                   residencyBudget: limits.targetBudget)
     guard let readback = renderer.device.makeBuffer(length: rowBytes * height, options: .storageModeShared)
     else { throw SceneSnapshotRendererError.resourceAllocation }
 
@@ -26,12 +29,13 @@ func verifyInteractionMetal(capture: Bool) throws {
     }
 
     func draw(_ scene: RenderSceneSnapshot, index: SceneSnapshotCameraIndex?, expectIndex: Bool,
-              expectedInstances: Int = 3) throws -> [UInt32] {
+              expectedInstances: Int = 3, culling: Bool = true) throws -> [UInt32] {
         let frame = try renderer.beginFrame()
         defer { frame.abandon() }
         let stats = try renderer.encodeScheduled(snapshot: scene, viewIdentifier: id, renderTargets: targets,
-            pass: targets.makeRenderPassDescriptor(), frame: frame, cameraIndex: index)
+            pass: targets.makeRenderPassDescriptor(), frame: frame, cameraFrustumCullingEnabled: culling, cameraIndex: index)
         guard stats.usedCameraIndex == expectIndex, stats.submittedInstances == expectedInstances else {
+            print("Submission mismatch", stats, expectedInstances)
             throw InteractionSimulation.Failure.verificationFailed
         }
         try frame.withBlitCommandEncoder { blit in
@@ -82,32 +86,70 @@ func verifyInteractionMetal(capture: Bool) throws {
         throw InteractionSimulation.Failure.verificationFailed
     }
     let trace = try SnapshotInteractionLab.driveReplay(controller: false)
-    var captures = [(Int, Data)]()
+    var captures = [(String, Data)]()
     for tick in [30, 190, trace.count] {
         let state = trace[tick - 1]
         guard state.driving == (tick == 190) else { throw InteractionSimulation.Failure.verificationFailed }
-        func render(car: Bool = true, walker: Bool = true) throws -> [UInt32] {
+        func render(car: Bool = true, walker: Bool = true, cabin: Bool = false, driver: Bool = true,
+                    neutral: Bool = false, fixRim: Bool = false, glass: Bool = true) throws -> [UInt32] {
             guard let scene = tripScene.snapshot(state, aspect: Float(width) / Float(height),
-                    frame: UInt64(tick), showCar: car, showWalker: walker) else {
+                    frame: UInt64(tick), cabin: cabin, showCar: car, showWalker: walker,
+                    showDriver: driver, neutral: neutral, fixRim: fixRim, showGlass: glass) else {
                 throw SnapshotLabSceneError.invalidFixture
             }
-            return try draw(scene, index: nil, expectIndex: false, expectedInstances: scene.instances.count)
+            // Two wheel instances fall outside the passenger frustum.
+            // Compare against the complete submission at the same camera.
+            let pixels = try draw(scene, index: nil, expectIndex: false,
+                                  expectedInstances: scene.instances.count - (cabin ? 2 : 0))
+            if cabin {
+                guard try draw(scene, index: nil, expectIndex: false,
+                               expectedInstances: scene.instances.count, culling: false) == pixels else {
+                    throw InteractionSimulation.Failure.verificationFailed
+                }
+            }
+            return pixels
         }
         let full = try render()
         let car = try zip(full, render(car: false)).filter { $0 != $1 }.count
         let walker = try zip(full, render(walker: false)).filter { $0 != $1 }.count
         print("Drive frame", tick, "car_pixels", car, "walker_pixels", walker)
-        guard car > 1_000, state.driving ? walker == 0 : walker > 100, try render() == full else {
+        let repeated = try render()
+        guard car > 1_000, state.driving ? walker == 0 : walker > 100, repeated == full else {
+            print("repeat delta",zip(full,repeated).filter { $0 != $1 }.count)
             throw InteractionSimulation.Failure.verificationFailed
         }
-        if capture { captures.append((tick, full.withUnsafeBytes { Data($0) })) }
+        let exterior = try zip(full, render(driver: false)).filter { $0 != $1 }.count
+        guard state.driving ? exterior > 20 : exterior == 0 else {
+            print("Driver visibility mismatch", tick, exterior)
+            throw InteractionSimulation.Failure.verificationFailed
+        }
+        if state.driving {
+            let inside = try render(cabin: true)
+            let empty = try render(cabin: true, driver: false)
+            let straight = try render(cabin: true, neutral: true)
+            let arms = try zip(inside, render(cabin: true, neutral: true, fixRim: true)).filter { $0 != $1 }.count
+            let glazing = try zip(full, render(glass: false)).filter { $0 != $1 }.count
+            let seated = zip(inside, empty).filter { $0 != $1 }.count
+            let steering = zip(inside, straight).filter { $0 != $1 }.count
+            print("Driver pixels", exterior, "cabin", seated, "steering", steering,
+                  "arms", arms, "glass", glazing, "logical_bytes", renderer.logicalResourceByteCount)
+            guard seated > 1000, steering > 200, arms > 200, glazing > 100, try render(cabin: true) == inside else {
+                throw InteractionSimulation.Failure.verificationFailed
+            }
+            if captureCabin {
+                for (name, pixels) in [("turn", inside), ("neutral", straight), ("empty", empty)] {
+                    captures.append((name, pixels.withUnsafeBytes { Data($0) }))
+                }
+            }
+        }
+        if capture { captures.append(("tick-\(tick)", full.withUnsafeBytes { Data($0) })) }
     }
-    if capture {
+    if !captures.isEmpty {
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("aegis-drive-captures")
+            .appendingPathComponent(captureCabin ? "aegis-cabin-captures" : "aegis-drive-captures")
         guard mkdir(directory.path, 0o700) == 0 else { throw RenderError.badCommand("Capture folder must be new") }
-        for (tick, bytes) in captures {
-            try bytes.write(to: directory.appendingPathComponent("tick-\(tick).bgra"), options: .withoutOverwriting)
+        for (name, bytes) in captures {
+            try bytes.write(to: directory.appendingPathComponent(name + ".bgra"), options: .withoutOverwriting)
         }
     }
     print("Snapshot interaction Metal check passed. Changed pixels: \(changed.count)")

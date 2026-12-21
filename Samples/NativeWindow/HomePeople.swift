@@ -11,7 +11,7 @@ extension HomeBuilder {
     /// The pool pose treads water, so its anchor is the waterline instead of the soles.
     mutating func person(
         female: Bool, phase: Float,
-        walking: Bool, swimming: Bool, greeting: Bool
+        walking: Bool, swimming: Bool, greeting: Bool, driver: CoupeDriver? = nil
     ) -> HomeHeadAttachment {
         typealias Point = SIMD3<Float>
         let scale: Float = female ? 0.925 : 1
@@ -24,7 +24,7 @@ extension HomeBuilder {
         let lift: Float = swimming ? -1.44 + 0.022 * cos(phase) : -0.024 * stride * stride
         // Rest on one leg, leaving the other knee unlocked. The foot offsets
         // cancel the lateral pelvis translation to keep the soles planted.
-        let resting = !walking && !swimming
+        let resting = !walking && !swimming && driver == nil
         let support: Float = female ? 1 : -1
         let sway: Float = resting ? support * 0.043 : (walking ? -0.027 * cos(phase) : 0)
         // Counterbalance the supporting hip with a small upper-body lean.
@@ -199,9 +199,10 @@ extension HomeBuilder {
             let rise: Float = walking || swimming ? max(0, side * cos(phase)) : 0
             let relaxed = resting && side != support
             let x = side * (walking ? 0.071 : relaxed ? 0.13 : 0.094)
-            let knee = Point(x - sway * 0.5, 0.5 + 0.062 * rise,
+            let arm = driver?.arms[side < 0 ? 0 : 1]
+            let knee = arm != nil ? Point(side * 0.114, 0.951, -0.335) : Point(x - sway * 0.5, 0.5 + 0.062 * rise,
                              relaxed ? -0.112 : -0.036 - 0.15 * swing - 0.073 * rise)
-            let ankle = Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
+            let ankle = arm != nil ? Point(side * 0.102, 0.753, -0.48) : Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
                               relaxed ? -0.098 : -0.292 * swing)
             // One continuous trouser leg. Keep a bent-knee silhouette with
             // the crease in front and the calf fullness behind the shin.
@@ -221,7 +222,7 @@ extension HomeBuilder {
                 (knee + quad*0.42 - [0,0,0.012],0.075*cut,0.087),
                 (knee + quad*0.82,0.087,0.111),
                 (thigh,0.084,0.10)
-            ], capTop: false)
+            ], capTop: false, followCurve: arm != nil)
             let toe = side * (relaxed ? Float(0.029) : 0.008)
             shape(.charcoal, 8, [
                 (ankle + [toe, -0.094, -0.062], 0.058, 0.136),
@@ -238,7 +239,10 @@ extension HomeBuilder {
             let root = Point(side * (shoulder-0.025), 1.394, 0.018 * swing)
             var elbow = Point(side * 0.236, 1.102, 0.032 + 0.126 * swing)
             var wrist = Point(side * 0.224, 0.863, -0.075 + 0.226 * swing)
-            if greeting && side < 0 {
+            if let arm {
+                elbow = arm.elbow
+                wrist = arm.wrist
+            } else if greeting && side < 0 {
                 elbow = [-0.404, 1.363, -0.164]
                 wrist = [-0.41 + 0.068 * sin(phase * 2), 1.615, -0.221]
             } else if swimming {
@@ -292,6 +296,28 @@ extension HomeBuilder {
                     (wrist - forearm * 0.19, 0.039, 0.041),
                     (wrist - forearm * 0.11, 0.037, 0.039)
                 ], along: forearm)
+            }
+            if let arm {
+                // Curve the four fingers around the 18 mm rim section.
+                let r = arm.radial, n = CoupeDriver.Arm.normal, t = arm.tangent
+                let palm = arm.rim - n * 0.036 + r * 0.012
+                shape(.skin, 10, [(wrist - lower*0.07,0.027,0.024),
+                    (wrist,0.03,0.024), (palm,0.039,0.021),
+                    (palm + n*0.014 + r*0.008,0.036,0.016)], along: palm-wrist)
+                for finger in 0..<4 {
+                    let base = arm.rim + t * ((Float(finger)-1.5)*0.018)
+                    var rings = [Section]()
+                    for j in 0...6 {
+                        let angle = Float(j) * 0.67 - 1.22
+                        let center = base + (r*cos(angle) + n*sin(angle))*0.027
+                        rings.append((center,0.008,0.008))
+                    }
+                    shape(.skin, 6, rings, along:r, followCurve:true, tipRise:0.004)
+                }
+                let thumb = arm.rim - r*0.028 + t*side*0.026
+                shape(.skin, 7, [(palm,0.016,0.015),(thumb-n*0.023,0.013,0.013),
+                      (thumb,0.009,0.01)], along:thumb-palm, followCurve:true, tipRise:0.004)
+                continue
             }
             let direction = simd_normalize(lower)
             let across = simd_normalize(simd_cross(direction, open ? Point(0,0,1) : Point(side,0,0)))

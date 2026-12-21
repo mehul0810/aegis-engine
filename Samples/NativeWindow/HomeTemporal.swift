@@ -58,7 +58,7 @@ extension HomeScene {
     /// Depth reprojection cannot follow changed poses or swapped wave meshes.
     func verifyTemporal(paired: Bool = false) throws {
         let width = 3840, height = 2160, w = 2560, h = 1440
-        let limits = try limits()
+        let limits = try Self.limits()
         let renderer = try SceneSnapshotRenderer(color: .rgba16Float,meshes: meshes,
             budget: limits.rendererBudget,sharedBudget: limits.sharedBudget)
         let device = renderer.device

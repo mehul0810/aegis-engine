@@ -228,7 +228,7 @@ extension HomeBuilder {
 
     /// Fixed cockpit study in the same local frame as the exterior. Gauge
     /// needles rest against their stops while the vehicle is parked.
-    mutating func cabin() {
+    mutating func cabin(includeSteeringWheel: Bool = true) {
         typealias P = HomePoint
         box(.tire,[0,0.207,0],[1.67,0.072,2.9])
         box(.charcoal,[0,0.555,0.793],[1.65,0.624,0.184])
@@ -317,14 +317,20 @@ extension HomeBuilder {
             triangle(.rust,origin+P(0.004,-0.004,0),origin-P(0.039,0.039,0),origin+P(-0.004,0.004,0))
         }
 
-        // Tilt the wheel toward the driver. Share normals across the rim.
-        let hub = P(driver,0.778,0.238)
-        let up = P(0,0.96,0.28), axis = P(0,-0.28,0.96)
+        if includeSteeringWheel { steeringWheel(hub: CoupeDriver.hub) }
+        else { box(.charcoal,CoupeDriver.hub+[0,-0.031,0.107],[0.079,0.075,0.192]) }
+    }
+
+    // Keep the fixed column in the parked model's original draw order.
+    mutating func steeringWheel(hub: HomePoint) {
+        typealias P = HomePoint
+        let axis = CoupeDriver.axis
+        let up = simd_cross(axis, P(1,0,0))
         func rim(_ i: Int, _ j: Int) -> (P,P) {
             let a = Float(i)*(Float.pi/16), b = Float(j)*(2 * Float.pi/5)
             let radial = P(cos(a),0,0) + up*sin(a)
             let n = radial*cos(b) + axis*sin(b)
-            return (hub + radial*0.167 + n*0.018,n)
+            return (hub + radial*CoupeDriver.radius + n*0.018,n)
         }
         for i in 0..<32 {
             for j in 0..<5 {
@@ -333,7 +339,7 @@ extension HomeBuilder {
                 smooth(.tire,a.0,c.0,d.0,a.1,c.1,d.1)
             }
         }
-        box(.charcoal,hub+[0,-0.031,0.107],[0.079,0.075,0.192])
+        if hub != .zero { box(.charcoal,hub+[0,-0.031,0.107],[0.079,0.075,0.192]) }
         box(.steel,hub,[0.324,0.035,0.02])
         box(.steel,hub-up*0.099,[0.029,0.141,0.057])
         box(.charcoal,hub,[0.128,0.098,0.067])

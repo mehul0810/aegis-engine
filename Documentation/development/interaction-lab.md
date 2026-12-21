@@ -40,17 +40,22 @@ It does not read residential saves.
 2. Within 2.4 m of the seat anchor, tap Space or West to enter.
 3. Hold Up to drive forward. Steer with Left and Right. Down brakes through
    a direction change before reversing. Release Up and Down to brake.
-4. When stopped, tap the same interaction button to exit. A moving or
+4. While driving, toggle the passenger view with C or the left shoulder button.
+5. When stopped, tap the same interaction button to exit. A moving or
    obstructed car retains its driver. Walk away or approach again.
 
 Use the same pause and settings menu as the box lab. **Vehicle controls**
 remaps entry and exit. Release held directions after resuming.
 The sample selects one controller per tick from the world's
-[driver record](../adr/0253-vehicle-seats.md). The exterior model uses
-opaque windows and hides the pedestrian while driving. Entry and exit
-are immediate changes of control. The eight walking poses, simplified
-colliders and moving shadow proxies are diagnostic. There is no seated
-animation, deforming tyre, crash model or production driving claim.
+[driver record](../adr/0253-vehicle-seats.md). Entry and exit immediately switch between
+the walker and the same figure seated behind glass. Exit restores the
+exterior camera. The passenger camera omits the glass. The sample builds
+13 seated poses once using two-bone arm reaches. Each tick moves at most
+one stop toward the requested lock. The steering wheel turns up to 0.60
+radians and the front wheels steer up to 0.26 radians. These discrete
+poses, eight walking poses, simplified colliders and moving shadow proxies
+are diagnostic. Door choreography, finger collision, pedal motion, tyre
+deformation and crash response remain outside this check.
 
 ### Replay and inspect
 
@@ -64,13 +69,27 @@ brake below 0.05 m/s, exit and walk over 1 m. Require p95 below 10 ms per
 input and simulation update and under 128 MiB externally measured process
 RSS for this headless release command.
 
+Check all 26 wrist-derived rim anchors and the 0.30 m upper arms and
+0.26 m forearms within 1 mm. Limit adjacent wrist steps to 25 mm and elbow
+steps to 40 mm. Reject an unreachable grip and out-of-range lock. Compare
+live axle steering with the selected lock within 0.001 radians.
+
 `--snapshot-interaction-metal-check` renders ticks 30, 190 and 688 at
 640×360 with at most 32 instances. For each fixed camera and lighting
 setup, require over 1,000 changed pixels when removing the coupe and
 over 100 when removing the walker on foot. Require zero walker difference
-while driving and identical repeated full frames. Add `--capture` in a
+while driving and identical repeated full frames. At tick 190 require
+over 20 changed pixels removing the driver from the exterior view, over
+100 removing glass and over 1,000 removing the driver in the passenger
+view. Require over 200 changed passenger pixels at neutral steering and
+again with only the arms returned to neutral and the rim held turned.
+The renderer has a 64 MiB logical resource limit.
+
+Add `--capture` in a
 disposable working directory to create `aegis-drive-captures/tick-N.bgra`
-(tightly packed BGRA8 sRGB, 640×360). An existing directory is refused.
+(tightly packed BGRA8 sRGB, 640×360). Alternatively use
+`--capture-cabin` for `turn.bgra`, `neutral.bgra` and `empty.bgra` in
+`aegis-cabin-captures` at tick 190. An existing directory is refused.
 These comparisons establish mesh visibility on the sampled frames only.
 
 ## Reproduce the windowless checks

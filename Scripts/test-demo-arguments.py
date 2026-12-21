@@ -496,6 +496,10 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        grips = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe grip stops ")]
+        self.assertEqual(len(grips), 1)
+        self.assertEqual(int(grips[0][3]), 13)
+        self.assertLessEqual(float(grips[0][5]), 0.001)
         trips = [line.split() for line in result.stdout.splitlines() if line.startswith("Drive trip ")]
         self.assertEqual([row[2] for row in trips], ["keyboard", "controller"])
         self.assertEqual(trips[0][3:-1], trips[1][3:-1])
@@ -540,6 +544,15 @@ class DemoArgumentsTest(unittest.TestCase):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-metal-check"], check=True,
                                 capture_output=True, text=True, timeout=30)
         self.assertIn("Snapshot interaction Metal check passed.", result.stdout)
+        drivers = [line.split() for line in result.stdout.splitlines() if line.startswith("Driver pixels ")]
+        self.assertEqual(len(drivers), 1)
+        metrics = dict(zip(drivers[0][1::2], map(int, drivers[0][2::2])))
+        self.assertGreater(metrics["pixels"], 20)
+        self.assertGreater(metrics["cabin"], 1000)
+        self.assertGreater(metrics["steering"], 200)
+        self.assertGreater(metrics["arms"], 200)
+        self.assertGreater(metrics["glass"], 100)
+        self.assertLessEqual(metrics["logical_bytes"], 64 * 1024 * 1024)
         frames = [line.split() for line in result.stdout.splitlines() if line.startswith("Drive frame ")]
         self.assertEqual([int(row[2]) for row in frames], [30, 190, 688])
         for row in frames:
@@ -551,21 +564,25 @@ class DemoArgumentsTest(unittest.TestCase):
 
     @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
     def test_snapshot_interaction_capture_preserves_existing_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            def capture():
-                return subprocess.run([str(DEMO), "--snapshot-interaction-metal-check", "--capture"],
-                                      cwd=directory, capture_output=True, text=True, timeout=30)
-            result = capture()
-            self.assertEqual(result.returncode, 0, result.stderr)
-            output = Path(directory) / "aegis-drive-captures"
-            frames = {p.name: p.read_bytes() for p in output.iterdir()}
-            self.assertEqual(set(frames), {"tick-30.bgra", "tick-190.bgra", "tick-688.bgra"})
-            self.assertEqual(len(set(frames.values())), 3)
-            self.assertTrue(all(len(data) == 640 * 360 * 4 for data in frames.values()))
-            sentinel = output / "tick-30.bgra"
-            sentinel.write_bytes(b"preserve")
-            self.assertEqual(capture().returncode, 1)
-            self.assertEqual(sentinel.read_bytes(), b"preserve")
+        for flag, folder, names in [
+            ("--capture", "aegis-drive-captures", ["tick-30", "tick-190", "tick-688"]),
+            ("--capture-cabin", "aegis-cabin-captures", ["turn", "neutral", "empty"]),
+        ]:
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                def capture():
+                    return subprocess.run([str(DEMO), "--snapshot-interaction-metal-check", flag],
+                                          cwd=directory, capture_output=True, text=True, timeout=30)
+                result = capture()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = Path(directory) / folder
+                frames = {p.name: p.read_bytes() for p in output.iterdir()}
+                self.assertEqual(set(frames), {name + ".bgra" for name in names})
+                self.assertEqual(len(set(frames.values())), 3)
+                self.assertTrue(all(len(data) == 640 * 360 * 4 for data in frames.values()))
+                sentinel = output / (names[0] + ".bgra")
+                sentinel.write_bytes(b"preserve")
+                self.assertEqual(capture().returncode, 1)
+                self.assertEqual(sentinel.read_bytes(), b"preserve")
 
     def test_reference_walk_replays_curb_threshold_and_return(self):
         def replay():

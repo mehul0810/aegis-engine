@@ -160,7 +160,7 @@ extension HomeScene {
             try await exercise()
         }
         let width = uhd ? 3840 : 960, height = uhd ? 2160 : 540
-        let limits = try limits()
+        let limits = try Self.limits()
         let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: meshes,
             budget: limits.rendererBudget, sharedBudget: limits.sharedBudget)
         let targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
