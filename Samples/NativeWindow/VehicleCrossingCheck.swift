@@ -1,4 +1,7 @@
+import AegisAssets
 import AegisCore
+import Darwin
+import Foundation
 import AegisPhysics
 
 extension InteractionSimulation {
@@ -30,15 +33,42 @@ extension InteractionSimulation {
               + "release \(released + 1), held z \(reference[239].chassis.position.z) m.")
     }
 
+    enum VehicleSlot {
+        case record(URL), restore(URL)
+    }
+
+    private struct Playback: Encodable {
+        let tick: Int
+        let cell: UInt64
+        let reservedBy: UInt64?
+        let driving: Bool
+        let positions: [SIMD3<Float>]
+        let rotations: [SIMD4<Float>]
+    }
+
+    /// The reader executes only ticks 106...480. Emit the same interval on both paths.
+    static func verifyVehicleRestart(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration,
+                                     slot: VehicleSlot) throws {
+        let frames = try driveCrossing(policy: policy, configuration: configuration, reduce: false, slot: slot)
+        let result = frames.suffix(375).enumerated().map { index, frame in
+            let parts = [frame.chassis] + frame.wheels
+            return Playback(tick: 106 + index, cell: frame.cell, reservedBy: frame.assigned, driving: frame.driving,
+                            positions: parts.map(\.position), rotations: parts.map(\.rotation))
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        print(String(decoding: try encoder.encode(result), as: UTF8.self))
+    }
+
     private static func deferred(_ index: Int) -> Bool {
         (30..<120).contains(index) || (240..<320).contains(index)
     }
 
     private static func driveCrossing(policy: OptionalWorkOrchestrator, configuration: ResourcePressurePolicy.Configuration,
-                                      reduce: Bool) throws -> [CrossingFrame] {
+                                      reduce: Bool, slot: VehicleSlot? = nil) throws -> [CrossingFrame] {
         let world = try PhysicsWorld(maxBodies: 2)
         _ = try world.createBox(position: [0, -0.5, 0], halfExtent: [10, 0.5, 50], motion: .stationary)
-        let body = try world.createBox(position: [0, 0.8, 0], halfExtent: [0.8, 0.2, 1.2], motion: .dynamic, mass: 1_000)
+        let extent: SIMD3<Float> = [0.8, 0.2, 1.2]
         guard let spring = WheelSuspension(restLength: 0.5, springRate: 25_000, damping: 4_000,
                                           maximumLoad: 9_000, friction: 1),
               let drive = WheelDrivetrain(radius: 0.35, inertia: 2, driveTorque: 400, brakeTorque: 1_200,
@@ -71,6 +101,33 @@ extension InteractionSimulation {
             let cell: UInt64 = pose.position.z < 3 ? 1 : (pose.position.z < 14 ? 2 : 3)
             return .init(pose: render, cell: cell, activation: .active)
         }
+        let template = vehicle
+        func decode(_ data: Data) throws -> (VehicleController, PhysicsWorld.BodyMotion, Gate.Link) {
+            let length = VehicleController.checkpointBytes
+            guard data.count > length else { throw Failure.invalidFixture }
+            let saved = try template.restoring(data.prefix(length), vehicleID: 42, configurationID: 1, tick: 105)
+            let position = saved.motion.transform.position
+            guard abs(position.x) < 0.1, (0.5...1).contains(position.y), position.z > 4.5, position.z < 12.5,
+                  saved.motion.linearVelocity.z > 0 else { throw Failure.invalidFixture }
+            var pair = try Gate.Link(upstream: gate(), departure: 1, downstream: gate(), receiving: 1)
+            let restored = try pair.restoreCheckpoint(data.dropFirst(length), linkID: 9, tick: 105,
+                upstream: .init(), downstream: .init(waiting: [.init(agent: 42, movement: 1)]))
+            guard restored.reservedBy == 42, restored.transferred == nil else { throw Failure.invalidFixture }
+            return (saved.controller, saved.motion, pair)
+        }
+        let body: PhysicsBody
+        let start: Int
+        if case let .restore(directory) = slot {
+            guard let data = try CheckpointStore(directory: directory).load() else { throw Failure.invalidFixture }
+            let saved = try decode(data)
+            vehicle = saved.0
+            body = try world.createDynamicBox(restoring: saved.1, halfExtent: extent, mass: 1_000)
+            link = saved.2
+            start = 105
+        } else {
+            body = try world.createBox(position: [0, 0.8, 0], halfExtent: extent, motion: .dynamic, mass: 1_000)
+            start = 0
+        }
         let simulation = try EntitySimulation(capacity: 1, maximumCellsPerTick: 3, maximumCandidatesPerTick: 1,
                                               maximumMutationsPerTick: 1, maximumQueuedDestructions: 1)
         let entity = try simulation.create(state(world.transform(of: body)))
@@ -81,7 +138,7 @@ extension InteractionSimulation {
         var history = [CrossingFrame]()
         var detailTick: UInt64?
         var tailHeld = Set<UInt64>()
-        for index in 0..<480 {
+        for index in start..<480 {
             let tickID = UInt64(index) + 1
             let now = tickID * 1_000_000_000 / 60
             let before = try world.transform(of: body)
@@ -143,11 +200,19 @@ extension InteractionSimulation {
                 }
                 return [.set(entity, next)]
             }
+            if tickID == 105, case let .record(directory) = slot {
+                var bytes = try vehicle.checkpoint(motion: world.bodyMotion(of: body), vehicleID: id,
+                                                   configurationID: 1, tick: tickID)
+                bytes.append(try link.checkpoint(linkID: 9, tick: tickID))
+                guard mkdir(directory.path, 0o700) == 0 else { throw Failure.invalidFixture }
+                try CheckpointStore(directory: directory).save(bytes, validate: { _ = try decode($0) })
+            }
             history.append(.init(chassis: pose, cell: next.cell, assigned: report.reservedBy,
                                  transferred: report.transferred, driving: driving, wheels: poses))
         }
-        guard history.compactMap(\.transferred) == [42], history.last?.cell == 3,
-              history.last?.assigned == nil, tailHeld == [1, 2], simulation.completedTicks == 480
+        guard history.compactMap(\.transferred) == (start == 0 ? [42] : []), history.last?.cell == 3,
+              history.last?.assigned == nil, tailHeld == (start == 0 ? [1, 2] : [2]),
+              simulation.completedTicks == UInt64(480 - start)
         else { throw Failure.verificationFailed }
         return history
     }

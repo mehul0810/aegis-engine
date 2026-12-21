@@ -11,9 +11,9 @@ public struct VehicleController: Sendable {
         public let steers: Bool
         public let driven: Bool
 
-        private var travel: Float
-        private var steering: Float = 0
-        private var spin: Double = 0
+        fileprivate var travel: Float
+        fileprivate var steering: Float = 0
+        fileprivate var spin: Double = 0
 
         /// Chassis-local hub transform after the last committed wheel step.
         /// Evaluate only when needed. Local +Z rolls forward about the +X axle.
@@ -126,5 +126,75 @@ public struct VehicleController: Sendable {
         try world.applyPointImpulses(pending.map { (point: $0.0, impulse: $0.1) }, to: chassis)
         wheels = nextWheels
         return pending.count
+    }
+}
+
+extension VehicleController {
+    /// A fixed-size motion record for a matching four-wheel chassis configuration.
+    /// The game binds geometry, mass, surfaces and world frame through configurationID.
+    public static let checkpointBytes = 420
+
+    private func header(vehicleID: UInt64, configurationID: UInt64, tick: UInt64) -> Data {
+        var bytes = Data("AEGVEH01".utf8)
+        for id in [vehicleID, configurationID, tick] {
+            withUnsafeBytes(of: id.bigEndian) { bytes.append(contentsOf: $0) }
+        }
+        for wheel in wheels {
+            let s = wheel.suspension, d = wheel.drivetrain
+            let values: [Float] = [wheel.mount.x, wheel.mount.y, wheel.mount.z, s.restLength, s.springRate,
+                s.damping, s.maximumLoad, s.friction, d.radius, d.inertia, d.driveTorque, d.brakeTorque,
+                d.slipStiffness, d.maximumSteerRadians, wheel.steers ? 1 : 0, wheel.driven ? 1 : 0]
+            for v in values { withUnsafeBytes(of: v.bitPattern.bigEndian) { bytes.append(contentsOf: $0) } }
+        }
+        return bytes
+    }
+
+    /// Capture after the world step, under the caller's serialized vehicle tick.
+    public func checkpoint(motion: PhysicsWorld.BodyMotion, vehicleID: UInt64,
+                           configurationID: UInt64, tick: UInt64) -> Data {
+        var bytes = header(vehicleID: vehicleID, configurationID: configurationID, tick: tick)
+        let p = motion.transform.position, q = motion.transform.rotation
+        let v = motion.linearVelocity, w = motion.angularVelocity
+        for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z] {
+            withUnsafeBytes(of: f.bitPattern.bigEndian) { bytes.append(contentsOf: $0) }
+        }
+        for wheel in wheels {
+            for f in [wheel.travel, wheel.steering, wheel.drivetrain.angularVelocity] {
+                withUnsafeBytes(of: f.bitPattern.bigEndian) { bytes.append(contentsOf: $0) }
+            }
+            withUnsafeBytes(of: wheel.spin.bitPattern.bigEndian) { bytes.append(contentsOf: $0) }
+        }
+        return bytes
+    }
+
+    /// Decode into values only. Validate game state before admitting a new body.
+    public func restoring(_ data: Data, vehicleID: UInt64, configurationID: UInt64, tick: UInt64) throws
+        -> (controller: Self, motion: PhysicsWorld.BodyMotion) {
+        guard data.count == Self.checkpointBytes else { throw PhysicsError.invalidInput }
+        let expected = header(vehicleID: vehicleID, configurationID: configurationID, tick: tick)
+        guard data.starts(with: expected) else { throw PhysicsError.invalidInput }
+        var index = data.startIndex + expected.count
+        func read<T: FixedWidthInteger>(_ type: T.Type) -> T {
+            let end = index + MemoryLayout<T>.size
+            defer { index = end }
+            return data[index..<end].reduce(T.zero) { ($0 << 8) | T($1) }
+        }
+        func scalar() -> Float { Float(bitPattern: read(UInt32.self)) }
+        func vector() -> SIMD3<Float> { [scalar(), scalar(), scalar()] }
+        let pose = PhysicsTransform(position: vector(), rotation: [scalar(), scalar(), scalar(), scalar()])
+        let motion = try PhysicsWorld.BodyMotion(transform: pose, linear: vector(), angular: vector())
+        var restored = self
+        for i in wheels.indices {
+            let travel = scalar(), steering = scalar(), speed = scalar()
+            let spin = Double(bitPattern: read(UInt64.self))
+            let limit = wheels[i].steers ? wheels[i].drivetrain.maximumSteerRadians : 0
+            guard (0...wheels[i].suspension.restLength).contains(travel),
+                  abs(steering) <= limit, abs(spin) <= Double.pi else { throw PhysicsError.invalidInput }
+            try restored.wheels[i].drivetrain.restoreSpeed(speed)
+            restored.wheels[i].travel = travel
+            restored.wheels[i].steering = steering
+            restored.wheels[i].spin = spin
+        }
+        return (restored, motion)
     }
 }

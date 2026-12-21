@@ -301,7 +301,7 @@ extension InteractionSimulation {
 
 extension InteractionSimulation {
     /// Deterministic budget replay for optional sector and physics owners.
-    static func verifyOptionalWork() async throws {
+    static func verifyOptionalWork(vehicleSlot: VehicleSlot? = nil) async throws {
         typealias Stream = WorldSectorStream<Int, Int>
         guard let origin = WorldPosition(meters: .zero),
               let limits = ResourceResidencyBudgetLimits(maximumDecodePeakEstimatedBytes: 100,
@@ -315,6 +315,10 @@ extension InteractionSimulation {
               let orchestrator = OptionalWorkOrchestrator(maximumPhysicsBodies: 1, maximumPhysicsChanges: 1,
                                                            cpuWarningRatio: 0.8, cpuCriticalRatio: 1) else {
             throw Failure.invalidFixture
+        }
+        if let vehicleSlot {
+            try verifyVehicleRestart(policy: orchestrator, configuration: configuration, slot: vehicleSlot)
+            return
         }
         let ledger = ResourceResidencyBudget(limits: limits)
         guard let stream = Stream(maximumSectors: 3, maximumSectorBytes: 10,

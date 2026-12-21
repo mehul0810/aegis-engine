@@ -65,6 +65,13 @@ uint64_t aegis_physics_add_box(AegisPhysicsWorld *world, AegisPhysicsVector posi
 uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysicsVector position,
                                AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation,
                                int dynamic, float mass, float friction, float restitution);
+int aegis_physics_valid_motion(AegisPhysicsVector position, AegisPhysicsQuaternion rotation,
+    AegisPhysicsVector linear, AegisPhysicsVector angular);
+uint64_t aegis_physics_add_moving_box(AegisPhysicsWorld *world, AegisPhysicsVector position,
+    AegisPhysicsVector half_extent, AegisPhysicsQuaternion rotation, float mass, float friction,
+    float restitution, AegisPhysicsVector linear, AegisPhysicsVector angular);
+int aegis_physics_velocities(AegisPhysicsWorld *world, uint64_t body, AegisPhysicsVector *linear,
+    AegisPhysicsVector *angular);
 uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector position, float radius,
                                   int dynamic, float mass, float friction, float restitution);
 enum { AEGIS_PART_BOX = 0, AEGIS_PART_SPHERE = 1 };

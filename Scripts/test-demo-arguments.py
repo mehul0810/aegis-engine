@@ -450,6 +450,47 @@ class DemoArgumentsTest(unittest.TestCase):
             print("Courtyard Metal route passed", len(evidence["pngSHA256"]), "captures,",
                   evidence["rendererBytes"], "logical renderer bytes")
 
+    def test_snapshot_interaction_vehicle_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slot = Path(directory) / "slot"
+
+            def run(mode, path, success=True):
+                result = subprocess.run([str(DEMO), "--snapshot-interaction-check", mode, str(path)],
+                                        capture_output=True, text=True, timeout=20)
+                if not success:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertNotIn(directory, result.stderr)
+                    self.assertFalse(result.stdout)
+                    return
+                self.assertEqual(result.returncode, 0, result.stderr)
+                frames = json.loads(result.stdout)
+                self.assertEqual([f["tick"] for f in frames], list(range(106, 481)))
+                return frames
+
+            expected = run("--record-vehicle", slot)
+            original = (slot / "checkpoint-1").read_bytes()
+            run("--record-vehicle", slot, False)
+            bad = Path(directory) / "bad"
+            bad.mkdir()
+            damaged = bytearray(original[:-32])
+            # Preserve the outer checksum while changing the stored vehicle identity.
+            damaged[8 + 8] ^= 1
+            for payload in [original[:100], damaged + sha256(damaged).digest()]:
+                (bad / "checkpoint-1").write_bytes(payload)
+                run("--restore-vehicle", bad, False)
+            actual = run("--restore-vehicle", slot)
+            self.assertEqual((slot / "checkpoint-1").read_bytes(), original)
+            self.assertEqual(next(f["tick"] for f in actual if f["driving"]), 241)
+            self.assertEqual(next(f["tick"] for f in actual if "reservedBy" not in f), 354)
+            for a, b in zip(expected, actual):
+                for key in ("cell", "driving", "reservedBy"):
+                    self.assertEqual(a.get(key), b.get(key), (a["tick"], key))
+                for key, tolerance in [("positions", 0.001), ("rotations", 0.0001)]:
+                    self.assertEqual(len(a[key]), 5)
+                    self.assertEqual(len(b[key]), 5)
+                    for lhs, rhs in zip(a[key], b[key]):
+                        self.assertLessEqual(math.dist(lhs, rhs), tolerance, (a["tick"], key))
+
     def test_snapshot_interaction_checks_bindings_pause_and_cell_transfer(self):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-check"], check=True,
                                 capture_output=True, text=True, timeout=20)

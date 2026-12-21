@@ -264,6 +264,18 @@ public final class PhysicsWorld: @unchecked Sendable {
         }
     }
 
+    /// Rebuild an unconstrained dynamic box in a fresh world with its authored geometry.
+    public func createDynamicBox(restoring state: BodyMotion, halfExtent: SIMD3<Float>, mass: Float,
+                                 surface: PhysicsSurface = PhysicsSurface()) throws -> PhysicsBody {
+        let pose = state.transform
+        return try createPrimitive(position: pose.position, motion: .dynamic, mass: mass, surface: surface,
+                                   validGeometry: Self.validExtent(halfExtent)) { _ in
+            aegis_physics_add_moving_box(native, Self.vector(pose.position), Self.vector(halfExtent),
+                Self.quaternion(pose.rotation), mass, surface.friction, surface.restitution,
+                Self.vector(state.linearVelocity), Self.vector(state.angularVelocity))
+        }
+    }
+
     public static let maximumCompoundParts = Int(AEGIS_PHYSICS_MAX_COMPOUND_PARTS)
 
     /// One body and surface for 2...maximumCompoundParts immutable children.
@@ -696,12 +708,43 @@ public final class PhysicsWorld: @unchecked Sendable {
     public func transform(of body: PhysicsBody) throws -> PhysicsTransform {
         lock.lock()
         defer { lock.unlock() }
+        return try transformLocked(try find(body).native)
+    }
+
+    private func transformLocked(_ id: UInt64) throws -> PhysicsTransform {
         var value = AegisPhysicsTransform()
-        guard aegis_physics_transform(native, try find(body).native, &value) != 0 else {
+        guard aegis_physics_transform(native, id, &value) != 0 else {
             throw PhysicsError.simulationFailed
         }
         return PhysicsTransform(position: [value.position.x, value.position.y, value.position.z],
                                 rotation: [value.rotation.x, value.rotation.y, value.rotation.z, value.rotation.w])
+    }
+
+    /// World-space center-of-mass velocity (m/s) and angular velocity (rad/s).
+    /// Excludes contacts, constraints, sleeping state and solver caches.
+    public struct BodyMotion: Equatable, Sendable {
+        public let transform: PhysicsTransform
+        public let linearVelocity: SIMD3<Float>
+        public let angularVelocity: SIMD3<Float>
+
+        init(transform: PhysicsTransform, linear: SIMD3<Float>, angular: SIMD3<Float>) throws {
+            guard aegis_physics_valid_motion(PhysicsWorld.vector(transform.position),
+                PhysicsWorld.quaternion(transform.rotation), PhysicsWorld.vector(linear), PhysicsWorld.vector(angular)) != 0
+            else { throw PhysicsError.invalidInput }
+            self.transform = transform
+            linearVelocity = linear
+            angularVelocity = angular
+        }
+    }
+
+    public func bodyMotion(of body: PhysicsBody) throws -> BodyMotion {
+        lock.lock()
+        defer { lock.unlock() }
+        let record = try find(body)
+        guard record.motion == .dynamic else { throw PhysicsError.requiresDynamicBody }
+        var v = AegisPhysicsVector(), w = AegisPhysicsVector()
+        guard aegis_physics_velocities(native, record.native, &v, &w) != 0 else { throw PhysicsError.simulationFailed }
+        return try BodyMotion(transform: transformLocked(record.native), linear: [v.x, v.y, v.z], angular: [w.x, w.y, w.z])
     }
 
     /// Runs one synchronous physics tick of at most 50 ms. Jolt may have partially

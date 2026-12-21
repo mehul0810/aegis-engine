@@ -63,6 +63,66 @@ final class VehicleControllerTests: XCTestCase {
         XCTAssertEqual(leftDry.yaw, -rightDry.yaw, accuracy: 0.0001)
     }
 
+    func testMovingChassisRoundTripPreservesVelocityAndWheelPhase() throws {
+        let (world, body, template) = try fixture()
+        var vehicle = template
+        for _ in 0..<40 {
+            try vehicle.apply(in: world, chassis: body, seconds: 1.0 / 60,
+                input: .init(throttle: 1, steering: 0.25), friction: 1, lateralResistance: 2_000)
+            try world.step(seconds: 1.0 / 60)
+        }
+        let state = try world.bodyMotion(of: body)
+        XCTAssertGreaterThan(simd_length(state.angularVelocity), 0.01)
+        XCTAssertGreaterThan(simd_length(state.linearVelocity), 1)
+        let bytes = vehicle.checkpoint(motion: state, vehicleID: 8, configurationID: 2, tick: 40)
+        XCTAssertEqual(bytes.count, 420)
+        let saved = try template.restoring((Data([0]) + bytes).dropFirst(), vehicleID: 8, configurationID: 2, tick: 40)
+        XCTAssertEqual(saved.motion, state)
+        XCTAssertEqual(saved.controller.wheels.map(\.localPose), vehicle.wheels.map(\.localPose))
+        XCTAssertEqual(saved.controller.checkpoint(motion: saved.motion, vehicleID: 8, configurationID: 2, tick: 40), bytes)
+        let fresh = try PhysicsWorld(maxBodies: 1)
+        XCTAssertThrowsError(try fresh.bodyMotion(of: body))
+        XCTAssertThrowsError(try fresh.createDynamicBox(restoring: saved.motion, halfExtent: .zero, mass: 1_000))
+        let copy = try fresh.createDynamicBox(restoring: saved.motion, halfExtent: [0.8, 0.2, 1.2], mass: 1_000)
+        let actual = try fresh.bodyMotion(of: copy)
+        XCTAssertEqual(actual.linearVelocity, state.linearVelocity)
+        XCTAssertEqual(actual.angularVelocity, state.angularVelocity)
+        XCTAssertEqual(actual.transform.position, state.transform.position)
+        XCTAssertLessThan(simd_distance(actual.transform.rotation, state.transform.rotation), 0.00001)
+    }
+
+    func testVehicleRecordRejectsMismatchedAndInvalidMotionWithoutMutation() throws {
+        let (world, body, template) = try fixture()
+        let bytes = try template.checkpoint(motion: world.bodyMotion(of: body), vehicleID: 42, configurationID: 1, tick: 0)
+        func restore(_ data: Data) throws -> PhysicsWorld.BodyMotion {
+            try template.restoring(data, vehicleID: 42, configurationID: 1, tick: 0).motion
+        }
+        for size in 0..<bytes.count { XCTAssertThrowsError(try restore(bytes.prefix(size))) }
+        XCTAssertThrowsError(try restore(bytes + Data([0])))
+        for index in [0, 8, 16, 24, 32, 287] {
+            var corrupt = bytes
+            corrupt[index] ^= 1
+            XCTAssertThrowsError(try restore(corrupt))
+        }
+        func replacing(_ offset: Int, _ values: [Float]) -> Data {
+            var changed = bytes
+            for (index, value) in values.enumerated() {
+                let start = offset + 4 * index
+                withUnsafeBytes(of: value.bitPattern.bigEndian) { changed.replaceSubrange(start..<(start + 4), with: $0) }
+            }
+            return changed
+        }
+        for (offset, values): (Int, [Float]) in [
+            (288, [.nan]), (300, [0, 0, 0, 0]),
+            (300, [Float(bitPattern: 0x393cbe62), 0, 0, Float(bitPattern: 0x3f7fbe6e)]),
+            (316, [400, 400, 0]), (328, [40, 24.8, 0]), (340, [-1]), (344, [0.1]),
+            (348, [2001]), (352, [.infinity]), (400, [0.6]), (408, [.nan])
+        ] {
+            XCTAssertThrowsError(try restore(replacing(offset, values)), "offset \(offset)")
+        }
+        XCTAssertEqual(try restore(bytes), try world.bodyMotion(of: body))
+    }
+
     func testWheelPoseTracksSuspensionSteeringAndFreeSpinWithoutResampling() throws {
         let (world, body, initial) = try fixture()
         var car = initial

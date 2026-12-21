@@ -90,6 +90,73 @@ wheel spin. It needs no additional ray or world access. See
 This case does not serialize a physics world, render a vehicle, or test a
 physical controller, turns, grades or steering on changing surfaces.
 
+### Fresh-process vehicle restart
+
+The same dry crossing supports a separate fixed-tick restart check.
+Use a new child directory in disposable storage.
+
+```sh
+demo=.build/release/aegis-demo
+work="$(mktemp -d)"
+"$demo" --snapshot-interaction-check --record-vehicle "$work/slot" > "$work/reference.json" &&
+"$demo" --snapshot-interaction-check --restore-vehicle "$work/slot" > "$work/resumed.json"
+python3 -B Scripts/test-demo-arguments.py "$demo" -k snapshot_interaction_vehicle_restart
+```
+
+Recording saves at the end of tick 105 while vehicle 42 is braking inside
+the connector. It then continues uninterrupted. The reader creates a new
+world, restores the queued lane owner and moving box, and runs only ticks
+106–480. Both commands emit those 375 ticks as JSON. Each frame contains
+the world-space chassis followed by four chassis-local hubs in mount order.
+Require position differences at most 1 mm, XYZW component-vector distance
+at most 0.0001 and identical cells, drive decisions and reservation owner.
+Drive resumes on tick 241 and the rear releases the lane on tick 354.
+Reject existing record destinations, truncated storage and an incorrect
+vehicle ID even with a recomputed outer checksum. Retry from the intact slot.
+
+#### Vehicle record v1
+
+After stepping the world, use `bodyMotion(of:)` and
+`VehicleController.checkpoint(motion:vehicleID:configurationID:tick:)`
+under the same serial owner. A game must change its configuration ID when
+the authored chassis geometry, mass, surface, physical frame, route or
+controller configuration changes. Store the motion and [linked junction
+record](intersection.md#restart-with-a-reserved-connector) together in one
+[checksummed slot](sector-checkpoint.md). The fixture concatenates the
+420-byte vehicle record and link record in that order.
+
+Call `restoring(_:vehicleID:configurationID:tick:)` on the matching
+controller template. Validate route membership and both gates before
+using `createDynamicBox(restoring:halfExtent:mass:surface:)` with the
+authored box. Bind the new handle to the original game identity, then
+publish the world. Do not reuse a handle from the old world. Decoding
+alone does not create or move a physics body.
+
+All numbers are big-endian. Floats use IEEE 754 binary32 except the
+binary64 wheel phase.
+
+| Offset | Bytes | Contents |
+| --- | ---: | --- |
+| 0 | 32 | ASCII `AEGVEH01`, then UInt64 vehicle ID, configuration ID and completed tick |
+| 32 | 256 | Four wheel configurations in mount order, each with 16 floats |
+| 288 | 52 | XYZ position, XYZW quaternion, linear and angular XYZ velocities |
+| 340 | 80 | Four rows of suspension length, steer radians, angular speed and spin phase |
+
+The configuration rows contain mount XYZ, rest length, spring rate,
+damping, maximum load, friction, radius, inertia, drive torque, brake
+torque, slip stiffness, maximum steer radians, steers and driven flags.
+The flags are 0 or 1. The template must match byte for byte. The local
+motion path accepts finite position components within 100,000 m, squared
+quaternion length 0.998–1.002 and speeds up to 500 m/s and 47 rad/s.
+Wheel travel and steering must fit the wheel, absolute angular speed
+cannot exceed 2,000 rad/s and phase stays within ±π. These are local
+record limits. The game retains its own world origin.
+
+The check covers one unconstrained raycast chassis on a stationary floor.
+It omits solver caches, sleeping, other actors, constraints, contact events
+and cross-version replay. No physical display or general persistence claim
+follows. See [ADR 0251](../adr/0251-vehicle-restart.md).
+
 ### Offscreen box comparison
 
 The Metal check uses the same snapshot builder with sphere rotation held fixed.

@@ -13,6 +13,11 @@ public struct WheelDrivetrain: Sendable {
     public let maximumSteerRadians: Float
     public private(set) var angularVelocity: Float = 0
 
+    mutating func restoreSpeed(_ speed: Float) throws {
+        guard speed.isFinite, abs(speed) <= 2_000 else { throw PhysicsError.invalidInput }
+        angularVelocity = speed
+    }
+
     public init?(radius: Float, inertia: Float, driveTorque: Float, brakeTorque: Float,
                  slipStiffness: Float, maximumSteerRadians: Float) {
         guard radius.isFinite, (0.05...2).contains(radius),

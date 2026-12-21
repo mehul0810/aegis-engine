@@ -527,7 +527,8 @@ static void wake_neighbors(BodyInterface &interface, BodyID id) {
 
 static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
                           AegisPhysicsQuaternion orientation, int dynamic, float mass,
-                          float friction, float restitution, const ShapeSettings &shape, uint32_t leaves = 1) {
+                          float friction, float restitution, const ShapeSettings &shape, uint32_t leaves = 1,
+                          Vec3 linear = Vec3::sZero(), Vec3 angular = Vec3::sZero()) {
     if (!world || !valid_vector(p, 100000)
         || !valid_quaternion(orientation)
         || !std::isfinite(friction) || friction < 0 || friction > 1
@@ -546,6 +547,10 @@ static uint64_t add_shape(AegisPhysicsWorld *world, AegisPhysicsVector p,
     const Quat rotation = Quat(orientation.x, orientation.y, orientation.z, orientation.w).Normalized();
     BodyCreationSettings settings(result.Get(), RVec3(p.x, p.y, p.z), rotation,
         dynamic == 1 ? EMotionType::Dynamic : dynamic >= 2 ? EMotionType::Kinematic : EMotionType::Static, dynamic ? 1 : 0);
+    if (linear.LengthSq() > settings.mMaxLinearVelocity * settings.mMaxLinearVelocity ||
+        angular.LengthSq() > settings.mMaxAngularVelocity * settings.mMaxAngularVelocity) return 0;
+    settings.mLinearVelocity = linear;
+    settings.mAngularVelocity = angular;
     settings.mUserData = token;
     settings.mIsSensor = dynamic == 3;
     settings.mFriction = friction;
@@ -617,6 +622,32 @@ uint64_t aegis_physics_add_box_with_surface(AegisPhysicsWorld *world, AegisPhysi
     if (!valid_box(extent)) return 0;
     BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
     return add_shape(world, p, orientation, dynamic, mass, friction, restitution, box);
+}
+int aegis_physics_valid_motion(AegisPhysicsVector p, AegisPhysicsQuaternion orientation,
+    AegisPhysicsVector linear, AegisPhysicsVector angular) {
+    return valid_vector(p, 100000) && valid_quaternion(orientation) &&
+        valid_vector(linear, 500) && Vec3(linear.x, linear.y, linear.z).LengthSq() <= 500 * 500 &&
+        valid_vector(angular, 47) && Vec3(angular.x, angular.y, angular.z).LengthSq() <= 47 * 47;
+}
+uint64_t aegis_physics_add_moving_box(AegisPhysicsWorld *world, AegisPhysicsVector p,
+    AegisPhysicsVector extent, AegisPhysicsQuaternion orientation, float mass, float friction,
+    float restitution, AegisPhysicsVector linear, AegisPhysicsVector angular) {
+    if (!valid_box(extent) || !aegis_physics_valid_motion(p, orientation, linear, angular)) return 0;
+    BoxShapeSettings box(Vec3(extent.x, extent.y, extent.z));
+    return add_shape(world, p, orientation, 1, mass, friction, restitution, box, 1,
+                     Vec3(linear.x, linear.y, linear.z), Vec3(angular.x, angular.y, angular.z));
+}
+int aegis_physics_velocities(AegisPhysicsWorld *world, uint64_t value, AegisPhysicsVector *linear,
+    AegisPhysicsVector *angular) {
+    if (!world || !linear || !angular) return 0;
+    std::lock_guard guard(world->mutex);
+    auto it = world->bodies.find(value);
+    if (it == world->bodies.end() || world->failed) return 0;
+    Vec3 v, w;
+    world->system.GetBodyInterface().GetLinearAndAngularVelocity(it->second.native, v, w);
+    *linear = {v.GetX(), v.GetY(), v.GetZ()};
+    *angular = {w.GetX(), w.GetY(), w.GetZ()};
+    return 1;
 }
 uint64_t aegis_physics_add_sphere(AegisPhysicsWorld *world, AegisPhysicsVector p, float radius,
                                   int dynamic, float mass, float friction, float restitution) {
