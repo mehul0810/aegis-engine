@@ -177,6 +177,24 @@ vertex Varying street_snapshot_vertex(uint vid [[vertex_id]], uint iid [[instanc
     return snapshot_transform(mesh[vid], instances[iid], camera, materialTint, float4(0, 0, 0, 1));
 }
 
+// Topology and UV correspondence are checked when the mesh table is built.
+// The dedicated pipeline leaves rigid draws and their bindings unchanged.
+vertex Varying street_snapshot_vertex_blend(uint vid [[vertex_id]], uint iid [[instance_id]],
+                                            const device Vertex *mesh [[buffer(0)]],
+                                            const device SnapshotInstance *instances [[buffer(1)]],
+                                            constant Camera &camera [[buffer(2)]],
+                                            const device Vertex *target [[buffer(3)]],
+                                            constant float4 &materialTint [[buffer(4)]]) {
+    SnapshotInstance instance = instances[iid];
+    float weight = instance.origin.w;
+    Vertex v = mesh[vid];
+    v.point = mix(v.point, target[vid].point, weight);
+    float3 n = mix(v.normal.xyz, target[vid].normal.xyz, weight);
+    // Opposed normals on a folded seam may cancel at the midpoint.
+    v.normal.xyz = dot(n, n) > 1e-8f ? n : v.normal.xyz;
+    return snapshot_transform(v, instance, camera, materialTint, float4(0, 0, 0, 1));
+}
+
 vertex Varying street_snapshot_vertex_tangent(uint vid [[vertex_id]], uint iid [[instance_id]],
                                               const device Vertex *mesh [[buffer(0)]],
                                               const device SnapshotInstance *instances [[buffer(1)]],

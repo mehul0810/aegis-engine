@@ -173,7 +173,7 @@ public final class SceneTraceRenderer {
         // Key by the rendered pose so changing tick interpolation alone does
         // not force a rebuild or discard stationary lighting history.
         let placements = try snapshot.instances.filter { $0.isVisible(in: view) }.map { instance in
-            guard let resolved = instance.pose(at: snapshot.interpolationAlpha) else {
+            guard instance.vertexBlend == 0, let resolved = instance.pose(at: snapshot.interpolationAlpha) else {
                 throw SceneSnapshotRendererError.invalidPose
             }
             return SceneRenderInstance(identifier: instance.identifier, entityIdentifier: instance.entityIdentifier,

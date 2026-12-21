@@ -5,6 +5,7 @@ import simd
 public struct SceneRenderMesh: Sendable {
     public let identifier: SceneRenderIdentifier
     public let mesh: SceneMesh
+    public let vertexTarget: SceneRenderIdentifier?
 
     // Package experiments only. No change to serialized material data.
     package enum Surface: Sendable {
@@ -16,8 +17,15 @@ public struct SceneRenderMesh: Sendable {
     package var surface: Surface = .standard
 
     public init(identifier: SceneRenderIdentifier, mesh: SceneMesh) {
+        self.init(identifier: identifier, mesh: mesh, vertexTarget: nil)
+    }
+
+    /// Optional one-hop deformation between matching indexed meshes. The
+    /// source supplies the material table. Both meshes stay resident.
+    public init(identifier: SceneRenderIdentifier, mesh: SceneMesh, vertexTarget: SceneRenderIdentifier?) {
         self.identifier = identifier
         self.mesh = mesh
+        self.vertexTarget = vertexTarget
     }
 }
 
@@ -355,6 +363,7 @@ struct SceneSnapshotSubmissionPlan {
                         layerMask: UInt64, resolvedMeshIdentifiers: Set<SceneRenderIdentifier>,
                         submeshCounts: [SceneRenderIdentifier: Int], maximumInstances: Int,
                         maximumDrawCalls: Int,
+                        blendSources: Set<SceneRenderIdentifier> = [],
                         lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration] = [:],
                         maximumProjectedErrorPixels: Float? = nil,
                         lodPolicy: SceneSnapshotLODSelectionPolicy? = nil,
@@ -424,6 +433,9 @@ struct SceneSnapshotSubmissionPlan {
                 guard resolvedMeshIdentifiers.contains(instance.meshIdentifier) else {
                     throw SceneSnapshotRendererError.unresolvedMesh(instance.meshIdentifier.rawValue)
                 }
+                guard instance.vertexBlend == 0 || blendSources.contains(instance.meshIdentifier) else {
+                    throw SceneSnapshotRendererError.invalidPose
+                }
                 guard let pose = instance.pose(at: snapshot.interpolationAlpha),
                       let local = pose.localPosition(relativeTo: view.worldOrigin,
                                                      maximumAxisOffsetMeters: view.maximumAxisOffsetMeters) else {
@@ -466,7 +478,7 @@ struct SceneSnapshotSubmissionPlan {
                     instanceIdentifier: instance.identifier,
                     meshIdentifier: physicalMeshIdentifier,
                     uniform: SceneSnapshotInstanceUniform(
-                        origin: SIMD4(local, 0),
+                        origin: SIMD4(local, instance.vertexBlend),
                         orientation: pose.orientation.xyzw,
                         scale: SIMD4(pose.scale, tangentHandedness)
                     )

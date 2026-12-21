@@ -1043,6 +1043,75 @@ final class SceneSnapshotRendererTests: XCTestCase, @unchecked Sendable {
                                  "A neutral metallic-roughness map must preserve close-up albedo fidelity.")
     }
 
+    func testVertexFramesPreserveSplitsAndValidateWeights() throws {
+        let base = makeOffsetQuad(color: [1,0,0], xOffset: -2)
+        let expanded = try XCTUnwrap(SceneMesh(vertices: base.indices.map { base.vertices[Int($0)] },
+            indices: base.indices.indices.map { UInt16($0) }, materials: base.materials, submeshes: base.submeshes))
+        let aligned = try XCTUnwrap(SceneMesh.alignedVertexFrames([base,expanded,base]))
+        XCTAssertEqual(aligned.map { $0.vertices.count }, [6,6,6])
+        XCTAssertEqual(aligned[0].indices, aligned[1].indices)
+        XCTAssertEqual(aligned[2].vertices, expanded.vertices)
+        XCTAssertNil(SceneMesh.alignedVertexFrames([base]))
+        XCTAssertNil(SceneMesh.alignedVertexFrames(Array(repeating: base,count: 33)))
+        XCTAssertNil(SceneMesh.alignedVertexFrames([base, makeTriangle(color: [1,0,0])]))
+        let instance = makeInstance(1,mesh: 1,x: 0,mask: 1)
+        for weight: Float in [-0.01,1.01,.infinity,.nan] {
+            XCTAssertNil(instance.blendingVertices(by: weight))
+        }
+        let blended = try XCTUnwrap(instance.blendingVertices(by: 0.25))
+        XCTAssertEqual(instance.vertexBlend, 0)
+        let snapshot = makeSnapshot(views: [makeView(1)], instances: [blended])
+        func compile(_ sources: Set<SceneRenderIdentifier>) throws -> SceneSnapshotSubmissionPlan {
+            try SceneSnapshotSubmissionPlan.compile(snapshot: snapshot, viewIdentifier: identifier(1),
+                layerMask: .max, resolvedMeshIdentifiers: [identifier(1)], submeshCounts: [identifier(1):1],
+                maximumInstances: 2, maximumDrawCalls: 2, blendSources: sources)
+        }
+        XCTAssertThrowsError(try compile([]))
+        XCTAssertEqual(try compile([identifier(1)]).instances.first?.origin.w, 0.25)
+    }
+
+    func testVertexBlendMatchesStaticReferenceAndRejectsBadPairs() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let color = SIMD3<Float>(1,0.1,0.1)
+        let base = makeOffsetQuad(color: color,xOffset: -3)
+        let source = SceneRenderMesh(identifier: identifier(1), mesh: base, vertexTarget: identifier(2))
+        let target = SceneRenderMesh(identifier: identifier(2), mesh: makeOffsetQuad(color: color,xOffset: 1))
+        let mid = SceneRenderMesh(identifier: identifier(3), mesh: makeOffsetQuad(color: color,xOffset: -1))
+        func renderer(_ meshes: [SceneRenderMesh], groups: [SceneRenderLODGroup] = []) throws -> SceneSnapshotRenderer {
+            try SceneSnapshotRenderer(device: device,color: .bgra8Unorm_srgb,meshes: meshes,lodGroups: groups)
+        }
+        XCTAssertThrowsError(try renderer([source]))
+        XCTAssertThrowsError(try renderer([source,SceneRenderMesh(identifier: identifier(2),mesh: makeTriangle(color: color))]))
+        XCTAssertThrowsError(try renderer([source,target],groups: [try XCTUnwrap(makeLODGroup(full: 1,coarse: 2,error: 1))]))
+        let scene = try renderer([source,target,mid])
+        func pixels(_ id: UInt64, _ weight: Float) throws -> [UInt8] {
+            let instance = try XCTUnwrap(makeInstance(10,mesh: id,x: 0,mask: 1).blendingVertices(by: weight))
+            let snapshot = makeSnapshot(views: [makeView(1)],instances: [instance])
+            return try render(scene,snapshot: snapshot,view: identifier(1),layerMask: .max,device: device,size: 64).pixels
+        }
+        // Indexing must not hide an invalid blend outside the frustum.
+        let view = makeView(1)
+        let invalid = try XCTUnwrap(makeInstance(20,mesh: 3,x: 100,mask: 1).blendingVertices(by: 0.5))
+        XCTAssertNil(scene.makeCameraIndex(snapshot: makeSnapshot(views: [view], instances: [invalid]),
+                                           viewIdentifier: view.identifier))
+        let small = SceneRenderMesh(identifier: identifier(4),mesh: mid.mesh,vertexTarget: identifier(5))
+        let far = SceneRenderMesh(identifier: identifier(5),mesh: makeOffsetQuad(color: color,xOffset: -11))
+        let extended = try renderer([small,far])
+        let shifted = try XCTUnwrap(makeInstance(21,mesh: 4,x: 10,mask: 1).blendingVertices(by: 1))
+        let frame = makeSnapshot(views: [view],instances: [shifted])
+        let index = try XCTUnwrap(extended.makeCameraIndex(snapshot: frame,viewIdentifier: view.identifier))
+        let camera = try XCTUnwrap(SceneSnapshotCameraMath.uniform(for: view,alpha: 1))
+        let frustum = SceneSnapshotCameraFrustum(viewProjection: camera.viewProjection)
+        XCTAssertFalse(frustum.intersectsSphere(center: [10,0,-5],radiusMeters: 1.5))
+        XCTAssertEqual(index.query(frustum).sourceIndices, [0])
+        XCTAssertThrowsError(try pixels(3,0.5))
+        let midpoint = try pixels(1,0.5)
+        XCTAssertEqual(midpoint,try pixels(3,0))
+        XCTAssertNotEqual(midpoint,try pixels(1,0))
+        XCTAssertNotEqual(midpoint,try pixels(1,1))
+        XCTAssertEqual(try pixels(1,1),try pixels(2,0))
+    }
+
     func testMetalPathRendersTheSelectedViewAndLayerWhenDeviceIsAvailable() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal device is available for snapshot image validation.")

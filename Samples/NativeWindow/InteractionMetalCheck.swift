@@ -89,10 +89,10 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
     let trace = try SnapshotInteractionLab.driveReplay(controller: false)
     var captures = [(String, Data)]()
     func render(_ state: VehicleTrip.State, tick: Int, car: Bool = true, walker: Bool = true, cabin: Bool = false, driver: Bool = true,
-                neutral: Bool = false, fixRim: Bool = false, glass: Bool = true, inspectionYaw: Float? = nil) throws -> [UInt32] {
+                neutral: Bool = false, fixRim: Bool = false, glass: Bool = true, inspectionYaw: Float? = nil, inspectionBlend: Float? = nil) throws -> [UInt32] {
         guard let scene = tripScene.snapshot(state, aspect: Float(width) / Float(height),
                 frame: UInt64(tick), cabin: cabin, showCar: car, showWalker: walker,
-                showDriver: driver, neutral: neutral, fixRim: fixRim, showGlass: glass, inspectionYaw: inspectionYaw) else {
+                showDriver: driver, neutral: neutral, fixRim: fixRim, showGlass: glass, inspectionYaw: inspectionYaw, inspectionBlend: inspectionBlend) else {
             throw SnapshotLabSceneError.invalidFixture
         }
         // Two wheel instances fall outside the passenger frustum.
@@ -108,7 +108,7 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
         return pixels
     }
     if captureDoor {
-        let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
+        let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true, reportPlant: true)
         guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks + CoupeBoarding.ticks,
               let last = route.lastIndex(where: { $0.driving })
         else { throw SnapshotLabSceneError.invalidFixture }
@@ -159,6 +159,18 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
             let pixels = try render(state, tick: index+1, inspectionYaw: side)
             guard try render(state, tick: index+1, inspectionYaw: side) == pixels else {
                 throw InteractionSimulation.Failure.verificationFailed
+            }
+            // Freeze root, camera, head and lighting. Vary only the body
+            // vertex blend, independently from the actor-removal control.
+            if name == "enter-plant" || name == "exit-plant" {
+                let lower = try render(state, tick: index+1, inspectionYaw: side, inspectionBlend: 0)
+                let upper = try render(state, tick: index+1, inspectionYaw: side, inspectionBlend: 1)
+                let left = zip(lower,pixels).filter { $0 != $1 }.count
+                let right = zip(upper,pixels).filter { $0 != $1 }.count
+                print("Vertex blend",name,"lower",left,"upper",right)
+                guard left > 0, right > 0, lower != upper else { throw InteractionSimulation.Failure.verificationFailed }
+                captures.append((name+"-lower",lower.withUnsafeBytes { Data($0) }))
+                captures.append((name+"-upper",upper.withUnsafeBytes { Data($0) }))
             }
             let empty = try render(state, tick: index+1, walker: false, driver: false, inspectionYaw: side)
             let changed = zip(pixels,empty).filter { $0 != $1 }.count

@@ -266,6 +266,9 @@ public struct SceneRenderInstance: Equatable, Sendable {
     public let identifier: SceneRenderIdentifier
     public let entityIdentifier: SceneRenderIdentifier
     public let meshIdentifier: SceneRenderIdentifier
+    /// Linear vertex blend toward the mesh table's declared target. The
+    /// weight is for this snapshot, independent of rigid pose interpolation.
+    public private(set) var vertexBlend: Float = 0
     public let previousPose: SceneRenderPose
     public let currentPose: SceneRenderPose
     public let visibilityMask: UInt64
@@ -279,6 +282,13 @@ public struct SceneRenderInstance: Equatable, Sendable {
         self.previousPose = previousPose
         self.currentPose = currentPose
         self.visibilityMask = visibilityMask
+    }
+
+    public func blendingVertices(by weight: Float) -> Self? {
+        guard weight.isFinite, (0...1).contains(weight) else { return nil }
+        var copy = self
+        copy.vertexBlend = weight
+        return copy
     }
 
     public func pose(at alpha: Float) -> SceneRenderPose? {

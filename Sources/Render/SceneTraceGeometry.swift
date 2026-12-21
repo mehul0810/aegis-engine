@@ -42,6 +42,7 @@ struct SceneTraceGeometry {
         // distinct visible mesh tables, but count triangles for every instance.
         for instance in snapshot.instances.sorted(by: { $0.identifier.rawValue < $1.identifier.rawValue })
         where instance.isVisible(in: view) {
+            guard instance.vertexBlend == 0 else { throw SceneSnapshotRendererError.invalidPose }
             let name = instance.meshIdentifier
             guard let mesh = registry[name] else { throw SceneSnapshotRendererError.unresolvedMesh(name.rawValue) }
             count += mesh.indices.count / 3

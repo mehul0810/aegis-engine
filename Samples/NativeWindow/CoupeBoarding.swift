@@ -11,37 +11,49 @@ struct CoupeBoarding {
     static let ticks = reach + CoupeDriver.releaseTicks
     static let stance = Point(-1.23, 0, -0.14)
     static let trailingAnkle = stance + Point(0,CoupeDriver.soleDepth,-0.094)
-    static let lastPlant = 60
+    static let lastPlant = 65
     static let sampleStride = 5
 
     struct Frame {
         let sample: Int
+        let weight: Float
         let root: Point
         let yaw: Float
+
+        func mix(_ a: Point, _ b: Point) -> Point { a + (b-a)*weight }
+
+        func ankle(_ poses: [CoupeBoarding], leg: Int) -> Point {
+            mix(poses[sample].legs[leg].ankle, poses[min(sample+1,poses.count-1)].legs[leg].ankle)
+        }
     }
 
-    /// Match the active mesh's sole height during stance. Allow one
-    /// centimetre of vertical travel between poses to soften the descent.
+    /// Apply the same linear blend as the vertex stage before correcting
+    /// the small chord error from rotating around a planted foot.
     static func track() -> (poses: [CoupeBoarding], frames: [Frame])? {
         let poses = stride(from: 0, through: bend, by: sampleStride).compactMap { CoupeBoarding(tick: $0) }
         guard poses.count == bend/sampleStride + 1 else { return nil }
         var frames = [Frame]()
         for tick in 0...bend {
             guard let pose = CoupeBoarding(tick: tick) else { return nil }
-            let sample = min(poses.count-1, (tick+sampleStride/2)/sampleStride)
-            var root = pose.root
-            // A held leg mesh rotates with the live root. Compensate for
-            // drift before releasing it, including the final held samples.
-            if poses[sample].tick <= lastPlant {
-                let rotation = simd_quatf(angle: pose.yaw, axis: [0,1,0])
-                let delta = Self.trailingAnkle - (root + rotation.act(poses[sample].legs[1].ankle))
-                let horizontal = SIMD2(delta.x,delta.z)
-                let shift = horizontal * (1 - 0.022 / max(0.022, simd_length(horizontal)))
-                root.x += shift.x
-                root.z += shift.y
-                root.y += (delta.y - min(0.01,max(-0.01,delta.y)))
+            let sample = tick/sampleStride
+            var weight = sample+1 < poses.count ? Float(tick%sampleStride)/Float(sampleStride) : 0
+            // Ease away from the fixed contact, reaching full speed at
+            // the next key. Keep the pelvis on the pan during lift-off.
+            if sample*sampleStride == lastPlant {
+                weight = weight*weight*(2-weight)
             }
-            frames.append(Frame(sample: sample, root: root, yaw: pose.yaw))
+            let frame = Frame(sample: sample, weight: weight, root: pose.root, yaw: pose.yaw)
+            if tick < lastPlant + sampleStride {
+                let rotation = simd_quatf(angle: pose.yaw, axis: [0,1,0])
+                var root = trailingAnkle - rotation.act(frame.ankle(poses,leg: 1))
+                if tick > lastPlant {
+                    root += (pose.root-root)*ease(tick-lastPlant,sampleStride)
+                    root.y = pose.root.y
+                }
+                frames.append(Frame(sample: sample, weight: weight, root: root, yaw: pose.yaw))
+            } else {
+                frames.append(frame)
+            }
         }
         return (poses,frames)
     }
@@ -93,7 +105,7 @@ struct CoupeBoarding {
             // Keep each foot planted during the descent, bring the leading
             // foot over the sill first, then fold into the authored footwell.
             let lift = Self.ease(tick - (side < 0 ? 29 : Self.lastPlant), 21)
-            let draw = Self.ease(tick - (side < 0 ? 34 : Self.lastPlant), 34)
+            let draw = Self.ease(tick - (side < 0 ? 34 : Self.lastPlant), side < 0 ? 34 : 30)
             let hip = Point(side*0.087,0.924,0.009)
             let planted = simd_quatf(angle: -angle.x, axis: [0,1,0]).act(
                 Self.stance + Point(0,CoupeDriver.soleDepth,-side*0.094) - root)
@@ -102,7 +114,7 @@ struct CoupeBoarding {
             ankle.y = planted.y + (seated.y-planted.y)*lift + 0.13*lift*(1-draw)
             guard let chain = TwoBoneReach.solve(root: hip, joint: hip+[0,-0.42,0],
                 tip: hip+[0,-0.84,0], target: ankle, bendDirection: [side*0.12,0,-1]) else { return nil }
-            let folded = side < 0 ? Self.ease(tick-42, 37) : Self.ease(tick-Self.lastPlant, 34)
+            let folded = side < 0 ? Self.ease(tick-42, 37) : Self.ease(tick-Self.lastPlant, 30)
             let knee = chain.joint + (Point(side*0.114,0.951,-0.335)-chain.joint)*folded
             pair.append(Leg(knee: knee, ankle: chain.tip + (seated-chain.tip)*folded))
         }

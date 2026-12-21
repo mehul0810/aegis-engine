@@ -303,3 +303,38 @@ sampling, as the skin path already does. Entry points, vertex outputs and
 bindings are unchanged. ABI 15 still applies. Rebuild the optional library
 against the updated source and library pins. The whole-frame byte equality
 check remains the regression test.
+
+## ABI 16 and optional vertex interpolation
+
+A rigid snapshot can change mesh identifiers but cannot interpolate the
+geometry at a pose boundary. The [driver lab](../development/interaction-lab.md#hinged-driver-door)
+measured a 48.33 mm single-tick jump at a planted ankle with nearest-pose
+selection. For authored keyframes with common topology, the renderer now
+binds a second resident vertex buffer and blends positions and normals.
+This keeps the existing mesh and frame leases. It avoids per-tick mesh
+generation, uploads and a second draw for the same body.
+
+1. Author the same triangles in the same corner order with matching UVs
+   and material partitions. If each frame was indexed separately, call
+   `SceneMesh.alignedVertexFrames(_:)` on 2–32 poses. It preserves every
+   vertex split and rejects a union beyond the per-mesh vertex limit.
+   Authors remain responsible for semantic correspondence, avoiding
+   inversions and reviewing intermediate shapes.
+2. Register both meshes in the same renderer. Pass the next ID as
+   `vertexTarget` to `SceneRenderMesh(identifier:mesh:vertexTarget:)`.
+   Each source reads only its direct target. A segment uses source
+   materials and the larger endpoint radius for culling. Normal maps,
+   special surface responses and LOD selection on a blend source are
+   outside this path.
+3. Use `instance.blendingVertices(by: weight)` with a finite value in
+   0...1. Supply the displayed weight independently of the rigid pose
+   interpolation alpha. A nonzero weight needs a registered target.
+   The offline tracer and rigid reprojection path reject weighted instances.
+   No deformation motion vectors or temporal reconstruction are implied.
+
+The new `street_snapshot_vertex_blend` entry uses vertex slot 3 for the
+target and the previously unused origin W for the weight. Normal cancellation
+falls back to the source normal. Static pipelines and their bindings stay
+unchanged. Rebuild the optional library and manifest together with
+`Scripts/snapshot-metallib.py`. ABI 15 artifacts follow the existing
+source fallback policy. Required-artifact mode rejects stale bundles.

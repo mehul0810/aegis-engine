@@ -160,7 +160,7 @@ public struct SceneTemporalSample: Sendable {
     public init?(frame: TemporalHistoryFrameKey, surface: TemporalSurfaceIdentifier,
                  view: SceneRenderView, instance: SceneRenderInstance, alpha: Float,
                  objectPoint: SIMD3<Float>, jitter: SIMD2<Float>) {
-        guard frame.view == view.identifier, frame.worldOrigin == view.worldOrigin,
+        guard instance.vertexBlend == 0, frame.view == view.identifier, frame.worldOrigin == view.worldOrigin,
               surface.instance == instance.identifier, instance.isVisible(in: view),
               abs(jitter.x) <= 0.5, abs(jitter.y) <= 0.5,
               let camera = SceneSnapshotCameraMath.uniform(for: view, alpha: alpha),

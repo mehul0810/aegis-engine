@@ -507,6 +507,11 @@ class DemoArgumentsTest(unittest.TestCase):
         for row in recovery:
             self.assertEqual(int(row[3]), 1128)
             self.assertLess(int(row[5]), 10_000_000)
+        steps = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding step ")]
+        self.assertEqual(len(steps), 2)
+        for row in steps:
+            self.assertLessEqual(float(row[3]), 0.01)
+            self.assertLessEqual(float(row[5]), 0.01)
         support = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding support ")]
         self.assertEqual(len(support), 2)
         self.assertEqual(support[0], support[1])
@@ -514,7 +519,8 @@ class DemoArgumentsTest(unittest.TestCase):
             ground, seat, overlap = int(row[3]), int(row[5]), int(row[7])
             self.assertEqual(ground + seat - overlap, 97)
             self.assertGreaterEqual(overlap, 2)
-            self.assertLessEqual(float(row[9]), 0.025)
+            self.assertGreaterEqual(ground, 63)
+            self.assertLessEqual(float(row[9]), 0.01)
         soles = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding sole_error_m ")]
         self.assertEqual(len(soles), 2)
         for row in soles:
@@ -624,10 +630,36 @@ class DemoArgumentsTest(unittest.TestCase):
                 if flag == "--capture-door":
                     bodies = ["enter-lower", "enter-pivot", "exit-pivot", "exit-lower",
                               "enter-plant", "enter-seat", "exit-seat", "exit-plant"]
+                    expected.update(name + "-" + end + ".bgra" for name in ("enter-plant", "exit-plant")
+                                    for end in ("lower", "upper"))
                     expected.update(name + ".bgra" for name in bodies)
                     expected.update(name + "-control.bgra" for name in names + bodies)
                 self.assertEqual(set(frames), expected)
                 if flag == "--capture-door":
+                    blends = [line.split() for line in result.stdout.splitlines() if line.startswith("Vertex blend ")]
+                    self.assertEqual([row[2] for row in blends], ["enter-plant", "exit-plant"])
+                    self.assertTrue(all(int(row[4]) > 0 and int(row[6]) > 0 for row in blends))
+                    for row in blends:
+                        actual = memoryview(frames[row[2] + ".bgra"]).cast("I")
+                        for end, count in (("lower", row[4]), ("upper", row[6])):
+                            reference = memoryview(frames[row[2] + "-" + end + ".bgra"]).cast("I")
+                            self.assertEqual(sum(a != b for a,b in zip(actual, reference)), int(count))
+                    lines = result.stdout.splitlines()
+                    samples = [line.split() for line in lines if line.startswith("Plant sample ")]
+                    summary = next(line.split() for line in lines if line.startswith("Boarding support "))
+                    step = next(line.split() for line in lines if line.startswith("Boarding step "))
+                    self.assertEqual([int(row[2]) for row in samples], list(range(int(summary[3]))))
+                    self.assertGreaterEqual(len(samples), 63)
+                    points = [list(map(float, row[3:])) for row in samples]
+                    self.assertTrue(all(len(p) == 6 and all(map(math.isfinite, p)) for p in points))
+                    for start, reported in ((0, step[3]), (3, step[5])):
+                        peak = max(math.dist(a[start:start+3], b[start:start+3])
+                                   for a,b in zip(points, points[1:]))
+                        self.assertLessEqual(peak, 0.01)
+                        self.assertAlmostEqual(peak, float(reported), delta=0.000001)
+                    drift = max(math.hypot(p[0]+1.23, p[2]+0.234) for p in points)
+                    self.assertLessEqual(drift, 0.01)
+                    self.assertAlmostEqual(drift, float(summary[9]), delta=0.000001)
                     doors = [line.split() for line in result.stdout.splitlines() if line.startswith("Door frame ")]
                     self.assertEqual([row[2] for row in doors], names)
                     self.assertEqual(int(doors[0][4]), 0)

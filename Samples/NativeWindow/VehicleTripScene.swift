@@ -55,12 +55,22 @@ struct VehicleTripScene {
                 throw SnapshotLabSceneError.invalidFixture
             }
             guard let track = CoupeBoarding.track() else { throw SnapshotLabSceneError.invalidFixture }
+            let first = meshes.count
             path = track.frames
             for pose in track.poses {
                 var figure = HomeBuilder()
                 let head = figure.person(female: false, phase: 0, walking: false, swimming: false,
                                          greeting: false, driver: free, boarding: pose)
                 bends.append((try figure.append(to: &meshes), head, pose))
+            }
+            guard meshes.count-first == bends.count,
+                  let aligned = SceneMesh.alignedVertexFrames(meshes[first...].map(\.mesh)) else {
+                throw SnapshotLabSceneError.invalidFixture
+            }
+            for (i,mesh) in aligned.enumerated() {
+                let target = i+1 < aligned.count ? meshes[first+i+1].identifier : nil
+                meshes[first+i] = SceneRenderMesh(identifier: meshes[first+i].identifier,
+                                                  mesh: mesh, vertexTarget: target)
             }
             var panel = HomeBuilder()
             panel.parkedCoupe(glassOnly: false, includeWheels: false, part: .driverDoor)
@@ -96,7 +106,7 @@ struct VehicleTripScene {
     func snapshot(_ state: VehicleTrip.State, aspect: Float, frame: UInt64,
                   cabin: Bool = false, showCar: Bool = true, showWalker: Bool = true,
                   showDriver: Bool = true, neutral: Bool = false,
-                  fixRim: Bool = false, showGlass: Bool = true, inspectionYaw: Float? = nil) -> RenderSceneSnapshot? {
+                  fixRim: Bool = false, showGlass: Bool = true, inspectionYaw: Float? = nil, inspectionBlend: Float? = nil) -> RenderSceneSnapshot? {
         let up = SIMD3<Float>(0, 1, 0)
         let turn = simd_quatf(angle: inspectionYaw ?? state.yaw, axis: up)
         let car = state.car.transform
@@ -119,14 +129,16 @@ struct VehicleTripScene {
                                                           linearColor: [1, 0.94, 0.86], intensity: 3)!)
         else { return nil }
         var instances = [SceneRenderInstance]()
-        func add(_ ids: [ID], _ base: UInt64, _ center: SIMD3<Float>, _ rotation: simd_quatf, scale: Float = 1) -> Bool {
+        func add(_ ids: [ID], _ base: UInt64, _ center: SIMD3<Float>, _ rotation: simd_quatf, scale: Float = 1, blend: Float = 0) -> Bool {
             guard let world = WorldPosition(meters: SIMD3<Double>(center)),
                   let facing = SceneRenderOrientation(xyzw: rotation.vector),
                   let pose = SceneRenderPose(position: world, orientation: facing,
                                              scale: SIMD3(repeating: scale)) else { return false }
             for (index, id) in ids.enumerated() {
-                instances.append(.init(identifier: ID(rawValue: base + UInt64(index))!,
-                    entityIdentifier: ID(rawValue: base)!, meshIdentifier: id, previousPose: pose, currentPose: pose))
+                let instance = SceneRenderInstance(identifier: ID(rawValue: base + UInt64(index))!,
+                    entityIdentifier: ID(rawValue: base)!, meshIdentifier: id, previousPose: pose, currentPose: pose)
+                guard let blended = instance.blendingVertices(by: blend) else { return false }
+                instances.append(blended)
             }
             return true
         }
@@ -161,6 +173,7 @@ struct VehicleTripScene {
         var shadowFeet = state.feet
         if let tick = state.boardingTick {
             guard !bends.isEmpty else { return nil }
+            var weight: Float = 0
             let parts: [ID], head: HomeHeadAttachment
             let base: SIMD3<Float>, facing: simd_quatf, gaze: simd_quatf
             if tick < CoupeBoarding.approach {
@@ -182,10 +195,14 @@ struct VehicleTripScene {
             } else if tick < CoupeBoarding.reach {
                 let index = tick - CoupeBoarding.approach
                 let bend = bends[path[index].sample]
-                (parts,head) = (bend.parts,bend.head)
+                let next = bends[min(path[index].sample+1,bends.count-1)]
+                weight = path[index].weight
+                parts = bend.parts
+                head = HomeHeadAttachment(socket: path[index].mix(bend.head.socket,next.head.socket),
+                                          turn: 0, scale: bend.head.scale)
                 base = origin + chassisRotation.act(path[index].root)
                 facing = chassisRotation * simd_quatf(angle: path[index].yaw, axis: up)
-                gaze = facing * bend.pose.lean
+                gaze = facing * simd_slerp(bend.pose.lean, next.pose.lean, weight)
             } else {
                 let grip = seated[CoupeDriver.stops.count + CoupeBoarding.ticks - tick - 1]
                 (parts,head) = (grip.parts,grip.head)
@@ -195,7 +212,7 @@ struct VehicleTripScene {
             }
             shadowFeet = tick < CoupeBoarding.reach ? base : nil
             if showWalker || showDriver {
-                guard add(parts, 400, base, facing),
+                guard add(parts, 400, base, facing, blend: inspectionBlend ?? weight),
                       add([portrait], 500, base + facing.act(head.socket), gaze, scale: head.scale) else { return nil }
             }
         } else if showWalker, let feet = state.feet {

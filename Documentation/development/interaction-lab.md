@@ -79,7 +79,7 @@ takes the rim over 30 ticks. Exit runs this sequence backwards. The camera
 follows from outside. The original controller owns the capsule until the
 final clearance check. Cancellation retraces the poses before closing.
 
-This diagnostic uses 20 prebuilt bend poses along a 60 Hz path and two-bone leg reaches.
+This diagnostic uses 20 prebuilt bend poses with [vertex interpolation](../adr/0132-snapshot-metal-library-artifact.md#abi-16-and-optional-vertex-interpolation) along a 60 Hz path and two-bone leg reaches.
 It does not sweep the animated limbs against the cabin, simulate handle
 contact or door impacts, or offer a passenger-side fallback.
 
@@ -116,7 +116,14 @@ distance from center is 0.65–0.95 m.
 
 For all 97 bend samples in the reversible track, require continuous support
 at the trailing sole or the pelvis ring center. Allow 15 mm sole height error
-and 25 mm horizontal drift at the ankle projected onto the sole plane.
+and 10 mm horizontal drift at the ankle projected onto the sole plane.
+Keep ground support through bend tick 62. During ground support, limit
+both ankle and sole cap center displacement to 10 mm per tick in 3D.
+Compare each plant view with both endpoint meshes under the same root,
+camera and lighting. All three images must differ. The endpoint files
+use `-lower.bgra` and `-upper.bgra` after the plant view name. Each
+`Plant sample` line reports bend tick, ankle XYZ and sole cap center XYZ
+in chassis-local metres for the shared reversible track.
 The shoe can pivot around this point. The last approach step and the
 first bend samples must share the same stance mesh. The ring center must
 reach the central rectangle of the cushion top within 10 mm vertically

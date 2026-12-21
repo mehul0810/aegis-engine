@@ -15,13 +15,15 @@ public final class SceneSnapshotCameraIndex {
     private let hierarchy: SceneSnapshotVisibilityIndex
 
     init?(snapshot: RenderSceneSnapshot, view: SceneRenderView, renderer: SceneSnapshotRendererIdentity,
+          blendSources: Set<SceneRenderIdentifier> = [],
           meshBoundingRadii: [SceneRenderIdentifier: Double],
           lodGroups: [SceneRenderIdentifier: SceneSnapshotLODGroupConfiguration]) {
         guard snapshot.instances.count <= Self.maximumInstances else { return nil }
         var items: [SceneSnapshotVisibilityItem] = []
         items.reserveCapacity(snapshot.instances.count)
         for (index, instance) in snapshot.instances.enumerated() {
-            guard let pose = instance.pose(at: snapshot.interpolationAlpha),
+            guard instance.vertexBlend == 0 || blendSources.contains(instance.meshIdentifier),
+                  let pose = instance.pose(at: snapshot.interpolationAlpha),
                   let local = pose.localPosition(relativeTo: view.worldOrigin,
                                                  maximumAxisOffsetMeters: view.maximumAxisOffsetMeters),
                   let radius = lodGroups[instance.meshIdentifier]?.conservativeRadiusMeters

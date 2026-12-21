@@ -343,7 +343,7 @@ final class SnapshotInteractionLab {
 extension SnapshotInteractionLab {
     /// Check the mesh selected for each displayed tick, including repeated
     /// shapes between samples. These are geometric anchors, not load sensors.
-    private static func verifyBoardingSupport(poses: [CoupeBoarding], frames: [CoupeBoarding.Frame]) throws {
+    private static func verifyBoardingSupport(poses: [CoupeBoarding], frames: [CoupeBoarding.Frame], reportPlant: Bool) throws {
         typealias Point = SIMD3<Float>
         let pan = CoupeDriver.cushionCenter
         let half = CoupeDriver.cushionSize * 0.5
@@ -367,9 +367,11 @@ extension SnapshotInteractionLab {
         else { throw Failure.replayMismatch }
         var overlap = 0, plantedTicks = 0, seatedTicks = 0
         var maxDrift: Float = 0
+        var previous: (ankle: Point, sole: Point)?
+        var peakAnkle: Float = 0, peakSole: Float = 0
         for (tick,frame) in frames.enumerated() {
             let q = simd_quatf(angle: frame.yaw, axis: [0,1,0])
-            let ankle = frame.root + q.act(poses[frame.sample].legs[1].ankle)
+            let ankle = frame.root + q.act(frame.ankle(poses,leg: 1))
             let pelvis = frame.root + q.act([0,CoupeDriver.pelvisRing,0.02])
             let ground = planted(ankle)
             let seat = supported(pelvis)
@@ -377,18 +379,29 @@ extension SnapshotInteractionLab {
                   seatedTicks == 0 || seat, !ground || plantedTicks == tick
             else { throw Failure.replayMismatch }
             if ground {
+                let sole = ankle + q.act([0.008,-CoupeDriver.soleDepth,-0.062])
+                if reportPlant {
+                    print("Plant sample", tick, ankle.x, ankle.y, ankle.z, sole.x, sole.y, sole.z)
+                }
+                if let previous {
+                    peakAnkle = max(peakAnkle,simd_distance(previous.ankle,ankle))
+                    peakSole = max(peakSole,simd_distance(previous.sole,sole))
+                }
+                previous = (ankle,sole)
                 plantedTicks += 1
                 maxDrift = max(maxDrift,drift(ankle))
             }
             if seat { seatedTicks += 1 }
             if ground && seat { overlap += 1 }
         }
-        guard overlap >= 2 else { throw Failure.replayMismatch }
+        print("Boarding step ankle_m", peakAnkle, "sole_m", peakSole)
+        guard overlap >= 2, plantedTicks >= 63, maxDrift <= 0.01, peakAnkle <= 0.01, peakSole <= 0.01 else { throw Failure.replayMismatch }
         print("Boarding support ground", plantedTicks, "seat", seatedTicks, "overlap", overlap, "drift_m", maxDrift)
     }
 
     /// Same action mapping, pause handling and fixed clock as the native host.
-    static func driveReplay(controller: Bool, releaseStudy: Bool = false, doors: Bool = false) throws -> [VehicleTrip.State] {
+    static func driveReplay(controller: Bool, releaseStudy: Bool = false, doors: Bool = false,
+                            reportPlant: Bool = false) throws -> [VehicleTrip.State] {
         let trip = try VehicleTrip(doors: doors)
         let session = try SnapshotInteractionLab(route: .drive(trip))
         var trace = [VehicleTrip.State]()
@@ -445,20 +458,23 @@ extension SnapshotInteractionLab {
             guard !trip.state.door.active, !trip.state.driving else { throw Failure.replayMismatch }
             guard let track = CoupeBoarding.track(), CoupeBoarding(tick: -1) == nil, CoupeBoarding(tick: CoupeBoarding.bend+1) == nil
             else { throw Failure.replayMismatch }
-            try verifyBoardingSupport(poses: track.poses, frames: track.frames)
+            try verifyBoardingSupport(poses: track.poses, frames: track.frames, reportPlant: reportPlant)
             var crossing = 0
             var soleError: Float = 0
             for (tick,frame) in track.frames.enumerated() {
                 let pose = track.poses[frame.sample]
                 let q = simd_quatf(angle: frame.yaw, axis: [0,1,0])
-                let crown = frame.root + q.act(CoupeBoarding.hip + pose.lean.act([0,0.876,0]))
+                let next = track.poses[min(frame.sample+1,track.poses.count-1)]
+                let lean = simd_slerp(pose.lean, next.lean, frame.weight)
+                let crown = frame.root + q.act(CoupeBoarding.hip + lean.act([0,0.876,0]))
                 if (0.65...0.95).contains(abs(crown.x)) {
                     crossing += 1
                     guard crown.y <= 1.32 else { throw Failure.replayMismatch }
                 }
                 if tick <= 28 {
-                    for leg in pose.legs {
-                        soleError = max(soleError,abs(frame.root.y + leg.ankle.y - 0.094))
+                    for leg in pose.legs.indices {
+                        let ankle = frame.ankle(track.poses,leg: leg)
+                        soleError = max(soleError,abs(frame.root.y + ankle.y - CoupeDriver.soleDepth))
                     }
                 }
             }

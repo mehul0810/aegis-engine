@@ -14,6 +14,7 @@ private struct SnapshotMaterialPipelineKey: Hashable {
     enum Response { case standard, skin, glazing }
     let response: Response
     let tangentInput: Bool
+    let blendsVertices: Bool
 }
 
 /// A bounded opaque Metal renderer that consumes game-owned scene snapshots.
@@ -54,6 +55,7 @@ public final class SceneSnapshotRenderer {
 
     private struct MeshResources {
         let vertices: any MTLBuffer
+        let vertexTarget: SceneRenderIdentifier?
         let indices: any MTLBuffer
         let tangents: (any MTLBuffer)?
         let materials: [SceneMesh.MaterialHandle: MaterialResources]
@@ -80,6 +82,7 @@ public final class SceneSnapshotRenderer {
     private let budget: SceneSnapshotRendererBudget
     fileprivate let residencyLease: ResourceResidencyLease?
     private let meshes: [SceneRenderIdentifier: MeshResources]
+    private let blendSources: Set<SceneRenderIdentifier>
     private let meshIdentifiers: Set<SceneRenderIdentifier>
     private let submeshCounts: [SceneRenderIdentifier: Int]
     private let meshTriangleCounts: [SceneRenderIdentifier: Int]
@@ -179,9 +182,32 @@ public final class SceneSnapshotRenderer {
             }
             meshBounds[input.identifier] = Self.conservativeBoundingRadiusMeters(input.mesh)
         }
+        // Capture the unexpanded radii. A target may itself start a new
+        // segment, but one draw only reads the two adjacent vertex buffers.
+        let radii = meshBounds
+        let table = meshInputs.contains { $0.vertexTarget != nil }
+            ? Dictionary(uniqueKeysWithValues: meshInputs.map { ($0.identifier, $0) }) : [:]
+        var sources = Set<SceneRenderIdentifier>()
+        for input in meshInputs {
+            guard let id = input.vertexTarget else { continue }
+            guard let target = table[id] else { throw SceneSnapshotRendererError.unresolvedMesh(id.rawValue) }
+            guard id != input.identifier, case .standard = input.surface, case .standard = target.surface,
+                  !input.mesh.hasNormalMap, !target.mesh.hasNormalMap,
+                  input.mesh.indices == target.mesh.indices, input.mesh.submeshes == target.mesh.submeshes,
+                  input.mesh.vertices.count == target.mesh.vertices.count,
+                  zip(input.mesh.vertices, target.mesh.vertices).allSatisfy({ $0.uv == $1.uv })
+            else { throw SceneSnapshotRendererError.invalidPose }
+            sources.insert(input.identifier)
+            meshBounds[input.identifier] = max(radii[input.identifier]!, radii[id]!)
+        }
+        blendSources = sources
         let resolvedLODGroups = try SceneSnapshotLODGroupConfiguration.resolve(
             lodGroupInputs, meshBounds: meshBounds
         )
+
+        for group in lodGroupInputs where group.levels.contains(where: { sources.contains($0.meshIdentifier) }) {
+            throw SceneSnapshotRendererError.invalidLODConfiguration
+        }
 
         guard let textureCount = Self.textureObjectCount(meshInputs),
               textureCount <= budget.maximumTextures else {
@@ -349,7 +375,8 @@ public final class SceneSnapshotRenderer {
                 case .glazing: response = .glazing
                 default: response = .standard
                 }
-                let key = SnapshotMaterialPipelineKey(kind: kind, response: response, tangentInput: hasTangents)
+                let key = SnapshotMaterialPipelineKey(kind: kind, response: response, tangentInput: hasTangents,
+                                                      blendsVertices: meshInput.vertexTarget != nil)
                 if pipelines[key] == nil {
                     guard let library else { throw SceneSnapshotRendererError.resourceAllocation }
                     pipelines[key] = try Self.makePipeline(device: device, library: library,
@@ -401,7 +428,7 @@ public final class SceneSnapshotRenderer {
             }
 
             resourcesByIdentifier[meshInput.identifier] = MeshResources(
-                vertices: vertexBuffer, indices: indexBuffer, tangents: tangentBuffer,
+                vertices: vertexBuffer, vertexTarget: meshInput.vertexTarget, indices: indexBuffer, tangents: tangentBuffer,
                 materials: materialResources, submeshes: mesh.submeshes, hasTangents: hasTangents, surface: meshInput.surface
             )
         }
@@ -452,7 +479,7 @@ public final class SceneSnapshotRenderer {
         guard snapshot.instances.count <= budget.maximumInstances,
               let view = snapshot.views.first(where: { $0.identifier == viewIdentifier }) else { return nil }
         return SceneSnapshotCameraIndex(snapshot: snapshot, view: view, renderer: frameIdentity,
-                                        meshBoundingRadii: meshBoundingRadii, lodGroups: lodGroups)
+                                        blendSources: blendSources, meshBoundingRadii: meshBoundingRadii, lodGroups: lodGroups)
     }
 
     /// Encodes one view. Multiple views may use separate command buffers or separate encoders
@@ -544,7 +571,7 @@ public final class SceneSnapshotRenderer {
             snapshot: snapshot, viewIdentifier: viewIdentifier, layerMask: layerMask,
             resolvedMeshIdentifiers: meshIdentifiers, submeshCounts: submeshCounts,
             maximumInstances: budget.maximumInstances, maximumDrawCalls: budget.maximumDrawCalls,
-            lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
+            blendSources: blendSources, lodGroups: lodGroups, maximumProjectedErrorPixels: maximumProjectedErrorPixels,
             lodPolicy: policy, previousSelections: previousLOD,
             meshBoundingRadii: meshBoundingRadii,
             cameraFrustumCullingEnabled: cameraFrustumCullingEnabled,
@@ -682,7 +709,11 @@ public final class SceneSnapshotRenderer {
             if mesh.isShell { drawSheets(sheets.prefix(beforeShell)) }
             encoder.setVertexBuffer(mesh.vertices, offset: 0, index: 0)
             encoder.setVertexBuffer(frameBuffer, offset: 0, index: 1)
-            if let tangents = mesh.tangents { encoder.setVertexBuffer(tangents, offset: 0, index: 3) }
+            if let target = mesh.vertexTarget {
+                encoder.setVertexBuffer(meshes[target]!.vertices, offset: 0, index: 3)
+            } else if let tangents = mesh.tangents {
+                encoder.setVertexBuffer(tangents, offset: 0, index: 3)
+            }
 
             for submesh in mesh.submeshes {
                 let material = mesh.materials[submesh.material]!
@@ -914,7 +945,8 @@ public final class SceneSnapshotRenderer {
     private static func makePipeline(device: any MTLDevice, library: any MTLLibrary,
                                      color: MTLPixelFormat,
                                      key: SnapshotMaterialPipelineKey) throws -> any MTLRenderPipelineState {
-        let vertexName = key.tangentInput ? "street_snapshot_vertex_tangent" : "street_snapshot_vertex"
+        let vertexName = key.blendsVertices ? "street_snapshot_vertex_blend"
+            : key.tangentInput ? "street_snapshot_vertex_tangent" : "street_snapshot_vertex"
         let fragmentName: String
         switch key.kind {
         case .legacy:
