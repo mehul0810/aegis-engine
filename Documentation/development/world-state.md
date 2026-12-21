@@ -85,11 +85,49 @@ over the entire gap. Use the new grid and budget for replanning. A new
 search may defer movement even if a previously loaded path was available.
 Apply the game's explicit migration policy when older pages have no observations.
 
-Pages with knowledge use V3 (`AEGWLD03`). The header adds one observer count
+Pages with knowledge and no activity records use V3 (`AEGWLD03`). The header adds one observer count
 after pending count. Following deltas and events, each observer stores entity,
 space, decision tick, capacity, lifetime in ticks and observation count.
 Each observation stores ID, signed x and y, sense (0 sight or 1 hearing),
 observation tick and IEEE 754 binary64 strength bits. Both collections use
 strictly increasing ID order. A maximum of 14 observers with 32 observations
-each brings the largest page to 63,192 bytes. Empty knowledge maps emit V2.
+each brings the largest page to 63,192 bytes. Without either section the writer emits V2.
 Earlier readers cannot open V3. See [ADR 0226](../adr/0226-dormant-observations.md).
+
+## Interrupted activities and directed relationships
+
+Use one stable identity for each actor and target throughout the lifetime
+of a page. Register the actor with `set` first. Targets can be outside the
+region. Resolve the target again before applying consequences. Neither
+a relationship nor an active goal is a new observation.
+
+```swift
+let accepted = try page.beginActivity(for: actor, id: serial, goal: goalID, target: contact)
+let travelling = try page.advanceActivity(accepted)
+try page.save(to: store)
+```
+
+After reopening, read `page.actorStates[actor]?.activity`. Interpret its
+step with the same game schema and replan from current observations.
+Pass the exact token to `advanceActivity` or `finishActivity`. Finishing
+with a signed relationship value replaces the directed value to that
+target. Omitting it ends the task without changing relationships. Stage
+changes on a copy when an event must commit with completion. Discard the
+copy on failure. Publish to storage before external effects. Delivery to
+other stores or processes has no exactly-once guarantee.
+
+IDs are positive and strictly increasing per actor. Goal zero is reserved.
+Tokens include region, actor, ID, goal, target and step. After rollback,
+discard callbacks from the abandoned timeline. The page cannot distinguish
+two copies of the same token. Keep one serialized owner per region.
+
+V4 (`AEGWLD04`) adds an actor count after the observer count, which may now
+be zero. After the V3 sections, write 1–14 actors in ascending ID order.
+Each record contains actor ID, last activity ID, goal, target, step and
+relationship count. An inactive record keeps its last ID with zero goal,
+target and step. Append up to seven pairs of target ID and signed value in
+strictly increasing target order. Capacity refusal preserves the active
+task. Use `forgetRelationship` only for game-approved eviction. Completed
+actors retain their slots to reject replay. Partition additional identities
+into separate pages. Maximum payload is 65,440 bytes. Readers predating V4
+cannot consume this opt-in format. See [ADR 0228](../adr/0228-actor-progress.md).

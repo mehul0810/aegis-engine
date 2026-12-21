@@ -155,6 +155,23 @@ final class WorldStatePageTests: XCTestCase {
             try page.save(to: store)
             XCTAssertEqual(try store.load()?.count, 63_192)
             XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), page)
+            var full = page
+            for actor: UInt64 in (1...14).reversed() {
+                for id: UInt64 in 1...7 {
+                    let task = try full.beginActivity(for: actor, id: id, goal: 1, target: 8 - id)
+                    try full.finishActivity(task, relationship: Int64(id))
+                }
+            }
+            XCTAssertThrowsError(try full.beginActivity(for: 15, id: 1, goal: 1, target: 1))
+            let extra = try full.beginActivity(for: 1, id: 8, goal: 1, target: 8)
+            let before = full
+            XCTAssertThrowsError(try full.finishActivity(extra, relationship: 8))
+            XCTAssertEqual(full, before)
+            try full.forgetRelationship(for: 1, target: 7)
+            try full.finishActivity(extra, relationship: 8)
+            try full.save(to: store)
+            XCTAssertEqual(try store.load()?.count, 65_440)
+            XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), full)
             for id in Array(page.knowledge.keys) { try page.setKnowledge(nil, for: id) }
             try page.save(to: store)
             XCTAssertTrue(try XCTUnwrap(store.load()).starts(with: "AEGWLD02".utf8))
@@ -171,6 +188,63 @@ final class WorldStatePageTests: XCTestCase {
                 var bad = valid
                 bad[index] = value
                 let bytes = payload("AEGWLD03", bad)
+                try store.save(bytes, validate: { _ in })
+                XCTAssertThrowsError(try WorldStatePage.load(from: store, region: 9))
+                XCTAssertThrowsError(try fixture().save(to: store))
+                XCTAssertEqual(try store.load(), bytes)
+            }
+        }
+    }
+
+    func testActivityProgressAndRelationshipCommitOnceAcrossRestart() throws {
+        try withStore { store, _ in
+            var page = try fixture()
+            XCTAssertThrowsError(try page.beginActivity(for: 3, id: 1, goal: 1, target: 8))
+            XCTAssertThrowsError(try page.beginActivity(for: 1, id: 1, goal: 0, target: 8))
+            let first = try page.beginActivity(for: 1, id: 1, goal: 9, target: .max)
+            XCTAssertThrowsError(try page.beginActivity(for: 1, id: 2, goal: 9, target: 8))
+            let second = try page.advanceActivity(first)
+            try page.save(to: store)
+            var loaded = try XCTUnwrap(WorldStatePage.load(from: store, region: 9))
+            XCTAssertEqual(loaded.actorStates[1]?.activity, second)
+            XCTAssertThrowsError(try loaded.finishActivity(first, relationship: 7))
+            XCTAssertThrowsError(try loaded.advanceActivity(first))
+            var other = WorldStatePage(region: 8, tick: 0)
+            try other.set(entity: 1, cell: 2, value: 1)
+            let different = try other.beginActivity(for: 1, id: 1, goal: 9, target: .max)
+            XCTAssertThrowsError(try loaded.finishActivity(other.advanceActivity(different)))
+            XCTAssertEqual(loaded, page)
+            try loaded.finishActivity(second, relationship: .min)
+            XCTAssertThrowsError(try loaded.save(to: store) { throw WorldStatePage.Failure.invalid })
+            XCTAssertEqual(try WorldStatePage.load(from: store, region: 9), page)
+            try loaded.save(to: store)
+            var restored = try XCTUnwrap(WorldStatePage.load(from: store, region: 9))
+            XCTAssertEqual(restored.actorStates[1]?.relationships, [.max: .min])
+            XCTAssertThrowsError(try restored.finishActivity(second, relationship: 0))
+            XCTAssertThrowsError(try restored.beginActivity(for: 1, id: 1, goal: 9, target: .max))
+            XCTAssertEqual(restored, loaded)
+            let cancelled = try restored.beginActivity(for: 1, id: 2, goal: 9, target: .max)
+            try restored.finishActivity(cancelled)
+            XCTAssertEqual(restored.actorStates[1]?.relationships, [.max: .min])
+        }
+    }
+
+    func testMalformedActivityPagesRejectWithoutReplacement() throws {
+        // Header, one delta, one active actor and two directed relationships.
+        let valid: [UInt64] = [9, 5, 1, 0, 0, 0, 1, 1, 2, 3, 1, 7, 1, 4, 2, 2, 4, 0, 6, 1]
+        var cases = [Array(valid.dropLast()), Array(valid.prefix(12)), valid + [0]]
+        for (index, value): (Int, UInt64) in [(6, 0), (6, .max), (10, 9), (11, 0),
+            (12, 0), (15, .max), (18, 4), (18, 2)] {
+            var bad = valid
+            bad[index] = value
+            cases.append(bad)
+        }
+        var duplicate = valid + Array(valid.dropFirst(10))
+        duplicate[6] = 2
+        cases.append(duplicate)
+        for words in cases {
+            try withStore { store, _ in
+                let bytes = payload("AEGWLD04", words)
                 try store.save(bytes, validate: { _ in })
                 XCTAssertThrowsError(try WorldStatePage.load(from: store, region: 9))
                 XCTAssertThrowsError(try fixture().save(to: store))

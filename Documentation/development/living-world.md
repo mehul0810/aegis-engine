@@ -80,8 +80,9 @@ limits are 32 unit-cost actions and 256 states including the start, at most
 An empty plan means success. Exhaustion returns no partial plan and says
 nothing about reachability. Retrying with unchanged inputs and limits makes
 no progress. The caller budgets searches across actors, validates effects
-and replans from current observations. This does not persist task cursors,
-model relationships or qualify population-scale scheduling.
+and replans from current observations. The planner keeps no durable cursor
+or relationships. The [world page](world-state.md) owns those records.
+Population-scale scheduling remains unqualified.
 
 ### Sharing navigation work
 
@@ -143,3 +144,25 @@ excluding the result comparison. For this local diagnostic manually check each
 trial p95 below 10 ms and the whole probe below 64 MiB peak RSS. These
 limits catch gross regressions. They do not establish frame headroom,
 scene-scale pathfinding capacity or a production hardware profile.
+
+### Interrupted and completed saves
+
+The standard record above captures the walker after accepting a call and
+before resuming the approach. The actor starts step 1 on hearing the call,
+then advances to step 2 when replanning after shelter. Departure cancels
+the task. A confirmed contact commits a relationship and queues a reply
+in one staged page. The reply is delivered at tick 12.
+
+To exercise a fresh process after delivery, use the same demo and disposable
+parent from the first example.
+
+```sh
+"$demo" --living-world-check --record-resolved "$work/resolved" &&
+"$demo" --living-world-check --restore "$work/resolved"
+```
+
+The resolved page must match continuous execution. At tick 13, the actor
+hears two fresh calls. Prior cooperation gives contact 4 priority. Clearing
+only that relationship on a copy must select contact 6. The numeric rule
+belongs to this sample. Earlier V3 saves retain their original response
+without introducing a relationship. V2 has no call. Restore is read-only.

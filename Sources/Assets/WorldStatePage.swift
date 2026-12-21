@@ -37,6 +37,71 @@ public struct WorldStatePage: Equatable, Sendable {
     public private(set) var lastIssuedID: UInt64 = 0
     public private(set) var knowledge: [UInt64: NPCDecision.Knowledge] = [:]
 
+    /// A game-defined goal and its durable progress. Keep this token to reject
+    /// late callbacks from a previous step, actor or activity.
+    public struct Activity: Equatable, Sendable {
+        public let region: UInt64
+        public let actor: UInt64
+        public let id: UInt64
+        public let goal: UInt64
+        public let target: UInt64
+        public let step: UInt64
+    }
+
+    public struct ActorState: Equatable, Sendable {
+        public fileprivate(set) var lastActivityID: UInt64
+        public fileprivate(set) var activity: Activity?
+        public fileprivate(set) var relationships: [UInt64: Int64] = [:]
+    }
+
+    public static let maximumActorStates = 14
+    public static let maximumRelationshipsPerActor = 7
+    public private(set) var actorStates: [UInt64: ActorState] = [:]
+
+    /// IDs increase per actor. A target may be dormant or outside this page.
+    /// Resolve its identity and availability in the game before acting.
+    @discardableResult
+    public mutating func beginActivity(for actor: UInt64, id: UInt64, goal: UInt64,
+                                       target: UInt64) throws -> Activity {
+        let old = actorStates[actor]
+        guard deltas[actor] != nil, goal != 0, old?.activity == nil,
+              id > (old?.lastActivityID ?? 0) else { throw Failure.invalid }
+        guard old != nil || actorStates.count < Self.maximumActorStates else { throw Failure.capacity }
+        let task = Activity(region: region, actor: actor, id: id, goal: goal, target: target, step: 0)
+        actorStates[actor] = ActorState(lastActivityID: id, activity: task,
+                                       relationships: old?.relationships ?? [:])
+        return task
+    }
+
+    @discardableResult
+    public mutating func advanceActivity(_ expected: Activity) throws -> Activity {
+        guard actorStates[expected.actor]?.activity == expected, expected.step < UInt64.max
+        else { throw Failure.invalid }
+        let next = Activity(region: region, actor: expected.actor, id: expected.id, goal: expected.goal,
+                            target: expected.target, step: expected.step + 1)
+        actorStates[expected.actor]?.activity = next
+        return next
+    }
+
+    /// End once, optionally replacing the directed relationship to this
+    /// target with a game-computed value. Cancellation leaves it unchanged.
+    public mutating func finishActivity(_ expected: Activity, relationship: Int64? = nil) throws {
+        guard var state = actorStates[expected.actor], state.activity == expected else { throw Failure.invalid }
+        if let relationship {
+            guard state.relationships[expected.target] != nil ||
+                  state.relationships.count < Self.maximumRelationshipsPerActor else { throw Failure.capacity }
+            state.relationships[expected.target] = relationship
+        }
+        state.activity = nil
+        actorStates[expected.actor] = state
+    }
+
+    /// The game selects eviction explicitly. Never silently drop a relationship.
+    public mutating func forgetRelationship(for actor: UInt64, target: UInt64) throws {
+        guard actorStates[actor]?.relationships[target] != nil else { throw Failure.invalid }
+        actorStates[actor]?.relationships[target] = nil
+    }
+
     public init(region: UInt64, tick: UInt64) {
         self.region = region
         self.tick = tick
@@ -118,8 +183,10 @@ public struct WorldStatePage: Equatable, Sendable {
     private static let v2 = Data("AEGWLD02".utf8)
     private static let v3 = Data("AEGWLD03".utf8)
 
+    private static let v4 = Data("AEGWLD04".utf8)
+
     private func encoded() -> Data {
-        var bytes = knowledge.isEmpty ? Self.v2 : Self.v3
+        var bytes = actorStates.isEmpty ? (knowledge.isEmpty ? Self.v2 : Self.v3) : Self.v4
         func write(_ word: UInt64) {
             withUnsafeBytes(of: word.bigEndian) { bytes.append(contentsOf: $0) }
         }
@@ -128,7 +195,8 @@ public struct WorldStatePage: Equatable, Sendable {
         write(UInt64(deltas.count))
         write(lastIssuedID)
         write(UInt64(pending.count))
-        if !knowledge.isEmpty { write(UInt64(knowledge.count)) }
+        if !knowledge.isEmpty || !actorStates.isEmpty { write(UInt64(knowledge.count)) }
+        if !actorStates.isEmpty { write(UInt64(actorStates.count)) }
         for (id, delta) in deltas.sorted(by: { $0.key < $1.key }) {
             write(id)
             write(delta.cell)
@@ -156,13 +224,26 @@ public struct WorldStatePage: Equatable, Sendable {
                 write(item.strength.bitPattern)
             }
         }
+        for (actor, state) in actorStates.sorted(by: { $0.key < $1.key }) {
+            write(actor)
+            write(state.lastActivityID)
+            write(state.activity?.goal ?? 0)
+            write(state.activity?.target ?? 0)
+            write(state.activity?.step ?? 0)
+            write(UInt64(state.relationships.count))
+            for (target, value) in state.relationships.sorted(by: { $0.key < $1.key }) {
+                write(target)
+                write(UInt64(bitPattern: value))
+            }
+        }
         return bytes
     }
 
     private static func decode(_ bytes: Data, region: UInt64) throws -> Self {
         let legacy = bytes.starts(with: v1)
-        let hasKnowledge = bytes.starts(with: v3)
-        let header = legacy ? 32 : (hasKnowledge ? 56 : 48)
+        let hasActors = bytes.starts(with: v4)
+        let hasKnowledge = hasActors || bytes.starts(with: v3)
+        let header = hasActors ? 64 : (legacy ? 32 : (hasKnowledge ? 56 : 48))
         guard (legacy || hasKnowledge || bytes.starts(with: v2)), bytes.count >= header else { throw Failure.invalid }
         var offset = bytes.startIndex + 8
         func read() -> UInt64 {
@@ -175,8 +256,10 @@ public struct WorldStatePage: Equatable, Sendable {
         page.lastIssuedID = legacy ? 0 : read()
         let events = legacy ? 0 : read()
         let observers = hasKnowledge ? read() : 0
+        let actors = hasActors ? read() : 0
         guard entities <= UInt64(maximumDeltas), events <= UInt64(maximumPending),
-              !hasKnowledge || (1...UInt64(maximumObservers)).contains(observers),
+              observers <= UInt64(maximumObservers), !hasKnowledge || hasActors || observers > 0,
+              !hasActors || (1...UInt64(maximumActorStates)).contains(actors),
               bytes.count >= header + Int(entities) * 24 + Int(events) * 32 else { throw Failure.invalid }
         var previous: UInt64?
         for _ in 0..<entities {
@@ -213,6 +296,26 @@ public struct WorldStatePage: Equatable, Sendable {
             guard let state = NPCDecision.Knowledge(space: space, tick: tick, capacity: Int(capacity),
                                                     memoryTicks: age, observations: items) else { throw Failure.invalid }
             page.knowledge[entity] = state
+        }
+        previous = nil
+        for _ in 0..<actors {
+            guard bytes.endIndex - offset >= 48 else { throw Failure.invalid }
+            let actor = read(), id = read(), goal = read(), target = read(), step = read(), count = read()
+            guard page.deltas[actor] != nil, previous.map({ $0 < actor }) ?? true, id > 0,
+                  goal != 0 || (target == 0 && step == 0),
+                  count <= UInt64(maximumRelationshipsPerActor), bytes.endIndex - offset >= Int(count) * 16
+            else { throw Failure.invalid }
+            previous = actor
+            let task = goal == 0 ? nil : Activity(region: region, actor: actor, id: id, goal: goal, target: target, step: step)
+            var state = ActorState(lastActivityID: id, activity: task)
+            var priorTarget: UInt64?
+            for _ in 0..<count {
+                let key = read()
+                guard priorTarget.map({ $0 < key }) ?? true else { throw Failure.invalid }
+                priorTarget = key
+                state.relationships[key] = Int64(bitPattern: read())
+            }
+            page.actorStates[actor] = state
         }
         guard offset == bytes.endIndex else { throw Failure.invalid }
         return page

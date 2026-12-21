@@ -138,6 +138,7 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertIn("24 checkpoints", result.stdout)
                     self.assertIn("5 spatial cues", result.stdout)
                     self.assertIn("4 dormant events", result.stdout)
+                    self.assertIn("next contact 4 (control 6)", result.stdout)
                     self.assertIn("1 remembered call, 1 acknowledgement, departed call dismissed", result.stdout)
                     self.assertIn("1 recovered load, 3 vehicle yield ticks", result.stdout)
                 else:
@@ -156,6 +157,15 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertEqual(files[0].read_bytes(), original[:-1])
             files[0].write_bytes(original)
             check("--restore", 0)
+
+            page = Path(folder) / "resolved"
+            check("--record-resolved", 0)
+            completed = next(page.iterdir())
+            resolved = completed.read_bytes()
+            self.assertNotEqual(resolved, original)
+            check("--record-resolved", 1)
+            check("--restore", 0)
+            self.assertEqual(completed.read_bytes(), resolved)
 
     def replay_process(self, code, *args):
         result = subprocess.run([DEMO, *args], capture_output=True, text=True, timeout=20)

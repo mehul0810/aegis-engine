@@ -136,7 +136,7 @@ enum LivingWorldCheck {
         guard roster.members == [.init(id: 1, cell: walker.cell)] else { throw Failure.state }
     }
 
-    private static func simulate(reverse: Bool) throws -> ([ReplayStateCheckpoint], WorldStatePage, NPCDecision) {
+    private static func simulate(reverse: Bool, trackActivity: Bool = true) throws -> ([ReplayStateCheckpoint], WorldStatePage, NPCDecision) {
         let cells = try path()
         guard let initial = NPCDecision(memoryCapacity: 2, memoryTicks: 10, sightRadius: 6, cosHalfFOV: 0),
               let grid = NPCNavigationGrid(revision: 1, width: 6, height: 1,
@@ -180,6 +180,8 @@ enum LivingWorldCheck {
             sounded.append(cue.id)
         }
         _ = try contacts.subscribe(.gameplay) { confirmed.append($0.id) }
+        var page = WorldStatePage(region: 1, tick: 1)
+        try page.set(entity: 1, cell: cells[0], value: 0)
         var observations = [ReplayStateCheckpoint]()
         for tick: UInt64 in 1...8 {
             // A call for help precedes the storm. A stronger occluded stimulus
@@ -213,6 +215,10 @@ enum LivingWorldCheck {
                   perception.route == (tick <= 2 ? .deferred : .unavailable)
             else { throw Failure.state }
             if tick == 1 {
+                if trackActivity, let call = perception.attention {
+                    let task = try page.beginActivity(for: 1, id: tick, goal: Response.resolved, target: call.id)
+                    try page.advanceActivity(task)
+                }
                 guard report.decisions[2]?.route == .deferred else { throw Failure.route }
             } else if tick == 2 {
                 vehicleCleared = report.decisions[2]?.route == .path([[2, 0], [3, 0]])
@@ -263,7 +269,7 @@ enum LivingWorldCheck {
               observations.suffix(3).first?.value == 2,
               track.marks(relativeTo: base, maximumAxisOffsetMeters: 8)?.map(\.contactID) == [6, 7]
         else { throw Failure.state }
-        var page = WorldStatePage(region: 1, tick: 8)
+        try page.advance(to: 8, maximumEvents: 1) { _, _ in throw Failure.state }
         try page.set(entity: 1, cell: cells[progress], value: Int64(progress))
         try page.set(entity: 3, cell: 3, value: 1)
         try page.enqueue(id: 1, tick: 10, entity: 3, value: 0)
@@ -293,11 +299,17 @@ enum LivingWorldCheck {
               let grid = NPCNavigationGrid(revision: 2, width: 6, height: 1,
                                            walkable: Array(repeating: true, count: 6), blockers: [])
         else { throw Failure.setup }
+        let task = page.actorStates[1]?.activity
+        guard page.actorStates[1] == nil || task != nil else { return }
+        if let task {
+            guard task.goal == Response.resolved, task.step == 1 else { throw Failure.state }
+        }
+        let requestedID = task?.target ?? 4
         func decide(_ agent: inout NPCDecision, available: Bool) throws -> NPCDecision.Result {
             try agent.advance(tick: 9, observer: [x, 0], facing: [-1, 0], stimuli: [], grid: grid,
                 routeExpansionBudget: 6, hasLineOfSight: { _, _ in false },
                 utility: { memory, age in
-                    available && memory.id == 4 ? memory.strength / Double(age + 1) : 0
+                    available && memory.id == requestedID ? memory.strength / Double(age + 1) : 0
                 })
         }
         var cancelled = mind
@@ -308,7 +320,10 @@ enum LivingWorldCheck {
               page.pending.last?.value == Int64(steps[1].x) else { throw Failure.route }
         guard case let .plan(actions) = Response.planner.plan(known: Response.heard, goal: Response.checked),
               actions.first == Response.approach else { throw Failure.state }
-        try page.enqueue(id: 3, tick: 11, entity: 1, value: Int64(steps[2].x))
+        var staged = page
+        if let task { try staged.advanceActivity(task) }
+        try staged.enqueue(id: 3, tick: 11, entity: 1, value: Int64(steps[2].x))
+        page = staged
     }
 
     /// Recheck the contact at arrival. The original call alone is insufficient.
@@ -316,6 +331,11 @@ enum LivingWorldCheck {
         guard page.tick == 11, page.pending.isEmpty, let walker = page.deltas[1],
               let request = page.knowledge[1]?.observations.first,
               walker.value == Int64(request.cell.x) else { return }
+        let task = page.actorStates[1]?.activity
+        guard page.actorStates[1] == nil || task != nil else { return }
+        if let task {
+            guard task.goal == Response.resolved, task.target == request.id, task.step == 2 else { throw Failure.state }
+        }
         var facts = Response.heard | Response.arrived
         guard Response.planner.plan(known: facts, goal: Response.checked) == .plan([Response.inspect])
         else { throw Failure.state }
@@ -331,15 +351,36 @@ enum LivingWorldCheck {
         case .plan([Response.dismiss]):
             // This fixture has a single remembered call. Drop only its actor's record.
             guard page.knowledge[1]?.observations.count == 1 else { throw Failure.state }
+            if let task { try page.finishActivity(task) }
             try page.setKnowledge(nil, for: 1)
             return
         default: throw Failure.state
         }
-        try page.enqueue(id: 4, tick: 12, entity: request.id, value: 1)
+        // Publish the promise to reply and its social consequence together.
+        var staged = page
+        try staged.enqueue(id: 4, tick: 12, entity: request.id, value: 1)
+        if let task { try staged.finishActivity(task, relationship: 1) }
+        page = staged
+    }
+
+    /// A later decision receives two new calls. Prior cooperation influences
+    /// priority but does not create evidence of a new call.
+    private static func nextContact(_ page: WorldStatePage) throws -> UInt64? {
+        guard let known = page.knowledge[1],
+              var mind = NPCDecision(resuming: known, in: page.region, through: page.tick,
+                                     sightRadius: 6, cosHalfFOV: 0) else { throw Failure.state }
+        let result = try mind.advance(tick: 13, observer: [3, 0], facing: [1, 0], stimuli: [
+            .init(id: 4, cell: [2, 0], visible: false, hearingRadius: 2, strength: 0.5),
+            .init(id: 6, cell: [4, 0], visible: false, hearingRadius: 2, strength: 0.75)
+        ], grid: nil, routeExpansionBudget: 0, hasLineOfSight: { _, _ in false },
+           utility: { memory, _ in
+               page.actorStates[1]?.relationships[memory.id] == 1 ? 1 : memory.strength
+           })
+        return result.attention?.id
     }
 
     static func run(_ arguments: [String]) throws {
-        guard arguments.isEmpty || (arguments.count == 2 && ["--record", "--restore"].contains(arguments[0])
+        guard arguments.isEmpty || (arguments.count == 2 && ["--record", "--record-resolved", "--restore"].contains(arguments[0])
             && !arguments[1].isEmpty && !arguments[1].hasPrefix("-")) else { throw DemoArgumentsError.usage }
         let (trace, original, live) = try simulate(reverse: false)
         let (other, replay, reversedMind) = try simulate(reverse: true)
@@ -350,16 +391,30 @@ enum LivingWorldCheck {
         var page = original
         try page.setKnowledge(retained, for: 1)
         try page.set(entity: 4, cell: 2, value: 0)
+        var resolved: WorldStatePage?
         if !arguments.isEmpty {
             let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
             if arguments[0] == "--record" {
                 guard mkdir(directory.path, 0o700) == 0 else { throw Failure.storage }
                 try page.save(to: CheckpointStore(directory: directory))
-            } else {
+            } else if arguments[0] == "--restore" {
                 guard let saved = try WorldStatePage.load(from: CheckpointStore(directory: directory), region: 1)
                 else { throw Failure.storage }
-                guard saved == page || saved == original else { throw Failure.storage }
-                page = saved
+                if saved.tick == 12 {
+                    resolved = saved
+                } else {
+                    if saved.actorStates.isEmpty {
+                        var legacy = try simulate(reverse: false, trackActivity: false).1
+                        if !saved.knowledge.isEmpty {
+                            try legacy.setKnowledge(retained, for: 1)
+                            try legacy.set(entity: 4, cell: 2, value: 0)
+                        }
+                        guard saved == legacy else { throw Failure.storage }
+                    } else {
+                        guard saved == page else { throw Failure.storage }
+                    }
+                    page = saved
+                }
             }
         }
         let route = try path()
@@ -407,11 +462,21 @@ enum LivingWorldCheck {
             try acknowledge(&incomplete)
             guard incomplete == before else { throw Failure.state }
 
+            if let task = page.actorStates[1]?.activity {
+                var cancelled = page
+                try cancelled.finishActivity(task)
+                let afterCancellation = cancelled
+                try acknowledge(&cancelled)
+                guard cancelled == afterCancellation, cancelled.knowledge[1] == known,
+                      cancelled.pending.isEmpty, cancelled.actorStates[1]?.relationships.isEmpty == true
+                else { throw Failure.state }
+            }
             var departed = page
             try departed.set(entity: 4, cell: 3, value: 0)
             try acknowledge(&departed)
             try acknowledge(&departed)
-            guard departed.pending.isEmpty, departed.knowledge[1] == nil else { throw Failure.state }
+            guard departed.pending.isEmpty, departed.knowledge[1] == nil,
+                  departed.actorStates[1]?.activity == nil, departed.actorStates[1]?.relationships[4] == nil else { throw Failure.state }
             try acknowledge(&continuous)
             try acknowledge(&page)
             try acknowledge(&page)
@@ -425,9 +490,27 @@ enum LivingWorldCheck {
               try page.advanceEntities(to: 12, maximumEvents: 1, apply: resume),
               page.deltas[4]?.value == (page.knowledge.isEmpty ? nil : 1),
               page == continuous, page.deltas[3]?.value == 0, page.deltas[1] == .init(cell: 2, value: 3) else { throw Failure.state }
+        if let resolved {
+            guard resolved == page else { throw Failure.storage }
+            page = resolved
+        }
+        if arguments.first == "--record-resolved" {
+            let directory = URL(fileURLWithPath: arguments[1], isDirectory: true)
+            guard mkdir(directory.path, 0o700) == 0 else { throw Failure.storage }
+            try page.save(to: CheckpointStore(directory: directory))
+        }
+        var social = ""
+        if !page.actorStates.isEmpty {
+            guard page.actorStates[1]?.activity == nil, page.actorStates[1]?.relationships == [4: 1],
+                  try nextContact(page) == 4 else { throw Failure.state }
+            var unknown = page
+            try unknown.forgetRelationship(for: 1, target: 4)
+            guard try nextContact(unknown) == 6 else { throw Failure.state }
+            social = ", next contact 4 (control 6)"
+        }
         _ = try path(continuing: page)
         let count = page.lastIssuedID
         let report = page.knowledge.isEmpty ? "legacy route" : "1 remembered call, 1 acknowledgement, departed call dismissed"
-        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, \(report).")
+        print("Living world check passed. 4 sectors, 3 resident, 1 recovered load, 3 vehicle yield ticks, 24 checkpoints, 2 sheltered steps, \(count) dormant events, 5 spatial cues, \(report)\(social).")
     }
 }
