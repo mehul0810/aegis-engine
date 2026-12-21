@@ -555,8 +555,12 @@ struct RigMotion {
             let center = stance.target + stance.orientation.act([0,-0.08,0.042])
             let hip = Bone.hips.rawValue
             let source = locals[hip]
+            // The pivot and sidestep already transfer weight across the pelvis.
+            // Measure the blended take rather than assuming full clip weight.
+            let lateral = player.index == Motion.sidestep.rawValue || player.index == Motion.turn.rawValue
+                ? source.translation.x - rig.joints[hip].restLocal.translation.x : 0
             guard let shift = body.sample(fitted)?.weightShift(toward: center, swingPhase: swing.swingPhase,
-                                                               maximumMetres: 0.045),
+                maximumMetres: 0.045, authoredOffset: yaw.act(Self.x * lateral)),
                   let moved = Skeleton.Transform(translation: source.translation + yaw.inverse.act(shift),
                                                  rotationXYZW: source.rotationXYZW)
             else { throw RenderError.badCommand("Invalid weight transfer") }

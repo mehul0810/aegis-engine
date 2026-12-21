@@ -72,6 +72,28 @@ final class SkeletalBodyTests: XCTestCase {
         XCTAssertEqual(shift(0.5), peak)
     }
 
+    func testAuthoredTravelOnlyOffsetsTheAlignedPartOfWeightTransfer() throws {
+        let skeleton = try rig()
+        let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
+        let target: SIMD3<Float> = [4.75,10,4]
+        let full = try XCTUnwrap(sample.weightShift(toward: target, swingPhase: 0.5, maximumMetres: 0.045))
+        func remaining(_ offset: SIMD3<Float>, phase: Float = 0.5) -> SIMD3<Float>? {
+            sample.weightShift(toward: target, swingPhase: phase, maximumMetres: 0.045, authoredOffset: offset)
+        }
+        XCTAssertEqual(remaining(.zero), full)
+        XCTAssertEqual(remaining(-full), full)
+        XCTAssertEqual(remaining([full.z,1,-full.x]), full)
+        XCTAssertEqual(remaining(full * 0.5), full * 0.5)
+        XCTAssertEqual(remaining(full), .zero)
+        XCTAssertEqual(remaining(full * 2), .zero)
+        XCTAssertEqual(remaining(-full, phase: 0), .zero)
+        XCTAssertEqual(remaining(full, phase: 1), .zero)
+        XCTAssertNil(remaining([.infinity,0,0]))
+        XCTAssertNil(remaining([0,.nan,0]))
+        XCTAssertNil(remaining(.zero, phase: -1))
+        XCTAssertEqual(remaining(.zero), full)
+    }
+
     func testExtrapolatedSupportUsesVelocityAndLegLengthWithoutMovingThePose() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))

@@ -1026,8 +1026,8 @@ class DemoArgumentsTest(unittest.TestCase):
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_weight_shift_refits_contacts_without_changing_root(self):
-        def take(*flags):
-            command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs", "--volume", *flags]
+        def take(*flags, course="stairs"):
+            command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", course, "--volume", *flags]
             proc = subprocess.run(command, capture_output=True, text=True, timeout=90)
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
             return json.loads(proc.stdout)
@@ -1061,6 +1061,9 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertLessEqual(shared["stanceDrift"], 0.002)
                 self.assertLessEqual(shared["handError"], 0.003)
                 moving = [take["movingSupport"] for take in (control, shifted, shared)]
+                for assisted in moving[1:]:
+                    self.assertGreaterEqual(assisted["minimumMargin"], moving[0]["minimumMargin"])
+                    self.assertLessEqual(assisted["meanExcursion"], moving[0]["meanExcursion"])
                 for report in moving:
                     self.assertEqual(report["ticks"], 576)
                     self.assertTrue(1 <= report["minimumTick"] <= report["ticks"])
@@ -1077,6 +1080,11 @@ class DemoArgumentsTest(unittest.TestCase):
                     self.assertEqual(shared_pose, shared["poseSHA256"])
                     self.assertEqual(moving, normal_moving)
             self.assertEqual(*poses)
+        # The longer rig can regress on level turns even when stairs pass.
+        level = take("--long-legs", course="level")["movingSupport"]
+        assisted = take("--long-legs", "--weight-shift", course="level")["movingSupport"]
+        self.assertLessEqual(assisted["meanExcursion"], level["meanExcursion"])
+        self.assertGreaterEqual(assisted["minimumMargin"], level["minimumMargin"])
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_double_support_keeps_downhill_sole_planted(self):

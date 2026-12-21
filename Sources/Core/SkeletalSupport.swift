@@ -47,6 +47,22 @@ extension SkeletalBody.Sample {
         return SIMD3<Float>(offset * (scale * pulse * pulse))
     }
 
+    /// Supplemental shift when a clip already supplies lateral translation.
+    /// The authored offset is relative to the neutral pelvis, in the same
+    /// frame as the target. Credit only travel along the requested direction.
+    /// Never reverse the request or amplify it to fight opposing motion.
+    public func weightShift(toward target: SIMD3<Float>, swingPhase: Float,
+                            maximumMetres: Float, authoredOffset: SIMD3<Float>) -> SIMD3<Float>? {
+        guard authoredOffset.x.isFinite, authoredOffset.y.isFinite, authoredOffset.z.isFinite,
+              let requested = weightShift(toward: target, swingPhase: swingPhase, maximumMetres: maximumMetres)
+        else { return nil }
+        let displacement = SIMD3<Double>(requested)
+        let squared = simd_length_squared(displacement)
+        guard squared > 0 else { return .zero }
+        let credit = simd_dot(SIMD3<Double>(authoredOffset), displacement) / squared
+        return SIMD3<Float>(displacement * (1 - min(1, max(0, credit))))
+    }
+
     /// Signed distance in metres from the projected centre of mass to the
     /// convex hull of the active contacts. Positive inside, negative outside.
     /// Contacts must share this sample's Y-up, local metre frame. Supply

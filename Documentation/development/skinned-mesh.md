@@ -1049,6 +1049,15 @@ phase in 0...1. A zero cap disables transfer. Nonfinite inputs, a negative
 cap or a phase outside that interval return nil. The correction approaches
 the cap smoothly and fades to zero with zero slope at both endpoints.
 
+For a take with lateral pelvis motion, the overload with
+`authoredOffset:` accepts the current blended displacement from neutral
+in the same coordinate frame as the stance target. It subtracts only
+the component along the requested shift. Orthogonal or opposing movement
+does not increase the request, and a fully supplied shift returns zero.
+Pass the displacement of the current pose, not a frame-to-frame velocity.
+The lab uses this overload on its turn and sidestep, rotating the local lateral
+offset by the current root heading before evaluating the correction.
+
 The lab measures the fitted pose, aims toward the centre of the planted
 boot and converts the displacement to the pelvis parent's frame. It
 applies at most 45 mm to the authored pelvis and refits both legs once.
@@ -1061,6 +1070,8 @@ support area across all single-foot frames, counting inside frames as
 zero. The stair regression requires at least 10% improvement over the
 matched control, no worse minimum margin, zero rejected shifts, identical
 root and contact counts, and the existing contact and continuity limits.
+Both assisted stair modes must also keep the mean and peak extrapolated
+excursions at or below the unassisted values at both playback speeds.
 `maximumPelvisShift` is in metres. This is kinematic assistance only.
 No force or dynamic balance model is implied.
 
