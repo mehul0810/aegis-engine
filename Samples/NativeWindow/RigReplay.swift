@@ -99,8 +99,10 @@ struct RigMeasurements: Encodable {
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
             && massStep <= 0.09 && landmarkError <= 0.00001 && bindingP99MS <= 0.25
             && (gripCheck?.passed ?? true)
-            && vertices <= 4096 && indices <= 12288 && joints <= 24 && keys <= (extended ? 2048 : 1024)
-            && logicalSkinBytes <= 2 * 1024 * 1024 && paletteBytes <= 1536
+            && vertices <= 4096 && indices <= 12288 && keys <= (extended ? 2048 : 1024)
+            && logicalSkinBytes <= 2 * 1024 * 1024
+            && (gripCheck?.opposition == nil ? (joints <= 24 && paletteBytes <= 1536)
+                                             : (joints == 26 && paletteBytes == 1664))
     }
 
     private static func error(_ ankle: simd_float4x4, sole: V, anchor: SIMD4<Float>) -> Float {
@@ -454,7 +456,8 @@ extension RigLab {
         result.curb = lab.initial.curb
         result.logicalSkinBytes = probe.logicalBufferBytes
         result.gripCheck = lab.initial.grip.map {
-            RigGripCheck(size: $0.rawValue, cup: lab.initial.cup == nil ? nil : RigCupCheck())
+            RigGripCheck(size: $0.size.rawValue, opposition: $0.opposed ? .init() : nil,
+                         cup: lab.initial.cup == nil ? nil : RigCupCheck())
         }
         result.vertices = binding.mesh.vertices.count
         result.indices = binding.mesh.indices.count
@@ -653,7 +656,7 @@ extension RigLab {
             if current.grip != nil, i == 394 * stride {
                 // Keep the wrist, object and cameras fixed. Open just the four digits.
                 var locals = current.pose.locals
-                for j in RigGrip.start..<locals.count { locals[j] = current.rig.joints[j].restLocal }
+                for j in RigGrip.start..<RigGrip.thumb { locals[j] = current.rig.joints[j].restLocal }
                 let target = current.gripCenter
                 let closeOffset = current.cup == nil ? SIMD3<Float>(0.21,0.14,0.14) : SIMD3<Float>(-0.06,0.15,0.35)
                 guard let open = current.rig.pose(localTransforms: locals),
@@ -663,6 +666,13 @@ extension RigLab {
                 let control = try draw(0, override: open).0
                 let detail = try draw(1, view: close).0
                 let openDetail = try draw(2, override: open, view: close).0
+                if current.grip?.opposed == true {
+                    var released = current.pose.locals
+                    for j in RigGrip.thumb..<released.count { released[j] = current.rig.joints[j].restLocal }
+                    guard let thumb = current.rig.pose(localTransforms: released) else { throw RenderError.resources }
+                    let reference = try draw(0, override: thumb, view: close).0
+                    result.gripCheck?.opposition?.closePixels = changedPixels(detail, reference)
+                }
                 if current.cup != nil {
                     guard let hidden = BoxSceneSnapshot(eye: close.eye, target: close.target, boxes: close.boxes,
                         meshPlacements: close.meshPlacements?.filter { $0.actorID != RigCup.actor })

@@ -866,10 +866,17 @@ class DemoArgumentsTest(unittest.TestCase):
     def test_rig_cup_pickup_and_interruption(self):
         self.check_grip(cup=True)
 
-    def check_grip(self, cup):
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_thumb_opposition(self):
+        for cup in (False, True):
+            self.check_grip(cup=cup, opposed=True)
+
+    def check_grip(self, cup, opposed=False):
         for size in ("small", "large"):
             command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "level", "--grip", size]
             flags = ["--study", "--cup"] if cup else ["--study"]
+            if opposed:
+                flags.append("--opposition")
             hashes = set()
             for slow in (False, True):
                 args = [*command, *flags] + (["--fixed", "--slow"] if slow else [])
@@ -883,6 +890,17 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertGreaterEqual(grip["closingLead"], 0.2)
                 self.assertGreaterEqual(grip["openingLead"], 0.2)
                 self.assertGreaterEqual(grip["relaxedSpread"], 0.008)
+                self.assertEqual(report["joints"], 26 if opposed else 24)
+                self.assertEqual(report["paletteBytes"], 1664 if opposed else 1536)
+                self.assertLessEqual(report["logicalSkinBytes"], 2 * 1024 * 1024)
+                if opposed:
+                    thumb = grip["opposition"]
+                    self.assertEqual(thumb["contacts"], grip["heldSamples"])
+                    self.assertLessEqual(thumb["padError"], 0.001)
+                    self.assertGreaterEqual(thumb["releaseClearance"], 0.015)
+                    self.assertGreaterEqual(thumb["closePixels"], 50)
+                else:
+                    self.assertNotIn("opposition", grip)
                 if cup:
                     carried = grip["cup"]
                     self.assertEqual(carried["attachedTicks"], 21)
@@ -1208,6 +1226,8 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--cup", "--study"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--opposition"],
+                 ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "large", "--study", "--opposition", "--opposition"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small", "--cup", "--cup", "--study"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "unknown", "--study"],
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--grip", "small"],

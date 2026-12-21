@@ -247,7 +247,8 @@ struct RigMotion {
         }
         try grip?.append(to: &joints)
         let id: UInt64 = (longLegs ? 14081 : 14080) + (secondary ? 4 : (performance ? 2 : 0))
-        guard let skeleton = Skeleton(id: grip.map { $0 == .small ? 14100 : 14101 } ?? id, joints: joints, maximumJoints: 24) else { throw RenderError.resources }
+        guard let skeleton = Skeleton(id: grip?.skeletonID ?? id, joints: joints,
+                                      maximumJoints: grip?.opposed == true ? 26 : 24) else { throw RenderError.resources }
         return skeleton
     }
 

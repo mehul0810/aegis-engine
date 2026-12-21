@@ -4,14 +4,22 @@ import simd
 
 /// Original level-course fixture. The vertical bar turns about an offset
 /// spindle. Its near face touches the palm and its far face meets four pads.
-enum RigGrip: String {
-    case small, large
+struct RigGrip {
+    enum Size: String { case small, large }
+    let size: Size
+    let opposed: Bool
+    var skeletonID: UInt64 { (size == .small ? 14100 : 14101) + (opposed ? 2 : 0) }
     typealias V = SIMD3<Float>
-    var scale: Float { self == .small ? 0.95 : 1.05 }
+    var scale: Float { size == .small ? 0.95 : 1.05 }
     var radius: Float { 0.0085 * scale }
     var palm: V { [-0.020,-0.088,0.018] }
     static let half: Float = 0.015
     static let start = RigMotion.Bone.allCases.count
+    static let thumb = start + 8
+    var thumbBase: V { [-0.010,-0.018,0.051*scale] }
+    var thumbLink: V { [-0.040,-0.005,0] }
+    var thumbPad: V { [-0.017,-0.030,0] }
+    var thumbGoal: V { [-0.036,-0.073,thumbBase.z] }
     static let axis = V(0,1,0)
     func base(_ i: Int) -> V { [0,-0.08,0.018 + (Float(i)-1.5)*0.020*scale] }
     func upper(_ i: Int) -> Float { [0.039,0.040,0.039,0.038][i] * scale }
@@ -24,6 +32,13 @@ enum RigGrip: String {
             let j = joints.count
             guard let a = Skeleton.Transform(translation: base(i)),
                   let b = Skeleton.Transform(translation: [0,-upper(i),0]) else { throw RenderError.resources }
+            joints.append(.init(id: UInt32(j), parentIndex: RigMotion.Bone.rightHand.rawValue, restLocal: a))
+            joints.append(.init(id: UInt32(j+1), parentIndex: j, restLocal: b))
+        }
+        if opposed {
+            let j = Self.thumb
+            guard joints.count == j, let a = Skeleton.Transform(translation: thumbBase),
+                  let b = Skeleton.Transform(translation: thumbLink) else { throw RenderError.resources }
             joints.append(.init(id: UInt32(j), parentIndex: RigMotion.Bone.rightHand.rawValue, restLocal: a))
             joints.append(.init(id: UInt32(j+1), parentIndex: j, restLocal: b))
         }
@@ -62,7 +77,7 @@ enum RigGrip: String {
     func close(_ pose: Skeleton.Pose, rig: Skeleton, tick: Float) throws -> Skeleton.Pose {
         let weight = closure(tick)
         if weight == 0 { return pose }
-        let targets = try (0..<4).map { i in
+        var targets = try (0..<4).map { i in
             guard let target = Skeleton.DigitContact(distal: Self.start+2*i+1, pad: [-radius,-lower(i),0],
                 goal: goal(i), bendDirection: [1,0,0], maximumAngles: [0.6,1.65])
             else { throw RenderError.resources }
@@ -70,6 +85,11 @@ enum RigGrip: String {
             // endpoint. The index trails during curl and leads during opening.
             let bias = (1.5-Float(i))*0.36
             return (contact: target, weight: weight + bias*weight*(1-weight))
+        }
+        if opposed {
+            guard let thumb = Skeleton.DigitContact(distal: Self.thumb+1, pad: thumbPad, goal: thumbGoal,
+                bendDirection: [-1,0,0], maximumAngles: [0.6,1.0]) else { throw RenderError.resources }
+            targets.append((thumb, weight))
         }
         guard let result = rig.blendingDigits(pose, palm: RigMotion.Bone.rightHand.rawValue,
                                                contacts: targets, toleranceMetres: 0.001)
@@ -81,7 +101,14 @@ enum RigGrip: String {
 /// Compare the Metal skin output against the rendered bar, including the
 /// sign convention of the box shader, independently of the hand solver.
 struct RigGripCheck: Encodable {
+    struct Opposition: Encodable {
+        var padError: Float = 0
+        var releaseClearance: Float = 0
+        var contacts = 0
+        var closePixels = 0
+    }
     let size: String
+    var opposition: Opposition?
     var cup: RigCupCheck?
     var heldSamples = 0
     var maximumPadError: Float = 0
@@ -97,7 +124,11 @@ struct RigGripCheck: Encodable {
     var released = false
 
     var passed: Bool {
-        closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&
+        if let thumb = opposition {
+            guard thumb.contacts == heldSamples, thumb.padError <= 0.001,
+                  thumb.releaseClearance >= 0.015, thumb.closePixels >= 50 else { return false }
+        }
+        return closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&
         heldSamples >= 22 && maximumPadError <= 0.001 && maximumPalmError <= 0.001 &&
         maximumPenetration <= 0.001 && maximumTipStretch <= 0.0001 &&
         maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && (cup?.passed ?? (turnRadians >= 0.349)) && released
@@ -117,6 +148,7 @@ struct RigGripCheck: Encodable {
         let holding = (382...403).contains(motion.sampleTime)
         var pads = [Int: SIMD3<Float>]()
         var tips = [Int: SIMD3<Float>]()
+        var thumbTip: SIMD3<Float>?
         var palm = false
         for i in binding.influences.indices {
             let row = binding.influences[i]
@@ -140,7 +172,13 @@ struct RigGripCheck: Encodable {
             // u=3/4,v=0 on each closed ring is the authored pad vertex.
             let vertex = binding.mesh.vertices[i]
             let pad = vertex.uv == SIMD2<Float>(0.75,0)
-            if digit {
+            if index >= RigGrip.thumb {
+                guard grip.opposed, index == RigGrip.thumb + 1 else { throw RenderError.resources }
+                if vertex.normal == SIMD3<Float>(0,-1,0) {
+                    guard thumbTip == nil else { throw RenderError.badCommand("Duplicate thumb pad") }
+                    thumbTip = local
+                }
+            } else if digit {
                 let n = (index - RigGrip.start)/2
                 guard (0..<4).contains(n) else { throw RenderError.resources }
                 if vertex.normal == SIMD3<Float>(0,-1,0) { tips[n] = local }
@@ -155,6 +193,16 @@ struct RigGripCheck: Encodable {
                 palm = true
                 maximumPalmError = max(maximumPalmError, simd_distance(local, [0,0,-bar.size.z/2]))
             }
+        }
+        if grip.opposed {
+            guard let tip = thumbTip, var thumb = opposition else { throw RenderError.badCommand("Missing thumb pad") }
+            if holding {
+                let target = SIMD3<Float>(-bar.size.x/2, 0.051*grip.scale-0.018, 0.001)
+                thumb.padError = max(thumb.padError,simd_distance(tip,target))
+                thumb.contacts += 1
+            }
+            if motion.sampleTime == 415 { thumb.releaseClearance = -tip.x - bar.size.x/2 }
+            opposition = thumb
         }
         for n in 0..<4 {
             guard let a = pads[n], let b = tips[n] else { throw RenderError.badCommand("Missing grip pads") }

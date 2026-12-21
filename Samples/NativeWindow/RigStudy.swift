@@ -114,7 +114,10 @@ struct RigStudy {
                 let tangent = unit(b - a)
                 let up = point(t, min(1,v+dv)) - point(t, max(0,v-dv))
                 var normal = unit(simd_cross(tangent, up))
-                if j == 0, tip != nil { normal = unit(normal + V(0,-0.65,0)) }
+                if j == 0, tip != nil {
+                    let tilt = V(0,-0.65,0)
+                    normal = unit(normal + (tilt - tangent*simd_dot(tilt,tangent)))
+                }
                 vertices.append(.init(position: point(t,v) + V(0,lift,0), normal: normal,
                                       uv: [u,v], tangent: SIMD4(tangent,1)))
                 var joint = bone.rawValue, parent = bone.rawValue
@@ -218,13 +221,25 @@ struct RigStudy {
             }
             influences[cap] = influences[first]
         }
-        // The rigid thumb broadens into the palm. Bury its open root
-        // inside the same rigid surface on both hand sizes.
+        // Keep the buried ring on the palm for both thumb profiles.
         let scale = grip.scale
-        let tip = wrist + V(-0.047,-0.072,0.047*scale)
+        let tip = wrist + (grip.opposed ? grip.thumbBase + grip.thumbLink + grip.thumbPad : V(-0.047,-0.072,0.047*scale))
         let sides = 6
+        let first = influences.count
         try patch(.skin, .rightHand, sides, 5, closed: true, tip: tip) { u,v in
             let a = 2 * Float.pi * u
+            if grip.opposed {
+                let joint = grip.thumbBase + grip.thumbLink
+                let root = V(0,-0.003,0.019*scale)
+                let center = v <= 0.4 ? joint + grip.thumbPad*(0.88*(1-v/0.4))
+                    : joint + (root-joint)*((v-0.4)/0.6)
+                let radius = (0.006 + 0.005*min(1,5*v) + 0.005*v)*scale
+                // Orient the distal rings across the thumb instead of slicing
+                // the tip obliquely in the wrist plane.
+                let across = simd_normalize(V(-grip.thumbPad.y,grip.thumbPad.x,0))
+                let axis = simd_mix(across, V(1,0,0), V(repeating: RigMotion.ease((v-0.2)/0.4)))
+                return wrist + center + radius*(axis*sin(a) + V(0,0,cos(a)))
+            }
             let root = RigMotion.ease((v-0.42)/0.58)
             let radius = (0.006 + 0.004*min(1,5*v) + 0.006*root)*scale
             let x = -0.046*(1-v) - 0.006*sin(.pi*v)
@@ -232,6 +247,19 @@ struct RigStudy {
             return wrist + V(x + radius*sin(a), -0.068 + 0.065*v, z + radius*cos(a))
         }
         let end = vertices.count - 1 // exclude the tip
+        if grip.opposed {
+            let base = UInt16(RigGrip.thumb)
+            let hand = UInt16(Bone.rightHand.rawValue)
+            for i in first..<(end-sides-1) {
+                let row = (i-first)/(sides+1)
+                let distal: Float = row < 2 ? 1 : (row == 2 ? 0.5 : 0)
+                let palmWeight: Float = row == 4 ? 0.6 : 0
+                guard let skin = SkinBinding.Influences(jointIndices: [base+1,base,hand,0],
+                    weights: [distal,1-distal-palmWeight,palmWeight,0]) else { throw RenderError.resources }
+                influences[i] = skin
+            }
+            influences[end] = influences[first]
+        }
         try Self.checkRim((end-sides-1)..<end, inside: palm, vertices: vertices, indices: indices)
     }
 

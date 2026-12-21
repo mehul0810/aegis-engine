@@ -210,10 +210,34 @@ frame. The following limits are diagnostic regression criteria.
 | Digit fit and blend CPU p99 during active curl | 0.25 ms |
 | Pixels changing above three RGB code values when only fingers open at tick 394 | At least 500 close and 3 in the route camera |
 
-The unchanged 24-joint and 2 MiB logical skin limits apply. These checks
+The standard grip keeps its 24-joint, 1,536-byte palette and 2 MiB logical
+skin limits. These checks
 sample vertices and poses. They cannot rule out triangle intersections
 between samples, certify anatomical limits or establish grasp forces or
 physical display performance. The default rotating bar stays loaded.
+
+### Five-digit grip
+
+Add `--opposition` after `--study` to exercise a two-link right thumb
+on the rotating handle or cup. The existing four-finger command retains
+its rigid thumb. Both paths use the same contact solver and event timing.
+
+```sh
+demo=.build/release/aegis-demo
+"$demo" --rig-clip-check --locomotion --course level --grip small --study --opposition
+"$demo" --rig-clip-check --locomotion --course level --grip large --study --opposition --cup --slow --fixed
+python3 -B Scripts/test-demo-arguments.py "$demo" --with-metal -k test_rig_thumb_opposition
+```
+
+This separate fixture uses exactly 26 joints and a 1,664-byte palette.
+It retains the same mesh, logical skin, motion, timing and penetration
+limits. The thumb base and distal rotations are limited to 0.6 and 1.0
+radians from rest. Require the Metal-deformed thumb tip within 1 mm of
+its anchor on the opposite face for every hold sample. At tick 394,
+opening only the thumb must change at least 50 close-view pixels.
+At tick 415 the tip must clear the handle plane by at least 15 mm.
+This measures one point at release. It does not certify thumb volume,
+finger-to-finger clearance or continuous collision.
 
 ### Cup pickup and interrupted reaches
 
