@@ -1,12 +1,70 @@
 // Standalone single-threaded fault control. Never replace hooks in a running host.
 #include <Jolt/Jolt.h>
+#include <Jolt/Core/Factory.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <AegisPhysicsBridge.h>
 #include <cstdio>
 #include <memory>
 #include <new>
 
+template<class T>
+static bool rejectsOwnerChange(T &hook, T replacement, AegisPhysicsWorld *source, uint64_t body) {
+    const auto original = hook;
+    int32_t created = -1, cloned = -1;
+    uint64_t output = 123;
+    hook = replacement;
+    auto *other = aegis_physics_create(1, {}, &created);
+    auto *copy = aegis_physics_clone(source, &body, &output, 1, &cloned);
+    const bool untouched = hook == replacement;
+    hook = original;
+    const bool rejected = !other && !copy && created == AEGIS_PHYSICS_WORLD_CREATE_FAILED
+        && cloned == AEGIS_PHYSICS_WORLD_CREATE_FAILED && output == 123;
+    if (other) aegis_physics_destroy(other);
+    if (copy) aegis_physics_destroy(copy);
+    return untouched && rejected;
+}
+
+// Forward to the real allocator so even a regression admitting a world
+// cannot pair incompatible allocation and deallocation functions.
+template<class R, class... Args>
+static bool rejectsReplacement(R (*&hook)(Args...), AegisPhysicsWorld *source, uint64_t body) {
+    // Free and AlignedFree share a signature. Refresh the target each time.
+    static R (*original)(Args...);
+    original = hook;
+    static unsigned calls = 0;
+    calls = 0;
+    const auto replacement = +[](Args... args) -> R {
+        ++calls;
+        return original(args...);
+    };
+    return rejectsOwnerChange(hook, replacement, source, body) && calls == 0;
+}
+
+static bool ownershipAdmission() {
+    using World = std::unique_ptr<AegisPhysicsWorld, decltype(&aegis_physics_destroy)>;
+    int32_t result = 0;
+    World source(aegis_physics_create(1, {}, &result), aegis_physics_destroy);
+    if (!source) return false;
+    const auto body = aegis_physics_add_sphere(source.get(), {3, 0, 0}, 0.5f, 1, 1, 0.5f, 0);
+    JPH::Factory foreign;
+    if (!body || !rejectsOwnerChange(JPH::Factory::sInstance, &foreign, source.get(), body)
+        || !rejectsReplacement(JPH::Allocate, source.get(), body)
+        || !rejectsReplacement(JPH::Reallocate, source.get(), body)
+        || !rejectsReplacement(JPH::Free, source.get(), body)
+        || !rejectsReplacement(JPH::AlignedAllocate, source.get(), body)
+        || !rejectsReplacement(JPH::AlignedFree, source.get(), body)) return false;
+    uint64_t mapped = 0;
+    World copy(aegis_physics_clone(source.get(), &body, &mapped, 1, &result), aegis_physics_destroy);
+    AegisPhysicsTransform transform{};
+    return copy && result == AEGIS_PHYSICS_WORLD_CREATE_OK && mapped && mapped != body
+        && aegis_physics_transform(copy.get(), mapped, &transform) && transform.position.x == 3
+        && aegis_physics_transform(source.get(), body, &transform) && transform.position.x == 3
+        && !aegis_physics_step(source.get(), 1.0f / 60);
+}
+
 int main() {
+    if (!ownershipAdmission()) return 8;
+    std::puts("Displaced factory and five allocator hooks refused creation and cloning, restored ownership succeeded");
     int32_t result = 0;
     std::unique_ptr<AegisPhysicsWorld, decltype(&aegis_physics_destroy)> world(
         aegis_physics_create(1, {}, &result), aegis_physics_destroy);

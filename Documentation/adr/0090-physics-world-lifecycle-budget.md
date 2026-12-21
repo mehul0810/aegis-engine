@@ -82,8 +82,18 @@ a world slot and surfaces as `PhysicsError.simulationFailed`.
 Registration mutates global dispatch tables. On a thrown failure, subsequent
 creates in the process continue to fail. Discard the process and correct the
 configuration before starting a fresh host. Other libraries must not mutate
-Jolt global state while the bridge is active. Factory displacement detected
-at a subsequent create rejects that create.
+Jolt global state while the bridge is active. After installing the defaults,
+the bridge records the factory and the five allocation, reallocation and
+release function pointers. Every create and clone checks these identities
+before taking a native slot. A mismatch returns the existing creation
+failure without calling the replacement or publishing a clone mapping.
+The bridge never reinstalls hooks over another owner's values.
+
+This admission check assumes exclusive ownership. It cannot synchronize
+with concurrent foreign writes, detect a change reversed between checks,
+or protect objects already in use when another library takes over. Treat
+unexpected ownership loss as a host configuration failure and restart
+with a single Jolt owner. Do not attempt live hook repair.
 
 The [isolated test](../../Scripts/test-jolt-registration.cpp) uses the pinned
 headers with substitute registration functions. Run each case in a fresh
@@ -93,6 +103,14 @@ native snapshot route. The controls cover mismatch, foreign ownership,
 throwing setup, partial registration and repeated admission. They do not
 exercise genuine memory exhaustion. Internal Jolt allocations, fatal solver
 scratch exhaustion and invalid native frees remain outside recovery.
+
+After a release build, run `bash Scripts/test-jolt-admission.sh .build/release`.
+The [linked test](../../Scripts/test-jolt-character-admission.cpp) temporarily
+substitutes a foreign factory and then one forwarding function at a time
+in a single-threaded process. It checks all six changes against creation and cloning, then
+restores the originals to verify source state, clone mapping and stepping.
+Restoration is safe in this fixture because the replacements forward to
+the original allocator and no simulation runs during substitution.
 
 ## Capsule character admission
 
