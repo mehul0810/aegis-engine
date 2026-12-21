@@ -126,6 +126,7 @@ extension RoomRoute {
         }
         print("Room capsule 120 matched ticks, eighth body refused before native allocation, two scratch refusals recovered at \(grant) bytes, dense floor refused and removed, two combined tick retries at \(tickGrant) bytes")
         print("Room pair 120 matched ticks, one metre spacing within 1 mm, second capsule refusal recovered")
+        try Self.checkRoomDecisions(floor: floor, indices: floorIndices)
     }
 
     // A temporary fine collision mesh in the spare slot. Keep the original

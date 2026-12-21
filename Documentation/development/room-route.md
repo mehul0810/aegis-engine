@@ -65,6 +65,21 @@ display quality, throughput or default renderer change follows from this check.
    within 1 mm throughout. Keep the floor's shared triangle indices so its
    internal diagonal does not create a false ridge.
    Native exhaustion and fatal paths remain untested.
+
+   **NPC movement (#82).** On the same floor, feed [staged decisions](living-world.md#sharing-navigation-work)
+   to the two controllers at 60 Hz. Use at most two searches and 30 cell
+   expansions per tick. Require a heard target and a route through the
+   crossing. The peer hears a separate cue for an unreachable cell and
+   acts on memory when that cell is reserved for it. Require a new route
+   around the reservation, loss of sight behind the peer and loss of
+   sight of a lower-priority exterior stimulus behind the actual wall,
+   a detour while the peer occupies the cell and a stationary tick with the
+   navigation grid unloaded. Require both goals within 240 ticks,
+   at least 0.6 m between centres and arrival within 1 mm of cell centres.
+   Replay with a one-byte grant deficit at the initial sound and the
+   reservation change. Compare every accepted decision report and both capsule
+   states to uninterrupted playback. The sample owns cell scale, routing
+   policy and stimuli. This check has no NPC rendering or crowd-scale claim.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the
    interior readback. Disabled means zero contribution. GI is outside scope.

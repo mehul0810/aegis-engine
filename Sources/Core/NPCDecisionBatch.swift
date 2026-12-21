@@ -38,6 +38,22 @@ public struct NPCDecisionBatch: Sendable {
         input: (UInt64) throws -> Input,
         hasLineOfSight: (UInt64, NPCDecision.Cell, NPCDecision.Cell) -> Bool,
         utility: (UInt64, NPCDecision.Memory, UInt64) -> Double) throws -> Report {
+        try advance(tick: tick, actors: &actors, maximumSearches: maximumSearches,
+                    maximumExpansions: maximumExpansions, input: input, hasLineOfSight: hasLineOfSight,
+                    utility: utility, applying: { _ in })
+    }
+
+    /// Stage the same bounded group update, then apply its report once before
+    /// publishing memory, paths, service cursor and tick. A throw leaves these
+    /// unchanged. Keep sensing and scoring pure. In applying, finish validation
+    /// before the external step and return immediately upon success. This owner
+    /// cannot undo external side effects or restore a failed physics world.
+    public mutating func advance(tick: UInt64, actors: inout [UInt64: NPCDecision],
+        maximumSearches: Int, maximumExpansions: UInt,
+        input: (UInt64) throws -> Input,
+        hasLineOfSight: (UInt64, NPCDecision.Cell, NPCDecision.Cell) -> Bool,
+        utility: (UInt64, NPCDecision.Memory, UInt64) -> Double,
+        applying apply: (Report) throws -> Void) throws -> Report {
         guard actors.count <= 64, actors.capacity <= 256, (0...64).contains(maximumSearches), maximumExpansions <= 4096,
               previousTick.map({ tick > $0 }) ?? true else { throw NPCDecision.Failure.invalidInput }
         let ids = actors.keys.sorted()
@@ -63,9 +79,11 @@ public struct NPCDecisionBatch: Sendable {
             }
             decisions[id] = outcome.result
         }
+        let report = Report(decisions: decisions, searches: searches, expansions: expansions)
+        try apply(report)
         actors = staged
         previousTick = tick
         lastServed = cursor
-        return Report(decisions: decisions, searches: searches, expansions: expansions)
+        return report
     }
 }

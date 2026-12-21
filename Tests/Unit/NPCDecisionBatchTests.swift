@@ -12,7 +12,8 @@ final class NPCDecisionBatchTests: XCTestCase {
 
     private func run(_ batch: inout NPCDecisionBatch, _ actors: inout Actors, _ tick: UInt64,
                      searches: Int = 1, expansions: UInt = 1, invalid: UInt64? = nil,
-                     revision: UInt64 = 1, goal: (UInt64) -> Int = { _ in 3 }) throws -> NPCDecisionBatch.Report {
+                     revision: UInt64 = 1, goal: (UInt64) -> Int = { _ in 3 },
+                     applying: (NPCDecisionBatch.Report) throws -> Void = { _ in }) throws -> NPCDecisionBatch.Report {
         let grid = try XCTUnwrap(NPCNavigationGrid(revision: revision, width: 4, height: 1,
                                                     walkable: [true, true, true, true], blockers: []))
         return try batch.advance(tick: tick, actors: &actors, maximumSearches: searches,
@@ -20,7 +21,34 @@ final class NPCDecisionBatchTests: XCTestCase {
                 let target = NPCDecision.Stimulus(id: 42, cell: [goal(id), 0], visible: true,
                                                    hearingRadius: 0, strength: 1)
                 return .init(observer: .zero, facing: [1, 0], stimuli: [target], grid: grid)
-            }, hasLineOfSight: { _, _, _ in true }, utility: { id, _, _ in id == invalid ? .nan : 1 })
+            }, hasLineOfSight: { _, _, _ in true }, utility: { id, _, _ in id == invalid ? .nan : 1 },
+            applying: applying)
+    }
+
+    func testRefusedApplicationKeepsMemoryFrontiersAndTurnForExactRetry() throws {
+        enum Refusal: Error { case capacity }
+        var actors = try group(3)
+        var batch = NPCDecisionBatch()
+        _ = try run(&batch, &actors, 1, expansions: 2)
+        var control = batch
+        var expected = actors
+        let before = actors.mapValues { $0.knowledge(in: 1) }
+        var attempts = [NPCDecisionBatch.Report]()
+        XCTAssertThrowsError(try run(&batch, &actors, 2, invalid: 2, applying: { attempts.append($0) }))
+        XCTAssertTrue(attempts.isEmpty)
+        XCTAssertThrowsError(try run(&batch, &actors, 2, expansions: 3, applying: {
+            attempts.append($0)
+            throw Refusal.capacity
+        })) { XCTAssertTrue($0 is Refusal) }
+        XCTAssertEqual(actors.mapValues { $0.knowledge(in: 1) }, before)
+        let accepted = try run(&batch, &actors, 2, expansions: 3, applying: { attempts.append($0) })
+        XCTAssertEqual(attempts, [accepted, accepted])
+        XCTAssertEqual(accepted, try run(&control, &expected, 2, expansions: 3))
+        XCTAssertThrowsError(try run(&batch, &actors, 2, applying: { attempts.append($0) }))
+        XCTAssertEqual(attempts.count, 2)
+        for tick: UInt64 in 3...9 {
+            XCTAssertEqual(try run(&batch, &actors, tick), try run(&control, &expected, tick))
+        }
     }
 
     func testSaturationRotatesAndPreservesEveryFrontier() throws {

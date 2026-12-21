@@ -99,6 +99,16 @@ roster changes with the group if both must commit together. The batch holds
 only a tick and a service cursor. The cursor is transient and is not included
 in a world page. Restoring knowledge starts fresh navigation searches.
 
+When movement can be refused, pass an `applying` closure to
+`NPCDecisionBatch.advance`. It receives the staged report once, after all
+actors have been evaluated. Validate the complete input set, then perform
+the [shared physics step](../adr/0237-shared-character-tick.md) as the final
+throwing operation. A throw preserves the batch tick, service cursor, memories
+and route searches. Keep the same input pending on a pre-movement refusal.
+The closure cannot roll back an external side effect. Discard failed physics
+worlds and restore consistent state before continuing. See the
+[room integration](../../Samples/NativeWindow/RoomDecisions.swift).
+
 Use the game's relevance selection before submission. Each submitted mind
 still senses up to 64 stimuli and scores at most 32 memories, including
 while deferred. Supply bounded, side-effect-free input, visibility and
