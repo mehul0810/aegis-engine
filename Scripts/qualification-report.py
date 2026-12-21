@@ -362,6 +362,9 @@ def main():
         if (stage == "checkout-timeout" and isinstance(error, LAB["CaptureTimeout"])
                 and error.phase in LAB["CaptureTimeout"].phases):
             rejection["phase"] = error.phase
+            if (error.phase == "output" and type(error.child_exited) is bool
+                    and type(error.received_output) is bool):
+                rejection.update(childExited=error.child_exited, receivedOutput=error.received_output)
         print(json.dumps(rejection))
         return 2
 

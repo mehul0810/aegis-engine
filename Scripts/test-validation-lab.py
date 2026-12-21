@@ -131,6 +131,26 @@ class LabTests(unittest.TestCase):
                 else:
                     self.assertEqual(lab.capture(["fixture"], timeout=5), b"ok")
 
+    def test_output_timeout_distinguishes_child_and_pipe_progress(self):
+        for status in (None, 0, 1):
+            for partial in (False, True):
+                with self.subTest(status=status, partial=partial), patch.object(lab, "time") as clock, \
+                     patch.object(lab, "subprocess") as commands, patch.object(lab, "os") as system, \
+                     patch.object(lab.selectors, "DefaultSelector") as selector:
+                    child = commands.Popen.return_value.__enter__.return_value
+                    child.poll.return_value = status
+                    clock.monotonic.return_value = 0
+                    system.read.side_effect = ([b"private"] if partial else []) + [BlockingIOError()]
+                    selector.return_value.__enter__.return_value.select.side_effect = (
+                        lambda _: setattr(clock.monotonic, "return_value", 5))
+                    with self.assertRaises(lab.CaptureTimeout) as caught:
+                        lab.capture(["fixture"], timeout=5)
+                    self.assertEqual(caught.exception.phase, "output")
+                    self.assertIs(caught.exception.child_exited, status is not None)
+                    self.assertIs(caught.exception.received_output, partial)
+                    self.assertEqual(child.kill.called, status is None)
+                    self.assertEqual(child.wait.called, status is None)
+
     def test_output_cannot_hide_a_failed_exit(self):
         with self.assertRaises(ValueError):
             lab.capture([sys.executable, "-c", "print('ok'); raise SystemExit(2)"])

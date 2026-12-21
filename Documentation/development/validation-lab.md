@@ -105,7 +105,16 @@ returned, `output` means the pipe had not reached EOF, and `exit` means
 the exit check ran out of time after EOF. These labels do not diagnose
 the underlying cause. Discard any partial output and check the runner
 and checkout before rerunning. A successful exit and complete output
-are both required. A timed-out workload stays a failed row in the JSON
+are both required.
+
+For an output timeout, `childExited` reports whether a nonblocking poll
+observed the direct Git process exit before cleanup. `receivedOutput`
+indicates whether the reader collected any stdout bytes. These optional
+booleans distinguish a still-running process with no observed output from
+an exited process whose pipe never reached observed EOF. They cannot
+identify an inherited writer or prove that a revision was read. Neither
+observation extends the deadline, permits a partial result or exposes the
+bytes. A timed-out workload stays a failed row in the JSON
 report with `reason=timeout` and the same optional labels in `timeoutPhase`.
 Older receipts without a phase still report failure.
 

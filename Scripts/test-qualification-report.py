@@ -101,6 +101,19 @@ class BridgeTests(unittest.TestCase):
                 expected["phase"] = phase
             self.assertEqual(json.loads(output.getvalue()), expected)
 
+    def test_checkout_output_timeout_discloses_only_boolean_observations(self):
+        for phase, exited, received in [("output", True, False), ("output", False, True),
+                                        ("exit", False, True), ("output", "/private/file", 1)]:
+            error = lab["CaptureTimeout"](phase, child_exited=exited, received_output=received)
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["report", "lab", "--binary-sha256", binary]), \
+                 patch.dict(lab, capture=Mock(side_effect=error)), contextlib.redirect_stdout(output):
+                self.assertEqual(bridge["main"](), 2)
+            expected = dict(schemaVersion=1, status="rejected", check="checkout-timeout", phase=phase)
+            if phase == "output" and type(exited) is bool:
+                expected.update(childExited=exited, receivedOutput=received)
+            self.assertEqual(json.loads(output.getvalue()), expected)
+
     def test_cli_rejects_without_exposing_input_or_exception(self):
         for failure, stage in [(TimeoutError("private"), "checkout-timeout"),
                                (ValueError("private"), "checkout"),

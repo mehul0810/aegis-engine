@@ -80,9 +80,11 @@ def manifest(data):
 class CaptureTimeout(TimeoutError):
     phases = ("launch", "output", "exit")
 
-    def __init__(self, phase):
+    def __init__(self, phase, *, child_exited=None, received_output=None):
         super().__init__()
         self.phase = phase
+        self.child_exited = child_exited
+        self.received_output = received_output
 
 
 def capture(argv, timeout=TIMEOUT, evidence=None):
@@ -105,7 +107,10 @@ def capture(argv, timeout=TIMEOUT, evidence=None):
                 while True:
                     remaining = end - time.monotonic()
                     if remaining <= 0:
-                        raise CaptureTimeout("output")
+                        # Observe before cleanup. A direct child can exit while
+                        # another writer holds the pipe. Neither case admits data.
+                        raise CaptureTimeout("output", child_exited=process.poll() is not None,
+                                             received_output=bool(data))
                     try:
                         chunk = os.read(process.stdout.fileno(), 8192)
                     except BlockingIOError:
