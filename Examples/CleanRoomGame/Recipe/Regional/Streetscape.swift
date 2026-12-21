@@ -31,7 +31,7 @@ extension RegionalDrive {
             ground(1, [sign*10,0.02,-12], 4, 96)
             for index in 0..<9 {
                 let z = Float(20 - index * 8)
-                let floors = 2 + (index * 5 + (sign > 0 ? 1 : 0)) % 3
+                let floors = 2 + (sign < 0 ? index % 2 : (index * 5 + 1) % 3)
                 let h = 3.4 + Float(floors) * 3
                 func panel(_ color: Int, _ y: Float, _ offset: Float, _ w: Float, _ height: Float, _ inset: Float) {
                     face(color, [sign*(12.5-inset),y,z+offset], [0,0,sign*w], [0,height,0])
@@ -62,6 +62,11 @@ extension RegionalDrive {
                 face(5, [x,1.6+Float(row)*3,-55.9], [6.8,0,0], [0,1.1,0])
             }
         }
+        return try assemble(vertices, groups, colors)
+    }
+
+    static func assemble(_ vertices: [SceneMesh.Vertex], _ groups: [[UInt16]],
+                         _ colors: [SIMD3<Float>]) throws -> SceneMesh {
         var materials = [SceneMesh.Material]()
         var indices = [UInt16]()
         var parts = [SceneMesh.Submesh]()

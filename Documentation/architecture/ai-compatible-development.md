@@ -52,7 +52,9 @@ The [local packaging command](../development/clean-room-recipe.md#package-a-gene
 verifies a pristine project, rebuilds its trusted inputs, and tests the
 relocated executable headlessly after removing the build tree. Version 2
 also provides [native keyboard play and offscreen inspection](../development/clean-room-recipe.md#play-and-inspect-the-regional-route)
-through public platform and renderer products.
+through public platform and renderer products. The generated game binds
+[its own rigid actors](../development/clean-room-recipe.md#supplying-rigid-actors-from-a-game)
+and selects shadow coverage without changing simulation or engine sources.
 
 The original clean-room fixture exercises an older exact pin. The separate
 candidate-checkout smoke loads a static scene and one bundled mesh through a

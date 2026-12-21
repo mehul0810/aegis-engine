@@ -31,13 +31,21 @@ extension RegionalDrive {
         }
     }
 
+    static func shadows() throws -> StreetDirectionalShadow {
+        guard let map = StreetDirectionalShadow(center: [0,0,-8], radius: 8, biasMeters: 0.19,
+                                                filtering: .filtered, anchor: .viewTarget, farRadius: 26)
+        else { throw Failure.render }
+        return map
+    }
+
     @MainActor static func play() throws {
         let (layout, border) = try loadRoute()
         let objective = Objective(border)
-        let feedback = NativeStreetPresentation(update: objective.update, reset: objective.reset)
+        let feedback = NativeStreetPresentation(actorMeshes: try actorMeshes(), update: objective.update, reset: objective.reset)
         guard NativeStreetApp.runReportingStartupFailure(layout: layout, title: "Courier · Esc to close",
                                                          presentation: feedback,
-                                                         decoration: try streetscape(border: border)) == nil
+                                                         decoration: try streetscape(border: border),
+                                                         directionalShadow: try shadows()) == nil
         else { throw Failure.nativeStartup }
     }
 
@@ -105,7 +113,9 @@ extension RegionalDrive {
             guard let z = device.makeTexture(descriptor: descriptor) else { throw Failure.render }
             color = target
             depth = z
-            do { renderer = try StreetRenderer(device: device, color: target.pixelFormat, layout: layout, decoration: decoration) }
+            do { renderer = try StreetRenderer(device: device, color: target.pixelFormat, layout: layout,
+                                              decoration: decoration, directionalShadow: RegionalDrive.shadows(),
+                                              meshTable: RegionalDrive.actorMeshes()) }
             catch { throw Failure.render }
         }
 

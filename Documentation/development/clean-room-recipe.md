@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `321da71c8ba5ea555d2422de6e7d778a70a72c2e`
+keys. Version 2 pins AEGIS to `be4407e8319d6e43ae7abf10f3d4964d0a8ea826`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -150,6 +150,13 @@ above accept the defined fixed-input route only.
 
 ### Supplying rigid actors from a game
 
+The regional template builds an original courier and coupe in
+[`Actors.swift`](../../Examples/CleanRoomGame/Recipe/Regional/Actors.swift).
+The courier has 3,168 vertices and the coupe has 3,716. Each uses six
+materials. The game opts into two filtered 512 × 512 directional shadow
+maps following the camera target. The courier moves rigidly without a walk
+cycle. These shapes test registration and placement at gameplay distance.
+
 On engine revisions providing `SceneMeshResourceTable.bindingStreetActors`,
 register the vehicle and pedestrian in one table. Bind both handles on that
 table and pass the returned value to `StreetRenderer(meshTable:)` for direct
@@ -166,6 +173,8 @@ and eight interiors). These limits apply to this sample renderer only.
 Keep the registration fixed. Explicit scene streaming, skinned poses and
 the box-specific motion diagnostic are separate paths. Geometry replacement
 does not change collision, steering, camera or checkpoint state.
+
+### Inspect the four stages
 
 To inspect the same four stages without opening a window, use a fresh
 output directory and the executable from the regional package.
@@ -184,8 +193,10 @@ echo "$out"
 ```
 
 The control runs the scripted delivery, takes snapshots at start, boarding,
-transfer and delivery, and draws them with the same public street renderer
-and decorative mesh used by the window. The JSON reports the route and
+transfer and delivery, and draws them with the same public street renderer,
+actors, shadows and decoration used by the window. The window title carries
+the objective, so check the JSON for completion in offscreen runs.
+The JSON reports the route and
 SHA-256 digests of 640 × 360 BGRA pixels. The four hashes must differ and
 a reset must reproduce the start. Capture writes one sRGB PNG to stdout
 only after these checks pass. Invalid names return `usage`. A `render`
