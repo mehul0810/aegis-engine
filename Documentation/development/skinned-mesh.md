@@ -1029,3 +1029,36 @@ matched control, no worse minimum margin, zero rejected shifts, identical
 root and contact counts, and the existing contact and continuity limits.
 `maximumPelvisShift` is in metres. This is kinematic assistance only.
 No force or dynamic balance model is implied.
+
+### Optional double support
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --volume --weight-shift --double-support
+
+Use `--double-support` with `--weight-shift` on the same extended courses
+in the native lab or replay. The default and weight-shift-only schedules
+remain available. `SkeletalBody.SwingWindow` takes a step duration, lift-off
+time and touchdown time in one caller-selected unit. Sample with elapsed
+time relative to the start of the step. Finite samples up to lift-off
+return zero and those at or after touchdown return one. Nonfinite samples
+return nil. Use the phase for the entire foot trajectory, including its
+height, orientation and contact state.
+
+The lab reserves three ticks at either end of each 32-tick step. Adjacent
+steps therefore share six ticks of double support. Both boots must stay
+planted throughout that interval. Walking, pivoting and sidestepping
+use the same timing. The ten swings yield 250 single-foot frames at
+normal speed and 510 at half speed. The replay checks the contact
+schedule separately and measures the boot rings against the ground.
+On the ramp this variant lowers the authored pelvis by one additional
+millimetre to keep the downhill knee within reach. With `--reaction`,
+the ten footfall events move three ticks earlier to match actual sole
+landings. The reach, release and shoulder impact retain their timing.
+
+`minimumSupportTick` identifies the first sample at the worst signed
+margin and may include a half tick. `meanSupportExcursion` averages
+distance outside the support polygon across **all** frames, including
+zeros. Compare the same course, proportions, cadence and camera against
+weight shift alone. The stair regression requires at least 10% lower
+peak and mean excursion, the same root and frame count, and all existing
+foot, hand and continuity checks. The shorter swing can increase motion
+per tick. The existing motion limits still apply.

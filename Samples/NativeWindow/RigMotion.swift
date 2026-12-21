@@ -50,6 +50,7 @@ struct RigMotion {
     let body: SkeletalBody
     let usesPackedBody: Bool
     let weightShift: Bool
+    let swingWindow: SkeletalBody.SwingWindow
     private(set) var pelvisShift = V.zero
     private(set) var rejectedShift = false
     let performance: FacialPerformance?
@@ -266,7 +267,11 @@ struct RigMotion {
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
          performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
          cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil,
-         weightShift: Bool = false) throws {
+         weightShift: Bool = false, doubleSupport: Bool = false) throws {
+        guard let window = SkeletalBody.SwingWindow(duration: 32, liftOff: doubleSupport ? 3 : 0,
+                                                     touchdown: doubleSupport ? 29 : 32)
+        else { throw RenderError.resources }
+        self.swingWindow = window
         self.weightShift = weightShift
         self.curb = curb
         self.course = course
@@ -338,7 +343,7 @@ struct RigMotion {
         uncorrected = playback.pose
         if reaction {
             let height = ground(1.8) + (longLegs ? 1.48 : 1.435)
-            self.reaction = try RigReaction(shoulder: [0,height,1.8])
+            self.reaction = try RigReaction(shoulder: [0,height,1.8], window: window)
         }
         try evaluate()
     }
@@ -373,12 +378,17 @@ struct RigMotion {
         return 0.20 * Self.ease((offset + 16) / 16) * (1 - Self.ease(offset / 32))
     }
 
-    private func foot(right: Bool) -> Foot {
+    private func foot(right: Bool) throws -> Foot {
+        func phase(from start: Int) throws -> Float {
+            guard let value = swingWindow.phase(at: Double(sampleTime) - Double(start))
+            else { throw RenderError.resources }
+            return Float(value)
+        }
         var forward: Float = 0, height: Float = 0, angle: Float = 0
         var swingPhase: Float = 0
         var lift: Float = 0
         for step in stride(from: right ? 0 : 1, to: 6, by: 2) {
-            let phase = (sampleTime - 30 - Float(step * 32)) / 32
+            let phase = try phase(from: 30 + step * 32)
             let next = min(1.8, Float(step + 1) * 0.36)
             if phase <= 0 { break }
             if phase < 1 {
@@ -394,7 +404,7 @@ struct RigMotion {
             forward = next
             height = ground(next)
         }
-        let turn = min(1, max(0, (sampleTime - Float(Self.pivotTick) - (right ? 0 : 32)) / 32))
+        let turn = try phase(from: Self.pivotTick + (right ? 0 : 32))
         if turn > 0 {
             angle = Self.ease(turn) * .pi / 2
             lift = 0.07 * pow(sin(.pi * turn), 2)
@@ -402,7 +412,7 @@ struct RigMotion {
         }
         let offset = simd_quatf(angle: angle, axis: Self.y).act([right ? 0.10 : -0.10, 0, 0])
         if sampleTime > 480 {
-            let phase = min(1, max(0, (sampleTime - (right ? 480 : 512)) / 32))
+            let phase = try phase(from: right ? 480 : 512)
             forward -= 0.24 * Self.ease(phase)
             lift = 0.075 * pow(sin(.pi * phase), 2)
             swingPhase = phase == 1 ? 0 : phase
@@ -514,7 +524,10 @@ struct RigMotion {
         if extended {
             let hip = Bone.hips.rawValue
             let source = locals[hip]
-            let drop: Float = course == .ramp ? 0.022 : 0.012
+            // Keeping the downhill boot planted longer needs an additional
+            // millimetre of knee flexion clearance on the ramp.
+            let rampDrop: Float = swingWindow.liftOff > 0 ? 0.023 : 0.022
+            let drop: Float = course == .ramp ? rampDrop : 0.012
             guard let compensated = Skeleton.Transform(translation: source.translation - Self.y * drop,
                                                        rotationXYZW: source.rotationXYZW) else { throw RenderError.resources }
             locals[hip] = compensated
@@ -525,7 +538,7 @@ struct RigMotion {
         locals[0] = root
         guard var fitted = rig.pose(localTransforms: locals) else { throw RenderError.resources }
         uncorrected = fitted
-        feet = [foot(right: false), foot(right: true)]
+        feet = try [foot(right: false), foot(right: true)]
         for foot in feet {
             guard let adjusted = rig.fitting(fitted, tip: foot.ankle.rawValue, to: foot.target,
                                             bendDirection: yaw.act(Self.z),

@@ -1,5 +1,34 @@
 import simd
 
+extension SkeletalBody {
+    /// A single step interval with time reserved for support before takeoff
+    /// and after landing. All three times use the caller's same time unit.
+    public struct SwingWindow: Sendable {
+        public let duration: Double
+        public let liftOff: Double
+        public let touchdown: Double
+
+        public init?(duration: Double, liftOff: Double, touchdown: Double) {
+            guard duration.isFinite, liftOff >= 0, liftOff < touchdown, touchdown <= duration else { return nil }
+            self.duration = duration
+            self.liftOff = liftOff
+            self.touchdown = touchdown
+        }
+
+        /// Clamp before and after the step for continuous trajectory sampling.
+        /// Only the open interval between 0 and 1 is airborne.
+        public func phase(at elapsed: Double) -> Double? {
+            guard elapsed.isFinite else { return nil }
+            if elapsed <= liftOff { return 0 }
+            if elapsed >= touchdown { return 1 }
+            // Roundoff in subtraction or division must not create contact
+            // inside the open interval.
+            let value = (elapsed - liftOff) / (touchdown - liftOff)
+            return min(Double(1).nextDown, max(Double.leastNonzeroMagnitude, value))
+        }
+    }
+}
+
 extension SkeletalBody.Sample {
     /// Horizontal pelvis displacement toward a stance target in this sample's
     /// Y-up metre frame. Apply in the parent's frame, then refit contacts.

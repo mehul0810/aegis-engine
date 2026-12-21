@@ -44,7 +44,8 @@ final class RigPlayback {
     }
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
-         volume: Bool, longLegs: Bool, weightShift: Bool, reaction: Bool, study: Bool, portrait: Bool,
+         volume: Bool, longLegs: Bool, weightShift: Bool, doubleSupport: Bool,
+         reaction: Bool, study: Bool, portrait: Bool,
          performance: Bool, phonemes: Bool, secondary: Bool,
          lighting: RigLighting?, social: Bool, diffusion: Bool, grip: RigGrip? = nil, cup: Bool = false, imported: SkinnedMeshPack.Asset? = nil) throws {
         self.lighting = lighting
@@ -54,7 +55,7 @@ final class RigPlayback {
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
                                    fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip,
-                                   packedBody: imported?.body, weightShift: weightShift)
+                                   packedBody: imported?.body, weightShift: weightShift, doubleSupport: doubleSupport)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.

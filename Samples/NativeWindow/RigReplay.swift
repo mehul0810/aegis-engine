@@ -53,6 +53,8 @@ struct RigMeasurements: Encodable {
     var singleSupportFrames = 0, doubleSupportFrames = 0, outsideSupportFrames = 0
     var supportP99MS = 0.0
     var meanSingleSupportExcursion = 0.0
+    var minimumSupportTick: Float = 0
+    var meanSupportExcursion = 0.0
     var maximumPelvisShift: Float = 0
     var rejectedWeightShifts = 0
     var landmarkError: Float = 0
@@ -243,8 +245,15 @@ struct RigMeasurements: Encodable {
             // Independent take-off schedule. Latch the measured ankle on first
             // contact and keep it fixed until lift-off, even if a target moves.
             let starts: [Float] = foot.ankle == .rightAnkle ? [30, 94, 158, 246, 480] : [62, 126, 190, 278, 512]
-            let swinging = starts.contains { motion.sampleTime > $0 && motion.sampleTime < $0 + 32 }
+            let inset: Float = motion.swingWindow.liftOff > 0 ? 3 : 0
+            let swinging = starts.contains { motion.sampleTime > $0 + inset && motion.sampleTime < $0 + 32 - inset }
             guard foot.planted != swinging else { throw RenderError.badCommand("Contact schedule mismatch") }
+            if let reaction = motion.reaction, motion.tick > 0, motion.sampleTime == Float(motion.tick) {
+                let landed = foot.planted && anchors[i] == nil
+                let id: UInt32 = foot.ankle == .rightAnkle ? 1 : 2
+                let emitted = reaction.delivered.contains { $0.id == id && $0.tick == UInt64(motion.tick) }
+                guard emitted == landed else { throw RenderError.badCommand("Footfall out of sync") }
+            }
             if swinging {
                 anchors[i] = nil
             } else if anchors[i] == nil {
@@ -307,7 +316,11 @@ struct RigMeasurements: Encodable {
             doubleSupportFrames += 1
         }
         if margin < 0 { outsideSupportFrames += 1 }
-        minimumSupportMargin = min(minimumSupportMargin, margin)
+        meanSupportExcursion += (max(0, -margin) - meanSupportExcursion) / Double(frames + 1)
+        if margin < minimumSupportMargin {
+            minimumSupportMargin = margin
+            minimumSupportTick = motion.sampleTime
+        }
         maximumSupportMargin = max(maximumSupportMargin, margin)
         frames += 1
     }
@@ -808,7 +821,7 @@ extension RigLab {
             guard var sink = SkeletalEventCursor(markers: reaction.delivered,
                       duration: UInt64(previous.end), looping: false, maximumDeliveries: 16),
                   let before = sink.advance(through: 95) else { throw RenderError.resources }
-            sink.seek(to: 61)
+            sink.seek(to: 58)
             guard sink.advance(through: 95) == [], before == Array(reaction.delivered.prefix(2))
             else { throw RenderError.badCommand("Rewind repeated a landing") }
             sink.seek(to: 416)
@@ -819,7 +832,7 @@ extension RigLab {
             result.contactSpeed = reaction.speed
             result.eventTicks = reaction.delivered.map(\.tick)
             result.eventIDs = reaction.delivered.map(\.id)
-            guard result.eventTicks == [62,94,126,158,190,222,278,310,370,416,UInt64(reaction.onset),512,544],
+            guard Array(result.eventTicks.dropFirst(8).prefix(3)) == [370,416,UInt64(reaction.onset)],
                   result.eventIDs == [1,2,1,2,1,2,1,2,3,4,5,1,2],
                   (0.08...0.121).contains(result.peakReaction), result.residualReaction <= 0.001,
                   session.advance(reset) == .updated, lab.displayed.reaction?.delivered.isEmpty == true

@@ -14,7 +14,7 @@ struct RigReaction {
     private(set) var delivered = [SkeletalEventCursor.Marker]()
     private(set) var activated: Int?
 
-    init(shoulder: SIMD3<Float>) throws {
+    init(shoulder: SIMD3<Float>, window: SkeletalBody.SwingWindow) throws {
         let world = try PhysicsWorld(maxBodies: 2, gravity: .zero)
         try world.enableContactEvents(capacity: 8)
         let proxy = try world.createBox(position: shoulder, halfExtent: [0.13,0.12,0.30], motion: .stationary)
@@ -44,7 +44,11 @@ struct RigReaction {
         onset = tick
         speed = closing
         // Route markers survive clip changes and interrupted crossfades.
-        let times = [62,94,126,158,190,222,278,310,370,416,tick,512,544]
+        guard window.duration == 32, let landing = Int(exactly: window.touchdown) else {
+            throw RenderError.badCommand("Expected whole-tick touchdown")
+        }
+        let times = [30,62,94,126,158,190,246,278].map { $0 + landing }
+            + [370,416,tick,480 + landing,512 + landing]
         let ids: [UInt32] = [1,2,1,2,1,2,1,2,3,4,5,1,2]
         let track = zip(times, ids).map { SkeletalEventCursor.Marker(tick: UInt64($0), id: $1) }
         guard let cursor = SkeletalEventCursor(markers: track, duration: 576, looping: false, maximumDeliveries: 16)

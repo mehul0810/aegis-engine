@@ -1049,7 +1049,34 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertLessEqual(shifted["stanceDrift"], 0.002)
                 self.assertLessEqual(shifted["handError"], 0.003)
                 poses.append(shifted["poseSHA256"])
+                shared = take(*build, *playback, "--weight-shift", "--double-support")
+                stride = 2 if playback else 1
+                self.assertEqual(shared["singleSupportFrames"], 10 * (26 * stride - 1))
+                self.assertEqual(shared["doubleSupportFrames"], shifted["doubleSupportFrames"] + 60 * stride)
+                self.assertEqual(shared["rejectedWeightShifts"], 0)
+                for key in ("rootSHA256", "stances", "frames", "heldTicks", "recoveredContacts", "logicalSkinBytes"):
+                    self.assertEqual(shared[key], shifted[key])
+                self.assertLessEqual(shared["meanSupportExcursion"], 0.9 * shifted["meanSupportExcursion"])
+                self.assertGreaterEqual(shared["minimumSupportMargin"], 0.9 * shifted["minimumSupportMargin"])
+                self.assertLessEqual(shared["stanceDrift"], 0.002)
+                self.assertLessEqual(shared["handError"], 0.003)
+                if not playback:
+                    shared_pose = shared["poseSHA256"]
+                else:
+                    self.assertEqual(shared_pose, shared["poseSHA256"])
             self.assertEqual(*poses)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_double_support_keeps_downhill_sole_planted(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "ramp",
+                   "--volume", "--weight-shift", "--double-support"]
+        for flags in ([], ["--slow", "--fixed"]):
+            proc = subprocess.run([*command, *flags], capture_output=True, text=True, timeout=90)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            take = json.loads(proc.stdout)
+            self.assertLessEqual(take["landmarkError"], 0.00001)
+            self.assertLessEqual(take["stanceDrift"], 0.002)
+            self.assertEqual(take["rejectedWeightShifts"], 0)
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_retarget_preserves_root_and_contacts(self):
@@ -1143,6 +1170,17 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(base["rootSHA256"], contact["rootSHA256"])
         self.assertEqual(contact["poseSHA256"], slow["poseSHA256"])
         self.assertEqual(contact["eventTicks"], slow["eventTicks"])
+        self.assertEqual(contact["eventTicks"],
+                         [62,94,126,158,190,222,278,310,370,416,contact["contactTick"],512,544])
+        shared = play("--reaction", "--weight-shift", "--double-support")
+        half = play("--reaction", "--weight-shift", "--double-support", "--slow", "--fixed")
+        for take in (shared, half):
+            self.assertEqual(take["eventTicks"],
+                             [59,91,123,155,187,219,275,307,370,416,contact["contactTick"],509,541])
+            self.assertEqual(take["eventIDs"], contact["eventIDs"])
+            self.assertEqual(take["recoveryTicks"], contact["recoveryTicks"])
+            self.assertEqual(take["rootSHA256"], contact["rootSHA256"])
+        self.assertEqual(shared["poseSHA256"], half["poseSHA256"])
         self.assertEqual(contact["recoveryTicks"], [93, 94, 95, 370, 371, 466, 467])
         self.assertEqual(contact["recoveryTicks"], slow["recoveryTicks"])
         self.assertEqual(contact["eventIDs"], [1,2,1,2,1,2,1,2,3,4,5,1,2])
@@ -1339,6 +1377,7 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--rig-clip-check", "--locomotion", "--course", "level", "--study", "--social", "--curb"],
                  ["--rig-clip-check", "--locomotion", "--history"],
                  ["--rig-clip-check", "--locomotion", "--weight-shift"],
+                 ["--rig-clip-check", "--locomotion", "--course", "stairs", "--double-support"],
                  ["--rig-clip-check", "--locomotion", "--course", "stairs", "--weight-shift", "--weight-shift"],
                  ["--rig-lab", "--locomotion", "--course", "stairs", "--study", "--fixed", "--history"],
                  ["--rig-clip-check", "--locomotion", "--lighting", "rain"],

@@ -23,6 +23,29 @@ final class SkeletalBodyTests: XCTestCase {
               kilograms: 4, segments: [base, tip], landmarks: [point], jointLimits: limits)
     }
 
+    func testSwingWindowReservesBothEndsAndRejectsInvalidTiming() throws {
+        typealias Window = SkeletalBody.SwingWindow
+        let step = try XCTUnwrap(Window(duration: 32, liftOff: 3, touchdown: 29))
+        for t: Double in [-1, 0, 2.5, 3] { XCTAssertEqual(step.phase(at: t), 0) }
+        for t: Double in [29, 29.5, 32, 36] { XCTAssertEqual(step.phase(at: t), 1) }
+        XCTAssertEqual(step.phase(at: 3.5), 0.5 / 26)
+        XCTAssertEqual(step.phase(at: 16), 0.5)
+        XCTAssertEqual(step.phase(at: 28.5), 25.5 / 26)
+        XCTAssertNil(step.phase(at: .nan))
+        XCTAssertNil(step.phase(at: .infinity))
+        XCTAssertNil(Window(duration: .infinity, liftOff: 1, touchdown: 2))
+        XCTAssertNil(Window(duration: 1, liftOff: -1, touchdown: 1))
+        XCTAssertNil(Window(duration: 1, liftOff: 0, touchdown: 1.1))
+        XCTAssertNil(Window(duration: 1, liftOff: 0.5, touchdown: 0.5))
+        XCTAssertNil(Window(duration: 1, liftOff: 0.75, touchdown: 0.25))
+        XCTAssertNil(Window(duration: 1, liftOff: .nan, touchdown: 1))
+        XCTAssertEqual(Window(duration: 1, liftOff: 0, touchdown: 1)?.phase(at: 0.3), 0.3)
+        let fractional = try XCTUnwrap(Window(duration: 1, liftOff: 0.3, touchdown: 1))
+        XCTAssertLessThan(try XCTUnwrap(fractional.phase(at: Double(1).nextDown)), 1)
+        let wide = try XCTUnwrap(Window(duration: 4, liftOff: 0, touchdown: 4))
+        XCTAssertGreaterThan(try XCTUnwrap(wide.phase(at: .leastNonzeroMagnitude)), 0)
+    }
+
     func testWeightShiftIsHorizontalBoundedAndIndependentOfPriorSamples() throws {
         let skeleton = try rig()
         let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
