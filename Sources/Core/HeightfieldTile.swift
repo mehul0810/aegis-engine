@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 /// A bounded mesh tile in a game-selected local frame. Row-major input contains
 /// one extra sample outside each side. The game owns sample generation and the
@@ -236,6 +237,46 @@ public struct HeightfieldTile: Sendable {
             let upward = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
             return upward > 0 ? triangle : [a, c, b]
         }
+    }
+
+    /// Inspect the indexed faces, including the one a centre query can miss.
+    /// A transition strip has different topology and cannot use this mapping.
+    func navigationSupport(maximumGrade: Float, actorHeight: Float, ceiling: Float, clearance: Float)
+        -> (treads: [NPCNavigationGrid.Tread?], level: [Bool])? {
+        guard transitionEdge == nil, spacing.x == spacing.y,
+              cellsX <= WalkabilityTile.maximumCellCount / cellsZ else { return nil }
+        var treads = [NPCNavigationGrid.Tread?]()
+        var level = [Bool]()
+        let grade = Double(maximumGrade)
+        let margin = Double(clearance)
+        for z in 0..<cellsZ {
+            for x in 0..<cellsX {
+                let centre = spacing / 2 + SIMD2(Float(x), Float(z)) * spacing
+                let cx = Double(centre.x), cz = Double(centre.y)
+                guard cx - Double(Float(x) * spacing.x) > margin,
+                      Double(Float(x + 1) * spacing.x) - cx > margin,
+                      cz - Double(Float(z) * spacing.y) > margin,
+                      Double(Float(z + 1) * spacing.y) - cz > margin,
+                      let support = surface(localX: cx, localZ: cz) else { return nil }
+                let start = (z * cellsX + x) * 6
+                func vertex(_ offset: Int) -> SIMD3<Double> {
+                    SIMD3<Double>(baseMesh.vertices[Int(baseMesh.indices[start + offset])].position)
+                }
+                var usable = true
+                var flat = true
+                for i in [0, 3] {
+                    let a = vertex(i), b = vertex(i + 1), c = vertex(i + 2)
+                    let n = simd_cross(b - a, c - a)
+                    let peak = max(a.y, b.y, c.y)
+                    if n.y <= 0 || n.x * n.x + n.z * n.z > grade * grade * n.y * n.y ||
+                        Double(ceiling) - peak < Double(actorHeight) { usable = false }
+                    if n.x != 0 || n.z != 0 { flat = false }
+                }
+                treads.append(usable ? .init(floor: Float(support.localHeight), ceiling: ceiling) : nil)
+                level.append(flat)
+            }
+        }
+        return (treads, level)
     }
 
     /// Produces a single-material mesh in coordinates relative to `origin`.

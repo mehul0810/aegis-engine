@@ -6,7 +6,7 @@ public struct NPCNavigationGrid: Sendable {
     struct Layout: Sendable {
         let origin: SIMD2<Float>
         let spacing, clearance: Float
-        let steps: Steps?
+        let supports: Supports?
     }
 
     /// Local Y coordinates of a level support and its overhead obstruction.
@@ -20,18 +20,27 @@ public struct NPCNavigationGrid: Sendable {
         }
     }
 
-    struct StepProfile: Sendable, Equatable {
-        let actorHeight, maximumStep: Float
+    struct SupportProfile: Sendable, Equatable {
+        enum Limit: Sendable, Equatable {
+            case step(Float)
+            case grade(Float)
+        }
+        let actorHeight: Float
+        let limit: Limit
     }
 
-    struct Steps: Sendable {
+    struct Supports: Sendable {
         let width: Int
         let treads: [Tread?]
-        let profile: StepProfile
+        let profile: SupportProfile
+        let terrainOrigin: WorldPosition?
+        let level: [Bool]
 
         func permits(_ a: Tread, _ b: Tread) -> Bool {
-            abs(Double(a.floor) - Double(b.floor)) <= Double(profile.maximumStep) &&
-                Double(min(a.ceiling, b.ceiling)) - Double(max(a.floor, b.floor)) >= Double(profile.actorHeight)
+            if case let .step(limit) = profile.limit, abs(Double(a.floor) - Double(b.floor)) > Double(limit) {
+                return false
+            }
+            return Double(min(a.ceiling, b.ceiling)) - Double(max(a.floor, b.floor)) >= Double(profile.actorHeight)
         }
     }
     let layout: Layout?
@@ -71,7 +80,7 @@ public struct NPCNavigationGrid: Sendable {
     public init?(revision: UInt64, width: Int, height: Int, origin: SIMD2<Float>, spacing: Float,
                  clearance: Float, obstacles: [Bounds], blockers: [Cell]) {
         self.init(revision: revision, width: width, height: height, origin: origin, spacing: spacing,
-                  clearance: clearance, obstacles: obstacles, blockers: blockers, steps: nil)
+                  clearance: clearance, obstacles: obstacles, blockers: blockers, supports: nil)
     }
 
     /// The same rise limit applies in both directions. Include the required
@@ -79,30 +88,48 @@ public struct NPCNavigationGrid: Sendable {
     public init?(revision: UInt64, width: Int, height: Int, origin: SIMD2<Float>, spacing: Float,
                  clearance: Float, obstacles: [Bounds], blockers: [Cell], treads: [Tread?],
                  actorHeight: Float, maximumStep: Float) {
+        guard maximumStep.isFinite, maximumStep >= 0 else { return nil }
+        let profile = SupportProfile(actorHeight: actorHeight, limit: .step(maximumStep))
         self.init(revision: revision, width: width, height: height, origin: origin, spacing: spacing,
                   clearance: clearance, obstacles: obstacles, blockers: blockers,
-                  steps: Steps(width: width, treads: treads,
-                               profile: StepProfile(actorHeight: actorHeight, maximumStep: maximumStep)))
+                  supports: Supports(width: width, treads: treads, profile: profile, terrainOrigin: nil, level: []))
+    }
+
+    /// Build on a regular square heightfield. Grade is rise per horizontal
+    /// metre. Both mesh triangles must fit the limit and the local ceiling.
+    public init?(revision: UInt64, heightfield tile: HeightfieldTile, maximumGrade: Float,
+                 actorHeight: Float, ceiling: Float, clearance: Float, obstacles: [Bounds], blockers: [Cell]) {
+        guard maximumGrade.isFinite, maximumGrade >= 0, ceiling.isFinite,
+              actorHeight.isFinite, actorHeight > 0, obstacles.count <= 256, blockers.count <= 256,
+              clearance.isFinite, clearance >= 0, Double(clearance) * 2 < Double(tile.spacing.x),
+              tile.cellsX <= WalkabilityTile.maximumCellCount / tile.cellsZ,
+              let support = tile.navigationSupport(maximumGrade: maximumGrade, actorHeight: actorHeight,
+                                                   ceiling: ceiling, clearance: clearance) else { return nil }
+        let profile = SupportProfile(actorHeight: actorHeight, limit: .grade(maximumGrade))
+        self.init(revision: revision, width: tile.cellsX, height: tile.cellsZ, origin: tile.spacing / 2,
+                  spacing: tile.spacing.x, clearance: clearance, obstacles: obstacles, blockers: blockers,
+                  supports: Supports(width: tile.cellsX, treads: support.treads, profile: profile,
+                                     terrainOrigin: tile.origin, level: support.level))
     }
 
     /// Local foot target for a traversable cell with explicit support.
     public func footPosition(at cell: Cell) -> SIMD3<Float>? {
-        guard let layout, let steps = layout.steps, regions[cell] != nil,
-              let tread = steps.treads[cell.y * steps.width + cell.x] else { return nil }
+        guard let layout, let supports = layout.supports, regions[cell] != nil,
+              let tread = supports.treads[cell.y * supports.width + cell.x] else { return nil }
         let centre = layout.origin + SIMD2<Float>(cell) * layout.spacing
         return [centre.x, tread.floor, centre.y]
     }
 
     private init?(revision: UInt64, width: Int, height: Int, origin: SIMD2<Float>, spacing: Float,
-                  clearance: Float, obstacles: [Bounds], blockers: [Cell], steps: Steps?) {
+                  clearance: Float, obstacles: [Bounds], blockers: [Cell], supports: Supports?) {
         guard width > 0, height > 0, width <= WalkabilityTile.maximumCellCount / height,
               obstacles.count <= 256, blockers.count <= 256, clearance.isFinite, clearance >= 0,
               spacing.isFinite, spacing > 0 else { return nil }
-        if let steps {
-            let profile = steps.profile
-            guard steps.treads.count == width * height, profile.actorHeight.isFinite, profile.actorHeight > 0,
-                  profile.maximumStep.isFinite, profile.maximumStep >= 0, Double(clearance) * 2 < Double(spacing),
-                  steps.treads.allSatisfy({ tread in
+        if let supports {
+            let profile = supports.profile
+            guard supports.treads.count == width * height, profile.actorHeight.isFinite, profile.actorHeight > 0,
+                  Double(clearance) * 2 < Double(spacing),
+                  supports.treads.allSatisfy({ tread in
                       guard let tread else { return true }
                       return tread.floor.isFinite && tread.ceiling.isFinite && tread.floor < tread.ceiling
                   }) else { return nil }
@@ -112,7 +139,7 @@ public struct NPCNavigationGrid: Sendable {
             for i in 0..<count {
                 let value = base + Float(i) * spacing
                 guard value.isFinite, result.last.map({ value > $0 }) ?? true else { return nil }
-                if steps != nil, let last = result.last, Double(value) - Double(last) <= 2 * Double(clearance) {
+                if supports != nil, let last = result.last, Double(value) - Double(last) <= 2 * Double(clearance) {
                     return nil
                 }
                 result.append(value)
@@ -123,16 +150,16 @@ public struct NPCNavigationGrid: Sendable {
         let margin = Double(clearance)
         var open = Array(repeating: true, count: width * height)
         var edges = Array(repeating: UInt8(0), count: open.count)
-        if let steps {
+        if let supports {
             for i in open.indices {
-                guard let here = steps.treads[i], steps.permits(here, here) else {
+                guard let here = supports.treads[i], supports.permits(here, here) else {
                     open[i] = false
                     continue
                 }
-                if i % width + 1 < width, let next = steps.treads[i + 1], !steps.permits(here, next) {
+                if i % width + 1 < width, let next = supports.treads[i + 1], !supports.permits(here, next) {
                     edges[i] |= SectorWalkability.Side.highX.mask
                 }
-                if i + width < open.count, let next = steps.treads[i + width], !steps.permits(here, next) {
+                if i + width < open.count, let next = supports.treads[i + width], !supports.permits(here, next) {
                     edges[i] |= SectorWalkability.Side.highZ.mask
                 }
             }
@@ -165,7 +192,7 @@ public struct NPCNavigationGrid: Sendable {
         }
         self.init(revision: revision, width: width, height: height, walkable: open,
                   blockers: blockers, closedEdges: edges,
-                  layout: Layout(origin: origin, spacing: spacing, clearance: clearance, steps: steps))
+                  layout: Layout(origin: origin, spacing: spacing, clearance: clearance, supports: supports))
     }
 
 }

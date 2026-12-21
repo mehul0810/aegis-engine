@@ -200,11 +200,23 @@ public struct SectorWalkability: Sendable {
         for (seam, portal) in boundaryPortals {
             guard let clear = grid.tile.boundaryOpen(portal.cell, side: portal.side) else { return nil }
             if !clear { continue }
+            var indexedFace: Double?
+            if let supports = layout.supports, supports.terrainOrigin != nil {
+                guard supports.level[portal.cell.y * supports.width + portal.cell.x] else { continue }
+                // The mesh rounds vertex positions in Float. Half a nominal
+                // spacing past the rounded centre can land beyond that edge.
+                switch portal.side {
+                case .highX: indexedFace = Double(Float(portal.cell.x + 1) * layout.spacing)
+                case .highZ: indexedFace = Double(Float(portal.cell.y + 1) * layout.spacing)
+                case .lowX, .lowZ: indexedFace = 0
+                }
+            }
             let centre = layout.origin + SIMD2<Float>(portal.cell) * layout.spacing
             boundaries[seam] = Boundary(centre: SIMD2<Double>(centre), side: portal.side,
                                         spacing: Double(layout.spacing), clearance: Double(layout.clearance),
                                         landing: grid.footPosition(at: portal.cell)?.y,
-                                        profile: layout.steps?.profile)
+                                        profile: layout.supports?.profile, terrainOrigin: layout.supports?.terrainOrigin,
+                                        indexedFace: indexedFace)
             open[seam] = portal.cell
         }
         tile = grid.tile
@@ -217,9 +229,12 @@ public struct SectorWalkability: Sendable {
         let side: Side
         let spacing, clearance: Double
         let landing: Float?
-        let profile: NPCNavigationGrid.StepProfile?
+        let profile: NPCNavigationGrid.SupportProfile?
+        let terrainOrigin: WorldPosition?
+        let indexedFace: Double?
 
         func crossing(in manifest: WorldSectorManifest) -> Crossing? {
+            if let terrainOrigin, terrainOrigin != manifest.origin { return nil }
             let low = manifest.localBounds.minimum, high = manifest.localBounds.maximum
             let axis = side == .highX || side == .lowX ? 0 : 2
             let tangent = 2 - axis
@@ -227,6 +242,7 @@ public struct SectorWalkability: Sendable {
             var point = SIMD3(centre.x, landing.map(Double.init) ?? low.y, centre.y)
             if let profile, high.y - point.y < Double(profile.actorHeight) { return nil }
             let face = positive ? high[axis] : low[axis]
+            if let indexedFace, indexedFace != face { return nil }
             guard manifest.localBounds.contains(point),
                   face - point[axis] == (positive ? spacing : -spacing) / 2,
                   point[tangent] > low[tangent], point[tangent] < high[tangent],
@@ -251,7 +267,7 @@ public struct SectorWalkability: Sendable {
         let axis: Int
         let positive: Bool
         let spacing, clearance: Double
-        let profile: NPCNavigationGrid.StepProfile?
+        let profile: NPCNavigationGrid.SupportProfile?
     }
 
     fileprivate struct Link: Sendable {

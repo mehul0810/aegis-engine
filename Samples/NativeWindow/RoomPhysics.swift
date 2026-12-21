@@ -128,6 +128,7 @@ extension RoomRoute {
         print("Room pair 120 matched ticks, one metre spacing within 1 mm, second capsule refusal recovered")
         try Self.checkRoomDecisions(floor: floor, indices: floorIndices)
         try Self.checkStairs(floor: floor, indices: floorIndices)
+        try Self.checkRamp()
     }
 
     // A temporary fine collision mesh in the spare slot. Keep the original

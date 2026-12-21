@@ -92,6 +92,14 @@ display quality, throughput or default renderer change follows from this check.
    1 cm horizontally and 3.5 cm vertically within 90 ticks. Compare every
    capsule state across two fresh worlds. The treads are collision fixtures
    only. This checks controller movement without animation or visual proof.
+
+   **Ramp (#82).** Repeat the same eight-arrival check with stair climbing
+   disabled. Use the [heightfield grid](sector-planning.md#ramps-from-indexed-heightfields)
+   and the indexed Jolt mesh from one five-cell tile. Between two flat
+   landings the surface rises 0.75 m over 3 m. Reject the 12.5% grade
+   allowance, then reach the remembered goal with a 25% allowance. Use
+   the same per-arrival limits and compare both simulation traces. This
+   geometry is also a collision fixture.
 7. **Opening (#74).** Match open, disabled and grazing diffuse fractions to a
    128 by 128 midpoint integral within 0.002. The directional light changes the
    interior readback. Disabled means zero contribution. GI is outside scope.

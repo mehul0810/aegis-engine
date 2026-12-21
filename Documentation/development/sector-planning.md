@@ -82,6 +82,39 @@ Controllers still handle contacts, available traction and moving bodies.
 This model assumes level treads with vertical risers. It does not test
 sloped surfaces, overhead objects outside the supplied intervals or jumps.
 
+### Ramps from indexed heightfields
+
+Use the same regular `HeightfieldTile` for collision and navigation. This
+initializer accepts square cells within the existing heightfield limits
+of 2,048 cells and 4,096 vertices per tile. The tile's local
+XZ origin is the mesh corner. Walls, ceiling Y and returned foot positions
+are all relative to the tile origin.
+
+```swift
+let map = NPCNavigationGrid(revision: 2, heightfield: tile,
+    maximumGrade: 0.25, actorHeight: 1.7, ceiling: 3,
+    clearance: 0.3, obstacles: [], blockers: [])
+let target = map?.footPosition(at: [1, 0])
+```
+
+Grade is rise divided by horizontal run. A value of 0.25 allows a 25%
+grade. Choose a limit within the controller's slope capability and include
+contact margins in the actor dimensions. Both geometric triangles must
+meet the grade limit. Even the highest corner must leave the requested
+height below the horizontal ceiling. The footprint must fit strictly
+inside each cell at its centre. A steep face or low ceiling closes just
+that cell. A missing grid signals invalid input or unsupported geometry,
+including a fine-to-coarse transition strip. Foot targets use the indexed
+surface at the centre. Confirm movement against physics as on stairs.
+
+For checked crossings, provide a flat landing cell on each side. Both
+grids must use heightfields with the same grade and actor profile. Use
+each tile's origin as its sector origin. The landing heights must match
+in world space. The sector face must coincide with the indexed edge as
+well as the half-spacing position. Float rounding can make those differ,
+in which case the link stays closed. This path does not join two slopes
+across a seam.
+
 ### Checked crossings between adjacent floors at the same height
 
 Use `SectorWalkability(grid:boundaryPortals:)` on both sides for one
@@ -92,8 +125,9 @@ binds its west end with `[westSeam: (cell: [0, 0], side: .lowX)]`.
 Both seams name the other sector and use the same seam ID.
 
 The grid origin is relative to the sector origin. The floor is the local
-minimum Y unless an explicit tread supplies the landing height. Both
-landing grids must then specify matching actor heights and step limits.
+minimum Y unless an explicit tread or heightfield supplies the landing
+height. Both landing grids must then specify matching actor heights and
+the same type and value of movement limit.
 Each manifest must have sufficient vertical room above the landing.
 Keep rises inside the tile and cross on a level landing.
 The centre must be half a step inside the specified face and
@@ -112,10 +146,10 @@ excluded during planning. An explicitly requested invalid crossing returns
 `.invalidCorridor` from `route`. Use authored portals for nonadjacent links.
 
 The [room route](room-route.md) uses these walls for both navigation and
-Jolt collision. This grid does not infer floors from triangles, validate
-slopes or handle multiple storeys in a tile.
+Jolt collision. General triangle soup and multiple storeys within a
+single tile are outside this contract.
 
-Use `swift test --filter 'StairNavigationTests|BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
+Use `swift test --filter 'RampNavigationTests|StairNavigationTests|BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
 
 ## Routes through unloaded sectors
