@@ -10,13 +10,27 @@ extension RoomRoute {
     }
 
     static func checkRoomDecisions(floor: [SIMD3<Float>], indices: [UInt32]) throws {
-        let reference = try decisionRun(floor: floor, indices: indices, retry: false)
-        let replay = try decisionRun(floor: floor, indices: indices, retry: true)
+        func cook(_ faces: [UInt32]) throws -> NavigationFloor {
+            guard let result = NavigationFloor(vertices: floor, indices: faces, ceiling: 3,
+                width: 5, height: 6, origin: [-2, 0], spacing: 1) else {
+                throw RenderError.badCommand("Invalid navigation floor")
+            }
+            return result
+        }
+        let partial = try cook(Array(indices.prefix(3)))
+        guard let broken = NPCNavigationGrid(revision: 0, floor: partial, actorHeight: 1.7,
+            clearance: 0.3, obstacles: [], blockers: []),
+              [NPCDecision.Cell.zero, [4, 0], [0, 5], [4, 5]].contains(where: { broken.footPosition(at: $0) == nil })
+        else { throw RenderError.badCommand("Missing triangle still supported the whole grid") }
+        let navigation = try cook(indices)
+        let reference = try decisionRun(floor: floor, indices: indices, navigation: navigation, retry: false)
+        let replay = try decisionRun(floor: floor, indices: indices, navigation: navigation, retry: true)
         guard reference == replay else { throw RenderError.badCommand("Room decision replay diverged") }
-        print("Room NPC \(reference.count) matched ticks, hearing, wall and peer occlusion, unreachable goal recovered, occupied crossing detour, grid reload, two refusals recovered")
+        print("Room NPC \(reference.count) matched ticks, hearing, wall and peer occlusion, unreachable goal recovered, occupied crossing detour, grid reload, two refusals recovered, missing floor face detected")
     }
 
-    private static func decisionRun(floor: [SIMD3<Float>], indices: [UInt32], retry: Bool) throws -> [DecisionFrame] {
+    private static func decisionRun(floor: [SIMD3<Float>], indices: [UInt32],
+                                    navigation: NavigationFloor, retry: Bool) throws -> [DecisionFrame] {
         typealias Cell = NPCDecision.Cell
         let room = try interior(false)
         let world = try PhysicsWorld(maxBodies: 7)
@@ -28,8 +42,8 @@ extension RoomRoute {
             return [p.x, p.z]
         }
         func grid(_ revision: UInt64, blockers: [Cell]) -> NPCNavigationGrid? {
-            NPCNavigationGrid(revision: revision, width: 5, height: 6, origin: point(.zero),
-                              spacing: 1, clearance: 0.3, obstacles: room.walls, blockers: blockers)
+            NPCNavigationGrid(revision: revision, floor: navigation, actorHeight: 1.7,
+                              clearance: 0.3, obstacles: room.walls, blockers: blockers)
         }
         let goal: Cell = [2, 0], crossing: Cell = [2, 1]
         guard let open = grid(1, blockers: []), let occupied = grid(2, blockers: [crossing]),

@@ -243,8 +243,11 @@ public struct SectorWalkability: Sendable {
             if let profile, high.y - point.y < Double(profile.actorHeight) { return nil }
             let face = positive ? high[axis] : low[axis]
             if let indexedFace, indexedFace != face { return nil }
+            // Subtraction alone can round a face just beyond the certified edge
+            // back to half a cell when the outer boundary is near zero.
+            let halfStep = (positive ? spacing : -spacing) / 2
             guard manifest.localBounds.contains(point),
-                  face - point[axis] == (positive ? spacing : -spacing) / 2,
+                  face - point[axis] == halfStep, face == point[axis] + halfStep,
                   point[tangent] > low[tangent], point[tangent] < high[tangent],
                   point[tangent] - low[tangent] >= clearance,
                   high[tangent] - point[tangent] >= clearance else { return nil }

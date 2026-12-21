@@ -6,8 +6,14 @@ import simd
 extension RoomRoute {
     func physics(_ mesh: SceneMesh) async throws {
         // Cook only the upward triangles of the authored floor submesh.
-        let indices = mesh.indices[mesh.submeshes[2].indexRange].filter {
-            mesh.vertices[Int($0)].normal.y == 1
+        let slab = mesh.indices[mesh.submeshes[2].indexRange]
+        guard slab.count.isMultiple(of: 3) else { throw RenderError.badCommand("Incomplete floor face") }
+        var indices = [UInt16]()
+        for i in stride(from: slab.startIndex, to: slab.endIndex, by: 3) {
+            let face = slab[i..<(i + 3)]
+            if face.allSatisfy({ mesh.vertices[Int($0)].normal.y == 1 }) {
+                indices.append(contentsOf: face)
+            }
         }
         guard indices.count == 6 else { throw RenderError.badCommand("Missing floor") }
         // Keep the shared diagonal indexed so the solver sees an internal

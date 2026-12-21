@@ -50,6 +50,42 @@ regions and blocked edges. Portals still need walkable perimeter cells.
 Change both grid revision and sector generation when connectivity changes.
 With the original `portals:` initializer the game verifies the crossing.
 
+### Indexed level floors
+
+For a level collision surface, pass its local vertices and complete
+upward-facing triangles to `NavigationFloor`. The ceiling is a local Y
+coordinate. The first grid centre is in the same XZ frame as the vertices.
+Cook once per surface and reuse the result as reservations change.
+
+```swift
+let floor = NavigationFloor(vertices: vertices, indices: indices, ceiling: 3,
+                            width: 5, height: 6, origin: [-2, 0], spacing: 1)
+let map = floor.flatMap {
+    NPCNavigationGrid(revision: 1, floor: $0, actorHeight: 1.7,
+                      clearance: 0.3, obstacles: room.walls, blockers: [])
+}
+```
+
+The input must be a consistently wound, conforming triangulation of a
+single horizontal floor. A reversed, degenerate or duplicate directed
+edge, invalid index, inconsistent elevation or nonfinite coordinate
+rejects the cook. Shared edges must match exactly, including any splits
+along a side. Coincident positions may use distinct indices. The cook
+does not certify mesh topology or repair cracks and T-junctions.
+
+A cell needs support throughout its interior. Cell sides bisect adjacent
+centres and extend half a spacing beyond the outside centres. A floor
+boundary through a cell blocks it, even if its centre is clear. A
+boundary along an axis-aligned cell side is allowed. Ambiguous diagonal
+contacts can conservatively close cells. A valid empty grid offers no
+route. Keep one floor per sector, use checked portals at level landings
+and publish a new generation for changed geometry. The actor must fit
+the same width and headroom checks as on stairs.
+
+The limits are 4,096 vertices, 12,288 indices, 4,096 cells and 1,048,576
+cell–boundary-edge pairs after cancellation. Partition larger inputs
+before cooking. The result holds per-cell support without the source mesh.
+
 ### Stairs and raised landings
 
 For a stair flight, pass one row-major `NPCNavigationGrid.Tread?` per
@@ -149,7 +185,7 @@ The [room route](room-route.md) uses these walls for both navigation and
 Jolt collision. General triangle soup and multiple storeys within a
 single tile are outside this contract.
 
-Use `swift test --filter 'RampNavigationTests|StairNavigationTests|BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
+Use `swift test --filter 'NavigationFloorTests|RampNavigationTests|StairNavigationTests|BoundaryPortalTests|NPCDecisionTests|WalkabilityTileTests|SectorPredictionTests'`
 to exercise reversal, remote origins, re-entry, unload and replacement.
 
 ## Routes through unloaded sectors

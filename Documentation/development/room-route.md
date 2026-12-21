@@ -67,7 +67,10 @@ display quality, throughput or default renderer change follows from this check.
    Native exhaustion and fatal paths remain untested.
 
    **NPC movement (#82).** On the same floor, feed [staged decisions](living-world.md#sharing-navigation-work)
-   to the two controllers at 60 Hz. Build the [navigation grid](sector-planning.md#building-local-connectivity-from-walls)
+   to the two controllers at 60 Hz. Cook the [indexed floor](sector-planning.md#indexed-level-floors)
+   from the same triangles as Jolt. Removing one triangle must leave at
+   least one grid corner unsupported. Restore both faces and reuse the
+   cooked support for both reservation states. Build the [navigation grid](sector-planning.md#building-local-connectivity-from-walls)
    from the same five wall bounds as Jolt, with 0.3 m clearance at each
    centre and throughout each one-metre step. Use at most two searches and 30 cell
    expansions per tick. Require a heard target and a route through the
