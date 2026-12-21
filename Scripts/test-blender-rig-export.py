@@ -69,22 +69,37 @@ for frame, angle in enumerate([0, 0.55, -0.4, 0.3], 1):
     joint.keyframe_insert(data_path="rotation_euler", frame=frame)
 bpy.context.scene.frame_set(1)
 
-def sleeve(name, sides, thickness, defect=""):
+def sleeve(name, sides, thickness, defect="", split=False):
+    width = sides + int(split)
     vertices, faces = [], []
     for ring in range(5):
         radius = 0.055 - 0.003 * ring + thickness
-        for i in range(sides):
-            a = 2 * math.pi * i / sides
-            vertices.append((0.2 + radius * math.cos(a), radius * math.sin(a), 0.1 * (ring - 2)))
-            if ring:
-                u = (ring - 1) * sides + i
-                v = (ring - 1) * sides + (i + 1) % sides
-                faces.extend([(u, v, v + sides), (u, v + sides, u + sides)])
+        for i in range(width):
+            a = 2 * math.pi * (i % sides) / sides
+            gap = (0.001 if defect == "open" else 0.0003) if i == sides and thickness else 0
+            vertices.append((0.2 + radius * math.cos(a), radius * math.sin(a) - gap, 0.1 * (ring - 2)))
+            if ring and i < sides:
+                u = (ring - 1) * width + i
+                v = (ring - 1) * width + (i + 1) % width
+                faces.extend([(u, v, v + width), (u, v + width, u + width)])
     if defect == "topology":
         faces.reverse()
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(vertices, [], faces)
     mesh.update()
+    if split and thickness:
+        seam = mesh.attributes.new("aegis_seam", "INT", "EDGE")
+        for edge in mesh.edges:
+            u, v = sorted(edge.vertices)
+            if v - u == width and u % width in (0, sides):
+                pair = u // width + 1
+                if defect == "missing" and u == 0:
+                    continue
+                if defect == "crossed" and u % width == sides and pair <= 2:
+                    pair = 3 - pair
+                seam.data[edge.index].value = pair
+            if defect == "internal" and (u, v) == (1, 1 + width):
+                seam.data[edge.index].value = 9
     mesh.materials.append(bpy.data.materials["Copper"])
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
@@ -92,7 +107,9 @@ def sleeve(name, sides, thickness, defect=""):
     for i in range(len(vertices)):
         if defect == "weights" and i == 0:
             continue
-        blend = 0 if defect == "motion" else min(1, max(0, (i // sides - 1) / 2))
+        blend = 0 if defect == "motion" else min(1, max(0, (i // width - 1) / 2))
+        if defect == "pull" and i == len(vertices) - 1:
+            blend = 0.98
         root.add([i], 1 - blend, "REPLACE")
         tip.add([i], blend, "REPLACE")
     if defect != "binding":
@@ -106,6 +123,11 @@ for sides in (8, 16):
     sleeve(f"Arm{sides}", sides, 0)
     sleeve(f"Inner{sides}", sides, 0.004)
     sleeve(f"Outer{sides}", sides, 0.010)
+    sleeve(f"SplitArm{sides}", sides, 0, split=True)
+    sleeve(f"SplitInner{sides}", sides, 0.004, split=True)
+    sleeve(f"SplitOuter{sides}", sides, 0.010, split=True)
+for defect in ("missing", "crossed", "internal", "open", "pull"):
+    sleeve(defect, 8, 0.004, defect, split=True)
 for defect in ("topology", "binding", "weights", "motion", "moved", "inside", "loose"):
     sleeve(defect, 8, {"inside": -0.002, "loose": 0.02}.get(defect, 0.004), defect)
 bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
@@ -136,10 +158,11 @@ def verify_fit(base, source, exporter, demo, directory):
     sleeves = directory / "sleeves.blend"
     run([*base, source, "--python-exit-code", "1", "--python", script, "--", sleeves])
 
-    def command(mesh, sides, path, last="4", low="1"):
+    def command(mesh, sides, path, last="4", low="1", split=False):
+        body = f"SplitArm{sides}" if split else f"Arm{sides}"
         return [*base, sleeves, "--python-exit-code", "1", "--python", exporter, "--",
                 "--mesh", mesh, "--armature", "Rig", "--skeleton-id", "77",
-                "--first-frame", "1", "--last-frame", last, "--fit-body", f"Arm{sides}",
+                "--first-frame", "1", "--last-frame", last, "--fit-body", body,
                 "--min-clearance-mm", low, "--max-gap-mm", "15", "--output", path]
 
     for sides in (8, 16):
@@ -175,6 +198,46 @@ def verify_fit(base, source, exporter, demo, directory):
     run(command("Inner8", 8, recovered))
     if before != good.read_bytes() or before != recovered.read_bytes():
         raise SystemExit("A failed fit changed the good pack or prevented recovery")
+
+    seam = ["--max-seam-mm", "0.5"]
+    for sides in (8, 16):
+        for layer in ("Inner", "Outer"):
+            name = f"Split{layer}{sides}"
+            good = directory / f"{name}.json"
+            log = run([*command(name, sides, good, split=True), *seam]).stdout
+            match = re.search(r"Seam edgePairs=4 maxSeamMM=(\S+)", log)
+            if not match or not 0.299 <= float(match[1]) <= 0.301:
+                raise SystemExit(f"Unexpected seam measurement for {name}: {log}")
+            print(name, match[0])
+            run([demo, "--rig-pack-check", good])
+            plain = directory / f"{name}-plain.json"
+            run(command(name, sides, plain, split=True))
+            if good.read_bytes() != plain.read_bytes():
+                raise SystemExit(f"Seam check altered {name}")
+
+    before = good.read_bytes()
+    # Both openings are small enough to pass the paired body fit alone.
+    for name in ("open", "pull"):
+        run(command(name, 8, directory / f"{name}-control.json", split=True))
+    for name, reason in [("missing", "requires two boundary edges"), ("crossed", "Inconsistent endpoint"),
+                         ("internal", "non-boundary edge"), ("open", "open at bind"), ("pull", "open at frame 2")]:
+        result = run([*command(name, 8, path, split=True), *seam], expected=1)
+        log = result.stdout + result.stderr
+        if path.exists() or reason not in log or f"Garment '{name}'" not in log:
+            raise SystemExit(f"Wrong seam failure for {name}: {log}")
+    for cmd, reason, code in [
+        ([*command("Outer8", 8, path), *seam], "integer edge attribute", 1),
+        ([*command("SplitOuter16", 16, path, last="1200", split=True), *seam], "budget with seams", 1),
+        ([*command("SplitInner8", 8, path, split=True), "--max-seam-mm", "nan"], "finite nonnegative", 2),
+    ]:
+        result = run(cmd, expected=code)
+        if path.exists() or reason not in result.stdout + result.stderr:
+            raise SystemExit(f"Missing seam rejection: {reason}")
+    run([*command("pull", 8, good, split=True), *seam], expected=1)
+    recovered = directory / "seam-recovered.json"
+    run([*command("SplitOuter16", 16, recovered, split=True), *seam])
+    if before != good.read_bytes() or before != recovered.read_bytes():
+        raise SystemExit("A failed seam check changed the good pack or prevented recovery")
 
 
 def verify(blender, demo, directory):

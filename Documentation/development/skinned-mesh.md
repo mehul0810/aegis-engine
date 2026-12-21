@@ -702,7 +702,8 @@ oriented triangles. At each paired corner it projects the displacement
 onto the body face normal and also measures its full length. The smallest
 projection and largest length bound corresponding barycentric points on
 each triangle pair. The log gives both extrema and the sample count.
-The additional work limit is 262,144 for (vertices + triangles) times
+The additional work limit is 262,144 for (vertices + triangles +
+two endpoint comparisons per seam edge pair) times
 (frames + 1). No per-frame surface history is retained.
 
 Run the retained exports through the native offscreen SDR and HDR-to-SDR
@@ -713,9 +714,38 @@ checks rejection one byte below each budget, motion and reset.
     AEGIS_TEST_SLEEVE_DIR=/absolute/path/to/retained-directory \
       swift test --filter NativeStreetSceneTests.testPairedSleevesThroughNativeSkinPasses
 
-This checks the sampled linear skin model. It cannot establish seam
-closure, coverage outside the paired patch, clearance from unrelated
-triangles, collision between garments, or fit between samples. Verify
+#### Stitched boundaries on split meshes
+
+For panels in one garment mesh, create an integer edge attribute named
+`aegis_seam`. Assign the same positive ID to the two boundary edges of
+each stitch. Give the next pair a new ID. Leave intentional openings at
+zero. Require a check with `--max-seam-mm` and the body fit arguments.
+
+    blender --background --factory-startup --disable-autoexec sleeves.blend \
+      --python-exit-code 1 --python Scripts/export-blender-rig.py -- \
+      --mesh SplitOuter16 --fit-body SplitArm16 --armature Rig --skeleton-id 77 \
+      --first-frame 1 --last-frame 4 --min-clearance-mm 1 --max-gap-mm 15 \
+      --max-seam-mm 0.5 --output stitched.rig.json
+
+Each edge must have one incident triangle. The pair must use four distinct
+vertices. Opposite face winding determines endpoint correspondence, and
+adjacent stitches must agree on each vertex's partner. At bind and each
+sample the exporter measures both endpoint distances. Their maximum
+bounds the separation along the paired straight edges. A missing or
+empty attribute, malformed pairing or excessive gap stops publication.
+The attribute is authoring metadata and does not change pack bytes.
+Omitting the option skips seam validation.
+
+The retained fixtures have four edge pairs and a 0.30 mm opening. Run
+the split exports with their own three-slot skin budgets of 12,984 and
+24,184 bytes for 45 and 85 vertices respectively.
+
+    AEGIS_TEST_SPLIT_SLEEVE_DIR=/absolute/path/to/retained-directory \
+      swift test --filter NativeStreetSceneTests.testSplitSleevesThroughNativeSkinPasses
+
+These checks cover the sampled linear skin model. They cannot establish
+closure of untagged seams, coverage outside the paired patch, clearance
+from unrelated triangles, collision between garments, or fit between samples. Verify
 author-provided winding, scale and correspondence separately. The sleeve
 test is a procedural bend fixture without measured human anatomy.
 

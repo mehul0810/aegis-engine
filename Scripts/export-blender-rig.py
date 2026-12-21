@@ -126,10 +126,48 @@ def check_binding(mesh, armature):
         raise ValueError("Apply or align the mesh transform to the armature before export")
 
 
+def seam_pairs(mesh, triangles):
+    """Bind artist-labelled boundary edges by opposite face winding."""
+    tags = mesh.attributes.get("aegis_seam")
+    if not tags or tags.data_type != "INT" or tags.domain != "EDGE":
+        raise ValueError("Expected integer edge attribute aegis_seam")
+    if len(mesh.edges) > 3 * len(triangles):
+        raise ValueError("Seam edge budget exceeded")
+    boundary = {}
+    for a, b, c in triangles:
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (min(u, v), max(u, v))
+            boundary[key] = None if key in boundary else (u, v)
+    groups = {}
+    for edge in mesh.edges:
+        tag = tags.data[edge.index].value
+        if tag == 0:
+            continue
+        oriented = boundary.get(tuple(sorted(edge.vertices)))
+        if tag < 0 or oriented is None:
+            raise ValueError(f"Invalid seam ID or non-boundary edge {edge.index}")
+        groups.setdefault(tag, []).append(oriented)
+    if not groups:
+        raise ValueError("No tagged seam edges")
+    partners = {}
+    pairs = []
+    for tag, edges in groups.items():
+        if len(edges) != 2:
+            raise ValueError(f"Seam {tag} requires two boundary edges")
+        (a, b), (c, d) = edges
+        if len({a, b, c, d}) != 4:
+            raise ValueError(f"Seam {tag} requires disjoint edges")
+        for u, v in ((a, d), (b, c)):
+            if partners.setdefault(u, v) != v or partners.setdefault(v, u) != u:
+                raise ValueError(f"Inconsistent endpoint pairing at seam {tag}")
+            pairs.append((tag, u, v))
+    return pairs
+
+
 class GarmentFit:
     """Paired linear surfaces in armature space, with outward body winding."""
 
-    def __init__(self, garment, body, armature, count, low, high):
+    def __init__(self, garment, body, armature, count, low, high, seam_limit):
         check_binding(body, armature)
         check_geometry(body)
         check_geometry(garment)
@@ -137,11 +175,17 @@ class GarmentFit:
         if (len(a.vertices) != len(b.vertices) or len(a.polygons) != len(b.polygons)
                 or any(tuple(x.vertices) != tuple(y.vertices) for x, y in zip(a.polygons, b.polygons))):
             raise ValueError("Fit requires matching indexed triangles")
-        if (count + 1) * (len(a.vertices) + len(a.polygons)) > 262144:
+        per_sample = 262144 // (count + 1)
+        surface_cost = len(a.vertices) + len(a.polygons)
+        if surface_cost > per_sample:
             raise ValueError("Fit exceeds the posed surface budget")
         self.triangles = [tuple(face.vertices) for face in b.polygons]
         if len({i for face in self.triangles for i in face}) != len(b.vertices):
             raise ValueError("Fit requires every vertex to belong to a triangle")
+        self.pairs = seam_pairs(a, self.triangles) if seam_limit is not None else []
+        if surface_cost + len(self.pairs) > per_sample:
+            raise ValueError("Fit exceeds the posed surface budget with seams")
+        self.seam_limit, self.max_seam = seam_limit, 0
         self.low, self.high = low, high
         self.minimum, self.maximum = math.inf, 0
         self.samples = 0
@@ -155,6 +199,12 @@ class GarmentFit:
                         Vector((0, 0, 0))) for p, row in zip(points, influences)]
 
         skin, cloth = deform(body), deform(garment)
+        # Separation along two linear edges cannot exceed its endpoint maximum.
+        for tag, u, v in self.pairs:
+            gap = (cloth[u] - cloth[v]).length * 1000
+            if not gap <= self.seam_limit:
+                raise ValueError(f"Seam {tag} open at {label}, vertices {u}/{v}: {gap:.6g} mm")
+            self.max_seam = max(self.max_seam, gap)
         for index, (i, j, k) in enumerate(self.triangles):
             normal = (skin[j] - skin[i]).cross(skin[k] - skin[i])
             outer = (cloth[j] - cloth[i]).cross(cloth[k] - cloth[i])
@@ -206,7 +256,8 @@ def export_rig(args):
     fit = None
     if args.fit_body is not None:
         body = scene.objects.get(args.fit_body)
-        fit = GarmentFit(mesh, body, armature, count, args.min_clearance_mm, args.max_gap_mm)
+        fit = GarmentFit(mesh, body, armature, count, args.min_clearance_mm, args.max_gap_mm,
+                         args.max_seam_mm)
         _, weights = mesh_and_influences(body, deform)
         skin = ([v.co.copy() for v in body.data.vertices], weights)
         inverse = [bone.matrix_local.inverted() for bone in bones]
@@ -262,10 +313,13 @@ def main():
     parser.add_argument("--fit-body")
     parser.add_argument("--min-clearance-mm", type=float)
     parser.add_argument("--max-gap-mm", type=float)
+    parser.add_argument("--max-seam-mm", type=float)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     if not 0 <= args.skeleton_id < 2**64:
         parser.error("--skeleton-id must fit UInt64")
     low, high = args.min_clearance_mm, args.max_gap_mm
+    if args.max_seam_mm is not None and not (args.fit_body and 0 <= args.max_seam_mm < math.inf):
+        parser.error("--max-seam-mm requires --fit-body and a finite nonnegative distance")
     if any(value is not None for value in (args.fit_body, low, high)):
         if not (args.fit_body and args.fit_body != args.mesh and low is not None and high is not None
                 and 0 <= low <= high and math.isfinite(high)):
@@ -286,6 +340,8 @@ def main():
             staging.unlink()
     if fit:
         print(f"Fit samples={fit.samples} minClearanceMM={fit.minimum:.8g} maxGapMM={fit.maximum:.8g}")
+        if fit.pairs:
+            print(f"Seam edgePairs={len(fit.pairs) // 2} maxSeamMM={fit.max_seam:.8g}")
     print(f"Exported {len(output)} bytes to {args.output}")
 
 

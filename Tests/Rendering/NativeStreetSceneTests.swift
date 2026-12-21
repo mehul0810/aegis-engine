@@ -136,13 +136,23 @@ final class NativeStreetSceneTests: XCTestCase {
     }
 
     func testPairedSleevesThroughNativeSkinPasses() async throws {
-        guard let directory = ProcessInfo.processInfo.environment["AEGIS_TEST_SLEEVE_DIR"] else {
+        try await Self.checkSleeves(directoryKey: "AEGIS_TEST_SLEEVE_DIR", split: false)
+    }
+
+    func testSplitSleevesThroughNativeSkinPasses() async throws {
+        try await Self.checkSleeves(directoryKey: "AEGIS_TEST_SPLIT_SLEEVE_DIR", split: true)
+    }
+
+    private static func checkSleeves(directoryKey: String, split: Bool) async throws {
+        guard let directory = ProcessInfo.processInfo.environment[directoryKey] else {
             throw XCTSkip("Opt-in Blender sleeve exports")
         }
-        for (sides, bytes) in [(8, 11584), (16, 22784)] {
+        let prefix = split ? "Split" : ""
+        for (sides, bytes) in [(8, split ? 12984 : 11584), (16, split ? 24184 : 22784)] {
             for layer in ["Inner", "Outer"] {
-                let path = URL(fileURLWithPath: directory).appendingPathComponent("\(layer)\(sides).json").path
-                try await Self.checkSkin(path: path, budget: bytes, sleeveVertices: sides * 5)
+                let name = "\(prefix)\(layer)\(sides).json"
+                let path = URL(fileURLWithPath: directory).appendingPathComponent(name).path
+                try await checkSkin(path: path, budget: bytes, sleeveVertices: (sides + (split ? 1 : 0)) * 5)
             }
         }
     }
