@@ -150,18 +150,21 @@ above accept the defined fixed-input route only.
 
 ### Supplying actors from a game
 
-The regional template builds an original courier and coupe in
-[`Actors.swift`](../../Examples/CleanRoomGame/Recipe/Regional/Actors.swift).
-The courier has 3,168 vertices and the coupe has 3,716. Each uses six
-materials. The game opts into two filtered 512 × 512 directional shadow
-maps following the camera target. The coupe is rigid. The courier uses a
-15-joint diagnostic skeleton, up to two weights per vertex and a 1 MiB
-logical skin buffer allowance. The sleeves and waist blend adjacent joints.
-[`CourierArms.swift`](../../Examples/CleanRoomGame/Recipe/Regional/CourierArms.swift)
-samples an original 72-key clip for the chest, head, shoulders, elbows and
-wrists. The torso turns as the opposite hand swings forward. The legs
-still use two-bone fitting. These simple shapes cannot demonstrate anatomical
-deformation.
+The regional template builds an original 2,080-vertex courier with ten
+materials in [CourierFigure.swift](../../Examples/CleanRoomGame/Recipe/Regional/CourierFigure.swift)
+and a rigid 3,716-vertex coupe with six materials in
+[Actors.swift](../../Examples/CleanRoomGame/Recipe/Regional/Actors.swift).
+The game opts into two filtered 512 × 512 directional shadow maps
+following the camera target. The courier uses a 25-joint diagnostic
+skeleton, up to two weights per vertex and a 1 MiB logical skin buffer
+allowance. Adjacent sections share normals along the sleeves and trousers.
+[CourierArms.swift](../../Examples/CleanRoomGame/Recipe/Regional/CourierArms.swift)
+samples an original 162-key clip for the chest, head, shoulders, elbows,
+wrists and ten digit bases. Each finger bends as a single segment.
+The legs use two-bone fitting. The contact check tracks corresponding
+outsole vertices across each stance so equal-height points cannot swap
+anchors. No individual finger joints beyond the base, grasping, anatomical
+calibration or facial animation are included.
 
 On engine revisions providing `SceneMeshResourceTable.bindingStreetActors`,
 register the vehicle and pedestrian in one table. Bind both handles on that
@@ -253,23 +256,30 @@ checks do not cover foot rotation during turns, slopes, stairs or skin quality.
 
 The two mid-swing stills miss the peaks of arm movement. `--capture-cycle`
 writes the 24 consecutive poses at ticks 13–36 with the placement and
-camera held at tick 24. It accepts no arguments. The output contains
+camera held at tick 24. The default and explicit `rear` use the shadowed
+street view. Use `--capture-cycle front`, `--capture-cycle side` or
+`--capture-cycle hand` to inspect the same poses on the road at the origin,
+rotated toward the light without the car, decoration or cast shadows.
+These isolate the silhouette and finger motion. They cannot assess
+shadow quality. Each output contains
 24 headerless, tightly packed 640 × 360 BGRA8 sRGB frames in order
 (22,118,400 bytes). Play at 60 frames/s for simulation speed or 15 for
 quarter speed. For example, from the printed output directory, use
 `ffplay -f rawvideo -pixel_format bgra -video_size 640x360 -framerate 15 -loop 0 stride.bgra`.
 The generator and game do not require FFmpeg.
 
-Compare the SHA-256 of the stream with `strideCheck.arms.cycleSHA256`
+Compare the SHA-256 of the rear stream with `strideCheck.arms.cycleSHA256`
 from the same local build and device. All 24 frames must differ. The
 check requires each wrist to travel at least 0.35 m along the forward axis,
 with opposite swings exceeding 0.30 m between ticks 24 and 36. Each elbow
 must bend through at least 0.25 radians. A wrist may move at most 0.15 m
 between adjacent samples, including the wrap. Forearm and hand vertices
-must clear the jacket's 0.24 m half-width by 1 mm in chest coordinates
-during this cycle. This proxy excludes the shoulders and other body parts.
+must clear a conservative 0.24 m jacket envelope on each side by 1 mm in chest coordinates
+during this cycle. Each fingertip must travel at least 2 mm along its
+wrist-local x axis across the cycle (`minimumDigitTravelMeters`).
+This proxy excludes the shoulders and other body parts.
 
-At each peak the check freezes one arm at a time in its local rest pose.
+At each peak the check resets one shoulder, elbow and wrist to their localrest poses while holding the digit angles unchanged.
 The two unshadowed renders must differ by at least 40 pixels using the
 same eight-code threshold. This extra renderer and the raw capture buffer
 are for offscreen inspection only. These are fixture regression limits,

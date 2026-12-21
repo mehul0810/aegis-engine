@@ -46,25 +46,36 @@ def render_check(binary, cwd, control):
               and 100 <= gait["oppositePosePixels"] <= 640 * 360, "Invalid flat-road stride")
         arms = gait["arms"]
         for name in ("minimumWristTravelMeters", "minimumElbowRangeRadians", "maximumWristStepMeters",
-                     "sleeveMarginMeters"):
+                     "sleeveMarginMeters", "minimumDigitTravelMeters"):
             check(type(arms[name]) in (int, float) and math.isfinite(arms[name]), "Invalid arm measurement")
         check(arms["minimumWristTravelMeters"] >= 0.35 and arms["minimumElbowRangeRadians"] >= 0.25
               and 0 < arms["maximumWristStepMeters"] <= 0.15 and arms["sleeveMarginMeters"] >= 0.001
+              and arms["minimumDigitTravelMeters"] >= 0.002
+              and arms["jointCount"] == 25 and arms["vertexCount"] == 2080
               and type(arms["minimumArmPixels"]) is int and 40 <= arms["minimumArmPixels"] <= 640 * 360,
               "Invalid articulated stride")
         return hashes, gait
 
     hashes, gait = report()
-    cycle = run("--capture-cycle")
-    cycle.check_returncode()
-    size = 640 * 360 * 4
-    check(len(cycle.stdout) == 24 * size
-          and hashlib.sha256(cycle.stdout).hexdigest() == gait["arms"]["cycleSHA256"]
-          and len({hashlib.sha256(cycle.stdout[i:i+size]).digest()
-                   for i in range(0, len(cycle.stdout), size)}) == 24, "Invalid fixed-camera cycle")
-    extra = run("--capture-cycle", "file")
-    check(extra.returncode == 1 and not extra.stdout and json.loads(extra.stderr)["code"] == "usage",
-          "Cycle capture accepted an output path")
+    def capture(*args):
+        cycle = run("--capture-cycle", *args)
+        cycle.check_returncode()
+        size = 640 * 360 * 4
+        check(len(cycle.stdout) == 24 * size
+              and len({hashlib.sha256(cycle.stdout[i:i+size]).digest()
+                       for i in range(0, len(cycle.stdout), size)}) == 24, "Invalid fixed-camera cycle")
+        return hashlib.sha256(cycle.stdout).hexdigest()
+
+    check(capture() == capture("rear") == gait["arms"]["cycleSHA256"], "Rear cycle changed")
+    views = {gait["arms"]["cycleSHA256"]}
+    for view in ("front", "side", "hand"):
+        digest = capture(view)
+        check(digest not in views and digest == capture(view), "Missing or unstable inspection view")
+        views.add(digest)
+    for args in [("file",), ("front", "file")]:
+        extra = run("--capture-cycle", *args)
+        check(extra.returncode == 1 and not extra.stdout and json.loads(extra.stderr)["code"] == "usage",
+              "Cycle capture accepted an output path")
     images = set()
     for stage in [*hashes, "stride-left", "stride-right"]:
         frame = run("--capture-stage", stage)

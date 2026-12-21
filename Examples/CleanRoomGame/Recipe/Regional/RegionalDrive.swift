@@ -233,7 +233,7 @@ enum RegionalDrive {
         do {
             let args = Array(CommandLine.arguments.dropFirst())
             if args == ["--play"] { try play(); return }
-            if args == ["--play-render-check"] || args == ["--capture-cycle"] || args.first == "--capture-stage" {
+            if args == ["--play-render-check"] || args.first == "--capture-cycle" || args.first == "--capture-stage" {
                 try renderRoute(args)
                 return
             }

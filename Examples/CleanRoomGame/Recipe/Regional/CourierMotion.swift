@@ -85,7 +85,7 @@ extension RegionalDrive {
     /// Compare independent foot anchors on the unsteered 60 Hz approach.
     /// At 3.3 m/s a 1.32 m cycle lasts 24 ticks.
     static func checkStride(_ walk: [SceneSnapshot], frames: Frames, unshadowed: Frames, start: SIMD2<Float>,
-                            capture: String?, cycle: Bool) throws -> (StrideCheck, Data?) {
+                            capture: String?, cycle: CycleView?) throws -> (StrideCheck, Data?) {
         guard walk.count == 45 else { throw Failure.route }
         let binding = frames.skin.binding
         let rig = binding.skeleton
@@ -103,7 +103,7 @@ extension RegionalDrive {
         let motion = try CourierMotion(rig, start: start)
         var drift: Float = 0
         var clearance = Float.infinity
-        var anchor = SIMD3<Float>.zero
+        var anchors = [SIMD3<Float>]()
         var first: Skeleton.Pose?
         var selected: Data?
         var changed = 0
@@ -115,21 +115,27 @@ extension RegionalDrive {
             if tick < 13 { continue }
             if tick <= 36 { poses.append(motion.pose) }
             guard let matrices = binding.palette(for: motion.pose) else { throw Failure.render }
-            func foot(_ joint: Bone) -> SIMD3<Float> {
+            func foot(_ joint: Bone, soleOnly: Bool) -> [SIMD3<Float>] {
                 let points = joint == .leftAnkle ? left : right
-                var sole = matrices[joint.rawValue] * points[0]
-                for point in points.dropFirst() {
-                    let candidate = matrices[joint.rawValue] * point
-                    if candidate.y < sole.y { sole = candidate }
+                let offset = SIMD3(scene.player.position.x, -laneHeight, scene.player.position.y)
+                return points.compactMap { point in
+                    if soleOnly && abs(point.y - laneHeight) > 0.00001 { return nil }
+                    let p = matrices[joint.rawValue] * point
+                    return SIMD3(p.x,p.y,p.z) + offset
                 }
-                return [scene.player.position.x + sole.x, sole.y - laneHeight, scene.player.position.y + sole.z]
             }
             let planted: Bone = (tick-1) / 12 % 2 == 0 ? .leftAnkle : .rightAnkle
-            let contact = foot(planted)
-            if tick % 12 == 1 { anchor = contact }
-            drift = max(drift, simd_distance(contact, anchor), abs(contact.y))
+            // Track corresponding vertices. A flat outsole has no unique lowest point.
+            let contact = foot(planted, soleOnly: true)
+            if tick % 12 == 1 { anchors = contact }
+            guard !contact.isEmpty, anchors.count == contact.count else { throw Failure.render }
+            for (p, anchor) in zip(contact, anchors) {
+                drift = max(drift, simd_distance(p, anchor), abs(p.y))
+            }
             if tick % 12 == 6 {
-                clearance = min(clearance, foot(planted == .leftAnkle ? .rightAnkle : .leftAnkle).y)
+                let lifted = foot(planted == .leftAnkle ? .rightAnkle : .leftAnkle, soleOnly: false)
+                guard let bottom = lifted.map(\.y).min() else { throw Failure.render }
+                clearance = min(clearance, bottom)
             }
             if tick == 18 { first = motion.pose }
             if tick == 18 || tick == 30 {

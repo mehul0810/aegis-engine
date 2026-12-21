@@ -65,8 +65,26 @@ extension RegionalDrive {
         let route: Report
     }
 
+    enum CycleView: String {
+        case rear, front, side, hand
+
+        var eye: SIMD3<Float> {
+            switch self {
+            case .front: [0,1.05,-2.28]
+            case .side: [2.22,1.05,0]
+            case .hand: [0.98,1.01,-0.05]
+            case .rear: [0,1.05,1.96]
+            }
+        }
+    }
+
     @MainActor static func renderRoute(_ args: [String]) throws {
-        let cycle = args == ["--capture-cycle"]
+        var cycle: CycleView?
+        if args.first == "--capture-cycle" {
+            guard args.count <= 2, let view = CycleView(rawValue: args.count == 1 ? "rear" : args[1])
+            else { throw Failure.usage }
+            cycle = view
+        }
         let capture = args.first == "--capture-stage"
         guard !capture || (args.count == 2 && (Stage(rawValue: args[1]) != nil || ["stride-left", "stride-right"].contains(args[1]))) else { throw Failure.usage }
         let (layout, border) = try loadRoute()
@@ -101,7 +119,7 @@ extension RegionalDrive {
               hashes[Stage.approach.rawValue] == SHA256.hash(data: pixels).map({ String(format: "%02x", $0) }).joined()
         else { throw Failure.render }
         if let selected {
-            FileHandle.standardOutput.write(cycle ? selected : try frames.png(selected))
+            FileHandle.standardOutput.write(cycle != nil ? selected : try frames.png(selected))
         } else {
             let report = RenderReport(width: frames.width, height: frames.height, pixelsSHA256: hashes,
                                       strideCheck: strideCheck, resetMatched: true, route: route)
@@ -137,7 +155,7 @@ extension RegionalDrive {
             catch { throw Failure.render }
         }
 
-        func draw(_ scene: SceneSnapshot, pose: Skeleton.Pose? = nil) throws -> Data {
+        func draw(_ scene: SceneSnapshot, pose: Skeleton.Pose? = nil, view: CycleView = .rear) throws -> Data {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = color
             pass.colorAttachments[0].loadAction = .clear
@@ -150,7 +168,15 @@ extension RegionalDrive {
             guard let command = renderer.queue.makeCommandBuffer() else { throw Failure.render }
             let aspect = Float(width) / Float(height)
             let encoded: Bool
-            if scene.driving {
+            if view != .rear {
+                let target: SIMD3<Float> = view == .hand ? [0.33,1.01,-0.05] : [0,0.92,0]
+                guard let pose, !scene.driving,
+                      let actor = BoxSceneSnapshot.MeshPlacement(translation: .zero, headingRadians: .pi, resource: skin.handle),
+                      let snapshot = BoxSceneSnapshot(eye: view.eye * [-1,1,-1], target: target * [-1,1,-1], boxes: [], meshPlacements: [actor]),
+                      let result = try? renderer.encodeSkinned(snapshot: snapshot, pose: pose, slot: 0, aspect: aspect,
+                                                              pass: pass, command: command) else { throw Failure.render }
+                encoded = result == .sceneEncoded
+            } else if scene.driving {
                 encoded = renderer.encode(scene: scene, aspect: aspect, pass: pass, command: command)
                 guard encoded else { throw Failure.render }
             } else {

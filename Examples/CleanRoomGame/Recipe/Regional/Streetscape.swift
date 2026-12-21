@@ -66,7 +66,9 @@ extension RegionalDrive {
     }
 
     static func assemble(_ vertices: [SceneMesh.Vertex], _ groups: [[UInt16]],
-                         _ colors: [SIMD3<Float>]) throws -> SceneMesh {
+                         _ colors: [SIMD3<Float>], roughness: [Float]? = nil) throws -> SceneMesh {
+        guard groups.count == colors.count, roughness == nil || roughness?.count == colors.count
+        else { throw Failure.resources }
         var materials = [SceneMesh.Material]()
         var indices = [UInt16]()
         var parts = [SceneMesh.Submesh]()
@@ -74,7 +76,9 @@ extension RegionalDrive {
             let handle = SceneMesh.MaterialHandle(rawValue: UInt16(index + 1))
             let start = indices.count
             indices += group
-            guard let material = SceneMesh.Material(handle: handle, linearColor: colors[index]),
+            let factors = roughness.flatMap { SceneMesh.MetallicRoughness(metallic: 0, roughness: $0[index]) }
+            guard roughness == nil || factors != nil,
+                  let material = SceneMesh.Material(handle: handle, linearColor: colors[index], metallicRoughness: factors),
                   let part = SceneMesh.Submesh(indexRange: start..<indices.count, material: handle)
             else { throw Failure.resources }
             materials.append(material)
