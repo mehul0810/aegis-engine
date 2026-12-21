@@ -1,10 +1,11 @@
-"""Bounded staging and verification for the locked PinnedScene sample."""
+"""Bounded staging and verification for locked SwiftPM samples."""
 
 from contextlib import contextmanager, ExitStack
 import hashlib
 import io
 import os
 from pathlib import Path
+import plistlib
 import stat
 
 from phase_runner import PhaseError
@@ -69,7 +70,7 @@ def control_input(package, name, *, scripts=False):
 
 def stage_executable(products, destination):
     with directory(products) as parent, destination.open("xb") as output:
-        size, _ = copy_regular(parent, "PinnedScene", output, MAX_BYTES)
+        size, _ = copy_regular(parent, destination.name, output, MAX_BYTES)
         if not size:
             raise PhaseError("Empty executable")
     destination.chmod(0o755)
@@ -124,10 +125,10 @@ def expected_resources(package):
     return {**ENGINE_FILES, **{f"{GAME}/Fixtures/{name}": digest for name, digest in game.items()}}
 
 
-def verify_resources(manifest, expected):
+def verify_resources(manifest, expected, *, bundles=RESOURCE_BUNDLES):
     # SwiftPM can emit flat bundles or macOS bundles with generated metadata.
     remaining = dict(manifest)
-    for bundle in RESOURCE_BUNDLES:
+    for bundle in bundles:
         nested = any(path.startswith(f"{bundle}/Contents/Resources/") for path in manifest)
         prefix = "Contents/Resources/" if nested else ""
         metadata = "Contents/Info.plist" if nested else "Info.plist"
@@ -139,3 +140,48 @@ def verify_resources(manifest, expected):
                     raise PhaseError(f"Missing or changed bundled resource: {key}")
     if remaining:
         raise PhaseError("Unexpected bundled resource")
+
+
+def check_deployment_floor(declared, build_info):
+    # Check every architecture in the signed executable independently of the plist.
+    versions = [line.split()[1:] for line in build_info.splitlines()
+                if line.split()[:1] == ["minos"]]
+    if declared != "14.0" or not versions or any(version != [declared] for version in versions):
+        raise PhaseError(f"Expected macOS 14.0 in plist and Mach-O, got {declared!r} and {versions!r}")
+
+
+def stage_application(products, app, expected, *, bundles, executable, identifier, display_name,
+                      run_phase, sign_timeout):
+    """Stage trusted product names in a fresh private directory before publication."""
+    contents = app / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    macos.mkdir(parents=True)
+    resources.mkdir()
+    stage_executable(products, macos / executable)
+    staged = resource_manifest(products, destination=resources, names=bundles)
+    verify_resources(staged, expected, bundles=bundles)
+    with (contents / "Info.plist").open("wb") as stream:
+        plistlib.dump({
+            "CFBundleDevelopmentRegion": "en",
+            "CFBundleExecutable": executable,
+            "CFBundleIdentifier": identifier,
+            "CFBundleName": display_name,
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "LSApplicationCategoryType": "public.app-category.games",
+            "LSMinimumSystemVersion": "14.0",
+            "LSSupportsGameMode": True,
+            "NSHighResolutionCapable": True,
+        }, stream)
+    run_phase(
+        "app signing",
+        ("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app),
+        timeout=sign_timeout,
+    )
+    run_phase(
+        "app signature verification",
+        ("/usr/bin/codesign", "--verify", "--strict", app),
+        timeout=sign_timeout,
+    )

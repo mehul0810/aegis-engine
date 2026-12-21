@@ -146,6 +146,59 @@ and regenerate under another name to compare changes. For
 both templates. Never repair a failed comparison by running the submitted
 manifest. Keep the source checkout and original brief under your control.
 
+## Package a generated game locally
+
+Use `--package OUTPUT` on a pristine project **before** building it in place.
+If you have already built or edited it, keep that directory and regenerate
+from the same recipe in a fresh directory. The command never executes a
+submitted manifest. It compares the whole tree to trusted regeneration
+and compiles only the regenerated copy.
+
+From the engine root, the following example creates the regional app and
+runs its command-line entry point. Use the version 1 recipe instead for
+the original uninterrupted drive.
+
+```sh
+(
+set -eu
+engine="$PWD"
+swift build -c release -j 2 --product aegis-scene
+cli="$(swift build -c release --show-bin-path)/aegis-scene"
+work="$(mktemp -d)"
+cd "$work"
+spec="$(cat "$engine/Examples/CleanRoomGame/Recipe/Regional/drive.json")"
+python3 "$engine/Scripts/create-clean-room-game.py" Courier --recipe "$spec" --scene-cli "$cli"
+python3 "$engine/Scripts/create-clean-room-game.py" Courier --recipe "$spec" --scene-cli "$cli" --package Build
+/usr/bin/codesign --verify --strict Build/CleanRoomGame.app
+Build/CleanRoomGame.app/Contents/MacOS/CleanRoomGame
+echo "$work/Build"
+)
+```
+
+Both names follow the same ASCII leaf rules. Choose a trusted writable
+parent. The two-job release build has a 300-second deadline. The tool checks
+both Git checkout pins and the manifest and lock hashes, verifies the copied
+resources, then ad-hoc signs the app. It moves the app and removes the build
+tree before checking the signature, macOS 14 deployment metadata and
+headless gameplay. Each launch gets five seconds. The regional checks also
+inspect, save, resume, finish and reload in a disposable directory.
+
+Only a successful run publishes the new directory. It contains the app and
+`receipt.json`. The receipt records the recipe, input hashes, revisions,
+host, architectures, Swift toolchain, signed file hashes, timings and result.
+The package duration includes building and testing. Child RSS is the
+largest child high-water mark on macOS, not aggregate memory. Keep a
+trusted copy for comparison. Local hashes and the ad-hoc signature do not
+establish publisher identity. Separate builds may have different signatures
+and metadata. Run the executable from a terminal. This headless app has
+no Finder gameplay window, distribution signature or notarization.
+A newer host cannot establish launch compatibility on macOS 14.
+
+For `package.phase_failed`, inspect the failed phase on stderr, check the
+local Swift toolchain, dependency access and signing tools, and retry with
+a free output name. A failed check must never be bypassed by launching an
+unverified submitted project.
+
 ## Rejection and recovery
 
 Use a new ASCII project name beginning with a letter, followed by at most
@@ -193,6 +246,11 @@ all 70 boundary and destination combinations against uninterrupted play.
 It verifies source and lock tamper detection, legacy fixture hashes, refusal
 of inconsistent checksummed saves, staging failure, recovery from damaged
 generations, and byte preservation on repeated finish.
+
+Run `python3 -B Scripts/test-clean-room-packaging.py .build/release/aegis-scene`
+for both package versions. It tests input rejection before building,
+a second move into a path with spaces, signature and file inventory,
+invalid gameplay reports and deliberate scene damage.
 
 Native presentation, general game generation, packaged distribution, independent
 agent qualification and production hardware tiers remain open.

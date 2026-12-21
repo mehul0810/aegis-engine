@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from package_inputs import control_input, expected_resources, resource_manifest, verify_resources
+from package_inputs import check_deployment_floor, control_input, expected_resources, resource_manifest, verify_resources
 from phase_runner import (
     DEFAULT_BUILD_TIMEOUT,
     DEFAULT_RELOCATION_TIMEOUT,
@@ -68,14 +68,6 @@ def _run_packager(command, cwd):
         raise
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, command)
-
-
-def check_deployment_floor(declared, build_info):
-    # Check every architecture in the signed executable independently of the plist.
-    versions = [line.split()[1:] for line in build_info.splitlines()
-                if line.split()[:1] == ["minos"]]
-    if declared != "14.0" or not versions or any(version != [declared] for version in versions):
-        raise PhaseError(f"Expected macOS 14.0 in plist and Mach-O, got {declared!r} and {versions!r}")
 
 
 def verify_readback(raw):

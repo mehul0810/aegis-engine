@@ -122,12 +122,14 @@ def verify_project(name, staged):
         raise ValueError("verification.unreadable_or_unsafe_entry") from None
 
 
-def create(name, spec, cli, *, verify=False):
+def create(name, spec, cli, *, verify=False, package_output=None):
     if sys.platform != "darwin":
         raise ValueError("host.requires_macos")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", name):
         raise ValueError("destination.expected_simple_leaf_name")
-    if not verify and os.path.lexists(name):
+    if package_output is not None and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,47}", package_output):
+        raise ValueError("destination.expected_simple_leaf_name")
+    if not verify and os.path.lexists(package_output if package_output is not None else name):
         raise FileExistsError
     if not cli.is_file() or not os.access(cli, os.X_OK):
         raise ValueError("tool.expected_aegis_scene_executable")
@@ -177,8 +179,15 @@ def create(name, spec, cli, *, verify=False):
         receipt = {"schemaVersion": 1, "scope": "engine_owned_regional_drive" if regional else "engine_owned_headless_drive",
                    "pins": pins, "filesSHA256": hashes}
         (root / "provenance.json").write_bytes(json_bytes(receipt))
-        if verify:
+        if verify or package_output is not None:
             verify_project(name, root)
+            if package_output is not None:
+                from clean_room_package import package
+                output = parent / "output"
+                report = package(root, output, spec, receipt)
+                (output / "receipt.json").write_bytes(json_bytes(report))
+                publish(output, package_output)
+                return report
         else:
             publish(root, name)
         return receipt
@@ -190,11 +199,15 @@ def main():
     parser.add_argument("--recipe", required=True, help='JSON, e.g. {"schemaVersion":1,"goalZMeters":-20} '
                         'or {"schemaVersion":2,"goalZMeters":-20,"handoffZMeters":-4} for save/resume')
     parser.add_argument("--scene-cli", type=Path, required=True, help="Trusted built aegis-scene executable")
-    parser.add_argument("--verify", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--package", metavar="OUTPUT", help="Verify a pristine project, build a fresh copy "
+                      "and test a local ad-hoc signed app in a new output directory.")
+    mode.add_argument("--verify", action="store_true",
                         help="Compare an unbuilt project with fresh generation. Do not publish or execute it.")
     args = parser.parse_args()
     try:
-        result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(), verify=args.verify)
+        result = create(args.destination, recipe(args.recipe), args.scene_cli.resolve(),
+                        verify=args.verify, package_output=args.package)
     except FileExistsError:
         code = "destination.exists_choose_an_unused_name"
     except subprocess.TimeoutExpired:
@@ -206,7 +219,8 @@ def main():
     except OSError as error:
         code = f"filesystem.error_{error.errno}"
     else:
-        print(json_bytes({"status": "verified" if args.verify else "created", **result}).decode(), end="")
+        status = "packaged" if args.package else "verified" if args.verify else "created"
+        print(json_bytes({"status": status, **result}).decode(), end="")
         return
     print(json.dumps({"status": "failed", "code": code}))
     sys.exit(1)

@@ -12,6 +12,8 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from clean_room_reports import unique_fields, validate_driving_route
+
 
 ROOT = Path(__file__).absolute().parents[1]
 SOURCE = ROOT / "Examples" / "CleanRoomGame" / "Sources" / "CleanRoomGame" / "main.swift"
@@ -26,33 +28,6 @@ CONSUMER_LOD_WORKLOAD = "scene.document.consumer.lod.synthetic.v1"
 CONSUMER_LOD_FIXTURE = "scene-document-consumer-lod-v1"
 WINDOW_FIXTURE = "scene-document-rebased-window-v1"
 WINDOW_RENDER_CASES = ((1, False, 3), (1, True, 1), (999_999_998, True, 1))
-
-
-def validate_driving_route(report: dict) -> None:
-    # At 60 Hz, 45 steps at 3.3 m/s leave the walker at z=4.525.
-    # After 12 interaction steps, drive n advances n(n+1)/1200 metres
-    # until speed caps. Step 151 first exceeds 19 m. The car then stops
-    # at the footprint edge inset by its 2.35 m radius.
-    if (type(report) is not dict or type(report.get("schemaVersion")) is not int
-            or report["schemaVersion"] != 1 or report.get("status") != "completed"
-            or type(report.get("steps")) is not int or report["steps"] != 417
-            or report.get("driving") is not True or report.get("goalReached") is not True
-            or report.get("goalZMeters") != -20 or type(report.get("arrivalStep")) is not int
-            or report["arrivalStep"] != 45 + 12 + 151):
-        raise ValueError("inconsistent driving objective")
-    for key, z in (("finalPlayerPosition", 4.525), ("finalVehiclePosition", -23.65)):
-        point = report.get(key)
-        if (type(point) is not list or len(point) != 2
-                or any(type(value) not in (int, float) for value in point)
-                or not -0.001 <= point[0] <= 0.001 or not z - 0.001 <= point[1] <= z + 0.001):
-            raise ValueError("invalid final route position")
-
-
-def unique_fields(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate report field")
-    return result
 
 
 class TechniqueEvidenceError(ValueError):

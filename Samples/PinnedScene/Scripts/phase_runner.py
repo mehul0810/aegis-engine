@@ -84,7 +84,7 @@ def _stop_process_group(process):
     process.wait()
 
 
-def run_phase(phase, command, *, cwd=None, env=None, timeout, capture_stdout=False):
+def run_phase(phase, command, *, cwd=None, env=None, timeout, capture_stdout=False, stdout_target=None):
     timeout = positive_seconds(timeout)
     command = tuple(os.fsdecode(os.fspath(part)) for part in command)
     if not command:
@@ -102,7 +102,7 @@ def run_phase(phase, command, *, cwd=None, env=None, timeout, capture_stdout=Fal
             command,
             cwd=cwd,
             env=env,
-            stdout=subprocess.PIPE if capture_stdout else None,
+            stdout=subprocess.PIPE if capture_stdout else stdout_target,
             start_new_session=True,
             text=True,
         )

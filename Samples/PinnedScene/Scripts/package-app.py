@@ -2,13 +2,12 @@
 """Build and locally sign the exact-pin PinnedScene macOS application."""
 
 import argparse
-import plistlib
 from pathlib import Path
 import sys
 import tempfile
 
 from package_inputs import (
-    RESOURCE_BUNDLES, control_input, expected_resources, resource_manifest, stage_executable, verify_resources,
+    RESOURCE_BUNDLES, control_input, expected_resources, resource_manifest, stage_application, verify_resources,
 )
 from phase_runner import (
     DEFAULT_BUILD_TIMEOUT,
@@ -53,38 +52,9 @@ def package_app(
     control_input(package, "Package.resolved")
     with tempfile.TemporaryDirectory(prefix=".pinned-scene-", dir=output.parent) as staging:
         app = Path(staging) / "PinnedScene.app"
-        contents = app / "Contents"
-        macos = contents / "MacOS"
-        resources = contents / "Resources"
-        macos.mkdir(parents=True)
-        resources.mkdir()
-        stage_executable(products, macos / "PinnedScene")
-        staged = resource_manifest(products, destination=resources, names=RESOURCE_BUNDLES)
-        verify_resources(staged, expected)
-        with (contents / "Info.plist").open("wb") as stream:
-            plistlib.dump({
-                "CFBundleDevelopmentRegion": "en",
-                "CFBundleExecutable": "PinnedScene",
-                "CFBundleIdentifier": "org.aegisengine.pinnedscene",
-                "CFBundleName": "Pinned Scene",
-                "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-                "LSApplicationCategoryType": "public.app-category.games",
-                "LSMinimumSystemVersion": "14.0",
-                "LSSupportsGameMode": True,
-                "NSHighResolutionCapable": True,
-            }, stream)
-        run_phase(
-            "app signing",
-            ("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app),
-            timeout=sign_timeout,
-        )
-        run_phase(
-            "app signature verification",
-            ("/usr/bin/codesign", "--verify", "--strict", app),
-            timeout=sign_timeout,
-        )
+        stage_application(products, app, expected, bundles=RESOURCE_BUNDLES,
+                          executable="PinnedScene", identifier="org.aegisengine.pinnedscene",
+                          display_name="Pinned Scene", run_phase=run_phase, sign_timeout=sign_timeout)
         output.mkdir()
         try:
             app.rename(output / app.name)
