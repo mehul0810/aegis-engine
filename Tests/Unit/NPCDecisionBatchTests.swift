@@ -25,6 +25,39 @@ final class NPCDecisionBatchTests: XCTestCase {
             applying: applying)
     }
 
+    func testDisconnectedGroupLeavesSlotForReachableActorAndRecoversFromMemory() throws {
+        let open = try XCTUnwrap(NPCNavigationGrid(revision: 1, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: []))
+        let closed = try XCTUnwrap(NPCNavigationGrid(revision: 2, width: 4, height: 1,
+            walkable: [true, true, true, true], blockers: [[2, 0]]))
+        let cue = NPCDecision.Stimulus(id: 42, cell: [3, 0], visible: false, hearingRadius: 4, strength: 1)
+        let path = NPCDecision.Route.path([[0,0], [1,0], [2,0], [3,0]])
+        var actors = try group(64)
+        var batch = NPCDecisionBatch(precheckReachability: true)
+        func tick(_ t: UInt64, refusing: Bool = false) throws -> NPCDecisionBatch.Report {
+            try batch.advance(tick: t, actors: &actors, maximumSearches: t == 2 ? 0 : 1,
+                maximumExpansions: t == 2 ? 0 : 3, input: { id in
+                    .init(observer: .zero, facing: [1,0], stimuli: t == 1 ? [cue] : [],
+                          grid: t == 3 || (id == 63 && t == 1) ? open : closed)
+                }, hasLineOfSight: { _, _, _ in false }, utility: { _, _, _ in 1 },
+                applying: { _ in if refusing { throw NPCDecision.Failure.invalidInput } })
+        }
+        let first = try tick(1)
+        XCTAssertEqual(first.searches, 1)
+        XCTAssertEqual(first.expansions, 3)
+        XCTAssertEqual(first.decisions[63]?.route, path)
+        for id in UInt64(0)..<63 { XCTAssertEqual(first.decisions[id]?.route, .unreachable) }
+        let blocked = try tick(2)
+        XCTAssertEqual(blocked.searches, 0)
+        XCTAssertEqual(blocked.expansions, 0)
+        XCTAssertTrue(blocked.decisions.values.allSatisfy { $0.route == .unreachable })
+        XCTAssertThrowsError(try tick(3, refusing: true))
+        let reopened = try tick(3)
+        XCTAssertEqual(reopened.decisions[0]?.route, path)
+        XCTAssertEqual(reopened.decisions[0]?.attention?.observedAt, 1)
+        XCTAssertEqual(reopened.decisions[63]?.route, .deferred)
+    }
+
     func testRefusedApplicationKeepsMemoryFrontiersAndTurnForExactRetry() throws {
         enum Refusal: Error { case capacity }
         var actors = try group(3)

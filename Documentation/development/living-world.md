@@ -128,6 +128,15 @@ expansions. A cached route spends neither. A search at its destination still
 costs a search slot. Zero in either budget permits sensing and cache reuse
 but no new search. Rejection rolls back the group and allows same-tick retry.
 
+Use `NPCDecisionBatch(precheckReachability: true)` to reject disconnected
+goals before scheduling a search, as in the room. When no positively
+scored observation shares the observer's connected region on a loaded
+grid, a chosen target stays in memory and returns `.unreachable` even
+with zero budget. This costs no search slot and leaves the cursor alone.
+An absent grid still yields `.unavailable` for a chosen target.
+Keep the same mode throughout replay. The default initializer preserves
+the prior search order and timing of deferred results.
+
 Search starts after the last served stable ID and wraps. With stable
 membership and both budgets positive, a continuously requesting actor gets
 service within one rotation. This bounds waiting for service, not arrival
@@ -165,6 +174,15 @@ excluding the result comparison. For this local diagnostic manually check each
 trial p95 below 10 ms and the whole probe below 64 MiB peak RSS. These
 limits catch gross regressions. They do not establish frame headroom,
 scene-scale pathfinding capacity or a production hardware profile.
+
+Run `/usr/bin/time -l "$work/npc-search" --disconnected` for a second
+paired workload under the same limits. Give 64 actors one audible cue,
+one shared search and 16 expansions per tick. The first 63 lanes have a
+blocked intermediate cell until tick 65. The clear lane must receive a
+path on tick 1 with the precheck and tick 64 with default search.
+The remaining actors must recover from memory on ticks 65 through 127
+in both modes, with no search on tick 128. This measures tick latency
+and waiting for a route, not physics or time to reach the destination.
 
 ### Interrupted and completed saves
 

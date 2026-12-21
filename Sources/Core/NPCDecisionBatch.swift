@@ -25,7 +25,16 @@ public struct NPCDecisionBatch: Sendable {
     private var previousTick: UInt64?
     private var lastServed: UInt64?
 
-    public init() {}
+    private let precheckReachability: Bool
+
+    public init() { self.init(precheckReachability: false) }
+
+    /// When enabled, return unreachable immediately if the grid proves that
+    /// no scored goal is connected to the observer. This spends no search
+    /// slot, even when both budgets are zero. Keep the same mode on replay.
+    public init(precheckReachability: Bool) {
+        self.precheckReachability = precheckReachability
+    }
 
     /// Use a compact dictionary (at most 64 actors and capacity 256) to
     /// bound sparse iteration and copy-on-write storage during rollback.
@@ -70,6 +79,7 @@ public struct NPCDecisionBatch: Sendable {
             let outcome = try staged[id]!.measuredAdvance(tick: tick, observer: request.observer,
                 facing: request.facing, stimuli: request.stimuli, grid: request.grid,
                 routeExpansionBudget: remaining,
+                precheckReachability: precheckReachability,
                 hasLineOfSight: { hasLineOfSight(id, $0, $1) },
                 utility: { utility(id, $0, $1) })
             if let spent = outcome.expansions {

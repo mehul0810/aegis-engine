@@ -46,11 +46,48 @@ func trial(shared: Bool) throws -> [UInt64] {
     return samples
 }
 
+// The first 63 observers hear a target across a closed passage. The
+// last has a clear lane. At tick 65 all lanes open without another cue.
+func disconnectedTrial(precheck: Bool) throws -> [UInt64] {
+    let closed = NPCNavigationGrid(revision: 2, width: 16, height: 1,
+        walkable: Array(repeating: true, count: 16), blockers: [[14, 0]])!
+    let cue = NPCDecision.Stimulus(id: 100, cell: [15, 0], visible: false, hearingRadius: 16, strength: 1)
+    var actors = Dictionary(uniqueKeysWithValues: ids.map { ($0, initial) })
+    var batch = NPCDecisionBatch(precheckReachability: precheck)
+    var samples = [UInt64]()
+    for tick: UInt64 in 1...128 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let report = try batch.advance(tick: tick, actors: &actors, maximumSearches: 1,
+            maximumExpansions: 16, input: { id in
+                .init(observer: .zero, facing: [1, 0], stimuli: tick == 1 ? [cue] : [],
+                      grid: id == 63 || tick > 64 ? grid : closed)
+            }, hasLineOfSight: { _, _, _ in false }, utility: { _, _, _ in 1 })
+        samples.append(DispatchTime.now().uptimeNanoseconds - start)
+        let idle = tick == 128 || (precheck && tick > 1 && tick <= 64)
+        precondition(report.searches == (idle ? 0 : 1))
+        for id in ids {
+            let decision = report.decisions[id]!
+            precondition(decision.attention?.observedAt == 1)
+            if id == 63 {
+                precondition(decision.route == (precheck || tick >= 64 ? path : .deferred))
+            } else if tick <= 64 {
+                precondition(decision.route == (precheck || tick == id + 1 ? .unreachable : .deferred))
+            } else {
+                precondition(decision.route == (tick >= 65 + id ? path : .deferred))
+            }
+        }
+    }
+    return samples
+}
+
+let disconnected = CommandLine.arguments.dropFirst().elementsEqual(["--disconnected"])
+precondition(disconnected || CommandLine.arguments.count == 1)
 for pair in 0...10 {
     for shared in (pair.isMultiple(of: 2) ? [false, true] : [true, false]) {
-        let times = try trial(shared: shared).sorted()
+        let times = try (disconnected ? disconnectedTrial(precheck: shared) : trial(shared: shared)).sorted()
         if pair == 0 { continue }
         func percentile(_ p: Int) -> UInt64 { times[(times.count * p - 1) / 100] }
-        print(pair, shared ? "shared" : "direct", percentile(50), percentile(95), percentile(99), times.last!)
+        let mode = disconnected ? (shared ? "precheck" : "search") : (shared ? "shared" : "direct")
+        print(pair, mode, percentile(50), percentile(95), percentile(99), times.last!)
     }
 }

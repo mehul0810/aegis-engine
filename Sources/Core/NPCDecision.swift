@@ -340,6 +340,7 @@ public struct NPCDecision: Sendable {
     // zero expansions while still consuming one search slot.
     mutating func measuredAdvance(tick: UInt64, observer: Cell, facing: SIMD2<Double>,
         stimuli: [Stimulus], grid: NPCNavigationGrid?, routeExpansionBudget: UInt,
+        precheckReachability: Bool = false,
         hasLineOfSight: (Cell, Cell) -> Bool,
         utility: (Memory, UInt64) -> Double) throws -> (result: Result, expansions: UInt?) {
         let forwardLength = (facing.x * facing.x + facing.y * facing.y).squareRoot()
@@ -407,7 +408,13 @@ public struct NPCDecision: Sendable {
             }
             if let index = nextPath.firstIndex(of: observer) { nextPath = Array(nextPath[index...]) }
             else { nextPath = [] }
-            if !nextPath.isEmpty { route = .path(nextPath) }
+            if precheckReachability && reachable == nil {
+                // Scoring already checked every candidate against the tile's
+                // connected regions. Never retain a frontier from another start.
+                nextPath = []
+                nextSearch = nil
+                route = .unreachable
+            } else if !nextPath.isEmpty { route = .path(nextPath) }
             else if routeExpansionBudget == 0 { route = .deferred }
             else {
                 if nextSearch?.start != observer || nextSearch?.goal != goal {

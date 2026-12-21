@@ -52,7 +52,7 @@ extension RoomRoute {
         let walker = try world.createCapsuleCharacter(feet: [2, 0, 5], radius: 0.3, cylinderHalfHeight: 0.5)
         let peer = try world.createCapsuleCharacter(feet: [-1, 0, 1], radius: 0.3, cylinderHalfHeight: 0.5)
         var actors: [UInt64: NPCDecision] = [1: mind, 2: mind]
-        var batch = NPCDecisionBatch()
+        var batch = NPCDecisionBatch(precheckReachability: true)
         var cells: [Cell] = [[4, 5], [1, 1]]
         var frames = [DecisionFrame]()
         var crossingStarted = false, unloaded = false, lostSight = false, detoured = false
@@ -140,7 +140,7 @@ extension RoomRoute {
                 unloaded = true
             }
             if tick == 0 {
-                guard case .path(let original) = decision.route, original.contains(crossing),
+                guard report.searches == 1, case .path(let original) = decision.route, original.contains(crossing),
                       report.decisions[2]?.route == .unreachable else {
                     throw RenderError.badCommand("Expected initial route through crossing")
                 }
