@@ -2,7 +2,7 @@
 /// row-major order. Coordinates are tile-local; both axes start at zero.
 package struct WalkabilityTile: Sendable {
     package typealias Cell = SIMD2<Int>
-    static let maximumCellCount = 4_096
+    package static let maximumCellCount = 4_096
 
     private let width: Int
     private let height: Int

@@ -82,12 +82,13 @@ func disconnectedTrial(precheck: Bool) throws -> [UInt64] {
     return samples
 }
 
-// This fixture has one fixed grid, start, goal and cue. Store only the
-// cursor and expansion counts that vary. World pages own observations.
+// The original 66-byte probe record assumed one fixed lane. New saves
+// use the public per-actor record. World pages still own observations.
 func restartTrial(recording: Bool, directory: URL) throws {
     typealias Progress = NPCDecisionBatch.Progress
     let invalid = NPCDecision.Failure.invalidInput
     let cut: UInt64 = 211
+    let contentID: UInt64 = 0x4e50434c414e4501
     var actors = Dictionary(uniqueKeysWithValues: ids.map { ($0, initial) })
     var batch = NPCDecisionBatch(precheckReachability: true)
     var samples = [UInt64]()
@@ -108,12 +109,14 @@ func restartTrial(recording: Bool, directory: URL) throws {
     }
 
     func decode(_ bytes: Data, _ group: WorldStateGroup) throws -> (NPCDecisionBatch, [UInt64: NPCDecision]) {
-        guard bytes.count == 66, bytes.first == 1, bytes[1] == 18, group.pages.count == 8 else { throw invalid }
+        guard group.pages.count == 8 else { throw invalid }
+        let legacy = bytes.count == 66 && bytes.first == 1
+        if legacy && bytes[1] != 18 { throw invalid }
         var minds = [UInt64: NPCDecision]()
         var records = [Progress.Actor]()
         for id in ids {
-            let count = bytes[2 + Int(id)]
-            guard count == (id <= 18 ? 0 : 12),
+            let count: UInt8 = id <= 18 ? 0 : 12
+            guard !legacy || bytes[2 + Int(id)] == count,
                   let page = group.pages[id / 8], page.tick == cut, page.deltas.count == 8,
                   page.deltas[id] == .init(cell: 0, value: 0),
                   let knowledge = page.knowledge[id], knowledge.tick == cut,
@@ -125,8 +128,10 @@ func restartTrial(recording: Bool, directory: URL) throws {
             records.append(.init(id: id, navigation: .init(revision: 1, start: .zero,
                 goal: [15, 0], pendingExpansions: count == 0 ? nil : UInt(count))))
         }
-        guard let progress = Progress(tick: cut, lastServed: UInt64(bytes[1]),
-            precheckReachability: true, actors: records) else { throw invalid }
+        guard let expected = Progress(tick: cut, lastServed: 18, precheckReachability: true,
+                                      actors: records) else { throw invalid }
+        let progress = legacy ? expected : try NPCDecisionCheckpoint.decode(bytes, contentID: contentID, tick: cut)
+        guard progress == expected else { throw invalid }
         let restored = try NPCDecisionBatch(resuming: progress, actors: &minds,
             maximumExpansions: 825, grid: { _ in grid })
         return (restored, minds)
@@ -135,14 +140,9 @@ func restartTrial(recording: Bool, directory: URL) throws {
     if recording {
         for tick in 1...cut { try step(tick) }
         let progress = try batch.progress(actors: actors)
-        guard let cursor = progress.lastServed.flatMap(UInt8.init(exactly:)) else { throw invalid }
-        var bytes = Data([1, cursor])
+        let bytes = try NPCDecisionCheckpoint.encode(progress, contentID: contentID)
         var pages = (0..<8).map { WorldStatePage(region: UInt64($0), tick: cut) }
         for record in progress.actors {
-            guard let nav = record.navigation, nav.start == .zero, nav.goal == [15, 0],
-                  nav.revision == 1, let count = UInt8(exactly: nav.pendingExpansions ?? 0)
-            else { throw invalid }
-            bytes.append(count)
             let index = Int(record.id / 8)
             try pages[index].set(entity: record.id, cell: 0, value: 0)
             try pages[index].setKnowledge(actors[record.id]?.knowledge(in: 1), for: record.id)

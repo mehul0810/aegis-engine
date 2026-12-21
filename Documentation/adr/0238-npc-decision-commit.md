@@ -58,6 +58,14 @@ Keep parent tables out of saves and never install unverified edges.
 Reconstruction costs bounded load-time work. Version the game record
 if traversal order changes. Dormant actors still age and replan normally.
 
+Keep the [versioned navigation record](../development/living-world.md#navigation-record-v1)
+in Assets, alongside the existing world-page codec. The original benchmark
+could infer all coordinates from a single lane. Games need distinct
+endpoints and revisions for each actor. Embedding a bounded subrecord
+in the existing transaction preserves the page format and lets the game
+bind it to a content version. The engine never restores a serialized
+frontier or grants knowledge from an unobserved event.
+
 ## Limits
 
 Keep one serial owner. Prepare all fallible work before the external step.

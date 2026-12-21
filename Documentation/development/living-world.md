@@ -171,6 +171,30 @@ If time, topology or local coordinates changed, deliberately resume knowledge
 and replan under the new conditions. Do not carry over a path to an unseen
 or changed world. See [ADR 0238](../adr/0238-npc-decision-commit.md).
 
+#### Navigation record v1
+
+Use `AegisAssets.NPCDecisionCheckpoint.encode(progress, contentID:)` for
+a bounded subrecord in the game's `WorldStateGroup.simulation` payload.
+Use `NPCDecisionCheckpoint.decode(_:contentID:tick:)` with the expected
+game content ID and completed page tick. Supply a stable content ID covering
+coordinate spaces, grid identities, sensing settings and rules. Change it
+when any of these become incompatible. Validate the roster against page
+ownership and the game's cursor and policy constraints before resuming.
+The decoder checks structure and identity. Only the Core resume step
+checks the grid and reconstructs work. Unknown records fail closed.
+
+All numbers are unsigned big-endian. The 48-byte header starts with
+`AEGNPC01`, followed by five 64-bit words for content ID, tick, actor
+count (0–64), flags and last served ID. Bit 0 enables reachability checks.
+Bit 1 marks a present cursor, including ID zero. All other bits and the
+unused cursor must be zero. Each 32-byte row holds a 64-bit actor ID
+in ascending order, a 64-bit grid revision, four 16-bit coordinates
+(start X/Y and goal X/Y) and a 64-bit search state. Zero means absent
+and requires zero revision and coordinates. One means completed. Larger
+values encode pending expansions plus one. The whole record fits 2,096
+bytes and counts toward the existing 64 KiB group payload bound.
+No world page or group format changes.
+
 ### Matched search probe
 
 After the release build above, run from the repository root on macOS.
@@ -204,12 +228,16 @@ Use the same executable to compare an uninterrupted run and a fresh process.
 ```
 
 Recording requires a new directory. The fixture supplies one visible cue
-at tick 1 and saves eight world pages with a fixed-format simulation record
+at tick 1 and saves eight world pages with a navigation record
 at tick 211. Both processes check every decision against the same expected
 schedule through tick 257. Nineteen actors already have routes, 45 have
 spent 12 expansions each. Rebuilding must fit 825 expansions and 50 ms
 including storage. Check the same 10 ms p95 tick and 64 MiB peak RSS
-limits. This is a synthetic local diagnostic for one grid and one cue.
+limits. The probe also reads its original 66-byte simulation payload for
+that exact lane and tick. Only new saves use the public record. This is
+a synthetic local diagnostic for one grid and one cue. The mixed-grid
+test in [NPCDecisionCheckpointTests](../../Tests/Unit/NPCDecisionCheckpointTests.swift)
+also checks a completed route, an idle actor and a partial search together.
 
 Run `/usr/bin/time -l "$work/npc-search" --disconnected` for a second
 paired workload under the same limits. Give 64 actors one audible cue,
