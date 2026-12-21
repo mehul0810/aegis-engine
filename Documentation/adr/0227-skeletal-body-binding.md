@@ -28,7 +28,7 @@ without this binding still supports scale.
 The [motion lab](../development/skinned-mesh.md#diagnostic-body-measurements)
 owns its two authored variants. No anatomical survey or medical model was
 used to assign those weights. Segment inertias, general joint coupling, muscle
-simulation, dynamic stability, scanned references, a portable asset format
+simulation, dynamic stability, scanned references, cross-tool interchange
 and independent game validation remain open.
 
 ## Addendum for #199
@@ -39,3 +39,12 @@ its child's allowable twist through a linear relation. Restricting this to
 direct parents avoids a second graph and preserves the existing evaluation
 order. An invalid candidate fails before publication. The binding does
 not drive physics constraints or infer joint ranges from a mesh.
+
+### Pack integration
+
+The [optional V2 rig pack](../development/skinned-mesh.md#optional-body-in-version-2)
+binds a body to its ordered joint table and checks authored samples through
+the runtime evaluator. A separate pack version ensures older readers refuse
+the asset instead of silently discarding its constraints. The V1 writer
+and existing body-free fixtures retain their format. Games still own
+reference verification and admission of procedural and retargeted poses.

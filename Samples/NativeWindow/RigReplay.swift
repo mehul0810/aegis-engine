@@ -83,6 +83,7 @@ struct RigMeasurements: Encodable {
     var heldTicks = 0, highContacts = 0, lowContacts = 0
     var recoveredContacts = 0
     var gripCheck: RigGripCheck?
+    var packedBodyKilograms: Double?
 
     var passed: Bool {
         (!(curb || extended) || (heldTicks >= 30 && handError <= 0.003 && handAngle <= 0.001 &&
@@ -567,6 +568,7 @@ extension RigLab {
         else { throw RenderError.badCommand("Interrupted transition did not move") }
         try verifyReset("Interrupted", slot: 2)
         let massBinding = lab.initial.body
+        if lab.initial.usesPackedBody { result.packedBodyKilograms = massBinding.kilograms }
         var lastCenter: SIMD3<Double>?
         var bindingTimes = [Double](), digitTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()

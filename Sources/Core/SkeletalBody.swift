@@ -74,6 +74,11 @@ public struct SkeletalBody: Sendable {
     private let markers: [(index: Int, marker: Landmark)]
     private let limits: [BoundLimit]
 
+    // The pack writer serializes only the validated, bound definition.
+    package var segments: [Segment] { masses.map { $0.segment } }
+    package var landmarks: [Landmark] { markers.map { $0.marker } }
+    package var jointLimits: [JointLimit] { limits.map { $0.limit } }
+
     /// Version 1 accepts up to 256 rigid joints, one mass per contributing
     /// joint and up to 256 unique markers. Helper joints may be massless.
     public init?(version: Int, skeletonID: UInt64, skeleton: Skeleton, source: Source,

@@ -1,4 +1,5 @@
 import AegisCore
+import CryptoKit
 import Foundation
 
 /// Bounded self-contained authoring pack for one skinned mesh and one local transform clip.
@@ -29,6 +30,7 @@ public enum SkinnedMeshPack {
     public struct Asset: Sendable {
         public let binding: SkinBinding
         public let clip: SkeletalClip
+        public let body: SkeletalBody?
     }
 
     public static func bundledLab() throws -> Asset {
@@ -54,8 +56,15 @@ public enum SkinnedMeshPack {
         catch { throw Rejection.malformed }
         let pack: Pack
         do { pack = try JSONDecoder().decode(Pack.self, from: data) }
+        catch Rejection.tooLarge { throw Rejection.tooLarge }
         catch { throw Rejection.malformed }
-        guard pack.version == 1 else { throw Rejection.unsupportedVersion(pack.version) }
+        switch (pack.version, pack.body) {
+        case (1,nil): break
+        case (1,_): throw Rejection.invalidRig
+        case (2,.some):
+            guard pack.joints.count <= Limits.lab.maximumJoints else { throw Rejection.tooLarge }
+        default: throw Rejection.unsupportedVersion(pack.version)
+        }
         guard (1...limits.maximumJoints).contains(pack.joints.count) else { throw Rejection.invalidRig }
         guard pack.mesh.utf8.count <= ((StaticMeshPack.maximumBytes + 2) / 3) * 4,
               let meshData = Data(base64Encoded: pack.mesh), meshData.count <= StaticMeshPack.maximumBytes
@@ -85,7 +94,7 @@ public enum SkinnedMeshPack {
         else { throw Rejection.invalidRig }
         guard (1...joints.count).contains(pack.clip.tracks.count) else { throw Rejection.invalidClip }
 
-        var remaining = limits.maximumKeyframes
+        var remaining = pack.body == nil ? limits.maximumKeyframes : min(limits.maximumKeyframes, Limits.lab.maximumKeyframes)
         let tracks = try pack.clip.tracks.map { track -> SkeletalClip.Track in
             guard !track.keys.isEmpty, track.keys.count <= remaining else { throw Rejection.invalidClip }
             remaining -= track.keys.count
@@ -96,17 +105,54 @@ public enum SkinnedMeshPack {
         }
         guard let clip = SkeletalClip(skeleton: skeleton, durationSeconds: pack.clip.duration, tracks: tracks,
                                       maximumKeyframes: limits.maximumKeyframes) else { throw Rejection.invalidClip }
-        return Asset(binding: binding, clip: clip)
+        let body = try pack.body.map { record in
+            guard record.layoutSHA256 == (try layoutDigest(pack.joints)) else { throw Rejection.invalidRig }
+            let value = try record.bind(to: skeleton)
+            try validate(value, clip: clip)
+            return value
+        }
+        return Asset(binding: binding, clip: clip, body: body)
     }
 
     /// Deterministic V1 authoring output for a trusted in-memory binding and
     /// one clip. Keep both the original file limits and any smaller caller limits.
     public static func encode(binding: SkinBinding, clip: SkeletalClip, limits: Limits = .lab) throws -> Data {
+        try write(binding: binding, clip: clip, body: nil, limits: limits)
+    }
+
+    /// V2 requires a matching rigid body and checks every distinct authored key time.
+    public static func encode(binding: SkinBinding, clip: SkeletalClip, body: SkeletalBody,
+                              limits: Limits = .lab) throws -> Data {
+        try write(binding: binding, clip: clip, body: body, limits: limits)
+    }
+
+    private static func validate(_ body: SkeletalBody, clip: SkeletalClip) throws {
+        var visited = Set<Double>()
+        for track in clip.tracks {
+            for key in track.keyframes where visited.insert(key.timeSeconds).inserted {
+                guard let pose = clip.sample(at: key.timeSeconds), body.sample(pose) != nil else {
+                    throw Rejection.invalidClip
+                }
+            }
+        }
+    }
+
+    private static func layoutDigest(_ joints: [Pack.Joint]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return SHA256.hash(data: try encoder.encode(joints)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func write(binding: SkinBinding, clip: SkeletalClip, body: SkeletalBody?, limits: Limits) throws -> Data {
         let rig = binding.skeleton
         guard rig.joints.count <= min(limits.maximumJoints, Limits.lab.maximumJoints),
               clip.keyframeCount <= min(limits.maximumKeyframes, Limits.lab.maximumKeyframes)
         else { throw Rejection.tooLarge }
         guard clip.matches(rig) else { throw Rejection.invalidRig }
+        if let body {
+            guard clip.matches(body.skeleton) else { throw Rejection.invalidRig }
+            try validate(body, clip: clip)
+        }
         let mesh: Data
         do { mesh = try StaticMeshPack.encodeBinary(binding.mesh) }
         catch StaticMeshPackError.tooLarge { throw Rejection.tooLarge }
@@ -127,8 +173,9 @@ public enum SkinnedMeshPack {
                 .init(time: $0.timeSeconds, local: row($0.transform))
             })
         }
-        let pack = Pack(version: 1, skeletonID: rig.id, mesh: mesh.base64EncodedString(), joints: joints,
-                        influences: influences, clip: .init(duration: clip.durationSeconds, tracks: tracks))
+        let record = try body.map { BodyRecord($0, layoutSHA256: try layoutDigest(joints)) }
+        let pack = Pack(version: body == nil ? 1 : 2, skeletonID: rig.id, mesh: mesh.base64EncodedString(), joints: joints,
+                        influences: influences, clip: .init(duration: clip.durationSeconds, tracks: tracks), body: record)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let result = try encoder.encode(pack)
@@ -136,6 +183,9 @@ public enum SkinnedMeshPack {
         do { try JSONPackShape.validate(result, maximumTokens: min(limits.maximumJSONTokens, Limits.lab.maximumJSONTokens)) }
         catch JSONPackShape.Rejection.tooLarge { throw Rejection.tooLarge }
         catch { throw Rejection.malformed }
+        // Reload the actual representation before publishing. Quaternion
+        // normalization on read can move a sample across a tight joint limit.
+        if body != nil { _ = try decode(result, limits: limits) }
         return result
     }
 
@@ -182,5 +232,6 @@ public enum SkinnedMeshPack {
         let joints: [Joint]
         let influences: [Influence]
         let clip: Clip
+        let body: BodyRecord?
     }
 }

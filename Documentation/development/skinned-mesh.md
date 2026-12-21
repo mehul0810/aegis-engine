@@ -29,6 +29,38 @@ joint indices have an unsigned 16-bit representation. The loader rejects
 a final symlink or non-regular file. There are no external resource
 references, decompression, script hooks, or network reads.
 
+### Optional body in version 2
+
+Use `SkinnedMeshPack.encode(binding:clip:body:limits:)` to include a
+[validated body](#diagnostic-body-measurements) from the same ordered
+skeleton. The existing encoder still emits V1. The reader returns
+`asset.body == nil` for V1 and requires a body for V2. A file labelled V1
+with a body object fails. Consumers that require physical definitions
+should check for a body explicitly and retain the previous asset until
+both the generic loader and their own route checks pass.
+
+V2 retains the V1 fields and adds a required `body` object. Use the
+engine writer for this profile. Its `version` is 1, `skeletonID` matches
+the outer pack, and `layoutSHA256` is the lowercase SHA-256 of the ordered
+joint records encoded with Swift JSONEncoder sorted keys. This detects a
+stale joint table. It covers only that table and depends on the encoder's
+number representation. The digest cannot authenticate a file.
+
+| Body field | Meaning |
+| --- | --- |
+| `source`, `referenceID` | `authored` without an ID or `measured` with an unsigned 64-bit reference in the game's own catalog |
+| `kilograms` | Total mass checked against the contributing segments |
+| `segments` | Joint ID, kilograms and XYZ centre in local metres as `jointID`, `kilograms`, `localCenter` |
+| `landmarks` | `id`, `jointID`, `localPoint` in metres and unit `localAxis` |
+| `jointLimits` | Zero or more [limits](#coupled-joint-limits) with `jointID`, `localAxis`, `twistRadians` pair, `maximumSwingRadians`, `coupled`, `parentRatio`, `toleranceRadians`. Set both coupling numbers to zero when disabled. |
+
+Each table is limited to 256 entries. V2 accepts at most 256 joints and
+4,096 keys even with larger caller limits. The writer and reader sample
+the whole bound body at every distinct authored key time. The writer
+also checks its emitted bytes before returning them. This does not
+certify interpolation, retargeting or procedural motion. Check each
+final pose with `body.sample(_:)` before using it.
+
 Use the returned `binding.mesh` in a `SceneMeshResourceTable`. Pass the
 binding through `StreetMeshSkin` and sample `asset.clip` for the initial
 and later frames of a `NativeStreetScene.SkinnedFrame`. The game owns clip
@@ -547,6 +579,23 @@ bind layout and caps output at the smaller of the given and lab limits.
 Byte equality applies to repeat exports of the same in-memory source on
 the same toolchain. Decoding may renormalize quaternions and weights.
 The original source and rig format remain independent of Blender.
+
+To exercise the V2 path with the same diagnostic walk, use the same
+temporary directory and release executable as above.
+
+    "$demo" --rig-clip-check --locomotion --export-walk --body > "$work/body.rig.json"
+    "$demo" --rig-pack-check "$work/body.rig.json"
+    "$demo" --rig-clip-check --locomotion --walk-pack "$work/body.rig.json" --curb
+    python3 -B Scripts/test-demo-arguments.py "$demo" --with-metal -k test_walk_pack
+
+Inspection reports `bodyKilograms` and the replay reports
+`packedBodyKilograms` when the imported profile is active. This fixed
+controller requires the four original sole and palm markers, segment
+centres within one metre of their joints, and the original proportions.
+It refuses V2 retargeting and extra joint limits before playback because
+the walk keys alone cannot establish that later controller poses comply.
+The generic reader supports coupled limits. Blender and OpenUSD tooling
+retain their existing export formats.
 
 ## Blender export
 

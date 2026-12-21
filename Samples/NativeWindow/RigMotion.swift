@@ -48,6 +48,7 @@ struct RigMotion {
     static let delta = 1.0 / 60
     let rig: Skeleton
     let body: SkeletalBody
+    let usesPackedBody: Bool
     let performance: FacialPerformance?
     private(set) var neighbor: RigNeighbor?
     private(set) var secondary: RigSecondary?
@@ -60,7 +61,7 @@ struct RigMotion {
 
     /// Authored weights for the two diagnostic proportions only. The paired
     /// limb centers follow this rig's rest lengths, including retargeting.
-    private static func diagnosticBody(_ rig: Skeleton, grip: RigGrip?) throws -> SkeletalBody {
+    static func diagnosticBody(_ rig: Skeleton, grip: RigGrip?) throws -> SkeletalBody {
         var masses = [SkeletalBody.Segment]()
         var landmarks = [SkeletalBody.Landmark]()
         for bone in Bone.allCases {
@@ -254,7 +255,8 @@ struct RigMotion {
     }
 
     init(curb: Bool, course: Course, longLegs: Bool, reaction: Bool = false,
-         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil, cup: Bool = false, walk: SkeletalClip? = nil) throws {
+         performance: Bool, phonemes: Bool, secondary: Bool, fixed: Bool, social: Bool = false, grip: RigGrip? = nil,
+         cup: Bool = false, walk: SkeletalClip? = nil, packedBody: SkeletalBody? = nil) throws {
         self.curb = curb
         self.course = course
         self.grip = grip
@@ -296,7 +298,25 @@ struct RigMotion {
                                                 maximumClips: 6, maximumKeyframes: course == .legacy ? 1024 : 2048) else { throw RenderError.resources }
         keyCount = clips.reduce(0) { $0 + $1.keyframeCount }
         rig = destination
-        body = try Self.diagnosticBody(destination, grip: grip)
+        let expected = try Self.diagnosticBody(destination, grip: grip)
+        usesPackedBody = packedBody != nil
+        if let packedBody {
+            // The walk's keys alone cannot certify the controller's root
+            // displacement, look turns, procedural contacts or blends.
+            let markers = packedBody.landmarks
+            guard packedBody.skeleton.id == rig.id, packedBody.skeleton.joints == rig.joints,
+                  packedBody.jointLimits.isEmpty, markers.count == expected.landmarks.count,
+                  packedBody.segments.allSatisfy({ simd_length($0.localCenter) <= 1 }),
+                  expected.landmarks.allSatisfy({ required in
+                      markers.contains { marker in
+                          marker.id == required.id && marker.jointID == required.jointID &&
+                          marker.localPoint == required.localPoint && marker.localAxis == required.localAxis
+                      }
+                  }) else { throw RenderError.badCommand("Incompatible walk body") }
+            body = packedBody
+        } else {
+            body = expected
+        }
         player = playback
         pose = playback.pose
         uncorrected = playback.pose
@@ -523,8 +543,8 @@ struct RigMotion {
             fitted = try grip.close(fitted, rig: rig, tick: sampleTime)
             digitSolveMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         }
-        if grip?.opposed == true, body.sample(fitted) == nil {
-            throw RenderError.badCommand("Thumb joint constraint failed")
+        if usesPackedBody || grip?.opposed == true, body.sample(fitted) == nil {
+            throw RenderError.badCommand("Body constraint failed")
         }
         pose = fitted
     }

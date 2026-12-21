@@ -31,9 +31,13 @@ final class RigPlayback {
     private var accepted: RigMotion
     private(set) var displayed: RigMotion
 
-    static func exportWalk() throws -> Data {
+    static func exportWalk(includeBody: Bool) throws -> Data {
         let rig = try RigMotion.skeleton()
-        return try SkinnedMeshPack.encode(binding: RigFigure.binding(rig), clip: RigMotion.clip(.walk, rig: rig))
+        let binding = try RigFigure.binding(rig), clip = try RigMotion.clip(.walk, rig: rig)
+        if includeBody {
+            return try SkinnedMeshPack.encode(binding: binding, clip: clip, body: RigMotion.diagnosticBody(rig, grip: nil))
+        }
+        return try SkinnedMeshPack.encode(binding: binding, clip: clip)
     }
 
     init(slow: Bool, curb: Bool, warm: Bool, fixed: Bool, course: RigMotion.Course,
@@ -46,7 +50,8 @@ final class RigPlayback {
         self.portrait = portrait
         let motion = try RigMotion(curb: curb, course: course, longLegs: longLegs, reaction: reaction,
                                    performance: performance, phonemes: phonemes, secondary: secondary,
-                                   fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip)
+                                   fixed: fixed, social: social, grip: grip, cup: cup, walk: imported?.clip,
+                                   packedBody: imported?.body)
         let binding: SkinBinding
         if let imported {
             // The sole and palm landmarks belong to this exact mesh and bind layout.

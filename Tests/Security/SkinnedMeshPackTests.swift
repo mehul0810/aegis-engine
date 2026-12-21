@@ -1,6 +1,7 @@
 import AegisAssets
 import AegisCore
 import Foundation
+import simd
 import XCTest
 
 final class SkinnedMeshPackTests: XCTestCase {
@@ -98,6 +99,77 @@ final class SkinnedMeshPackTests: XCTestCase {
 }
 
 extension SkinnedMeshPackTests {
+    func testBodyPackBindsProvenanceLimitsAndRejectsInvalidKeys() throws {
+        let original = try SkinnedMeshPack.decode(JSONSerialization.data(withJSONObject: pack()))
+        XCTAssertNil(original.body)
+        let rig = original.binding.skeleton
+        typealias Limit = SkeletalBody.JointLimit
+        let base = try XCTUnwrap(Limit(jointID: 1, localAxis: [0,0,1], twistRadians: [-1,1], maximumSwingRadians: 0))
+        let pair = try XCTUnwrap(Limit.Coupling(parentRatio: 0.5, toleranceRadians: 0.01))
+        let tip = try XCTUnwrap(Limit(jointID: 2, localAxis: [0,0,1], twistRadians: [-1,1],
+                                     maximumSwingRadians: 0, coupling: pair))
+        let body = try XCTUnwrap(SkeletalBody(version: 1, skeletonID: 77, skeleton: rig,
+            source: .measured(referenceID: UInt64.max), kilograms: 3,
+            segments: [.init(jointID: 2, kilograms: 1, localCenter: [0,1,0]),
+                       .init(jointID: 1, kilograms: 2, localCenter: [0,0,0])],
+            landmarks: [.init(id: 5, jointID: 2, localPoint: [1,0,0], localAxis: [0,0,1])],
+            jointLimits: [tip,base]))
+        // The original V1 clip translates the constrained link.
+        XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: original.binding, clip: original.clip, body: body))
+        let rest = rig.restPose.locals[0]
+        let clip = try XCTUnwrap(SkeletalClip(skeleton: rig, durationSeconds: 1, tracks: [
+            .init(jointIndex: 0, keyframes: [.init(timeSeconds: 0, transform: rest),
+                                            .init(timeSeconds: 1, transform: rest)])
+        ], maximumKeyframes: 2))
+        let bytes = try SkinnedMeshPack.encode(binding: original.binding, clip: clip, body: body)
+        let loaded = try SkinnedMeshPack.decode(bytes)
+        let profile = try XCTUnwrap(loaded.body)
+        XCTAssertEqual(profile.source, .measured(referenceID: UInt64.max))
+        XCTAssertEqual(try SkinnedMeshPack.encode(binding: loaded.binding, clip: loaded.clip, body: profile), bytes)
+        let sample = try XCTUnwrap(profile.sample(rig.restPose))
+        XCTAssertEqual(sample.centerOfMass.y, 1.0/3, accuracy: 1e-10)
+        XCTAssertEqual(sample.landmarks[5]?.point, [1,0,0])
+        var bent = rig.restPose.locals
+        bent[0] = try XCTUnwrap(.init(rotationXYZW: simd_quatf(angle: 0.5, axis: [0,0,1]).vector))
+        XCTAssertNil(profile.sample(try XCTUnwrap(rig.pose(localTransforms: bent))))
+        let invalid = try XCTUnwrap(SkeletalClip(skeleton: rig, durationSeconds: 1, tracks: [
+            .init(jointIndex: 0, keyframes: [.init(timeSeconds: 0, transform: rest),
+                                            .init(timeSeconds: 0.5, transform: bent[0]),
+                                            .init(timeSeconds: 1, transform: rest)])
+        ], maximumKeyframes: 3))
+        XCTAssertThrowsError(try SkinnedMeshPack.encode(binding: original.binding, clip: invalid, body: profile))
+        var input = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let record = try XCTUnwrap(input["body"] as? [String: Any])
+        func reject(_ candidate: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: candidate)
+            XCTAssertThrowsError(try SkinnedMeshPack.decode(data))
+        }
+        var joints = try XCTUnwrap(input["joints"] as? [[String: Any]])
+        joints[1]["rest"] = [1,0,0,0,0,0,1,1,1,1]
+        var stale = input
+        stale["joints"] = joints
+        try reject(stale)
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: SkinnedMeshPack.encode(
+            binding: original.binding, clip: invalid)) as? [String: Any])
+        stale = input
+        stale["clip"] = raw["clip"]
+        try reject(stale)
+        for (key,value) in ["version": 2, "referenceID": NSNull(), "skeletonID": 78,
+                            "source": "authored", "kilograms": 4, "landmarks": [], "jointLimits": NSNull(),
+                            "segments": Array(repeating: 0, count: 257)] as [String: Any] {
+            var bad = record
+            bad[key] = value
+            input["body"] = bad
+            try reject(input)
+        }
+        input.removeValue(forKey: "body")
+        try reject(input)
+        input["body"] = record
+        input["version"] = 1
+        try reject(input)
+        XCTAssertEqual(try SkinnedMeshPack.decode(bytes).body?.kilograms, 3)
+    }
+
     func testDeterministicExportReadbackRejectsStaleClipsAndSmallerBudgets() throws {
         let raw = try pack()
         let original = try SkinnedMeshPack.decode(JSONSerialization.data(withJSONObject: raw))

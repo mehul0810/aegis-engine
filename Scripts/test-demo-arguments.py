@@ -815,6 +815,51 @@ class DemoArgumentsTest(unittest.TestCase):
             self.assertGreater(b["meanRGB"][0] - a["meanRGB"][0], 3)
             self.assertGreater(a["meanRGB"][2] - b["meanRGB"][2], 3)
 
+    def test_walk_pack_with_body(self):
+        base = [str(DEMO), "--rig-clip-check", "--locomotion"]
+        def export():
+            return subprocess.run([*base, "--export-walk", "--body"], check=True, capture_output=True, timeout=15).stdout
+        data = export()
+        self.assertEqual(data, export())
+        pack = json.loads(data)
+        self.assertEqual(pack["version"], 2)
+        self.assertEqual(pack["body"]["source"], "authored")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "body.rig.json"
+            inspect = [str(DEMO), "--rig-pack-check", str(path)]
+            replay = [*base, "--walk-pack", str(path), "--curb"]
+            bad = deepcopy(pack)
+            bad["body"]["segments"][0]["kilograms"] = -1
+            path.write_text(json.dumps(bad))
+            self.assertNotEqual(subprocess.run(inspect, capture_output=True, timeout=15).returncode, 0)
+            path.write_bytes(data)
+            report = json.loads(subprocess.run(inspect, check=True, capture_output=True, timeout=15).stdout)
+            self.assertEqual(report["bodyKilograms"], 70)
+            if WITH_METAL:
+                bad = deepcopy(pack)
+                bad["body"]["landmarks"][0]["localPoint"][1] += 0.02
+                path.write_text(json.dumps(bad))
+                self.assertIn(b"Incompatible walk body", subprocess.run(replay, capture_output=True, timeout=30).stderr)
+                limited = deepcopy(pack)
+                limited["body"]["jointLimits"] = [dict(jointID=0, localAxis=[0,1,0], twistRadians=[-3,3],
+                    maximumSwingRadians=3, coupled=False, parentRatio=0, toleranceRadians=0)]
+                path.write_text(json.dumps(limited))
+                subprocess.run(inspect, check=True, capture_output=True, timeout=15)
+                self.assertIn(b"Incompatible walk body", subprocess.run(replay, capture_output=True, timeout=30).stderr)
+                path.write_bytes(data)
+                self.assertIn(b"Incompatible walk body", subprocess.run([*replay, "--long-legs"],
+                              capture_output=True, timeout=30).stderr)
+                def run():
+                    return json.loads(subprocess.run(replay, check=True, capture_output=True, timeout=60).stdout)
+                original = run()
+                self.assertEqual(original["packedBodyKilograms"], 70)
+                self.assertEqual(original["heldTicks"], 46)
+                pack["body"]["segments"][0]["localCenter"][1] += 0.01
+                path.write_text(json.dumps(pack))
+                shifted = run()
+                self.assertEqual(original["poseSHA256"], shifted["poseSHA256"])
+                self.assertGreater(shifted["massHeight"] - original["massHeight"], 0.001)
+
     def test_walk_pack_export_and_import(self):
         base = [str(DEMO), "--rig-clip-check", "--locomotion"]
         with tempfile.TemporaryDirectory() as folder:
