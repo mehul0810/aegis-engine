@@ -20,6 +20,18 @@ struct RigGrip {
     var thumbLink: V { [-0.040,-0.005,0] }
     var thumbPad: V { [-0.017,-0.030,0] }
     var thumbGoal: V { [-0.036,-0.073,thumbBase.z] }
+
+    // The two authored hinges turn together for this handle geometry.
+    static func thumbLimits() throws -> [SkeletalBody.JointLimit] {
+        typealias Limit = SkeletalBody.JointLimit
+        guard let pair = Limit.Coupling(parentRatio: 0.72, toleranceRadians: 0.02),
+              let base = Limit(jointID: UInt32(thumb), localAxis: [0,0,1],
+                               twistRadians: [-0.01,0.6], maximumSwingRadians: 0.01),
+              let tip = Limit(jointID: UInt32(thumb+1), localAxis: [0,0,1],
+                              twistRadians: [-0.01,1], maximumSwingRadians: 0.01, coupling: pair)
+        else { throw RenderError.resources }
+        return [base, tip]
+    }
     static let axis = V(0,1,0)
     func base(_ i: Int) -> V { [0,-0.08,0.018 + (Float(i)-1.5)*0.020*scale] }
     func upper(_ i: Int) -> Float { [0.039,0.040,0.039,0.038][i] * scale }
@@ -102,6 +114,7 @@ struct RigGrip {
 /// sign convention of the box shader, independently of the hand solver.
 struct RigGripCheck: Encodable {
     struct Opposition: Encodable {
+        var rejectedUncoupledPose = false
         var padError: Float = 0
         var releaseClearance: Float = 0
         var contacts = 0
@@ -125,7 +138,7 @@ struct RigGripCheck: Encodable {
 
     var passed: Bool {
         if let thumb = opposition {
-            guard thumb.contacts == heldSamples, thumb.padError <= 0.001,
+            guard thumb.rejectedUncoupledPose, thumb.contacts == heldSamples, thumb.padError <= 0.001,
                   thumb.releaseClearance >= 0.015, thumb.closePixels >= 50 else { return false }
         }
         return closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&

@@ -16,6 +16,95 @@ final class SkeletalBodyTests: XCTestCase {
     private let tip = SkeletalBody.Segment(jointID: 20, kilograms: 1, localCenter: [1, 0, 0])
     private let point = SkeletalBody.Landmark(id: 90, jointID: 20, localPoint: [2, 0, 0], localAxis: [1, 0, 0])
 
+    typealias Limit = SkeletalBody.JointLimit
+
+    private func constrained(_ skeleton: Skeleton, _ limits: [Limit]) -> SkeletalBody? {
+        .init(version: 1, skeletonID: skeleton.id, skeleton: skeleton, source: .authored,
+              kilograms: 4, segments: [base, tip], landmarks: [point], jointLimits: limits)
+    }
+
+    func testCouplingUsesLocalRestAxesAndRejectsIndividuallyLegalMotion() throws {
+        let rest = simd_quatf(angle: .pi/2, axis: [1,0,0])
+        let skeleton = try XCTUnwrap(Skeleton(id: 8, joints: [
+            .init(id: 40, parentIndex: nil, restLocal: try XCTUnwrap(.init(rotationXYZW: rest.vector))),
+            .init(id: 20, parentIndex: 0, restLocal: try XCTUnwrap(.init(translation: [1,0,0])))
+        ], maximumJoints: 2))
+        let parent = try XCTUnwrap(Limit(jointID: 40, localAxis: [0,0,1],
+                                         twistRadians: [-0.1,0.8], maximumSwingRadians: 0.1))
+        let inverse = try XCTUnwrap(Limit.Coupling(parentRatio: -0.5, toleranceRadians: 0.01))
+        let child = try XCTUnwrap(Limit(jointID: 20, localAxis: [0,1,0], twistRadians: [-0.6,0.1],
+                                        maximumSwingRadians: 0.1, coupling: inverse))
+        let body = try XCTUnwrap(constrained(skeleton, [child,parent]))
+        func sample(_ a: Float, _ b: Float, swing: Float = 0, sign: Float = 1) throws -> SkeletalBody.Sample? {
+            let rotation = rest * simd_quatf(angle: swing, axis: [1,0,0]) * simd_quatf(angle: a, axis: [0,0,1])
+            let p = try XCTUnwrap(Skeleton.Transform(rotationXYZW: rotation.vector * sign))
+            let c = try XCTUnwrap(Skeleton.Transform(translation: [1,0,0],
+                rotationXYZW: simd_quatf(angle: b, axis: [0,1,0]).vector))
+            return body.sample(try XCTUnwrap(skeleton.pose(localTransforms: [p,c])))
+        }
+        XCTAssertNotNil(try sample(0.6,-0.3, swing: 0.05))
+        XCTAssertNotNil(try sample(0.6,-0.3, sign: -1))
+        XCTAssertNil(try sample(0.6,-0.2))
+        XCTAssertNil(try sample(0.6,-0.3, swing: 0.15))
+        XCTAssertNil(try sample(-0.15,0.075))
+        XCTAssertNil(try sample(0.9,-0.45))
+        XCTAssertNotNil(try sample(0.6,-0.3))
+    }
+
+    func testInvalidJointBindingsCannotReplaceAWorkingProfile() throws {
+        let skeleton = try rig()
+        let pair = try XCTUnwrap(Limit.Coupling(parentRatio: 1, toleranceRadians: 0))
+        func limit(_ id: UInt32, paired: Bool = false) throws -> Limit {
+            try XCTUnwrap(.init(jointID: id, localAxis: [0,0,1], twistRadians: [-.pi,.pi],
+                                maximumSwingRadians: .pi, coupling: paired ? pair : nil))
+        }
+        let root = try limit(40), child = try limit(20, paired: true)
+        let original = try XCTUnwrap(constrained(skeleton, [root,child]))
+        XCTAssertNil(constrained(skeleton, [child]))
+        XCTAssertNil(constrained(skeleton, [try limit(40, paired: true)]))
+        XCTAssertNil(constrained(skeleton, [root,root]))
+        XCTAssertNil(constrained(skeleton, [try limit(99)]))
+        XCTAssertNil(constrained(skeleton, Array(repeating: root, count: 257)))
+        for axis: SIMD3<Float> in [.zero, [0,0,2], [.nan,0,0]] {
+            XCTAssertNil(Limit(jointID: 40, localAxis: axis, twistRadians: [-1,1], maximumSwingRadians: 1))
+        }
+        for bad: Float in [.nan,.infinity,-1] {
+            XCTAssertNil(Limit.Coupling(parentRatio: 0.7, toleranceRadians: bad))
+            XCTAssertNil(Limit(jointID: 40, localAxis: [0,1,0], twistRadians: [-1,bad], maximumSwingRadians: 1))
+            XCTAssertNil(Limit(jointID: 40, localAxis: [0,1,0], twistRadians: [-1,1], maximumSwingRadians: bad))
+        }
+        XCTAssertNil(Limit.Coupling(parentRatio: .nan, toleranceRadians: 0))
+        var locals = skeleton.restPose.locals
+        locals[1] = try XCTUnwrap(.init(translation: [2.001,0,0]))
+        XCTAssertNil(original.sample(try XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        locals[1] = try XCTUnwrap(.init(translation: [2,0,0], rotationXYZW: [1,0,0,0]))
+        XCTAssertNil(original.sample(try XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        locals[1] = try XCTUnwrap(.init(translation: [2,0,0],
+            rotationXYZW: simd_quatf(angle: .pi, axis: [1,0,0]).vector))
+        XCTAssertNil(original.sample(try XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        XCTAssertNotNil(original.sample(skeleton.restPose))
+    }
+
+    func testMaximumCoupledChainBindsInSkeletonOrder() throws {
+        let identity = try XCTUnwrap(Skeleton.Transform())
+        let joints = (0..<256).map { i in
+            Skeleton.Joint(id: UInt32(i), parentIndex: i == 0 ? nil : i-1, restLocal: identity)
+        }
+        let skeleton = try XCTUnwrap(Skeleton(id: 19, joints: joints, maximumJoints: 256))
+        let pair = try XCTUnwrap(Limit.Coupling(parentRatio: 1, toleranceRadians: 0.001))
+        let limits = try joints.reversed().map { joint in
+            try XCTUnwrap(Limit(jointID: joint.id, localAxis: [0,0,1], twistRadians: [-1,1],
+                                maximumSwingRadians: 0.1, coupling: joint.id == 0 ? nil : pair))
+        }
+        let body = try XCTUnwrap(constrained(skeleton, limits))
+        let bent = try XCTUnwrap(Skeleton.Transform(rotationXYZW: simd_quatf(angle: 0.01, axis: [0,0,1]).vector))
+        var locals = Array(repeating: bent, count: 256)
+        XCTAssertNotNil(body.sample(try XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        locals[255] = identity
+        XCTAssertNil(body.sample(try XCTUnwrap(skeleton.pose(localTransforms: locals))))
+        XCTAssertNotNil(body.sample(skeleton.restPose))
+    }
+
     func testOffsetRotationAndUnequalMassHaveIndependentAnalyticResults() throws {
         let skeleton = try rig()
         let body = try XCTUnwrap(SkeletalBody(version: 1, skeletonID: 7, skeleton: skeleton, source: .authored,

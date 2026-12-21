@@ -88,8 +88,9 @@ struct RigMotion {
                 landmarks.append(.init(id: id, jointID: id, localPoint: bone == .rightHand ? (grip?.palm ?? Self.palmOffset) : Self.palmOffset, localAxis: [0, 0, 1]))
             }
         }
+        let limits = try grip?.opposed == true ? RigGrip.thumbLimits() : []
         guard let binding = SkeletalBody(version: 1, skeletonID: rig.id, skeleton: rig, source: .authored,
-                                        kilograms: 70, segments: masses, landmarks: landmarks)
+                                        kilograms: 70, segments: masses, landmarks: landmarks, jointLimits: limits)
         else { throw RenderError.badCommand("Invalid diagnostic body") }
         return binding
     }
@@ -516,13 +517,14 @@ struct RigMotion {
             guard let recovered = rig.blendedPose(from: fitted, to: release.pose,
                                                    subtreeRoot: Bone.rightShoulder.rawValue, weight: weight)
             else { throw RenderError.resources }
-            pose = recovered
-            return
-        }
-        if let grip, grip.closure(sampleTime) > 0 {
+            fitted = recovered
+        } else if let grip, grip.closure(sampleTime) > 0 {
             let start = DispatchTime.now().uptimeNanoseconds
             fitted = try grip.close(fitted, rig: rig, tick: sampleTime)
             digitSolveMS = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        }
+        if grip?.opposed == true, body.sample(fitted) == nil {
+            throw RenderError.badCommand("Thumb joint constraint failed")
         }
         pose = fitted
     }

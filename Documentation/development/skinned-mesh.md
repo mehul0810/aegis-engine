@@ -794,6 +794,70 @@ and axes in skeleton space. Positions include translation. Axes do not.
 Keep the profile and skeleton together. The application must give a new ID
 to a changed ordered rig and verify any measurement catalog and rights.
 
+### Coupled joint limits
+
+Pass `jointLimits:` to the version 1 initializer to restrict selected
+joints. Omitting the argument keeps the original behavior. Define at most
+one limit per stable joint ID. The joint centre is its rest translation in
+the parent frame. A limited joint may move that offset by at most 0.000001 m
+for interpolation rounding. Leave translating roots unrestricted.
+
+Run this example in a Swift executable linked to `AegisCore`. It isolates
+the [five-digit fixture](#five-digit-grip) coupling on two synthetic
+hinges. Its lengths, mass and angular limits are illustrative.
+
+```swift
+import AegisCore
+import simd
+
+func measure(_ childAngle: Float) -> SkeletalBody.Sample? {
+    typealias Limit = SkeletalBody.JointLimit
+    let offset = SIMD3<Float>(0, 0.04, 0)
+    let axis = SIMD3<Float>(0, 0, 1)
+    guard let root = Skeleton.Transform(), let link = Skeleton.Transform(translation: offset),
+          let rig = Skeleton(id: 1, joints: [
+              .init(id: 24, parentIndex: nil, restLocal: root),
+              .init(id: 25, parentIndex: 0, restLocal: link)
+          ], maximumJoints: 2),
+          let pair = Limit.Coupling(parentRatio: 0.72, toleranceRadians: 0.02),
+          let base = Limit(jointID: 24, localAxis: axis, twistRadians: [-0.01,0.6],
+                           maximumSwingRadians: 0.01),
+          let tip = Limit(jointID: 25, localAxis: axis, twistRadians: [-0.01,1],
+                          maximumSwingRadians: 0.01, coupling: pair),
+          let body = SkeletalBody(version: 1, skeletonID: rig.id, skeleton: rig, source: .authored,
+              kilograms: 0.1, segments: [
+                  .init(jointID: 24, kilograms: 0.06, localCenter: offset/2),
+                  .init(jointID: 25, kilograms: 0.04, localCenter: offset/2)
+              ], landmarks: [.init(id: 1, jointID: 25, localPoint: offset, localAxis: axis)],
+              jointLimits: [base,tip]),
+          let a = Skeleton.Transform(rotationXYZW: simd_quatf(angle: 0.5, axis: axis).vector),
+          let b = Skeleton.Transform(translation: offset,
+                                     rotationXYZW: simd_quatf(angle: childAngle, axis: axis).vector),
+          let pose = rig.pose(localTransforms: [a,b]) else { return nil }
+    return body.sample(pose)
+}
+
+precondition(measure(0.36)?.landmarks[1] != nil)
+precondition(measure(0.39) == nil)
+```
+
+In a running game, retain the rig and binding across samples. Only the
+local transforms need to change.
+
+Twist is the signed angle about the unit axis in local rest coordinates.
+Swing is the remaining angular magnitude. Both use radians. The twist range
+must include zero. A coupling requires a limited immediate parent. It bounds
+the absolute difference between child twist and parent twist times the ratio.
+Negative ratios allow opposite directions. Inputs may arrive in any order.
+Binding follows skeleton order, with at most 256 limits and 2 KiB of twist
+scratch per sample. Relative half turns with absolute quaternion scalar at
+or below `Float.ulpOfOne` are rejected because the direction is ambiguous.
+
+Check `sample(_:)` after blending and before publishing the pose. It returns
+nil on a failed limit. Keep the last accepted pose until a new one passes.
+The opposition replay checks an invalid distal reset at tick 394 and then
+resamples the unchanged grip. These checks apply to sampled poses only.
+
 ### One or two simultaneous contacts
 
 Use `SkeletalBody.Contact` for an authored palm or other landmark on a rigid
@@ -820,8 +884,8 @@ input pose. This includes clamped reaches outside tolerance. Keep the
 accepted pose and object ownership separate from a proposed reach.
 Recompute moving targets each tick. Blend acquisition and release outside
 the fit and measure contact again on any subsequently modified pose.
-This is kinematic placement. It does not test collision, joint limits,
-finger closure or grip strength.
+The final candidate must pass any bound joint limits. This kinematic fit
+does not check collision, finger closure or grip strength.
 
 Run `swift test --filter 'SkeletalBodyTests|SkeletalContactTests'` for the analytic two-segment
 case and refusal controls. The release replay uses the original diagnostic

@@ -27,6 +27,15 @@ without this binding still supports scale.
 
 The [motion lab](../development/skinned-mesh.md#diagnostic-body-measurements)
 owns its two authored variants. No anatomical survey or medical model was
-used to assign those weights. Segment inertias, coupled limits, muscle
+used to assign those weights. Segment inertias, general joint coupling, muscle
 simulation, dynamic stability, scanned references, a portable asset format
 and independent game validation remain open.
+
+## Addendum for #199
+
+The optional [joint limits](../development/skinned-mesh.md#coupled-joint-limits)
+use the same skeleton, provenance and sample boundary. A parent can drive
+its child's allowable twist through a linear relation. Restricting this to
+direct parents avoids a second graph and preserves the existing evaluation
+order. An invalid candidate fails before publication. The binding does
+not drive physics constraints or infer joint ranges from a mesh.

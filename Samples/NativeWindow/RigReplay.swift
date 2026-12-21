@@ -668,6 +668,14 @@ extension RigLab {
                 let openDetail = try draw(2, override: open, view: close).0
                 if current.grip?.opposed == true {
                     var released = current.pose.locals
+                    // One unlocked link is individually legal but incompatible
+                    // with its still-flexed parent. Never publish this probe.
+                    let tip = RigGrip.thumb + 1
+                    released[tip] = current.rig.joints[tip].restLocal
+                    guard let broken = current.rig.pose(localTransforms: released),
+                          massBinding.sample(broken) == nil, massBinding.sample(current.pose) != nil
+                    else { throw RenderError.badCommand("Thumb coupling failed to reject or recover") }
+                    result.gripCheck?.opposition?.rejectedUncoupledPose = true
                     for j in RigGrip.thumb..<released.count { released[j] = current.rig.joints[j].restLocal }
                     guard let thumb = current.rig.pose(localTransforms: released) else { throw RenderError.resources }
                     let reference = try draw(0, override: thumb, view: close).0

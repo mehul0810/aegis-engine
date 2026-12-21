@@ -895,6 +895,7 @@ class DemoArgumentsTest(unittest.TestCase):
                 self.assertLessEqual(report["logicalSkinBytes"], 2 * 1024 * 1024)
                 if opposed:
                     thumb = grip["opposition"]
+                    self.assertTrue(thumb["rejectedUncoupledPose"])
                     self.assertEqual(thumb["contacts"], grip["heldSamples"])
                     self.assertLessEqual(thumb["padError"], 0.001)
                     self.assertGreaterEqual(thumb["releaseClearance"], 0.015)

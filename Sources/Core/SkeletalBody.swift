@@ -72,16 +72,28 @@ public struct SkeletalBody: Sendable {
     public let kilograms: Double
     private let masses: [(index: Int, segment: Segment)]
     private let markers: [(index: Int, marker: Landmark)]
+    private let limits: [BoundLimit]
 
     /// Version 1 accepts up to 256 rigid joints, one mass per contributing
     /// joint and up to 256 unique markers. Helper joints may be massless.
     public init?(version: Int, skeletonID: UInt64, skeleton: Skeleton, source: Source,
                  kilograms: Double, segments: [Segment], landmarks: [Landmark]) {
+        self.init(version: version, skeletonID: skeletonID, skeleton: skeleton, source: source,
+                  kilograms: kilograms, segments: segments, landmarks: landmarks, jointLimits: [])
+    }
+
+    /// Bind optional rest-frame rotation limits using stable joint IDs.
+    /// A coupled joint requires its immediate parent to have a limit too.
+    public init?(version: Int, skeletonID: UInt64, skeleton: Skeleton, source: Source,
+                 kilograms: Double, segments: [Segment], landmarks: [Landmark], jointLimits: [JointLimit]) {
         guard version == 1, skeletonID == skeleton.id, skeleton.joints.count <= 256,
+              jointLimits.count <= skeleton.joints.count,
               (1...skeleton.joints.count).contains(segments.count), (1...256).contains(landmarks.count),
               kilograms.isNormal, kilograms > 0,
               skeleton.joints.allSatisfy({ $0.restLocal.scale == SIMD3(repeating: 1) }) else { return nil }
         let indices = Dictionary(uniqueKeysWithValues: skeleton.joints.enumerated().map { ($1.id, $0) })
+        guard let limits = Self.bind(jointLimits, to: skeleton, indices: indices) else { return nil }
+        self.limits = limits
         var masses = [(Int, Segment)]()
         var total = 0.0
         // Stable summation order even for input from an unordered authoring map.
@@ -114,6 +126,7 @@ public struct SkeletalBody: Sendable {
     public func sample(_ pose: Skeleton.Pose) -> Sample? {
         guard pose.skeletonID == skeleton.id, pose.locals.count == skeleton.joints.count,
               pose.locals.allSatisfy({ $0.scale == SIMD3(repeating: 1) }),
+              accepts(limits, pose),
               let globals = skeleton.globalMatrices(for: pose) else { return nil }
         var center = SIMD3<Double>.zero
         for (index, segment) in masses {
