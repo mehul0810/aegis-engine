@@ -13,20 +13,29 @@ struct RigSecondary {
     private var cloth = DampedResponse3()
     private var hairGoal = SIMD3<Float>.zero
     private var clothGoal = SIMD3<Float>.zero
-    private(set) var reduced = false
+    private var cadence: SecondaryMotionCadence
+    var reduced: Bool { cadence.reduced }
+    private(set) var changes = 0
     private(set) var updates = 0
     let fixed: Bool
 
-    init(fixed: Bool) { self.fixed = fixed }
+    init(fixed: Bool) throws {
+        guard let cadence = SecondaryMotionCadence(fullMetres: 3.35, reducedMetres: 3.45, reducedStride: 2)
+        else { throw RenderError.resources }
+        self.cadence = cadence
+        self.fixed = fixed
+    }
 
     mutating func step(tick: Int, travel: Float, height: Float, speed: Float,
                        yawRate: Float, seconds: Float) throws {
         // Fixed camera crosses the threshold. The two tracking cameras
         // always remain within the near band.
-        let distance = simd_length(SIMD3<Float>(3.1, 0.47-height, 2.32-travel))
+        let eye = RigPlayback.courseEye(fixed: fixed, travel: travel, elevation: height)
+        let distance = simd_distance(eye, [0, 1 + height, travel])
         let wasReduced = reduced
-        reduced = fixed && distance > (reduced ? 3.35 : 3.45)
-        if !reduced || !wasReduced || tick.isMultiple(of: 2) {
+        guard let refresh = cadence.advance(distanceMetres: distance) else { throw RenderError.resources }
+        if wasReduced != reduced { changes += 1 }
+        if refresh {
             let movement = min(1, abs(speed)/0.675)
             let turn = min(1, abs(yawRate)/2.2)
             let amplitude = max(movement,turn)

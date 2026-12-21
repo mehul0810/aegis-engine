@@ -423,8 +423,29 @@ two joint slots. Nine opaque hair cards and a folded pocket flap pin their
 upper rows to the head and chest. A pair of damped offsets drives the other
 rows. The input comes from accepted forward speed and turn rate. The fixed
 camera reduces target updates to every other tick beyond 3.45 m, returning
-to full cadence below 3.35 m. The spring integration and body clocks continue
+to full cadence at or below 3.35 m. The spring integration and body clocks continue
 on every tick. Interpolated render samples use discarded copies.
+
+Use one `AegisCore.SecondaryMotionCadence` per actor. Choose finite
+distances with `0 <= fullMetres < reducedMetres` and a stride of 2–255
+ticks. Call `advance(distanceMetres:cut:)` once per accepted tick. Refresh
+on true and retain the previous target on false. Negative or nonfinite
+distances return nil and leave the schedule unchanged. The initial tick,
+either transition and a cut all refresh immediately. A cut also clears
+the prior distance band. A reduced actor stays reduced until reaching
+the full distance or closer. Keep authoritative motion and contacts at
+full rate. The scheduler has constant storage and no catch-up loop.
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course stairs --study --performance --phonemes --volume --weight-shift --double-support --secondary --fixed
+
+Compare with tracking (omit `--fixed`) and with `--fixed --slow`, then
+repeat with `--long-legs`. On this course `secondaryChanges` counts entry
+into reduced cadence at the first tick and the return to full cadence.
+Expect 145 reduced ticks and 504 target updates versus 576 updates while
+tracking. Body, root and expression hashes, accepted-tick moving support,
+held ticks, recovered contacts and logical skin bytes must agree across
+views for each rig. The full pose includes hair and jacket motion, so
+compare its hash only at matched camera settings across speeds.
 
 The replay checks peak displacement, quiet release and per-step movement.
 Every 24 ticks it compares actual GPU vertices with a conservative brow

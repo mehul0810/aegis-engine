@@ -31,6 +31,10 @@ final class RigPlayback {
     private var accepted: RigMotion
     private(set) var displayed: RigMotion
 
+    nonisolated static func courseEye(fixed: Bool, travel: Float, elevation: Float) -> SIMD3<Float> {
+        fixed ? [3.1,1.47,2.32] : [2.45,1.34 + elevation,travel + 1.62]
+    }
+
     static func exportWalk(includeBody: Bool, longLegs: Bool) throws -> Data {
         let source = try RigMotion.skeleton()
         let original = try RigMotion.clip(.walk, rig: source)
@@ -72,7 +76,7 @@ final class RigPlayback {
             entries.append(.init(handle: RigCup.fine, mesh: try RigCup.mesh(sides: 48)))
             entries.append(.init(handle: RigCup.coarse, mesh: try RigCup.mesh(sides: 16)))
         }
-        let startEye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34,1.62]
+        let startEye = Self.courseEye(fixed: fixed, travel: 0, elevation: 0)
         neighbor = try social ? RigNeighbor.Poses(eye: startEye) : nil
         if let neighbor { entries += neighbor.entries }
         if course == .ramp {
@@ -208,7 +212,7 @@ final class RigPlayback {
                                                    linearColor: [0.84,0.72,0.49]) else { return nil }
             boxes.append(mark)
         }
-        var eye: SIMD3<Float> = fixed ? [3.1,1.47,2.32] : [2.45,1.34 + motion.elevation,z + 1.62]
+        var eye = Self.courseEye(fixed: fixed, travel: z, elevation: motion.elevation)
         var target: SIMD3<Float> = fixed ? [0,1,0.9] : [0,0.92 + motion.elevation,z]
         if fixed && motion.cup != nil {
             // Keep the fingers in view past the near side of the cup.

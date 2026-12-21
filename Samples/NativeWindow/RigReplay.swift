@@ -27,7 +27,7 @@ struct RigMeasurements: Encodable {
     var neighborStep: Float = 0, glanceStep: Float = 0, peakGlance: Float = 0
     var neighborPixels = 0
     var bodySHA256 = "", expressionSHA256 = ""
-    var secondaryUpdates = 0, reducedTicks = 0
+    var secondaryUpdates = 0, reducedTicks = 0, secondaryChanges = 0
     var fringePeak: Float = 0, flapPeak: Float = 0, secondaryStep: Float = 0
     var fringeClearance: Float?, flapClearance: Float?
     var faceKeys = 0, blinks = 0
@@ -181,6 +181,7 @@ struct RigMeasurements: Encodable {
         }
         if let secondary = motion.secondary {
             secondaryUpdates = secondary.updates
+            secondaryChanges = secondary.changes
             if secondary.reduced && motion.sampleTime == Float(motion.tick) { reducedTicks += 1 }
             for part in RigSecondary.Joint.allCases {
                 let offset = motion.pose.locals[part.rawValue].translation

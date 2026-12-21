@@ -1283,6 +1283,33 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertEqual(talk["visibleIrisPixels"][1:], [0, 0])
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
+    def test_rig_secondary_cadence_preserves_assisted_contacts(self):
+        command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
+                   "--study", "--performance", "--phonemes", "--volume", "--weight-shift",
+                   "--double-support", "--secondary"]
+        for build in ([], ["--long-legs"]):
+            def play(*flags):
+                proc = subprocess.run([*command, *build, *flags], capture_output=True, text=True, timeout=90)
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                return json.loads(proc.stdout)
+            near = play()
+            fixed = play("--fixed")
+            slow = play("--fixed", "--slow")
+            self.assertEqual((near["secondaryChanges"], near["secondaryUpdates"]), (0, 576))
+            self.assertEqual(fixed["poseSHA256"], slow["poseSHA256"])
+            self.assertNotEqual(near["poseSHA256"], fixed["poseSHA256"])
+            for run in (fixed, slow):
+                self.assertEqual((run["secondaryChanges"], run["reducedTicks"], run["secondaryUpdates"]),
+                                 (2, 145, 504))
+                for key in ("rootSHA256", "bodySHA256", "expressionSHA256", "movingSupport",
+                            "heldTicks", "recoveredContacts", "logicalSkinBytes"):
+                    self.assertEqual(run[key], near[key], key)
+                self.assertEqual(run["rejectedWeightShifts"], 0)
+                self.assertLessEqual(run["stanceDrift"], 0.002)
+                self.assertLessEqual(run["handError"], 0.003)
+                self.assertLessEqual(run["secondaryStep"], 0.003)
+
+    @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_rig_secondary_panels_release_and_adapt(self):
         command = [str(DEMO), "--rig-clip-check", "--locomotion", "--course", "stairs",
                    "--long-legs", "--reaction", "--study", "--performance", "--phonemes", "--volume"]

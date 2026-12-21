@@ -282,7 +282,7 @@ struct RigMotion {
         }
         self.performance = try performance ? RigExpression.take(phonemes: phonemes) : nil
         self.neighbor = try social ? RigNeighbor() : nil
-        self.secondary = secondary ? RigSecondary(fixed: fixed) : nil
+        self.secondary = try secondary ? RigSecondary(fixed: fixed) : nil
         let skeleton = try Self.skeleton(performance: performance, secondary: secondary, grip: grip)
         let destination = try Self.skeleton(longLegs: longLegs, performance: performance, secondary: secondary, grip: grip)
         // V1 supplies a source take. A V2 take must already be cooked for
