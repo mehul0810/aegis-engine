@@ -4,7 +4,7 @@ import simd
 extension HomeBuilder {
     /// An original two-door fastback in metres. The contact plane is y = 0
     /// and the nose points down +Z. The caller owns placement and collision.
-    mutating func parkedCoupe(glassOnly: Bool) {
+    mutating func parkedCoupe(glassOnly: Bool, includeWheels: Bool = true) {
         typealias P = HomePoint
         let axle: Float = 1.34
         let offsets: [Float] = [-0.403,-0.382,-0.32,-0.21,0,0.21,0.32,0.382,0.403]
@@ -155,57 +155,8 @@ extension HomeBuilder {
                 face(.chrome,(mount-n*0.084,-n),(d.0,-n),(c.0,-n))
             }
 
-            for z in [-axle,axle] {
-                // The annular tread channel and shoulder share the same
-                // rolling radius. The machined lip stands off the brake disc.
-                let profile: [(x: Float,radius: Float,nx: Float)] = [
-                    (0.683,0.346,0),(0.755,0.35,0.61),(0.767,0.336,0),
-                    (0.78,0.35,-0.61),(0.87,0.35,0.24),(0.915,0.316,0.89),
-                    (0.921,0.251,1),(0.928,0.232,1)
-                ]
-                let center = P(side*0.901,0.35,z)
-                func radial(_ angle: Float) -> P { [0,cos(angle),sin(angle)] }
-                func rim(_ angle: Float, _ j: Int) -> (P,P) {
-                    let (x,r,nx) = profile[j]
-                    let n = radial(angle)
-                    let normal = P(side*nx,0,0) + n*sqrt(1-nx*nx)
-                    return (P(side*x,0.35,z)+n*r,normal)
-                }
-                let outer = P(side,0,0)
-                for i in 0..<28 {
-                    let a = Float(i)*(.pi/14), b = Float((i+1)%28)*(.pi/14)
-                    for j in 0..<(profile.count-1) {
-                        let m: HomeFinish = j == profile.count-2 ? .chrome : .tire
-                        face(m,rim(a,j),rim(b,j),rim(b,j+1))
-                        face(m,rim(a,j),rim(b,j+1),rim(a,j+1))
-                    }
-                    face(.charcoal,(center,outer),(rim(a,7).0,outer),(rim(b,7).0,outer))
-                    let back = P(side*profile[0].x,0.35,z)
-                    face(.tire,(back,-outer),(rim(b,0).0,-outer),(rim(a,0).0,-outer))
-                }
-                let hub = P(side*0.936,0.35,z)
-                for i in 0..<5 {
-                    let a = Float(i)*(2 * .pi/5)
-                    func spoke(_ r: Float,_ da: Float) -> (P,P) {
-                        let point = hub + radial(a+da)*r - outer*(0.018*sin(13*r))
-                        let normal = simd_normalize(outer + radial(a+da)*(0.234*cos(13*r)))
-                        return (point,normal)
-                    }
-                    let left = spoke(0.052,-0.44), right = spoke(0.052,0.44)
-                    let fork = spoke(0.12,0.07)
-                    let p = spoke(0.241,-0.26), q = spoke(0.241,0.43)
-                    face(.chrome,left,p,fork)
-                    face(.chrome,p,spoke(0.241,-0.144),fork)
-                    face(.chrome,left,fork,right)
-                    face(.chrome,fork,q,right)
-                    face(.chrome,fork,spoke(0.241,0.336),q)
-                    face(.steel,(hub,outer),left,right)
-                    face(.steel,(hub,outer),right,spoke(0.052,2 * .pi/5-0.44))
-                    let bolt = hub+radial(a)*0.031
-                    let u = radial(a)*0.007, v = radial(a + .pi/2)*0.007
-                    face(.tire,(bolt-u,outer),(bolt-v,outer),(bolt+u,outer))
-                    face(.tire,(bolt-u,outer),(bolt+u,outer),(bolt+v,outer))
-                }
+            if includeWheels {
+                for z in [-axle,axle] { coupeWheel(side: side, z: z) }
             }
         }
         if glassOnly { return }
@@ -213,6 +164,65 @@ extension HomeBuilder {
         box(.tire,[0,0.157,2.207],[1.52,0.048,0.081])
         for y: Float in [0.246,0.304,0.362,0.42] {
             box(.chrome,[0,y,2.235],[0.794,0.009,0.014])
+        }
+    }
+
+    /// The moving fixture rotates the same mesh around its local hub.
+    mutating func coupeWheel(side: Float, z: Float, pivot: HomePoint = .zero) {
+        typealias P = HomePoint
+        func face(_ m: HomeFinish, _ a: (P,P), _ b: (P,P), _ c: (P,P)) {
+            let second = side > 0 ? b : c, third = side > 0 ? c : b
+            smooth(m, a.0 - pivot, second.0 - pivot, third.0 - pivot, a.1, second.1, third.1)
+        }
+        // The annular tread channel and shoulder share the same
+        // rolling radius. The machined lip stands off the brake disc.
+        let profile: [(x: Float,radius: Float,nx: Float)] = [
+            (0.683,0.346,0),(0.755,0.35,0.61),(0.767,0.336,0),
+            (0.78,0.35,-0.61),(0.87,0.35,0.24),(0.915,0.316,0.89),
+            (0.921,0.251,1),(0.928,0.232,1)
+        ]
+        let center = P(side*0.901,0.35,z)
+        func radial(_ angle: Float) -> P { [0,cos(angle),sin(angle)] }
+        func rim(_ angle: Float, _ j: Int) -> (P,P) {
+            let (x,r,nx) = profile[j]
+            let n = radial(angle)
+            let normal = P(side*nx,0,0) + n*sqrt(1-nx*nx)
+            return (P(side*x,0.35,z)+n*r,normal)
+        }
+        let outer = P(side,0,0)
+        for i in 0..<28 {
+            let a = Float(i)*(.pi/14), b = Float((i+1)%28)*(.pi/14)
+            for j in 0..<(profile.count-1) {
+                let m: HomeFinish = j == profile.count-2 ? .chrome : .tire
+                face(m,rim(a,j),rim(b,j),rim(b,j+1))
+                face(m,rim(a,j),rim(b,j+1),rim(a,j+1))
+            }
+            face(.charcoal,(center,outer),(rim(a,7).0,outer),(rim(b,7).0,outer))
+            let back = P(side*profile[0].x,0.35,z)
+            face(.tire,(back,-outer),(rim(b,0).0,-outer),(rim(a,0).0,-outer))
+        }
+        let hub = P(side*0.936,0.35,z)
+        for i in 0..<5 {
+            let a = Float(i)*(2 * .pi/5)
+            func spoke(_ r: Float,_ da: Float) -> (P,P) {
+                let point = hub + radial(a+da)*r - outer*(0.018*sin(13*r))
+                let normal = simd_normalize(outer + radial(a+da)*(0.234*cos(13*r)))
+                return (point,normal)
+            }
+            let left = spoke(0.052,-0.44), right = spoke(0.052,0.44)
+            let fork = spoke(0.12,0.07)
+            let p = spoke(0.241,-0.26), q = spoke(0.241,0.43)
+            face(.chrome,left,p,fork)
+            face(.chrome,p,spoke(0.241,-0.144),fork)
+            face(.chrome,left,fork,right)
+            face(.chrome,fork,q,right)
+            face(.chrome,fork,spoke(0.241,0.336),q)
+            face(.steel,(hub,outer),left,right)
+            face(.steel,(hub,outer),right,spoke(0.052,2 * .pi/5-0.44))
+            let bolt = hub+radial(a)*0.031
+            let u = radial(a)*0.007, v = radial(a + .pi/2)*0.007
+            face(.tire,(bolt-u,outer),(bolt-v,outer),(bolt+u,outer))
+            face(.tire,(bolt-u,outer),(bolt+u,outer),(bolt+v,outer))
         }
     }
 

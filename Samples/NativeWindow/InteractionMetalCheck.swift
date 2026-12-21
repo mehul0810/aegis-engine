@@ -1,15 +1,18 @@
 import AegisCore
 import AegisMetal
 import Metal
+import Foundation
 
 /// Same-frame readbacks of the lab at rest and across a cell boundary. Keep the
 /// sphere and camera fixed so only the simulated box can change the pixels.
 @MainActor
-func verifyInteractionMetal() throws {
+func verifyInteractionMetal(capture: Bool) throws {
     let width = 640, height = 360, rowBytes = width * 4
     let id = SnapshotLabScene.viewID
     let simulation = try InteractionSimulation()
-    let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb, meshes: SnapshotLabScene.makeMeshes())
+    let tripScene = try VehicleTripScene()
+    let renderer = try SceneSnapshotRenderer(color: .bgra8Unorm_srgb,
+                                             meshes: SnapshotLabScene.makeMeshes() + tripScene.meshes)
     let targets = try SceneSnapshotRenderTargetSet(device: renderer.device, colorPixelFormat: .bgra8Unorm_srgb,
                                                    width: width, height: height)
     guard let readback = renderer.device.makeBuffer(length: rowBytes * height, options: .storageModeShared)
@@ -77,6 +80,35 @@ func verifyInteractionMetal() throws {
     let pedestrianPixels = with.indices.filter { with[$0] != without[$0] }
     guard pedestrianPixels.count > 100, pedestrianPixels.contains(where: { $0 % width < width / 2 }) else {
         throw InteractionSimulation.Failure.verificationFailed
+    }
+    let trace = try SnapshotInteractionLab.driveReplay(controller: false)
+    var captures = [(Int, Data)]()
+    for tick in [30, 190, trace.count] {
+        let state = trace[tick - 1]
+        guard state.driving == (tick == 190) else { throw InteractionSimulation.Failure.verificationFailed }
+        func render(car: Bool = true, walker: Bool = true) throws -> [UInt32] {
+            guard let scene = tripScene.snapshot(state, aspect: Float(width) / Float(height),
+                    frame: UInt64(tick), showCar: car, showWalker: walker) else {
+                throw SnapshotLabSceneError.invalidFixture
+            }
+            return try draw(scene, index: nil, expectIndex: false, expectedInstances: scene.instances.count)
+        }
+        let full = try render()
+        let car = try zip(full, render(car: false)).filter { $0 != $1 }.count
+        let walker = try zip(full, render(walker: false)).filter { $0 != $1 }.count
+        print("Drive frame", tick, "car_pixels", car, "walker_pixels", walker)
+        guard car > 1_000, state.driving ? walker == 0 : walker > 100, try render() == full else {
+            throw InteractionSimulation.Failure.verificationFailed
+        }
+        if capture { captures.append((tick, full.withUnsafeBytes { Data($0) })) }
+    }
+    if capture {
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("aegis-drive-captures")
+        guard mkdir(directory.path, 0o700) == 0 else { throw RenderError.badCommand("Capture folder must be new") }
+        for (tick, bytes) in captures {
+            try bytes.write(to: directory.appendingPathComponent("tick-\(tick).bgra"), options: .withoutOverwriting)
+        }
     }
     print("Snapshot interaction Metal check passed. Changed pixels: \(changed.count)")
 }

@@ -164,21 +164,8 @@ final class HomeScene {
         }
         left = try panel(-1).append(to: &meshes)
         right = try panel(1).append(to: &meshes)
-        // Millimetres, using the convex-patch approximation only on skin.
-        guard let diffusion = SkinDiffuseProfile(material:.init(rawValue:0), radius:22, lengths:[2.45,1.05,0.56])
-        else { throw HomeCheckError.failed("diffusion profile") }
         func portrait(_ name: String) throws -> ID {
-            guard let url = Bundle.module.url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
-            else { throw HomeCheckError.failed("missing portrait") }
-            let mesh = try StaticMeshPack.read(from:url)
-            guard mesh.materials.count == 4, mesh.submeshes.count == 4,
-                  mesh.vertices.allSatisfy({ abs($0.position.x) < 13 && abs($0.position.z) < 15 &&
-                      (-6...25).contains($0.position.y) })
-            else { throw HomeCheckError.failed("portrait envelope") }
-            let id = ID(rawValue:UInt64(meshes.count+10))!
-            meshes.append(.init(identifier:id,mesh:mesh))
-            meshes[meshes.count-1].surface = .skin(diffusion)
-            return id
+            try Self.appendPortrait(name, to: &meshes)
         }
         for female in [false,true] {
             let name = female ? "female" : "male"
@@ -192,6 +179,23 @@ final class HomeScene {
                 figures.append(try actor.append(to: &meshes))
             }
         }
+    }
+
+    static func appendPortrait(_ name: String, to meshes: inout [SceneRenderMesh]) throws -> ID {
+        // Millimetres, using the convex-patch approximation only on skin.
+        guard let diffusion = SkinDiffuseProfile(material:.init(rawValue:0), radius:22, lengths:[2.45,1.05,0.56])
+        else { throw HomeCheckError.failed("diffusion profile") }
+        guard let url = Bundle.module.url(forResource:name,withExtension:"mesh.json",subdirectory:"HouseFixtures")
+        else { throw HomeCheckError.failed("missing portrait") }
+        let mesh = try StaticMeshPack.read(from:url)
+        guard mesh.materials.count == 4, mesh.submeshes.count == 4,
+              mesh.vertices.allSatisfy({ abs($0.position.x) < 13 && abs($0.position.z) < 15 &&
+                  (-6...25).contains($0.position.y) })
+        else { throw HomeCheckError.failed("portrait envelope") }
+        let id = ID(rawValue:UInt64(meshes.count+10))!
+        meshes.append(.init(identifier:id,mesh:mesh))
+        meshes[meshes.count-1].surface = .skin(diffusion)
+        return id
     }
 
     func verifyFigures() throws {

@@ -70,12 +70,12 @@ extension InteractionSimulation {
         (30..<120).contains(index) || (240..<320).contains(index)
     }
 
-    static func crossingVehicle() throws -> VehicleController {
+    static func crossingVehicle(trackHalfWidth x: Float = 0.7, axleOffset z: Float = 0.9) throws -> VehicleController {
         guard let spring = WheelSuspension(restLength: 0.5, springRate: 25_000, damping: 4_000,
                                           maximumLoad: 9_000, friction: 1),
               let drive = WheelDrivetrain(radius: 0.35, inertia: 2, driveTorque: 400, brakeTorque: 1_200,
                                           slipStiffness: 1_000, maximumSteerRadians: 0.4) else { throw Failure.invalidFixture }
-        let mounts: [SIMD3<Float>] = [[-0.7, 0, -0.9], [0.7, 0, -0.9], [-0.7, 0, 0.9], [0.7, 0, 0.9]]
+        let mounts: [SIMD3<Float>] = [[-x, 0, -z], [x, 0, -z], [-x, 0, z], [x, 0, z]]
         let wheels = mounts.compactMap {
             VehicleController.Wheel(mount: $0, suspension: spring, drivetrain: drive, steers: $0.z > 0, driven: true)
         }

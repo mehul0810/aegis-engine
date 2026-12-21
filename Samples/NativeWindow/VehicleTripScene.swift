@@ -1,0 +1,129 @@
+import AegisCore
+import AegisMetal
+import simd
+
+/// Reuse the residential lab's original fastback and walking poses.
+@MainActor
+struct VehicleTripScene {
+    typealias ID = SceneRenderIdentifier
+    private(set) var meshes = [SceneRenderMesh]()
+    private let road, body, sky: [ID]
+    private var wheels = [[ID]]()
+    private var figures = [(parts: [ID], head: HomeHeadAttachment)]()
+    private let portrait: ID
+
+    init() throws {
+        var vault = HomeBuilder()
+        vault.daylightVault()
+        sky = try vault.append(to: &meshes)
+        var lot = HomeBuilder()
+        // A skirt closes the shallow gap between the retaining wall and the
+        // lower rim of the distant sky when looking across the short axis.
+        lot.box(.grass, [0, -0.14, 15], [96, 0.2, 116])
+        lot.box(.asphalt, [0, -0.5, 15], [30, 1, 62])
+        for wall in VehicleTrip.walls { lot.box(.concrete, wall.center, wall.size) }
+        for x: Float in [-3, 3] {
+            for z in stride(from: -12, through: 42, by: 6) {
+                lot.box(.cream, [x, 0.002, Float(z)], [0.1, 0.004, 3])
+            }
+        }
+        for side: Float in [-1, 1] {
+            for i in 0..<10 {
+                let z = Float(i * 6 - 12)
+                lot.box(.cream, [side * 9, 0.002, z], [7, 0.004, 0.16])
+            }
+        }
+        for z: Float in [-3, 28] {
+            lot.box(.cream, [0, 0.002, z], [6, 0.004, 0.14])
+        }
+        road = try lot.append(to: &meshes)
+        var shell = HomeBuilder()
+        shell.parkedCoupe(glassOnly: false, includeWheels: false)
+        shell.parkedCoupe(glassOnly: true)
+        body = try shell.append(to: &meshes)
+        for side: Float in [-1, 1] {
+            var wheel = HomeBuilder()
+            wheel.coupeWheel(side: side, z: 0, pivot: [side * 0.8, 0.35, 0])
+            wheels.append(try wheel.append(to: &meshes))
+        }
+        portrait = try HomeScene.appendPortrait("male-portrait", to: &meshes)
+        for i in 0...8 {
+            var figure = HomeBuilder()
+            let head = figure.person(female: false, phase: Float(i - 1) * (.pi / 4),
+                                     walking: i > 0, swimming: false, greeting: false)
+            figures.append((try figure.append(to: &meshes), head))
+        }
+    }
+
+    func snapshot(_ state: VehicleTrip.State, aspect: Float, frame: UInt64,
+                  showCar: Bool = true, showWalker: Bool = true) -> RenderSceneSnapshot? {
+        let up = SIMD3<Float>(0, 1, 0)
+        let turn = simd_quatf(angle: state.yaw, axis: up)
+        let eye = state.focus + turn.act([2.4, 3.3, -6.8])
+        let look = turn * simd_quatf(angle: Float.pi - 0.34, axis: up)
+            * simd_quatf(angle: -0.34, axis: [1, 0, 0])
+        guard let position = WorldPosition(meters: SIMD3<Double>(eye)),
+              let orientation = SceneRenderOrientation(xyzw: look.vector),
+              let projection = ScenePerspectiveProjection(verticalFieldOfViewRadians: 0.93, aspectRatio: aspect,
+                                                          nearPlaneMeters: 0.1, farPlaneMeters: 100) else { return nil }
+        let camera = SceneCameraPose(position: position, orientation: orientation)
+        guard let view = SceneRenderView(identifier: SnapshotLabScene.viewID,
+            previousCameraPose: camera, currentCameraPose: camera, projection: projection,
+            worldOrigin: WorldPosition(meters: .zero)!, maximumAxisOffsetMeters: 128,
+            directionalLight: SceneRenderDirectionalLight(directionTowardLight: [0.45, 0.85, -0.55],
+                                                          linearColor: [1, 0.94, 0.86], intensity: 3)!)
+        else { return nil }
+        var instances = [SceneRenderInstance]()
+        func add(_ ids: [ID], _ base: UInt64, _ center: SIMD3<Float>, _ rotation: simd_quatf, scale: Float = 1) -> Bool {
+            guard let world = WorldPosition(meters: SIMD3<Double>(center)),
+                  let facing = SceneRenderOrientation(xyzw: rotation.vector),
+                  let pose = SceneRenderPose(position: world, orientation: facing,
+                                             scale: SIMD3(repeating: scale)) else { return false }
+            for (index, id) in ids.enumerated() {
+                instances.append(.init(identifier: ID(rawValue: base + UInt64(index))!,
+                    entityIdentifier: ID(rawValue: base)!, meshIdentifier: id, previousPose: pose, currentPose: pose))
+            }
+            return true
+        }
+        let identity = simd_quatf(angle: 0, axis: up)
+        guard add(road, 100, .zero, identity), add(sky, 150, [eye.x, 0, eye.z], identity) else { return nil }
+        if showCar {
+            let car = state.car.transform
+            let q = simd_quatf(vector: car.rotation)
+            guard add(body, 200, car.position - q.act(up * 0.75), q) else { return nil }
+            for (i, hub) in state.hubs.enumerated() {
+                guard add(wheels[i % 2], UInt64(300 + i * 10), car.position + q.act(hub.position),
+                          q * simd_quatf(vector: hub.rotation)) else { return nil }
+            }
+        }
+        if showWalker, let feet = state.feet {
+            let figure = figures[state.gait]
+            let q = simd_quatf(angle: state.facing, axis: up)
+            guard add(figure.parts, 400, feet, q),
+                  add([portrait], 500, feet + q.act(figure.head.socket),
+                      q * simd_quatf(angle: figure.head.turn, axis: up), scale: figure.head.scale) else { return nil }
+        }
+        // Keep lighting and proxies fixed in the matched mesh-removal controls.
+        var blockers = [SceneSunBlocker]()
+        func shadow(_ center: SIMD3<Float>, half: SIMD3<Float>) {
+            if let lo = WorldPosition(meters: SIMD3<Double>(center - half)),
+               let hi = WorldPosition(meters: SIMD3<Double>(center + half)),
+               let box = SceneSunBlocker(minimum: lo, maximum: hi) { blockers.append(box) }
+        }
+        let chassis = state.car.transform
+        let q = simd_quatf(vector: chassis.rotation)
+        for z: Float in [-1.5, -0.5, 0.5, 1.5] {
+            shadow(chassis.position + q.act([0, -0.25, z]), half: [0.76, 0.34, 0.58])
+        }
+        if let feet = state.feet { shadow(feet + [0, 0.79, 0], half: [0.16, 0.76, 0.13]) }
+        guard let light = SceneAtmosphere.Skylight(zenith: [0.241, 0.312, 0.425], ground: [0.096, 0.071, 0.049]),
+              let air = SceneAtmosphere(linearHazeColor: [0.48, 0.69, 0.91], extinctionPerMeter: 0.001,
+                                        wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: true,
+                                        usesWetnessMask: false, skylight: light) else { return nil }
+        let budget = SceneRenderSnapshotBudget(maximumViews: 1, maximumInstances: 32, maximumLogicalBytes: 65536)!
+        return RenderSceneSnapshot(frameIdentifier: frame, interpolationAlpha: 1, views: [view],
+                                   instances: instances, budget: budget, localLights: nil,
+                                   atmospheres: [SnapshotLabScene.viewID: air], rain: nil, glazing: nil,
+                                   bouncePanels: [], sunBlockers: blockers)
+    }
+}

@@ -28,6 +28,51 @@ selection is restored when leaving a submenu. Preferences last for the
 session. Focus loss or controller disconnect pauses play. Resume explicitly
 after returning. The clock discards suspended time.
 
+## Walk, drive and leave the coupe
+
+Run `swift run -c release aegis-demo --snapshot-interaction-lab --drive`.
+The dry practice yard reuses the residential lab's coupe, wheel geometry
+and walking figure. It uses a 1,000 kg chassis with a 2.68 m wheelbase,
+1.6 m track and the crossing controller's spring and drivetrain settings.
+It does not read residential saves.
+
+1. Walk toward the car with Left. Use the arrow keys or D-pad to walk.
+2. Within 2.4 m of the seat anchor, tap Space or West to enter.
+3. Hold Up to drive forward. Steer with Left and Right. Down brakes through
+   a direction change before reversing. Release Up and Down to brake.
+4. When stopped, tap the same interaction button to exit. A moving or
+   obstructed car retains its driver. Walk away or approach again.
+
+Use the same pause and settings menu as the box lab. **Vehicle controls**
+remaps entry and exit. Release held directions after resuming.
+The sample selects one controller per tick from the world's
+[driver record](../adr/0253-vehicle-seats.md). The exterior model uses
+opaque windows and hides the pedestrian while driving. Entry and exit
+are immediate changes of control. The eight walking poses, simplified
+colliders and moving shadow proxies are diagnostic. There is no seated
+animation, deforming tyre, crash model or production driving claim.
+
+### Replay and inspect
+
+`--snapshot-interaction-check` replays 688 ticks each through the keyboard
+and controller mappings. Require identical car motion, hub poses, player
+and camera state, four contacts per tick and exactly two transfers. Refuse
+distant entry, walk 2 m, enter, drive beyond 5 m with a heading change
+above 0.01 radians, refuse exit above 3 m/s and reverse below −1 m/s.
+Focus loss or disconnect pauses five seconds without advancing. Resume,
+brake below 0.05 m/s, exit and walk over 1 m. Require p95 below 10 ms per
+input and simulation update and under 128 MiB externally measured process
+RSS for this headless release command.
+
+`--snapshot-interaction-metal-check` renders ticks 30, 190 and 688 at
+640×360 with at most 32 instances. For each fixed camera and lighting
+setup, require over 1,000 changed pixels when removing the coupe and
+over 100 when removing the walker on foot. Require zero walker difference
+while driving and identical repeated full frames. Add `--capture` in a
+disposable working directory to create `aegis-drive-captures/tick-N.bgra`
+(tightly packed BGRA8 sRGB, 640×360). An existing directory is refused.
+These comparisons establish mesh visibility on the sampled frames only.
+
 ## Reproduce the windowless checks
 
 ```sh

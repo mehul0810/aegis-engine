@@ -496,6 +496,17 @@ class DemoArgumentsTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertIn("Snapshot interaction check passed.", result.stdout)
         self.assertIn("Vehicle crossing matched 480 ticks, 310 detailed", result.stdout)
+        trips = [line.split() for line in result.stdout.splitlines() if line.startswith("Drive trip ")]
+        self.assertEqual([row[2] for row in trips], ["keyboard", "controller"])
+        self.assertEqual(trips[0][3:-1], trips[1][3:-1])
+        for row in trips:
+            metrics = dict(zip(row[3::2], map(float, row[4::2])))
+            self.assertEqual(metrics["ticks"], 688)
+            self.assertGreater(metrics["moving_z"], 5)
+            self.assertGreater(abs(metrics["heading"]), 0.01)
+            self.assertLess(metrics["reverse_mps"], -1)
+            self.assertGreater(metrics["walk_m"], 1)
+            self.assertLess(metrics["p95_ns"], 10_000_000)
         seat_checks = [line for line in result.stdout.splitlines() if line.startswith("Vehicle seats ")]
         self.assertEqual(len(seat_checks), 1)
         self.assertTrue(seat_checks[0].startswith(
@@ -529,6 +540,32 @@ class DemoArgumentsTest(unittest.TestCase):
         result = subprocess.run([str(DEMO), "--snapshot-interaction-metal-check"], check=True,
                                 capture_output=True, text=True, timeout=30)
         self.assertIn("Snapshot interaction Metal check passed.", result.stdout)
+        frames = [line.split() for line in result.stdout.splitlines() if line.startswith("Drive frame ")]
+        self.assertEqual([int(row[2]) for row in frames], [30, 190, 688])
+        for row in frames:
+            self.assertGreater(int(row[4]), 1000)
+            if int(row[2]) == 190:
+                self.assertEqual(int(row[6]), 0)
+            else:
+                self.assertGreater(int(row[6]), 100)
+
+    @unittest.skipUnless(WITH_METAL, "Requires offscreen Metal")
+    def test_snapshot_interaction_capture_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def capture():
+                return subprocess.run([str(DEMO), "--snapshot-interaction-metal-check", "--capture"],
+                                      cwd=directory, capture_output=True, text=True, timeout=30)
+            result = capture()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            output = Path(directory) / "aegis-drive-captures"
+            frames = {p.name: p.read_bytes() for p in output.iterdir()}
+            self.assertEqual(set(frames), {"tick-30.bgra", "tick-190.bgra", "tick-688.bgra"})
+            self.assertEqual(len(set(frames.values())), 3)
+            self.assertTrue(all(len(data) == 640 * 360 * 4 for data in frames.values()))
+            sentinel = output / "tick-30.bgra"
+            sentinel.write_bytes(b"preserve")
+            self.assertEqual(capture().returncode, 1)
+            self.assertEqual(sentinel.read_bytes(), b"preserve")
 
     def test_reference_walk_replays_curb_threshold_and_return(self):
         def replay():
@@ -1619,7 +1656,9 @@ class DemoArgumentsTest(unittest.TestCase):
                  ["--snapshot-route-check", "--4k-offscreen", "--capture"],
                  ["--adaptive-report", "--window-smoke"], ["--fps", "auto", "--window-smoke"],
                  ["--snapshot-weather-lab", "--snapshot-weather-lab"],
-                 ["--snapshot-interaction-lab", "--snapshot-lab"], ["--snapshot-interaction-check", "extra"],
+                 ["--snapshot-interaction-lab", "--snapshot-lab"],
+                 ["--snapshot-interaction-lab", "--drive", "extra"],
+                 ["--snapshot-interaction-metal-check", "--drive"], ["--snapshot-interaction-check", "extra"],
                  ["--snapshot-weather-lab", "--snapshot-lab"], ["--snapshot-lab", "--snapshot-weather-lab"],
                  ["--snapshot-weather-lab", "--window-smoke"], ["--snapshot-weather-lab", "--fps", "60"],
                  ["--snapshot-weather-lab", "--record-presentation", "unused"],

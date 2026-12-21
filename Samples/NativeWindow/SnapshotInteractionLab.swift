@@ -1,5 +1,7 @@
 import AegisCore
 import AegisPlatform
+import Foundation
+import simd
 
 /// All action names, bindings and menu rules belong to this sample.
 @MainActor
@@ -10,7 +12,22 @@ final class SnapshotInteractionLab {
     private static let keys: [(code: UInt16, name: String)] = [(49, "Space"), (38, "J"), (14, "E")]
     private static let buttons: [(code: NativeControllerButton, name: String)] = [(.west, "West"), (.north, "North")]
 
-    private let simulation: InteractionSimulation
+    private enum Route {
+        case box(InteractionSimulation)
+        case drive(VehicleTrip)
+    }
+    private let route: Route
+    private var needsNeutral = false
+    private var actionName: String {
+        if case .drive = route { return "Vehicle controls" }
+        return "Launch controls"
+    }
+    private var ticks: UInt64 {
+        switch route {
+        case .box(let simulation): return simulation.tickCount
+        case .drive(let trip): return trip.ticks
+        }
+    }
     private var actions: Actions
     private var menu = SceneMenuNavigation()
     private var clock = FixedStepClock()
@@ -45,8 +62,8 @@ final class SnapshotInteractionLab {
         return try Actions.Bindings(bindings)
     }
 
-    private init(simulation: InteractionSimulation) throws {
-        self.simulation = simulation
+    private init(route: Route) throws {
+        self.route = route
         actions = Actions(bindings: try Self.bindings(key: 0, button: 0), focused: false)
         overlay.onActivate = { [weak self] index in
             guard let self, self.focused, self.menu.select(index) else { return }
@@ -60,8 +77,17 @@ final class SnapshotInteractionLab {
         let heading: String, hint: String, items: [String]
         switch menu.depth {
         case 0:
-            heading = "Cell \(simulation.cell)  ·  " + (simulation.ready ? "Ready" : "In motion")
-            hint = "\(keyName) or \(buttonName) to launch  ·  Esc or Menu to pause"
+            switch route {
+            case .box(let simulation):
+                heading = "Cell \(simulation.cell)  ·  " + (simulation.ready ? "Ready" : "In motion")
+                hint = "\(keyName) or \(buttonName) to launch  ·  Esc or Menu to pause"
+            case .drive(let trip):
+                heading = trip.state.driving ? "Driving · \(Int(trip.state.speed * 3.6)) km/h" : "On foot"
+                let binding = "\(keyName) or \(buttonName)"
+                hint = needsNeutral ? "Release arrows or D-pad to resume movement" :
+                    (trip.state.driving ? "↑ ↓ drive · ← → steer · Release to brake · \(binding) to exit · Esc pauses" :
+                        "Arrows or D-pad to walk · \(binding) near the coupe to enter · Esc pauses")
+            }
             items = []
         case 1:
             heading = "Paused"
@@ -70,17 +96,17 @@ final class SnapshotInteractionLab {
         case 2:
             heading = "Settings"
             hint = "← → to scroll  ·  Esc or East to go back"
-            items = ["Launch controls", "Text size  ·  \(Int(textScale * 100))%",
+            items = [actionName, "Text size  ·  \(Int(textScale * 100))%",
                      "High contrast  ·  \(highContrast ? "On" : "Off")",
                      "Captions  ·  \(captions ? "On" : "Off")", "Back"]
         default:
-            heading = "Launch controls"
+            heading = actionName
             hint = "Select a new binding or go back to keep your controls."
             items = Self.keys.map { "Keyboard  ·  " + $0.name + ($0.name == keyName ? "  ✓" : "") }
                 + Self.buttons.map { "Controller  ·  " + $0.name + ($0.name == buttonName ? "  ✓" : "") }
                 + ["Back"]
         }
-        let showCaption = menu.depth == 0 && captions && simulation.tickCount < captionEnd
+        let showCaption = menu.depth == 0 && captions && ticks < captionEnd
         return SceneOverlayContent(heading: heading, items: items, selection: menu.selection,
                                    hint: hint, caption: showCaption ? caption : "",
                                    textScale: textScale, highContrast: highContrast)
@@ -90,6 +116,7 @@ final class SnapshotInteractionLab {
         launchPending = false
         previousTime = nil
         clock.reset()
+        needsNeutral = true
         if menu.depth == 0 { menu.enter(count: 2) }
     }
 
@@ -133,34 +160,53 @@ final class SnapshotInteractionLab {
                 switch action {
                 case .pause:
                     if menu.depth == 0 { pause() } else { menu.back() }
-                case .up, .down: menu.move(forward: action == .down)
-                case .pageUp, .pageDown: overlay.scroll(forward: action == .pageDown)
+                case .up, .down: if menu.depth > 0 { menu.move(forward: action == .down) }
+                case .pageUp, .pageDown: if menu.depth > 0 { overlay.scroll(forward: action == .pageDown) }
                 case .confirm: activate()
-                case .launch: if menu.depth == 0 && simulation.ready { launchPending = true }
+                case .launch:
+                    guard menu.depth == 0 else { continue }
+                    switch route {
+                    case .box(let simulation): launchPending = simulation.ready
+                    case .drive: launchPending = true
+                    }
                 }
             }
         }
         guard focused, menu.depth == 0 else { previousTime = nil; return }
         let delta = elapsed - (previousTime ?? elapsed)
         previousTime = elapsed
+        let x = (snapshot.values[.pageUp] ?? 0) - (snapshot.values[.pageDown] ?? 0)
+        let z = (snapshot.values[.up] ?? 0) - (snapshot.values[.down] ?? 0)
+        if [.pageUp, .pageDown, .up, .down].allSatisfy({ snapshot.values[$0] == nil }) { needsNeutral = false }
         for _ in 0..<clock.advance(elapsedSeconds: delta).fixedSteps {
-            let oldCell = simulation.cell
-            try simulation.stepWithRecovery(launch: launchPending)
-            launchPending = false
-            if simulation.cell != oldCell {
-                caption = "Box crossed into cell \(simulation.cell)"
-                captionEnd = simulation.tickCount + 120
+            switch route {
+            case .box(let simulation):
+                let oldCell = simulation.cell
+                try simulation.stepWithRecovery(launch: launchPending)
+                if simulation.cell != oldCell {
+                    caption = "Box crossed into cell \(simulation.cell)"
+                    captionEnd = simulation.tickCount + 120
+                }
+            case .drive(let trip):
+                try trip.step(horizontal: needsNeutral ? 0 : x, vertical: needsNeutral ? 0 : z, interact: launchPending)
+                if launchPending {
+                    caption = trip.message
+                    captionEnd = trip.ticks + 120
+                }
             }
+            launchPending = false
         }
     }
 
-    static func run() throws {
-        let session = try SnapshotInteractionLab(simulation: InteractionSimulation())
+    static func run(drive: Bool) throws {
+        let route: Route = try drive ? .drive(VehicleTrip()) : .box(InteractionSimulation())
+        let scene = try drive ? VehicleTripScene() : nil
+        let session = try SnapshotInteractionLab(route: route)
         let input = NativeSceneInput()
         var failed = false
         if let failure = NativeSceneSnapshotApp.runReportingStartupFailure(
-            meshes: try SnapshotLabScene.makeMeshes(), viewIdentifier: SnapshotLabScene.viewID,
-            title: "AEGIS Interaction Lab", cadence: .adaptive(maximum: .oneTwenty),
+            meshes: try scene?.meshes ?? SnapshotLabScene.makeMeshes(), viewIdentifier: SnapshotLabScene.viewID,
+            title: drive ? "AEGIS Interaction Lab · Driving" : "AEGIS Interaction Lab", cadence: .adaptive(maximum: .oneTwenty),
             input: input, overlay: session.overlay, snapshotProvider: { aspect, frame, elapsed in
                 if !failed {
                     do {
@@ -172,12 +218,16 @@ final class SnapshotInteractionLab {
                             hint: "Close and reopen the lab to restart."))
                     }
                 }
-                return SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frame,
-                    elapsedSeconds: Double(session.simulation.tickCount) / 60,
-                    interactivePose: session.simulation.pose,
-                    pedestrianPosition: session.simulation.pedestrianPosition,
-                    pedestrianWalking: session.simulation.pedestrianWalking,
-                    pedestrianYaw: session.simulation.pedestrianYaw)
+                switch route {
+                case .drive(let trip): return scene?.snapshot(trip.state, aspect: aspect, frame: frame)
+                case .box(let simulation):
+                    return SnapshotLabScene.makeSnapshot(aspectRatio: aspect, frameIdentifier: frame,
+                        elapsedSeconds: Double(simulation.tickCount) / 60,
+                        interactivePose: simulation.pose,
+                        pedestrianPosition: simulation.pedestrianPosition,
+                        pedestrianWalking: simulation.pedestrianWalking,
+                        pedestrianYaw: simulation.pedestrianYaw)
+                }
             }) {
             presentNativeHostStartupFailure(failure)
             throw failure
@@ -186,8 +236,10 @@ final class SnapshotInteractionLab {
 
     /// Exercise the same menu and fixed-step update as the window without synthesizing OS events.
     static func verify() throws {
+        guard try driveReplay(controller: false) == driveReplay(controller: true) else { throw Failure.replayMismatch }
         for pad in [false, true] {
-            let session = try SnapshotInteractionLab(simulation: InteractionSimulation(initialScratchLimit: 1))
+            let simulation = try InteractionSimulation(initialScratchLimit: 1)
+            let session = try SnapshotInteractionLab(route: .box(simulation))
             var now = 0.0
             try session.update([.connected(0), .focus(true)], elapsed: now)
             func tap(_ key: UInt16, _ button: NativeControllerButton) throws {
@@ -220,39 +272,106 @@ final class SnapshotInteractionLab {
                   !session.captions else { throw Failure.replayMismatch }
             try tap(36, .south)
             try tap(53, .east)
-            guard session.menu.depth == 1, session.menu.selection == 1, session.simulation.tickCount == 0,
+            guard session.menu.depth == 1, session.menu.selection == 1, simulation.tickCount == 0,
                   pad ? session.button == 1 : session.key == 1 else { throw Failure.replayMismatch }
             now += 20
             try tap(53, .east)
-            guard session.simulation.tickCount == 0 else { throw Failure.replayMismatch }
+            guard simulation.tickCount == 0 else { throw Failure.replayMismatch }
             try tap(49, .west)
-            guard session.simulation.ready, session.simulation.tickCount == 1,
-                  session.simulation.peakOverflowBytes > 0,
-                  session.simulation.needsScratchRecovery else { throw Failure.replayMismatch }
+            guard simulation.ready, simulation.tickCount == 1,
+                  simulation.peakOverflowBytes > 0,
+                  simulation.needsScratchRecovery else { throw Failure.replayMismatch }
             try tap(38, .north)
             let reference = try InteractionSimulation()
             try reference.step(launch: false)
             try reference.step(launch: true)
-            guard !session.simulation.ready, !session.launchPending, !session.simulation.needsScratchRecovery,
-                  session.simulation.tickCount == 2, session.simulation.pose == reference.pose,
-                  session.simulation.observation == reference.observation else { throw Failure.replayMismatch }
+            guard !simulation.ready, !session.launchPending, !simulation.needsScratchRecovery,
+                  simulation.tickCount == 2, simulation.pose == reference.pose,
+                  simulation.observation == reference.observation else { throw Failure.replayMismatch }
             for _ in 0..<30 {
                 now += 1.0 / 60
                 try session.update([], elapsed: now)
             }
-            guard session.simulation.cell == 2, session.content?.caption == "Box crossed into cell 2"
+            guard simulation.cell == 2, session.content?.caption == "Box crossed into cell 2"
             else { throw Failure.replayMismatch }
             for _ in 0..<125 {
                 now += 1.0 / 60
                 try session.update([], elapsed: now)
             }
             guard session.content?.caption == "" else { throw Failure.replayMismatch }
-            let before = session.simulation.tickCount
+            let before = simulation.tickCount
             now += 1
             try session.update([pad ? .disconnected(0) : .focus(false)], elapsed: now)
             try session.update([.focus(true)], elapsed: now + 1)
-            guard session.menu.depth == 1, session.simulation.tickCount == before,
+            guard session.menu.depth == 1, simulation.tickCount == before,
                   session.content?.heading == "Paused" else { throw Failure.replayMismatch }
         }
+    }
+}
+
+extension SnapshotInteractionLab {
+    /// Same action mapping, pause handling and fixed clock as the native host.
+    static func driveReplay(controller: Bool) throws -> [VehicleTrip.State] {
+        let trip = try VehicleTrip()
+        let session = try SnapshotInteractionLab(route: .drive(trip))
+        var trace = [VehicleTrip.State]()
+        var elapsed = [UInt64]()
+        var now = 0.0
+        func event(_ key: UInt16, _ button: NativeControllerButton, _ down: Bool) -> ActionInputEvent {
+            controller ? .button(device: 0, code: button.rawValue, down: down) : .key(key, down: down)
+        }
+        func advance(_ count: Int, _ events: [ActionInputEvent] = []) throws {
+            for i in 0..<count {
+                now += 1.0 / 60
+                let start = DispatchTime.now().uptimeNanoseconds
+                try session.update(i == 0 ? events : [], elapsed: now)
+                elapsed.append(DispatchTime.now().uptimeNanoseconds - start)
+                trace.append(trip.state)
+                guard trip.state.contacts == 4, trip.ticks == UInt64(trace.count) else { throw Failure.replayMismatch }
+            }
+        }
+        let press = event(49, .west, true), release = event(49, .west, false)
+        try session.update([.connected(0), .focus(true)], elapsed: now)
+        now += 0.001
+        try advance(1, [press, release])
+        guard !trip.state.driving else { throw Failure.replayMismatch }
+        try advance(60, [event(123, .dpadLeft, true)])
+        guard let feet = trip.state.feet, abs(feet.x + 1.8) < 0.02 else { throw Failure.replayMismatch }
+        try advance(3, [event(123, .dpadLeft, false), press])
+        guard trip.state.driving else { throw Failure.replayMismatch }
+        try advance(115, [release, event(126, .dpadUp, true)])
+        try advance(12, [event(123, .dpadLeft, true)])
+        try advance(1, [event(123, .dpadLeft, false), press, release])
+        let moving = trip.state
+        guard moving.driving, moving.speed > 3, moving.car.transform.position.z > 5, abs(moving.yaw) > 0.01
+        else { throw Failure.replayMismatch }
+
+        try advance(210, [event(126, .dpadUp, false), event(125, .dpadDown, true)])
+        let reversing = trip.state
+        guard reversing.driving, reversing.forwardSpeed < -1 else { throw Failure.replayMismatch }
+        try session.update([controller ? .disconnected(0) : .focus(false)], elapsed: now)
+        now += 5
+        try session.update([controller ? .connected(0) : .focus(true)], elapsed: now)
+        guard session.menu.depth == 1, trip.state == reversing else { throw Failure.replayMismatch }
+        try session.update([event(36, .south, true), event(36, .south, false),
+                            event(125, .dpadDown, true)], elapsed: now)
+        guard session.menu.depth == 0, trip.state == reversing else { throw Failure.replayMismatch }
+        now += 0.001
+        try advance(30)
+        guard session.needsNeutral, trip.state.speed < reversing.speed else { throw Failure.replayMismatch }
+        try advance(210, [event(125, .dpadDown, false)])
+        guard trip.state.speed < 0.05, trip.state.driving else { throw Failure.replayMismatch }
+        try advance(1, [press, release])
+        guard let landing = trip.state.feet else { throw Failure.replayMismatch }
+        try advance(45, [event(124, .dpadRight, true)])
+        guard let end = trip.state.feet, simd_distance(landing, end) > 1,
+              zip(trace, trace.dropFirst()).filter({ $0.driving != $1.driving }).count == 2
+        else { throw Failure.replayMismatch }
+        let p95 = elapsed.sorted()[(elapsed.count * 95 - 1) / 100]
+        guard p95 < 10_000_000 else { throw Failure.replayMismatch }
+        print("Drive trip", controller ? "controller" : "keyboard", "ticks", trace.count,
+              "moving_z", moving.car.transform.position.z, "heading", moving.yaw, "reverse_mps", reversing.forwardSpeed,
+              "walk_m", simd_distance(landing, end), "p95_ns", p95)
+        return trace
     }
 }
