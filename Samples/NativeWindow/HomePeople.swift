@@ -11,7 +11,8 @@ extension HomeBuilder {
     /// The pool pose treads water, so its anchor is the waterline instead of the soles.
     mutating func person(
         female: Bool, phase: Float,
-        walking: Bool, swimming: Bool, greeting: Bool, driver: CoupeDriver? = nil
+        walking: Bool, swimming: Bool, greeting: Bool, driver: CoupeDriver? = nil,
+        boarding: CoupeBoarding? = nil
     ) -> HomeHeadAttachment {
         typealias Point = SIMD3<Float>
         let scale: Float = female ? 0.925 : 1
@@ -31,11 +32,16 @@ extension HomeBuilder {
         // The relaxed torso follows the shoulders while the gaze stays forward.
         let bearing: Float = resting ? support * 0.098 : stride * 0.057
         let twist = simd_quatf(angle:bearing,axis:[0,1,0])
+        var upperBody = false
         func poseRotation(_ point: Point) -> simd_quatf {
+            if upperBody, let boarding { return boarding.lean }
             let t = min(1,max(0,(point.y-0.99)/0.31))
             return simd_slerp(simd_quatf(angle:0,axis:[0,1,0]),twist,t)
         }
         func world(_ point: Point) -> Point {
+            if upperBody, let boarding {
+                return CoupeBoarding.hip + boarding.lean.act(point - CoupeBoarding.hip)
+            }
             let local = poseRotation(point).act(point)
             let lean = min(1,max(0,(point.y-1.02)/0.45))
             let offset = Point(sway * (1 - lean * 0.62),lift + sway * point.x * lean * 1.32,0)
@@ -151,6 +157,7 @@ extension HomeBuilder {
         let leftPull: Float = greeting ? 0.92 + 0.08*sin(phase*2) : 0
         let weightShift = sway / 0.043
         let chest: Float = female ? 0.138 : 0.13
+        upperBody = true
         shape(shirt, 18, [
             ([0, 0.949, 0.012], hip + 0.014, 0.133),
             ([0, 0.963, 0.012], hip + 0.019, 0.138),
@@ -199,26 +206,31 @@ extension HomeBuilder {
             let rise: Float = walking || swimming ? max(0, side * cos(phase)) : 0
             let relaxed = resting && side != support
             let x = side * (walking ? 0.071 : relaxed ? 0.13 : 0.094)
+            upperBody = false
+            let leg = boarding?.legs[side < 0 ? 0 : 1]
             let arm = driver?.arms[side < 0 ? 0 : 1]
-            let knee = arm != nil ? Point(side * 0.114, 0.951, -0.335) : Point(x - sway * 0.5, 0.5 + 0.062 * rise,
+            let knee = arm != nil ? (leg?.knee ?? Point(side * 0.114, 0.951, -0.335)) : Point(x - sway * 0.5, 0.5 + 0.062 * rise,
                              relaxed ? -0.112 : -0.036 - 0.15 * swing - 0.073 * rise)
-            let ankle = arm != nil ? Point(side * 0.102, 0.753, -0.48) : Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
+            let ankle = arm != nil ? (leg?.ankle ?? Point(side * 0.102, 0.753, -0.48)) : Point(x - sway, 0.094 + 0.135 * rise - lift * (swimming ? 0 : 1),
                               relaxed ? -0.098 : -0.292 * swing)
             // One continuous trouser leg. Keep a bent-knee silhouette with
             // the crease in front and the calf fullness behind the shin.
             let thigh = Point(side * 0.087,0.924,0.009-0.026*swing)
             let shin = knee - ankle
             let quad = thigh - knee
+            // Leave room for the inside of the knee as the shin folds under
+            // the thigh. Blend back to the seated cross sections at the rim.
+            let flex = boarding.map { sin(Float.pi * Float($0.tick) / Float(CoupeBoarding.bend)) } ?? 0
             let cut: Float = female ? 0.91 : 1
             shape(.denim, 10, [
                 (ankle + shin*0.025,0.052*cut,0.061),
                 (ankle + shin*0.095,0.055*cut,0.066),
                 (ankle + shin*0.16,0.048*cut,0.051),
                 (ankle + shin*0.57 + [0,0,0.012],0.064*cut,0.071),
-                (ankle + shin*0.82,0.059*cut,0.066),
-                (knee - shin*0.069,0.059*cut,0.072),
+                (ankle + shin*(0.82 - 0.13*flex),0.059*cut,0.066),
+                (knee - shin*(0.069 + 0.112*flex),0.059*cut,0.072),
                 (knee,0.065*cut,0.074),
-                (knee + quad*0.082,0.062*cut,0.068),
+                (knee + quad*(0.082 + 0.115*flex),0.062*cut,0.068),
                 (knee + quad*0.42 - [0,0,0.012],0.075*cut,0.087),
                 (knee + quad*0.82,0.087,0.111),
                 (thigh,0.084,0.10)
@@ -236,12 +248,19 @@ extension HomeBuilder {
                 (ankle + [0, 0.03, -0.009], 0.053, 0.073)
             ])
 
+            upperBody = true
             let root = Point(side * (shoulder-0.025), 1.394, 0.018 * swing)
             var elbow = Point(side * 0.236, 1.102, 0.032 + 0.126 * swing)
             var wrist = Point(side * 0.224, 0.863, -0.075 + 0.226 * swing)
             if let arm {
-                elbow = arm.elbow
-                wrist = arm.wrist
+                if let boarding {
+                    let reach = boarding.hands
+                    elbow += (arm.elbow - elbow)*reach
+                    wrist += (arm.wrist - wrist)*reach
+                } else {
+                    elbow = arm.elbow
+                    wrist = arm.wrist
+                }
             } else if greeting && side < 0 {
                 elbow = [-0.404, 1.363, -0.164]
                 wrist = [-0.41 + 0.068 * sin(phase * 2), 1.615, -0.221]
@@ -297,7 +316,7 @@ extension HomeBuilder {
                     (wrist - forearm * 0.11, 0.037, 0.039)
                 ], along: forearm)
             }
-            if let arm {
+            if let arm, boarding == nil {
                 // Seated pose has identity torso twist and unit scale.
                 typealias Palm = CoupeDriver.Palm
                 let palm = arm.palm.center, n = CoupeDriver.Arm.normal

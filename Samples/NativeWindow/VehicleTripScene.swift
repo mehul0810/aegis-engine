@@ -12,6 +12,8 @@ struct VehicleTripScene {
     private var seated = [(parts: [ID], head: HomeHeadAttachment, rotation: simd_quatf)]()
     private var wheels = [[ID]]()
     private var figures = [(parts: [ID], head: HomeHeadAttachment)]()
+    private var path = [CoupeBoarding.Frame]()
+    private var bends = [(parts: [ID], head: HomeHeadAttachment, pose: CoupeBoarding)]()
     private let portrait: ID
 
     init(doors: Bool = false) throws {
@@ -49,6 +51,17 @@ struct VehicleTripScene {
         guard glass.count == 1 else { throw SnapshotLabSceneError.invalidFixture }
         meshes[meshes.count - 1].surface = .glazing(absorption: 0.32)
         if doors {
+            guard let free = CoupeDriver(stop: 0, release: CoupeDriver.releaseTicks) else {
+                throw SnapshotLabSceneError.invalidFixture
+            }
+            guard let track = CoupeBoarding.track() else { throw SnapshotLabSceneError.invalidFixture }
+            path = track.frames
+            for pose in track.poses {
+                var figure = HomeBuilder()
+                let head = figure.person(female: false, phase: 0, walking: false, swimming: false,
+                                         greeting: false, driver: free, boarding: pose)
+                bends.append((try figure.append(to: &meshes), head, pose))
+            }
             var panel = HomeBuilder()
             panel.parkedCoupe(glassOnly: false, includeWheels: false, part: .driverDoor)
             panel.doorTrim(side: -1, moving: true)
@@ -133,7 +146,7 @@ struct VehicleTripScene {
                 let base = origin + q.act(hinge) - joint.act(hinge)
                 guard add(doorBody, 240, base, joint) else { return nil }
             }
-            if state.driving && showDriver {
+            if state.driving && showDriver && state.boardingTick == nil {
                 let facing = q * CoupeDriver.facing
                 let base = origin + q.act(CoupeDriver.origin)
                 guard add(driver.parts, 400, base, facing),
@@ -145,7 +158,41 @@ struct VehicleTripScene {
                           q * simd_quatf(vector: hub.rotation)) else { return nil }
             }
         }
-        if showWalker, let feet = state.feet {
+        var shadowFeet = state.feet
+        if let tick = state.boardingTick {
+            guard !bends.isEmpty else { return nil }
+            let parts: [ID], head: HomeHeadAttachment
+            let base: SIMD3<Float>, facing: simd_quatf, gaze: simd_quatf
+            if tick <= CoupeBoarding.approach {
+                let start = state.feet ?? origin + chassisRotation.act(VehicleTrip.landing)
+                let end = origin + chassisRotation.act(CoupeBoarding.stance)
+                let progress = CoupeBoarding.ease(tick, CoupeBoarding.approach)
+                base = start + (end-start)*progress
+                facing = simd_slerp(simd_quatf(angle: state.facing, axis: up),
+                                    chassisRotation * simd_quatf(angle: .pi/2, axis: up), progress)
+                let phase = Int(simd_distance(start, base)*5) % 8
+                (parts,head) = figures[tick < CoupeBoarding.approach-4 ? phase+1 : 0]
+                gaze = facing * simd_quatf(angle: head.turn, axis: up)
+            } else if tick < CoupeBoarding.reach {
+                let index = tick - CoupeBoarding.approach
+                let bend = bends[path[index].sample]
+                (parts,head) = (bend.parts,bend.head)
+                base = origin + chassisRotation.act(path[index].root)
+                facing = chassisRotation * simd_quatf(angle: path[index].yaw, axis: up)
+                gaze = facing * bend.pose.lean
+            } else {
+                let grip = seated[CoupeDriver.stops.count + CoupeBoarding.ticks - tick - 1]
+                (parts,head) = (grip.parts,grip.head)
+                base = origin + chassisRotation.act(CoupeDriver.origin)
+                facing = chassisRotation * CoupeDriver.facing
+                gaze = facing
+            }
+            shadowFeet = tick < CoupeBoarding.reach ? base : nil
+            if showWalker || showDriver {
+                guard add(parts, 400, base, facing),
+                      add([portrait], 500, base + facing.act(head.socket), gaze, scale: head.scale) else { return nil }
+            }
+        } else if showWalker, let feet = state.feet {
             let figure = figures[state.gait]
             let q = simd_quatf(angle: state.facing, axis: up)
             guard add(figure.parts, 400, feet, q),
@@ -164,7 +211,7 @@ struct VehicleTripScene {
         for z: Float in [-1.5, -0.5, 0.5, 1.5] {
             shadow(chassis.position + q.act([0, -0.25, z]), half: [0.76, 0.34, 0.58])
         }
-        if let feet = state.feet { shadow(feet + [0, 0.79, 0], half: [0.16, 0.76, 0.13]) }
+        if let feet = shadowFeet { shadow(feet + [0, 0.79, 0], half: [0.16, 0.76, 0.13]) }
         guard let light = SceneAtmosphere.Skylight(zenith: [0.241, 0.312, 0.425], ground: [0.096, 0.071, 0.049]),
               let air = SceneAtmosphere(linearHazeColor: [0.48, 0.69, 0.91], extinctionPerMeter: 0.001,
                                         wetness: 0, reflectsWetSurfaces: false, usesHazeBackground: true,

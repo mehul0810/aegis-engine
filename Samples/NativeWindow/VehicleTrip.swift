@@ -16,6 +16,10 @@ final class VehicleTrip {
         let gait: Int
         let focus: SIMD3<Float>
         let yaw: Float
+        var boardingTick: Int? {
+            guard door.traversal > 0 else { return nil }
+            return driving ? CoupeBoarding.ticks - door.traversal : door.traversal
+        }
         var driving: Bool { feet == nil }
         var speed: Float { simd_length(car.linearVelocity) }
         var forwardSpeed: Float {
@@ -126,6 +130,11 @@ final class VehicleTrip {
             yaw = atan2(heading.x, heading.z)
         }
         var target = feet ?? car.transform.position
+        if door.traversal > 0 {
+            let outside = feet ?? car.transform.position + simd_quatf(vector: car.transform.rotation).act(Self.landing)
+            let progress = CoupeBoarding.ease(door.traversal, CoupeBoarding.ticks)
+            target = outside + (car.transform.position - outside) * (seated ? 1-progress : progress)
+        }
         target.y = 0
         state = State(car: car, hubs: controller.wheels.map(\.localPose), contacts: Self.contactCount(controller), steering: lock, release: release, door: door, feet: feet, facing: facing, gait: gait,
                       focus: state.focus + (target - state.focus) * 0.12, yaw: yaw)
@@ -140,6 +149,7 @@ extension VehicleTrip {
         static let hinge = SIMD3<Float>(-0.867, 0, 0.62)
         static let ticks = 36
         var step = 0
+        var traversal = 0
         var closing = false
         var active: Bool { step != 0 }
         var angle: Float {
@@ -149,7 +159,7 @@ extension VehicleTrip {
     }
 
     private static let anchor = SIMD3<Float>(0,-0.75,0)
-    private static let landing = SIMD3<Float>(-1.8,0,-1.1)
+    static let landing = SIMD3<Float>(-1.8,0,-1.1)
 
     private func transfer() throws {
         if state.driving {
@@ -196,10 +206,16 @@ extension VehicleTrip {
         }
         if !door.closing {
             if try canOpen() {
-                door.step += 1
-                if door.step == 1 { message = "Opening door" }
-                if door.step == Door.ticks {
+                if door.step < Door.ticks {
+                    door.step += 1
+                    if door.step == 1 { message = "Opening door" }
+                } else if door.traversal < CoupeBoarding.ticks - 1 {
+                    door.traversal += 1
+                } else {
                     try transfer()
+                    if try (world.driver(of: chassis) == driver) != state.driving {
+                        door.traversal = 0
+                    }
                     door.closing = true
                 }
                 return
@@ -207,6 +223,10 @@ extension VehicleTrip {
             message = state.driving ? "Park and center the wheel with a clear door" : "Stand by the rear driver-side wheel"
             if !door.active { return }
             door.closing = true
+        }
+        if door.traversal > 0 {
+            door.traversal -= 1
+            return
         }
         door.step -= 1
         if !door.active { door.closing = false }

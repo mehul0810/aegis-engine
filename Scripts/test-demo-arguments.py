@@ -507,12 +507,17 @@ class DemoArgumentsTest(unittest.TestCase):
         for row in recovery:
             self.assertEqual(int(row[3]), 1128)
             self.assertLess(int(row[5]), 10_000_000)
+        soles = [line.split() for line in result.stdout.splitlines() if line.startswith("Boarding sole_error_m ")]
+        self.assertEqual(len(soles), 2)
+        for row in soles:
+            self.assertLessEqual(float(row[2]), 0.015)
+            self.assertGreater(int(row[4]), 0)
         doors = [line.split() for line in result.stdout.splitlines() if line.startswith("Driver door ")]
         self.assertEqual([row[2] for row in doors], ["keyboard", "controller"])
         for row in doors:
-            self.assertEqual(int(row[4]), 278)
+            self.assertEqual(int(row[4]), 1154)
             self.assertLess(int(row[6]), 10_000_000)
-            self.assertEqual(row[7:], ["enter_tick", "168", "exit_tick", "241"])
+            self.assertEqual(row[7:], ["enter_tick", "606", "exit_tick", "1117"])
         digits = [line.split() for line in result.stdout.splitlines() if line.startswith("Coupe digits ")]
         self.assertEqual(len(digits), 1)
         self.assertEqual(int(digits[0][2]), 130)
@@ -609,16 +614,22 @@ class DemoArgumentsTest(unittest.TestCase):
                 frames = {p.name: p.read_bytes() for p in output.iterdir()}
                 expected = {name + ".bgra" for name in names}
                 if flag == "--capture-door":
-                    expected.update(name + "-control.bgra" for name in names)
+                    bodies = ["enter-lower", "enter-pivot", "exit-pivot", "exit-lower"]
+                    expected.update(name + ".bgra" for name in bodies)
+                    expected.update(name + "-control.bgra" for name in names + bodies)
                 self.assertEqual(set(frames), expected)
                 if flag == "--capture-door":
                     doors = [line.split() for line in result.stdout.splitlines() if line.startswith("Door frame ")]
                     self.assertEqual([row[2] for row in doors], names)
                     self.assertEqual(int(doors[0][4]), 0)
                     self.assertTrue(all(int(row[4]) > 100 for row in doors[1:]))
-                    self.assertEqual([int(row[6]) for row in doors], [132, 150, 167, 168])
+                    self.assertEqual([int(row[6]) for row in doors], [396, 414, 431, 606])
                     self.assertEqual(len({frames[name + ".bgra"] for name in names}), 4)
-                    for row in doors:
+                    motion = [line.split() for line in result.stdout.splitlines() if line.startswith("Body frame ")]
+                    self.assertEqual([row[2] for row in motion], bodies)
+                    self.assertEqual([int(row[6]) for row in motion], [508, 536, 1013, 1041])
+                    self.assertTrue(all(int(row[4]) > 100 for row in motion))
+                    for row in doors + motion:
                         self.assertEqual(row[8], row[2] + "-control.bgra")
                         actual = memoryview(frames[row[2] + ".bgra"]).cast("I")
                         baseline = memoryview(frames[row[8]]).cast("I")

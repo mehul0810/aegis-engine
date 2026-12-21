@@ -90,7 +90,12 @@ final class SnapshotInteractionLab {
                 if needsNeutral {
                     hint = "Release movement and grip controls to resume"
                 } else if trip.state.door.active {
-                    hint = trip.state.door.closing ? "Closing door" : "Opening door · \(binding) to cancel"
+                    if trip.state.boardingTick != nil {
+                        let action = trip.state.driving ? "Getting out" : "Getting in"
+                        hint = trip.state.door.closing ? "Returning" : "\(action) · \(binding) to cancel"
+                    } else {
+                        hint = trip.state.door.closing ? "Closing door" : "Opening door · \(binding) to cancel"
+                    }
                 } else if trip.doors && !trip.state.driving {
                     hint = "Stand by the rear driver-side wheel · \(binding) to enter · Esc pauses"
                 } else {
@@ -175,7 +180,7 @@ final class SnapshotInteractionLab {
                 case .confirm: activate()
                 case .openHands: break // sampled as a held value on fixed ticks
                 case .camera:
-                    if menu.depth == 0, case .drive(let trip) = route, trip.state.driving { cabin.toggle() }
+                    if menu.depth == 0, case .drive(let trip) = route, trip.state.driving, !trip.state.door.active { cabin.toggle() }
                 case .launch:
                     guard menu.depth == 0 else { continue }
                     switch route {
@@ -209,8 +214,8 @@ final class SnapshotInteractionLab {
             case .drive(let trip):
                 try trip.step(horizontal: needsNeutral ? 0 : x, vertical: needsNeutral ? 0 : z, interact: launchPending,
                               openHands: !needsNeutral && gripHeld)
-                if !trip.state.driving { cabin = false }
-                if launchPending || trip.state.door.step == VehicleTrip.Door.ticks {
+                if !trip.state.driving || trip.state.door.active { cabin = false }
+                if launchPending || (trip.state.door.step == VehicleTrip.Door.ticks && trip.state.boardingTick == nil) {
                     caption = trip.message
                     captionEnd = trip.ticks + 120
                 }
@@ -392,10 +397,40 @@ extension SnapshotInteractionLab {
             now += 0.001
             try advance(ticks/2, tap)
             guard !trip.state.door.active, !trip.state.driving else { throw Failure.replayMismatch }
+            guard let track = CoupeBoarding.track(), CoupeBoarding(tick: -1) == nil, CoupeBoarding(tick: CoupeBoarding.bend+1) == nil
+            else { throw Failure.replayMismatch }
+            var crossing = 0
+            var soleError: Float = 0
+            for (tick,frame) in track.frames.enumerated() {
+                let pose = track.poses[frame.sample]
+                let q = simd_quatf(angle: frame.yaw, axis: [0,1,0])
+                let crown = frame.root + q.act(CoupeBoarding.hip + pose.lean.act([0,0.876,0]))
+                if (0.65...0.95).contains(abs(crown.x)) {
+                    crossing += 1
+                    guard crown.y <= 1.32 else { throw Failure.replayMismatch }
+                }
+                if tick <= 28 {
+                    for leg in pose.legs {
+                        soleError = max(soleError,abs(frame.root.y + leg.ankle.y - 0.094))
+                    }
+                }
+            }
+            print("Boarding sole_error_m", soleError, "sill_samples", crossing)
+            guard crossing > 0, soleError <= 0.015 else { throw Failure.replayMismatch }
+            let handoff = ticks + CoupeBoarding.ticks
             for entering in [true,false] {
+                let cancel = trace.count
+                let midpoint = 96
+                try advance(ticks + midpoint, tap)
+                try advance(ticks + midpoint, tap)
+                guard !trip.state.door.active, trace[cancel...].enumerated().allSatisfy({ i, state in
+                    let step = ticks + midpoint - abs(ticks + midpoint - i - 1)
+                    return state.driving != entering && state.door.step == min(ticks,step)
+                        && state.door.traversal == max(0,step-ticks)
+                }) else { throw Failure.replayMismatch }
                 let index = trace.count
                 let hold = event(126,.dpadUp,true)
-                try advance(ticks, tap + [hold])
+                try advance(handoff, tap + [hold])
                 guard trip.state.driving == entering, trip.state.door.step == ticks,
                       abs(trip.state.door.angle - 78 * Float.pi/180) < 0.0001 else {
                     throw Failure.replayMismatch
@@ -403,8 +438,9 @@ extension SnapshotInteractionLab {
                 try advance(ticks)
                 guard !trip.state.door.active,
                       trace[index...].enumerated().allSatisfy({ offset, state in
-                          state.driving == (offset < ticks - 1 ? !entering : entering)
-                              && state.door.step == ticks - abs(ticks - 1 - offset)
+                          state.driving == (offset < handoff - 1 ? !entering : entering)
+                              && state.door.step == min(ticks, offset+1, handoff+ticks-1-offset)
+                              && state.door.traversal == (offset < handoff-1 ? max(0,offset+1-ticks) : 0)
                       }) else { throw Failure.replayMismatch }
                 try advance(1, [event(126,.dpadUp,false)])
             }

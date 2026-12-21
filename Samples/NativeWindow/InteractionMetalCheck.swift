@@ -1,5 +1,6 @@
 import AegisCore
 import AegisMetal
+import simd
 import Metal
 import Foundation
 
@@ -108,11 +109,53 @@ func verifyInteractionMetal(capture: Bool, captureCabin: Bool, captureGrip: Bool
     }
     if captureDoor {
         let route = try SnapshotInteractionLab.driveReplay(controller: false, doors: true)
-        guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks
+        guard let transfer = route.firstIndex(where: { $0.driving }), transfer >= VehicleTrip.Door.ticks + CoupeBoarding.ticks,
+              let last = route.lastIndex(where: { $0.driving })
         else { throw SnapshotLabSceneError.invalidFixture }
+        let zero = WorldPosition(meters: .zero)!
+        var previous = [UInt64: SIMD3<Float>]()
+        var forward = [Int: SIMD3<Float>]()
+        var peak = [UInt64: Float]()
+        var reverseSamples = 0
+        for (i,state) in route.enumerated() {
+            guard let scene = tripScene.snapshot(state, aspect: Float(width)/Float(height), frame: UInt64(i+1)),
+                  scene.instances.count <= 32 else { throw SnapshotLabSceneError.invalidFixture }
+            for id: UInt64 in [400,500] {
+                let matches = scene.instances.filter { $0.identifier.rawValue == id }
+                guard matches.count == 1, let point = matches[0].currentPose.position.relative(
+                    to: zero, maximumAxisOffsetMeters: 128) else { throw SnapshotLabSceneError.invalidFixture }
+                let distance = simd_distance(point, previous[id] ?? point)
+                peak[id] = max(peak[id] ?? 0, distance)
+                previous[id] = point
+                if let t = state.boardingTick {
+                    let key = Int(id)*1000 + t
+                    if state.door.closing {
+                        guard let original = forward[key], simd_distance(original, point) <= 0.005
+                        else { throw InteractionSimulation.Failure.verificationFailed }
+                        reverseSamples += 1
+                    } else { forward[key] = point }
+                }
+            }
+        }
+        print("Boarding continuity", peak[400] ?? -1, peak[500] ?? -1, "return_samples", reverseSamples)
+        guard reverseSamples == 380, let root = peak[400], root <= 0.07, let head = peak[500], head <= 0.10
+        else { throw InteractionSimulation.Failure.verificationFailed }
+        for (name,index) in [("enter-lower",transfer-CoupeBoarding.ticks+76),
+                             ("enter-pivot",transfer-CoupeBoarding.ticks+104),
+                             ("exit-pivot",last+1-104), ("exit-lower",last+1-76)] {
+            let state = route[index]
+            let pixels = try render(state, tick: index+1)
+            guard try render(state, tick: index+1) == pixels else { throw InteractionSimulation.Failure.verificationFailed }
+            let empty = try render(state, tick: index+1, walker: false, driver: false)
+            let changed = zip(pixels,empty).filter { $0 != $1 }.count
+            print("Body frame", name, "changed", changed, "tick", index+1, "baseline", name+"-control.bgra")
+            guard changed > 100 else { throw InteractionSimulation.Failure.verificationFailed }
+            captures.append((name,pixels.withUnsafeBytes { Data($0) }))
+            captures.append((name+"-control",empty.withUnsafeBytes { Data($0) }))
+        }
         for (name, delta) in [("closed", -VehicleTrip.Door.ticks), ("opening", -VehicleTrip.Door.ticks/2),
                               ("open", -1), ("seated", 0)] {
-            let index = transfer + delta
+            let index = transfer + delta - (delta == 0 ? 0 : CoupeBoarding.ticks)
             var control = route[index]
             let pixels = try render(control, tick: index+1)
             guard try render(control, tick: index+1) == pixels else { throw InteractionSimulation.Failure.verificationFailed }
