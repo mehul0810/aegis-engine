@@ -748,7 +748,10 @@ class DemoArgumentsTest(unittest.TestCase):
 
     def test_photo_argument_rejections(self):
         for flags in (["1", "nan", "0", "1"], ["1", "0", "0", "0"], ["0", "0", "0"],
-                      ["577", "0", "0", "1"], ["1", "0", "0", "1", "--frames"]):
+                      ["577", "0", "0", "1"], ["1", "0", "0", "1", "--frames"],
+                      ["1", "0", "0", "1", "--portrait"],
+                      ["1", "0", "0", "1", "--study", "--portrait", "--fixed"],
+                      ["1", "0", "0", "1", "--study", "--portrait", "--slow"]):
             rejected = subprocess.run([DEMO, "--rig-clip-check", "--locomotion", "--photo", *flags],
                                       capture_output=True, timeout=5)
             self.assertNotEqual(rejected.returncode, 0)
@@ -756,9 +759,9 @@ class DemoArgumentsTest(unittest.TestCase):
 
     @unittest.skipUnless(WITH_METAL, "requires offscreen Metal")
     def test_frozen_photo(self):
-        def capture(orbit):
+        def capture(orbit, *flags):
             result = subprocess.run([DEMO, "--rig-clip-check", "--locomotion", "--course", "level",
-                                     "--photo", "370", str(orbit), "0", "1", "--curb", "--study"],
+                                     "--photo", "370", str(orbit), "0", "1", "--curb", "--study", *flags],
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertLessEqual(len(result.stdout), 2 * 1024 * 1024)
@@ -769,6 +772,10 @@ class DemoArgumentsTest(unittest.TestCase):
         reference = capture(0)
         self.assertNotEqual(reference, capture(20))
         self.assertEqual(reference, capture(0))
+        portrait = capture(0, "--portrait")
+        self.assertNotEqual(reference, portrait)
+        self.assertNotEqual(portrait, capture(20, "--portrait"))
+        self.assertEqual(portrait, capture(0, "--portrait"))
 
     def test_rig_clip_scrub_switch_and_reset(self):
         result = subprocess.run([str(DEMO), "--rig-clip-check"], check=True,

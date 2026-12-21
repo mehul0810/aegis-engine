@@ -315,6 +315,10 @@ struct RigStudy {
                 let bridge = 0.014 * exp(-pow((y-1.602)/0.032,2))
                 z += (tip+bridge) * exp(-pow(x/width,2))
                 z += 0.008 * exp(-pow((abs(x)-0.042)/0.023,2) - pow((y-1.594)/0.019,2))
+                // Support the eye and brow patches in oblique views. The
+                // centre of each socket stays behind the open sclera.
+                let orbit = exp(-pow((abs(x)-0.043)/0.031,2))
+                z += orbit * 0.008 * exp(-pow((y-1.620)/0.016,2))
             }
             return [x,y,z]
         }
@@ -355,7 +359,9 @@ struct RigStudy {
             func eye(_ u: Float, _ v: Float) -> V {
                 let t = 2*u-1
                 let x = cx + 0.015*t
-                let y = 1.619 + side*0.0015*t + 0.0105*(v-0.5)*(1-0.59*t*t)
+                // Close down the canthi without collapsing the end triangles.
+                let aperture = 1 - 0.62*t*t
+                let y = 1.619 + side*0.0012*t + 0.0105*(v-0.46)*aperture
                 let z = 0.106 - 0.006*side*t - 0.003*t*t - 0.005*(v-0.5)*(v-0.5)
                 return [x,y,z]
             }
@@ -365,24 +371,42 @@ struct RigStudy {
                 return [cx+0.006*t,1.619+0.0053*s,0.108-0.0021*side*t-0.00052*(s*s+t*t)]
             }
             try patch(.tear, .head, 5, 1) { u,v in
-                eye(u,0) + V(0,0.0026*(v-1),0.0004)
+                let rim = 1 - 0.24*pow(2*u-1,2)
+                return eye(u,0) + V(0,0.0025*(v-1)*rim,0.0004)
+            }
+            func lid(_ u: Float, _ v: Float) -> V {
+                // Keep the mobile centre clear of the gaze patch. Only
+                // the outermost strip turns back into the orbital rim.
+                let t = 2*u-1
+                let end = max(0, 3*abs(t)-2)
+                let depth = 0.007 - 0.004*v - 0.015*end
+                return eye(u,1) + V(0.006*t,0.012*v,depth-0.0024*t*side)
             }
             try patch(.skin, .head, 6, 2, control: .lid, weight: { _,v in 1-v }) { u,v in
-                let p = eye(u,1)
                 // Clear the highest iris point throughout the closed lid,
                 // including the off-centre gaze at the second blink.
-                return p + V(0,0.012*v,0.008-0.003*v)
+                lid(u,v)
             }
             try patch(.hair, .head, 4, 1, control: .lid) { u,v in
-                eye(u,1) + V(0,0.0018*(v-0.5),0.0084)
+                // Match the lid folds with four strips, leaving room for
+                // the articulated hands in the shared mesh budget.
+                // Interpolate between anchors for the half-step tangents.
+                let anchor: Float
+                if u < 0.25 { anchor = u*2/3 }
+                else if u > 0.75 { anchor = 1-(1-u)*2/3 }
+                else { anchor = 0.5+(u-0.5)*4/3 }
+                return lid(anchor,0) + V(0,0.0022*(v-0.5),0.0004)
             }
             try patch(.hair, .head, 6, 1, control: .brow) { u,v in
                 let t = 2*u-1
-                return [cx + 0.022*t,1.639 + 0.005*v - 0.004*t*t,0.106 - 0.009*side*t-0.003*t*t]
+                let thickness = 0.005*(1-0.36*t*t-0.30*side*t)
+                let curve = 1.639 + 0.003*side*t - 0.006*t*t
+                return [cx + 0.022*t,curve + thickness*v,0.106 - 0.009*side*t-0.003*t*t]
             }
         }
         try patch(.mouth, .head, 6, 1, control: .lower, weight: { u,v in (1-v)*(1-pow(2*u-1,2)) }) { u,v in
-            [0.048*(u-0.5),1.545+0.006*v,0.109-0.004*pow(2*u-1,2)]
+            let t = 2*u-1
+            return [0.048*(u-0.5),1.548+0.006*(v-0.5)*(1-0.74*t*t),0.109-0.004*t*t]
         }
         try patch(.enamel, .head, 4, 1) { u,v in
             [0.034*(u-0.5),1.549+0.003*v,0.110-0.002*pow(2*u-1,2)]
@@ -391,8 +415,13 @@ struct RigStudy {
             try patch(.lip, .head, 8, 2, control: sign < 0 ? .lower : .upper,
                       weight: { u,_ in 1-pow(2*u-1,2) }) { u,v in
                 let t = 2*u-1
-                let y = 1.548 + 0.001*t*t + (sign*0.0036+0.0064*(v-0.5))*(1-0.38*t*t)
-                return [0.025*t,y,0.114-0.006*t*t-0.002*pow(2*v-1,2)]
+                let taper = 1 - 0.58*t*t
+                let bow: Float = sign > 0 ? 0.0018*exp(-pow((abs(t)-0.26)/0.19,2)) : 0
+                let height = sign > 0 ? 0.005+bow : 0.007
+                let edge = sign > 0 ? v : 1-v
+                let y = 1.548 + sign*(0.00045+edge*height)*taper
+                let z = 0.114-0.009*t*t-0.002*pow(2*v-1,2)
+                return [0.025*t,y,z]
             }
         }
     }

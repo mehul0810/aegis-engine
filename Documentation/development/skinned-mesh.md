@@ -368,6 +368,18 @@ only with `--study` and omit `--fixed`. The original walk pack describes a
 different mesh and remains incompatible with the study. The same replay
 checks still cover deformation, camera continuity and planted contacts.
 
+For a still, combine the portrait camera with the existing photo controls.
+Zero orbit and unit scale use the replay view. Orbit rotates around the
+head region. Inspect the open eyes, both blink peaks (84 and 346) and
+the jaw at tick 334 from the front and sides. For example, use a new
+output file for each view.
+
+    .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --photo 334 35 0 0.8 --study --portrait --performance --phonemes --diffusion > speech.png
+
+The orbital contour, lid edges, brow taper and lip shapes belong to the
+lab mesh. The blink pixel check below covers the tracked frontal view.
+It cannot certify arbitrary angles or continuous skin around the eyes.
+
 ### Direct-light diffusion on one convex patch
 
     .build/release/aegis-demo --rig-clip-check --locomotion --course level --lighting overcast --curb --study --portrait --performance --phonemes --volume --diffusion

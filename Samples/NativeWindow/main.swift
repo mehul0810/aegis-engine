@@ -335,7 +335,7 @@ do {
               !flags.contains("--double-support") || flags.contains("--weight-shift"),
               grip == nil || (flags.contains("--study") && flags.isDisjoint(with:
                 ["--performance","--long-legs","--social","--reaction","--portrait","--history","--volume"])),
-              photo == nil || flags.isDisjoint(with: ["--slow", "--frames", "--history", "--fixed", "--portrait"]),
+              photo == nil || flags.isDisjoint(with: ["--slow", "--frames", "--history", "--fixed"]),
               flags.count == options.count, flags.isSubset(of: ["--opposition", "--cup", "--slow", "--curb", "--warm", "--fixed", "--volume", "--long-legs", "--weight-shift", "--double-support", "--reaction", "--study", "--diffusion", "--portrait", "--performance", "--phonemes", "--secondary", "--history", "--social", "--frames", "--window-smoke"]),
               !flags.contains("--diffusion") || flags.contains("--study"),
               !flags.contains("--social") || (course == .level && flags.contains("--study") &&
