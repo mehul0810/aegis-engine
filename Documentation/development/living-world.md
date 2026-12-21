@@ -73,9 +73,18 @@ only 4. After one step inside sector 3, the check evicts 4 again. The
 cached crossing must refuse movement without calling the transfer handler.
 Reloading the same generation lets the walker cross with zero new search
 expansions. Each leg uses at most two expansions. A planar vehicle waits
-three ticks and proceeds once the junction is
-clear. The pedestrian returns to sector 2 and only sector 1 reloads on
-the reverse shift. These are direct assertions after the original 24
+three ticks for the pedestrian to clear the junction. Each 2 m deep sector
+has a walking row at z = 0.5 m and a cart lane at z = 1.25 m. The junction
+conservatively reserves both paths together between x = 4 and 6 m.
+
+The 1.6 × 0.7 m cart starts at x = 2.9 m and accelerates 0.4 s after admission.
+At x = 6.3 m the center has changed sectors but the rear is at 5.5 m.
+The returning pedestrian must wait one tick. The cart holds speed
+for 0.5 s then brakes for 0.5 s to stop at x = 7 m. Both center checks
+require less than 1 mm error and final speed below 1 mm/s. Only then can
+the pedestrian take the westbound permit, exactly once, and release it
+after the entire 0.5 m square footprint returns to sector 2. Only sector
+1 reloads on the reverse shift. These are direct assertions after the original 24
 checkpoints. They exercise neither Jolt wheel contacts nor rendered traffic.
 
 ### Replanning from observations

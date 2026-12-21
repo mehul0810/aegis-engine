@@ -164,6 +164,63 @@ public struct IntersectionControl: Sendable {
         return active
     }
 
+    /// A local, outward-facing boundary beyond all conflicts for one movement.
+    public struct ExitPlane: Sendable {
+        public let movement: UInt64
+        public let point: SIMD2<Double>
+        public let outward: SIMD2<Double>
+        public let margin: Double
+
+        public init?(movement: UInt64, point: SIMD2<Double>, outward: SIMD2<Double>, margin: Double = 0) {
+            guard point.x.isFinite, point.y.isFinite, margin.isFinite, margin >= 0,
+                  let normal = Self.unit(outward) else { return nil }
+            self.movement = movement
+            self.point = point
+            self.outward = normal
+            self.margin = margin
+        }
+
+        fileprivate static func unit(_ vector: SIMD2<Double>) -> SIMD2<Double>? {
+            guard vector.x.isFinite, vector.y.isFinite else { return nil }
+            let scale = max(abs(vector.x), abs(vector.y))
+            guard scale > 0 else { return nil }
+            let v = vector / scale
+            return v / hypot(v.x, v.y)
+        }
+    }
+
+    /// Supply a conservative oriented rectangle in the same local frame as the exit.
+    public struct ExitSample: Sendable {
+        fileprivate let permit: Permit
+        fileprivate let clear: Bool
+
+        public init(permit: Permit, exit: ExitPlane, center: SIMD2<Double>, forward: SIMD2<Double>,
+                    halfLength: Double, halfWidth: Double) throws {
+            let delta = center - exit.point
+            let scale = abs(delta.x) + abs(delta.y) + halfLength + halfWidth + exit.margin
+            guard permit.movement == exit.movement, halfLength > 0, halfWidth > 0, scale.isFinite,
+                  let heading = ExitPlane.unit(forward) else { throw Failure.invalidRelease }
+            let n = exit.outward
+            let distance = delta.x * n.x + delta.y * n.y
+            let extent = halfLength * abs(heading.x * n.x + heading.y * n.y)
+                       + halfWidth * abs(heading.x * n.y - heading.y * n.x)
+            // Keep tangent rectangles and numerically ambiguous contacts occupied.
+            let tolerance = max(Double.leastNormalMagnitude, scale * (32 * Double.ulpOfOne))
+            self.permit = permit
+            self.clear = distance > extent + exit.margin + tolerance
+        }
+    }
+
+    /// Omitted and uncleared bodies retain their permits. Sample at the current tick.
+    public mutating func advance(tick: UInt64, green: [UInt64], obstructedZones: UInt64 = 0,
+                                 arrivals: [Request] = [], checking exits: [ExitSample],
+                                 cancelled: [UInt64] = []) throws -> Result {
+        guard exits.count <= active.count, Set(exits.map { $0.permit.agent }).count == exits.count,
+              exits.allSatisfy({ active.contains($0.permit) }) else { throw Failure.invalidRelease }
+        return try advance(tick: tick, green: green, obstructedZones: obstructedZones, arrivals: arrivals,
+                           cleared: exits.compactMap { $0.clear ? $0.permit : nil }, cancelled: cancelled)
+    }
+
     /// The caller owns signals and exit availability. Red lights and obstructions
     /// stop admissions. They never revoke a permit. A rejected batch consumes no tick.
     public mutating func advance(tick: UInt64, green: [UInt64], obstructedZones: UInt64 = 0,

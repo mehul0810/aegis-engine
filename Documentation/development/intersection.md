@@ -33,6 +33,25 @@ simultaneous conflicting permits and identical traces in reverse input order.
 This synthetic check does not validate vehicle trajectories, crowd density,
 network connectivity, physical clearances or production performance.
 
+## Whole-body clearance at an exit
+
+For one-way travel past a straight boundary, author an `ExitPlane` per
+movement beyond its last conflict. Point its normal out of the junction.
+At each tick construct an `ExitSample` from the current permit and a
+rectangle enclosing the entire body. Use one local frame and consistent
+units for the plane, margin, center and half sizes. Pass the samples to
+`advance(tick:green:checking:)`. The [district](living-world.md) checks
+both directions. The center changing sectors alone never releases a permit.
+
+The nearest corner must strictly clear the margin. Touching, ambiguous
+rounding and omitted samples hold occupancy. Invalid dimensions, poses,
+movement mismatches, stale permits and duplicate bodies reject the input.
+Rebuild samples after movement, rebase or restore. The caller supplies
+fresh poses, sufficient margin for input uncertainty and a valid exit for
+each movement. A sample cannot detect reversal after release, swept
+collisions, or an incorrect plane. Use explicit `cleared` permits for
+other geometries after your own checks.
+
 ## Restart with occupied zones
 
 At a committed tick, save `control.checkpoint(junctionID:tick:)` alongside

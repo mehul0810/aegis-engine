@@ -14,6 +14,59 @@ final class IntersectionControlTests: XCTestCase {
         ], capacity: capacity, maximumWaitTicks: 2)
     }
 
+    func testRotatedRearCornerAndMarginBlockOpposingTrafficUntilClear() throws {
+        var gate = try junction()
+        let start = try gate.advance(tick: 1, green: [1, 3],
+            arrivals: [.init(agent: 8, movement: 1), .init(agent: 9, movement: 3)])
+        let cart = try XCTUnwrap(start.active.first)
+        let plane = try XCTUnwrap(Control.ExitPlane(movement: 1, point: [4, 2], outward: [-5, 0], margin: 0.2))
+        func sample(_ x: Double) throws -> Control.ExitSample {
+            try .init(permit: cart, exit: plane, center: [x, 2], forward: [-3, 4], halfLength: 2, halfWidth: 0.5)
+        }
+        // Rearmost corner is 1.2 + 0.4 m east of center. Even tangency must hold.
+        for (index, x) in [2.5, 2.3, 2.2].enumerated() {
+            let held = try gate.advance(tick: UInt64(index + 2), green: [3], checking: [sample(x)])
+            XCTAssertEqual(held.active, [cart])
+            XCTAssertEqual(held.waiting, [9])
+        }
+        let released = try gate.advance(tick: 5, green: [3], checking: [sample(2.199)])
+        XCTAssertEqual(released.admitted.map(\.agent), [9])
+        XCTAssertEqual(released.active, released.admitted)
+    }
+
+    func testBadExitSamplesNeverConsumeTickOrReleaseAnotherOwner() throws {
+        var gate = try junction()
+        var other = try junction()
+        let cars = [Request(agent: 8, movement: 1), Request(agent: 9, movement: 2)]
+        let active = try gate.advance(tick: 1, green: [1, 2], arrivals: cars).active
+        let stale = try other.advance(tick: 1, green: [1, 2], arrivals: cars).active
+        let plane = try XCTUnwrap(Control.ExitPlane(movement: 1, point: .zero, outward: [1, 1]))
+        XCTAssertNil(Control.ExitPlane(movement: 1, point: .zero, outward: .zero))
+        XCTAssertNil(Control.ExitPlane(movement: 1, point: [.nan, 0], outward: [1, 0]))
+        XCTAssertNil(Control.ExitPlane(movement: 1, point: .zero, outward: [1, 0], margin: -1))
+        func sample(_ permit: Control.Permit, _ center: SIMD2<Double> = .zero,
+                    forward: SIMD2<Double> = [1, 0], width: Double = 1) throws -> Control.ExitSample {
+            try .init(permit: permit, exit: plane, center: center, forward: forward, halfLength: 1, halfWidth: width)
+        }
+        let car = try XCTUnwrap(active.first { $0.movement == 1 })
+        let second = try XCTUnwrap(active.first { $0.movement == 2 })
+        let foreign = try XCTUnwrap(stale.first { $0.movement == 1 })
+        XCTAssertThrowsError(try sample(second))
+        XCTAssertThrowsError(try sample(car, [.greatestFiniteMagnitude, .greatestFiniteMagnitude]))
+        XCTAssertThrowsError(try sample(car, [.nan, 1]))
+        XCTAssertThrowsError(try sample(car, forward: .zero))
+        XCTAssertThrowsError(try sample(car, forward: [.infinity, 1]))
+        XCTAssertThrowsError(try sample(car, width: 0))
+        let clear = try sample(car, [1, 1.001])
+        for invalid in [[clear, try sample(car)], [try sample(foreign)]] {
+            XCTAssertThrowsError(try gate.advance(tick: 2, green: [], checking: invalid)) {
+                XCTAssertEqual($0 as? Control.Failure, .invalidRelease)
+            }
+        }
+        XCTAssertEqual(try gate.advance(tick: 2, green: [], checking: [sample(car, [1, 1])]).active, active)
+        XCTAssertEqual(try gate.advance(tick: 3, green: [], checking: [clear]).active, [second])
+    }
+
     func testRestartPreservesOlderWaiterAndReplacesOnlyClearanceAuthority() throws {
         var control = try junction()
         let cars = [Request(agent: 8, movement: 1), Request(agent: 9, movement: 4)]

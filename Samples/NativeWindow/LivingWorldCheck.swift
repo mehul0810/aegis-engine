@@ -15,7 +15,7 @@ enum LivingWorldCheck {
 
     private static func path(continuing page: WorldStatePage? = nil,
                              onEntry: Crossing = { _, _, _ in }) throws -> [UInt64] {
-        guard let bounds = WorldSectorLocalBounds(minimum: .zero, maximum: [2, 1, 1]),
+        guard let bounds = WorldSectorLocalBounds(minimum: .zero, maximum: [2, 1, 2]),
               var window = Window(maximumSectors: 3, maximumSectorBytes: 512, maximumResidentBytes: 1536),
               let destination = base.offset(by: [5.5, 0, 0]) else { throw Failure.setup }
         let manifests = try (1...4).map { index -> WorldSectorManifest in
@@ -143,9 +143,26 @@ enum LivingWorldCheck {
         var roster = try PopulationRoster(capacity: 2, maximumPerCell: 2, maximumChanges: 2)
         try roster.apply(tick: page.tick, spawning: [.init(id: 1, cell: walker.cell), .init(id: 2, cell: 2)])
         var gate = try IntersectionControl(movements: [.init(id: 1, kind: .crossing, zones: 1, priority: 1),
-            .init(id: 2, kind: .lane, zones: 1)], capacity: 2, maximumWaitTicks: 4)
+            .init(id: 2, kind: .lane, zones: 1), .init(id: 3, kind: .crossing, zones: 1)], capacity: 2, maximumWaitTicks: 4)
         var active = [IntersectionControl.Permit]()
-        var x: Float = 2.5
+        let parked: Float = 2.9 // Rear stays in sector 2 when sector 1 unloads.
+        var x = parked
+        func samples() throws -> [IntersectionControl.ExitSample] {
+            try active.map { permit in
+                let cart = permit.agent == 2
+                let west = permit.movement == 3
+                let direction: SIMD2<Double> = west ? [-1, 0] : [1, 0]
+                guard let plane = IntersectionControl.ExitPlane(movement: permit.movement,
+                    point: [west ? 4 : 6, 0], outward: direction) else { throw Failure.setup }
+                let pedestrianX = Double(progress.sector.id - 1) * 2 + Double(progress.cell.x) + 0.5
+                let center: SIMD2<Double> = [cart ? Double(x) : pedestrianX, cart ? 1.25 : 0.5]
+                guard let sector = roster.cell(of: permit.agent), let generation = window.payload(for: sector),
+                      let position = base.offset(by: [center.x, 0, center.y]),
+                      generation.manifest.contains(position) else { throw Failure.route }
+                return try .init(permit: permit, exit: plane, center: center,
+                                 forward: direction, halfLength: cart ? 0.8 : 0.25, halfWidth: cart ? 0.35 : 0.25)
+            }
+        }
         var tick = page.tick
         for second in 1...7 {
             if second == 2 || second == 3 {
@@ -155,20 +172,20 @@ enum LivingWorldCheck {
             tick += 1
             let arrivals: [IntersectionControl.Request] = second == 1
                 ? [.init(agent: 2, movement: 2), .init(agent: 1, movement: 1)] : []
-            let clear = active.first?.agent == 1 && roster.cell(of: 1) == 4
-            let result = try gate.advance(tick: tick, green: [1, 2], arrivals: arrivals, cleared: clear ? active : [])
+            let result = try gate.advance(tick: tick, green: [1, 2], arrivals: arrivals, checking: samples())
             active = result.active
             let driving = active.first?.agent == 2
             guard active.count == 1, driving == (second >= 4), result.waiting == (driving ? [] : [2]),
                   result.overdue.isEmpty else { throw Failure.conflict }
-            for _ in 0..<10 {
-                guard let next = PlanarVehicleMotion.advance(vehicle, throttle: driving ? 1 : 0,
+            for step in 0..<10 {
+                let moving = driving && (second != 4 || step >= 4)
+                guard let next = PlanarVehicleMotion.advance(vehicle, throttle: moving ? 1 : 0,
                     seconds: 0.1, configuration: drive) else { throw Failure.state }
                 vehicle = next
                 x += next.speed * 0.1
             }
             let lane = UInt64(x / 2) + 1
-            guard driving || x == 2.5, window.payload(for: lane) != nil,
+            guard driving || x == parked, window.payload(for: lane) != nil,
                   roster.cell(of: 1) == progress.sector.id else { throw Failure.conflict }
             let prior = progress.sector.id
             let resultStep = try progress.advance(in: window, from: progress.sector, cell: progress.cell,
@@ -188,15 +205,30 @@ enum LivingWorldCheck {
                 try roster.apply(tick: tick, moving: roster.cell(of: 2) == lane ? [] : [.init(id: 2, cell: lane)])
             }
         }
-        guard out == [2, 3, 3, 4, 4], progress.isAtGoal, roster.cell(of: 2) == 4, abs(x - 6.3) < 0.001,
-              try gate.advance(tick: tick + 1, green: [], cleared: active).active.isEmpty else { throw Failure.state }
+        guard out == [2, 3, 3, 4, 4], progress.isAtGoal, roster.cell(of: 2) == 4,
+              abs(x - 6.3) < 0.001 else { throw Failure.state }
+        // The center has entered sector 4 but the cart still occupies sector 3.
         tick += 1
-        try roster.apply(tick: tick, despawning: [2])
+        let held = try gate.advance(tick: tick, green: [3], arrivals: [.init(agent: 1, movement: 3)],
+                                    checking: samples())
+        guard held.active == active, held.waiting == [1], held.admitted.isEmpty else { throw Failure.conflict }
+        for step in 0..<10 {
+            guard let next = PlanarVehicleMotion.advance(vehicle, throttle: step < 5 ? 1 : -1,
+                seconds: 0.1, configuration: drive) else { throw Failure.state }
+            vehicle = next
+            x += next.speed * 0.1
+        }
+        guard abs(x - 7) < 0.001, abs(vehicle.speed) < 0.001 else { throw Failure.state }
         let returning = try itinerary(from: 4, to: walker.cell)
         progress = Grid.Corridor.Traversal(returning)
         var back = [progress.sector.id]
-        for _ in 0..<4 {
+        for index in 0..<4 {
             tick += 1
+            let result = try gate.advance(tick: tick, green: [3], checking: samples())
+            guard result.active.count == 1, result.active.first?.agent == 1, result.waiting.isEmpty,
+                  result.admitted.count == (index == 0 ? 1 : 0) else { throw Failure.conflict }
+            active = result.active
+            if index == 0 { try roster.apply(tick: tick, despawning: [2]) }
             let prior = progress.sector.id
             guard roster.cell(of: 1) == prior else { throw Failure.state }
             let step = try progress.advance(in: window, from: progress.sector, cell: progress.cell,
@@ -210,7 +242,8 @@ enum LivingWorldCheck {
             guard case .moved = step else { throw Failure.route }
             back.append(progress.sector.id)
         }
-        guard back == [4, 4, 3, 3, 2], progress.isAtGoal else { throw Failure.route }
+        guard back == [4, 4, 3, 3, 2], progress.isAtGoal,
+              try gate.advance(tick: tick + 1, green: [], checking: samples()).active.isEmpty else { throw Failure.route }
         guard roster.members == [.init(id: 1, cell: walker.cell)] else { throw Failure.state }
     }
 
