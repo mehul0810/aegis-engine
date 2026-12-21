@@ -151,3 +151,156 @@ final class WorldStateGroupTests: XCTestCase {
         }
     }
 }
+
+extension WorldStateGroupTests {
+    func testQuantizedMotionAndClockIdentity() throws {
+        let layout = StreetLayout(footprint: Bounds([-100, 199900], [100, 200100]), buildings: [],
+                                  playerStart: [0, 200002.5], carStart: [0, 200000], goal: [0, 199980])
+        let clock = try XCTUnwrap(FixedStepClock.Configuration(stepIntervalSeconds: 0.0465,
+            maximumElapsedPerAdvance: 0.1, maximumStepsPerAdvance: 3))
+        let runtime = EngineRuntime(configuration: try XCTUnwrap(EngineConfiguration(
+            fixedStepClock: clock, maximumOwnedResources: 1)))
+        try runtime.start()
+        var source = try XCTUnwrap(StreetSimulation(layout: layout, runtime: runtime))
+        source.advance(elapsed: 0.0465, controls: Controls(interact: true))
+        for _ in 0..<60 { source.advance(elapsed: 0.0465, controls: Controls(throttle: 1)) }
+        XCTAssertGreaterThan(source.snapshot.speed, 20.1)
+        XCTAssertTrue(source.snapshot.goalReached)
+        let bytes = try source.checkpoint(contentID: 3, tick: 61)
+        var wrong = StreetSimulation(layout: layout)
+        XCTAssertThrowsError(try wrong.restoreCheckpoint(bytes, contentID: 3, tick: 61))
+        var restored = try XCTUnwrap(StreetSimulation(layout: layout, runtime: runtime))
+        try restored.restoreCheckpoint(bytes, contentID: 3, tick: 61)
+        XCTAssertEqual(restored.snapshot, source.snapshot)
+    }
+
+    func testFirstUpgradeRecoveryRequiresExplicitMigration() throws {
+        try withStore { store, dir in
+            let legacy = try fixture()
+            try legacy.save(to: store, replacing: nil)
+            let upgraded = try WorldStateGroup(Array(legacy.pages.values), simulation: Data([1]))
+            let validate: (Data, WorldStateGroup) throws -> Void = { data, _ in
+                guard data == Data([1]) else { throw WorldStateGroup.Failure.invalid }
+            }
+            XCTAssertThrowsError(try upgraded.save(to: store, replacing: legacy, validatingSimulation: validate) {
+                throw POSIXError(.ENOSPC)
+            })
+            XCTAssertEqual(try WorldStateGroup.load(from: store), legacy)
+            try upgraded.save(to: store, replacing: legacy, validatingSimulation: validate)
+            try Data([1]).write(to: dir.appendingPathComponent("checkpoint-0"))
+            XCTAssertThrowsError(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate))
+            XCTAssertEqual(try WorldStateGroup.load(from: store), legacy)
+            try upgraded.save(to: store, replacing: legacy, validatingSimulation: validate)
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), upgraded)
+        }
+    }
+
+    func testSimulationAndOwnerRecoverTheSameGeneration() throws {
+        let step = StreetSimulation.fixedStep
+        var live = StreetSimulation()
+        for _ in 0..<45 { live.advance(elapsed: step, controls: Controls(throttle: 1)) }
+        live.advance(elapsed: step / 2, controls: Controls(interact: true))
+        let half = try live.checkpoint(contentID: 12, tick: 45)
+        let west = WorldStatePage(region: 1, tick: 45)
+        var east = WorldStatePage(region: 2, tick: 45)
+        try east.set(entity: 1, cell: 1, value: 0)
+        let initial = try WorldStateGroup([west, east], simulation: half)
+        func validate(_ bytes: Data, _ group: WorldStateGroup) throws {
+            var probe = StreetSimulation()
+            try probe.restoreCheckpoint(bytes, contentID: 12, tick: try XCTUnwrap(group.pages[1]?.tick))
+            guard probe.snapshot.driving == (group.pages[1]?.deltas[1] != nil)
+            else { throw WorldStateGroup.Failure.invalid }
+        }
+        live.advance(elapsed: step / 2, controls: Controls(interact: true))
+        XCTAssertTrue(live.snapshot.driving)
+        var a = west
+        try a.advance(to: 46, maximumEvents: 1) { _, _ in 0 }
+        try east.advance(to: 46, maximumEvents: 1) { _, _ in 0 }
+        let held = try live.checkpoint(contentID: 12, tick: 46)
+        var next = try WorldStateGroup([a, east], simulation: held)
+        try withStore { store, dir in
+            let legacy = try WorldStateGroup([a, east])
+            XCTAssertThrowsError(try initial.save(to: store, replacing: nil))
+            try initial.save(to: store, replacing: nil, validatingSimulation: validate)
+            XCTAssertThrowsError(try WorldStateGroup.load(from: store))
+            XCTAssertThrowsError(try next.save(to: store, replacing: initial, validatingSimulation: validate))
+            try next.transfer(entity: 1, from: 2, to: 1, cell: 2, observationSpace: 1)
+            XCTAssertThrowsError(try next.save(to: store, replacing: initial, validatingSimulation: validate) {
+                throw POSIXError(.ENOSPC)
+            })
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), initial)
+            try next.save(to: store, replacing: initial, validatingSimulation: validate)
+            XCTAssertThrowsError(try legacy.save(to: store, replacing: next))
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate), next)
+            var restarted = StreetSimulation()
+            try restarted.restoreCheckpoint(held, contentID: 12, tick: 46)
+            try Data([1]).write(to: dir.appendingPathComponent("checkpoint-0"))
+            let recovered = try XCTUnwrap(WorldStateGroup.loadSimulation(from: store, validatingSimulation: validate))
+            XCTAssertEqual(recovered, initial)
+            var rollback = StreetSimulation()
+            try rollback.restoreCheckpoint(try XCTUnwrap(recovered.simulation), contentID: 12, tick: 45)
+            rollback.advance(elapsed: step / 2, controls: Controls(interact: true))
+            XCTAssertEqual(try rollback.checkpoint(contentID: 12, tick: 46), held)
+            for i in 0..<180 {
+                let controls = Controls(throttle: 1, steer: i < 50 ? 0.1 : 0, interact: i < 5)
+                live.advance(elapsed: step, controls: controls)
+                restarted.advance(elapsed: step, controls: controls)
+                rollback.advance(elapsed: step, controls: controls)
+                XCTAssertTrue(live.snapshot.driving)
+                XCTAssertEqual(restarted.snapshot, live.snapshot)
+                XCTAssertEqual(rollback.snapshot, live.snapshot)
+            }
+            XCTAssertGreaterThan(live.snapshot.speed, 1)
+        }
+    }
+
+    func testSimulationBoundsMigrationAndInvalidRecords() throws {
+        var sim = StreetSimulation()
+        let valid = try sim.checkpoint(contentID: 2, tick: 0)
+        XCTAssertEqual(valid.count, 88)
+        var cases = [Data(valid.dropLast()), valid + Data([0])]
+        for index in [0, 15, 23, 24, 32, 40, 48, 56, 60, 64, 68, 72, 76, 80, 84, 85, 86, 87] {
+            var bad = valid
+            bad[index] = 255
+            cases.append(bad)
+        }
+        for bad in cases {
+            XCTAssertThrowsError(try sim.restoreCheckpoint(bad, contentID: 2, tick: 0))
+            XCTAssertEqual(try sim.checkpoint(contentID: 2, tick: 0), valid)
+        }
+        try sim.restoreCheckpoint((Data([0]) + valid).dropFirst(), contentID: 2, tick: 0)
+        let a = WorldStatePage(region: 1, tick: 0)
+        var b = WorldStatePage(region: 2, tick: 0)
+        XCTAssertThrowsError(try WorldStateGroup([a, b], simulation: Data()))
+        XCTAssertThrowsError(try WorldStateGroup([a, b], simulation: Data(count: 65537)))
+        try withStore { store, _ in
+            let legacy = try WorldStateGroup([a, b])
+            try legacy.save(to: store, replacing: nil)
+            XCTAssertThrowsError(try WorldStateGroup.loadSimulation(from: store) { _, _ in })
+            let slice = (Data(count: 100_000) + valid).suffix(valid.count)
+            let current = try WorldStateGroup([a, b], simulation: slice)
+            XCTAssertEqual(current.simulation?.startIndex, 0)
+            XCTAssertEqual(current.simulation, valid)
+            let huge = try WorldStateGroup([a, b], simulation: Data(count: 65536))
+            XCTAssertThrowsError(try huge.save(to: store, replacing: legacy, validatingSimulation: { _, _ in }))
+            XCTAssertEqual(try WorldStateGroup.load(from: store), legacy)
+            func check(_ data: Data, _: WorldStateGroup) throws {
+                XCTAssertEqual(data.startIndex, 0)
+                var probe = StreetSimulation()
+                try probe.restoreCheckpoint(data, contentID: 2, tick: 0)
+            }
+            try current.save(to: store, replacing: legacy, validatingSimulation: check)
+            XCTAssertEqual(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: check), current)
+            var invalid = try XCTUnwrap(store.load())
+            invalid.removeLast()
+            try store.save(invalid, validate: { _ in })
+            XCTAssertThrowsError(try WorldStateGroup.loadSimulation(from: store, validatingSimulation: check))
+            XCTAssertEqual(try store.load(), invalid)
+        }
+        try b.set(entity: 1, cell: 1, value: 0)
+        for id in 1...2 { try b.enqueue(id: UInt64(id), tick: 1, entity: 1, value: 0) }
+        try b.advance(to: 1, maximumEvents: 1) { _, _ in 0 }
+        XCTAssertThrowsError(try WorldStateGroup([a, b], simulation: valid))
+        XCTAssertThrowsError(try WorldStateGroup([WorldStatePage(region: 1, tick: 1), b], simulation: valid))
+    }
+}

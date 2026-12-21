@@ -6,6 +6,9 @@ public struct WorldStateGroup: Equatable, Sendable {
     public enum Failure: Error, Equatable { case invalid, capacity, stale }
     public static let maximumRegions = 16
     private static let magic = Data("AEGGRP01".utf8)
+    private static let simulationMagic = Data("AEGGRP02".utf8)
+    /// A game-versioned record at the shared completed tick, if present.
+    public private(set) var simulation: Data?
     public private(set) var pages: [UInt64: WorldStatePage]
 
     /// Entity IDs are unique across the group. Pages can advance independently
@@ -22,6 +25,19 @@ public struct WorldStateGroup: Equatable, Sendable {
         }
     }
 
+    /// Capture all participants at a common simulation boundary. The game
+    /// owns the record format and must validate it before publication and use.
+    public init(_ regions: [WorldStatePage], simulation: Data) throws {
+        guard !simulation.isEmpty else { throw Failure.invalid }
+        guard simulation.count <= CheckpointStore.maximumPayload else { throw Failure.capacity }
+        try self.init(regions)
+        guard let tick = regions.first?.tick, regions.allSatisfy({
+            $0.tick == tick && ($0.pending.first.map { $0.tick > tick } ?? true)
+        }) else { throw Failure.invalid }
+        // Detach a slice from its potentially much larger backing storage.
+        self.simulation = simulation.withUnsafeBytes { Data($0) }
+    }
+
     /// Stage a change on a copy of the last committed group. The caller
     /// confirms shared observation coordinates and portable event meanings.
     /// Return old-to-new event IDs. Discard old callbacks after transfer.
@@ -36,7 +52,7 @@ public struct WorldStateGroup: Equatable, Sendable {
     }
 
     private func encoded() throws -> Data {
-        var data = Self.magic
+        var data = simulation == nil ? Self.magic : Self.simulationMagic
         func append(_ value: UInt64) {
             withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) }
         }
@@ -48,11 +64,17 @@ public struct WorldStateGroup: Equatable, Sendable {
             append(UInt64(bytes.count))
             data.append(bytes)
         }
+        if let simulation {
+            guard simulation.count <= CheckpointStore.maximumPayload - data.count else { throw Failure.capacity }
+            data.append(simulation)
+        }
         return data
     }
 
     private static func decode(_ data: Data) throws -> Self {
-        guard data.starts(with: magic), data.count <= CheckpointStore.maximumPayload else { throw Failure.invalid }
+        let attached = data.starts(with: simulationMagic)
+        guard attached || data.starts(with: magic), data.count <= CheckpointStore.maximumPayload
+        else { throw Failure.invalid }
         var offset = data.startIndex + magic.count
         func read() throws -> UInt64 {
             guard data.endIndex - offset >= 8 else { throw Failure.invalid }
@@ -75,19 +97,47 @@ public struct WorldStateGroup: Equatable, Sendable {
             regions.append(page)
             offset = end
         }
+        if attached { return try Self(regions, simulation: Data(data[offset...])) }
         guard offset == data.endIndex else { throw Failure.invalid }
         return try Self(regions)
     }
 
     public static func load(from store: CheckpointStore) throws -> Self? {
-        try store.load().map(decode)
+        let group = try store.load().map(decode)
+        guard group?.simulation == nil else { throw Failure.invalid }
+        return group
+    }
+
+    /// Reject a missing record or a semantic mismatch even if the checksum passes.
+    public static func loadSimulation(from store: CheckpointStore,
+                                      validatingSimulation validate: (Data, Self) throws -> Void) throws -> Self? {
+        guard let bytes = try store.load() else { return nil }
+        let group = try decode(bytes)
+        guard let record = group.simulation else { throw Failure.invalid }
+        try validate(record, group)
+        return group
     }
 
     /// Supply nil only for an empty directory. Publish the staged group in
     /// memory only after this returns. This guard does not lock out writers.
     public func save(to store: CheckpointStore, replacing previous: Self?,
                      beforePublish: () throws -> Void = {}) throws {
+        guard simulation == nil else { throw Failure.invalid }
+        try publish(to: store, replacing: previous, beforePublish: beforePublish)
+    }
+
+    public func save(to store: CheckpointStore, replacing previous: Self?,
+                     validatingSimulation validate: (Data, Self) throws -> Void,
+                     beforePublish: () throws -> Void = {}) throws {
+        guard let simulation else { throw Failure.invalid }
+        try validate(simulation, self)
+        try publish(to: store, replacing: previous, beforePublish: beforePublish)
+    }
+
+    private func publish(to store: CheckpointStore, replacing previous: Self?,
+                         beforePublish: () throws -> Void) throws {
         if let previous {
+            guard simulation != nil || previous.simulation == nil else { throw Failure.invalid }
             guard previous.pages.keys == pages.keys,
                   pages.allSatisfy({ id, page in
                       guard let old = previous.pages[id] else { return false }

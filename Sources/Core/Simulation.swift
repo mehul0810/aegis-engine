@@ -214,3 +214,81 @@ public struct StreetSimulation: Sendable {
         return result
     }
 }
+
+extension StreetSimulation {
+    public enum CheckpointError: Error { case invalid }
+
+    /// Versioned value state only. Assign a different nonzero content ID
+    /// whenever layout, objectives or movement rules change.
+    public func checkpoint(contentID: UInt64, tick: UInt64) throws -> Data {
+        guard contentID != 0, runtime.state == .running, validCheckpointPose else {
+            throw CheckpointError.invalid
+        }
+        var data = Data("AEGSTR01".utf8)
+        let config = clock.configuration
+        for value in [contentID, tick, config.stepIntervalSeconds.bitPattern,
+                      config.maximumElapsedPerAdvance.bitPattern, UInt64(config.maximumStepsPerAdvance),
+                      clock.accumulatedSeconds.bitPattern] {
+            withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) }
+        }
+        for pose in [snapshot.player, snapshot.car] {
+            for value in [pose.position.x, pose.position.y, pose.heading] {
+                withUnsafeBytes(of: value.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+            }
+        }
+        withUnsafeBytes(of: snapshot.speed.bitPattern.bigEndian) { data.append(contentsOf: $0) }
+        for flag in [snapshot.driving, snapshot.goalReached, interactWasDown, pendingInteract] {
+            data.append(flag ? 1 : 0)
+        }
+        return data
+    }
+
+    /// Restore into a running session without stepping it or replaying inputs.
+    /// The caller owns the completed tick and the matching content identity.
+    public mutating func restoreCheckpoint(_ data: Data, contentID: UInt64, tick: UInt64) throws {
+        guard data.count == 88, data.starts(with: "AEGSTR01".utf8), contentID != 0,
+              runtime.state == .running, data.suffix(4).allSatisfy({ $0 <= 1 })
+        else { throw CheckpointError.invalid }
+        var index = data.startIndex + 8
+        func word(_ bytes: Int = 8) -> UInt64 {
+            defer { index += bytes }
+            return data[index..<(index + bytes)].reduce(0) { ($0 << 8) | UInt64($1) }
+        }
+        func scalar() -> Float { Float(bitPattern: UInt32(word(4))) }
+        func pose() -> Pose { Pose(position: [scalar(), scalar()], heading: scalar()) }
+        let config = clock.configuration
+        guard word() == contentID, word() == tick, word() == config.stepIntervalSeconds.bitPattern,
+              word() == config.maximumElapsedPerAdvance.bitPattern, word() == UInt64(config.maximumStepsPerAdvance)
+        else { throw CheckpointError.invalid }
+        let remainder = Double(bitPattern: word())
+        guard let restoredClock = FixedStepClock(configuration: config, remainder: remainder)
+        else { throw CheckpointError.invalid }
+        var candidate = self
+        candidate.clock = restoredClock
+        candidate.snapshot.player = pose()
+        candidate.snapshot.car = pose()
+        candidate.snapshot.speed = scalar()
+        candidate.snapshot.driving = word(1) == 1
+        candidate.snapshot.goalReached = word(1) == 1
+        candidate.interactWasDown = word(1) == 1
+        candidate.pendingInteract = word(1) == 1
+        guard candidate.validCheckpointPose else { throw CheckpointError.invalid }
+        self = candidate
+    }
+
+    private var validCheckpointPose: Bool {
+        let player = snapshot.player, car = snapshot.car
+        // Speed comes from projected differences of Float positions. Allow
+        // for coordinate quantization, capped for this local street lab.
+        let quantum = max(car.position.x.ulp, car.position.y.ulp) / Float(fixedStepIntervalSeconds)
+        let tolerance = min(1, max(0.1, quantum))
+        guard abs(player.heading) <= .pi, abs(car.heading) <= .pi,
+              (-5 - tolerance...20 + tolerance).contains(snapshot.speed), snapshot.driving || snapshot.speed == 0,
+              layout.footprint.contains(player.position, margin: -0.35),
+              layout.footprint.contains(car.position, margin: -2.35),
+              !layout.pedestrianObstacles.contains(where: { $0.contains(player.position, margin: 0.35) }),
+              !layout.buildings.contains(where: { $0.contains(car.position, margin: 2.35) })
+        else { return false }
+        return true
+    }
+}

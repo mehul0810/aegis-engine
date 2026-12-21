@@ -53,10 +53,17 @@ public struct FixedStepClock: Equatable, Sendable {
     }
 
     public let configuration: Configuration
-    private var accumulatedSeconds: Double = 0
+    private(set) var accumulatedSeconds: Double = 0
 
     public init(configuration: Configuration = .default60Hz) {
         self.configuration = configuration
+    }
+
+    init?(configuration: Configuration, remainder: Double) {
+        guard remainder.isFinite, remainder.sign == .plus, remainder < configuration.stepIntervalSeconds
+        else { return nil }
+        self.configuration = configuration
+        accumulatedSeconds = remainder
     }
 
     public var interpolationAlpha: Double {

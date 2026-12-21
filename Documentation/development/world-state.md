@@ -180,3 +180,70 @@ header bytes and 16 bytes per member plus its page. Checkpoint framing
 adds 40 bytes per generation. Capacity refusal preserves the previous
 publication. Checksum failure can recover an entire earlier generation.
 An intact but invalid schema fails closed. See [ADR 0229](../adr/0229-region-group-publication.md).
+
+## Saving simulation state with regions
+
+Use group V2 when the game needs a simulation record at the same completed
+tick as its regional pages. This is opt-in. Capture immutable values on the
+simulation owner, then serialize and publish on the storage owner. Keep the
+old live state until all validation succeeds. Never mutate the live session
+or reenter storage in a validator.
+
+For the street lab, assign a nonzero content ID to the exact layout,
+objective and movement rules. Supply the authoritative completed tick.
+Given two pages, a running simulation, its layout, and a private store,
+the following pattern validates a candidate before replacing live state.
+
+```swift
+let record = try simulation.checkpoint(contentID: contentID, tick: west.tick)
+let group = try WorldStateGroup([west, east], simulation: record)
+func validate(_ bytes: Data, _ group: WorldStateGroup) throws {
+    guard let page = group.pages[west.region], group.pages[east.region] != nil,
+          group.pages.count == 2 else { throw WorldStateGroup.Failure.invalid }
+    var probe = StreetSimulation(layout: layout)
+    try probe.restoreCheckpoint(bytes, contentID: contentID, tick: page.tick)
+    // Also check game-owned assignments and objectives against probe.snapshot.
+}
+try group.save(to: store, replacing: previous, validatingSimulation: validate)
+```
+
+On restart call `WorldStateGroup.loadSimulation(from:validatingSimulation:)`
+with the same validation rules and expected region IDs. For a non-nil group,
+restore its `simulation` into a fresh candidate with the expected content ID
+and loaded page tick. Publish that candidate and the pages together.
+A thrown restore leaves the receiver unchanged. An empty store returns nil.
+On failure keep the previous live state. Do not silently generate a new game.
+
+The V2 envelope uses `AEGGRP02` and the same count and length-delimited pages
+as V1. The remaining bytes are one nonempty, game-versioned simulation record.
+The entire payload still fits 65,536 bytes. All pages must share a tick
+and have no due events. A validator must check the complete record including
+its version, size, identities, cross-page consistency and semantic limits.
+The store detects checksum damage. It cannot authenticate a save or prove
+that a particular sequence of inputs produced it.
+
+The legacy loader refuses attached records. The simulation loader refuses
+page-only data. To migrate, load a known V1, reconstruct and verify the
+missing state under the game's rules, then supply that V1 as `replacing`.
+An interrupted migration or damage to the first V2 generation can leave
+only V1. Repeat the explicit migration in that case. There is no automatic
+downgrade or loss of an attachment. After two successful V2 writes,
+checksum fallback recovers the older pages and simulation together.
+
+### Street lab record
+
+`AEGSTR01` occupies 88 bytes. After the eight-byte magic come six big-endian
+UInt64 words for content ID, tick, step interval bits, elapsed clamp bits,
+step limit and clock remainder bits. Seven big-endian Float bit patterns
+store player X/Z/heading, car X/Z/heading and signed speed. Four bytes
+(0 or 1) encode driving, goal reached, interaction held and pending press.
+Matching clock settings and a running runtime are required. No CPU jobs,
+GPU resources or wall-clock time are restored.
+
+Both poses must fit the corresponding local walkable surfaces and headings
+must lie within ±π. Walking requires zero vehicle speed. The lab admits
+−5 to 20 m/s with a tolerance of one local coordinate ULP per step clamped
+to 0.1–1 m/s for projected Float motion. Use a local origin with adequate
+precision. This bound applies only to the street sample. The game owns
+tick accounting and content identity. Use a different record format for
+other simulations. See [ADR 0230](../adr/0230-simulation-continuation.md).
