@@ -654,7 +654,7 @@ scene's frame rate. It converts Z-up bind geometry and rig transforms to
 AEGIS Y-up and writes parent-before-child local tracks. It expects
 triangulated geometry, an aligned mesh and armature, one linear armature
 modifier, an opaque material, and at most four deform groups per vertex.
-Shape keys, segmented B-Bones, envelope weights, preserve-volume skinning,
+Live morph tracks, segmented B-Bones, envelope weights, preserve-volume skinning,
 and mirrored or sheared local transforms are outside this subset. The
 mesh uses vertex normals and material display color, roughness, and
 metalness. The material node graph, texture maps, and custom split normals
@@ -676,6 +676,36 @@ The validated workflow uses Blender 5.3, an original two-bone panel and
 two diagnostic sleeve layers at two resolutions.
 It does not establish general Blender shader compatibility, direct glTF
 rig import, or production character quality.
+
+### Bake a named shape preset
+
+Use `--shape-preset ID` to bake one stored Blender shape key into the
+bind mesh. A game or artist chooses the IDs. Each ID is 1–63 ASCII
+letters, digits, underscores or hyphens. Use the same ID on the garment
+and its body patch when checking fit. This example uses the retained
+fixture project.
+
+    blender --background --factory-startup --disable-autoexec presets.blend \
+      --python-exit-code 1 --python Scripts/export-blender-rig.py -- \
+      --mesh SplitInner16 --armature Rig --skeleton-id 77 --first-frame 1 --last-frame 4 \
+      --shape-preset broad --fit-body SplitArm16 --min-clearance-mm 1 \
+      --max-gap-mm 15 --max-seam-mm 0.5 --output broad-inner.rig.json
+
+Supply 1–64 presets plus the basis. The selected relative key must use
+the basis directly, allow a value of one, be unmuted and have no vertex
+group mask. The exporter takes the key's stored coordinates and vertex
+normals at full strength. Preview slider mixtures are ignored. Its face
+normals must point into the same hemisphere as the basis normals.
+Missing keys, collapsed triangles and incompatible fits stop publication.
+Files with shape keys still require explicit preset selection.
+
+The baked V1 pack keeps the rig, clip and influences. The preset does
+not move joints, update mass properties, animate a morph or establish
+anatomical suitability. Select only shapes compatible with the bind pose.
+The split sleeve fixture tests three radial profiles, two garment layers
+and two resolutions. Replay a retained profile with
+`AEGIS_TEST_SPLIT_SLEEVE_DIR=/absolute/path/to/retained-directory/broad`
+and the split sleeve test below.
 
 ### Paired garment surfaces
 

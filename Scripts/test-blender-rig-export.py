@@ -1,6 +1,7 @@
 """Build an original rig headlessly in Blender and verify its AEGIS export."""
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
@@ -134,6 +135,34 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
 """
 
 
+PRESETS = r"""
+import bpy, math, sys
+for sides in (8, 16):
+    for part in ("Arm", "Inner", "Outer"):
+        obj = bpy.data.objects[f"Split{part}{sides}"]
+        basis = obj.shape_key_add(name="Basis", from_mix=False)
+        for name, delta in (("slim", -0.006), ("rounded", 0.004), ("broad", 0.012),
+                            ("incompatible", 0.012 if part == "Arm" else -0.004)):
+            key = obj.shape_key_add(name=name, from_mix=False)
+            for i, point in enumerate(key.data):
+                ring, column = divmod(i, sides + 1)
+                angle = 2 * math.pi * (column % sides) / sides
+                radius = delta * (1 - 0.15 * abs(ring - 2))
+                point.co.x += radius * math.cos(angle)
+                point.co.y += radius * math.sin(angle)
+            key.value = 0.3
+        if part == "Arm":
+            for name in ("bodyOnly", "collapsed", "masked", "opened"):
+                obj.shape_key_add(name=name, from_mix=False)
+        else:
+            broken = obj.shape_key_add(name="collapsed", from_mix=False)
+            broken.data[1].co = basis.data[0].co
+            obj.shape_key_add(name="masked", from_mix=False).vertex_group = "Tip"
+            obj.shape_key_add(name="opened", from_mix=False).data[sides].co.y -= 0.002
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+
+
 def run(args, expected=0):
     result = subprocess.run(args, capture_output=True, text=True, timeout=60)
     if result.returncode != expected:
@@ -158,9 +187,9 @@ def verify_fit(base, source, exporter, demo, directory):
     sleeves = directory / "sleeves.blend"
     run([*base, source, "--python-exit-code", "1", "--python", script, "--", sleeves])
 
-    def command(mesh, sides, path, last="4", low="1", split=False):
+    def command(mesh, sides, path, last="4", low="1", split=False, project=sleeves):
         body = f"SplitArm{sides}" if split else f"Arm{sides}"
-        return [*base, sleeves, "--python-exit-code", "1", "--python", exporter, "--",
+        return [*base, project, "--python-exit-code", "1", "--python", exporter, "--",
                 "--mesh", mesh, "--armature", "Rig", "--skeleton-id", "77",
                 "--first-frame", "1", "--last-frame", last, "--fit-body", body,
                 "--min-clearance-mm", low, "--max-gap-mm", "15", "--output", path]
@@ -238,6 +267,71 @@ def verify_fit(base, source, exporter, demo, directory):
     run([*command("SplitOuter16", 16, recovered, split=True), *seam])
     if before != good.read_bytes() or before != recovered.read_bytes():
         raise SystemExit("A failed seam check changed the good pack or prevented recovery")
+    script = directory / "make-presets.py"
+    script.write_text(PRESETS, encoding="utf-8")
+    shaped = directory / "presets.blend"
+    run([*base, sleeves, "--python-exit-code", "1", "--python", script, "--", shaped])
+    verify_presets(directory, shaped, command, demo)
+
+
+def verify_presets(directory, source, command, demo):
+    def bake(mesh, sides, path, preset):
+        args = command(mesh, sides, path, split=True, project=source)
+        args.extend(["--max-seam-mm", "0.5"])
+        if preset is not None:
+            args.extend(["--shape-preset", preset])
+        return args
+
+    def vertices(pack):
+        return json.loads(base64.b64decode(pack["mesh"]))["vertices"]
+
+    for preset, offset in (("slim", -0.006), ("rounded", 0.004), ("broad", 0.012)):
+        output = directory / preset
+        output.mkdir()
+        for sides in (8, 16):
+            for layer, thickness in (("Inner", 0.004), ("Outer", 0.010)):
+                name = f"Split{layer}{sides}"
+                path = output / f"{name}.json"
+                run(bake(name, sides, path, preset))
+                run([demo, "--rig-pack-check", path])
+                repeat = output / f"{name}-repeat.json"
+                run(bake(name, sides, repeat, preset))
+                if path.read_bytes() != repeat.read_bytes():
+                    raise SystemExit(f"Unstable preset {preset} on {name}")
+                pack, original = json.loads(path.read_bytes()), json.loads((directory / path.name).read_bytes())
+                if any(pack[key] != original[key] for key in ("joints", "influences", "clip", "skeletonID")):
+                    raise SystemExit(f"Changed bindings for {preset} on {name}")
+                points = vertices(pack)
+                if abs(points[2 * (sides + 1)][0] - (0.249 + thickness + offset)) > 1e-6:
+                    raise SystemExit(f"Incorrect shape coordinates for {preset} on {name}")
+                if points[0][3:6] == vertices(original)[0][3:6]:
+                    raise SystemExit(f"Unchanged basis normals for {preset} on {name}")
+        print(f"Verified {preset} at both resolutions and layers")
+
+    good = directory / "slim" / "SplitInner8.json"
+    before = good.read_bytes()
+    rejected = directory / "bad-preset.json"
+    # Stored basis coordinates can diverge from mesh.vertices in memory.
+    damaged = bake("SplitInner8", 8, rejected, "slim")
+    index = damaged.index("--python")
+    damaged[index:index] = ["--python-expr", 'import bpy; '
+                            'ref=bpy.data.objects["SplitInner8"].data.shape_keys.reference_key.data; '
+                            'ref[1].co=ref[0].co']
+    result = run(damaged, expected=1)
+    if rejected.exists() or "Invalid basis triangle" not in result.stdout + result.stderr:
+        raise SystemExit("Malformed reference shape was not rejected")
+    for preset, reason in [(None, "require --shape-preset"), ("bodyOnly", "SplitInner8"),
+                           ("missing", "SplitArm8"), ("masked", "unsupported preset"),
+                           ("incompatible", "Fit outside limits"), ("opened", "open at bind"),
+                           ("collapsed", "Collapsed or reversed"), ("../bad", "ASCII shape preset")]:
+        result = run(bake("SplitInner8", 8, rejected, preset), expected=2 if preset == "../bad" else 1)
+        if rejected.exists() or reason not in result.stdout + result.stderr:
+            raise SystemExit(f"Wrong rejection of {preset}: {result.stdout}{result.stderr}")
+    run(bake("SplitInner8", 8, good, "incompatible"), expected=1)
+    recovered = directory / "preset-recovered.json"
+    run(bake("SplitInner8", 8, recovered, "slim"))
+    if good.read_bytes() != before or recovered.read_bytes() != before:
+        raise SystemExit("Failed preset damaged the last build or prevented recovery")
 
 
 def verify(blender, demo, directory):

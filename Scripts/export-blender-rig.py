@@ -53,15 +53,47 @@ def check_geometry(obj):
     mesh = obj.data
     if not 3 <= len(mesh.vertices) <= 4096 or len(mesh.polygons) > 4096:
         raise ValueError("Expected bounded static geometry")
-    if mesh.shape_keys or len(mesh.materials) != 1 or mesh.materials[0] is None:
-        raise ValueError("Expected one opaque material and no shape keys")
+    if len(mesh.materials) != 1 or mesh.materials[0] is None:
+        raise ValueError("Expected one opaque material")
     if any(len(face.vertices) != 3 for face in mesh.polygons):
         raise ValueError("Triangulate the source mesh before exporting")
 
 
-def mesh_and_influences(obj, bone_indices):
+def preset_surface(obj, preset):
+    """Read a stored relative key directly, independent of the preview mix."""
+    mesh = obj.data
+    keys = mesh.shape_keys
+    if preset is None:
+        if keys:
+            raise ValueError(f"Shape keys on {obj.name!r} require --shape-preset")
+        return [v.co.copy() for v in mesh.vertices], None
+    if not keys or not keys.use_relative or not 2 <= len(keys.key_blocks) <= 65:
+        raise ValueError(f"Expected 1 to 64 relative shape presets on {obj.name!r}")
+    basis = keys.reference_key
+    if basis is None or len(basis.data) != len(mesh.vertices):
+        raise ValueError(f"Invalid shape basis on {obj.name!r}")
+    key = keys.key_blocks.get(preset)
+    if (key is None or key == basis or key.relative_key != basis
+            or key.vertex_group or key.mute or len(key.data) != len(mesh.vertices)
+            or not key.slider_min <= 1 <= key.slider_max):
+        raise ValueError(f"Missing or unsupported preset {preset!r} on {obj.name!r}")
+    points = [item.co.copy() for item in key.data]
+    reference = [item.co.copy() for item in basis.data]
+    for face in mesh.polygons:
+        i, j, k = face.vertices
+        original = (reference[j] - reference[i]).cross(reference[k] - reference[i])
+        if not 1e-10 < original.length < math.inf:
+            raise ValueError(f"Invalid basis triangle {face.index} on {obj.name!r}")
+        normal = (points[j] - points[i]).cross(points[k] - points[i])
+        if not (1e-10 < normal.length < math.inf and 0 < normal.dot(original) < math.inf):
+            raise ValueError(f"Collapsed or reversed triangle {face.index} in {preset!r} on {obj.name!r}")
+    return points, key.normals_vertex_get()
+
+
+def mesh_and_influences(obj, bone_indices, preset):
     mesh = obj.data
     check_geometry(obj)
+    points, normals = preset_surface(obj, preset)
     mesh.calc_loop_triangles()
     indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
     if not 3 <= len(indices) <= 12288:
@@ -74,11 +106,11 @@ def mesh_and_influences(obj, bone_indices):
     vertices = []
     influences = []
     axis = AXES.to_3x3()
-    for vertex in mesh.vertices:
-        normal = axis @ vertex.normal
-        if normal.length_squared < 1e-8:
+    for i, vertex in enumerate(mesh.vertices):
+        normal = axis @ (vertex.normal if normals is None else Vector(normals[3*i:3*i+3]))
+        if not 1e-8 <= normal.length_squared < math.inf:
             raise ValueError("Mesh has an undefined vertex normal")
-        vertices.append([*(axis @ vertex.co), *normal.normalized(), 0, 0])
+        vertices.append([*(axis @ points[i]), *normal.normalized(), 0, 0])
         if len(vertex.groups) > 4:
             raise ValueError("Each vertex can reference at most four groups")
         entries = []
@@ -105,7 +137,7 @@ def mesh_and_influences(obj, bone_indices):
     encoded = json.dumps(pack, separators=(",", ":"), allow_nan=False).encode()
     if len(encoded) > 768 * 1024:
         raise ValueError("Embedded static mesh exceeds its byte limit")
-    return base64.b64encode(encoded).decode("ascii"), influences
+    return base64.b64encode(encoded).decode("ascii"), influences, points
 
 
 def check_binding(mesh, armature):
@@ -258,12 +290,12 @@ def export_rig(args):
         body = scene.objects.get(args.fit_body)
         fit = GarmentFit(mesh, body, armature, count, args.min_clearance_mm, args.max_gap_mm,
                          args.max_seam_mm)
-        _, weights = mesh_and_influences(body, deform)
-        skin = ([v.co.copy() for v in body.data.vertices], weights)
+        _, weights, body_points = mesh_and_influences(body, deform, args.shape_preset)
+        skin = (body_points, weights)
         inverse = [bone.matrix_local.inverted() for bone in bones]
-    mesh_bytes, influences = mesh_and_influences(mesh, deform)
+    mesh_bytes, influences, points = mesh_and_influences(mesh, deform, args.shape_preset)
     if fit:
-        cloth = ([v.co.copy() for v in mesh.data.vertices], influences)
+        cloth = (points, influences)
         fit.sample(skin, cloth, None, "bind")
     rest = rows({bone.name: bone.matrix_local.copy() for bone in bones})
     tracks = [{"joint": index, "keys": []} for index in range(len(bones))]
@@ -314,9 +346,14 @@ def main():
     parser.add_argument("--min-clearance-mm", type=float)
     parser.add_argument("--max-gap-mm", type=float)
     parser.add_argument("--max-seam-mm", type=float)
+    parser.add_argument("--shape-preset")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     if not 0 <= args.skeleton_id < 2**64:
         parser.error("--skeleton-id must fit UInt64")
+    if args.shape_preset is not None and not (args.shape_preset.isascii()
+            and 1 <= len(args.shape_preset) <= 63
+            and all(c.isalnum() or c in "_-" for c in args.shape_preset)):
+        parser.error("Expected a 1-63 character ASCII shape preset ID using letters, digits, _ or -")
     low, high = args.min_clearance_mm, args.max_gap_mm
     if args.max_seam_mm is not None and not (args.fit_body and 0 <= args.max_seam_mm < math.inf):
         parser.error("--max-seam-mm requires --fit-body and a finite nonnegative distance")
