@@ -11,17 +11,31 @@ public struct CheckpointStore: Sendable {
     public static let maximumPayload = 64 * 1024
     private static let header = 8
     private static let checksum = 32
-    private let directory: URL
+    private let path: String
+    private let directory: FileHandle
 
+    /// Copies share one directory descriptor until the last store is released.
     public init(directory: URL) throws {
-        guard directory.isFileURL, !directory.path.utf8.contains(0),
-              try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory == true,
-              try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
-        else { throw Failure.unavailable }
-        self.directory = directory
+        let path = directory.path
+        guard directory.isFileURL, !path.utf8.contains(0) else { throw Failure.unavailable }
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.unavailable }
+        self.path = path
+        self.directory = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    private func file(_ index: Int) -> URL { directory.appendingPathComponent("checkpoint-\(index)") }
+    // A vanished slot must not look like a new game. Anchor every operation
+    // to the descriptor even if the path changes after this identity check.
+    private func checkDirectory() throws {
+        var original = stat()
+        var current = stat()
+        guard fstat(directory.fileDescriptor, &original) == 0, lstat(path, &current) == 0,
+              current.st_mode & S_IFMT == S_IFDIR,
+              current.st_dev == original.st_dev, current.st_ino == original.st_ino
+        else { throw Failure.unavailable }
+    }
+
+    private func file(_ index: Int) -> String { "checkpoint-\(index)" }
 
     private struct Record {
         let generation: UInt64
@@ -29,12 +43,14 @@ public struct CheckpointStore: Sendable {
     }
 
     private func latest() throws -> Record? {
+        defer { withExtendedLifetime(directory) {} }
+        try checkDirectory()
         var best: Record?
         var found = false
         for index in 0...1 {
-            let url = file(index)
+            let name = file(index)
             var info = stat()
-            guard lstat(url.path, &info) == 0 else {
+            guard fstatat(directory.fileDescriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
                 if errno == ENOENT { continue }
                 throw Failure.unavailable
             }
@@ -42,7 +58,14 @@ public struct CheckpointStore: Sendable {
             found = true
             let limit = Self.maximumPayload + Self.header + Self.checksum
             guard info.st_size <= limit else { continue }
-            let bytes = try BoundedAssetFile.read(url, maximumBytes: limit)
+            let bytes: Data
+            do {
+                bytes = try BoundedAssetFile.read(maximumBytes: limit) {
+                    openat(directory.fileDescriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                }
+            } catch {
+                throw Failure.unavailable
+            }
             guard bytes.count > Self.header + Self.checksum else { continue }
             let body = bytes.dropLast(Self.checksum)
             guard SHA256.hash(data: body).elementsEqual(bytes.suffix(Self.checksum)) else { continue }
@@ -52,6 +75,7 @@ public struct CheckpointStore: Sendable {
                 best = Record(generation: generation, payload: Data(body.dropFirst(Self.header)))
             }
         }
+        try checkDirectory()
         if found && best == nil { throw Failure.invalid }
         return best
     }
@@ -101,15 +125,18 @@ public struct CheckpointStore: Sendable {
         var data = withUnsafeBytes(of: next.bigEndian) { Data($0) }
         data.append(payload)
         data.append(contentsOf: SHA256.hash(data: data))
-        let staging = directory.appendingPathComponent("checkpoint.pending")
+        defer { withExtendedLifetime(directory) {} }
+        try checkDirectory()
+        let root = directory.fileDescriptor
+        let staging = "checkpoint.pending"
         // A process may have exited between sync and rename. Only this reserved
         // staging name is disposable, never either committed generation.
-        if unlink(staging.path) != 0 && errno != ENOENT { throw Self.publicationError(errno) }
-        let fd = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        if unlinkat(root, staging, 0) != 0 && errno != ENOENT { throw Self.publicationError(errno) }
+        let fd = openat(root, staging, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Self.publicationError(errno) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var published = false
-        defer { if !published { _ = unlink(staging.path) } }
+        defer { if !published { _ = unlinkat(root, staging, 0) } }
         do {
             if let interruptWrite { try interruptWrite(handle, data) }
             try handle.write(contentsOf: data)
@@ -119,7 +146,10 @@ public struct CheckpointStore: Sendable {
             throw Self.publicationError(error)
         }
         try beforePublish()
-        guard rename(staging.path, file(Int(next % 2)).path) == 0 else { throw Self.publicationError(errno) }
+        try checkDirectory()
+        guard renameat(root, staging, root, file(Int(next % 2))) == 0 else {
+            throw Self.publicationError(errno)
+        }
         published = true
     }
 }

@@ -18,6 +18,13 @@ rename. Cancellation racing after that check cannot revoke publication.
 The package-only publication job therefore preserves the operation's
 result. Ordinary jobs still check cancellation again on return.
 
+Bind the store to the opened directory for its lifetime. A queued worker
+can outlive the path that was present at admission. Resolving every slot
+by URL could then read a different game or replace its staging file.
+Use descriptor-relative operations for both generations and staging,
+including cancellation cleanup. Check path identity before and after
+reading and before staging and publication.
+
 ## Consequences
 
 The caller encodes the snapshot and pays for a bounded copy and job

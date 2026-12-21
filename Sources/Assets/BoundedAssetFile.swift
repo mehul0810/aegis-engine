@@ -6,12 +6,19 @@ enum BoundedAssetFile {
     enum Rejection: Error, Equatable { case invalidFile, invalidLimit, tooLarge, unexpectedSize }
 
     static func read(_ url: URL, maximumBytes: Int, exactBytes: Int? = nil) throws -> Data {
+        try read(maximumBytes: maximumBytes, exactBytes: exactBytes) {
+            guard url.isFileURL, !url.path.utf8.contains(0) else { throw Rejection.invalidFile }
+            return open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+    }
+
+    /// Takes ownership of the descriptor only after validating the byte limits.
+    static func read(maximumBytes: Int, exactBytes: Int? = nil, opening: () throws -> Int32) throws -> Data {
         guard maximumBytes >= 0, maximumBytes < Int.max,
               exactBytes.map({ $0 >= 0 && $0 <= maximumBytes }) ?? true else {
             throw Rejection.invalidLimit
         }
-        guard url.isFileURL, !url.path.utf8.contains(0) else { throw Rejection.invalidFile }
-        let descriptor = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        let descriptor = try opening()
         guard descriptor >= 0 else { throw Rejection.invalidFile }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }

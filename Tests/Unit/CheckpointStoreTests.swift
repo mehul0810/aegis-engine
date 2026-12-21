@@ -3,6 +3,55 @@ import Foundation
 import XCTest
 
 final class CheckpointStoreTests: XCTestCase {
+    func testDirectoryLossAndReplacementCannotRedirectCheckpoint() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let slot = root.appendingPathComponent("slot", isDirectory: true)
+        let moved = root.appendingPathComponent("moved")
+        let other = root.appendingPathComponent("other")
+        try files.createDirectory(at: slot, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let store = try CheckpointStore(directory: slot)
+        let good = Data([1])
+        try store.save(good, validate: { _ in })
+        func unavailable<T>(_ operation: () throws -> T) {
+            XCTAssertThrowsError(try operation()) { error in
+                guard case CheckpointStore.Failure.unavailable = error else {
+                    return XCTFail("Expected a redacted storage failure")
+                }
+            }
+        }
+        try files.moveItem(at: slot, to: moved)
+        unavailable { try store.load() }
+        unavailable { try CheckpointStore(directory: slot) }
+        try files.createDirectory(at: slot, withIntermediateDirectories: false)
+        let replacement = try CheckpointStore(directory: slot)
+        try replacement.save(Data([9]), validate: { _ in })
+        let pending = slot.appendingPathComponent("checkpoint.pending")
+        let sentinel = Data([7])
+        try sentinel.write(to: pending)
+        unavailable { try store.load() }
+        unavailable { try store.save(Data([2]), validate: { _ in }) }
+        XCTAssertEqual(try replacement.load(), Data([9]))
+        XCTAssertEqual(try Data(contentsOf: pending), sentinel)
+        try files.moveItem(at: slot, to: other)
+        try files.moveItem(at: moved, to: slot)
+        unavailable {
+            try store.save(Data([2]), validate: { _ in }, beforePublish: {
+                try files.moveItem(at: slot, to: moved)
+                try files.createSymbolicLink(at: slot, withDestinationURL: other)
+            })
+        }
+        unavailable { try CheckpointStore(directory: slot) }
+        XCTAssertEqual(try Data(contentsOf: pending), sentinel)
+        XCTAssertFalse(files.fileExists(atPath: moved.appendingPathComponent("checkpoint.pending").path))
+        try files.removeItem(at: slot)
+        try files.moveItem(at: moved, to: slot)
+        XCTAssertEqual(try store.load(), good)
+        try store.save(Data([3]), validate: { _ in })
+        XCTAssertEqual(try store.load(), Data([3]))
+    }
+
     func testPartialWriteLimitsPreserveBothSlotsAndAllowRetry() throws {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

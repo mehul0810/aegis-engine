@@ -4,6 +4,16 @@ Build with `swift build -c release` on macOS. Run `python3 Scripts/test-sector-c
 
 AegisAssets.CheckpointStore reserves checkpoint-0, checkpoint-1 and checkpoint.pending. One serialized owner supplies a bounded payload of 1 to 65,536 bytes and a side-effect-free validation callback. The staging hook may throw to cancel and must not reenter or mutate storage. Use off the frame loop. Store files hold an eight-byte big-endian generation, payload and 32-byte SHA-256 over generation and payload. At most three such files are needed. The checksum detects damage, without authentication. The reader skips structurally invalid slots, selects the highest valid generation and rejects a wholly damaged pair. Unknown schemas, semantic errors and I/O failures fail closed. A new write syncs a staging file before atomic rename into the opposite slot. A process exit before publication leaves the previous generation intact. The next save reclaims the reserved staging name. No power-loss or cross-writer guarantee is made.
 
+Each store retains one open directory descriptor shared by its copies and
+writers. Keep the directory readable, writable and at the same location.
+If it disappears or another directory takes its place, a detected identity
+mismatch throws `CheckpointStore.Failure.unavailable`. Never interpret this
+as a new game. Restore the original directory and retry, or explicitly open
+a different store after draining all pending work. Directory checks and
+publication are separate operations. If the path moves after the last check,
+the write still targets the original directory. The caller must continue to
+exclude concurrent changes to the contents of that directory.
+
 The sample owns the v1 distance and completion fields. It migrates them into v2 player position, beacon objective and ordered resident sector IDs. Restoration validates the lane and expected neighbors and rebuilds the WorldSectorWindow through scene creation. No live GPU objects are serialized. This synchronous fixed-content window does not cover asynchronous loads, arbitrary entity graphs or an independent game.
 
 The process test caps synchronous operation time at 50 ms, each invocation at 3 s, process peak RSS at 256 MiB and aggregate sample files at 4 KiB. It includes process startup in wall time. This is a blocking cost sample, without a presented-frame hitch trace. Qualification still requires an independently pinned game route, appropriate entity and streaming semantics and frame measurements.
