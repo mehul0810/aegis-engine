@@ -462,6 +462,7 @@ struct RigMotion {
             locals[i] = pose
         }
         try secondary?.apply(to: &locals)
+        try grip?.relax(&locals, tick: sampleTime)
         if let roll = reaction?.roll(at: sampleTime), roll != 0 {
             let chest = Bone.chest.rawValue
             let source = locals[chest]

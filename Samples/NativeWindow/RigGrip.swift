@@ -40,6 +40,25 @@ enum RigGrip: String {
         RigMotion.ease((t-370)/12) * RigMotion.ease((415-t)/12)
     }
 
+    // Fan the resting fingers and let the little finger curl farther.
+    // Straighten before contact and wait for wrist clearance on release.
+    func relax(_ locals: inout [Skeleton.Transform], tick: Float) throws {
+        let weight = RigMotion.ease((360-tick)/25) + RigMotion.ease((tick-419)/11)
+        guard weight > 0 else { return }
+        for i in 0..<4 {
+            let j = Self.start + 2*i
+            let fan = simd_quatf(angle: (1.5-Float(i))*0.055*weight, axis: [1,0,0])
+            let curl = (0.28-0.065*Float(i))*weight
+            let bend = simd_quatf(angle: -curl, axis: [0,0,1])
+            let tip = simd_quatf(angle: -1.35*curl, axis: [0,0,1])
+            guard let p = Skeleton.Transform(translation: locals[j].translation, rotationXYZW: (fan*bend).vector),
+                  let d = Skeleton.Transform(translation: locals[j+1].translation, rotationXYZW: tip.vector)
+            else { throw RenderError.resources }
+            locals[j] = p
+            locals[j+1] = d
+        }
+    }
+
     func close(_ pose: Skeleton.Pose, rig: Skeleton, tick: Float) throws -> Skeleton.Pose {
         let weight = closure(tick)
         if weight == 0 { return pose }
@@ -47,11 +66,13 @@ enum RigGrip: String {
             guard let target = Skeleton.DigitContact(distal: Self.start+2*i+1, pad: [-radius,-lower(i),0],
                 goal: goal(i), bendDirection: [1,0,0], maximumAngles: [0.6,1.65])
             else { throw RenderError.resources }
-            return target
+            // Bias the middle of each transition without changing either
+            // endpoint. The index trails during curl and leads during opening.
+            let bias = (1.5-Float(i))*0.36
+            return (contact: target, weight: weight + bias*weight*(1-weight))
         }
-        guard let held = rig.fittingDigits(pose, palm: RigMotion.Bone.rightHand.rawValue,
-                                           contacts: targets, toleranceMetres: 0.001),
-              let result = rig.blendedPose(from: pose, to: held, weight: weight)
+        guard let result = rig.blendingDigits(pose, palm: RigMotion.Bone.rightHand.rawValue,
+                                               contacts: targets, toleranceMetres: 0.001)
         else { throw RenderError.badCommand("Digit contact failed") }
         return result
     }
@@ -70,10 +91,13 @@ struct RigGripCheck: Encodable {
     var maximumTipStretch: Float = 0
     var solveP99MS: Double = 0
     var maximumWristAngle: Float = 0
+    var closingLead: Float = 0, openingLead: Float = 0
+    var relaxedSpread: Float = 0
     var closePixels = 0, gameplayPixels = 0
     var released = false
 
     var passed: Bool {
+        closingLead >= 0.2 && openingLead >= 0.2 && relaxedSpread >= 0.008 &&
         heldSamples >= 22 && maximumPadError <= 0.001 && maximumPalmError <= 0.001 &&
         maximumPenetration <= 0.001 && maximumTipStretch <= 0.0001 &&
         maximumWristAngle <= 0.6 && closePixels >= 500 && gameplayPixels >= 3 && solveP99MS > 0 && solveP99MS <= 0.25 && (cup?.passed ?? (turnRadians >= 0.349)) && released
@@ -141,6 +165,22 @@ struct RigGripCheck: Encodable {
             guard palm else { throw RenderError.resources }
             heldSamples += 1
             turnRadians = max(turnRadians, abs(bar.headingRadians))
+        }
+        if motion.sampleTime == 376 || motion.sampleTime == 409 {
+            let angles = (0..<4).map { i in
+                simd_quatf(vector: motion.pose.locals[RigGrip.start+2*i+1].rotationXYZW).angle
+            }
+            guard angles[0] > angles[1], angles[1] > angles[2], angles[2] > angles[3] else {
+                throw RenderError.badCommand("Digit sequence lost")
+            }
+            let lead = angles[0] - angles[3]
+            if motion.sampleTime == 376 { closingLead = lead } else { openingLead = lead }
+        }
+        if motion.sampleTime == 430, let little = tips[0], let index = tips[3],
+           let global = motion.rig.globalMatrices(for: motion.pose) {
+            let axis = global[RigMotion.Bone.rightHand.rawValue].columns.2
+            let across = inverse.act(SIMD3(axis.x,axis.y,axis.z))
+            relaxedSpread = simd_dot(index-little,across) - (grip.base(3).z-grip.base(0).z)
         }
         if motion.sampleTime == 415 {
             released = motion.pose.locals.dropFirst(RigGrip.start).elementsEqual(

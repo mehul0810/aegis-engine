@@ -25,6 +25,47 @@ final class DigitContactTests: XCTestCase {
             bendDirection: [1,0,0], maximumAngles: [0.6,bend]))
     }
 
+    func testIndependentWeightsPreserveExactLinksAndRejectInvalidProposals() throws {
+        let hand = try rig(), rest = hand.restPose
+        let a = try request(0), b = try request(2), c = try request(4)
+        let held = try XCTUnwrap(hand.fittingDigits(rest, palm: 0, contacts: [a,b,c], toleranceMetres: 0.001))
+        func blend(_ pairs: [(Contact,Float)]) -> Skeleton.Pose? {
+            hand.blendingDigits(rest, palm: 0, contacts: pairs, toleranceMetres: 0.001)
+        }
+        let mixed = try XCTUnwrap(blend([(a,0),(b,0.5),(c,1)]))
+        XCTAssertEqual(mixed.locals[0...4], rest.locals[0...4])
+        XCTAssertEqual(mixed.locals[7...8], rest.locals[7...8])
+        XCTAssertEqual(mixed.locals[9...10], held.locals[9...10])
+        let q = simd_quatf(vector: mixed.locals[6].rotationXYZW)
+        XCTAssertEqual(q.angle, .pi/4, accuracy: 0.0001)
+        XCTAssertEqual(blend([(c,1),(a,0),(b,0.5)])?.locals, mixed.locals)
+        XCTAssertEqual(hand.fittingDigits(mixed, palm: 0, contacts: [a,b,c], toleranceMetres: 0.001)?.locals, held.locals)
+        for bad: Float in [-0.01,1.01,.nan,.infinity] {
+            XCTAssertNil(blend([(a,1),(b,bad)]))
+        }
+        XCTAssertNil(blend([(a,1),(a,0)]))
+        XCTAssertNil(blend([(a,1),(try request(2, x: 1),0)]))
+        XCTAssertNil(blend([]))
+        XCTAssertNil(blend(Array(repeating: (a,1), count: 6)))
+        XCTAssertEqual(blend([(a,0)])?.locals, rest.locals)
+    }
+
+    func testShortestArcCanExceedBothValidEndpointAngles() throws {
+        let hand = try rig()
+        var locals = hand.restPose.locals
+        locals[2] = try XCTUnwrap(Skeleton.Transform(translation: locals[2].translation,
+            rotationXYZW: simd_quatf(angle: 160 * .pi / 180, axis: V(0,0,1)).vector))
+        let source = try XCTUnwrap(hand.pose(localTransforms: locals))
+        let target = try request(0, bend: 165 * .pi / 180)
+        func sample(_ weight: Float) -> Skeleton.Pose? {
+            hand.blendingDigits(source, palm: 0, contacts: [(target,weight)], toleranceMetres: 0.001)
+        }
+        XCTAssertEqual(sample(0)?.locals, source.locals)
+        // The shortest arc from +160 to -90 degrees passes through 180.
+        XCTAssertNil(sample(0.2))
+        XCTAssertNotNil(sample(1))
+    }
+
     func testFiveContactPadsUnderTurnedPalmAndRelease() throws {
         let hand = try rig()
         let targets = try (0..<5).map { try request($0) }

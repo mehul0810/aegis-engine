@@ -880,6 +880,9 @@ class DemoArgumentsTest(unittest.TestCase):
                 grip = report["gripCheck"]
                 self.assertEqual(grip["size"], size)
                 self.assertEqual(grip["heldSamples"], 43 if slow else 22)
+                self.assertGreaterEqual(grip["closingLead"], 0.2)
+                self.assertGreaterEqual(grip["openingLead"], 0.2)
+                self.assertGreaterEqual(grip["relaxedSpread"], 0.008)
                 if cup:
                     carried = grip["cup"]
                     self.assertEqual(carried["attachedTicks"], 21)

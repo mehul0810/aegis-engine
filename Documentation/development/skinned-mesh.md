@@ -182,7 +182,17 @@ must retain their rest translations and unit scales. The palm and its
 ancestors must have unit scale. The two angle limits bound departures
 from the proximal and distal rest rotations in radians. A duplicated
 chain, excessive angle or unreachable pad outside tolerance rejects the
-whole proposal. The caller owns blending, target lifetime and release.
+whole proposal. The caller owns timing, target lifetime and release.
+
+For independent finger timing, use
+`Skeleton.blendingDigits(_:palm:contacts:toleranceMetres:)` with one to five
+`(contact: DigitContact, weight: Float)` pairs. Pass the current animation
+pose and a finite weight in 0...1 for each pair. Zero keeps the source
+links, one applies the fit, and intermediate values blend their local
+rotations. All targets must be feasible even at zero weight. Pad tolerance
+applies to full contact. Both the fitted endpoint and the returned sample
+must satisfy the joint limits. Check each sample and retain the last
+accepted pose on rejection. An accepted sample cannot certify the entire arc.
 
 The fixture closes from tick 370 to 382, turns the handle 20 degrees
 through tick 403 and restores open fingers at tick 415. The replay checks
@@ -191,6 +201,8 @@ frame. The following limits are diagnostic regression criteria.
 
 | Measurement | Limit |
 | --- | --- |
+| Little finger bend minus index bend at ticks 376 and 409 | At least 0.2 radians each, with all four distal angles in descending order |
+| Extra index-to-little fingertip spread at tick 430 | At least 8 mm along the palm's local Z axis above bind knuckle spacing |
 | Pad and palm error during the turn | 1 mm each over 22 samples (43 at half speed) |
 | Hand vertex penetration into the bar, ticks 335–455 | 1 mm |
 | Change in tip-to-pad distance | 0.1 mm |

@@ -23,6 +23,42 @@ extension Skeleton {
         }
     }
 
+    /// Fit all contacts, then blend each pair of links from the supplied
+    /// animation pose with its own weight. Even zero-weight requests must
+    /// be feasible. Pad tolerance applies to the fully fitted endpoint only.
+    public func blendingDigits(_ source: Pose, palm: Int,
+                               contacts: [(contact: DigitContact, weight: Float)],
+                               toleranceMetres: Float) -> Pose? {
+        guard (1...5).contains(contacts.count),
+              contacts.allSatisfy({ (0...1).contains($0.weight) }),
+              let held = fittingDigits(source, palm: palm, contacts: contacts.map { $0.contact },
+                                       toleranceMetres: toleranceMetres) else { return nil }
+        var locals = held.locals
+        for (contact, weight) in contacts where weight < 1 {
+            guard let base = joints[contact.distal].parentIndex else { return nil }
+            for joint in [base, contact.distal] {
+                let target = held.locals[joint]
+                let start = source.locals[joint]
+                if weight == 0 {
+                    locals[joint] = start
+                } else {
+                    let rotation = simd_slerp(simd_quatf(vector: start.rotationXYZW),
+                                              simd_quatf(vector: target.rotationXYZW), weight)
+                    // Preserve exact rest offsets for subsequent rigid-link fits.
+                    guard let local = Transform(translation: start.translation, rotationXYZW: rotation.vector)
+                    else { return nil }
+                    locals[joint] = local
+                }
+            }
+            // A shortest arc crossing 180 degrees can exceed both endpoints.
+            guard digitAngle(joints[base].restLocal, locals[base]) <= Double(contact.maximumAngles.x),
+                  digitAngle(joints[contact.distal].restLocal, locals[contact.distal]) <= Double(contact.maximumAngles.y)
+            else { return nil }
+        }
+        guard let result = pose(localTransforms: locals), globalMatrices(for: result) != nil else { return nil }
+        return result
+    }
+
     /// Fit up to five independent digits atomically. Resolve from the rest
     /// axes on every call to avoid accumulating twist on an already fitted hand.
     /// Blend the resulting pose separately during acquisition and release.
@@ -62,14 +98,9 @@ extension Skeleton {
                                    to: simd_normalize(relative)) * second
             guard let p = Transform(translation: root, rotationXYZW: proximal.vector),
                   let d = Transform(translation: b.translation, rotationXYZW: distal.vector) else { return nil }
-            func angle(_ rest: Transform, _ fitted: Transform) -> Double {
-                let change = simd_quatd(vector: SIMD4<Double>(rest.rotationXYZW)).conjugate
-                    * simd_quatd(vector: SIMD4<Double>(fitted.rotationXYZW))
-                return 2 * atan2(simd_length(change.imag), abs(change.real))
-            }
             let pad = root + simd_quatf(vector: p.rotationXYZW).act(b.translation +
                 simd_quatf(vector: d.rotationXYZW).act(contact.pad))
-            guard angle(a,p) <= Double(contact.maximumAngles.x), angle(b,d) <= Double(contact.maximumAngles.y),
+            guard digitAngle(a,p) <= Double(contact.maximumAngles.x), digitAngle(b,d) <= Double(contact.maximumAngles.y),
                   simd_distance(SIMD3<Double>(pad), SIMD3<Double>(contact.goal)) <= Double(toleranceMetres)
             else { return nil }
             locals[base] = p
@@ -77,5 +108,11 @@ extension Skeleton {
         }
         guard let result = self.pose(localTransforms: locals), globalMatrices(for: result) != nil else { return nil }
         return result
+    }
+
+    private func digitAngle(_ rest: Transform, _ fitted: Transform) -> Double {
+        let change = simd_quatd(vector: SIMD4<Double>(rest.rotationXYZW)).conjugate
+            * simd_quatd(vector: SIMD4<Double>(fitted.rotationXYZW))
+        return 2 * atan2(simd_length(change.imag), abs(change.real))
     }
 }
