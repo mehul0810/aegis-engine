@@ -1,0 +1,56 @@
+import simd
+
+extension SkeletalBody.Sample {
+    /// Signed distance in metres from the projected centre of mass to the
+    /// convex hull of the active contacts. Positive inside, negative outside.
+    /// Contacts must share this sample's Y-up, local metre frame. Supply
+    /// 3...64 points spanning an area. This does not model dynamics or friction.
+    public func supportMargin(contacts: [SIMD3<Float>]) -> Double? {
+        guard (3...64).contains(contacts.count),
+              contacts.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return nil }
+        typealias Point = SIMD2<Double>
+        let center = Point(centerOfMass.x, centerOfMass.z)
+        let points = contacts.map { Point(Double($0.x), Double($0.z)) }.sorted {
+            $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x
+        }
+        func cross(_ a: Point, _ b: Point) -> Double { a.x * b.y - a.y * b.x }
+
+        // Monotone chain. Discard duplicate points and interior collinear
+        // samples so every surviving edge has nonzero length.
+        var hull = [Point]()
+        hull.reserveCapacity(points.count + 1)
+        func append(_ point: Point, start: Int) {
+            if hull.last == point { return }
+            while hull.count >= start + 2 {
+                let a = hull[hull.count - 2], b = hull[hull.count - 1]
+                if cross(b - a, point - b) > 0 { break }
+                hull.removeLast()
+            }
+            hull.append(point)
+        }
+        for point in points { append(point, start: 0) }
+        let last = hull.count - 1
+        for point in points.reversed() { append(point, start: last) }
+        // The closing vertex repeats the first.
+        guard hull.count >= 4 else { return nil }
+
+        var inside = true
+        var squared = Double.infinity
+        for i in 1..<hull.count {
+            let edge = hull[i] - hull[i - 1]
+            let fromStart = center - hull[i - 1], fromEnd = center - hull[i]
+            // Use the nearer endpoint to avoid subtracting two long, almost
+            // equal vectors when the centre is just beyond a distant edge.
+            let a = simd_length_squared(fromStart), b = simd_length_squared(fromEnd)
+            let area = cross(edge, a <= b ? fromStart : fromEnd)
+            if area < 0 { inside = false }
+            if simd_dot(fromStart, edge) <= 0 || simd_dot(fromEnd, edge) >= 0 {
+                squared = min(squared, a, b)
+            } else {
+                squared = min(squared, area * area / simd_length_squared(edge))
+            }
+        }
+        let distance = squared.squareRoot()
+        return inside ? distance : -distance
+    }
+}

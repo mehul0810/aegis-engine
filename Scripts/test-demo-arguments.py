@@ -1089,6 +1089,14 @@ class DemoArgumentsTest(unittest.TestCase):
         self.assertGreater(tall["massHeight"], base["massHeight"])
         self.assertEqual(tall["massHeight"], slow["massHeight"])
         for take in (base, tall, fitted, slow, cooked, slowed):
+            # Ten swing intervals, each 32 ticks with planted endpoints.
+            stride = 2 if take is slow or take is slowed else 1
+            self.assertEqual(take["singleSupportFrames"], 10 * (32 * stride - 1))
+            self.assertEqual(take["doubleSupportFrames"], take["frames"] - take["singleSupportFrames"])
+            self.assertLess(take["minimumSupportMargin"], 0)
+            self.assertGreater(take["maximumSupportMargin"], 0)
+            self.assertTrue(0 < take["outsideSupportFrames"] < take["frames"])
+            self.assertLessEqual(take["supportP99MS"], 0.25)
             self.assertLessEqual(take["landmarkError"], 0.00001)
             self.assertLessEqual(take["bindingP99MS"], 0.25)
             self.assertGreater(take["supportOffset"], 0)

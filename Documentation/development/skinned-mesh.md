@@ -970,3 +970,29 @@ with a 0.00001 m limit. `bindingP99MS` includes evaluating globals, centre
 and markers, limited to 0.25 ms in the lab. Report this separately from the
 session update and GPU timings. All previous contact and deformation gates
 still apply. This is offscreen diagnostic evidence only.
+
+### Projected support margin
+
+Call `sample.supportMargin(contacts:)` with 3 to 64 finite contact
+points in the sample's local Y-up metre frame. Use only active surface
+contacts. The query projects along Y onto XZ and constructs the convex
+hull, so input order, duplicate samples and interior points do not
+change the result. A missing or degenerate contact area returns nil.
+An airborne character needs a separate motion policy.
+
+The result is the shortest distance in metres from the projected mass
+centre to the polygon boundary. Positive values mean inside, zero on
+the edge and negative outside. Two planted feet can support a projection
+between them even when it lies outside either sole alone. Treat this
+as geometry. The projection ignores differences in contact height,
+forces, momentum and friction. A negative distance while stepping
+does not by itself imply a fall.
+
+The rig replay uses all 16 bottom-ring points per planted boot after
+pose fitting. It reports `minimumSupportMargin`, `maximumSupportMargin`,
+`outsideSupportFrames`, `singleSupportFrames` and `doubleSupportFrames`.
+Frame counts include half-tick samples during slow playback. The stairs
+course has ten 32-tick swings with planted endpoints, giving 310 single
+support frames at normal speed and 630 at half speed. `supportP99MS`
+times only the hull and distance query, with a 0.25 ms limit. These
+measurements do not change playback, the root trajectory or contact IK.

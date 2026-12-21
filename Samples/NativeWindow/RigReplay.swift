@@ -49,6 +49,9 @@ struct RigMeasurements: Encodable {
     var materialCount = 0, submeshCount = 0, diffusionBytes = 0
     var legSegment: Float = 0, boneLengthError: Float = 0
     var massStep = 0.0, massHeight = 0.0, supportOffset = 0.0, bindingP99MS = 0.0
+    var minimumSupportMargin = Double.infinity, maximumSupportMargin = -Double.infinity
+    var singleSupportFrames = 0, doubleSupportFrames = 0, outsideSupportFrames = 0
+    var supportP99MS = 0.0
     var landmarkError: Float = 0
     var footTiltError: Float = 0
     var strideError = 0.0
@@ -99,6 +102,8 @@ struct RigMeasurements: Encodable {
             && boneLengthError <= 0.0001 && positionError <= 0.0001 && basisError <= 0.002 && samples >= 16
             && cpuP95 <= 3 && cpuP99 <= 8 && gpuP95 <= 33.34
             && massStep <= 0.09 && landmarkError <= 0.00001 && bindingP99MS <= 0.25
+            && singleSupportFrames > 0 && doubleSupportFrames > 0
+            && singleSupportFrames + doubleSupportFrames == frames && supportP99MS <= 0.25
             && (gripCheck?.passed ?? true)
             && vertices <= 4096 && indices <= 12288 && keys <= (extended ? 2048 : 1024)
             && logicalSkinBytes <= 2 * 1024 * 1024
@@ -112,7 +117,7 @@ struct RigMeasurements: Encodable {
 
     mutating func measure(_ motion: RigMotion, body: SkeletalBody.Sample,
                           previous: RigMotion, eyeStep: V, priorStep: V,
-                          anchors: inout [Int: simd_float4x4]) throws {
+                          anchors: inout [Int: simd_float4x4], supportTimes: inout [Double]) throws {
         let current = body.globals
         guard let prior = motion.rig.globalMatrices(for: previous.pose),
               let raw = motion.rig.globalMatrices(for: motion.uncorrected) else { throw RenderError.resources }
@@ -228,6 +233,8 @@ struct RigMeasurements: Encodable {
             }
         }
         var nearest = Double.infinity
+        var contacts = [V]()
+        contacts.reserveCapacity(32)
         for foot in motion.feet {
             let i = foot.ankle.rawValue
             // Independent take-off schedule. Latch the measured ankle on first
@@ -263,6 +270,7 @@ struct RigMeasurements: Encodable {
                 else { ground = motion.curb && p.z >= 0.90 ? 0.10 : 0 }
                 penetration = max(penetration, ground - p.y)
                 if foot.planted {
+                    if k < 16 { contacts.append(V(p.x, p.y, p.z)) }
                     if ground == 0 { lowContacts += 1 } else { highContacts += 1 }
                     plant = max(plant, abs(p.y - ground))
                     let anchor = SIMD4(foot.target + foot.orientation.act(sole), 1)
@@ -281,6 +289,13 @@ struct RigMeasurements: Encodable {
             }
         }
         if nearest.isFinite { supportOffset = max(supportOffset, nearest) }
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard let margin = body.supportMargin(contacts: contacts) else { throw RenderError.resources }
+        supportTimes.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+        if contacts.count == 16 { singleSupportFrames += 1 } else { doubleSupportFrames += 1 }
+        if margin < 0 { outsideSupportFrames += 1 }
+        minimumSupportMargin = min(minimumSupportMargin, margin)
+        maximumSupportMargin = max(maximumSupportMargin, margin)
         frames += 1
     }
 
@@ -570,7 +585,7 @@ extension RigLab {
         let massBinding = lab.initial.body
         if lab.initial.usesPackedBody { result.packedBodyKilograms = massBinding.kilograms }
         var lastCenter: SIMD3<Double>?
-        var bindingTimes = [Double](), digitTimes = [Double]()
+        var bindingTimes = [Double](), digitTimes = [Double](), supportTimes = [Double]()
         var cpu = [Double](), gpu = [Double]()
         var previous = lab.initial, eye = session.snapshot.eye
         var step = SIMD3<Float>.zero
@@ -609,7 +624,7 @@ extension RigLab {
             }
             lastCenter = sample.centerOfMass
             try result.measure(current, body: sample, previous: previous, eyeStep: displacement,
-                               priorStep: step, anchors: &anchors)
+                               priorStep: step, anchors: &anchors, supportTimes: &supportTimes)
             if current.cup != nil {
                 try result.gripCheck?.cup?.measure(current, session.snapshot, previous: previous)
                 if i == 354 * stride || i == 392 * stride {
@@ -863,6 +878,7 @@ extension RigLab {
         if !digitTimes.isEmpty { result.gripCheck?.solveP99MS = percentile(digitTimes, 0.99) }
         result.cpuP95 = percentile(cpu, 0.95)
         result.bindingP99MS = percentile(bindingTimes, 0.99)
+        result.supportP99MS = percentile(supportTimes, 0.99)
         result.cpuP99 = percentile(cpu, 0.99)
         result.gpuP95 = percentile(gpu, 0.95)
         result.gpuP99 = percentile(gpu, 0.99)

@@ -23,6 +23,32 @@ final class SkeletalBodyTests: XCTestCase {
               kilograms: 4, segments: [base, tip], landmarks: [point], jointLimits: limits)
     }
 
+    func testSupportMarginIncludesBothFeetAndUsesFiniteSegments() throws {
+        let skeleton = try rig()
+        let sample = try XCTUnwrap(constrained(skeleton, [])?.sample(skeleton.restPose))
+        XCTAssertEqual(sample.centerOfMass, [1.75, 2, 0])
+        let left: [SIMD3<Float>] = [[0,0,-1],[1,0,-1],[1,0,1],[0,0,1]]
+        let right = left.map { $0 + [2.5,0.2,0] }
+        let both = left + right
+        XCTAssertEqual(sample.supportMargin(contacts: both), 1)
+        XCTAssertEqual(sample.supportMargin(contacts: left), -0.75)
+        XCTAssertEqual(sample.supportMargin(contacts: right), -0.75)
+        let shuffled = Array(both.reversed()) + left + [[1.75,0,0]]
+        XCTAssertEqual(sample.supportMargin(contacts: shuffled), 1)
+        XCTAssertEqual(sample.supportMargin(contacts: left.map { $0 + [0.75,0,0] }), 0)
+        let diagonal = left.map { $0 + [0,0,2] }
+        XCTAssertEqual(sample.supportMargin(contacts: diagonal), -1.25)
+        XCTAssertEqual(sample.supportMargin(contacts: [[-1e20,0,0],[1,0,0],[1,0,1]]), -0.75)
+        XCTAssertEqual(sample.supportMargin(contacts: Array(repeating: left, count: 16).flatMap { $0 }), -0.75)
+        XCTAssertNil(sample.supportMargin(contacts: Array(repeating: left, count: 17).flatMap { $0 }))
+        XCTAssertNil(sample.supportMargin(contacts: []))
+        XCTAssertNil(sample.supportMargin(contacts: [[0,0,0],[1,0,1],[2,1,2]]))
+        XCTAssertNil(sample.supportMargin(contacts: Array(repeating: .zero, count: 3)))
+        XCTAssertNil(sample.supportMargin(contacts: left + [[0,.nan,0]]))
+        XCTAssertNil(sample.supportMargin(contacts: left + [[.infinity,0,0]]))
+        XCTAssertEqual(sample.supportMargin(contacts: both), 1)
+    }
+
     func testCouplingUsesLocalRestAxesAndRejectsIndividuallyLegalMotion() throws {
         let rest = simd_quatf(angle: .pi/2, axis: [1,0,0])
         let skeleton = try XCTUnwrap(Skeleton(id: 8, joints: [
