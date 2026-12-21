@@ -99,6 +99,42 @@ class LabTests(unittest.TestCase):
             self.assertEqual(lab.capture([sys.executable, "-c", "print('revision')"], timeout=2),
                              b"revision\n")
 
+    def test_capture_deadline_includes_launch_output_and_final_poll(self):
+        # Five seconds total. EOF at four leaves only one second for exit.
+        for launch, output, exit_time, phase in [(6, 6, 6, "launch"), (1, 6, 6, "output"),
+                                                  (1, 4, 6, "exit"), (1, 4, 4.9, None)]:
+            with self.subTest(phase=phase), patch.object(lab, "time") as clock, \
+                 patch.object(lab, "subprocess") as commands, patch.object(lab, "os") as system, \
+                 patch.object(lab.selectors, "DefaultSelector"):
+                clock.monotonic.return_value = 0
+
+                def start(*args, **kwargs):
+                    clock.monotonic.return_value = launch
+                    return commands.child
+
+                def read(*args):
+                    clock.monotonic.return_value = output
+                    return next(chunks)
+
+                def poll():
+                    clock.monotonic.return_value = exit_time
+                    return 0
+
+                chunks = iter([b"ok", b""])
+                commands.Popen.side_effect = start
+                commands.child.__enter__.return_value.poll.side_effect = poll
+                system.read.side_effect = read
+                if phase:
+                    with self.assertRaises(TimeoutError) as raised:
+                        lab.capture(["fixture"], timeout=5)
+                    self.assertEqual(raised.exception.phase, phase)
+                else:
+                    self.assertEqual(lab.capture(["fixture"], timeout=5), b"ok")
+
+    def test_output_cannot_hide_a_failed_exit(self):
+        with self.assertRaises(ValueError):
+            lab.capture([sys.executable, "-c", "print('ok'); raise SystemExit(2)"])
+
     def test_interruption_reaps_the_active_process(self):
         spawned = []
         popen = subprocess.Popen
@@ -122,6 +158,9 @@ class LabTests(unittest.TestCase):
                 "recovery": dict(lab.CATALOG["recovery"], command=[path.name, "--fixture"])}):
             with patch.object(lab, "capture", return_value=b"[]"):
                 self.assertEqual(lab.run("recovery")["status"], "failed")
+            with patch.object(lab, "capture", side_effect=lab.CaptureTimeout("output")):
+                record = lab.run("recovery")
+                self.assertEqual((record["status"], record["timeoutPhase"]), ("timed_out", "output"))
 
     def test_compare_requires_equivalent_inputs(self):
         result = {"a": 1}

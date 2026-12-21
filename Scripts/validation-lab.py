@@ -77,6 +77,14 @@ def manifest(data):
     return select(obj["scenarios"])
 
 
+class CaptureTimeout(TimeoutError):
+    phases = ("launch", "output", "exit")
+
+    def __init__(self, phase):
+        super().__init__()
+        self.phase = phase
+
+
 def capture(argv, timeout=TIMEOUT, evidence=None):
     # Each scenario is a direct, fixed binary. No shell or descendant build.
     end = time.monotonic() + timeout
@@ -86,6 +94,8 @@ def capture(argv, timeout=TIMEOUT, evidence=None):
     with subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, start_new_session=True) as process:
         try:
+            if time.monotonic() >= end:
+                raise CaptureTimeout("launch")
             data = bytearray()
             # Read the pipe itself even when a short-lived command exits without
             # a readiness notification. Never block on an inherited writer.
@@ -95,7 +105,7 @@ def capture(argv, timeout=TIMEOUT, evidence=None):
                 while True:
                     remaining = end - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError
+                        raise CaptureTimeout("output")
                     try:
                         chunk = os.read(process.stdout.fileno(), 8192)
                     except BlockingIOError:
@@ -106,7 +116,19 @@ def capture(argv, timeout=TIMEOUT, evidence=None):
                     data.extend(chunk)
                     if len(data) > LIMIT:
                         raise ValueError("output limit")
-            if process.wait(timeout=max(0, end - time.monotonic())):
+            # EOF does not imply successful exit. Check status directly without
+            # depending on an exit notification or granting a new timeout.
+            while True:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise CaptureTimeout("exit")
+                status = process.poll()
+                if status is not None:
+                    if time.monotonic() >= end:
+                        raise CaptureTimeout("exit")
+                    break
+                time.sleep(min(remaining, 0.01))
+            if status:
                 raise ValueError("workload rejected")
             if not data.strip():
                 raise ValueError("empty result")
@@ -193,8 +215,10 @@ def run(name):
         record.update(status="passed", resultSHA256=digest(encoded))
         if len(encoded) <= 8192:
             record["result"] = result
-    except (TimeoutError, subprocess.TimeoutExpired):
+    except (TimeoutError, subprocess.TimeoutExpired) as error:
         record.update(status="timed_out")
+        if isinstance(error, CaptureTimeout) and error.phase in CaptureTimeout.phases:
+            record["timeoutPhase"] = error.phase
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, IndexError):
         record.update(status="failed")
     record["elapsedMS"] = round(1000 * (time.monotonic() - start), 3)
@@ -271,6 +295,8 @@ def matrix(data, revision):
         state = "missing"
         if record is not None:
             status = record["status"]
+            if "timeoutPhase" in record and (status != "timed_out" or record["timeoutPhase"] not in CaptureTimeout.phases):
+                raise ValueError("invalid timeout phase")
             state = {"passed": "diagnostic-only", "failed": "fail", "timed_out": "fail",
                      "unsupported": "unsupported", "blocked": "skipped",
                      "unavailable": "skipped"}[status]

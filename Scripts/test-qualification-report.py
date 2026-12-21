@@ -89,6 +89,18 @@ class BridgeTests(unittest.TestCase):
             self.assertIn("--help", result.stderr)
             self.assertNotIn("private", result.stderr)
 
+    def test_checkout_timeout_only_reports_known_phases(self):
+        for phase in ("launch", "output", "exit", "/private/path"):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["report", "lab", "--binary-sha256", binary]), \
+                 patch.dict(lab, capture=Mock(side_effect=lab["CaptureTimeout"](phase))), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(bridge["main"](), 2)
+            expected = dict(schemaVersion=1, status="rejected", check="checkout-timeout")
+            if phase != "/private/path":
+                expected["phase"] = phase
+            self.assertEqual(json.loads(output.getvalue()), expected)
+
     def test_cli_rejects_without_exposing_input_or_exception(self):
         for failure, stage in [(TimeoutError("private"), "checkout-timeout"),
                                (ValueError("private"), "checkout"),
@@ -256,6 +268,18 @@ class BridgeTests(unittest.TestCase):
         for data in (fixture(cases * 2), fixture(cases, "passed"), b" " * 65537 + fixture(cases)):
             with self.assertRaises(ValueError):
                 bridge["report"](data, engine, binary)
+
+    def test_workload_timeout_remains_failed_and_redacted(self):
+        legacy = row("recovery", "timed_out")
+        for record in (legacy, dict(legacy, timeoutPhase="exit")):
+            result = bridge["report"](fixture([record]), engine, binary)
+            item = next(r for r in result["rows"] if r["id"] == "recovery")
+            self.assertEqual((item["lab"], item["reason"]), ("fail", "timeout"))
+            self.assertEqual(item.get("timeoutPhase"), record.get("timeoutPhase"))
+        for bad in (dict(legacy, timeoutPhase="/private/path"),
+                    dict(legacy, status="failed", timeoutPhase="exit")):
+            with self.assertRaises(ValueError):
+                bridge["report"](fixture([bad]), engine, binary)
 
     def test_mixed_products(self):
         record = dict(row("materials", "passed"), binarySHA256=binary, elapsedMS=3,

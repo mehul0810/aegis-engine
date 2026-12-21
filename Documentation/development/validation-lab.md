@@ -98,6 +98,17 @@ tools retain their separate capability evidence and leave this runtime gate miss
 
 ## Functional report bridge v1 (#184)
 
+If the report exits 2 with `check=checkout-timeout`, the optional `phase`
+shows where the shared five-second revision lookup deadline expired.
+`launch` means the budget was exhausted by the time process creation
+returned, `output` means the pipe had not reached EOF, and `exit` means
+the exit check ran out of time after EOF. These labels do not diagnose
+the underlying cause. Discard any partial output and check the runner
+and checkout before rerunning. A successful exit and complete output
+are both required. A timed-out workload stays a failed row in the JSON
+report with `reason=timeout` and the same optional labels in `timeoutPhase`.
+Older receipts without a phase still report failure.
+
 Generate a receipt from a clean, pinned release checkout with the catalog command
 `python3 Scripts/validation-lab.py run recovery > lab.json`. From a checkout at
 the same HEAD, run the following with independently recorded expectations.

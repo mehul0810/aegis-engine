@@ -83,6 +83,10 @@ def report(data, engine, binary, game=None, benchmark=None):
         row = {key: item[key] for key in ("id", "capability", "issue", "lab")}
         row["consumer"] = "missing"
         record = item["diagnostic"]
+        if record and record["status"] == "timed_out":
+            row["reason"] = "timeout"
+            if "timeoutPhase" in record:
+                row["timeoutPhase"] = record["timeoutPhase"]
         if record and row["lab"] == "diagnostic-only":
             product = record["command"][0]
             expected_binary = {"aegis-demo": binary, "aegis-benchmark": benchmark}[product]
@@ -354,7 +358,11 @@ def main():
         # Report only fixed labels. Paths and exception messages may contain private evidence.
         if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
             stage += "-timeout"
-        print(json.dumps(dict(schemaVersion=1, status="rejected", check=stage)))
+        rejection = dict(schemaVersion=1, status="rejected", check=stage)
+        if (stage == "checkout-timeout" and isinstance(error, LAB["CaptureTimeout"])
+                and error.phase in LAB["CaptureTimeout"].phases):
+            rejection["phase"] = error.phase
+        print(json.dumps(rejection))
         return 2
 
 
