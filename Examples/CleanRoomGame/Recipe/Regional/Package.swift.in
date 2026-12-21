@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v14)],
     dependencies: [
         .package(url: "https://github.com/mehul0810/aegis-engine.git",
-                 revision: "be4407e8319d6e43ae7abf10f3d4964d0a8ea826")
+                 revision: "87938fefa61040547affc0182bb142a211035b59")
     ],
     targets: [
         .executableTarget(

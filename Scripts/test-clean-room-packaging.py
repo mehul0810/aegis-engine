@@ -37,23 +37,29 @@ def render_check(binary, cwd, control):
               and len(set(hashes.values())) == 4
               and all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values()),
               "Missing or indistinguishable render checkpoints")
-        return hashes
+        gait = data["strideCheck"]
+        check(type(gait["plantedDriftMeters"]) in (int, float)
+              and type(gait["swingClearanceMeters"]) in (int, float)
+              and type(gait["oppositePosePixels"]) is int
+              and 0 <= gait["plantedDriftMeters"] <= 0.002 and 0.06 <= gait["swingClearanceMeters"] < 0.2
+              and 100 <= gait["oppositePosePixels"] <= 640 * 360, "Invalid flat-road stride")
+        return hashes, gait
 
-    hashes = report()
+    hashes, gait = report()
     images = set()
-    for stage in hashes:
+    for stage in [*hashes, "stride-left", "stride-right"]:
         frame = run("--capture-stage", stage)
         frame.check_returncode()
         check(frame.stdout.startswith(b"\x89PNG\r\n\x1a\n")
               and frame.stdout[16:24] == bytes.fromhex("0000028000000168")
               and len(frame.stdout) <= 2_000_000, "Invalid PNG geometry")
         images.add(hashlib.sha256(frame.stdout).digest())
-    check(len(images) == 4, "Captured stages repeated")
+    check(len(images) == 6, "Captured stages repeated")
     bad = run("--capture-stage", "../invalid")
     check(bad.returncode == 1 and not bad.stdout and json.loads(bad.stderr)["code"] == "usage",
           "Unknown capture stage accepted")
-    check(report() == hashes, "Restart changed rendered frames")
-    print(json.dumps({"offscreenPixelsSHA256": hashes}))
+    check(report() == (hashes, gait), "Restart changed rendered frames or stride")
+    print(json.dumps({"offscreenPixelsSHA256": hashes, "strideCheck": gait}))
 
 
 def exercise(root, cli, spec, require_metal):

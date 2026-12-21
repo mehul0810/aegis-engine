@@ -41,7 +41,13 @@ extension RegionalDrive {
     @MainActor static func play() throws {
         let (layout, border) = try loadRoute()
         let objective = Objective(border)
-        let feedback = NativeStreetPresentation(actorMeshes: try actorMeshes(), update: objective.update, reset: objective.reset)
+        let (table, skin) = try actorSetup(slots: NativeStreetPresentation.skinFrameCount)
+        let motion = CourierMotion(skin.binding.skeleton, start: layout.playerStart)
+        let feedback = NativeStreetPresentation(actorMeshes: table, pedestrianSkin: skin, onStep: { motion.step($0) },
+            pose: { _ in motion.pose }, update: objective.update, reset: {
+                motion.reset(layout.playerStart)
+                objective.reset()
+            })
         guard NativeStreetApp.runReportingStartupFailure(layout: layout, title: "Courier · Esc to close",
                                                          presentation: feedback,
                                                          decoration: try streetscape(border: border),
@@ -54,21 +60,26 @@ extension RegionalDrive {
         let width: Int
         let height: Int
         let pixelsSHA256: [String: String]
+        let strideCheck: StrideCheck
         let resetMatched: Bool
         let route: Report
     }
 
     @MainActor static func renderRoute(_ args: [String]) throws {
         let capture = args.first == "--capture-stage"
-        guard !capture || (args.count == 2 && Stage(rawValue: args[1]) != nil) else { throw Failure.usage }
+        guard !capture || (args.count == 2 && (Stage(rawValue: args[1]) != nil || ["stride-left", "stride-right"].contains(args[1]))) else { throw Failure.usage }
         let (layout, border) = try loadRoute()
         let objective = Objective(border)
         var scenes = [SceneSnapshot]()
-        let route = try run([]) { scenes.append($0) }
+        var walk = [SceneSnapshot]()
+        let route = try run([], onStep: { if !$0.driving { walk.append($0) } }, observe: { scenes.append($0) })
         guard scenes.count == Stage.allCases.count else { throw Failure.route }
         let frames = try Frames(layout, decoration: streetscape(border: border))
         var hashes = [String: String]()
-        var selected: Data?
+        let (strideCheck, strideFrame) = try checkStride(walk, frames: frames, start: layout.playerStart,
+                                                         capture: capture ? args[1] : nil)
+        frames.renderer.resetCamera()
+        var selected = strideFrame
         for (stage, scene) in zip(Stage.allCases, scenes) {
             _ = objective.update(scene)
             guard stage == objective.stage else { throw Failure.route }
@@ -89,7 +100,7 @@ extension RegionalDrive {
             FileHandle.standardOutput.write(try frames.png(selected))
         } else {
             let report = RenderReport(width: frames.width, height: frames.height, pixelsSHA256: hashes,
-                                      resetMatched: true, route: route)
+                                      strideCheck: strideCheck, resetMatched: true, route: route)
             print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
         }
     }
@@ -98,6 +109,7 @@ extension RegionalDrive {
     final class Frames {
         let width = 640, height = 360
         let renderer: StreetRenderer
+        let skin: StreetMeshSkin
         let color: any MTLTexture
         let depth: any MTLTexture
 
@@ -113,13 +125,15 @@ extension RegionalDrive {
             guard let z = device.makeTexture(descriptor: descriptor) else { throw Failure.render }
             color = target
             depth = z
+            let (table, binding) = try RegionalDrive.actorSetup(slots: 1)
+            skin = binding
             do { renderer = try StreetRenderer(device: device, color: target.pixelFormat, layout: layout,
                                               decoration: decoration, directionalShadow: RegionalDrive.shadows(),
-                                              meshTable: RegionalDrive.actorMeshes()) }
+                                              meshTable: table, skin: binding) }
             catch { throw Failure.render }
         }
 
-        func draw(_ scene: SceneSnapshot) throws -> Data {
+        func draw(_ scene: SceneSnapshot, pose: Skeleton.Pose? = nil) throws -> Data {
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = color
             pass.colorAttachments[0].loadAction = .clear
@@ -129,12 +143,21 @@ extension RegionalDrive {
             pass.depthAttachment.loadAction = .clear
             pass.depthAttachment.storeAction = .dontCare
             pass.depthAttachment.clearDepth = 1
-            guard let command = renderer.queue.makeCommandBuffer(),
-                  renderer.encode(scene: scene, aspect: Float(width) / Float(height), pass: pass, command: command)
-            else { throw Failure.render }
+            guard let command = renderer.queue.makeCommandBuffer() else { throw Failure.render }
+            let aspect = Float(width) / Float(height)
+            let encoded: Bool
+            if scene.driving {
+                encoded = renderer.encode(scene: scene, aspect: aspect, pass: pass, command: command)
+                guard encoded else { throw Failure.render }
+            } else {
+                let selected = pose ?? skin.binding.skeleton.restPose
+                guard let result = try? renderer.encodeSkinned(scene: scene, pose: selected, slot: 0, aspect: aspect,
+                                                               pass: pass, command: command) else { throw Failure.render }
+                encoded = result == .sceneEncoded
+            }
             command.commit()
             command.waitUntilCompleted()
-            guard command.status == .completed else { throw Failure.render }
+            guard encoded, command.status == .completed else { throw Failure.render }
             var pixels = Data(count: width * height * 4)
             pixels.withUnsafeMutableBytes {
                 color.getBytes($0.baseAddress!, bytesPerRow: width * 4,

@@ -55,7 +55,7 @@ have a smaller `arrivalStep`.
 
 Version 2 adds one required integer, `handoffZMeters` from −5 to −1, to the
 same goal range and 512-byte limit. Both versions reject extra or duplicate
-keys. Version 2 pins AEGIS to `be4407e8319d6e43ae7abf10f3d4964d0a8ea826`
+keys. Version 2 pins AEGIS to `87938fefa61040547affc0182bb142a211035b59`
 with the same Jolt revision as version 1. From the engine root run
 
 ```sh
@@ -148,14 +148,16 @@ Interactive steering uses the same layout and street simulation as the
 scripted trip. The live session has no disk writes. The checkpoint commands
 above accept the defined fixed-input route only.
 
-### Supplying rigid actors from a game
+### Supplying actors from a game
 
 The regional template builds an original courier and coupe in
 [`Actors.swift`](../../Examples/CleanRoomGame/Recipe/Regional/Actors.swift).
 The courier has 3,168 vertices and the coupe has 3,716. Each uses six
 materials. The game opts into two filtered 512 × 512 directional shadow
-maps following the camera target. The courier moves rigidly without a walk
-cycle. These shapes test registration and placement at gameplay distance.
+maps following the camera target. The coupe is rigid. The courier uses a
+nine-joint diagnostic skeleton, one weight per vertex, and a 1 MiB logical
+skin buffer allowance. The example assigns mesh parts to the pelvis, two
+legs with ankles, and two arms. It cannot demonstrate anatomical deformation.
 
 On engine revisions providing `SceneMeshResourceTable.bindingStreetActors`,
 register the vehicle and pedestrian in one table. Bind both handles on that
@@ -193,7 +195,7 @@ a scene result, and reuse the slot after completion. While driving use
 the ordinary scene encoder. The same deformed vertices feed directional
 shadows and colour. This path does not produce skinned motion history.
 
-### Inspect the four stages
+### Inspect the four stages and two stride samples
 
 To inspect the same four stages without opening a window, use a fresh
 output directory and the executable from the regional package.
@@ -204,7 +206,7 @@ set -eu
 game="$PWD/Build/CleanRoomGame.app/Contents/MacOS/CleanRoomGame"
 out="$(mktemp -d)"
 "$game" --play-render-check
-for stage in approach driving handoff delivered; do
+for stage in approach stride-left stride-right driving handoff delivered; do
   "$game" --capture-stage "$stage" > "$out/$stage.png"
 done
 echo "$out"
@@ -221,6 +223,25 @@ a reset must reproduce the start. Capture writes one sRGB PNG to stdout
 only after these checks pass. Invalid names return `usage`. A `render`
 failure requires checking Metal access and the packaged shader bundle.
 `nativeStartup` indicates window startup failed.
+
+[`CourierMotion.swift`](../../Examples/CleanRoomGame/Recipe/Regional/CourierMotion.swift)
+advances a 1.32 m stride from signed distance travelled on accepted steps.
+The feet use two-bone fitting on a flat plane. The game blends from and
+to rest over eight moving or stationary ticks. It clears phase on boarding
+and seeds a new position on exit. Live play samples the resulting pose
+once per on-foot render update.
+
+`strideCheck` covers the same straight 45-tick approach. From tick 13,
+each 12-tick stance must stay within 2 mm of its initial world contact
+and the road surface at y = 0.035 m. The CPU applies the skin palette
+to each shoe and measures its lowest vertex. Mid-swing clearance above
+the road must reach 60 mm. Raised paint and sidewalks are outside this test.
+The two extra PNGs show ticks 18 and 30. To isolate deformation from camera
+travel the check also renders both poses at tick 30's position and camera.
+At least 100 pixels must differ by eight or more code values on a colour
+channel. This counts shadow changes too. Reversing the recorded positions,
+stopping, switching to driving and resetting exercise pose recovery. These
+checks do not cover foot rotation during turns, slopes, stairs or skin quality.
 
 These are diagnostic street meshes and fixed offscreen frames. The test
 cannot establish live input, physical presentation, photorealism, smooth

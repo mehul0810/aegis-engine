@@ -3,16 +3,17 @@ import AegisMetal
 import simd
 
 extension RegionalDrive {
-    /// Original rigid silhouettes for inspecting the trip at gameplay distance.
+    /// Original silhouettes for inspecting the trip at gameplay distance.
     /// The shapes and palette are owned by this example, outside simulation.
-    static func actorMeshes() throws -> SceneMeshResourceTable {
+    static func actorSetup(slots: Int) throws -> (SceneMeshResourceTable, StreetMeshSkin) {
         let car = SceneMeshResourceTable.Handle(rawValue: 1)
         let person = SceneMeshResourceTable.Handle(rawValue: 2)
+        let binding = try courier()
         guard let table = try SceneMeshResourceTable([
-            .init(handle: car, mesh: coupe()), .init(handle: person, mesh: courier())
+            .init(handle: car, mesh: coupe()), .init(handle: person, mesh: binding.mesh)
         ], shareMaterialPipelines: true)?.bindingStreetActors(vehicle: car, pedestrian: person)
         else { throw Failure.resources }
-        return table
+        return (table, StreetMeshSkin(handle: person, binding: binding, framesInFlight: slots, budgetBytes: 1024 * 1024))
     }
 
     private typealias V = SIMD3<Float>
@@ -112,23 +113,38 @@ extension RegionalDrive {
         return try body.finish()
     }
 
-    private static func courier() throws -> SceneMesh {
+    private static func courier() throws -> SkinBinding {
         var person = Shell([[0.57,0.16,0.04], [0.035,0.065,0.10], [0.32,0.145,0.081],
                             [0.03,0.022,0.019], [0.11,0.21,0.21], [0.82,0.57,0.17]])
         person.oval(0, [0,1.19,0], [0.24,0.4,0.145])
         person.oval(2, [0,1.53,0], [0.077,0.11,0.074])
         person.oval(2, [0,1.665,-0.02], [0.111,0.145,0.121])
         person.oval(3, [0,1.712,0.002], [0.118,0.118,0.128])
+        var joints = Array(repeating: UInt16(0), count: person.vertices.count)
         for s: Float in [-1,1] {
-            person.oval(1, [s*0.1,0.72,0], [0.107,0.3,0.11])
-            person.oval(1, [s*0.111,0.31,s*0.035], [0.079,0.26,0.087])
-            person.oval(3, [s*0.11,0.076,s*0.035-0.055], [0.086,0.076,0.15])
-            person.oval(0, [s*0.23,1.29,0], [0.085,0.215,0.096])
-            person.oval(0, [s*0.25,1.02,-0.04], [0.069,0.178,0.075])
-            person.oval(2, [s*0.255,0.84,-0.059], [0.05,0.097,0.057])
+            let base: UInt16 = s < 0 ? 1 : 5
+            func part(_ joint: UInt16, _ material: Int, _ center: V, _ radii: V) {
+                person.oval(material, center, radii)
+                joints += Array(repeating: base + joint, count: person.vertices.count - joints.count)
+            }
+            part(0, 1, [s*0.11,0.72,0], [0.107,0.3,0.11])
+            part(1, 1, [s*0.11,0.31,0], [0.079,0.26,0.087])
+            part(2, 3, [s*0.11,0.076,-0.055], [0.086,0.076,0.15])
+            part(3, 0, [s*0.23,1.29,0], [0.085,0.215,0.096])
+            part(3, 0, [s*0.25,1.02,-0.04], [0.069,0.178,0.075])
+            part(3, 2, [s*0.255,0.84,-0.059], [0.05,0.097,0.057])
         }
         person.oval(4, [0,1.218,0.144], [0.186,0.263,0.113])
         person.oval(5, [0,1.252,0.251], [0.12,0.02,0.012])
-        return try person.finish()
+        joints += Array(repeating: 0, count: person.vertices.count - joints.count)
+        let rows = joints.compactMap {
+            SkinBinding.Influences(jointIndices: [$0,0,0,0], weights: [1,0,0,0])
+        }
+        person.vertices = person.vertices.map {
+            .init(position: $0.position + V(0, laneHeight, 0), normal: $0.normal)
+        }
+        guard let binding = try SkinBinding(skeleton: CourierMotion.rig(), mesh: person.finish(), influences: rows)
+        else { throw Failure.resources }
+        return binding
     }
 }

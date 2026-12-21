@@ -83,11 +83,11 @@ def regional_route(root, cli, generate):
     report = generate("Courier", brief)
     require(report == generate("CourierCopy", brief), "Regional source provenance changed")
     pins = report["pins"]
-    require(pins == {"aegis-engine": "be4407e8319d6e43ae7abf10f3d4964d0a8ea826",
+    require(pins == {"aegis-engine": "87938fefa61040547affc0182bb142a211035b59",
                      "joltphysics": "31563d34c249147beadee0eb61994dc3b65b57bf"},
             "Unexpected regional pin")
     for leaf in ("Package.swift", "Package.resolved", "Sources/CleanRoomGame/handoff.txt",
-                 "Sources/CleanRoomGame/Actors.swift"):
+                 "Sources/CleanRoomGame/Actors.swift", "Sources/CleanRoomGame/CourierMotion.swift"):
         path = project / leaf
         data = path.read_bytes()
         path.write_bytes(data + b" ")

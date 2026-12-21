@@ -23,7 +23,7 @@ ORIGIN = 1_000_000_000_000
 # The reviewed lock also binds Package.swift through SwiftPM's originHash.
 # Refresh only with a reviewed recipe update and a real resolved build.
 RECIPE_LOCK_SHA256 = "e10369959d80708c30ea233e323aebca41bb7f329d42b0a041de03457bc237d1"
-REGIONAL_LOCK_SHA256 = "bc9789e183ad16c8a58d6f09eed818356e5f5d7601254bbe47e3d65b93a24531"
+REGIONAL_LOCK_SHA256 = "7f905bd4a6ddf5f5ef865dfede49f5ecab0bf203100b9f188a1c336b47db177c"
 
 
 def recipe(raw):
@@ -168,7 +168,7 @@ def create(name, spec, cli, *, verify=False, package_output=None):
         game = template / "RegionalDrive.swift" if regional else CONSUMER / SOURCES / "main.swift"
         (sources / "Game.swift").write_bytes(read_file(game))
         if regional:
-            for leaf in ("Play.swift", "Streetscape.swift", "Actors.swift"):
+            for leaf in ("Play.swift", "Streetscape.swift", "Actors.swift", "CourierMotion.swift"):
                 (sources / leaf).write_bytes(read_file(template / leaf))
             # Only this bounded integer crosses the configuration boundary.
             (sources / "handoff.txt").write_bytes(str(spec["handoffZMeters"]).encode("ascii"))

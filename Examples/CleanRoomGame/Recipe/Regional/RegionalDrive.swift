@@ -44,7 +44,8 @@ enum RegionalDrive {
         return (layout, border)
     }
 
-    static func run(_ args: [String], observe: (SceneSnapshot) -> Void = { _ in }) throws -> Report {
+    static func run(_ args: [String], onStep: (SceneSnapshot) -> Void = { _ in },
+                    observe: (SceneSnapshot) -> Void = { _ in }) throws -> Report {
         let mode = args.first ?? ""
         guard args.isEmpty || args == ["--inspect"] ||
             (args.count == 2 && ["--save", "--resume", "--finish", "--inspect-save"].contains(mode) &&
@@ -64,7 +65,7 @@ enum RegionalDrive {
         }
         if mode == "--inspect" { return report("ready", owner: 1, delivered: 0) }
         func advance(_ controls: Controls) {
-            sim.advance(elapsed: StreetSimulation.fixedStep, controls: controls)
+            sim.advance(elapsed: StreetSimulation.fixedStep, controls: controls, onStep: onStep)
             tick += 1
         }
         // Version the route rules separately from the two bounded parameters.
